@@ -1,0 +1,120 @@
+"""Persistence for `User`. No password hashing, no JWT issuance, no HTTP calls —
+those are service-layer concerns. This layer only knows how to read/write rows.
+"""
+
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.user import User
+from sendlo_shared.exceptions import ConflictException
+
+
+class UserRepository:
+    """CRUD access to the `auth.users` table."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def create_verified_user(
+        self,
+        *,
+        name: str,
+        email: str,
+        phone: str | None = None,
+        password_hash: str | None = None,
+        google_id: str | None = None,
+        email_verified: bool = True,
+    ) -> User:
+        """The only way a `users` row comes into existence (Milestone 9): no
+        row is ever partially created — the classic OTP flow only calls this
+        once both identifiers are verified, and Google sign-in calls it with
+        whatever Google actually supplied.
+
+        `email_verified` is **not** hardcoded to `True` for the Google path —
+        it's passed through from Google's own `email_verified` claim, since a
+        Workspace/G Suite account can have an unverified email.
+        """
+        now = datetime.now(timezone.utc)
+        user = User(
+            name=name,
+            email=email,
+            phone=phone,
+            password_hash=password_hash,
+            google_id=google_id,
+            email_verified_at=now if email_verified else None,
+            phone_verified_at=now if phone else None,
+        )
+        self._session.add(user)
+        await self._session.flush()
+        return user
+
+    async def get_by_id(self, user_id: uuid.UUID, *, include_deleted: bool = False) -> User | None:
+        stmt = select(User).where(User.id == user_id)
+        if not include_deleted:
+            stmt = stmt.where(User.deleted_at.is_(None))
+        return await self._session.scalar(stmt)
+
+    async def get_by_email(self, email: str, *, include_deleted: bool = False) -> User | None:
+        stmt = select(User).where(func.lower(User.email) == email.lower())
+        if not include_deleted:
+            stmt = stmt.where(User.deleted_at.is_(None))
+        return await self._session.scalar(stmt)
+
+    async def get_by_phone(self, phone: str, *, include_deleted: bool = False) -> User | None:
+        stmt = select(User).where(User.phone == phone)
+        if not include_deleted:
+            stmt = stmt.where(User.deleted_at.is_(None))
+        return await self._session.scalar(stmt)
+
+    async def get_by_google_id(self, google_id: str, *, include_deleted: bool = False) -> User | None:
+        stmt = select(User).where(User.google_id == google_id)
+        if not include_deleted:
+            stmt = stmt.where(User.deleted_at.is_(None))
+        return await self._session.scalar(stmt)
+
+    async def list_all(self) -> list[User]:
+        """Used by `rebuild_capability_cache` (Milestone 10) to replay
+        `CapabilityChangedEvent` for every account — not a request-path query.
+        """
+        stmt = select(User).where(User.deleted_at.is_(None))
+        return list(await self._session.scalars(stmt))
+
+    async def update_email(self, user: User, *, new_email: str) -> None:
+        """Used by the authenticated change-email flow — distinct from
+        registration, which never mutates an existing row's email.
+        """
+        user.email = new_email
+        user.email_verified_at = datetime.now(timezone.utc)
+        await self._session.flush()
+
+    async def update_phone(self, user: User, *, new_phone: str) -> None:
+        user.phone = new_phone
+        user.phone_verified_at = datetime.now(timezone.utc)
+        await self._session.flush()
+
+    async def set_password(self, user: User, *, password_hash: str) -> None:
+        user.password_hash = password_hash
+        await self._session.flush()
+
+    async def link_google_account(self, user: User, *, google_id: str) -> None:
+        """Raises `ConflictException` if `user` already has a *different*
+        Google account linked — defense in depth alongside the DB's unique
+        index on `google_id`, so a bug that somehow reaches this path fails
+        with a clean application error instead of a raw `IntegrityError`. One
+        Google account can never end up linked to two different Sendlo users.
+        """
+        if user.google_id is not None and user.google_id != google_id:
+            raise ConflictException("A different Google account is already linked to this user")
+        user.google_id = google_id
+        await self._session.flush()
+
+    async def unlink_google_account(self, user: User) -> None:
+        user.google_id = None
+        await self._session.flush()
+
+    async def soft_delete(self, user: User) -> None:
+        user.deleted_at = datetime.now(timezone.utc)
+        await self._session.flush()

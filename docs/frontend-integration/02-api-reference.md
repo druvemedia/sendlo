@@ -1,0 +1,613 @@
+# API Reference
+
+## Conventions that apply to every endpoint in every service
+
+- **Base paths**: `auth-service` → `http://localhost:8015/api/v1`, `instagram-service` →
+  `http://localhost:8016/api/v1`, `automation-service` → `http://localhost:8017/api/v1`.
+  `webhook-service` (`:8018`) is Meta-only; not documented for frontend use beyond
+  [§00 Overview](00-overview.md#35-webhook-service).
+- **Envelope**: every response (success or failure, from every service) is shaped exactly:
+  ```json
+  {
+    "success": true,
+    "message": "Success",
+    "data": { "...": "..." },
+    "errors": [],
+    "metadata": null
+  }
+  ```
+  `metadata` is either `null` or `{request_id, page, page_size, total}` — in practice **no endpoint in
+  this backend populates `page`/`page_size`/`total`** (there is no paginated endpoint — see
+  [§10 Pagination](05-errors-realtime-pagination-uploads.md#10-pagination)). Always unwrap `data`, never
+  assume the top-level response body *is* the resource.
+- **Auth header**: `Authorization: Bearer <access_token>` on every endpoint marked "Authenticated"
+  below. Missing/invalid/expired → `401`.
+- **Content type**: `application/json` for all request bodies in this backend. **No endpoint in any
+  service accepts `multipart/form-data`** — there is no file upload anywhere (see
+  [§8](05-errors-realtime-pagination-uploads.md#8-file-upload)).
+- **Correlation id**: every response carries `X-Request-ID` (either echoed from your request if you
+  sent one, or generated). Log/surface this in your own error reporting — it's the same id that
+  threads through backend logs and RabbitMQ event `correlation_id`s for that request.
+- **Rate limiting**: implemented as Redis fixed-window counters, IP-scoped, on specific endpoints only
+  (noted per-endpoint below) — there is no global default rate limit applied to every route. A
+  rate-limited request gets `429` with `RATE_LIMITED` semantics (see
+  [§7 Error Handling](05-errors-realtime-pagination-uploads.md#7-error-handling)).
+- **Retry guidance**: this backend has no `Retry-After` header on `429`/`5xx` responses. For `429`,
+  use the window sizes documented per-endpoint below to size a client-side backoff. For `502`
+  (`EXTERNAL_SERVICE_ERROR` — an upstream like Meta or Google failed) and `500`, a short exponential
+  backoff (e.g. 1s/2s/4s, max 3 attempts) is reasonable for **idempotent GETs only**; do not
+  auto-retry non-idempotent POSTs (login, register, send-triggering actions) without user-visible
+  confirmation, since some of them (OTP request, automation create) are not safe to blindly repeat.
+
+---
+
+## auth-service
+
+Base: `/api/v1/auth`
+
+### Registration
+
+#### `POST /register/start`
+
+| | |
+|---|---|
+| Auth | None |
+| Rate limit | 5 req / 60s per IP (`auth-register` scope) |
+
+**Request body**
+```ts
+{
+  name: string;          // 1–255 chars
+  email?: string;        // valid email
+  phone?: string;        // ≤32 chars, any format — normalized server-side to E.164
+}
+```
+Exactly one of `email`/`phone` must be present — both or neither → `422`.
+
+**Success — `201`**
+```json
+{ "success": true, "message": "Verification code sent",
+  "data": { "registration_id": "3fa8...c1.9e2b...a4", "next_step": "verify_otp" } }
+```
+
+**Failure modes**: `422` (both/neither identifier, or malformed email/phone), `409` (`"An account with
+this email already exists"` / `"...phone already exists"`), `429` (rate limit).
+
+**Frontend notes**: `registration_id` is an opaque signed string (`"{uuid}.{hmac}"`) — treat it as a
+black box, store it verbatim, never parse it. `next_step` is always `"verify_otp"` here.
+
+---
+
+#### `POST /register/resend-otp`
+
+| | |
+|---|---|
+| Auth | None |
+| Rate limit | 10 req / 60s per IP (`auth-otp` scope) |
+
+```ts
+// Request
+{ registration_id: string; channel: "email" | "phone"; }
+```
+`channel` must be an identifier that already exists on this registration (i.e. don't call this for the
+channel you haven't added yet via `add-identifier`).
+
+**Success — `200`**: `{"success": true, "message": "Verification code sent", "data": null}`
+
+**Failure**: `422` (`"No {channel} on this registration yet"`), `404` (registration expired/not found —
+see [§01 Authentication](01-authentication.md#23-frontend-state-machine-recommendation)), `429` (resend
+cooldown — 60s default — or daily quota).
+
+---
+
+#### `POST /register/verify-otp`
+
+| | |
+|---|---|
+| Auth | None |
+| Rate limit | none dedicated (shares whatever led here) |
+
+```ts
+// Request
+{ registration_id: string; channel: "email" | "phone"; code: string; } // code: 1–16 chars
+```
+
+**Success — `200`**
+```json
+{ "success": true, "message": "Verified",
+  "data": { "registration_id": "...", "next_step": "add_missing_identifier" | "set_password" } }
+```
+
+**Failure**: `401` (`"Incorrect code"` / `"Code expired or not found"`), `429` (`"Too many incorrect
+attempts; request a new code"` — after `OTP_MAX_ATTEMPTS`, default 5), `404` (registration expired).
+
+---
+
+#### `POST /register/add-identifier`
+
+| | |
+|---|---|
+| Auth | None |
+| Rate limit | 10 req / 60s per IP (`auth-otp` scope) |
+
+```ts
+// Request
+{ registration_id: string; email?: string; phone?: string; } // exactly one required
+```
+
+**Success — `200`**: `{"success": true, "message": "Verification code sent", "data": null}`
+
+**Failure**: `422` (both/neither), `409` (this registration already has that channel, **or** that
+identifier belongs to an existing account), `404` (registration expired).
+
+---
+
+#### `POST /register/set-password`
+
+| | |
+|---|---|
+| Auth | None |
+| Rate limit | none dedicated |
+| Status code | `201` |
+
+```ts
+// Request
+{
+  registration_id: string;
+  password: string;       // 8–128 chars, see password policy
+  device_id?: string;     // ≤255 chars
+  device_name?: string;   // ≤255 chars
+}
+```
+
+**Success — `201`**: creates the account **and** logs in, in one call.
+```json
+{ "success": true, "message": "Account created",
+  "data": { "access_token": "...", "refresh_token": "...", "token_type": "bearer", "expires_in": 900 } }
+```
+
+**Failure**: `422` (identifiers not both present/verified yet — see
+[§01](01-authentication.md#22-endpoints-in-this-flow); or password doesn't meet policy), `404`
+(registration expired).
+
+**Frontend notes**: store both tokens immediately, transition auth state to logged-in, and route to
+the app's home/onboarding — there is no separate "login" call needed after this.
+
+---
+
+### Login
+
+#### `POST /login`
+
+| | |
+|---|---|
+| Auth | None |
+| Rate limit | 10 req / 60s per IP (`auth-login` scope) — **plus** a separate 10-failures/15-min per-identifier brute-force lock (see [§01](01-authentication.md#3-login-email-or-phone--password)) |
+
+```ts
+// Request
+{
+  identifier: string;     // email OR phone, 1–255 chars — backend infers which by presence of "@"
+  password: string;       // 1–128 chars
+  device_id?: string;
+  device_name?: string;
+}
+```
+
+**Success — `200`**
+```json
+{ "success": true, "message": "Login successful",
+  "data": { "access_token": "...", "refresh_token": "...", "token_type": "bearer", "expires_in": 900 } }
+```
+
+**Failure**: `401 "Invalid credentials"` (unknown identifier, wrong password, or inactive account — all
+identical, deliberately), `429` (either the IP rate limit or the per-identifier brute-force lock —
+same status code, cannot be distinguished from the response alone).
+
+---
+
+#### `POST /google/callback`
+
+| | |
+|---|---|
+| Auth | None |
+| Rate limit | 10 req / 60s per IP (`auth-login` scope) |
+
+```ts
+// Request
+{
+  code: string;               // Google authorization code
+  redirect_uri?: string;      // must match what was used to obtain `code`; falls back to server config
+  device_id?: string;
+  device_name?: string;
+}
+```
+
+**Success — `200`**: identical shape to `/login`.
+
+**Failure**: `401` (invalid Google id_token — bad signature/issuer), `409 Conflict` (`"An account with
+this email already exists but is not yet verified"`), `502 EXTERNAL_SERVICE_ERROR` (Google's token
+endpoint failed or didn't return an `id_token`).
+
+---
+
+#### `POST /google/unlink`
+
+| | |
+|---|---|
+| Auth | **Required** |
+
+No request body.
+
+**Success — `200`**: `{"success": true, "message": "Google account unlinked", "data": null}`
+
+**Failure**: `422` (`"Set a password before unlinking your Google account"` or `"Add a verified
+recovery identifier before unlinking..."`).
+
+---
+
+### Password reset / change
+
+#### `POST /password/forgot`
+
+| | |
+|---|---|
+| Auth | None |
+| Rate limit | 10 req / 60s per IP (`auth-otp` scope) |
+
+```ts
+{ identifier: string; } // 1–255 chars
+```
+
+**Success — `200`** (always, regardless of whether the account exists):
+`{"success": true, "message": "If an account exists, a verification code was sent", "data": null}`
+
+**Failure**: `429` only (rate limit / OTP daily quota if the account does exist).
+
+---
+
+#### `POST /password/reset`
+
+| | |
+|---|---|
+| Auth | None |
+| Rate limit | none dedicated (protected transitively by the OTP verify's own attempt cap) |
+
+```ts
+{ identifier: string; code: string; new_password: string; } // new_password: 8–128 chars
+```
+
+**Success — `200`**: `{"success": true, "message": "Password reset. All devices have been logged out", "data": null}`
+— **no tokens returned.** Redirect to login.
+
+**Failure**: `401` (`"Code expired or not found"` — also returned, deliberately, if the identifier
+simply doesn't exist, matching `forgot`'s no-enumeration behavior; also `"Incorrect code"`), `422`
+(weak password), `429` (OTP attempt cap).
+
+---
+
+#### `POST /password/change`
+
+| | |
+|---|---|
+| Auth | **Required** |
+
+```ts
+{ current_password: string; new_password: string; } // both 8–128 / 1–128 chars per schema
+```
+
+**Success — `200`**: `{"success": true, "message": "Password changed. Other devices have been logged out", "data": null}`
+— caller's own session is **not** revoked; no new tokens needed.
+
+**Failure**: `401 "Current password is incorrect"`, `422` (weak new password).
+
+---
+
+### Email / phone change (authenticated, OTP-gated)
+
+#### `POST /email/change/start`
+
+| Auth | Rate limit |
+|---|---|
+| Required | 10 req/60s per IP (`auth-otp`) |
+
+```ts
+{ new_email: string; } // valid email
+```
+**Success `200`**: `"Verification code sent to new email"`. **Failure**: `409` (email taken).
+
+#### `POST /email/change/verify`
+Auth required. `{ code: string; }` → **Success `200`**: `"Email updated"`. **Failure**: `422` (`"No
+pending email change found"` — TTL 10 min elapsed), `401`/`429` (bad/exhausted code, same as OTP
+elsewhere).
+
+#### `POST /phone/change/start`
+
+| Auth | Rate limit |
+|---|---|
+| Required | 10 req/60s per IP (`auth-otp`) |
+
+```ts
+{ new_phone: string; } // ≤32 chars
+```
+**Success `200`**: `"Verification code sent to new phone number"`. **Failure**: `409` (phone taken).
+
+#### `POST /phone/change/verify`
+Auth required. `{ code: string; }` → **Success `200`**: `"Phone number updated"`. **Failure**: `422`
+(`"No pending phone change found"`), `401`/`429`.
+
+---
+
+### Sessions / login history
+
+#### `GET /sessions`
+Auth required. No params.
+
+**Success `200`** — `data` is an **array**, unpaginated (see [§10 Pagination](05-errors-realtime-pagination-uploads.md#10-pagination)):
+```ts
+Array<{
+  id: string;                 // UUID
+  device_name: string | null;
+  browser: string | null;     // parsed from User-Agent at login time
+  os: string | null;
+  login_method: string;       // "EMAIL_PASSWORD" | "PHONE_PASSWORD" | "GOOGLE"
+  created_at: string;         // ISO 8601
+  last_seen_at: string | null;
+  is_current: boolean;
+}>
+```
+
+#### `POST /sessions/revoke-all`
+Auth required. No body. **Success `200`**: `"All devices have been logged out"` — **including the
+caller**; clear local tokens immediately after this call.
+
+#### `GET /login-history`
+Auth required. No params. `data` is an array, unpaginated, up to 50 most recent, newest first:
+```ts
+Array<{
+  browser: string | null;
+  os: string | null;
+  login_method: string;
+  created_at: string;
+  last_seen_at: string | null;
+  active: boolean;            // revoked_at is null
+}>
+```
+No `id`, no `is_current` on this shape — it is not the same object as `/sessions`.
+
+---
+
+### Refresh / logout / profile
+
+#### `POST /refresh`
+Auth: none (the refresh token itself is the credential).
+```ts
+{ refresh_token: string; }
+```
+**Success `200`**: same `TokenResponse` shape as login — **always replace both stored tokens**.
+**Failure**: `401` — `"Invalid or expired refresh token"`, `"Invalid refresh token"` (wrong token type
+or missing `sid`), `"Session has been revoked"`, `"Refresh token reuse detected; session revoked"`
+(see [§01 §6](01-authentication.md#6-refresh-token-rotation--reuse-detection) — all must be handled
+identically: clear tokens, redirect to login).
+
+#### `POST /logout`
+Auth required. No body. **Success `200`**: `"Logged out"`. Idempotent.
+
+#### `GET /me`
+Auth required. No params.
+```ts
+// data:
+{
+  id: string;               // UUID
+  name: string;
+  email: string;
+  phone: string | null;
+  is_active: boolean;
+  email_verified: boolean;
+  phone_verified: boolean;
+  google_linked: boolean;
+  created_at: string;       // ISO 8601
+}
+```
+This is the **only** profile-read endpoint in the entire backend — there is no `PATCH /auth/me` to
+edit `name` and no avatar/bio field anywhere. Editing a display name is **not implemented in backend.**
+
+---
+
+## instagram-service
+
+Base: `/api/v1`
+
+#### `POST /oauth/connect`
+
+| Auth | Rate limit |
+|---|---|
+| Required | 10 req/60s per IP (`oauth-connect`) |
+
+No body. **Success `200`**:
+```ts
+{ authorization_url: string; } // redirect the user's browser here
+```
+Server-side this mints a CSRF `state` (`instagram.oauth_states`, expires in `OAUTH_STATE_EXPIRE_MINUTES`,
+default 10 min) and returns Meta's OAuth dialog URL with that `state` embedded. **Frontend must do a
+full browser redirect (or system browser / `WebView` on mobile) to `authorization_url`** — this cannot
+be done via a background `fetch`, since Meta's own login/consent UI has to render.
+
+#### `GET /oauth/callback`
+
+| Auth | Rate limit |
+|---|---|
+| **None** — this is Meta redirecting the user's browser, it cannot carry a Sendlo bearer token | 20 req/60s per IP (`oauth-callback`) |
+
+Query params: `code`, `state` (both set on success) or `error`/`error_description` (set if the user
+denied consent). **This endpoint always returns `200`** with a `data`/`message` pair describing the
+outcome — it never itself redirects the browser anywhere further, so **your frontend must own the
+actual redirect page** at whatever URL you configured as `META_REDIRECT_URI`, and that page must call
+this endpoint (or be this endpoint, proxied) and then client-side-navigate based on the result:
+
+```ts
+// user denied / Meta returned an error
+{ error: string; error_description: string | null; }   // message: "Instagram connection was not completed"
+
+// code/state missing entirely (shouldn't happen from a real Meta redirect)
+null                                                      // message: "Missing code or state"
+
+// state invalid/expired/already used
+null                                                      // message: "Invalid, expired, or already-used OAuth state" (still HTTP 200!)
+
+// no IG business account found on any of the user's Facebook Pages
+null                                                      // message: <NoInstagramAccountFoundError text>, HTTP 200
+
+// success
+InstagramAccountResponse                                  // message: "Instagram account connected"
+```
+
+**Critical frontend note**: every branch above is **HTTP 200** — there is no `4xx`/`5xx` to branch on
+here. **You must inspect `data`/`message` to know which case occurred.** A generic "treat non-2xx as
+error" HTTP client wrapper will silently treat a failed Instagram connection as success unless you
+special-case this endpoint's body.
+
+#### `GET /accounts`
+Auth required. No params. `data`: array (unpaginated) of:
+```ts
+interface InstagramAccountResponse {
+  id: string;                          // UUID
+  instagram_user_id: string;
+  facebook_page_id: string;
+  username: string | null;
+  account_type: "BUSINESS" | "MEDIA_CREATOR" | "PERSONAL" | null;
+  connected: boolean;
+  token_expires_at: string | null;     // ISO 8601
+  created_at: string;
+}
+```
+Includes **both connected and disconnected** accounts — filter client-side on `connected` if you only
+want to show active ones (there's a separate endpoint, below, for "the one connected account" specifically).
+
+#### `POST /accounts/{account_id}/disconnect`
+Auth required. Path param `account_id` (UUID). No body.
+**Success `200`**: `"Instagram account disconnected"`. **Failure**: `404` if the account doesn't exist
+or doesn't belong to the caller (same message either way — no enumeration of other users' accounts).
+
+#### `GET /instagram/status`
+Auth required. No params. **Not gated behind the capability dependency** (deliberately — you need to
+be able to check this regardless of onboarding state).
+```ts
+interface InstagramStatusResponse {
+  connected: boolean;
+  username: string | null;
+  account_type: string | null;
+  token_valid: boolean;         // false if token_expires_at has passed
+  webhook_subscribed: boolean;  // mirrors `connected` — no independent tracking of subscription success
+}
+```
+**Frontend note**: `webhook_subscribed` is **not a real independent signal** — it always equals
+`connected` server-side (there is no dedicated column tracking whether the Meta webhook-subscribe call
+actually succeeded; subscribing happens unconditionally as part of connect). Don't build UI that
+implies "connected but not receiving webhooks" as a distinguishable state — it isn't, today.
+
+---
+
+## automation-service
+
+Base: `/api/v1/automation` — **every route below requires the capability gate** (see
+[§01 §9](01-authentication.md#9-the-capability-gate)) in addition to a valid access token. A `403`
+from any of these five endpoints most likely means a capability check failed, not an ownership issue —
+check `errors[0].code` first.
+
+#### `POST /automation`
+Auth + capability required. Status `201`.
+```ts
+// Request
+{
+  instagram_account_id: string;      // UUID — must be one of the caller's connected accounts (not validated for ownership server-side beyond being a UUID — see note below)
+  keyword: string;                   // 1–100 chars
+  match_type?: "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX"; // default "CONTAINS"
+  message_template: string;          // 1–4000 chars, supports {{username}} {{comment}} {{keyword}} {{link}}
+  link?: string | null;              // ≤2048 chars
+  priority?: number;                 // default 0, higher runs first among matches on the same account
+  cooldown_seconds?: number;         // default 0 (no cooldown), must be ≥0
+  max_triggers_per_user?: number | null; // default null (unlimited), must be ≥1 if set
+  dry_run?: boolean;                 // default false — matched but never actually sends a DM
+}
+```
+> **Note on `instagram_account_id`**: the request schema only validates it's a well-formed UUID; the
+> service layer does not currently cross-check it against `instagram.instagram_accounts` (cross-service,
+> no FK — see [§00](00-overview.md)). The frontend is responsible for only ever offering the user's own
+> connected account IDs (from `GET /accounts`) in the picker — there is no server-side rejection today
+> of a syntactically valid but foreign/nonexistent account id at automation-create time.
+
+**Success `201`**: `AutomationResponse` (see [Data Models](03-data-models-and-types.md#automation)).
+
+**Failure**: `422` (empty/too-long keyword, invalid REGEX pattern — `InvalidRegex`, message includes
+the Python `re` compile error text), `409 Conflict` (an **active** automation on this
+`instagram_account_id` already has this exact normalized keyword — see
+[Data Models § Automation](03-data-models-and-types.md#automation) for what "normalized" means).
+
+#### `GET /automation`
+Auth + capability required. No params — **returns every one of the caller's automations, unpaginated,
+unfiltered, unsorted-by-request** (server always orders `priority DESC, created_at ASC` — you cannot
+request a different order). See [§10 Pagination](05-errors-realtime-pagination-uploads.md#10-pagination).
+
+#### `GET /automation/{automation_id}`
+Auth + capability required. `404 "Automation not found"` if it doesn't exist or isn't owned by the
+caller (identical message either way).
+
+#### `PATCH /automation/{automation_id}`
+Auth + capability required. **Every field optional** — only fields actually present in the JSON body
+are changed (`exclude_unset`, not merely falsy-check — sending `"link": null` explicitly **clears**
+the link, while omitting `link` entirely **leaves it untouched**; same for `max_triggers_per_user`).
+`{"extra": "forbid"}` — an unknown field in the body is a `422`, not silently ignored.
+```ts
+// Request — all optional
+{
+  keyword?: string;              // 1–100 chars
+  match_type?: "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX";
+  message_template?: string;     // 1–4000 chars
+  link?: string | null;
+  priority?: number;
+  cooldown_seconds?: number;     // ≥0
+  max_triggers_per_user?: number | null; // ≥1 if not null
+  dry_run?: boolean;
+  enabled?: boolean;
+}
+```
+**Success `200`**: updated `AutomationResponse`. **Failure**: `404`, `422` (same keyword/regex rules as
+create), `409 Conflict` — **either** a duplicate-keyword collision **or** a concurrent-edit conflict
+(`"This automation was modified concurrently; reload and try again"` — optimistic locking via a
+`version` column; **the frontend cannot distinguish these two 409 causes from the response shape
+alone** — on any `409` from PATCH, the safe universal response is to refetch
+`GET /automation/{id}` and let the user re-apply their edit).
+
+#### `DELETE /automation/{automation_id}`
+Auth + capability required. **Soft delete** (sets `deleted_at`; the row is not physically removed, and
+its keyword becomes reusable by a new automation on the same account). **Success `200`**: `"Automation
+deleted"`, `data: null`. **Failure**: `404`.
+
+---
+
+## Health checks (all four services)
+
+`GET /health` — **unversioned** (not under `/api/v1`), unauthenticated, on every service, at the
+service's own root:
+
+```json
+{
+  "success": true,
+  "message": "ok",
+  "data": {
+    "status": "healthy",
+    "service": "auth-service",
+    "version": "0.1.0",
+    "environment": "development",
+    "dependencies": { "database": "healthy", "redis": "healthy", "rabbitmq": "healthy" }
+  }
+}
+```
+`message`/`data.status` become `"degraded"` if any dependency check fails, but the HTTP status is
+still `200` either way — **do not treat this as a liveness signal by status code**, inspect
+`data.status`. Not typically called by frontend application code; useful for an ops status page. Each
+service checks only the dependencies it actually has (`webhook-service` checks
+`database`+`redis`, not `rabbitmq`, since it never consumes; `automation-service`'s health check
+checks only `database` — despite depending on Redis/RabbitMQ at runtime, its `health_check()`
+implementation does not currently probe them).

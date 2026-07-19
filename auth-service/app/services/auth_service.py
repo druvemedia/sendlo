@@ -1,0 +1,701 @@
+"""Business logic for registration, login, Google sign-in, password/email/
+phone changes, session management, and login history. Routes call this;
+this is where every rule (brute-force limits, token rotation, event
+publishing) lives so the API layer stays thin.
+
+Milestone 9: registration is OTP-first and dual-identifier (email OR phone
+to start, forced to add and verify whichever is missing, then set a
+password) — the whole in-progress flow lives in Redis
+(`RegistrationSessionStore`); a `users` row is only ever created once fully
+formed, by `register_set_password`, which also auto-logs the new user in.
+"""
+
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import jwt as pyjwt
+from user_agents import parse as parse_user_agent
+
+from app.core.config import Settings
+from app.models.user import User
+from app.repositories.login_attempt_repository import LoginAttemptRepository
+from app.repositories.session_repository import SessionRepository, hash_refresh_token
+from app.repositories.user_repository import UserRepository
+from app.schemas.auth import TokenResponse
+from app.services.email_sender import EmailSender
+from app.services.google_oauth_client import GoogleOAuthClient
+from app.services.otp_service import Channel, OtpService
+from app.services.registration_session import RegistrationSessionStore
+from sendlo_shared.event_bus import (
+    AuthSecurityEvent,
+    CapabilityChangedEvent,
+    EventPublisher,
+    UserLoggedInEvent,
+    UserRegisteredEvent,
+)
+from sendlo_shared.exceptions import (
+    ConflictException,
+    RateLimitException,
+    UnauthorizedException,
+    ValidationException,
+)
+from sendlo_shared.logging import get_logger
+from sendlo_shared.redis import RedisClient
+from sendlo_shared.security import (
+    create_access_token,
+    create_refresh_token,
+    decode_token,
+    hash_password,
+    verify_password,
+)
+from sendlo_shared.security.jwt import TokenType
+from sendlo_shared.validators import normalize_email, normalize_phone, validate_password_strength
+
+logger = get_logger("auth-service.auth")
+
+# Generic message for every credential failure — never reveal *why* a login
+# failed (unknown identifier vs wrong password) to avoid account enumeration.
+INVALID_CREDENTIALS_MESSAGE = "Invalid credentials"
+BRUTE_FORCE_WINDOW = timedelta(minutes=15)
+BRUTE_FORCE_MAX_FAILURES = 10
+
+_PENDING_CHANGE_TTL_SECONDS = 600
+
+
+def _resolve_channel(identifier: str) -> Channel:
+    return "email" if "@" in identifier else "phone"
+
+
+def _normalize_identifier(channel: Channel, identifier: str) -> str:
+    return normalize_email(identifier) if channel == "email" else normalize_phone(identifier)
+
+
+def _login_method_for_channel(channel: Channel) -> str:
+    return "EMAIL_PASSWORD" if channel == "email" else "PHONE_PASSWORD"
+
+
+def _parse_device(user_agent: str | None) -> tuple[str | None, str | None]:
+    """Best-effort browser/OS extraction from a raw User-Agent string."""
+    if not user_agent:
+        return None, None
+    parsed = parse_user_agent(user_agent)
+    return parsed.browser.family or None, parsed.os.family or None
+
+
+class AuthService:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        user_repo: UserRepository,
+        session_repo: SessionRepository,
+        login_attempt_repo: LoginAttemptRepository,
+        otp_service: OtpService,
+        registration_sessions: RegistrationSessionStore,
+        email_sender: EmailSender,
+        google_oauth_client: GoogleOAuthClient,
+        redis_client: RedisClient,
+        event_publisher: EventPublisher | None = None,
+    ) -> None:
+        self._settings = settings
+        self._users = user_repo
+        self._sessions = session_repo
+        self._login_attempts = login_attempt_repo
+        self._otp = otp_service
+        self._registrations = registration_sessions
+        self._email_sender = email_sender
+        self._google = google_oauth_client
+        self._redis = redis_client
+        self._events = event_publisher
+
+    async def _publish(self, event) -> None:
+        if self._events is not None:
+            await self._events.publish(event)
+
+    async def _notify_best_effort(self, *, to: str | None, message: str) -> None:
+        """Security-notice emails must never fail the security action they're
+        reporting on — logged, never raised, per the approved plan.
+        """
+        if not to:
+            return
+        try:
+            await self._email_sender.send_security_notice(to=to, message=message)
+        except Exception:  # noqa: BLE001 - deliberately swallow: best-effort notification only
+            logger.warning("auth.security_notice_failed", extra={"to": to})
+
+    async def _publish_capability_changed(self, user: User) -> None:
+        """Milestone 10: the only way `capability:{user_id}` in Redis ever
+        gets (re)populated — never written directly, so automation-service's
+        `capability_cache_consumer` (or any future consumer) can rebuild it
+        by replaying this event, without auth-service needing to know
+        anything about Redis cache-key conventions belonging to other
+        services.
+        """
+        await self._publish(
+            CapabilityChangedEvent(
+                user_id=str(user.id),
+                email_verified=user.email_verified_at is not None,
+                phone_verified=user.phone_verified_at is not None,
+                has_credential=user.password_hash is not None or user.google_id is not None,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Registration (OTP-first, dual-identifier)
+    # ------------------------------------------------------------------
+    async def register_start(
+        self, *, name: str, email: str | None = None, phone: str | None = None, ip_address: str | None = None
+    ) -> str:
+        if (email is None) == (phone is None):
+            raise ValidationException("Provide exactly one of email or phone to start registration")
+
+        channel: Channel = "email" if email is not None else "phone"
+        identifier = _normalize_identifier(channel, email if email is not None else phone)
+
+        existing = (
+            await self._users.get_by_email(identifier)
+            if channel == "email"
+            else await self._users.get_by_phone(identifier)
+        )
+        if existing is not None:
+            raise ConflictException(f"An account with this {channel} already exists")
+
+        registration_id = await self._registrations.create(
+            name=name,
+            primary_channel=channel,
+            email=identifier if channel == "email" else None,
+            phone=identifier if channel == "phone" else None,
+        )
+        await self._otp.request(channel=channel, identifier=identifier, ip_address=ip_address)
+        return registration_id
+
+    async def register_resend_otp(
+        self, *, registration_id: str, channel: Channel, ip_address: str | None = None
+    ) -> None:
+        session = await self._registrations.get(registration_id)
+        identifier = session.get(channel)
+        if identifier is None:
+            raise ValidationException(f"No {channel} on this registration yet")
+        await self._otp.request(channel=channel, identifier=identifier, ip_address=ip_address)
+
+    async def register_verify_otp(self, *, registration_id: str, channel: Channel, code: str) -> str:
+        """Returns the next step: "add_missing_identifier" or "set_password"."""
+        session = await self._registrations.get(registration_id)
+        identifier = session.get(channel)
+        if identifier is None:
+            raise ValidationException(f"No {channel} on this registration yet")
+
+        await self._otp.verify(channel=channel, identifier=identifier, code=code)
+        session = await self._registrations.update(registration_id, **{f"{channel}_verified": True})
+
+        if session["email"] and session["phone"] and session["email_verified"] and session["phone_verified"]:
+            return "set_password"
+        return "add_missing_identifier"
+
+    async def register_add_identifier(
+        self,
+        *,
+        registration_id: str,
+        email: str | None = None,
+        phone: str | None = None,
+        ip_address: str | None = None,
+    ) -> None:
+        if (email is None) == (phone is None):
+            raise ValidationException("Provide exactly one of email or phone")
+
+        session = await self._registrations.get(registration_id)
+        channel: Channel = "email" if email is not None else "phone"
+        if session.get(channel) is not None:
+            raise ConflictException(f"This registration already has a {channel}")
+
+        identifier = _normalize_identifier(channel, email if email is not None else phone)
+        existing = (
+            await self._users.get_by_email(identifier)
+            if channel == "email"
+            else await self._users.get_by_phone(identifier)
+        )
+        if existing is not None:
+            raise ConflictException(f"An account with this {channel} already exists")
+
+        await self._registrations.update(registration_id, **{channel: identifier, f"{channel}_verified": False})
+        await self._otp.request(channel=channel, identifier=identifier, ip_address=ip_address)
+
+    async def register_set_password(
+        self,
+        *,
+        registration_id: str,
+        password: str,
+        ip_address: str | None = None,
+        device_id: str | None = None,
+        device_name: str | None = None,
+        user_agent: str | None = None,
+    ) -> TokenResponse:
+        session = await self._registrations.get(registration_id)
+        if not (session.get("email") and session.get("phone")):
+            raise ValidationException("Both an email and a phone number are required before setting a password")
+        if not (session.get("email_verified") and session.get("phone_verified")):
+            raise ValidationException("Both identifiers must be verified before setting a password")
+
+        validate_password_strength(password)
+
+        user = await self._users.create_verified_user(
+            name=session["name"],
+            email=session["email"],
+            phone=session["phone"],
+            password_hash=hash_password(password),
+            email_verified=True,
+        )
+        await self._registrations.delete(registration_id)
+        await self._publish(UserRegisteredEvent(user_id=str(user.id), email=user.email, phone=user.phone))
+        await self._publish_capability_changed(user)
+        logger.info("user.registered", extra={"user_id": str(user.id)})
+
+        login_method = _login_method_for_channel(session.get("primary_channel", "email"))
+        new_session = await self._issue_new_session(
+            user=user,
+            login_method=login_method,
+            ip_address=ip_address,
+            device_id=device_id,
+            device_name=device_name,
+            user_agent=user_agent,
+        )
+        await self._publish(
+            UserLoggedInEvent(
+                user_id=str(user.id),
+                session_id=new_session.session_id,
+                ip_address=ip_address,
+                auth_method=login_method,
+            )
+        )
+        return new_session.tokens
+
+    # ------------------------------------------------------------------
+    # Login
+    # ------------------------------------------------------------------
+    async def login(
+        self,
+        *,
+        identifier: str,
+        password: str,
+        ip_address: str | None = None,
+        device_id: str | None = None,
+        device_name: str | None = None,
+        user_agent: str | None = None,
+    ) -> TokenResponse:
+        channel = _resolve_channel(identifier)
+        normalized = _normalize_identifier(channel, identifier)
+
+        recent_failures = await self._login_attempts.count_recent_failures(
+            identifier=normalized, window=BRUTE_FORCE_WINDOW
+        )
+        if recent_failures >= BRUTE_FORCE_MAX_FAILURES:
+            raise RateLimitException("Too many failed login attempts. Try again later.")
+
+        user = (
+            await self._users.get_by_email(normalized)
+            if channel == "email"
+            else await self._users.get_by_phone(normalized)
+        )
+        if user is None:
+            await self._login_attempts.record(
+                identifier=normalized, identifier_type=channel, success=False,
+                ip_address=ip_address, reason="user_not_found",
+            )
+            raise UnauthorizedException(INVALID_CREDENTIALS_MESSAGE)
+
+        if not user.is_active:
+            await self._record_failed_login(user, normalized, channel, ip_address, "inactive")
+            raise UnauthorizedException(INVALID_CREDENTIALS_MESSAGE)
+
+        if user.password_hash is None or not verify_password(password, user.password_hash):
+            await self._record_failed_login(user, normalized, channel, ip_address, "invalid_password")
+            raise UnauthorizedException(INVALID_CREDENTIALS_MESSAGE)
+
+        await self._login_attempts.record(
+            identifier=normalized, identifier_type=channel, success=True, ip_address=ip_address
+        )
+        await self._publish_capability_changed(user)
+
+        login_method = _login_method_for_channel(channel)
+        new_session = await self._issue_new_session(
+            user=user, login_method=login_method, ip_address=ip_address,
+            device_id=device_id, device_name=device_name, user_agent=user_agent,
+        )
+        await self._publish(
+            UserLoggedInEvent(
+                user_id=str(user.id), session_id=new_session.session_id,
+                ip_address=ip_address, auth_method=login_method,
+            )
+        )
+        logger.info("user.logged_in", extra={"user_id": str(user.id)})
+        return new_session.tokens
+
+    async def _record_failed_login(
+        self, user: User, normalized: str, channel: str, ip_address: str | None, reason: str
+    ) -> None:
+        await self._login_attempts.record(
+            identifier=normalized, identifier_type=channel, success=False, ip_address=ip_address, reason=reason
+        )
+        await self._publish(AuthSecurityEvent(user_id=str(user.id), action="LOGIN_FAILED", ip_address=ip_address))
+
+    # ------------------------------------------------------------------
+    # Google Sign-In
+    # ------------------------------------------------------------------
+    async def login_with_google(
+        self,
+        *,
+        code: str,
+        redirect_uri: str | None = None,
+        ip_address: str | None = None,
+        device_id: str | None = None,
+        device_name: str | None = None,
+        user_agent: str | None = None,
+    ) -> TokenResponse:
+        profile = await self._google.exchange_code(code=code, redirect_uri=redirect_uri)
+
+        user = await self._users.get_by_google_id(profile.sub)
+        if user is None:
+            normalized_email = normalize_email(profile.email)
+            existing = await self._users.get_by_email(normalized_email)
+            if existing is not None:
+                if existing.email_verified_at is None:
+                    raise ConflictException(
+                        "An account with this email already exists but is not yet verified"
+                    )
+                await self._users.link_google_account(existing, google_id=profile.sub)
+                user = existing
+                await self._publish(AuthSecurityEvent(user_id=str(user.id), action="GOOGLE_LINKED"))
+                await self._notify_best_effort(
+                    to=user.email, message="Your Google account was linked to your Sendlo account."
+                )
+            else:
+                user = await self._users.create_verified_user(
+                    name=profile.name or normalized_email,
+                    email=normalized_email,
+                    phone=None,
+                    password_hash=None,
+                    google_id=profile.sub,
+                    email_verified=profile.email_verified,
+                )
+                await self._publish(
+                    UserRegisteredEvent(user_id=str(user.id), email=user.email, phone=user.phone)
+                )
+
+        await self._publish_capability_changed(user)
+        new_session = await self._issue_new_session(
+            user=user, login_method="GOOGLE", ip_address=ip_address,
+            device_id=device_id, device_name=device_name, user_agent=user_agent,
+        )
+        await self._publish(
+            UserLoggedInEvent(
+                user_id=str(user.id), session_id=new_session.session_id,
+                ip_address=ip_address, auth_method="GOOGLE",
+            )
+        )
+        return new_session.tokens
+
+    async def unlink_google(self, *, user_id: uuid.UUID) -> None:
+        user = await self.get_current_user(user_id=user_id)
+        if user.password_hash is None:
+            raise ValidationException("Set a password before unlinking your Google account")
+        if user.email_verified_at is None and user.phone_verified_at is None:
+            raise ValidationException("Add a verified recovery identifier before unlinking your Google account")
+
+        await self._users.unlink_google_account(user)
+        await self._publish(AuthSecurityEvent(user_id=str(user.id), action="GOOGLE_UNLINKED"))
+        await self._publish_capability_changed(user)
+        await self._notify_best_effort(
+            to=user.email, message="Your Google account was unlinked from your Sendlo account."
+        )
+
+    # ------------------------------------------------------------------
+    # Password reset / change
+    # ------------------------------------------------------------------
+    async def forgot_password(self, *, identifier: str, ip_address: str | None = None) -> None:
+        channel = _resolve_channel(identifier)
+        normalized = _normalize_identifier(channel, identifier)
+        user = (
+            await self._users.get_by_email(normalized)
+            if channel == "email"
+            else await self._users.get_by_phone(normalized)
+        )
+        if user is None:
+            return  # no enumeration: silently no-op for unknown identifiers
+        await self._otp.request(channel=channel, identifier=normalized, ip_address=ip_address)
+
+    async def reset_password(self, *, identifier: str, code: str, new_password: str) -> None:
+        channel = _resolve_channel(identifier)
+        normalized = _normalize_identifier(channel, identifier)
+        user = (
+            await self._users.get_by_email(normalized)
+            if channel == "email"
+            else await self._users.get_by_phone(normalized)
+        )
+        if user is None:
+            raise UnauthorizedException("Code expired or not found")
+
+        await self._otp.verify(channel=channel, identifier=normalized, code=code)
+        validate_password_strength(new_password)
+        await self._users.set_password(user, password_hash=hash_password(new_password))
+        await self._sessions.revoke_all_for_user(user.id)
+        await self._publish(AuthSecurityEvent(user_id=str(user.id), action="SESSIONS_REVOKED"))
+        await self._publish_capability_changed(user)
+        await self._notify_best_effort(
+            to=user.email, message="Your password was reset and all devices were logged out."
+        )
+
+    async def change_password(
+        self, *, user_id: uuid.UUID, current_password: str, new_password: str, current_session_id: uuid.UUID
+    ) -> None:
+        user = await self.get_current_user(user_id=user_id)
+        if user.password_hash is None or not verify_password(current_password, user.password_hash):
+            raise UnauthorizedException("Current password is incorrect")
+
+        validate_password_strength(new_password)
+        await self._users.set_password(user, password_hash=hash_password(new_password))
+        await self._sessions.revoke_all_for_user_except(user.id, keep_session_id=current_session_id)
+        await self._publish(AuthSecurityEvent(user_id=str(user.id), action="PASSWORD_CHANGED"))
+        await self._publish_capability_changed(user)
+        await self._notify_best_effort(
+            to=user.email, message="Your password was changed. Other devices were logged out."
+        )
+
+    # ------------------------------------------------------------------
+    # Email / phone change (authenticated, OTP-gated)
+    # ------------------------------------------------------------------
+    def _pending_change_key(self, user_id: uuid.UUID, channel: Channel) -> str:
+        return f"otp:pending_change:{user_id}:{channel}"
+
+    async def change_email_start(
+        self, *, user_id: uuid.UUID, new_email: str, ip_address: str | None = None
+    ) -> None:
+        normalized = normalize_email(new_email)
+        if await self._users.get_by_email(normalized) is not None:
+            raise ConflictException("An account with this email already exists")
+        await self._redis.set_json(
+            self._pending_change_key(user_id, "email"), normalized, ttl_seconds=_PENDING_CHANGE_TTL_SECONDS
+        )
+        await self._otp.request(channel="email", identifier=normalized, ip_address=ip_address)
+
+    async def change_email_verify(self, *, user_id: uuid.UUID, code: str) -> None:
+        key = self._pending_change_key(user_id, "email")
+        pending_email = await self._redis.get_json(key)
+        if pending_email is None:
+            raise ValidationException("No pending email change found")
+
+        await self._otp.verify(channel="email", identifier=pending_email, code=code)
+        user = await self.get_current_user(user_id=user_id)
+        old_email = user.email
+        await self._users.update_email(user, new_email=pending_email)
+        await self._redis.delete(key)
+        await self._publish(AuthSecurityEvent(user_id=str(user.id), action="EMAIL_CHANGED"))
+        await self._publish_capability_changed(user)
+        await self._notify_best_effort(
+            to=old_email, message=f"Your account email was changed to {pending_email}."
+        )
+
+    async def change_phone_start(
+        self, *, user_id: uuid.UUID, new_phone: str, ip_address: str | None = None
+    ) -> None:
+        normalized = normalize_phone(new_phone)
+        if await self._users.get_by_phone(normalized) is not None:
+            raise ConflictException("An account with this phone number already exists")
+        await self._redis.set_json(
+            self._pending_change_key(user_id, "phone"), normalized, ttl_seconds=_PENDING_CHANGE_TTL_SECONDS
+        )
+        await self._otp.request(channel="phone", identifier=normalized, ip_address=ip_address)
+
+    async def change_phone_verify(self, *, user_id: uuid.UUID, code: str) -> None:
+        key = self._pending_change_key(user_id, "phone")
+        pending_phone = await self._redis.get_json(key)
+        if pending_phone is None:
+            raise ValidationException("No pending phone change found")
+
+        await self._otp.verify(channel="phone", identifier=pending_phone, code=code)
+        user = await self.get_current_user(user_id=user_id)
+        await self._users.update_phone(user, new_phone=pending_phone)
+        await self._redis.delete(key)
+        await self._publish(AuthSecurityEvent(user_id=str(user.id), action="PHONE_CHANGED"))
+        await self._publish_capability_changed(user)
+        await self._notify_best_effort(
+            to=user.email, message=f"Your account phone number was changed to {pending_phone}."
+        )
+
+    # ------------------------------------------------------------------
+    # Sessions / login history
+    # ------------------------------------------------------------------
+    async def list_sessions(self, *, user_id: uuid.UUID) -> list:
+        return await self._sessions.list_active_for_user(user_id)
+
+    async def revoke_all_sessions(self, *, user_id: uuid.UUID) -> None:
+        await self._sessions.revoke_all_for_user(user_id)
+        await self._publish(AuthSecurityEvent(user_id=str(user_id), action="SESSIONS_REVOKED"))
+        user = await self.get_current_user(user_id=user_id)
+        await self._notify_best_effort(to=user.email, message="All devices were logged out of your account.")
+
+    async def login_history(self, *, user_id: uuid.UUID) -> list[dict]:
+        sessions = await self._sessions.list_recent_for_user(user_id)
+        return [
+            {
+                "browser": session.browser,
+                "os": session.os,
+                "login_method": session.login_method,
+                "created_at": session.created_at,
+                "last_seen_at": session.last_seen_at,
+                "active": session.revoked_at is None,
+            }
+            for session in sessions
+        ]
+
+    # ------------------------------------------------------------------
+    # Refresh / logout / profile (unchanged from Milestone 2/3)
+    # ------------------------------------------------------------------
+    async def refresh(self, *, raw_refresh_token: str, ip_address: str | None = None) -> TokenResponse:
+        try:
+            payload = decode_token(
+                raw_refresh_token,
+                secret_key=self._settings.jwt_secret_key,
+                algorithm=self._settings.jwt_algorithm,
+                issuer=self._settings.jwt_issuer,
+                audience=self._settings.jwt_audience,
+            )
+        except pyjwt.PyJWTError as exc:
+            raise UnauthorizedException("Invalid or expired refresh token") from exc
+
+        if payload.type != TokenType.REFRESH or payload.sid is None:
+            raise UnauthorizedException("Invalid refresh token")
+
+        session_record = await self._sessions.get_by_id(uuid.UUID(payload.sid))
+        if session_record is None or session_record.revoked_at is not None:
+            raise UnauthorizedException("Session has been revoked")
+
+        presented_hash = hash_refresh_token(raw_refresh_token)
+        if presented_hash != session_record.refresh_token_hash:
+            # This exact token was already rotated out (or never valid) —
+            # either a bug or a stolen/replayed token. Revoke the whole
+            # session defensively rather than silently rejecting.
+            await self._sessions.revoke(session_record)
+            logger.warning(
+                "auth.refresh_token_reuse_detected", extra={"session_id": payload.sid}
+            )
+            raise UnauthorizedException("Refresh token reuse detected; session revoked")
+
+        if session_record.expires_at < datetime.now(timezone.utc):
+            raise UnauthorizedException("Refresh token has expired")
+
+        user = await self._users.get_by_id(session_record.user_id)
+        if user is None or not user.is_active:
+            raise UnauthorizedException("Account is no longer active")
+
+        new_refresh_token = create_refresh_token(
+            subject=str(user.id),
+            secret_key=self._settings.jwt_secret_key,
+            algorithm=self._settings.jwt_algorithm,
+            expires_days=self._settings.refresh_token_expire_days,
+            session_id=str(session_record.id),
+            issuer=self._settings.jwt_issuer,
+            audience=self._settings.jwt_audience,
+        )
+        new_expires_at = datetime.now(timezone.utc) + timedelta(
+            days=self._settings.refresh_token_expire_days
+        )
+        await self._sessions.rotate(
+            session_record,
+            new_refresh_token_hash=hash_refresh_token(new_refresh_token),
+            new_expires_at=new_expires_at,
+            ip_address=ip_address,
+        )
+
+        new_access_token = create_access_token(
+            subject=str(user.id),
+            secret_key=self._settings.jwt_secret_key,
+            algorithm=self._settings.jwt_algorithm,
+            expires_minutes=self._settings.access_token_expire_minutes,
+            session_id=str(session_record.id),
+            issuer=self._settings.jwt_issuer,
+            audience=self._settings.jwt_audience,
+        )
+
+        return TokenResponse(
+            access_token=new_access_token,
+            refresh_token=new_refresh_token,
+            expires_in=self._settings.access_token_expire_minutes * 60,
+        )
+
+    async def logout(self, *, session_id: uuid.UUID) -> None:
+        """Idempotent: revoking an already-revoked or unknown session is not an error."""
+        session_record = await self._sessions.get_by_id(session_id)
+        if session_record is not None and session_record.revoked_at is None:
+            await self._sessions.revoke(session_record)
+
+    async def get_current_user(self, *, user_id: uuid.UUID) -> User:
+        user = await self._users.get_by_id(user_id)
+        if user is None:
+            raise UnauthorizedException("Account no longer exists")
+        return user
+
+    async def _issue_new_session(
+        self,
+        *,
+        user: User,
+        login_method: str,
+        ip_address: str | None,
+        device_id: str | None,
+        device_name: str | None,
+        user_agent: str | None,
+    ) -> "_NewSession":
+        session_id = uuid.uuid4()
+        browser, os_family = _parse_device(user_agent)
+
+        refresh_token = create_refresh_token(
+            subject=str(user.id),
+            secret_key=self._settings.jwt_secret_key,
+            algorithm=self._settings.jwt_algorithm,
+            expires_days=self._settings.refresh_token_expire_days,
+            session_id=str(session_id),
+            issuer=self._settings.jwt_issuer,
+            audience=self._settings.jwt_audience,
+        )
+        expires_at = datetime.now(timezone.utc) + timedelta(
+            days=self._settings.refresh_token_expire_days
+        )
+        await self._sessions.create(
+            session_id=session_id,
+            user_id=user.id,
+            refresh_token_hash=hash_refresh_token(refresh_token),
+            expires_at=expires_at,
+            login_method=login_method,
+            device_id=device_id,
+            device_name=device_name,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            browser=browser,
+            os=os_family,
+        )
+
+        access_token = create_access_token(
+            subject=str(user.id),
+            secret_key=self._settings.jwt_secret_key,
+            algorithm=self._settings.jwt_algorithm,
+            expires_minutes=self._settings.access_token_expire_minutes,
+            session_id=str(session_id),
+            issuer=self._settings.jwt_issuer,
+            audience=self._settings.jwt_audience,
+        )
+
+        tokens = TokenResponse(
+            access_token=access_token,
+            refresh_token=refresh_token,
+            expires_in=self._settings.access_token_expire_minutes * 60,
+        )
+        return _NewSession(tokens=tokens, session_id=str(session_id))
+
+
+class _NewSession:
+    """Internal carrier so callers can publish `UserLoggedInEvent` with the
+    new session id without parsing it back out of a JWT.
+    """
+
+    def __init__(self, *, tokens: TokenResponse, session_id: str) -> None:
+        self.tokens = tokens
+        self.session_id = session_id

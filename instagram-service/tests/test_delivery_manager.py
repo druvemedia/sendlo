@@ -1,0 +1,202 @@
+"""Tests for `DeliveryManager` orchestration: eligibility -> account lookup ->
+rate limit -> send -> record outcome -> publish `DMSentEvent`. Uses the real,
+migrated Postgres schema (via `db_session`) and `FakeInstagramGraphClient` (no
+real Meta credentials in this environment) plus an in-file stub rate limiter
+for deterministic control over the one branch real Redis makes awkward to
+force from a unit test.
+"""
+
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app.core.config import Settings
+from app.models.enums import DeliveryStatus
+from app.repositories.instagram_account_repository import InstagramAccountRepository
+from app.repositories.message_delivery_repository import MessageDeliveryRepository
+from app.services.delivery_manager import DeliveryManager
+from app.services.eligibility_checker import EligibilityChecker
+from sendlo_shared.exceptions import ExternalServiceException
+
+from tests.fake_event_publisher import FakeEventPublisher
+from tests.fake_graph_client import FakeInstagramGraphClient
+
+
+class StubRateLimiter:
+    def __init__(self, *, limited: bool = False) -> None:
+        self.limited = limited
+        self.calls: list[dict] = []
+
+    async def is_rate_limited(self, *, instagram_account_id, user_id) -> bool:
+        self.calls.append({"instagram_account_id": instagram_account_id, "user_id": user_id})
+        return self.limited
+
+
+def _settings(**overrides) -> Settings:
+    defaults = dict(DELIVERY_MAX_ATTEMPTS=3)
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+async def _make_account(db_session, *, connected: bool = True):
+    repo = InstagramAccountRepository(db_session)
+    account = await repo.upsert_by_instagram_user_id(
+        user_id=uuid.uuid4(),
+        instagram_user_id=f"ig-{uuid.uuid4().hex[:8]}",
+        facebook_page_id=f"page-{uuid.uuid4().hex[:8]}",
+        access_token="fake-page-token",
+    )
+    if not connected:
+        await repo.disconnect(account)
+    return account
+
+
+async def _make_delivery(db_session, *, instagram_account_id, user_id, comment_created_at=None):
+    repo = MessageDeliveryRepository(db_session)
+    return await repo.create_if_not_duplicate(
+        event_id=f"evt-{uuid.uuid4().hex[:12]}",
+        automation_id=uuid.uuid4(),
+        user_id=user_id,
+        instagram_account_id=instagram_account_id,
+        recipient_id="fan-1",
+        matched_keyword="guide",
+        message="Here's your guide!",
+        comment_created_at=comment_created_at or datetime.now(timezone.utc),
+    )
+
+
+def _manager(db_session, *, graph_client, rate_limiter, settings=None) -> DeliveryManager:
+    return DeliveryManager(
+        settings=settings or _settings(),
+        delivery_repo=MessageDeliveryRepository(db_session),
+        account_repo=InstagramAccountRepository(db_session),
+        eligibility_checker=EligibilityChecker(messaging_window_hours=24),
+        rate_limiter=rate_limiter,
+        graph_client=graph_client,
+        event_publisher=FakeEventPublisher(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_eligible_healthy_account_sends_and_marks_sent(db_session):
+    account = await _make_account(db_session)
+    delivery = await _make_delivery(db_session, instagram_account_id=account.id, user_id=account.user_id)
+    graph_client = FakeInstagramGraphClient()
+    publisher = FakeEventPublisher()
+    manager = DeliveryManager(
+        settings=_settings(),
+        delivery_repo=MessageDeliveryRepository(db_session),
+        account_repo=InstagramAccountRepository(db_session),
+        eligibility_checker=EligibilityChecker(messaging_window_hours=24),
+        rate_limiter=StubRateLimiter(limited=False),
+        graph_client=graph_client,
+        event_publisher=publisher,
+    )
+
+    await manager.attempt_delivery(delivery)
+
+    assert delivery.status == DeliveryStatus.SENT
+    assert delivery.meta_message_id == "fake-meta-message-id"
+    assert len(graph_client.sent_dms) == 1
+    assert graph_client.sent_dms[0]["recipient_id"] == "fan-1"
+    assert len(publisher.published) == 1
+    assert publisher.published[0].success is True
+    assert publisher.published[0].delivery_id == str(delivery.id)
+
+
+@pytest.mark.asyncio
+async def test_ineligible_comment_marks_failed_without_sending(db_session):
+    account = await _make_account(db_session)
+    old_comment = datetime.now(timezone.utc) - timedelta(hours=48)
+    delivery = await _make_delivery(
+        db_session, instagram_account_id=account.id, user_id=account.user_id, comment_created_at=old_comment
+    )
+    graph_client = FakeInstagramGraphClient()
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False))
+
+    await manager.attempt_delivery(delivery)
+
+    assert delivery.status == DeliveryStatus.FAILED
+    assert graph_client.sent_dms == []
+
+
+@pytest.mark.asyncio
+async def test_missing_account_marks_failed_without_sending(db_session):
+    delivery = await _make_delivery(db_session, instagram_account_id=uuid.uuid4(), user_id=uuid.uuid4())
+    graph_client = FakeInstagramGraphClient()
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False))
+
+    await manager.attempt_delivery(delivery)
+
+    assert delivery.status == DeliveryStatus.FAILED
+    assert graph_client.sent_dms == []
+
+
+@pytest.mark.asyncio
+async def test_disconnected_account_marks_failed_without_sending(db_session):
+    account = await _make_account(db_session, connected=False)
+    delivery = await _make_delivery(db_session, instagram_account_id=account.id, user_id=account.user_id)
+    graph_client = FakeInstagramGraphClient()
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False))
+
+    await manager.attempt_delivery(delivery)
+
+    assert delivery.status == DeliveryStatus.FAILED
+    assert graph_client.sent_dms == []
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_schedules_retry_without_sending(db_session):
+    account = await _make_account(db_session)
+    delivery = await _make_delivery(db_session, instagram_account_id=account.id, user_id=account.user_id)
+    graph_client = FakeInstagramGraphClient()
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=True))
+
+    await manager.attempt_delivery(delivery)
+
+    assert delivery.status == DeliveryStatus.PENDING
+    assert delivery.attempts == 1
+    assert delivery.next_retry_at is not None
+    assert graph_client.sent_dms == []
+
+
+@pytest.mark.asyncio
+async def test_send_failure_schedules_retry(db_session):
+    account = await _make_account(db_session)
+    delivery = await _make_delivery(db_session, instagram_account_id=account.id, user_id=account.user_id)
+    graph_client = FakeInstagramGraphClient()
+    graph_client.raise_on_send = ExternalServiceException("Meta API 500")
+    manager = _manager(
+        db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False), settings=_settings(DELIVERY_MAX_ATTEMPTS=8)
+    )
+
+    await manager.attempt_delivery(delivery)
+
+    assert delivery.status == DeliveryStatus.PENDING
+    assert delivery.attempts == 1
+    assert delivery.last_error == "Meta API 500"
+
+
+@pytest.mark.asyncio
+async def test_send_failure_at_max_attempts_gives_up(db_session):
+    account = await _make_account(db_session)
+    delivery = await _make_delivery(db_session, instagram_account_id=account.id, user_id=account.user_id)
+    delivery.attempts = 2  # one more failure hits DELIVERY_MAX_ATTEMPTS=3
+    graph_client = FakeInstagramGraphClient()
+    graph_client.raise_on_send = ExternalServiceException("Meta API 500")
+    publisher = FakeEventPublisher()
+    manager = DeliveryManager(
+        settings=_settings(DELIVERY_MAX_ATTEMPTS=3),
+        delivery_repo=MessageDeliveryRepository(db_session),
+        account_repo=InstagramAccountRepository(db_session),
+        eligibility_checker=EligibilityChecker(messaging_window_hours=24),
+        rate_limiter=StubRateLimiter(limited=False),
+        graph_client=graph_client,
+        event_publisher=publisher,
+    )
+
+    await manager.attempt_delivery(delivery)
+
+    assert delivery.status == DeliveryStatus.FAILED
+    assert publisher.published[0].success is False

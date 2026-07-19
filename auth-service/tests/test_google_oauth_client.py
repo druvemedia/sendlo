@@ -1,0 +1,175 @@
+"""Tests for `GoogleOAuthClient` — no live Google app/credentials in this
+environment, so the token-exchange HTTP call is `respx`-mocked (same
+pattern as `InstagramGraphClient`'s Meta calls) and the JWKS *fetch* is
+stubbed with a locally generated RSA keypair, while the actual
+signature/audience/issuer/expiration verification in `_verify_id_token`
+runs for real against a token we sign ourselves with that keypair's
+private half.
+"""
+
+import time
+
+import httpx
+import jwt as pyjwt
+import pytest
+import respx
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from app.core.config import Settings
+from app.services.google_oauth_client import GoogleOAuthClient
+from sendlo_shared.exceptions import ExternalServiceException, UnauthorizedException
+
+_PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_PUBLIC_KEY = _PRIVATE_KEY.public_key()
+
+_CLIENT_ID = "test-google-client-id"
+_TOKEN_URL = "https://oauth2.googleapis.com/token"
+
+
+class _StubSigningKey:
+    def __init__(self, key):
+        self.key = key
+
+
+class _StubJwksClient:
+    """Stands in for `jwt.PyJWKClient` — skips the real JWKS HTTP fetch
+    (which uses `urllib`, not `httpx`, so `respx` can't intercept it) while
+    the caller's `jwt.decode(...)` still does real signature verification
+    against this key.
+    """
+
+    def get_signing_key_from_jwt(self, token: str) -> _StubSigningKey:
+        return _StubSigningKey(_PUBLIC_KEY)
+
+
+def _make_client() -> GoogleOAuthClient:
+    settings = Settings(
+        GOOGLE_CLIENT_ID=_CLIENT_ID,
+        GOOGLE_CLIENT_SECRET="test-secret",
+        GOOGLE_REDIRECT_URI="http://localhost:8000/callback",
+    )
+    return GoogleOAuthClient(settings, jwks_client=_StubJwksClient())
+
+
+def _sign_id_token(**overrides) -> str:
+    now = int(time.time())
+    claims = {
+        "iss": "https://accounts.google.com",
+        "aud": _CLIENT_ID,
+        "sub": "google-user-123",
+        "email": "creator@example.com",
+        "email_verified": True,
+        "name": "Ada Creator",
+        "iat": now,
+        "exp": now + 3600,
+    }
+    claims.update(overrides)
+    return pyjwt.encode(claims, _PRIVATE_KEY, algorithm="RS256")
+
+
+def _mock_token_endpoint(id_token: str) -> None:
+    respx.post(_TOKEN_URL).mock(
+        return_value=httpx.Response(200, json={"id_token": id_token, "access_token": "ignored"})
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_exchange_code_returns_profile_for_valid_token():
+    _mock_token_endpoint(_sign_id_token())
+    client = _make_client()
+
+    profile = await client.exchange_code(code="auth-code-123")
+
+    assert profile.sub == "google-user-123"
+    assert profile.email == "creator@example.com"
+    assert profile.email_verified is True
+    assert profile.name == "Ada Creator"
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_exchange_code_passes_through_unverified_email_claim():
+    """Google's own `email_verified: false` must not be upgraded to true —
+    some Workspace/G Suite accounts genuinely have this.
+    """
+    _mock_token_endpoint(_sign_id_token(email_verified=False))
+    client = _make_client()
+
+    profile = await client.exchange_code(code="auth-code-123")
+
+    assert profile.email_verified is False
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_wrong_audience_is_rejected():
+    _mock_token_endpoint(_sign_id_token(aud="some-other-client-id"))
+    client = _make_client()
+
+    with pytest.raises(UnauthorizedException):
+        await client.exchange_code(code="auth-code-123")
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_wrong_issuer_is_rejected():
+    _mock_token_endpoint(_sign_id_token(iss="https://not-google.example.com"))
+    client = _make_client()
+
+    with pytest.raises(UnauthorizedException):
+        await client.exchange_code(code="auth-code-123")
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_alternate_valid_issuer_form_is_accepted():
+    """Google documents both "https://accounts.google.com" and
+    "accounts.google.com" as valid issuer values.
+    """
+    _mock_token_endpoint(_sign_id_token(iss="accounts.google.com"))
+    client = _make_client()
+
+    profile = await client.exchange_code(code="auth-code-123")
+    assert profile.sub == "google-user-123"
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_expired_token_is_rejected():
+    now = int(time.time())
+    _mock_token_endpoint(_sign_id_token(iat=now - 7200, exp=now - 3600))
+    client = _make_client()
+
+    with pytest.raises(UnauthorizedException):
+        await client.exchange_code(code="auth-code-123")
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_token_endpoint_error_raises_external_service_exception():
+    respx.post(_TOKEN_URL).mock(
+        return_value=httpx.Response(400, json={"error": "invalid_grant"})
+    )
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException):
+        await client.exchange_code(code="bad-code")
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_missing_id_token_in_response_raises_external_service_exception():
+    respx.post(_TOKEN_URL).mock(return_value=httpx.Response(200, json={"access_token": "no-id-token-here"}))
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException):
+        await client.exchange_code(code="auth-code-123")
+    await client.close()

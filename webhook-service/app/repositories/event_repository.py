@@ -1,0 +1,115 @@
+"""Persistence for `Event`. No RabbitMQ publishing, no signature verification —
+those are service-layer concerns (Milestone 5). This layer only inserts the
+outbox row and lets the (Milestone 6) outbox worker query/update it.
+"""
+
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.enums import ProcessingStatus
+from app.models.event import Event
+
+
+class EventRepository:
+    """CRUD access to the `webhook.events` table."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def create_if_not_duplicate(
+        self,
+        *,
+        meta_field: str,
+        payload: dict,
+        payload_fingerprint: str,
+        event_version: int = 1,
+        facebook_page_id: str | None = None,
+        comment_id: str | None = None,
+        media_id: str | None = None,
+        commenter_instagram_id: str | None = None,
+        comment_text: str | None = None,
+    ) -> Event | None:
+        """Insert a PENDING outbox row, or return `None` if it's a duplicate.
+
+        A single webhook POST can carry several comments; if one of them
+        collides with an existing `payload_fingerprint`/`comment_id`, only
+        that insert must fail — not the whole batch. `begin_nested()` opens
+        a SAVEPOINT so an `IntegrityError` here rolls back just this insert,
+        leaving any events already flushed earlier in the same request
+        (and the request's own transaction) intact.
+        """
+        try:
+            async with self._session.begin_nested():
+                event = Event(
+                    meta_field=meta_field,
+                    payload=payload,
+                    payload_fingerprint=payload_fingerprint,
+                    event_version=event_version,
+                    facebook_page_id=facebook_page_id,
+                    comment_id=comment_id,
+                    media_id=media_id,
+                    commenter_instagram_id=commenter_instagram_id,
+                    comment_text=comment_text,
+                )
+                self._session.add(event)
+                await self._session.flush()
+        except IntegrityError:
+            return None
+        return event
+
+    async def get_by_comment_id(self, comment_id: str) -> Event | None:
+        """Used for idempotency: has this comment's webhook already been recorded?"""
+        stmt = select(Event).where(Event.comment_id == comment_id)
+        return await self._session.scalar(stmt)
+
+    async def get_by_payload_fingerprint(self, payload_fingerprint: str) -> Event | None:
+        """Used for idempotency on event types without a natural id like `comment_id`."""
+        stmt = select(Event).where(Event.payload_fingerprint == payload_fingerprint)
+        return await self._session.scalar(stmt)
+
+    async def list_pending(self, *, limit: int = 100) -> list[Event]:
+        """All PENDING rows regardless of retry timing — used by tests/inspection."""
+        stmt = (
+            select(Event)
+            .where(Event.processing_status == ProcessingStatus.PENDING)
+            .order_by(Event.created_at)
+            .limit(limit)
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def list_due(self, *, limit: int = 100) -> list[Event]:
+        """The outbox worker's polling query: PENDING rows whose retry backoff has elapsed."""
+        now = datetime.now(timezone.utc)
+        stmt = (
+            select(Event)
+            .where(
+                Event.processing_status == ProcessingStatus.PENDING,
+                (Event.next_retry_at.is_(None)) | (Event.next_retry_at <= now),
+            )
+            .order_by(Event.created_at)
+            .limit(limit)
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def mark_published(self, event: Event) -> None:
+        event.processing_status = ProcessingStatus.PUBLISHED
+        event.processed_at = datetime.now(timezone.utc)
+        await self._session.flush()
+
+    async def mark_failed(self, event: Event, *, error: str | None = None) -> None:
+        """Permanently gives up on `event` (max retry attempts exhausted)."""
+        event.processing_status = ProcessingStatus.FAILED
+        event.publish_attempts += 1
+        event.last_error = error
+        await self._session.flush()
+
+    async def schedule_retry(self, event: Event, *, error: str, next_retry_at: datetime) -> None:
+        """Records a failed attempt but leaves `event` PENDING for a later retry."""
+        event.publish_attempts += 1
+        event.last_error = error
+        event.next_retry_at = next_retry_at
+        await self._session.flush()

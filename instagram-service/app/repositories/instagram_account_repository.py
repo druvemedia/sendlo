@@ -1,0 +1,90 @@
+"""Persistence for `InstagramAccount`. No Graph API calls, no OAuth flow logic —
+those are service-layer concerns (see Milestone 4).
+"""
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.instagram_account import InstagramAccount
+
+
+class InstagramAccountRepository:
+    """CRUD access to the `instagram.instagram_accounts` table."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def upsert_by_instagram_user_id(
+        self,
+        *,
+        user_id: uuid.UUID,
+        instagram_user_id: str,
+        facebook_page_id: str,
+        access_token: str,
+        business_account_id: str | None = None,
+        token_expires_at: datetime | None = None,
+        username: str | None = None,
+        account_type: str | None = None,
+    ) -> InstagramAccount:
+        """Create or refresh the row for `instagram_user_id` (idempotent OAuth connect/reconnect)."""
+        account = await self.get_by_instagram_user_id(instagram_user_id)
+        if account is None:
+            account = InstagramAccount(user_id=user_id, instagram_user_id=instagram_user_id)
+            self._session.add(account)
+
+        account.user_id = user_id
+        account.facebook_page_id = facebook_page_id
+        account.access_token = access_token
+        account.business_account_id = business_account_id
+        account.token_expires_at = token_expires_at
+        account.username = username
+        account.account_type = account_type
+        account.connected = True
+
+        await self._session.flush()
+        return account
+
+    async def get_by_id(self, account_id: uuid.UUID) -> InstagramAccount | None:
+        return await self._session.get(InstagramAccount, account_id)
+
+    async def get_by_instagram_user_id(self, instagram_user_id: str) -> InstagramAccount | None:
+        stmt = select(InstagramAccount).where(
+            InstagramAccount.instagram_user_id == instagram_user_id
+        )
+        return await self._session.scalar(stmt)
+
+    async def get_by_facebook_page_id(self, facebook_page_id: str) -> InstagramAccount | None:
+        """Used by webhook/automation flows to resolve an inbound Meta event to a Sendlo account."""
+        stmt = select(InstagramAccount).where(
+            InstagramAccount.facebook_page_id == facebook_page_id,
+            InstagramAccount.connected.is_(True),
+        )
+        return await self._session.scalar(stmt)
+
+    async def list_for_user(self, user_id: uuid.UUID) -> list[InstagramAccount]:
+        stmt = select(InstagramAccount).where(InstagramAccount.user_id == user_id)
+        return list(await self._session.scalars(stmt))
+
+    async def get_connected_for_user(self, user_id: uuid.UUID) -> InstagramAccount | None:
+        """Unlike `list_for_user` (returns both connected and disconnected
+        rows), this is "the account satisfying Milestone 10's capability
+        gate for this user," if any.
+        """
+        stmt = select(InstagramAccount).where(
+            InstagramAccount.user_id == user_id, InstagramAccount.connected.is_(True)
+        )
+        return await self._session.scalar(stmt)
+
+    async def list_all(self) -> list[InstagramAccount]:
+        """Used by `rebuild_instagram_status` (Milestone 10) to replay
+        `InstagramStatusChangedEvent` for every account — not a request-path query.
+        """
+        stmt = select(InstagramAccount)
+        return list(await self._session.scalars(stmt))
+
+    async def disconnect(self, account: InstagramAccount) -> None:
+        account.connected = False
+        await self._session.flush()

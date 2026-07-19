@@ -1,0 +1,191 @@
+"""End-to-end tests for the outbox worker, against real Postgres, real
+Redis (account cache), and real RabbitMQ (actual publish, actually consumed
+back to verify the message content) — not mocked.
+
+Deliberately does NOT use the `db_session` rollback fixture other tests use:
+the worker opens its own DB session from the shared `database` singleton
+(a separate connection), so test data must be genuinely committed to be
+visible to it — a savepoint-only "commit" on a borrowed connection would be
+invisible outside that connection, and the worker would see zero rows.
+Unique fingerprints/comment_ids per test (same pattern as the webhook API
+tests) make real commits safe to leave behind.
+"""
+
+import asyncio
+import uuid
+
+import pytest
+import pytest_asyncio
+
+from app.core.config import get_settings
+from app.db.session import database
+from app.models.enums import ProcessingStatus
+from app.repositories.event_repository import EventRepository
+from app.workers import outbox_worker
+from sendlo_shared.cache import InstagramAccountCacheEntry, instagram_account_cache_key
+from sendlo_shared.event_bus import CommentReceivedEvent, EventConsumer
+from sendlo_shared.rabbitmq import RabbitMQClient
+from sendlo_shared.redis import RedisClient
+
+RABBITMQ_URL = "amqp://sendlo:sendlo@localhost:5672/"
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _clean_events_table():
+    """The worker processes *all* due PENDING rows table-wide, not just the
+    ones a given test created — real commits left by earlier runs of this
+    file (or an interrupted run) would otherwise leak into another test's
+    `processed_count` assertions. Truncate before every test for a clean slate.
+    """
+    from sqlalchemy import text
+
+    async with database.session_scope() as session:
+        await session.execute(text("DELETE FROM webhook.events"))
+    yield
+    # `database`'s async engine is also a module-level singleton pooling
+    # connections bound to whichever event loop first used them — same
+    # cross-test-loop issue as the Redis/RabbitMQ singletons below.
+    # Disposing forces the next test's first use to open a fresh connection
+    # in *its* loop instead of reusing one from this test's (about to be
+    # closed) loop.
+    await database.dispose()
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _fresh_worker_connections():
+    """`outbox_worker.redis_client`/`outbox_worker.rabbitmq_client` are
+    module-level singletons (matching production, where the worker process
+    owns one long-lived connection each). pytest-asyncio gives each test
+    function its own event loop by default, and a connection's socket is
+    bound to the loop that created it — reusing the same singleton
+    connection across two different tests' loops fails with "Event loop is
+    closed". Rebinding the module attribute to a fresh client per test (and
+    tearing it down after) keeps every test's connections in its own loop.
+    """
+    outbox_worker.redis_client = RedisClient(get_settings().redis_url)
+    await outbox_worker.rabbitmq_client.connect()
+    yield
+    await outbox_worker.rabbitmq_client.close()
+    await outbox_worker.redis_client.close()
+
+
+async def _seed_cache(facebook_page_id: str, *, user_id: str, instagram_account_id: str) -> None:
+    entry = InstagramAccountCacheEntry(
+        user_id=user_id, instagram_account_id=instagram_account_id, connected=True
+    )
+    await outbox_worker.redis_client.set_json(
+        instagram_account_cache_key(facebook_page_id), entry.model_dump()
+    )
+
+
+async def _create_committed_event(**kwargs) -> str:
+    """Returns the comment_id (used to re-fetch the row's latest state after the worker runs)."""
+    async with database.session_scope() as session:
+        repo = EventRepository(session)
+        event = await repo.create_if_not_duplicate(**kwargs)
+        assert event is not None
+        return event.comment_id
+
+
+async def _fetch_by_comment_id(comment_id: str):
+    async with database.session_scope() as session:
+        repo = EventRepository(session)
+        return await repo.get_by_comment_id(comment_id)
+
+
+@pytest.mark.asyncio
+async def test_resolved_event_is_published_and_marked_published():
+    page_id = f"page-{uuid.uuid4().hex[:8]}"
+    instagram_account_id = str(uuid.uuid4())
+    await _seed_cache(page_id, user_id=str(uuid.uuid4()), instagram_account_id=instagram_account_id)
+
+    comment_id = f"comment-{uuid.uuid4().hex[:8]}"
+    await _create_committed_event(
+        meta_field="comments",
+        payload={"raw": "payload"},
+        payload_fingerprint=uuid.uuid4().hex + uuid.uuid4().hex,
+        facebook_page_id=page_id,
+        comment_id=comment_id,
+        media_id="media-1",
+        commenter_instagram_id="commenter-1",
+        comment_text="link",
+    )
+
+    # Bind a real queue to observe what actually gets published.
+    rabbitmq_client = RabbitMQClient(RABBITMQ_URL)
+    await rabbitmq_client.connect()
+    consumer = EventConsumer(rabbitmq_client)
+    received: list[CommentReceivedEvent] = []
+
+    async def handler(received_event):
+        received.append(received_event)
+
+    queue_name = f"test-outbox-observer-{uuid.uuid4().hex[:8]}"
+    await consumer.consume(queue_name=queue_name, routing_keys=["comment.received"], handler=handler)
+
+    processed_count = await outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    assert processed_count == 1
+    assert len(received) == 1
+    assert received[0].instagram_account_id == instagram_account_id
+    assert received[0].comment_id == comment_id
+
+    event = await _fetch_by_comment_id(comment_id)
+    assert event.processing_status == ProcessingStatus.PUBLISHED
+    assert event.processed_at is not None
+
+    await rabbitmq_client.close()
+
+
+@pytest.mark.asyncio
+async def test_unresolvable_page_id_is_retried_with_backoff():
+    comment_id = f"comment-{uuid.uuid4().hex[:8]}"
+    await _create_committed_event(
+        meta_field="comments",
+        payload={},
+        payload_fingerprint=uuid.uuid4().hex + uuid.uuid4().hex,
+        facebook_page_id=f"unregistered-page-{uuid.uuid4().hex[:8]}",
+        comment_id=comment_id,
+    )
+
+    processed_count = await outbox_worker.run_once(settings=get_settings())
+    assert processed_count >= 1
+
+    event = await _fetch_by_comment_id(comment_id)
+    assert event.processing_status == ProcessingStatus.PENDING  # not FAILED yet
+    assert event.publish_attempts == 1
+    assert event.next_retry_at is not None
+    assert event.last_error is not None
+
+    # Not due again immediately — backoff must have pushed next_retry_at into the future.
+    async with database.session_scope() as session:
+        still_due = await EventRepository(session).list_due(limit=1000)
+    assert event.id not in {e.id for e in still_due}
+
+
+@pytest.mark.asyncio
+async def test_exhausted_retries_marks_event_failed():
+    settings = get_settings().model_copy(update={"outbox_max_publish_attempts": 2})
+    comment_id = f"comment-{uuid.uuid4().hex[:8]}"
+    await _create_committed_event(
+        meta_field="comments",
+        payload={},
+        payload_fingerprint=uuid.uuid4().hex + uuid.uuid4().hex,
+        facebook_page_id=f"unregistered-page-{uuid.uuid4().hex[:8]}",
+        comment_id=comment_id,
+    )
+
+    await outbox_worker.run_once(settings=settings)
+    event = await _fetch_by_comment_id(comment_id)
+    assert event.processing_status == ProcessingStatus.PENDING
+
+    # Force it due again without waiting for real backoff time to pass.
+    async with database.session_scope() as session:
+        event_in_session = await EventRepository(session).get_by_comment_id(comment_id)
+        event_in_session.next_retry_at = None
+
+    await outbox_worker.run_once(settings=settings)
+    event = await _fetch_by_comment_id(comment_id)
+    assert event.processing_status == ProcessingStatus.FAILED
+    assert event.publish_attempts == 2

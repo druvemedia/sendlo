@@ -1,0 +1,302 @@
+# Event Flow & Sequence Diagrams
+
+## 16. Event Flow
+
+All events below travel over RabbitMQ (`sendlo.events` topic exchange), typed per
+`sendlo_shared/event_bus/events.py`. **None of these are pushed to the frontend** — they are purely
+backend-to-backend. They're documented here so you understand what causes the state changes your
+polling (`GET /instagram/status`, `GET /automation`) will observe, and to be explicit about which
+events are defined but currently unconsumed (a common source of "why didn't X update automatically"
+confusion).
+
+| Event | Published by | Consumed by | Frontend-observable effect |
+|---|---|---|---|
+| `user.registered` | auth-service, on `register/set-password` and new-Google-account | *nothing yet* | None directly — reserved for a future onboarding-email/analytics consumer |
+| `user.logged_in` | auth-service, every successful login (password or Google) | *nothing yet* | None directly — reserved for future analytics |
+| `auth.security_event` | auth-service, on password/email/phone change, Google link/unlink, mass session revoke, failed login | *nothing yet* | None directly — a best-effort **email** is sent by auth-service itself alongside most of these (not via this event); the event itself has no consumer, see [§00](00-overview.md#36-services-requested-in-the-original-brief-that-do-not-exist-in-this-backend) re: no notification service |
+| `capability.changed` | auth-service, whenever email/phone verification or credential state changes | automation-service's `capability_cache_consumer` (writes Redis) | Makes `/automation/*`'s capability gate reflect the change — practically instantly, since the consumer just writes a Redis key |
+| `instagram_status.changed` | instagram-service, on connect/disconnect | automation-service's `capability_cache_consumer` (writes Redis) | Same as above, for the Instagram-connected capability check |
+| `instagram_account.connected` | instagram-service, once OAuth completes | *nothing yet* | None directly — reserved for future use |
+| `comment.received` | webhook-service's `outbox_worker` (not the webhook route itself) | automation-service's `comment_consumer` | Eventually causes an `Automation`'s implicit "last triggered" behavior (not exposed via any field today — see [Data Models](03-data-models-and-types.md#automation), there's no `last_triggered_at` on `AutomationResponse`) |
+| `automation.matched` | automation-service's `comment_consumer`, unless `dry_run=true` | instagram-service's `automation_matched_consumer` | Eventually results in a DM being sent — not observable by the frontend today (no delivery-log endpoint, see [Data Models § MessageDelivery](03-data-models-and-types.md#messagedelivery--internal-only-no-api-exposure)) |
+| `dm.sent` | instagram-service's `DeliveryManager`, after a Meta send attempt (success or permanent failure) | *nothing yet* | None directly — reserved for future use (e.g. a delivery-log/analytics consumer) |
+| `link.clicked` | *nothing publishes this today* | *nothing consumes this* | Fully reserved for a future click-tracking feature; the type exists, nothing produces or reads it |
+
+**Key takeaway for frontend engineers**: several events exist purely as forward-compatible contracts
+with **zero consumers today**. Do not assume a security email, a notification, or an analytics event
+firing just because the event type is defined in the shared library — check the table above (or the
+worker source) for whether anything actually reacts to it before promising that behavior in product
+copy or support documentation.
+
+## 17. Complete Sequence Diagrams
+
+### 17.1 Login (password)
+
+```mermaid
+sequenceDiagram
+    participant FE as Frontend
+    participant Auth as auth-service
+    participant DB as Postgres (auth schema)
+    participant Redis
+    participant MQ as RabbitMQ
+
+    FE->>Auth: POST /login {identifier, password, device_id, device_name}
+    Auth->>DB: count recent failed attempts for identifier (15 min window)
+    alt >= 10 failures
+        Auth-->>FE: 429 Too many failed login attempts
+    else
+        Auth->>DB: lookup user by email/phone
+        alt not found, inactive, or wrong password
+            Auth->>DB: record failed login_attempt
+            Auth-->>FE: 401 Invalid credentials
+        else valid
+            Auth->>DB: record successful login_attempt
+            Auth->>MQ: publish CapabilityChangedEvent
+            Auth->>DB: create sessions row (refresh_token_hash, device metadata)
+            Auth->>MQ: publish UserLoggedInEvent
+            Auth-->>FE: 200 {access_token, refresh_token, expires_in}
+        end
+    end
+```
+
+### 17.2 Registration (OTP-first, dual-identifier) — condensed
+
+```mermaid
+sequenceDiagram
+    participant FE as Frontend
+    participant Auth as auth-service
+    participant Redis
+    participant Ext as SMTP / MSG91
+
+    FE->>Auth: POST /register/start {name, email XOR phone}
+    Auth->>Redis: store registration session (signed id)
+    Auth->>Ext: send OTP
+    Auth-->>FE: 201 {registration_id, next_step: verify_otp}
+
+    FE->>Auth: POST /register/verify-otp {registration_id, channel, code}
+    Auth->>Redis: verify code hash, mark channel verified
+    Auth-->>FE: 200 {next_step}
+
+    opt second identifier still missing
+        FE->>Auth: POST /register/add-identifier {registration_id, the other of email/phone}
+        Auth->>Ext: send OTP to new identifier
+        FE->>Auth: POST /register/verify-otp {...}
+        Auth-->>FE: 200 {next_step: set_password}
+    end
+
+    FE->>Auth: POST /register/set-password {registration_id, password}
+    Auth->>Auth: create auth.users row
+    Auth->>Redis: delete registration session
+    Note over Auth: publishes UserRegisteredEvent, CapabilityChangedEvent,<br/>then immediately logs in (creates sessions row, publishes UserLoggedInEvent)
+    Auth-->>FE: 201 {access_token, refresh_token, expires_in}
+```
+
+### 17.3 OTP verification detail (shared by registration, password reset, email/phone change)
+
+```mermaid
+sequenceDiagram
+    participant FE as Frontend
+    participant Auth as auth-service
+    participant Redis
+
+    FE->>Auth: POST .../verify(-otp) {..., code}
+    Auth->>Redis: GET otp:{channel}:{identifier}
+    alt key missing (expired or never requested)
+        Auth-->>FE: 401 Code expired or not found
+    else attempts >= OTP_MAX_ATTEMPTS
+        Auth->>Redis: DELETE otp key
+        Auth-->>FE: 429 Too many incorrect attempts; request a new code
+    else hash mismatch
+        Auth->>Redis: increment attempts, re-store with same TTL
+        Auth-->>FE: 401 Incorrect code
+    else match
+        Auth->>Redis: DELETE otp key
+        Auth-->>FE: 200 (caller-specific success payload)
+    end
+```
+
+### 17.4 Google Sign-In
+
+```mermaid
+sequenceDiagram
+    participant FE as Frontend
+    participant Google
+    participant Auth as auth-service
+    participant DB as Postgres (auth schema)
+
+    FE->>Google: redirect user, obtain authorization code
+    FE->>Auth: POST /google/callback {code, redirect_uri}
+    Auth->>Google: exchange code for id_token (server-side, with client_secret)
+    Google-->>Auth: id_token
+    Auth->>Google: fetch JWKS, verify signature/aud/iss
+    Auth->>DB: lookup user by google `sub`
+    alt found
+        Auth->>Auth: login directly
+    else email matches an existing verified account
+        Auth->>DB: link google_id to that account
+        Note over Auth: publishes AuthSecurityEvent(GOOGLE_LINKED), sends best-effort email
+    else email matches an existing UNVERIFIED account
+        Auth-->>FE: 409 Conflict — account exists but not verified
+    else no match at all
+        Auth->>DB: create new verified (per Google's email_verified claim) user, no phone/password
+        Note over Auth: publishes UserRegisteredEvent
+    end
+    Auth->>DB: create sessions row (login_method=GOOGLE)
+    Note over Auth: publishes CapabilityChangedEvent, UserLoggedInEvent
+    Auth-->>FE: 200 {access_token, refresh_token, expires_in}
+```
+
+### 17.5 Refresh token rotation & reuse detection
+
+```mermaid
+sequenceDiagram
+    participant FE as Frontend
+    participant Auth as auth-service
+    participant DB as Postgres (auth schema)
+
+    FE->>Auth: POST /refresh {refresh_token}
+    Auth->>Auth: decode JWT (type must be "refresh", must carry sid)
+    Auth->>DB: load sessions row by id (sid)
+    alt session revoked or missing
+        Auth-->>FE: 401 Session has been revoked
+    else presented token hash != stored hash
+        Auth->>DB: revoke session immediately
+        Auth-->>FE: 401 Refresh token reuse detected; session revoked
+    else token expired (server-side expires_at)
+        Auth-->>FE: 401 Refresh token has expired
+    else valid
+        Auth->>DB: rotate refresh_token_hash + expires_at in place (same session id)
+        Auth-->>FE: 200 {access_token, refresh_token, expires_in}
+    end
+```
+
+### 17.6 Instagram OAuth connect
+
+```mermaid
+sequenceDiagram
+    participant FE as Frontend
+    participant IG as instagram-service
+    participant Meta
+    participant DB as Postgres (instagram schema)
+    participant Redis
+    participant MQ as RabbitMQ
+
+    FE->>IG: POST /oauth/connect (authenticated)
+    IG->>DB: create oauth_states row (CSRF state, TTL 10 min)
+    IG-->>FE: 200 {authorization_url}
+    FE->>Meta: full-page redirect to authorization_url
+
+    Meta-->>FE: redirect back to META_REDIRECT_URI?code=...&state=...
+    FE->>IG: GET /oauth/callback?code=...&state=...
+    IG->>DB: validate + burn oauth_states row
+    IG->>Meta: exchange code -> short-lived token -> long-lived token
+    IG->>Meta: GET /me/accounts (Facebook Pages)
+    loop each page until one has an IG business account
+        IG->>Meta: get instagram_business_account for page
+    end
+    IG->>Meta: get username/account_type for the IG account
+    IG->>DB: upsert instagram_accounts row (access_token encrypted at rest)
+    IG->>Meta: subscribe page webhooks
+    IG->>Redis: cache facebook_page_id -> account mapping
+    Note over IG: publishes InstagramStatusChangedEvent, InstagramAccountConnectedEvent
+    IG-->>FE: 200 {InstagramAccountResponse} (always HTTP 200 — inspect data/message!)
+```
+
+### 17.7 Comment → automation match → DM send (fully asynchronous, backend-internal)
+
+```mermaid
+sequenceDiagram
+    participant Meta
+    participant WH as webhook-service
+    participant MQ as RabbitMQ
+    participant Auto as automation-service
+    participant IG as instagram-service
+    participant Redis
+
+    Meta->>WH: POST /webhook/meta {comment payload}
+    WH->>WH: verify X-Hub-Signature-256
+    WH->>WH: store webhook.events row (PENDING), Redis idempotency lock
+    WH-->>Meta: 200 ok (fast, no matching/sending happens inline)
+
+    Note over WH: outbox_worker polls PENDING rows
+    WH->>Redis: resolve facebook_page_id -> instagram_account_id (cache written by instagram-service)
+    WH->>MQ: publish CommentReceivedEvent
+    WH->>WH: mark event PUBLISHED
+
+    MQ->>Auto: comment_consumer receives CommentReceivedEvent
+    Auto->>Auto: find highest-priority matching enabled automation
+    alt no match
+        Auto->>Auto: log automation.no_match, stop
+    else matched but on cooldown / trigger-limit exceeded / disabled
+        Auto->>Auto: log suppressed outcome, stop (NOT an error, NOT dead-lettered)
+    else matched and eligible
+        Auto->>Auto: render {{placeholders}} in message_template
+        alt dry_run = true
+            Auto->>Auto: log automation.matched.dry_run — publishes NOTHING
+        else
+            Auto->>MQ: publish AutomationMatchedEvent
+        end
+        Auto->>Redis: start cooldown, increment trigger counter (only after successful publish/dry-run)
+    end
+
+    MQ->>IG: automation_matched_consumer receives AutomationMatchedEvent
+    IG->>IG: create message_deliveries row (PENDING), idempotent on event_id
+
+    Note over IG: dm_delivery_worker polls PENDING rows
+    IG->>IG: check Meta messaging-window eligibility (24h default)
+    IG->>Redis: check 3-tier rate limit (app / page / creator)
+    alt outside eligibility window, account disconnected, or max attempts exhausted
+        IG->>IG: mark FAILED
+        IG->>MQ: publish DMSentEvent(success=false)
+    else rate limited
+        IG->>IG: schedule retry with exponential backoff
+    else
+        IG->>Meta: send DM via Graph API
+        IG->>IG: mark SENT
+        IG->>MQ: publish DMSentEvent(success=true)
+    end
+```
+
+> There is **no synchronous `POST /send-dm` call** in this pipeline, despite what
+> `docs/architecture.md`'s original sketch describes — see
+> [§00 §3.2](00-overview.md#32-instagram-service) for that discrepancy. The frontend cannot trigger or
+> observe any single step of this pipeline directly except by polling `GET /automation` (to see if
+> `enabled`/`dry_run` changed) — there is no delivery-status endpoint today.
+
+### 17.8 Capability gate check (every `/automation/*` request)
+
+```mermaid
+sequenceDiagram
+    participant FE as Frontend
+    participant Auto as automation-service
+    participant Redis
+
+    FE->>Auto: any /automation/* request, Bearer token
+    Auto->>Auto: decode JWT -> user_id
+    Auto->>Redis: GET capability:{user_id}
+    alt missing (fail closed)
+        Auto-->>FE: 403 EMAIL_NOT_VERIFIED (treated as all-false)
+    else email_verified=false
+        Auto-->>FE: 403 EMAIL_NOT_VERIFIED
+    else phone_verified=false
+        Auto-->>FE: 403 PHONE_NOT_VERIFIED
+    else has_credential=false
+        Auto-->>FE: 403 PASSWORD_NOT_SET
+    else (REQUIRE_INSTAGRAM_CONNECTION=true) Redis GET instagram_status:{user_id} missing or connected=false
+        Auto-->>FE: 403 INSTAGRAM_NOT_CONNECTED
+    else token_expired=true
+        Auto-->>FE: 403 INSTAGRAM_RECONNECT_REQUIRED
+    else all pass
+        Auto->>Auto: proceed to route handler
+    end
+```
+
+### 17.9 Not applicable to this backend
+
+The following diagrams were requested in a generic product brief but have no corresponding
+implementation to diagram accurately — see the cited sections for what *does* exist instead:
+
+- **Media upload** — not implemented ([§8](05-errors-realtime-pagination-uploads.md#8-file-upload)).
+- **Payment** — not implemented ([§00 §3.6](00-overview.md#36-services-requested-in-the-original-brief-that-do-not-exist-in-this-backend)).
+- **Creator verification** (KYC/verified-badge) — not implemented; only email/phone OTP verification
+  exists, already diagrammed in §17.3.

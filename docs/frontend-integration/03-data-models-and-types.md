@@ -1,0 +1,370 @@
+# Data Models & TypeScript Interfaces
+
+This section documents every response shape actually returned by the API, plus the underlying
+database models where they clarify frontend-relevant behavior (e.g. what's nullable, what triggers a
+uniqueness conflict). Fields marked **internal only** are never serialized into an API response —
+they're documented so you understand *why* certain behaviors happen (e.g. why a duplicate keyword is
+rejected), not because your frontend will ever see them directly.
+
+## Shared envelope
+
+```ts
+interface APIResponse<T> {
+  success: boolean;
+  message: string;
+  data: T | null;
+  errors: Array<{ field?: string; message: string; code?: string; type?: string }>;
+  metadata: {
+    request_id: string | null;
+    page: number | null;
+    page_size: number | null;
+    total: number | null;
+  } | null;
+}
+```
+`errors[].field` appears for request-validation errors (422); `errors[].code` appears for
+`AppException`-raised errors (401/403/404/409/429/502) as a machine-readable code — see
+[Error Handling](05-errors-realtime-pagination-uploads.md#7-error-handling) for the full catalog.
+`metadata.page`/`page_size`/`total` are defined in the shape but **never populated by any endpoint
+today** (no pagination is implemented anywhere in this backend).
+
+---
+
+## auth-service models
+
+### User (`GET /me` → `UserResponse`)
+
+| Field | Type | Nullable | Editable via API | Notes |
+|---|---|---|---|---|
+| `id` | `string` (UUID) | no | no | Stable identity; this is the JWT `sub` claim |
+| `name` | `string` | no | **no** — there is no `PATCH /me` | Set once at registration; display-name editing is **not implemented in backend** |
+| `email` | `string` | no | indirectly, via `email/change/start`+`verify` | Always present — Google accounts get a verified email from Google; classic OTP accounts require it at registration |
+| `phone` | `string \| null` | **yes** | indirectly, via `phone/change/start`+`verify` | Null for a Google-only account that hasn't added a phone yet |
+| `is_active` | `boolean` | no | no (no self-service deactivation endpoint) | A `false` account cannot log in (`401 Invalid credentials`, same message as any other login failure) |
+| `email_verified` | `boolean` | no | no (derived from `email_verified_at is not null`) | Feeds the capability gate |
+| `phone_verified` | `boolean` | no | no (derived) | Feeds the capability gate; **false is normal** for a Google-only account |
+| `google_linked` | `boolean` | no | no (derived from `google_id is not null`) | Toggle `google/callback` (link) / `google/unlink` |
+| `created_at` | `string` (ISO 8601) | no | no | |
+
+```ts
+interface User {
+  id: string;
+  name: string;
+  email: string;
+  phone: string | null;
+  is_active: boolean;
+  email_verified: boolean;
+  phone_verified: boolean;
+  google_linked: boolean;
+  created_at: string;
+}
+```
+
+> **Internal-only fields you will never see in a response** (for context, not integration):
+> `password_hash`, `google_id`, `email_verified_at`/`phone_verified_at` (raw timestamps — the API
+> only exposes the derived booleans), `deleted_at` (soft-delete marker).
+
+### Session (`GET /sessions` → `SessionResponse[]`)
+
+```ts
+interface Session {
+  id: string;                  // UUID — auth.sessions.id, also the JWT's `sid` claim for that device
+  device_name: string | null;  // client-supplied at login, free-form
+  browser: string | null;      // server-parsed from User-Agent
+  os: string | null;           // server-parsed from User-Agent
+  login_method: "EMAIL_PASSWORD" | "PHONE_PASSWORD" | "GOOGLE";
+  created_at: string;
+  last_seen_at: string | null; // updated on every /refresh for this session
+  is_current: boolean;         // true iff this session's id === the calling request's own JWT sid
+}
+```
+
+### LoginHistoryEntry (`GET /login-history` → array, **different shape from `Session`**)
+
+```ts
+interface LoginHistoryEntry {
+  browser: string | null;
+  os: string | null;
+  login_method: string;
+  created_at: string;
+  last_seen_at: string | null;
+  active: boolean;              // revoked_at is null — NOT the same concept as is_current
+}
+// No `id`. No `is_current`. Do not reuse the Session interface for this endpoint.
+```
+
+### TokenResponse (login / register / refresh / google-callback)
+
+```ts
+interface TokenResponse {
+  access_token: string;
+  refresh_token: string;
+  token_type: "bearer";
+  expires_in: number;   // seconds
+}
+```
+
+### RegistrationStepResponse
+
+```ts
+interface RegistrationStep {
+  registration_id: string;   // opaque signed token — never parse, only store/replay
+  next_step: "verify_otp" | "add_missing_identifier" | "set_password";
+}
+```
+
+---
+
+## instagram-service models
+
+### InstagramAccount (`GET /accounts`, `GET /oauth/callback` success → `InstagramAccountResponse`)
+
+Backed by `instagram.instagram_accounts`.
+
+| Field | Type | Nullable | Notes |
+|---|---|---|---|
+| `id` | `string` (UUID) | no | Sendlo's own id — this is what you pass as `instagram_account_id` when creating an automation |
+| `instagram_user_id` | `string` | no | Meta's IG user id |
+| `facebook_page_id` | `string` | no | The connected Facebook Page's id — internal plumbing (webhook routing); rarely needed by UI |
+| `username` | `string \| null` | yes | May be null if Meta didn't return it |
+| `account_type` | `"BUSINESS" \| "MEDIA_CREATOR" \| "PERSONAL" \| null` | yes | Mirrors Meta's Graph API values verbatim |
+| `connected` | `boolean` | no | `false` after disconnect — the row is **never deleted**, only flagged |
+| `token_expires_at` | `string \| null` | yes | `null` if Meta didn't return an expiry (rare); a long-lived token is ~60 days |
+| `created_at` | `string` | no | |
+
+```ts
+interface InstagramAccount {
+  id: string;
+  instagram_user_id: string;
+  facebook_page_id: string;
+  username: string | null;
+  account_type: "BUSINESS" | "MEDIA_CREATOR" | "PERSONAL" | null;
+  connected: boolean;
+  token_expires_at: string | null;
+  created_at: string;
+}
+```
+
+> **Internal-only, never serialized**: `access_token` (Fernet-encrypted at rest — never leaves the
+> database, let alone the API), `business_account_id`, `last_refreshed_at`.
+
+### InstagramStatus (`GET /instagram/status`)
+
+```ts
+interface InstagramStatus {
+  connected: boolean;
+  username: string | null;
+  account_type: string | null;
+  token_valid: boolean;
+  webhook_subscribed: boolean;   // always mirrors `connected` today — not an independent signal
+}
+```
+
+### ConnectResponse (`POST /oauth/connect`)
+
+```ts
+interface ConnectResponse { authorization_url: string; }
+```
+
+### MessageDelivery — **internal only, no API exposure**
+
+Backed by `instagram.message_deliveries`. There is **no endpoint that returns this to the frontend** —
+no "delivery log" / "sent DMs" screen exists in the current API surface, even though the data (who got
+messaged, when, with what, and whether it succeeded) is fully tracked server-side. If your product
+needs a "DM delivery history" UI, **that endpoint does not exist yet** — this table is documented here
+only so you know the data already exists server-side, in case you're scoping a new endpoint to expose
+it:
+
+```ts
+// NOT an API response today — internal table shape, for context only
+interface MessageDeliveryRow {
+  id: string;
+  event_id: string;              // idempotency key
+  automation_id: string;
+  user_id: string;
+  instagram_account_id: string;
+  recipient_id: string;          // commenter's Instagram id
+  matched_keyword: string;
+  message: string;               // fully rendered (placeholders already substituted)
+  link: string | null;
+  comment_created_at: string;
+  status: "PENDING" | "SENT" | "FAILED";
+  attempts: number;
+  last_error: string | null;
+  next_retry_at: string | null;
+  sent_at: string | null;
+  meta_message_id: string | null; // Meta's own message id, once sent
+  created_at: string;
+  updated_at: string;
+}
+```
+
+---
+
+## automation-service models
+
+### Automation (`AutomationResponse` — every automation-service endpoint)
+
+Backed by `automation.automations`.
+
+| Field | Type | Nullable | Editable (PATCH) | Notes |
+|---|---|---|---|---|
+| `id` | `string` (UUID) | no | no | |
+| `user_id` | `string` (UUID) | no | no | Owner — used for the ownership check, not itself meaningful to render |
+| `instagram_account_id` | `string` (UUID) | no | **no** — not in `AutomationUpdateRequest` at all | Set only at creation; to "move" a rule to a different account, delete and recreate it |
+| `trigger_type` | `string` | no | no | Always `"COMMENT"` today — the only trigger type that exists |
+| `keyword` | `string` | no | yes | As entered (not lowercased in the response — see normalization note below) |
+| `match_type` | `"EXACT" \| "CONTAINS" \| "STARTS_WITH" \| "ENDS_WITH" \| "REGEX"` | no | yes | |
+| `message_template` | `string` | no | yes | Raw template, **not** rendered — placeholders like `{{username}}` are substituted only at send time |
+| `link` | `string \| null` | yes | yes (send `null` explicitly to clear) | |
+| `enabled` | `boolean` | no | yes | |
+| `priority` | `number` | no | yes | Higher runs first when multiple automations on the same account could match the same comment |
+| `cooldown_seconds` | `number` | no | yes | `0` = no cooldown; enforced per (automation, commenter) pair in Redis |
+| `max_triggers_per_user` | `number \| null` | yes | yes (send `null` explicitly to clear) | Lifetime cap per commenter, enforced in Redis with no TTL |
+| `dry_run` | `boolean` | no | yes | When true, a match is logged but **no DM is ever sent** — useful for testing a rule |
+| `version` | `number` | no | no (server-managed, optimistic locking) | Bumped on every successful update; a stale `version` on write causes `409 Conflict` |
+| `created_at` | `string` | no | no | |
+| `updated_at` | `string` | no | no | |
+
+```ts
+type MatchType = "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX";
+
+interface Automation {
+  id: string;
+  user_id: string;
+  instagram_account_id: string;
+  trigger_type: string;           // always "COMMENT" today
+  keyword: string;
+  match_type: MatchType;
+  message_template: string;
+  link: string | null;
+  enabled: boolean;
+  priority: number;
+  cooldown_seconds: number;
+  max_triggers_per_user: number | null;
+  dry_run: boolean;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface AutomationCreateInput {
+  instagram_account_id: string;
+  keyword: string;
+  match_type?: MatchType;               // default CONTAINS
+  message_template: string;
+  link?: string | null;
+  priority?: number;                    // default 0
+  cooldown_seconds?: number;            // default 0
+  max_triggers_per_user?: number | null;
+  dry_run?: boolean;                    // default false
+}
+
+// All optional — only send the fields that changed
+interface AutomationUpdateInput {
+  keyword?: string;
+  match_type?: MatchType;
+  message_template?: string;
+  link?: string | null;
+  priority?: number;
+  cooldown_seconds?: number;
+  max_triggers_per_user?: number | null;
+  dry_run?: boolean;
+  enabled?: boolean;
+}
+```
+
+#### Keyword normalization & the uniqueness constraint
+
+For every `match_type` except `REGEX`, the backend keeps a `normalized_keyword` internally (casefolded,
+Unicode-NFKD-normalized, control-characters stripped — so `"Link"`, `" link "`, and diacritic variants
+all collide) and enforces **one active automation per `(instagram_account_id, normalized_keyword)`
+pair** — a second automation on the same account with a colliding normalized keyword is rejected with
+`409 Conflict` at both create and update time. For `REGEX`, the raw pattern string (lowercased, not
+otherwise transformed — lowercasing a pattern like `[A-Z]` would silently change its meaning if it were
+normalized further, so it isn't) is what's compared for this same uniqueness check; it does not affect
+*matching* behavior, only prevents two identical-looking regex rules on one account.
+
+**Frontend implication**: don't pre-validate uniqueness client-side by comparing raw `keyword` strings
+against the list from `GET /automation` — two visually different strings (`"Link"` vs `"link"`) will
+still collide server-side. Just attempt the create/update and handle the `409`.
+
+#### REGEX safety
+
+A `REGEX` automation's `keyword` is validated for **compilability** at create/update time
+(`re.compile`) — an invalid pattern is rejected immediately with `422` (`InvalidRegex`). At actual
+match time, the comment-matching worker runs the regex in a **separate OS process** with a hard
+1.5-second wall-clock timeout, specifically to survive a catastrophic-backtracking pattern that somehow
+still compiled but pathologically matches against real input — a match that exceeds the timeout is
+treated as **no match** (fails closed), not an error. This is backend-internal defense; nothing for the
+frontend to build around beyond knowing that an extremely slow regex will simply never fire, silently.
+
+---
+
+## Domain events (RabbitMQ — not HTTP responses, but shape the data your polling/UI reflects)
+
+These are never sent to the frontend directly (no WebSocket/SSE relay exists — see
+[§9 Real-Time Features](05-errors-realtime-pagination-uploads.md#9-real-time-features)), but
+understanding their shape clarifies *why* polling `GET /instagram/status` or `GET /automation` a few
+seconds after an action shows updated state.
+
+```ts
+interface BaseEvent {
+  event_id: string;
+  event_name: string;
+  event_version: number;         // always 1 today
+  correlation_id: string | null;
+  occurred_at: string;
+}
+
+interface InstagramAccountConnectedEvent extends BaseEvent {
+  event_name: "instagram_account.connected";
+  user_id: string; instagram_account_id: string; instagram_user_id: string; username: string | null;
+}
+interface CommentReceivedEvent extends BaseEvent {
+  event_name: "comment.received";
+  instagram_account_id: string; media_id: string; comment_id: string;
+  commenter_instagram_id: string; comment_text: string; commenter_username: string | null;
+}
+interface AutomationMatchedEvent extends BaseEvent {
+  event_name: "automation.matched";
+  automation_id: string; user_id: string; instagram_account_id: string; comment_id: string;
+  recipient_id: string; matched_keyword: string; message: string; link: string | null;
+  dry_run: boolean; comment_created_at: string;
+}
+interface DMSentEvent extends BaseEvent {
+  event_name: "dm.sent";
+  automation_id: string; user_id: string; instagram_account_id: string; recipient_id: string;
+  delivery_id: string; meta_message_id: string | null; success: boolean; error_message: string | null;
+}
+interface LinkClickedEvent extends BaseEvent {
+  // Reserved for a future click-tracking feature. Defined but NEVER published by anything today.
+  event_name: "link.clicked";
+  automation_id: string; recipient_instagram_id: string; url: string;
+}
+interface UserRegisteredEvent extends BaseEvent {
+  event_name: "user.registered";
+  user_id: string; email: string; phone: string | null;
+}
+interface UserLoggedInEvent extends BaseEvent {
+  event_name: "user.logged_in";
+  user_id: string; session_id: string; ip_address: string | null; auth_method: string | null;
+}
+interface AuthSecurityEvent extends BaseEvent {
+  // Published on every security-relevant account change. Nothing consumes this yet (no
+  // notification/audit-dashboard service exists) — see Event Flow.
+  event_name: "auth.security_event";
+  user_id: string;
+  action: "PASSWORD_CHANGED" | "EMAIL_CHANGED" | "PHONE_CHANGED" | "GOOGLE_LINKED"
+        | "GOOGLE_UNLINKED" | "SESSIONS_REVOKED" | "LOGIN_FAILED";
+  ip_address: string | null;
+}
+interface CapabilityChangedEvent extends BaseEvent {
+  event_name: "capability.changed";
+  user_id: string; email_verified: boolean; phone_verified: boolean; has_credential: boolean;
+}
+interface InstagramStatusChangedEvent extends BaseEvent {
+  event_name: "instagram_status.changed";
+  user_id: string; connected: boolean; token_expired: boolean;
+}
+```

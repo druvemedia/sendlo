@@ -1,0 +1,183 @@
+"""Business logic for the Instagram OAuth connect flow. Routes call this;
+`InstagramGraphClient` supplies raw Meta API access, this class supplies the
+actual "what does connecting an account mean" rules (state validation,
+picking which Page/IG account to use, persistence, webhook subscription,
+eventing).
+"""
+
+import uuid
+from datetime import timedelta
+
+from app.core.config import Settings
+from app.models.instagram_account import InstagramAccount
+from app.repositories.instagram_account_repository import InstagramAccountRepository
+from app.repositories.oauth_state_repository import OAuthStateRepository
+from app.services.graph_client import InstagramGraphClient
+from sendlo_shared.cache import InstagramAccountCacheEntry, instagram_account_cache_key
+from sendlo_shared.event_bus import EventPublisher, InstagramAccountConnectedEvent, InstagramStatusChangedEvent
+from sendlo_shared.exceptions import NotFoundException, UnauthorizedException
+from sendlo_shared.logging import get_logger
+from sendlo_shared.redis import RedisClient
+from sendlo_shared.utils import utcnow
+
+logger = get_logger("instagram-service.oauth")
+
+# Not a TTL-bounded cache in the usual sense — entries are meant to live as
+# long as the account stays connected. The long TTL is a safety net (so a
+# missed disconnect-event eventually self-heals) rather than the primary
+# invalidation mechanism, which is the explicit write on connect/disconnect.
+ACCOUNT_CACHE_TTL_SECONDS = 30 * 24 * 60 * 60
+
+
+class NoInstagramAccountFoundError(Exception):
+    """Raised when none of the user's Facebook Pages have a connected Instagram business account."""
+
+
+class InstagramOAuthService:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        oauth_state_repo: OAuthStateRepository,
+        instagram_account_repo: InstagramAccountRepository,
+        graph_client: InstagramGraphClient,
+        redis_client: RedisClient | None = None,
+        event_publisher: EventPublisher | None = None,
+    ) -> None:
+        self._settings = settings
+        self._oauth_states = oauth_state_repo
+        self._accounts = instagram_account_repo
+        self._graph = graph_client
+        self._redis = redis_client
+        self._events = event_publisher
+
+    async def _publish(self, event) -> None:
+        if self._events is not None:
+            await self._events.publish(event)
+
+    async def _cache_account_mapping(self, account: InstagramAccount) -> None:
+        """Lets webhook-service's outbox worker (Milestone 6) resolve a raw
+        `facebook_page_id` to this account without a synchronous HTTP call
+        to instagram-service on the webhook hot path — see
+        `sendlo_shared.cache.instagram_account` for why.
+        """
+        if self._redis is None:
+            return
+        entry = InstagramAccountCacheEntry(
+            user_id=str(account.user_id),
+            instagram_account_id=str(account.id),
+            connected=account.connected,
+        )
+        await self._redis.set_json(
+            instagram_account_cache_key(account.facebook_page_id),
+            entry.model_dump(),
+            ttl_seconds=ACCOUNT_CACHE_TTL_SECONDS,
+        )
+
+    async def _publish_instagram_status_changed(self, account: InstagramAccount) -> None:
+        """Milestone 10: the only way `instagram_status:{user_id}` in Redis
+        ever gets (re)populated — instagram-service never writes that key
+        itself, so automation-service's `capability_cache_consumer` (or any
+        future consumer) can rebuild it by replaying this event without
+        instagram-service needing to know anything about another service's
+        Redis cache-key conventions.
+        """
+        token_expired = account.token_expires_at is not None and account.token_expires_at <= utcnow()
+        await self._publish(
+            InstagramStatusChangedEvent(
+                user_id=str(account.user_id),
+                connected=account.connected,
+                token_expired=token_expired,
+            )
+        )
+
+    async def create_connect_request(self, *, user_id: uuid.UUID) -> str:
+        """Start the OAuth flow: mint a CSRF state, return Meta's authorization URL."""
+        state_record = await self._oauth_states.create(
+            user_id=user_id, expires_in_minutes=self._settings.oauth_state_expire_minutes
+        )
+        return self._graph.build_authorization_url(state=state_record.state)
+
+    async def handle_callback(self, *, code: str, state: str) -> InstagramAccount:
+        """Complete the OAuth flow after Meta redirects back with `code`/`state`."""
+        state_record = await self._oauth_states.get_valid_by_state(state)
+        if state_record is None:
+            raise UnauthorizedException("Invalid, expired, or already-used OAuth state")
+        # Burn the state immediately — before any Graph API call — so a
+        # failed exchange can't be retried by replaying this callback URL.
+        await self._oauth_states.mark_used(state_record)
+
+        short_lived_token = await self._graph.exchange_code_for_short_lived_token(code=code)
+        long_lived_token, expires_in = await self._graph.exchange_for_long_lived_token(
+            short_lived_token=short_lived_token
+        )
+
+        pages = await self._graph.get_facebook_pages(user_access_token=long_lived_token)
+
+        for page in pages:
+            page_id = page["id"]
+            page_access_token = page["access_token"]
+            instagram_user_id = await self._graph.get_instagram_business_account_id(
+                page_id=page_id, page_access_token=page_access_token
+            )
+            if instagram_user_id is None:
+                continue
+
+            details = await self._graph.get_instagram_account_details(
+                instagram_user_id=instagram_user_id, page_access_token=page_access_token
+            )
+
+            token_expires_at = None
+            if expires_in is not None:
+                token_expires_at = utcnow() + timedelta(seconds=expires_in)
+
+            account = await self._accounts.upsert_by_instagram_user_id(
+                user_id=state_record.user_id,
+                instagram_user_id=instagram_user_id,
+                facebook_page_id=page_id,
+                access_token=page_access_token,
+                business_account_id=instagram_user_id,
+                token_expires_at=token_expires_at,
+                username=details.get("username"),
+                account_type=details.get("account_type"),
+            )
+            account.last_refreshed_at = utcnow()
+
+            await self._graph.subscribe_page_webhooks(
+                page_id=page_id, page_access_token=page_access_token
+            )
+            await self._cache_account_mapping(account)
+            await self._publish_instagram_status_changed(account)
+
+            await self._publish(
+                InstagramAccountConnectedEvent(
+                    user_id=str(state_record.user_id),
+                    instagram_account_id=str(account.id),
+                    instagram_user_id=instagram_user_id,
+                    username=account.username,
+                )
+            )
+            logger.info(
+                "instagram_account.connected",
+                extra={"user_id": str(state_record.user_id), "instagram_account_id": str(account.id)},
+            )
+            return account
+
+        raise NoInstagramAccountFoundError(
+            "None of this user's Facebook Pages have a connected Instagram professional account"
+        )
+
+    async def list_accounts(self, *, user_id: uuid.UUID) -> list[InstagramAccount]:
+        return await self._accounts.list_for_user(user_id)
+
+    async def disconnect(self, *, user_id: uuid.UUID, account_id: uuid.UUID) -> None:
+        account = await self._accounts.get_by_id(account_id)
+        if account is None or account.user_id != user_id:
+            raise NotFoundException("Instagram account not found")
+
+        await self._graph.unsubscribe_page_webhooks(
+            page_id=account.facebook_page_id, page_access_token=account.access_token
+        )
+        await self._accounts.disconnect(account)
+        await self._cache_account_mapping(account)
+        await self._publish_instagram_status_changed(account)

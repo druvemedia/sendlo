@@ -1,0 +1,92 @@
+"""Consumes `CapabilityChangedEvent` (auth-service) and
+`InstagramStatusChangedEvent` (instagram-service) and materializes them
+into Redis, which `CapabilityService`'s dependency (wired in `app/api/deps.py`)
+reads on every gated request.
+
+Both events represent *current state*, not deltas — a duplicate delivery or
+a manual replay (`rebuild_capability_cache`/`rebuild_instagram_status`,
+Milestone 10's operational recovery tools) is a safe, idempotent overwrite,
+not a correctness risk. This is what lets a full Redis data loss be
+repaired by simply re-running those two scripts, with no HTTP call between
+services and no service reaching into another's database.
+
+Runs as its own process (see `__main__` below / the
+`capability-cache-consumer` service in docker-compose), separate from the
+API process and the comment consumer — mirrors
+`app/workers/comment_consumer.py`'s exact shape.
+"""
+
+import asyncio
+
+from app.core.config import get_settings
+from app.core.rabbitmq import event_consumer, rabbitmq_client
+from app.core.redis import redis_client
+from sendlo_shared.cache import (
+    CapabilityCacheEntry,
+    InstagramStatusCacheEntry,
+    capability_cache_key,
+    instagram_status_cache_key,
+)
+from sendlo_shared.event_bus import BaseEvent, CapabilityChangedEvent, InstagramStatusChangedEvent
+from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.rabbitmq import dead_letter_queue_arguments, declare_dead_letter_queue
+
+logger = get_logger("automation-service.capability_cache_consumer")
+
+DEAD_LETTER_ROUTING_KEY = "capability.changed.dead"
+
+
+async def handle_capability_changed(event: BaseEvent) -> None:
+    assert isinstance(event, CapabilityChangedEvent)
+    await redis_client.set_json(
+        capability_cache_key(event.user_id),
+        CapabilityCacheEntry(
+            email_verified=event.email_verified,
+            phone_verified=event.phone_verified,
+            has_credential=event.has_credential,
+        ).model_dump(),
+    )
+    logger.info("capability_cache.updated", extra={"user_id": event.user_id})
+
+
+async def handle_instagram_status_changed(event: BaseEvent) -> None:
+    assert isinstance(event, InstagramStatusChangedEvent)
+    await redis_client.set_json(
+        instagram_status_cache_key(event.user_id),
+        InstagramStatusCacheEntry(connected=event.connected, token_expired=event.token_expired).model_dump(),
+    )
+    logger.info("instagram_status_cache.updated", extra={"user_id": event.user_id})
+
+
+async def _dispatch(event: BaseEvent) -> None:
+    if isinstance(event, CapabilityChangedEvent):
+        await handle_capability_changed(event)
+    elif isinstance(event, InstagramStatusChangedEvent):
+        await handle_instagram_status_changed(event)
+
+
+async def run_forever() -> None:
+    settings = get_settings()
+    configure_logging(f"{settings.service_name}.capability-cache-consumer", settings.log_level)
+
+    await rabbitmq_client.connect()
+    await declare_dead_letter_queue(
+        rabbitmq_client, queue_name=settings.capability_events_queue, routing_key=DEAD_LETTER_ROUTING_KEY
+    )
+
+    logger.info("capability_cache_consumer.started", extra={"queue": settings.capability_events_queue})
+    try:
+        await event_consumer.consume(
+            queue_name=settings.capability_events_queue,
+            routing_keys=["capability.changed", "instagram_status.changed"],
+            handler=_dispatch,
+            queue_arguments=dead_letter_queue_arguments(dead_letter_routing_key=DEAD_LETTER_ROUTING_KEY),
+        )
+        await asyncio.Event().wait()
+    finally:
+        await rabbitmq_client.close()
+        await redis_client.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(run_forever())

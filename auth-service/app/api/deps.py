@@ -1,0 +1,60 @@
+"""FastAPI dependency wiring for auth-service's routes.
+
+Routes depend on `get_auth_service`/`get_current_user_id`/`get_current_token`
+rather than constructing repositories or decoding JWTs themselves — keeps
+"no business logic in routes" enforceable at a glance.
+"""
+
+import uuid
+
+from fastapi import Depends
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
+from app.core.external_clients import email_sender, google_oauth_client, sms_sender
+from app.core.rabbitmq import event_publisher
+from app.core.redis import redis_client
+from app.db.session import get_db
+from app.repositories.login_attempt_repository import LoginAttemptRepository
+from app.repositories.session_repository import SessionRepository
+from app.repositories.user_repository import UserRepository
+from app.services.auth_service import AuthService
+from app.services.otp_service import OtpService
+from app.services.registration_session import RegistrationSessionStore
+from sendlo_shared.security import TokenPayload, build_current_token_dependency
+
+settings = get_settings()
+
+otp_service = OtpService(redis_client, settings, email_sender=email_sender, sms_sender=sms_sender)
+registration_sessions = RegistrationSessionStore(redis_client, settings)
+
+
+def get_auth_service(db: AsyncSession = Depends(get_db)) -> AuthService:
+    return AuthService(
+        settings=settings,
+        user_repo=UserRepository(db),
+        session_repo=SessionRepository(db),
+        login_attempt_repo=LoginAttemptRepository(db),
+        otp_service=otp_service,
+        registration_sessions=registration_sessions,
+        email_sender=email_sender,
+        google_oauth_client=google_oauth_client,
+        redis_client=redis_client,
+        event_publisher=event_publisher,
+    )
+
+
+get_current_token = build_current_token_dependency(
+    secret_key=settings.jwt_secret_key,
+    algorithm=settings.jwt_algorithm,
+    issuer=settings.jwt_issuer,
+    audience=settings.jwt_audience,
+)
+
+
+async def get_current_user_id(token: TokenPayload = Depends(get_current_token)) -> uuid.UUID:
+    return uuid.UUID(token.sub)
+
+
+async def get_current_session_id(token: TokenPayload = Depends(get_current_token)) -> uuid.UUID:
+    return uuid.UUID(token.sid)

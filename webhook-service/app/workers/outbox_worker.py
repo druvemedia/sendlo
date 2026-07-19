@@ -1,0 +1,154 @@
+"""The transactional outbox worker: the only thing that turns a stored
+`webhook.events` row into a published `CommentReceivedEvent`.
+
+Runs as its own process (see `__main__` below / the `outbox-worker` service
+in docker-compose), separate from the API process — a crash or slow poll
+loop here must never affect webhook ingestion, and vice versa.
+
+Flow per due row:
+  1. Resolve `facebook_page_id` -> Sendlo account via the Redis cache
+     instagram-service maintains (`sendlo_shared.cache.instagram_account`) —
+     no synchronous HTTP call to instagram-service.
+  2. If resolved, publish `CommentReceivedEvent`; mark PUBLISHED.
+  3. If unresolved or publish fails, apply exponential backoff
+     (`next_retry_at`) and record `last_error`; after
+     `outbox_max_publish_attempts` give up and mark FAILED.
+"""
+
+import asyncio
+from datetime import timedelta
+
+from app.core.config import Settings, get_settings
+from app.core.rabbitmq import event_publisher, rabbitmq_client
+from app.core.redis import redis_client
+from app.db.session import database
+from app.models.event import Event
+from app.repositories.event_repository import EventRepository
+from sendlo_shared.cache import InstagramAccountCacheEntry, instagram_account_cache_key
+from sendlo_shared.event_bus import CommentReceivedEvent
+from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
+
+logger = get_logger("webhook-service.outbox_worker")
+
+
+async def _resolve_account(facebook_page_id: str | None) -> InstagramAccountCacheEntry | None:
+    if facebook_page_id is None:
+        return None
+    cached = await redis_client.get_json(instagram_account_cache_key(facebook_page_id))
+    if cached is None:
+        return None
+    entry = InstagramAccountCacheEntry.model_validate(cached)
+    return entry if entry.connected else None
+
+
+def _extract_commenter_username(payload: dict, comment_id: str | None) -> str | None:
+    """Meta's raw payload (stored verbatim in `event.payload`) sometimes
+    includes a username on the comment's `from` object; the columns
+    extracted onto `Event` at ingestion time (Milestone 5) didn't carry it
+    since nothing needed it yet. Milestone 7's message templates do
+    (`{{username}}`), so this re-derives it from the JSONB already on hand
+    rather than adding a new webhook-service column/migration for one field.
+    """
+    if comment_id is None:
+        return None
+    for entry in payload.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+            if value.get("id") == comment_id:
+                return value.get("from", {}).get("username")
+    return None
+
+
+async def _handle_failure(
+    event: Event, *, event_repo: EventRepository, settings: Settings, error: str
+) -> None:
+    attempt_number = event.publish_attempts + 1
+    if attempt_number >= settings.outbox_max_publish_attempts:
+        await event_repo.mark_failed(event, error=error)
+        logger.error(
+            "outbox.failed_permanently",
+            extra={"event_id": str(event.id), "attempts": attempt_number, "error": error},
+        )
+        return
+
+    delay = capped_exponential_backoff_seconds(attempt_number)
+    await event_repo.schedule_retry(event, error=error, next_retry_at=utcnow() + timedelta(seconds=delay))
+    logger.warning(
+        "outbox.retry_scheduled",
+        extra={"event_id": str(event.id), "attempt": attempt_number, "retry_in_seconds": delay},
+    )
+
+
+async def _process_event(event: Event, *, event_repo: EventRepository, settings: Settings) -> None:
+    account = await _resolve_account(event.facebook_page_id)
+
+    if account is None:
+        await _handle_failure(
+            event,
+            event_repo=event_repo,
+            settings=settings,
+            error=f"No connected account found for facebook_page_id={event.facebook_page_id!r}",
+        )
+        return
+
+    try:
+        await event_publisher.publish(
+            CommentReceivedEvent(
+                correlation_id=str(event.id),
+                instagram_account_id=account.instagram_account_id,
+                media_id=event.media_id or "",
+                comment_id=event.comment_id or "",
+                commenter_instagram_id=event.commenter_instagram_id or "",
+                comment_text=event.comment_text or "",
+                commenter_username=_extract_commenter_username(event.payload, event.comment_id),
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - genuinely want to catch/record any publish failure
+        await _handle_failure(event, event_repo=event_repo, settings=settings, error=str(exc))
+        return
+
+    await event_repo.mark_published(event)
+    logger.info("outbox.published", extra={"event_id": str(event.id)})
+
+
+async def run_once(*, settings: Settings | None = None) -> int:
+    """Process one batch of due PENDING events. Returns how many were attempted.
+
+    Split out from `run_forever` so tests (and anything else) can drive
+    exactly one pass deterministically instead of managing a long-running loop.
+    """
+    settings = settings or get_settings()
+
+    async with database.session_scope() as session:
+        event_repo = EventRepository(session)
+        due_events = await event_repo.list_due(limit=settings.outbox_batch_size)
+
+        for event in due_events:
+            await _process_event(event, event_repo=event_repo, settings=settings)
+
+        return len(due_events)
+
+
+async def run_forever() -> None:
+    settings = get_settings()
+    configure_logging(f"{settings.service_name}.outbox-worker", settings.log_level)
+
+    await rabbitmq_client.connect()
+    logger.info(
+        "outbox_worker.started", extra={"poll_interval": settings.outbox_poll_interval_seconds}
+    )
+
+    try:
+        while True:
+            processed = await run_once(settings=settings)
+            if processed == 0:
+                await asyncio.sleep(settings.outbox_poll_interval_seconds)
+    finally:
+        await rabbitmq_client.close()
+        await redis_client.close()
+        await database.dispose()
+
+
+if __name__ == "__main__":
+    asyncio.run(run_forever())

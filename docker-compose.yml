@@ -1,0 +1,217 @@
+name: sendlo
+
+networks:
+  sendlo-network:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  redis-data:
+  rabbitmq-data:
+  nginx-logs:
+
+x-service-defaults: &service-defaults
+  networks:
+    - sendlo-network
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    rabbitmq:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sendlo-postgres
+    environment:
+      POSTGRES_USER: sendlo
+      POSTGRES_PASSWORD: sendlo
+      POSTGRES_DB: sendlo
+    # Internal-only in the base file — Milestone 10.5 (see
+    # docker-compose.override.yml for the direct-port dev convenience).
+    expose:
+      - "5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres/init-schemas.sql:/docker-entrypoint-initdb.d/init-schemas.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sendlo"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sendlo-network
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: sendlo-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    expose:
+      - "6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sendlo-network
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: sendlo-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: sendlo
+      RABBITMQ_DEFAULT_PASS: sendlo
+    expose:
+      - "5672"
+      - "15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sendlo-network
+    restart: unless-stopped
+
+  auth-service:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: auth-service/Dockerfile
+    container_name: sendlo-auth-service
+    env_file:
+      - ./auth-service/.env
+    expose:
+      - "8000"
+
+  instagram-service:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: instagram-service/Dockerfile
+    container_name: sendlo-instagram-service
+    env_file:
+      - ./instagram-service/.env
+    expose:
+      - "8000"
+
+  automation-service:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: automation-service/Dockerfile
+    container_name: sendlo-automation-service
+    env_file:
+      - ./automation-service/.env
+    expose:
+      - "8000"
+
+  webhook-service:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: webhook-service/Dockerfile
+    container_name: sendlo-webhook-service
+    env_file:
+      - ./webhook-service/.env
+    expose:
+      - "8000"
+
+  # --- Milestone 10.5: Nginx reverse proxy — the only service exposing
+  # host ports in a production deployment. Everything else in this file is
+  # reachable only inside `sendlo-network` (see infra/nginx/README.md). ---
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: sendlo-nginx
+    depends_on:
+      - auth-service
+      - instagram-service
+      - automation-service
+      - webhook-service
+    ports:
+      - "${NGINX_HTTP_PORT:-80}:80"
+      - "${NGINX_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./infra/nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./infra/nginx/ssl:/etc/nginx/ssl:ro
+      - nginx-logs:/var/log/nginx
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost/nginx-health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - sendlo-network
+    restart: unless-stopped
+
+  # --- Milestone 6 background workers ---
+  # Separate processes (same image, different command) from their API
+  # counterparts: a slow poll loop or a wedged consumer must never affect
+  # webhook ingestion or automation's API uptime, and vice versa.
+  outbox-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: webhook-service/Dockerfile
+    container_name: sendlo-outbox-worker
+    command: ["python", "-m", "app.workers.outbox_worker"]
+    env_file:
+      - ./webhook-service/.env
+
+  comment-consumer:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: automation-service/Dockerfile
+    container_name: sendlo-comment-consumer
+    command: ["python", "-m", "app.workers.comment_consumer"]
+    env_file:
+      - ./automation-service/.env
+
+  # --- Milestone 8 background workers ---
+  automation-matched-consumer:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: instagram-service/Dockerfile
+    container_name: sendlo-automation-matched-consumer
+    command: ["python", "-m", "app.workers.automation_matched_consumer"]
+    env_file:
+      - ./instagram-service/.env
+
+  dm-delivery-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: instagram-service/Dockerfile
+    container_name: sendlo-dm-delivery-worker
+    command: ["python", "-m", "app.workers.dm_delivery_worker"]
+    env_file:
+      - ./instagram-service/.env
+
+  # --- Milestone 10 background worker ---
+  # Materializes CapabilityChangedEvent/InstagramStatusChangedEvent into
+  # Redis for the capability gate — decoupled from both publishers, so it
+  # can rebuild its cache by replay (see the two `rebuild_*` scripts) rather
+  # than either publisher needing to know about its Redis cache-key format.
+  capability-cache-consumer:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: automation-service/Dockerfile
+    container_name: sendlo-capability-cache-consumer
+    command: ["python", "-m", "app.workers.capability_cache_consumer"]
+    env_file:
+      - ./automation-service/.env

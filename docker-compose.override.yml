@@ -1,0 +1,43 @@
+# Milestone 10.5: local-development convenience.
+#
+# Docker Compose auto-loads this file whenever you run plain
+# `docker compose up` (no -f flag needed) — it restores exactly the direct
+# host-port mappings every service had before this milestone, so nothing
+# about the day-to-day local dev workflow changes: Postgres/Redis/RabbitMQ
+# and each service's Swagger UI stay reachable on their existing ports
+# alongside the new Nginx entry point on :80.
+#
+# A real deployment should exclude this file so only Nginx's ports are
+# published — e.g. `docker compose -f docker-compose.yml up -d`, or set
+# `COMPOSE_FILE=docker-compose.yml` in the deployment environment. See
+# infra/nginx/README.md.
+
+services:
+  postgres:
+    ports:
+      - "5432:5432"
+
+  redis:
+    ports:
+      - "6379:6379"
+
+  rabbitmq:
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+
+  auth-service:
+    ports:
+      - "8015:8000"
+
+  instagram-service:
+    ports:
+      - "8016:8000"
+
+  automation-service:
+    ports:
+      - "8017:8000"
+
+  webhook-service:
+    ports:
+      - "8018:8000"

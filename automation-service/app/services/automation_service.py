@@ -1,0 +1,275 @@
+"""Orchestrates CRUD for automations and the comment-matching pipeline.
+
+Composes (but doesn't reimplement) `AutomationMatcher`, `TemplateRenderer`,
+`CooldownManager`, `TriggerCounter`, and `ActionExecutor` — each stays
+narrowly responsible for one concern; this class owns the sequencing.
+"""
+
+import re
+import time
+import uuid
+
+from sqlalchemy.orm.exc import StaleDataError
+
+from app.models.automation import Automation
+from app.models.enums import MatchType, TriggerType
+from app.repositories.automation_repository import AutomationRepository
+from app.services.action_executor import ActionExecutor, SendDMAction
+from app.services.cooldown_manager import CooldownManager
+from app.services.exceptions import (
+    AutomationDisabled,
+    AutomationNotFound,
+    CooldownActive,
+    InvalidRegex,
+    TriggerLimitExceeded,
+)
+from app.services.matcher import AutomationMatcher
+from app.services.template_renderer import TemplateRenderer
+from app.services.trigger_counter import TriggerCounter
+from sendlo_shared.event_bus import AutomationMatchedEvent, CommentReceivedEvent
+from sendlo_shared.exceptions import ConflictException, ValidationException
+from sendlo_shared.logging import get_logger
+from sendlo_shared.validators import normalize_keyword, sanitize_text
+
+logger = get_logger("automation-service.automation_service")
+
+MAX_KEYWORD_LENGTH = 100
+
+
+def _validate_and_normalize_keyword(keyword: str, *, match_type: MatchType) -> tuple[str, str]:
+    """Returns `(keyword, normalized_keyword)`. Raises `ValidationException`/`InvalidRegex`.
+
+    The raw `keyword` is preserved as-entered (lowercasing a REGEX pattern
+    would silently change its meaning, e.g. `[A-Z]` -> `[a-z]`);
+    `normalized_keyword` is always the casefolded form, used for
+    EXACT/CONTAINS/STARTS_WITH/ENDS_WITH matching and for the DB uniqueness
+    constraint (including for REGEX rows, where it just distinguishes
+    distinct pattern strings — it's never used to *match* a REGEX rule).
+    """
+    trimmed = sanitize_text(keyword)
+    if not trimmed:
+        raise ValidationException("Keyword must not be empty", errors=[{"field": "keyword", "message": "required"}])
+    if len(trimmed) > MAX_KEYWORD_LENGTH:
+        raise ValidationException(
+            f"Keyword must be at most {MAX_KEYWORD_LENGTH} characters",
+            errors=[{"field": "keyword", "message": "too_long"}],
+        )
+
+    if match_type == MatchType.REGEX:
+        try:
+            re.compile(trimmed)
+        except re.error as exc:
+            raise InvalidRegex(
+                f"Invalid regular expression: {exc}", errors=[{"field": "keyword", "message": str(exc)}]
+            ) from exc
+        return trimmed, trimmed.lower()
+
+    return trimmed, normalize_keyword(trimmed)
+
+
+class AutomationService:
+    def __init__(
+        self,
+        *,
+        automation_repo: AutomationRepository,
+        matcher: AutomationMatcher,
+        template_renderer: TemplateRenderer,
+        cooldown_manager: CooldownManager,
+        trigger_counter: TriggerCounter,
+        action_executor: ActionExecutor,
+    ) -> None:
+        self._automations = automation_repo
+        self._matcher = matcher
+        self._templates = template_renderer
+        self._cooldowns = cooldown_manager
+        self._triggers = trigger_counter
+        self._actions = action_executor
+
+    # ------------------------------------------------------------------
+    # CRUD
+    # ------------------------------------------------------------------
+    async def create_automation(
+        self,
+        *,
+        user_id: uuid.UUID,
+        instagram_account_id: uuid.UUID,
+        keyword: str,
+        match_type: MatchType,
+        message_template: str,
+        link: str | None = None,
+        priority: int = 0,
+        cooldown_seconds: int = 0,
+        max_triggers_per_user: int | None = None,
+        dry_run: bool = False,
+    ) -> Automation:
+        keyword, normalized_keyword = _validate_and_normalize_keyword(keyword, match_type=match_type)
+        return await self._automations.create(
+            user_id=user_id,
+            instagram_account_id=instagram_account_id,
+            keyword=keyword,
+            normalized_keyword=normalized_keyword,
+            message_template=message_template,
+            link=link,
+            match_type=match_type,
+            trigger_type=TriggerType.COMMENT,
+            priority=priority,
+            cooldown_seconds=cooldown_seconds,
+            max_triggers_per_user=max_triggers_per_user,
+            dry_run=dry_run,
+        )
+
+    async def get_automation(self, *, user_id: uuid.UUID, automation_id: uuid.UUID) -> Automation:
+        automation = await self._automations.get_by_id(automation_id)
+        if automation is None or automation.user_id != user_id:
+            raise AutomationNotFound()
+        return automation
+
+    async def list_automations(self, *, user_id: uuid.UUID) -> list[Automation]:
+        return await self._automations.list_for_user(user_id)
+
+    async def update_automation(
+        self,
+        *,
+        user_id: uuid.UUID,
+        automation_id: uuid.UUID,
+        keyword: str | None = None,
+        match_type: MatchType | None = None,
+        message_template: str | None = None,
+        link: str | None = ...,
+        priority: int | None = None,
+        cooldown_seconds: int | None = None,
+        max_triggers_per_user: int | None = ...,
+        dry_run: bool | None = None,
+        enabled: bool | None = None,
+    ) -> Automation:
+        """`link`/`max_triggers_per_user` use `...` (Ellipsis) as "not provided",
+        since `None` is itself a meaningful value for both (clear the link /
+        unlimited triggers) — a caller that wants to clear one must pass
+        `None` explicitly; omitting the argument leaves it untouched.
+        """
+        automation = await self.get_automation(user_id=user_id, automation_id=automation_id)
+
+        effective_match_type = match_type if match_type is not None else automation.match_type
+        if keyword is not None or match_type is not None:
+            new_keyword = keyword if keyword is not None else automation.keyword
+            automation.keyword, automation.normalized_keyword = _validate_and_normalize_keyword(
+                new_keyword, match_type=effective_match_type
+            )
+        if match_type is not None:
+            automation.match_type = match_type
+        if message_template is not None:
+            automation.message_template = message_template
+        if link is not ...:
+            automation.link = link
+        if priority is not None:
+            automation.priority = priority
+        if cooldown_seconds is not None:
+            automation.cooldown_seconds = cooldown_seconds
+        if max_triggers_per_user is not ...:
+            automation.max_triggers_per_user = max_triggers_per_user
+        if dry_run is not None:
+            automation.dry_run = dry_run
+        if enabled is not None:
+            automation.enabled = enabled
+
+        try:
+            await self._automations.save(automation)
+        except StaleDataError as exc:
+            raise ConflictException(
+                "This automation was modified concurrently; reload and try again"
+            ) from exc
+        return automation
+
+    async def delete_automation(self, *, user_id: uuid.UUID, automation_id: uuid.UUID) -> None:
+        automation = await self.get_automation(user_id=user_id, automation_id=automation_id)
+        await self._automations.soft_delete(automation)
+
+    # ------------------------------------------------------------------
+    # Comment -> automation matching (consumed by the comment_consumer worker)
+    # ------------------------------------------------------------------
+    async def process_comment_event(self, event: CommentReceivedEvent) -> AutomationMatchedEvent | None:
+        """Returns the `AutomationMatchedEvent` that was published (or would have
+        been, for a dry run) — `None` if nothing matched.
+
+        Raises `CooldownActive`/`TriggerLimitExceeded`/`AutomationDisabled`
+        for the "matched but suppressed" cases — the comment consumer catches
+        these and logs them as normal outcomes, not processing failures.
+        """
+        start = time.perf_counter()
+        instagram_account_id = uuid.UUID(event.instagram_account_id)
+
+        automation = await self._matcher.find_match(
+            instagram_account_id=instagram_account_id, comment_text=event.comment_text
+        )
+        if automation is None:
+            logger.info(
+                "automation.no_match",
+                extra={"event_id": event.event_id, "instagram_account_id": event.instagram_account_id},
+            )
+            return None
+
+        if not automation.enabled:
+            raise AutomationDisabled()
+
+        if await self._cooldowns.is_on_cooldown(
+            automation_id=automation.id, instagram_user_id=event.commenter_instagram_id
+        ):
+            raise CooldownActive()
+
+        if await self._triggers.is_exceeded(
+            automation_id=automation.id,
+            instagram_user_id=event.commenter_instagram_id,
+            max_triggers_per_user=automation.max_triggers_per_user,
+        ):
+            raise TriggerLimitExceeded()
+
+        rendered_message = self._templates.render(
+            automation.message_template,
+            username=event.commenter_username,
+            comment=event.comment_text,
+            keyword=automation.keyword,
+            link=automation.link,
+        )
+
+        action = SendDMAction(
+            automation_id=str(automation.id),
+            user_id=str(automation.user_id),
+            instagram_account_id=str(automation.instagram_account_id),
+            recipient_id=event.commenter_instagram_id,
+            comment_id=event.comment_id,
+            comment_created_at=event.occurred_at,
+            matched_keyword=automation.keyword,
+            message=rendered_message,
+            link=automation.link,
+            dry_run=automation.dry_run,
+            correlation_id=event.correlation_id or event.event_id,
+        )
+        result_event = await self._actions.execute(action)
+
+        # Only claimed *after* a successful execute: if cooldown/counter were
+        # claimed first and `execute()` then failed (e.g. RabbitMQ publish
+        # error), a legitimate consumer retry of the same comment would see
+        # "already on cooldown" and silently skip it — even though nothing
+        # was ever actually scheduled.
+        await self._cooldowns.start_cooldown(
+            automation_id=automation.id,
+            instagram_user_id=event.commenter_instagram_id,
+            cooldown_seconds=automation.cooldown_seconds,
+        )
+        await self._triggers.increment(
+            automation_id=automation.id, instagram_user_id=event.commenter_instagram_id
+        )
+
+        execution_time_ms = round((time.perf_counter() - start) * 1000, 2)
+        logger.info(
+            "automation.matched",
+            extra={
+                "automation_id": str(automation.id),
+                "event_id": event.event_id,
+                "correlation_id": action.correlation_id,
+                "match_type": automation.match_type.value,
+                "execution_time_ms": execution_time_ms,
+                "dry_run": automation.dry_run,
+            },
+        )
+        return result_event

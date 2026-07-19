@@ -1,0 +1,70 @@
+"""Request/response schemas for `/automation/*`.
+
+Pure shape/length validation lives here (Pydantic `Field` constraints);
+cross-field business validation (regex compileability, normalization) lives
+in `AutomationService` — see that module's docstring for why.
+"""
+
+from datetime import datetime
+from uuid import UUID
+
+from pydantic import BaseModel, Field
+
+from app.models.enums import MatchType
+
+
+class AutomationCreateRequest(BaseModel):
+    instagram_account_id: UUID
+    keyword: str = Field(min_length=1, max_length=100)
+    match_type: MatchType = MatchType.CONTAINS
+    message_template: str = Field(min_length=1, max_length=4000)
+    link: str | None = Field(default=None, max_length=2048)
+    priority: int = 0
+    cooldown_seconds: int = Field(default=0, ge=0)
+    max_triggers_per_user: int | None = Field(default=None, ge=1)
+    dry_run: bool = False
+
+
+class AutomationUpdateRequest(BaseModel):
+    """All fields optional — only ones the client actually sent are changed.
+
+    The route handler uses `model_dump(exclude_unset=True)` so `link=null`
+    (explicitly clear it) and omitting `link` entirely (leave it untouched)
+    are distinguishable — both would otherwise collapse to the same `None`
+    default. See `AutomationService.update_automation`, whose `link`/
+    `max_triggers_per_user` parameters default to `...` (Ellipsis) for
+    exactly this "not provided at all" case.
+    """
+
+    keyword: str | None = Field(default=None, min_length=1, max_length=100)
+    match_type: MatchType | None = None
+    message_template: str | None = Field(default=None, min_length=1, max_length=4000)
+    link: str | None = None
+    priority: int | None = None
+    cooldown_seconds: int | None = Field(default=None, ge=0)
+    max_triggers_per_user: int | None = Field(default=None, ge=1)
+    dry_run: bool | None = None
+    enabled: bool | None = None
+
+    model_config = {"extra": "forbid"}
+
+
+class AutomationResponse(BaseModel):
+    id: UUID
+    user_id: UUID
+    instagram_account_id: UUID
+    trigger_type: str
+    keyword: str
+    match_type: str
+    message_template: str
+    link: str | None
+    enabled: bool
+    priority: int
+    cooldown_seconds: int
+    max_triggers_per_user: int | None
+    dry_run: bool
+    version: int
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}

@@ -1,0 +1,400 @@
+"""Typed domain events published/consumed over RabbitMQ via `sendlo_shared.event_bus`.
+
+Modeling the comment-to-DM flow as a chain of named events (rather than an
+implicit "webhook receives comment -> send DM" call chain) makes each step
+independently auditable and lets us add subscribers later (analytics,
+retries) without touching the producer.
+
+    CommentReceivedEvent -> AutomationMatchedEvent -> DMSentEvent
+
+There's deliberately no intermediate "DMScheduled"/"DeliveryRequested" event
+between the last two: with exactly one delivery channel (Instagram DM) and
+no other channel imminent, `AutomationMatchedEvent` already *is* the
+delivery trigger — inserting a generic multi-channel event now would be
+routing infrastructure for channels that don't exist yet. (Milestone 1
+originally sketched a `DMScheduledEvent` here; removed once the real design
+solidified in Milestone 8, since it was never published by anything.)
+
+`LinkClickedEvent` is reserved for a future click-tracking feature on the
+`url` an automation sends (not yet built).
+
+Only the event *shapes* are defined here in Milestone 1; producers/consumers
+are wired in as each milestone builds the service that owns them
+(webhook-service publishes `CommentReceivedEvent` in Milestone 6,
+automation-service publishes `AutomationMatchedEvent` in Milestone 7,
+instagram-service's result feeds `DMSentEvent` in Milestone 8).
+"""
+
+import uuid
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from sendlo_shared.utils import utcnow
+
+
+class BaseEvent(BaseModel):
+    """Common envelope fields every domain event carries.
+
+    `event_name` is a real (not class-only) field so it round-trips through
+    JSON and `EventConsumer` can use it to pick the right subclass to
+    deserialize into.
+
+    `event_id` is what consumer idempotency keys off of (`EventConsumer`
+    checks/sets `processed:{event_id}` in Redis before invoking a handler) —
+    unlike `payload_fingerprint` on webhook-service's outbox table, this
+    identifies one occurrence of a *published* event, not one raw webhook
+    delivery, so it stays meaningful even for events with no natural
+    upstream fingerprint (e.g. `UserLoggedInEvent`).
+    """
+
+    event_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    event_name: str
+    event_version: int = 1
+    correlation_id: str | None = None
+    occurred_at: datetime = Field(default_factory=utcnow)
+
+
+class InstagramAccountConnectedEvent(BaseEvent):
+    """Published by instagram-service once OAuth completes and the account is stored."""
+
+    event_name: Literal["instagram_account.connected"] = "instagram_account.connected"
+
+    user_id: str
+    instagram_account_id: str
+    instagram_user_id: str
+    username: str | None = None
+
+
+class CommentReceivedEvent(BaseEvent):
+    """Published by webhook-service when Meta notifies us of a new comment."""
+
+    event_name: Literal["comment.received"] = "comment.received"
+
+    instagram_account_id: str
+    media_id: str
+    comment_id: str
+    commenter_instagram_id: str
+    comment_text: str
+    # Optional: Meta doesn't always include a username on the comment's
+    # `from` object. Added in Milestone 7 so automation-service's message
+    # templates can render `{{username}}` — the outbox worker back-fills it
+    # from the raw payload it already stores, no schema change needed on
+    # webhook-service's side.
+    commenter_username: str | None = None
+
+
+class AutomationMatchedEvent(BaseEvent):
+    """Published by automation-service when a comment matches an automation's keyword."""
+
+    event_name: Literal["automation.matched"] = "automation.matched"
+
+    automation_id: str
+    user_id: str
+    instagram_account_id: str
+    comment_id: str
+    recipient_id: str
+    matched_keyword: str
+    message: str
+    link: str | None = None
+    dry_run: bool = False
+    # The *original* CommentReceivedEvent's `occurred_at` (not this event's
+    # own) — Milestone 8's `EligibilityChecker` needs to know how long ago
+    # the triggering comment happened relative to Meta's messaging window,
+    # not how long ago automation-service finished matching it.
+    comment_created_at: datetime
+
+
+class DMSentEvent(BaseEvent):
+    """Published by instagram-service once it's finished attempting the DM
+    (either Meta confirmed it, or delivery was given up on) — `success`
+    distinguishes the two, `error_message` is populated for the latter.
+    """
+
+    event_name: Literal["dm.sent"] = "dm.sent"
+
+    automation_id: str
+    user_id: str
+    instagram_account_id: str
+    recipient_id: str
+    delivery_id: str
+    meta_message_id: str | None = None
+    success: bool = True
+    error_message: str | None = None
+
+
+class LinkClickedEvent(BaseEvent):
+    """Reserved for a future click-tracking feature on links sent via DM. Not yet produced."""
+
+    event_name: Literal["link.clicked"] = "link.clicked"
+
+    automation_id: str
+    recipient_instagram_id: str
+    url: str
+
+
+class UserRegisteredEvent(BaseEvent):
+    """Published by auth-service right after a new account is created.
+
+    Not consumed by anything yet — the point is that analytics/onboarding-
+    email/notification features can subscribe later without auth-service
+    changing at all.
+    """
+
+    event_name: Literal["user.registered"] = "user.registered"
+
+    user_id: str
+    email: str
+    # Milestone 9: a user always has an email by creation time (see
+    # AuthService), but may or may not have added a phone yet (Google-only
+    # accounts). Optional so this stays additive/non-breaking.
+    phone: str | None = None
+
+
+class UserLoggedInEvent(BaseEvent):
+    """Published by auth-service on every successful login."""
+
+    event_name: Literal["user.logged_in"] = "user.logged_in"
+
+    user_id: str
+    session_id: str
+    ip_address: str | None = None
+    # Milestone 9: which credential this session was actually issued from
+    # ("EMAIL_PASSWORD" / "PHONE_PASSWORD" / "GOOGLE") — lets analytics
+    # answer "how many logins are Google vs password" without joining back
+    # to `auth.sessions`.
+    auth_method: str | None = None
+
+
+class AuthSecurityEvent(BaseEvent):
+    """Published by auth-service alongside every security-notification email
+    (password/email/phone change, Google link/unlink, mass session revoke,
+    a failed login). Nothing consumes this yet — same "define the shape now,
+    let analytics/an admin audit dashboard subscribe later" reasoning as
+    every other event here — but a raw `LoginAttempt` row already records
+    failed logins durably; this event is what lets a future subscriber react
+    in real time instead of polling that table.
+    """
+
+    event_name: Literal["auth.security_event"] = "auth.security_event"
+
+    user_id: str
+    action: Literal[
+        "PASSWORD_CHANGED",
+        "EMAIL_CHANGED",
+        "PHONE_CHANGED",
+        "GOOGLE_LINKED",
+        "GOOGLE_UNLINKED",
+        "SESSIONS_REVOKED",
+        "LOGIN_FAILED",
+    ]
+    ip_address: str | None = None
+
+
+class CapabilityChangedEvent(BaseEvent):
+    """Published by auth-service whenever any fact `CapabilityService` cares
+    about changes (registration completing, login, password/Google link or
+    unlink, email/phone re-verification). Represents *current* state, not a
+    delta — republishing it for the same user is a safe, idempotent
+    overwrite, which is exactly what a Redis-cache rebuild-by-replay needs
+    (see Milestone 10: `app/workers/rebuild_capability_cache.py`).
+    """
+
+    event_name: Literal["capability.changed"] = "capability.changed"
+
+    user_id: str
+    email_verified: bool
+    phone_verified: bool
+    has_credential: bool
+
+
+class InstagramStatusChangedEvent(BaseEvent):
+    """Published by instagram-service on connect/disconnect. Same
+    current-state-not-delta reasoning as `CapabilityChangedEvent` — a rebuild
+    job replays this for every account to repopulate a lost cache.
+    """
+
+    event_name: Literal["instagram_status.changed"] = "instagram_status.changed"
+
+    user_id: str
+    connected: bool
+    token_expired: bool
+
+
+class PaymentSucceededEvent(BaseEvent):
+    """Published by payment-service's outbox worker on Razorpay's
+    `payment.captured` webhook — covers both a one-time checkout payment
+    and a subscription billing-cycle charge (`subscription_id`
+    distinguishes the two).
+    """
+
+    event_name: Literal["payment.succeeded"] = "payment.succeeded"
+
+    user_id: str
+    payment_id: str
+    provider_payment_id: str
+    provider_order_id: str | None = None
+    subscription_id: str | None = None
+    plan_id: str
+    amount: int
+    currency: str = "INR"
+
+
+class PaymentFailedEvent(BaseEvent):
+    """Published by payment-service's outbox worker on Razorpay's
+    `payment.failed` webhook."""
+
+    event_name: Literal["payment.failed"] = "payment.failed"
+
+    user_id: str
+    payment_id: str | None = None
+    provider_payment_id: str | None = None
+    provider_order_id: str | None = None
+    subscription_id: str | None = None
+    plan_id: str
+    amount: int
+    currency: str = "INR"
+    error_code: str | None = None
+    error_description: str | None = None
+
+
+class SubscriptionCreatedEvent(BaseEvent):
+    """Published by payment-service's SubscriptionService right after the
+    local row + Razorpay subscription are created — status is `PENDING`
+    at this point (no webhook has confirmed anything yet)."""
+
+    event_name: Literal["subscription.created"] = "subscription.created"
+
+    user_id: str
+    subscription_id: str
+    plan_id: str
+    status: str
+    trial_end: datetime | None = None
+
+
+class SubscriptionActivatedEvent(BaseEvent):
+    """Published when a subscription's first charge succeeds — either
+    directly (no trial) or after a trial converts."""
+
+    event_name: Literal["subscription.activated"] = "subscription.activated"
+
+    user_id: str
+    subscription_id: str
+    plan_id: str
+    current_period_end: datetime | None = None
+
+
+class SubscriptionRenewedEvent(BaseEvent):
+    """Published on Razorpay's `subscription.charged` webhook for a billing
+    cycle after the first (cycle 1 is covered by
+    `SubscriptionActivatedEvent`/`TrialStartedEvent` instead)."""
+
+    event_name: Literal["subscription.renewed"] = "subscription.renewed"
+
+    user_id: str
+    subscription_id: str
+    plan_id: str
+    payment_id: str
+    amount: int
+    currency: str = "INR"
+    current_period_end: datetime | None = None
+
+
+class SubscriptionCancelledEvent(BaseEvent):
+    """Published when a subscription's status becomes `CANCELLED` — either
+    immediately (user cancelled now) or when a `cancel_at_period_end`
+    scheduled cancellation actually takes effect."""
+
+    event_name: Literal["subscription.cancelled"] = "subscription.cancelled"
+
+    user_id: str
+    subscription_id: str
+    plan_id: str
+    cancelled_at: datetime
+    cancel_at_period_end: bool = False
+
+
+class SubscriptionExpiredEvent(BaseEvent):
+    """Published when Razorpay gives up on a subscription entirely
+    (`subscription.halted` after exhausted renewal retries, or
+    `subscription.completed` if `total_count` cycles are ever reached)."""
+
+    event_name: Literal["subscription.expired"] = "subscription.expired"
+
+    user_id: str
+    subscription_id: str
+    plan_id: str
+    expired_at: datetime
+
+
+class TrialStartedEvent(BaseEvent):
+    """Published by payment-service when a subscription enters its trial
+    period (the mandate was authorized and `plan.trial_days > 0`)."""
+
+    event_name: Literal["trial.started"] = "trial.started"
+
+    user_id: str
+    subscription_id: str
+    plan_id: str
+    trial_end: datetime
+
+
+class TrialEndedEvent(BaseEvent):
+    """Published when a subscription that was in `TRIAL` transitions away
+    from it — `converted=True` if the first charge succeeded, `False` if
+    it failed while still trialing."""
+
+    event_name: Literal["trial.ended"] = "trial.ended"
+
+    user_id: str
+    subscription_id: str
+    plan_id: str
+    converted: bool
+
+
+class EntitlementChangedEvent(BaseEvent):
+    """Current-state snapshot of a user's subscription entitlement — same
+    role as `CapabilityChangedEvent`/`InstagramStatusChangedEvent`: safe
+    to replay, idempotent overwrite, the one event a future consumer
+    (e.g. automation-service's capability cache) needs to understand
+    instead of the entire billing lifecycle. Published by payment-service
+    alongside (not instead of) the granular events above, on every
+    subscription state transition. Named generically rather than
+    `SubscriptionEntitlementChangedEvent` since entitlements could later
+    come from sources other than a subscription (promotional credits,
+    lifetime purchases, enterprise overrides) without needing a rename.
+    """
+
+    event_name: Literal["entitlement.changed"] = "entitlement.changed"
+
+    user_id: str
+    subscription_id: str | None = None
+    plan_id: str | None = None
+    subscription_active: bool
+    trial: bool = False
+    effective_until: datetime | None = None
+
+
+EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
+    InstagramAccountConnectedEvent.model_fields["event_name"].default: InstagramAccountConnectedEvent,
+    CommentReceivedEvent.model_fields["event_name"].default: CommentReceivedEvent,
+    AutomationMatchedEvent.model_fields["event_name"].default: AutomationMatchedEvent,
+    DMSentEvent.model_fields["event_name"].default: DMSentEvent,
+    LinkClickedEvent.model_fields["event_name"].default: LinkClickedEvent,
+    UserRegisteredEvent.model_fields["event_name"].default: UserRegisteredEvent,
+    UserLoggedInEvent.model_fields["event_name"].default: UserLoggedInEvent,
+    AuthSecurityEvent.model_fields["event_name"].default: AuthSecurityEvent,
+    CapabilityChangedEvent.model_fields["event_name"].default: CapabilityChangedEvent,
+    InstagramStatusChangedEvent.model_fields["event_name"].default: InstagramStatusChangedEvent,
+    PaymentSucceededEvent.model_fields["event_name"].default: PaymentSucceededEvent,
+    PaymentFailedEvent.model_fields["event_name"].default: PaymentFailedEvent,
+    SubscriptionCreatedEvent.model_fields["event_name"].default: SubscriptionCreatedEvent,
+    SubscriptionActivatedEvent.model_fields["event_name"].default: SubscriptionActivatedEvent,
+    SubscriptionRenewedEvent.model_fields["event_name"].default: SubscriptionRenewedEvent,
+    SubscriptionCancelledEvent.model_fields["event_name"].default: SubscriptionCancelledEvent,
+    SubscriptionExpiredEvent.model_fields["event_name"].default: SubscriptionExpiredEvent,
+    TrialStartedEvent.model_fields["event_name"].default: TrialStartedEvent,
+    TrialEndedEvent.model_fields["event_name"].default: TrialEndedEvent,
+    EntitlementChangedEvent.model_fields["event_name"].default: EntitlementChangedEvent,
+}

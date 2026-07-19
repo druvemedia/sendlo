@@ -1,0 +1,127 @@
+"""API-layer tests for `/api/v1/webhook*`, run against the real app (real
+Postgres/Redis) with the FastAPI lifespan triggered and real HMAC signing —
+the one thing not exercised end-to-end here is Meta's servers themselves
+(see Milestone 4's note on the same boundary for the Graph API).
+"""
+
+import hashlib
+import hmac
+import json
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import get_settings
+from app.main import app
+
+APP_SECRET = get_settings().meta_app_secret or "test-secret-for-api-tests"
+VERIFY_TOKEN = get_settings().meta_verify_token
+
+
+def _sign(body: bytes) -> str:
+    digest = hmac.new(APP_SECRET.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+@pytest.fixture(autouse=True)
+def _pin_app_secret(monkeypatch):
+    """Pin `meta_app_secret` for the lifetime of these tests regardless of
+    what's in the environment, so `_sign` above always matches what the
+    running app actually verifies against.
+    """
+    from app import main as main_module
+
+    monkeypatch.setattr(main_module.settings, "meta_app_secret", APP_SECRET)
+
+
+@pytest.fixture
+def client():
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def _unique_comment_id() -> str:
+    """Real, persisted rows (this file hits the live DB, not a rollback
+    fixture) must not collide across separate test runs — see the
+    auth-service email-uniqueness lesson from Milestone 3 for the same
+    pattern applied there.
+    """
+    return f"api-comment-{uuid.uuid4().hex}"
+
+
+def _payload(comment_id: str) -> dict:
+    return {
+        "object": "instagram",
+        "entry": [
+            {
+                "id": "page-api-test",
+                "time": 1700000000,
+                "changes": [
+                    {
+                        "field": "comments",
+                        "value": {
+                            "id": comment_id,
+                            "text": "link",
+                            "from": {"id": "commenter-1"},
+                            "media": {"id": "media-1"},
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def test_get_webhook_echoes_challenge_on_valid_verification(client):
+    response = client.get(
+        "/api/v1/webhook",
+        params={"hub.mode": "subscribe", "hub.verify_token": VERIFY_TOKEN, "hub.challenge": "12345"},
+    )
+    assert response.status_code == 200
+    assert response.text == "12345"
+    assert response.headers["content-type"].startswith("text/plain")
+
+
+def test_get_webhook_rejects_wrong_verify_token(client):
+    response = client.get(
+        "/api/v1/webhook",
+        params={"hub.mode": "subscribe", "hub.verify_token": "wrong", "hub.challenge": "12345"},
+    )
+    assert response.status_code == 403
+
+
+def test_post_webhook_with_valid_signature_stores_event(client):
+    body = json.dumps(_payload(_unique_comment_id())).encode("utf-8")
+
+    response = client.post(
+        "/api/v1/webhook/meta",
+        content=body,
+        headers={"X-Hub-Signature-256": _sign(body), "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["events_recorded"] == 1
+
+
+def test_post_webhook_with_invalid_signature_is_rejected(client):
+    body = json.dumps(_payload(_unique_comment_id())).encode("utf-8")
+
+    response = client.post(
+        "/api/v1/webhook/meta",
+        content=body,
+        headers={"X-Hub-Signature-256": "sha256=deadbeef", "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 403
+
+
+def test_post_webhook_retry_is_deduped(client):
+    body = json.dumps(_payload(_unique_comment_id())).encode("utf-8")
+    headers = {"X-Hub-Signature-256": _sign(body), "Content-Type": "application/json"}
+
+    first = client.post("/api/v1/webhook/meta", content=body, headers=headers)
+    second = client.post("/api/v1/webhook/meta", content=body, headers=headers)
+
+    assert first.json()["data"]["events_recorded"] == 1
+    assert second.json()["data"]["events_recorded"] == 0
