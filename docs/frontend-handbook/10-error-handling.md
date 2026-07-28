@@ -1,0 +1,190 @@
+# 10. Error Handling
+
+## 10.1 The three error shapes
+
+Every error, from every service, is one of exactly three shapes (see
+[Chapter 8 §8.2](08-api-layer.md#82-serviceserrorts--one-typed-error-class-for-the-whole-app) for the
+`ApiError` class that normalizes all three):
+
+**A. Typed application error** (`errors[0].code` present):
+```json
+{ "success": false, "message": "Please verify your phone number.", "data": null,
+  "errors": [{ "code": "PHONE_NOT_VERIFIED", "message": "Please verify your phone number." }], "metadata": null }
+```
+
+**B. Request validation error** (`errors[].field` + `errors[].type` present, no `code`):
+```json
+{ "success": false, "message": "Validation failed", "data": null,
+  "errors": [{ "field": "body.password", "message": "String should have at least 8 characters", "type": "string_too_short" }],
+  "metadata": null }
+```
+
+**C. Unhandled/framework error** (empty `errors[]`):
+```json
+{ "success": false, "message": "An unexpected error occurred", "data": null, "errors": [], "metadata": null }
+```
+
+**Rule**: check `error.code` (shape A) first; if absent, fall back to per-field `errors[].field`/
+`message` (shape B); if `errors` is empty, show the generic fallback (shape C).
+
+## 10.2 Status-by-status catalog and required frontend behavior
+
+### 401 Unauthorized
+
+| Source | Meaning | Frontend behavior |
+|---|---|---|
+| Login / OTP verify | Wrong credential/code | Inline form error, stay on screen |
+| Any business endpoint | Access token expired | **Invisible to the user** — silent refresh + retry (see [Chapter 4 §4.8](04-authentication-guide.md#48-session-expiry--silent-refresh)) |
+| `/refresh` itself | Expired, revoked, or reuse-detected refresh token | Hard logout, no message needed beyond redirecting to login (optionally: `"Your session has expired, please log in again"`) |
+
+**UI example** (login failure):
+```
+┌─────────────────────────────────────────┐
+│  ⚠ Invalid credentials                   │
+│  Check your email/phone and password.    │
+└─────────────────────────────────────────┘
+```
+
+### 403 Forbidden (capability gate)
+
+Never show a raw "Forbidden" message — always route by `code` (see
+[Chapter 4 §4.11](04-authentication-guide.md#capability-gates)):
+
+```ts
+function handleCapabilityError(error: ApiError, navigate: NavigateFn) {
+  switch (error.code) {
+    case "EMAIL_NOT_VERIFIED": return navigate("VerifyEmail");
+    case "PHONE_NOT_VERIFIED": return navigate("VerifyPhone");
+    case "PASSWORD_NOT_SET": return navigate("SetPassword");
+    case "INSTAGRAM_NOT_CONNECTED": return navigate("ConnectInstagram");
+    case "INSTAGRAM_RECONNECT_REQUIRED": return navigate("ReconnectInstagram");
+    default: return navigate("GenericErrorScreen");
+  }
+}
+```
+
+**UI example** (interstitial, not a toast):
+```
+┌─────────────────────────────────────────┐
+│         📱  Connect Instagram            │
+│                                           │
+│  You need to connect your Instagram      │
+│  account before creating automations.    │
+│                                           │
+│         [ Connect Instagram ]            │
+└─────────────────────────────────────────┘
+```
+
+### 404 Not Found
+
+| Source | Frontend behavior |
+|---|---|
+| Automation / Instagram account detail | Empty state: "This automation no longer exists" + back button — likely deleted elsewhere |
+| Expired `registration_id` | Restart registration from step 1, with a brief explanatory toast |
+
+### 409 Conflict
+
+| Source | Frontend behavior |
+|---|---|
+| Duplicate email/phone at registration or change | Inline field error: `"An account with this email already exists"` |
+| Duplicate automation keyword | Inline error on the keyword field |
+| Automation `PATCH` optimistic-concurrency conflict | **Cannot be distinguished from a duplicate-keyword 409 by response shape alone.** Always: roll back any optimistic UI change, refetch the resource, show `"This was changed elsewhere — please review and try again"` |
+| Google sign-in, existing unverified account | `"An account with this email already exists but is not yet verified — please verify it first"`, link to that flow, not a retry button |
+
+### 422 Unprocessable Entity
+
+Two sub-cases (see §10.1 shapes A vs B):
+- **Business-rule 422** (e.g. weak password, invalid regex) — usually one entry in `errors[]` with a
+  human-actionable message; show it inline, ideally client-mirrored before submit (see
+  [Chapter 12](12-forms.md)).
+- **Schema 422** — one entry per invalid field; map `errors[].field` (a dotted path like
+  `body.email`) to your form's field-error state.
+
+```ts
+function applyFieldErrors(errors: ApiErrorDetail[], setFieldError: (field: string, msg: string) => void) {
+  for (const e of errors) {
+    if (e.field) {
+      const fieldName = e.field.split(".").pop()!; // "body.email" -> "email"
+      setFieldError(fieldName, e.message);
+    }
+  }
+}
+```
+
+### 429 Too Many Requests
+
+| Source | Window | Frontend behavior |
+|---|---|---|
+| OTP resend cooldown | 60s | Disable resend button, run a live countdown matching the server window |
+| OTP daily quota / brute-force login lock | Hours | Static message, **no countdown** (too long to usefully display) — e.g. `"Too many attempts. Please try again later or contact support."` |
+| General IP rate limit on an endpoint | 60s | Disable the action briefly; retry is safe after the window |
+
+**UI example** (OTP resend, mid-cooldown):
+```
+[ Resend code in 0:42 ]   ← disabled, live countdown
+```
+
+### 500 Internal Server Error
+
+Generic fallback only — never attempt to parse `message` for detail (there is none by design):
+```
+┌─────────────────────────────────────────┐
+│  Something went wrong.                   │
+│  Please try again. If this keeps         │
+│  happening, contact support and mention: │
+│  Request ID: 7e3c1a2f-...                │
+└─────────────────────────────────────────┘
+```
+Always surface the `X-Request-ID` response header here (see
+[Chapter 8 §8.4](08-api-layer.md#84-servicesinterceptorts--the-one-place-every-authenticated-call-goes-through))
+— it is the one piece of information that makes a support/debugging conversation tractable.
+
+### 502 External Service Error
+
+Google or Meta's API failed, or SMTP/MSG91 delivery failed. Always transient by nature — show a retry
+action:
+```
+┌─────────────────────────────────────────┐
+│  ⚠ Google is temporarily unavailable      │
+│         [ Try again ]                    │
+└─────────────────────────────────────────┘
+```
+
+## 10.3 A single error-mapping utility
+
+```ts
+// services/errorMessages.ts
+import { ApiError } from "./error";
+
+export function getDisplayMessage(error: ApiError): string {
+  if (error.code) {
+    const map: Record<string, string> = {
+      EMAIL_NOT_VERIFIED: "Please verify your email address.",
+      PHONE_NOT_VERIFIED: "Please verify your phone number.",
+      PASSWORD_NOT_SET: "Please set a password or link a Google account.",
+      INSTAGRAM_NOT_CONNECTED: "Please connect your Instagram account first.",
+      INSTAGRAM_RECONNECT_REQUIRED: "Your Instagram connection has expired. Please reconnect.",
+      UNAUTHORIZED: "Invalid credentials.",
+      NOT_FOUND: "We couldn't find that.",
+      CONFLICT: "This already exists or was changed elsewhere.",
+      RATE_LIMITED: "Too many attempts. Please try again later.",
+      EXTERNAL_SERVICE_ERROR: "A connected service is temporarily unavailable. Please try again.",
+    };
+    return map[error.code] ?? error.message;
+  }
+  if (error.errors.length > 0) return error.errors[0].message; // schema validation
+  return "Something went wrong. Please try again.";
+}
+```
+
+Use this in every toast/banner call site so error copy is centralized and consistent — never inline a
+raw `error.message` string directly in a component.
+
+## 10.4 Errors that are backend-internal and NEVER reach the frontend
+
+`CooldownActive` / `TriggerLimitExceeded` (both a form of `RATE_LIMITED`) are raised deep inside
+automation-service's comment-matching **worker**, not from any HTTP route — they silently suppress a DM
+send and never produce an API response. Do not build UI expecting to see these as errors from any
+endpoint call; they only affect whether a DM was sent for a given comment, invisibly to the frontend
+(see [Chapter 18](18-not-implemented.md#delivery-historydm-log) — there's no delivery-log endpoint to
+observe this outcome at all today).

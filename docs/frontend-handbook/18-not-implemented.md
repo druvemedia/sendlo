@@ -1,0 +1,167 @@
+# 18. Backend Features Not Yet Implemented
+
+## 18.1 The rule for this chapter
+
+Every feature below is something a typical SaaS product (and the generic brief this handbook was
+commissioned against) expects, but **does not exist anywhere in the Sendlo backend today** — confirmed
+by reading every router, service, model, and dependency file in `auth-service`, `instagram-service`,
+`automation-service`, and `webhook-service`.
+
+**Never delete or hide the UI for one of these outright just because the backend can't serve it yet.**
+Product and design may have already designed screens for some of these. The correct frontend strategy:
+
+1. **Build the screen/component**, exactly as designed.
+2. **Disable the interactive parts** (buttons, forms) rather than removing them.
+3. **Label it clearly** — a small "Coming soon" badge or an explanatory tooltip, using the
+   `ComingSoonCard`/`DisabledFeatureRow` primitives from
+   [Chapter 17 §17.9](17-reusable-components.md#179-placeholder-components-for-not-yet-implemented-features).
+4. **Leave a comment** in the code at the exact point a real integration would go, so a future engineer
+   (possibly you) finds it instantly:
+   ```ts
+   // TODO(backend): no endpoint exists yet for billing/plan data.
+   // See docs/frontend-handbook/18-not-implemented.md §Billing / Subscriptions.
+   // When added, expect something like GET /billing/subscription -> { plan, status, renews_at }.
+   function BillingScreen() {
+     return <ComingSoonCard title="Billing" description="Subscription management is coming soon." />;
+   }
+   ```
+5. **Never fabricate a fake success state.** A disabled "Upgrade Plan" button is honest; a button that
+   shows a fake success toast and does nothing server-side is not — it will erode trust in every other
+   part of the app that *does* work correctly.
+
+## 18.2 Payments / Subscriptions / Billing
+
+- **Current status**: no Stripe/Razorpay/payment-provider integration, no plan/tier model, no
+  subscription table, no billing endpoint anywhere in any service.
+- **What exists instead**: Redis-backed rate limits (per-IP, per-identifier) are the only
+  "usage-limiting" concept in the system — not tied to a plan or purchase in any way.
+- **Future plan**: would need a new `billing-service` (or a `billing` schema in an existing service),
+  a webhook receiver for the payment provider, and a plan/entitlement model that other services (most
+  likely automation-service, to cap automation count per plan) would need to start checking — a
+  structurally similar addition to today's capability gate (§4.11), but on plan tier rather than
+  identity verification.
+- **Placeholder behavior**: a visible, disabled "Billing" section in Settings with a "Coming soon"
+  label. Do not gate any existing feature (automation creation, Instagram connect) behind a fake plan
+  check — nothing in the backend enforces one today.
+
+## 18.3 Analytics
+
+- **Current status**: no analytics/reporting endpoint in any service. `DMSentEvent` and
+  `AutomationMatchedEvent` are published to RabbitMQ (see the event catalog in your integration
+  reference) but **nothing consumes them for reporting purposes** — the data isn't aggregated anywhere
+  queryable.
+- **Future plan**: a consumer service subscribing to `DMSentEvent`/`AutomationMatchedEvent`/
+  `CommentReceivedEvent`, materializing counts/timeseries into its own store, with a new read API.
+- **Placeholder behavior**: a Dashboard "Analytics" card/tab showing static/zeroed placeholder charts
+  labeled "Coming soon," not a chart wired to fabricated numbers.
+
+## 18.4 Notifications
+
+- **Current status**: `AuthSecurityEvent` is published on every security-relevant change (password/
+  email/phone change, Google link/unlink, mass session revoke, failed login) — but **it has zero
+  consumers**. There is no notifications table, no push-notification integration, no in-app bell/feed
+  data source.
+- **What partially exists instead**: auth-service sends a **best-effort security email** directly
+  (SMTP) alongside most of these actions — this is a side effect of the mutation itself, not a
+  queryable "notifications" resource; don't build a notifications feed that tries to read this from any
+  endpoint, there isn't one.
+- **Future plan**: a notification-service consuming `AuthSecurityEvent` (and ideally
+  `DMSentEvent`/`AutomationMatchedEvent`) into a real feed + push delivery (FCM/APNs).
+- **Placeholder behavior**: a bell icon that opens an empty state ("No notifications yet") rather than
+  being removed — this is one of the safer placeholders since an empty feed is indistinguishable from
+  "no notifications yet" to the user.
+
+## 18.5 Media Upload
+
+- **Current status**: no multipart/form-data endpoint anywhere, no MinIO/S3 or any object-storage SDK
+  dependency in any service, no media/content table.
+- **Future plan**: most likely a new `media-service` with presigned-URL uploads against an S3-compatible
+  store, an outbox-pattern events table (mirroring `webhook.events`'s existing shape), and a
+  transcoding/thumbnailing worker.
+- **Placeholder behavior**: if your design includes an avatar/profile-image upload control, render it
+  disabled with "Coming soon" — do not wire it to a client-only base64/local-storage fake upload, since
+  users will expect it to persist across sessions/devices and it won't.
+
+## 18.6 AI Features
+
+- **Current status**: nothing AI-related exists in this backend at all — no LLM integration, no
+  suggested-reply generation, no sentiment analysis on comments.
+- **Placeholder behavior**: if product has designed an "AI suggest a message template" button, disable
+  it with "Coming soon" — never fabricate a canned response and present it as AI-generated.
+
+## 18.7 Workspace / Team
+
+- **Current status**: there is exactly **one** account type and no concept of a team, workspace,
+  member invite, or shared ownership of an Instagram account/automation. `automation.automations.user_id`
+  and `instagram.instagram_accounts.user_id` are always a single individual creator's id.
+- **Future plan**: would require a new `workspace`/`membership` model and a fairly invasive change to
+  every existing ownership check (`get_automation`, `get_by_id` account lookups) across
+  automation-service and instagram-service.
+- **Placeholder behavior**: no "invite a teammate" UI should imply this works today — disable/hide it
+  behind "Coming soon," since even the ownership model underneath doesn't support multi-user access.
+
+## 18.8 Chat / DM Inbox
+
+- **Current status**: Sendlo only ever **sends** automated DMs (via
+  `instagram-service`'s `dm_delivery_worker`) — there is no endpoint to **read** a conversation thread,
+  no inbox model, no reply-tracking. `instagram.message_deliveries` records what was sent, but has
+  **zero API exposure** to the frontend today (see your integration reference's data-models chapter).
+- **Future plan**: would need a Graph API conversations/messages read integration plus a new endpoint
+  surface, entirely separate from the send-only pipeline that exists today.
+- **Placeholder behavior**: a "Messages" tab can exist as a disabled/coming-soon shell, but must not
+  imply real-time chat or read receipts are functional.
+
+## 18.9 Delivery History / DM Log
+
+- **Current status**: closely related to §18.8 but distinct — this is "show me a list of DMs my
+  automations have sent, and their status," which the backend **tracks internally**
+  (`instagram.message_deliveries`: recipient, message, status, timestamps, Meta message id) but **does
+  not expose via any endpoint**.
+- **Future plan**: the lowest-effort addition of everything in this chapter, since the data model
+  already exists — just needs a new `GET /deliveries` (or similar) endpoint on instagram-service.
+- **Placeholder behavior**: an automation detail screen can have a "Delivery History" tab shown as
+  empty/disabled with "Coming soon," since the data genuinely isn't reachable yet despite existing
+  server-side.
+
+## 18.10 Admin / Role System
+
+- **Current status**: no `role` field on the user model, no admin login, no staff/support tooling
+  endpoint anywhere.
+- **Placeholder behavior**: do not build any admin-specific navigation branch or "impersonate user"
+  tooling against this backend — there is no server-side concept of a privileged account to authorize
+  it.
+
+## 18.11 Outbound Webhooks (for third-party developers)
+
+- **Current status**: the only "webhook" concept in this system is **inbound** — Meta calling Sendlo's
+  `webhook-service`. There is no mechanism for a Sendlo customer to register their own callback URL and
+  receive events from Sendlo.
+- **Placeholder behavior**: a "Developer / Webhooks" settings section can exist as a disabled
+  "Coming soon" shell if product wants to reserve the navigation slot.
+
+## 18.12 Search
+
+- **Current status**: no full-text search or autocomplete endpoint anywhere. Every list (`GET
+  /automation`, `GET /accounts`, `GET /sessions`) returns its complete result set — filter/search it
+  client-side over the already-fetched array (see [Chapter 5](05-api-integration-guide.md) and
+  [Chapter 13](13-react-query-guide.md)) rather than building a server-search UI expecting a backend
+  contract that doesn't exist.
+
+## 18.13 Pagination (all lists)
+
+- **Current status**: no endpoint accepts `page`/`limit`/`cursor`, and no response ever populates
+  `metadata.page`/`page_size`/`total` (the envelope reserves the fields; every endpoint sets
+  `metadata: null`). See [Chapter 5](05-api-integration-guide.md) — every list is a full, unpaginated
+  array today.
+- **Placeholder behavior**: not applicable — there is nothing to disable here, just don't build
+  `useInfiniteQuery`/cursor UI against these endpoints. If a list ever grows large enough to need real
+  pagination, that is a backend contract change first, not a frontend-only fix.
+
+## 18.14 Realtime (WebSocket / SSE / Push)
+
+- **Current status**: no persistent-connection channel of any kind exists. The only "realtime-feeling"
+  behavior available is **polling** `GET /instagram/status` (see [Chapter 5](05-api-integration-guide.md)
+  and [Chapter 13 §13.2](13-react-query-guide.md)).
+- **Placeholder behavior**: not applicable to hide/disable — just don't build a live-updating
+  automation-match feed or DM-sent toast stream; there's no channel to source it from (see §18.9 for the
+  related "delivery history isn't exposed at all" gap).

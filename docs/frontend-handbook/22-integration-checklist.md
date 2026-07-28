@@ -1,0 +1,118 @@
+# 22. Integration Checklist
+
+The master checklist — every real integration point in the product, plus explicit "not applicable"
+markers for anything the generic brief expects but this backend doesn't support (see
+[Chapter 18](18-not-implemented.md) for the full explanation of each).
+
+## Authentication
+- [ ] Registration start (email path)
+- [ ] Registration start (phone path)
+- [ ] Registration resend OTP (+ 60s cooldown UI)
+- [ ] Registration verify OTP (both `next_step` branches)
+- [ ] Registration add missing identifier
+- [ ] Registration set password (account creation + auto-login)
+- [ ] Login (email identifier)
+- [ ] Login (phone identifier)
+- [ ] Login brute-force lock UI (429, 15-min window)
+- [ ] Google Sign-In (new account)
+- [ ] Google Sign-In (auto-link to existing verified account)
+- [ ] Google Sign-In (409 — existing unverified account conflict)
+- [ ] Google unlink (+ both 422 preconditions)
+- [ ] Forgot password (enumeration-safe messaging)
+- [ ] Reset password (session-wide revoke understood, no tokens returned)
+- [ ] Change password (current-session-survives behavior)
+- [ ] Change email (start + verify, 10-min pending TTL)
+- [ ] Change phone (start + verify, 10-min pending TTL — this is the Google-signup completion path)
+- [ ] Refresh (token rotation, always-overwrite-both-tokens)
+- [ ] Refresh reuse-detection (hard logout, tested per [Chapter 20 §20.8](20-testing-guide.md#208-expired-tokens--refresh))
+- [ ] Silent/proactive refresh (single-flight mutex)
+- [ ] Logout (single device)
+- [ ] Sessions list (`is_current` flag)
+- [ ] Revoke-all sessions (self-logout side effect)
+- [ ] Login history (distinct shape from sessions)
+- [ ] `GET /me` wired into a shared profile cache
+
+## Instagram
+- [ ] Connect flow (full redirect / system browser, not a background fetch)
+- [ ] OAuth callback — all 5 branches, all HTTP 200 (success / denied / missing params / invalid state /
+      no IG account found)
+- [ ] Status polling (conditional, self-terminating)
+- [ ] Accounts list (connected + disconnected rows)
+- [ ] Disconnect (+ confirm dialog)
+
+## Automation CRUD
+- [ ] Create (all 8 fields, all 5 match types)
+- [ ] Create — REGEX client-side pre-validation
+- [ ] Create — 409 duplicate-keyword handling
+- [ ] List (unpaginated, fixed server order understood)
+- [ ] Detail
+- [ ] Update — partial-field / explicit-null-vs-omitted semantics
+- [ ] Update — 409 optimistic-concurrency refetch-and-reapply flow
+- [ ] Update — optimistic `enabled` toggle with rollback
+- [ ] Delete (+ confirm dialog, soft-delete understood)
+- [ ] Capability-gate 403 handling on all five endpoints
+
+## Capability Gate / Onboarding
+- [ ] Derived onboarding-step selector (§7.4) implemented from `GET /me` + `GET /instagram/status`
+- [ ] All five 403 codes routed to the correct screen
+- [ ] Google-only-account phone-verification path reachable post-signup
+- [ ] Onboarding checklist widget on Dashboard (recommended, not required)
+
+## State Management
+- [ ] `authStore` (Zustand) — tokens + status only, no server-state duplication
+- [ ] `registrationStore` (Zustand) — ephemeral, never persisted
+- [ ] Onboarding step — derived selector, not its own store
+- [ ] React Query cache — every query from [Chapter 13](13-react-query-guide.md) present with its
+      documented `staleTime`/`retry`
+- [ ] Full invalidation map implemented ([Chapter 13 §13.4](13-react-query-guide.md#134-invalidation-map))
+
+## Mobile (Expo)
+- [ ] `expo-secure-store` for refresh token
+- [ ] `expo-auth-session` authorization-code Google flow (not id-token-only)
+- [ ] `expo-web-browser` `openAuthSessionAsync` for both Google and Instagram OAuth
+- [ ] Deep-link scheme registered and handled for Instagram callback
+- [ ] `AppState` resume handling (proactive refresh + `qk.sessions`/`qk.instagramStatus` invalidation)
+- [ ] Offline detection banner (NetInfo), no offline mutation queueing
+
+## Web (Next.js)
+- [ ] Token-storage strategy chosen and documented (client-held vs. server-vault — see
+      [Chapter 16 §16.1](16-web-integration.md#161-token-storage-on-web))
+- [ ] Middleware presence-check redirect (not a security boundary, just a UX optimization)
+- [ ] Route protection via `AuthProvider` + `CapabilityGate`, not middleware alone
+- [ ] OAuth callback pages are public routes with no auth guard
+- [ ] CORS origins registered on all three backend services for every deploy target including previews
+
+## Error Handling
+- [ ] All three envelope shapes mapped (typed / schema / generic)
+- [ ] Single `getDisplayMessage()` utility used everywhere — no inline raw error strings
+- [ ] All 401/403/404/409/422/429/500/502 behaviors match [Chapter 10](10-error-handling.md)'s table
+
+## Loading / Empty / Retry
+- [ ] Skeletons for automation list/detail, sessions, login history, Instagram accounts
+- [ ] Button-loading on every mutation trigger
+- [ ] Empty states for zero automations, zero Instagram accounts
+- [ ] Retry state on every failed query
+- [ ] Offline banner distinct from generic error state
+
+## Security
+- [ ] No backend secret in any frontend bundle
+- [ ] Refresh token never in plain/unencrypted storage on any platform
+- [ ] JWT never decoded for authorization decisions beyond the proactive-refresh `exp` check
+- [ ] CSP configured appropriately for the chosen web token-storage strategy
+
+## Explicitly Not Applicable — do not build against a nonexistent backend contract
+- [ ] ~~Payments / Subscriptions / Billing~~ — see [§18.2](18-not-implemented.md#182-payments--subscriptions--billing)
+- [ ] ~~Analytics dashboard data~~ — see [§18.3](18-not-implemented.md#183-analytics)
+- [ ] ~~Notifications feed~~ — see [§18.4](18-not-implemented.md#184-notifications)
+- [ ] ~~Media/file upload~~ — see [§18.5](18-not-implemented.md#185-media-upload)
+- [ ] ~~AI features~~ — see [§18.6](18-not-implemented.md#186-ai-features)
+- [ ] ~~Workspace / Team / multi-user~~ — see [§18.7](18-not-implemented.md#187-workspace--team)
+- [ ] ~~Chat / DM inbox reading~~ — see [§18.8](18-not-implemented.md#188-chat--dm-inbox)
+- [ ] ~~Delivery history / DM log~~ — see [§18.9](18-not-implemented.md#189-delivery-history--dm-log)
+- [ ] ~~Admin / role-based routes~~ — see [§18.10](18-not-implemented.md#1810-admin--role-system)
+- [ ] ~~Outbound webhooks for third parties~~ — see [§18.11](18-not-implemented.md#1811-outbound-webhooks-for-third-party-developers)
+- [ ] ~~Search endpoint~~ — see [§18.12](18-not-implemented.md#1812-search)
+- [ ] ~~Server-side pagination / infinite scroll~~ — see [§18.13](18-not-implemented.md#1813-pagination-all-lists)
+- [ ] ~~WebSocket / SSE / push realtime channel~~ — see [§18.14](18-not-implemented.md#1814-realtime-websocket--sse--push)
+- [ ] ~~Editable display name (`PATCH /me`)~~ — no such endpoint exists; see [Chapter 5](05-api-integration-guide.md#get-authme)
+- [ ] ~~Account merge~~ — no such flow exists; see [Chapter 4 §4.12 of the prior integration reference / this handbook's §on account merge](04-authentication-guide.md)

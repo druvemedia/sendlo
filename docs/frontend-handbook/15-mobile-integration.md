@@ -1,0 +1,150 @@
+# 15. Mobile Integration (Expo)
+
+## 15.1 Secure Storage
+
+Refresh tokens (and, optionally, access tokens) must go in `expo-secure-store`, never
+`AsyncStorage`/plain storage — the refresh token is a long-lived (30-day) bearer credential.
+
+```ts
+// services/secureTokenStorage.ts (Expo)
+import * as SecureStore from "expo-secure-store";
+
+const REFRESH_KEY = "sendlo.refreshToken";
+
+export const secureTokenStorage = {
+  async getRefreshToken() { return SecureStore.getItemAsync(REFRESH_KEY); },
+  async setRefreshToken(token: string) { await SecureStore.setItemAsync(REFRESH_KEY, token); },
+  async clear() { await SecureStore.deleteItemAsync(REFRESH_KEY); },
+};
+```
+
+Wire this into `AuthProvider` on boot (read → hydrate `authStore` → attempt silent refresh) and into
+`authStore.setTokens`/`clear` (persist on every token update, delete on logout) — see
+[Chapter 7 §7.7](07-state-management.md#77-persistent-storage--what-gets-persisted-what-doesnt).
+
+## 15.2 Google Login (Expo)
+
+Because auth-service uses the **authorization-code flow** (see
+[Chapter 4 §4.4](04-authentication-guide.md#44-google-sign-in)), Expo apps should use
+`expo-auth-session`'s **authorization code** grant (not the implicit/id-token-only grant), with the
+**same "Web application" Google OAuth client id** the backend is configured with:
+
+```ts
+import * as AuthSession from "expo-auth-session";
+import * as WebBrowser from "expo-web-browser";
+
+WebBrowser.maybeCompleteAuthSession();
+
+const discovery = { authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth" };
+
+function useGoogleAuthRequest() {
+  return AuthSession.useAuthRequest(
+    {
+      clientId: env.googleClientId,
+      redirectUri: env.googleRedirectUri, // an Expo/Auth proxy URI, or your own registered scheme
+      scopes: ["openid", "email", "profile"],
+      responseType: AuthSession.ResponseType.Code,
+    },
+    discovery
+  );
+}
+
+// on result.type === "success": result.params.code -> hand to useGoogleCallback().mutate({ code, redirect_uri: env.googleRedirectUri })
+```
+
+Do **not** attempt to send Google's `id_token` directly to the backend — auth-service's
+`/google/callback` expects an authorization **code** and performs the token exchange itself
+server-side with a client secret the mobile app never holds.
+
+## 15.3 Instagram OAuth (Expo)
+
+```ts
+import * as WebBrowser from "expo-web-browser";
+
+async function connectInstagram() {
+  const { authorization_url } = await instagram.connect();
+  const result = await WebBrowser.openAuthSessionAsync(authorization_url, "sendlo://instagram/callback");
+  if (result.type === "success" && result.url) {
+    const { code, state, error } = parseQueryParams(result.url);
+    // navigate to the InstagramCallbackScreen with these params, which then calls
+    // instagram.handleCallback({ code, state, error }) per Chapter 5 — remember, always HTTP 200,
+    // branch on the response body.
+  }
+}
+```
+
+`openAuthSessionAsync` is preferred over a plain in-app `WebView` for OAuth flows — it uses the
+platform's system browser context (ASWebAuthenticationSession on iOS, Custom Tabs on Android), which
+shares cookies with the user's already-logged-in Instagram/Facebook session and is Meta's/Google's
+recommended integration pattern; a fully embedded WebView is more likely to be flagged or to require
+the user to re-enter credentials.
+
+## 15.4 Deep Links
+
+`app.json`:
+```json
+{ "expo": { "scheme": "sendlo" } }
+```
+
+Handle the incoming URL in your root navigation setup:
+```ts
+import * as Linking from "expo-linking";
+
+function useDeepLinkRouter() {
+  useEffect(() => {
+    const sub = Linking.addEventListener("url", ({ url }) => {
+      const { path, queryParams } = Linking.parse(url);
+      if (path === "instagram/callback") {
+        router.push({ pathname: "/instagram-callback", params: queryParams });
+      }
+    });
+    return () => sub.remove();
+  }, []);
+}
+```
+
+## 15.5 Token Storage summary (mobile)
+
+| Token | Storage | Notes |
+|---|---|---|
+| Refresh token | `expo-secure-store` | Required — never plain storage |
+| Access token | `expo-secure-store` (recommended) or in-memory only | Short-lived; in-memory-only is acceptable but means a cold app relaunch always does one refresh round-trip before the first authenticated call |
+| `registration_id` | In-memory Zustand only (`registrationStore`) | Never persisted — see [Chapter 7 §7.3](07-state-management.md#73-registration-store) |
+
+## 15.6 Offline behavior
+
+There is no offline-mutation-queue support in this backend (no client-supplied idempotency keys on any
+write endpoint — see [Chapter 19](19-development-rules.md) and
+[Chapter 18](18-not-implemented.md)). On mobile specifically:
+- Use `@react-native-community/netinfo` to detect connectivity and show a persistent banner rather than
+  letting every query fail individually.
+- Do **not** queue automation create/update/delete mutations for later replay while offline — a replayed
+  create after connectivity returns risks a `409` duplicate-keyword conflict the user won't understand
+  out of context. Simply block the action with a "you're offline" message instead.
+- `GET` queries can safely serve stale cache while offline (React Query's default behavior) — just badge
+  the UI as "showing cached data" if you want to be explicit.
+
+## 15.7 Background / Resume behavior
+
+On `AppState` transitioning `background → active`:
+1. Re-run the proactive `ensureFreshAccessToken()` check (the access token may have expired while
+   backgrounded).
+2. Invalidate `qk.sessions` and `qk.instagramStatus` (both are `staleTime: 0` already, so a refetch on
+   next read is automatic — but proactively triggering it on resume gives a snappier UI for anyone
+   returning to the Sessions or Instagram-connect screen).
+3. Do **not** re-run the entire capability-gate navigation logic unconditionally on every resume — only
+   re-check it if the user is currently on a capability-gated screen, to avoid an unexpected redirect
+   away from an unrelated screen the user was already using.
+
+```ts
+useEffect(() => {
+  const sub = AppState.addEventListener("change", (state) => {
+    if (state === "active") {
+      ensureFreshAccessToken().catch(() => {/* handled inside — hard logout on failure */});
+      queryClient.invalidateQueries({ queryKey: qk.sessions });
+      queryClient.invalidateQueries({ queryKey: qk.instagramStatus });
+    }
+  });
+  return () => sub.remove();
+}, []);
+```
