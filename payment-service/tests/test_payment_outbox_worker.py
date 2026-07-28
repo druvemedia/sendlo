@@ -1,0 +1,320 @@
+"""End-to-end tests for `payment_outbox_worker`, against real Postgres and
+real RabbitMQ (actual publish, actually consumed back to verify message
+content) — not mocked. Razorpay HTTP is mocked via `respx` since none of
+these handlers actually need to call Razorpay (Subscription webhooks only
+read/write local state).
+
+Deliberately does NOT use the `db_session` rollback fixture — the worker
+opens its own session from the shared `database` singleton (a separate
+connection), so test data must be genuinely committed to be visible to it.
+Mirrors webhook-service's `test_outbox_worker.py` fixture pattern exactly.
+"""
+
+import asyncio
+import uuid
+from datetime import datetime, timezone
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import text
+
+from app.core.config import get_settings
+from app.db.session import database
+from app.models.enums import BillingInterval, PaymentStatus, ProcessingStatus, SubscriptionStatus
+from app.models.payment import Payment
+from app.models.plan import Plan
+from app.models.subscription import Subscription
+from app.models.webhook_event import WebhookEvent
+from app.repositories.payment_repository import PaymentRepository
+from app.repositories.plan_repository import PlanRepository
+from app.repositories.subscription_repository import SubscriptionRepository
+from app.repositories.webhook_event_repository import WebhookEventRepository
+from app.workers import payment_outbox_worker
+from sendlo_shared.event_bus import BaseEvent, EventConsumer, PaymentSucceededEvent, SubscriptionRenewedEvent
+from sendlo_shared.rabbitmq import RabbitMQClient
+
+RABBITMQ_URL = "amqp://sendlo:sendlo@localhost:5672/"
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _clean_tables():
+    async with database.session_scope() as session:
+        await session.execute(text("DELETE FROM payment.webhook_events"))
+    yield
+    await database.dispose()
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _fresh_rabbitmq_connection():
+    await payment_outbox_worker.rabbitmq_client.connect()
+    yield
+    await payment_outbox_worker.rabbitmq_client.close()
+
+
+async def _make_plan() -> Plan:
+    async with database.session_scope() as session:
+        return await PlanRepository(session).create(
+            Plan(
+                slug=f"p-{uuid.uuid4().hex[:12]}", name="Pro", amount=199900, currency="INR",
+                billing_interval=BillingInterval.MONTHLY,
+            )
+        )
+
+
+async def _make_subscription(*, plan_id, status: SubscriptionStatus, provider_subscription_id: str) -> Subscription:
+    async with database.session_scope() as session:
+        return await SubscriptionRepository(session).create(
+            Subscription(
+                user_id=uuid.uuid4(), plan_id=plan_id, status=status,
+                provider_subscription_id=provider_subscription_id,
+            )
+        )
+
+
+async def _create_committed_webhook_event(*, event_type: str, payload: dict) -> uuid.UUID:
+    async with database.session_scope() as session:
+        repo = WebhookEventRepository(session)
+        event = await repo.create_if_not_duplicate(
+            event_type=event_type, payload=payload, payload_fingerprint=uuid.uuid4().hex + uuid.uuid4().hex
+        )
+        assert event is not None
+        return event.id
+
+
+async def _fetch_webhook_event(event_id: uuid.UUID):
+    async with database.session_scope() as session:
+        return await session.get(WebhookEvent, event_id)
+
+
+async def _bind_observer(routing_keys: list[str]) -> tuple[RabbitMQClient, list[BaseEvent]]:
+    rabbitmq_client = RabbitMQClient(RABBITMQ_URL)
+    await rabbitmq_client.connect()
+    consumer = EventConsumer(rabbitmq_client)
+    received: list[BaseEvent] = []
+
+    async def handler(event):
+        received.append(event)
+
+    await consumer.consume(
+        queue_name=f"test-payment-outbox-observer-{uuid.uuid4().hex[:8]}", routing_keys=routing_keys, handler=handler
+    )
+    return rabbitmq_client, received
+
+
+@pytest.mark.asyncio
+async def test_payment_captured_with_matching_order_publishes_succeeded():
+    # `provider_order_id` has no unique constraint (only `provider_payment_id`
+    # does) — a static literal here would let a stale row from an earlier
+    # run of this exact test collide via `get_by_provider_order_id`'s
+    # unordered lookup, silently updating the WRONG row.
+    order_id = f"order_{uuid.uuid4().hex[:8]}"
+    plan = await _make_plan()
+    async with database.session_scope() as session:
+        payment = await PaymentRepository(session).create(
+            Payment(user_id=uuid.uuid4(), plan_id=plan.id, provider_order_id=order_id, amount=199900, currency="INR")
+        )
+
+    observer, received = await _bind_observer(["payment.succeeded"])
+    event_id = await _create_committed_webhook_event(
+        event_type="payment.captured",
+        payload={"event": "payment.captured", "payload": {"payment": {"entity": {
+            "id": f"pay_{uuid.uuid4().hex[:8]}", "order_id": order_id, "amount": 199900, "currency": "INR", "method": "card",
+        }}}},
+    )
+
+    processed = await payment_outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    # `run_once` sweeps the whole table; other test files/prior runs may
+    # leave their own committed PENDING `payment.captured` rows behind
+    # (e.g. `test_webhook_razorpay_api.py`'s API-level tests, which only
+    # store a webhook row and never run a worker pass) — assert on OUR
+    # specific event, not exact counts.
+    assert processed >= 1
+    matching = [e for e in received if e.payment_id == str(payment.id)]
+    assert len(matching) == 1
+
+    stored = await _fetch_webhook_event(event_id)
+    assert stored.processing_status == ProcessingStatus.PUBLISHED
+
+    async with database.session_scope() as session:
+        refreshed = await PaymentRepository(session).get_by_id(payment.id)
+        assert refreshed.status == PaymentStatus.CAPTURED
+
+    await observer.close()
+
+
+@pytest.mark.asyncio
+async def test_payment_captured_with_no_matching_order_is_safe_no_op():
+    event_id = await _create_committed_webhook_event(
+        event_type="payment.captured",
+        payload={"event": "payment.captured", "payload": {"payment": {"entity": {"id": "pay_orphan", "order_id": "order_never_existed", "amount": 100}}}},
+    )
+
+    processed = await payment_outbox_worker.run_once(settings=get_settings())
+    assert processed >= 1
+
+    stored = await _fetch_webhook_event(event_id)
+    assert stored.processing_status == ProcessingStatus.PUBLISHED  # no error, just nothing to do
+
+
+@pytest.mark.asyncio
+async def test_subscription_authenticated_activates_no_trial_subscription():
+    plan = await _make_plan()
+    provider_subscription_id = f"sub_{uuid.uuid4().hex[:8]}"
+    await _make_subscription(plan_id=plan.id, status=SubscriptionStatus.PENDING, provider_subscription_id=provider_subscription_id)
+
+    observer, received = await _bind_observer(["subscription.activated", "entitlement.changed"])
+    event_id = await _create_committed_webhook_event(
+        event_type="subscription.authenticated",
+        payload={"event": "subscription.authenticated", "payload": {"subscription": {"entity": {"id": provider_subscription_id}}}},
+    )
+
+    processed = await payment_outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    assert processed >= 1
+    event_names = {e.event_name for e in received}
+    assert {"subscription.activated", "entitlement.changed"}.issubset(event_names)
+
+    async with database.session_scope() as session:
+        refreshed = await SubscriptionRepository(session).get_by_provider_subscription_id(provider_subscription_id)
+        assert refreshed.status == SubscriptionStatus.ACTIVE
+
+    stored = await _fetch_webhook_event(event_id)
+    assert stored.processing_status == ProcessingStatus.PUBLISHED
+    await observer.close()
+
+
+@pytest.mark.asyncio
+async def test_subscription_charged_cycle2_creates_payment_and_renews():
+    plan = await _make_plan()
+    provider_subscription_id = f"sub_{uuid.uuid4().hex[:8]}"
+    await _make_subscription(plan_id=plan.id, status=SubscriptionStatus.ACTIVE, provider_subscription_id=provider_subscription_id)
+
+    observer, received = await _bind_observer(["payment.succeeded", "subscription.renewed", "entitlement.changed"])
+    current_end = int(datetime.now(timezone.utc).timestamp()) + 30 * 24 * 3600
+    event_id = await _create_committed_webhook_event(
+        event_type="subscription.charged",
+        payload={
+            "event": "subscription.charged",
+            "payload": {
+                "subscription": {"entity": {"id": provider_subscription_id, "current_end": current_end}},
+                "payment": {"entity": {"id": f"pay_{uuid.uuid4().hex[:8]}", "amount": 199900, "currency": "INR", "method": "card"}},
+            },
+        },
+    )
+
+    processed = await payment_outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    assert processed >= 1
+    event_names = {e.event_name for e in received}
+    assert event_names == {"payment.succeeded", "subscription.renewed", "entitlement.changed"}
+
+    stored = await _fetch_webhook_event(event_id)
+    assert stored.processing_status == ProcessingStatus.PUBLISHED
+    await observer.close()
+
+
+@pytest.mark.asyncio
+async def test_subscription_charged_before_activation_still_records_payment_but_skips_renewal():
+    """The cycle-1 dedup guard: a `subscription.charged` that arrives before
+    `.authenticated`/`.activated` still creates the Payment row (a real
+    charge did happen), but must NOT publish `SubscriptionRenewedEvent` —
+    that would double up with `.authenticated`'s own entitlement-changing
+    event once it's processed."""
+    plan = await _make_plan()
+    provider_subscription_id = f"sub_{uuid.uuid4().hex[:8]}"
+    await _make_subscription(plan_id=plan.id, status=SubscriptionStatus.PENDING, provider_subscription_id=provider_subscription_id)
+
+    observer, received = await _bind_observer(["payment.succeeded", "subscription.renewed"])
+    await _create_committed_webhook_event(
+        event_type="subscription.charged",
+        payload={
+            "event": "subscription.charged",
+            "payload": {
+                "subscription": {"entity": {"id": provider_subscription_id}},
+                "payment": {"entity": {"id": f"pay_{uuid.uuid4().hex[:8]}", "amount": 199900, "currency": "INR"}},
+            },
+        },
+    )
+
+    processed = await payment_outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    assert processed >= 1
+    event_names = {e.event_name for e in received}
+    assert event_names == {"payment.succeeded"}  # renewed event guarded out
+
+    async with database.session_scope() as session:
+        payments = await PaymentRepository(session).list_for_user(
+            (await SubscriptionRepository(session).get_by_provider_subscription_id(provider_subscription_id)).user_id
+        )
+    assert len(payments) == 1
+    await observer.close()
+
+
+@pytest.mark.asyncio
+async def test_unknown_event_type_is_marked_published_with_no_domain_events():
+    event_id = await _create_committed_webhook_event(
+        event_type="some.unhandled.event", payload={"event": "some.unhandled.event", "payload": {}}
+    )
+
+    processed = await payment_outbox_worker.run_once(settings=get_settings())
+    assert processed >= 1
+
+    stored = await _fetch_webhook_event(event_id)
+    assert stored.processing_status == ProcessingStatus.PUBLISHED
+
+
+@pytest.mark.asyncio
+async def test_handler_exception_schedules_retry_with_backoff():
+    """`subscription.charged` referencing a provider_subscription_id we
+    don't recognize at all is a genuine processing failure — not a guarded
+    no-op — and must go through the normal retry/backoff path."""
+    event_id = await _create_committed_webhook_event(
+        event_type="subscription.charged",
+        payload={
+            "event": "subscription.charged",
+            "payload": {
+                "subscription": {"entity": {"id": "sub_never_existed"}},
+                "payment": {"entity": {"id": "pay_x", "amount": 100}},
+            },
+        },
+    )
+
+    processed = await payment_outbox_worker.run_once(settings=get_settings())
+    assert processed >= 1
+
+    stored = await _fetch_webhook_event(event_id)
+    assert stored.processing_status == ProcessingStatus.PENDING
+    assert stored.publish_attempts == 1
+    assert stored.next_retry_at is not None
+    assert stored.last_error is not None
+
+
+@pytest.mark.asyncio
+async def test_exhausted_retries_marks_webhook_event_failed():
+    settings = get_settings().model_copy(update={"outbox_max_publish_attempts": 2})
+    event_id = await _create_committed_webhook_event(
+        event_type="subscription.charged",
+        payload={
+            "event": "subscription.charged",
+            "payload": {"subscription": {"entity": {"id": "sub_never_existed_2"}}, "payment": {"entity": {"id": "pay_y", "amount": 100}}},
+        },
+    )
+
+    await payment_outbox_worker.run_once(settings=settings)
+    stored = await _fetch_webhook_event(event_id)
+    assert stored.processing_status == ProcessingStatus.PENDING
+
+    async with database.session_scope() as session:
+        repo = WebhookEventRepository(session)
+        event_in_session = await repo.get_by_payload_fingerprint(stored.payload_fingerprint)
+        event_in_session.next_retry_at = None
+
+    await payment_outbox_worker.run_once(settings=settings)
+    stored = await _fetch_webhook_event(event_id)
+    assert stored.processing_status == ProcessingStatus.FAILED
+    assert stored.publish_attempts == 2

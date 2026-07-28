@@ -1,0 +1,89 @@
+"""FastAPI dependency wiring for payment-service's routes."""
+
+import uuid
+
+from fastapi import Depends
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
+from app.core.rabbitmq import event_publisher
+from app.core.redis import redis_client
+from app.db.session import get_db
+from app.repositories.audit_log_repository import AuditLogRepository
+from app.repositories.invoice_repository import InvoiceRepository
+from app.repositories.payment_repository import PaymentRepository
+from app.repositories.plan_repository import PlanRepository
+from app.repositories.subscription_repository import SubscriptionRepository
+from app.repositories.webhook_event_repository import WebhookEventRepository
+from app.services.checkout_service import CheckoutService
+from app.services.invoice_service import InvoiceService
+from app.services.payment_service import PaymentService
+from app.services.plan_service import PlanService
+from app.services.razorpay_provider import RazorpayProvider
+from app.services.subscription_service import SubscriptionService
+from app.services.webhook_service import RazorpayWebhookService
+from sendlo_shared.redis import build_rate_limit_dependency
+from sendlo_shared.security import build_current_user_id_dependency
+
+settings = get_settings()
+
+
+def get_plan_service(db: AsyncSession = Depends(get_db)) -> PlanService:
+    return PlanService(plan_repo=PlanRepository(db))
+
+
+def get_subscription_service(db: AsyncSession = Depends(get_db)) -> SubscriptionService:
+    return SubscriptionService(
+        plan_repo=PlanRepository(db),
+        subscription_repo=SubscriptionRepository(db),
+        audit_log_repo=AuditLogRepository(db),
+        razorpay=RazorpayProvider(settings),
+        event_publisher=event_publisher,
+        settings=settings,
+    )
+
+
+def get_checkout_service(db: AsyncSession = Depends(get_db)) -> CheckoutService:
+    return CheckoutService(
+        settings=settings,
+        plan_repo=PlanRepository(db),
+        payment_repo=PaymentRepository(db),
+        subscription_service=get_subscription_service(db),
+        razorpay=RazorpayProvider(settings),
+        redis_client=redis_client,
+    )
+
+
+def get_payment_service(db: AsyncSession = Depends(get_db)) -> PaymentService:
+    return PaymentService(payment_repo=PaymentRepository(db), audit_log_repo=AuditLogRepository(db))
+
+
+def get_invoice_service(db: AsyncSession = Depends(get_db)) -> InvoiceService:
+    return InvoiceService(
+        invoice_repo=InvoiceRepository(db),
+        subscription_repo=SubscriptionRepository(db),
+        payment_repo=PaymentRepository(db),
+    )
+
+
+def get_webhook_service(db: AsyncSession = Depends(get_db)) -> RazorpayWebhookService:
+    return RazorpayWebhookService(
+        settings=settings, webhook_event_repo=WebhookEventRepository(db), redis_client=redis_client
+    )
+
+
+_get_current_user_id_str = build_current_user_id_dependency(
+    secret_key=settings.jwt_secret_key,
+    algorithm=settings.jwt_algorithm,
+    issuer=settings.jwt_issuer,
+    audience=settings.jwt_audience,
+)
+
+
+async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) -> uuid.UUID:
+    return uuid.UUID(user_id)
+
+
+checkout_rate_limiter = build_rate_limit_dependency(
+    redis_client, limit=settings.checkout_rate_limit_per_minute, window_seconds=60, scope="checkout"
+)

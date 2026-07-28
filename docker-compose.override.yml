@@ -41,3 +41,7 @@ services:
   webhook-service:
     ports:
       - "8018:8000"
+
+  payment-service:
+    ports:
+      - "8019:8000"

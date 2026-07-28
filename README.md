@@ -13,21 +13,26 @@ added in Milestone 10.5.
 - `instagram-service` — Meta OAuth, Graph API, sending DMs (port 8016)
 - `automation-service` — automation CRUD, keyword matching engine (port 8017)
 - `webhook-service` — Meta webhook verification & ingestion (port 8018)
+- `payment-service` — Razorpay-backed one-time payments & subscriptions (port 8019)
 - `shared-lib` — shared config/database/cache/queue/security/logging code
 
 Since Milestone 10.5, a single Nginx reverse proxy also sits in front of
-all four services — see "Development vs. production" below.
+all five services — see "Development vs. production" below.
 
 ## Local development
 
 1. Copy each service's `.env.example` to `.env`:
 
    ```bash
-   for svc in auth-service instagram-service automation-service webhook-service; do
+   for svc in auth-service instagram-service automation-service webhook-service payment-service; do
      cp "$svc/.env.example" "$svc/.env"
    done
    cp .env.example .env   # DOMAIN / NGINX_HTTP_PORT / NGINX_HTTPS_PORT
    ```
+
+   `payment-service/.env` also needs real Razorpay Test Mode credentials
+   (`RAZORPAY_KEY_ID`/`RAZORPAY_KEY_SECRET`/`RAZORPAY_WEBHOOK_SECRET`) to
+   actually reach Razorpay — everything else works with the defaults.
 
 2. Start everything:
 
@@ -41,8 +46,17 @@ all four services — see "Development vs. production" below.
    - http://localhost:8016/health · http://localhost:8016/docs
    - http://localhost:8017/health · http://localhost:8017/docs
    - http://localhost:8018/health · http://localhost:8018/docs
+   - http://localhost:8019/health · http://localhost:8019/docs
 
 RabbitMQ management UI: http://localhost:15672 (user/pass: `sendlo` / `sendlo`).
+
+4. Seed subscription plans (no plan-authoring API exists on purpose — see
+   `payment-service/app/scripts/seed_plans.py`; idempotent, safe to re-run
+   after editing pricing):
+
+   ```bash
+   docker compose exec payment-service python -m app.scripts.seed_plans
+   ```
 
 ## Development vs. production
 
@@ -63,7 +77,7 @@ docker compose -f docker-compose.yml up --build -d
 ```
 
 In this mode, `auth-service`/`instagram-service`/`automation-service`/
-`webhook-service` and Postgres/Redis/RabbitMQ are reachable only from
+`webhook-service`/`payment-service` and Postgres/Redis/RabbitMQ are reachable only from
 inside the `sendlo-network` Docker network — Nginx (ports 80/443) is the
 only publicly exposed entry point. See
 [`infra/nginx/README.md`](infra/nginx/README.md) for enabling HTTPS
