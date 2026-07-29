@@ -19,7 +19,7 @@ from typing import Any
 @dataclass
 class ParsedComment:
     meta_field: str
-    facebook_page_id: str | None
+    instagram_user_id: str | None
     comment_id: str | None
     media_id: str | None
     commenter_instagram_id: str | None
@@ -38,7 +38,9 @@ def parse_comment_events(payload: dict) -> list[ParsedComment]:
     parsed: list[ParsedComment] = []
 
     for entry in payload.get("entry", []):
-        page_id = entry.get("id")
+        # Under Instagram Login this is the Instagram account's own scoped
+        # id directly (Meta no longer routes this through a Facebook Page).
+        instagram_user_id = entry.get("id")
         for change in entry.get("changes", []):
             field = change.get("field")
             if field != "comments":
@@ -51,7 +53,7 @@ def parse_comment_events(payload: dict) -> list[ParsedComment]:
             parsed.append(
                 ParsedComment(
                     meta_field=field,
-                    facebook_page_id=page_id,
+                    instagram_user_id=instagram_user_id,
                     comment_id=value.get("id"),
                     media_id=media.get("id"),
                     commenter_instagram_id=from_user.get("id"),

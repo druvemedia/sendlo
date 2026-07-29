@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, Query
 from app.api.deps import get_current_user_id, get_oauth_service
 from app.core.redis import redis_client
 from app.schemas.oauth import ConnectResponse, InstagramAccountResponse
-from app.services.oauth_service import InstagramOAuthService, NoInstagramAccountFoundError
+from app.services.oauth_service import InstagramOAuthService, UnsupportedAccountTypeError
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import success_response
 
@@ -58,7 +58,7 @@ async def callback(
 
     try:
         account = await oauth_service.handle_callback(code=code, state=state)
-    except NoInstagramAccountFoundError as exc:
+    except UnsupportedAccountTypeError as exc:
         return success_response(message=str(exc), data=None)
 
     return success_response(

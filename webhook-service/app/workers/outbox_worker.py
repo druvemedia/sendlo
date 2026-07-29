@@ -6,7 +6,7 @@ in docker-compose), separate from the API process — a crash or slow poll
 loop here must never affect webhook ingestion, and vice versa.
 
 Flow per due row:
-  1. Resolve `facebook_page_id` -> Sendlo account via the Redis cache
+  1. Resolve `instagram_user_id` -> Sendlo account via the Redis cache
      instagram-service maintains (`sendlo_shared.cache.instagram_account`) —
      no synchronous HTTP call to instagram-service.
   2. If resolved, publish `CommentReceivedEvent`; mark PUBLISHED.
@@ -32,10 +32,10 @@ from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
 logger = get_logger("webhook-service.outbox_worker")
 
 
-async def _resolve_account(facebook_page_id: str | None) -> InstagramAccountCacheEntry | None:
-    if facebook_page_id is None:
+async def _resolve_account(instagram_user_id: str | None) -> InstagramAccountCacheEntry | None:
+    if instagram_user_id is None:
         return None
-    cached = await redis_client.get_json(instagram_account_cache_key(facebook_page_id))
+    cached = await redis_client.get_json(instagram_account_cache_key(instagram_user_id))
     if cached is None:
         return None
     entry = InstagramAccountCacheEntry.model_validate(cached)
@@ -81,14 +81,14 @@ async def _handle_failure(
 
 
 async def _process_event(event: Event, *, event_repo: EventRepository, settings: Settings) -> None:
-    account = await _resolve_account(event.facebook_page_id)
+    account = await _resolve_account(event.instagram_user_id)
 
     if account is None:
         await _handle_failure(
             event,
             event_repo=event_repo,
             settings=settings,
-            error=f"No connected account found for facebook_page_id={event.facebook_page_id!r}",
+            error=f"No connected account found for instagram_user_id={event.instagram_user_id!r}",
         )
         return
 

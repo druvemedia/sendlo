@@ -81,6 +81,17 @@ function handleCapabilityError(error: ApiError, navigate: NavigateFn) {
 |---|---|
 | Automation / Instagram account detail | Empty state: "This automation no longer exists" + back button — likely deleted elsewhere |
 | Expired `registration_id` | Restart registration from step 1, with a brief explanatory toast |
+| `GET /subscription` — no subscription yet, or only terminal ones | **Not an error state** — route to the Plans/Pricing screen, no toast needed |
+| `POST /checkout/order` — `PlanNotFound` (deleted/deactivated plan) | Refetch `GET /plans` and show "This plan is no longer available" |
+| `GET/POST /subscription/{cancel,resume}` — `SubscriptionNotFound` | Should be unreachable if the UI only shows cancel/resume when `GET /subscription` succeeded; treat as a bug signal |
+| `GET /payments/{id}`, `GET /invoices` detail lookups | Not found or not owned — same "no enumeration" pattern as automation/Instagram account detail |
+
+> **Payment-service 404s all share the generic `errors[0].code === "NOT_FOUND"`** — unlike the
+> capability-gate 403s (§below), `PlanNotFound`/`SubscriptionNotFound`/`PaymentNotFound`/
+> `InvoiceNotFound` do **not** define their own distinct machine code; they only differ by
+> `message` text (`"Plan not found"`, `"Subscription not found"`, etc.). If you need to branch UI
+> behavior differently per case (as the table above does), match on the endpoint you called, not on
+> `error.code` — the code alone cannot distinguish them.
 
 ### 409 Conflict
 
@@ -90,6 +101,13 @@ function handleCapabilityError(error: ApiError, navigate: NavigateFn) {
 | Duplicate automation keyword | Inline error on the keyword field |
 | Automation `PATCH` optimistic-concurrency conflict | **Cannot be distinguished from a duplicate-keyword 409 by response shape alone.** Always: roll back any optimistic UI change, refetch the resource, show `"This was changed elsewhere — please review and try again"` |
 | Google sign-in, existing unverified account | `"An account with this email already exists but is not yet verified — please verify it first"`, link to that flow, not a retry button |
+| `POST /checkout/order` — `SubscriptionAlreadyExists` | The user already has a non-terminal subscription — route to the Subscription screen (`GET /subscription`) instead of retrying checkout; message: `"You already have an active subscription"` |
+| `POST /checkout/order` — `CheckoutInProgress` | A genuinely concurrent duplicate request (same plan, overlapping in-flight) — show `"Checkout already in progress"` and disable retry for a few seconds, don't resubmit immediately |
+| `POST /subscription/cancel` or `/resume` — `SubscriptionAlreadyTerminal` | `"This subscription has already ended"` — route to the Plans screen for a new subscription, since the existing one can't be revived |
+
+> Same generic-code caveat as 404s above: these payment `409`s also all report
+> `errors[0].code === "CONFLICT"` — distinguish them by which endpoint you called and the `message`
+> text, not by a dedicated code.
 
 ### 422 Unprocessable Entity
 
@@ -141,8 +159,12 @@ Always surface the `X-Request-ID` response header here (see
 
 ### 502 External Service Error
 
-Google or Meta's API failed, or SMTP/MSG91 delivery failed. Always transient by nature — show a retry
-action:
+Google or Meta's API failed, SMTP/MSG91 delivery failed, or (payment-service) **Razorpay's** order/
+subscription-creation call failed. Always transient by nature — show a retry action. For a checkout
+502 specifically, it's safe to let the user retry the same "Subscribe"/"Pay" tap — the idempotency
+handling described in [Chapter 5](05-api-integration-guide.md#post-checkoutorder) means a retry with
+the same `Idempotency-Key` won't double-charge if the first attempt actually did partially succeed
+server-side before failing:
 ```
 ┌─────────────────────────────────────────┐
 │  ⚠ Google is temporarily unavailable      │

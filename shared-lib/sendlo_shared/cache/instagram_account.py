@@ -1,5 +1,5 @@
 """Cross-service cache contract for resolving a Meta webhook's raw
-`facebook_page_id` to the Sendlo account that owns it.
+`instagram_user_id` to the Sendlo account that owns it.
 
 instagram-service is the only service that owns the `instagram_accounts`
 table, but webhook-service's outbox worker (Milestone 6) needs this mapping
@@ -13,17 +13,27 @@ directly — no HTTP call, no coupling to instagram-service's schema.
 Both sides of this contract (the writer in instagram-service, the reader in
 webhook-service) must agree on the exact key format and value shape, so it
 lives here rather than being duplicated/re-derived in each service.
+
+Key format changed with the Instagram Login migration: it used to be keyed
+by a Facebook Page id (`by_page_id`) because Facebook Login for Business
+routed webhook events through a Page. Instagram Login has no Page at all —
+Meta's webhook `entry[].id` is the Instagram account's own scoped id
+directly — so the key is now derived from that id instead. This is a pure
+Redis cache (TTL-bounded, rebuilt on every connect/disconnect, and
+self-healing via `rebuild_instagram_status`), so renaming the key format
+outright is safe: there is no persisted data to migrate, only a cache that
+repopulates itself.
 """
 
 from pydantic import BaseModel
 
 
-def instagram_account_cache_key(facebook_page_id: str) -> str:
-    return f"instagram_account:by_page_id:{facebook_page_id}"
+def instagram_account_cache_key(instagram_user_id: str) -> str:
+    return f"instagram_account:by_instagram_user_id:{instagram_user_id}"
 
 
 class InstagramAccountCacheEntry(BaseModel):
-    """The value stored at `instagram_account_cache_key(facebook_page_id)`."""
+    """The value stored at `instagram_account_cache_key(instagram_user_id)`."""
 
     user_id: str
     instagram_account_id: str

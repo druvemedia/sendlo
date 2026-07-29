@@ -214,6 +214,20 @@ services:
     env_file:
       - ./instagram-service/.env
 
+  # --- Instagram Login migration ---
+  # Instagram Login long-lived tokens expire in ~60 days and must be
+  # actively refreshed, unlike the old Facebook Login Page tokens (see
+  # app/workers/token_refresh_worker.py).
+  token-refresh-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: instagram-service/Dockerfile
+    container_name: sendlo-token-refresh-worker
+    command: ["python", "-m", "app.workers.token_refresh_worker"]
+    env_file:
+      - ./instagram-service/.env
+
   # --- Milestone 10 background worker ---
   # Materializes CapabilityChangedEvent/InstagramStatusChangedEvent into
   # Redis for the capability gate — decoupled from both publishers, so it

@@ -90,7 +90,7 @@ class MetaWebhookService:
             meta_field=comment.meta_field,
             payload=payload,
             payload_fingerprint=fingerprint,
-            facebook_page_id=comment.facebook_page_id,
+            instagram_user_id=comment.instagram_user_id,
             comment_id=comment.comment_id,
             media_id=comment.media_id,
             commenter_instagram_id=comment.commenter_instagram_id,

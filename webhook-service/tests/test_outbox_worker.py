@@ -69,12 +69,12 @@ async def _fresh_worker_connections():
     await outbox_worker.redis_client.close()
 
 
-async def _seed_cache(facebook_page_id: str, *, user_id: str, instagram_account_id: str) -> None:
+async def _seed_cache(instagram_user_id: str, *, user_id: str, instagram_account_id: str) -> None:
     entry = InstagramAccountCacheEntry(
         user_id=user_id, instagram_account_id=instagram_account_id, connected=True
     )
     await outbox_worker.redis_client.set_json(
-        instagram_account_cache_key(facebook_page_id), entry.model_dump()
+        instagram_account_cache_key(instagram_user_id), entry.model_dump()
     )
 
 
@@ -95,16 +95,18 @@ async def _fetch_by_comment_id(comment_id: str):
 
 @pytest.mark.asyncio
 async def test_resolved_event_is_published_and_marked_published():
-    page_id = f"page-{uuid.uuid4().hex[:8]}"
+    instagram_user_id = f"ig-user-{uuid.uuid4().hex[:8]}"
     instagram_account_id = str(uuid.uuid4())
-    await _seed_cache(page_id, user_id=str(uuid.uuid4()), instagram_account_id=instagram_account_id)
+    await _seed_cache(
+        instagram_user_id, user_id=str(uuid.uuid4()), instagram_account_id=instagram_account_id
+    )
 
     comment_id = f"comment-{uuid.uuid4().hex[:8]}"
     await _create_committed_event(
         meta_field="comments",
         payload={"raw": "payload"},
         payload_fingerprint=uuid.uuid4().hex + uuid.uuid4().hex,
-        facebook_page_id=page_id,
+        instagram_user_id=instagram_user_id,
         comment_id=comment_id,
         media_id="media-1",
         commenter_instagram_id="commenter-1",
@@ -139,13 +141,13 @@ async def test_resolved_event_is_published_and_marked_published():
 
 
 @pytest.mark.asyncio
-async def test_unresolvable_page_id_is_retried_with_backoff():
+async def test_unresolvable_instagram_user_id_is_retried_with_backoff():
     comment_id = f"comment-{uuid.uuid4().hex[:8]}"
     await _create_committed_event(
         meta_field="comments",
         payload={},
         payload_fingerprint=uuid.uuid4().hex + uuid.uuid4().hex,
-        facebook_page_id=f"unregistered-page-{uuid.uuid4().hex[:8]}",
+        instagram_user_id=f"unregistered-ig-user-{uuid.uuid4().hex[:8]}",
         comment_id=comment_id,
     )
 
@@ -172,7 +174,7 @@ async def test_exhausted_retries_marks_event_failed():
         meta_field="comments",
         payload={},
         payload_fingerprint=uuid.uuid4().hex + uuid.uuid4().hex,
-        facebook_page_id=f"unregistered-page-{uuid.uuid4().hex[:8]}",
+        instagram_user_id=f"unregistered-ig-user-{uuid.uuid4().hex[:8]}",
         comment_id=comment_id,
     )
 

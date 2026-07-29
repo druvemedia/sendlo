@@ -824,8 +824,301 @@ invalidate `qk.automations` and navigate back to the list.
 
 ---
 
-## Health checks (all three services)
+## PAYMENT-SERVICE
 
-`GET /health` (unversioned, no `/api/v1` prefix, no auth) exists on every service. Not typically called
-by application UI — useful only for an internal status page. Returns `200` even when `data.status` is
-`"degraded"` — branch on `data.status`, not the HTTP status code, if you ever build this.
+> Real, implemented billing — Razorpay-based. **Not gated to anything else in the product** (see
+> [Chapter 1 §1.6](01-project-overview.md#16-service-responsibilities-frontend-relevant-summary)):
+> automation creation does not currently require an active subscription. Every route below except the
+> Razorpay webhook requires `Authorization: Bearer <access_token>`.
+
+### `GET /plans`
+
+| | |
+|---|---|
+| **Purpose** | List active, purchasable plans |
+| **Auth** | Required |
+| **Params** | none |
+
+**Success (200)**: `Plan[]` (unpaginated — see the `Plan` shape in
+[Chapter 9](09-typescript-models.md)). Includes one-time (`billing_interval: "ONE_TIME"`) and recurring
+(`"MONTHLY"`/`"YEARLY"`) plans in the same list — filter/group client-side if your pricing page
+separates them.
+
+**Cache strategy**: `staleTime: 5 * 60_000` (plans change rarely; there is no plan-authoring API at
+all — rows are seeded by a backend operational script, not created through any endpoint).
+
+**React Query hook**
+```ts
+function usePlans() {
+  return useQuery({ queryKey: qk.plans, queryFn: payment.listPlans, staleTime: 5 * 60_000 });
+}
+```
+
+**Example screen**: `PricingScreen` / `BillingPlansScreen` — a card per plan, "Select" button per card.
+
+---
+
+### `GET /plans/{plan_id}`
+
+| | |
+|---|---|
+| **Purpose** | Fetch one plan's detail |
+| **Auth** | Required |
+| **Params (path)** | `plan_id: string (UUID)` |
+
+**Success (200)**: `Plan`. **Errors**: `404` if not found or not active.
+
+---
+
+### `POST /checkout/order`
+
+| | |
+|---|---|
+| **Purpose** | Start a checkout — creates a Razorpay **order** (one-time plans) or a Razorpay **subscription** (recurring plans), depending on the plan's `billing_interval` |
+| **Auth** | Required |
+| **Headers** | `Idempotency-Key` (optional, strongly recommended — see below) |
+| **Rate limit** | 10 req / 60s per IP (`checkout` scope) |
+| **Body** | `{ plan_id: string (UUID) }` — **no amount field.** The backend always derives amount/currency from the referenced plan row; a client can never influence what gets charged. |
+
+**Success (201)** — shape depends on `checkout_type`:
+```ts
+// One-time plan (billing_interval: "ONE_TIME")
+{
+  checkout_type: "order",
+  razorpay_key_id: string,
+  plan: Plan,
+  order_id: string,       // Razorpay order_xxx — hand this to Razorpay Checkout.js
+  amount: number,          // paise
+  currency: string,        // "INR"
+}
+
+// Recurring plan (billing_interval: "MONTHLY" | "YEARLY")
+{
+  checkout_type: "subscription",
+  razorpay_key_id: string,
+  plan: Plan,
+  subscription_id: string,           // Sendlo's own subscription UUID
+  provider_subscription_id: string,  // Razorpay sub_xxx
+  short_url: string,                 // Razorpay's hosted mandate-authorization checkout page
+  status: "PENDING",                 // always PENDING at this point — no webhook has confirmed anything yet
+}
+```
+
+**Errors**: `404 PlanNotFound` (deleted/deactivated/nonexistent plan id); `409 SubscriptionAlreadyExists`
+(the user already has a non-terminal — `PENDING`/`TRIAL`/`ACTIVE`/`PAST_DUE` — subscription; only one is
+allowed at a time, so this only applies to the `"subscription"` checkout path); `409 CheckoutInProgress`
+(a duplicate request for the same `plan_id` arrived while the first was still being created — see
+idempotency note below); `502` if Razorpay's API call itself fails.
+
+**Idempotency — read this before wiring the "Subscribe"/"Pay" button**: send a client-generated
+`Idempotency-Key` header (any stable string per checkout attempt — a UUID generated once per button
+click is fine). If omitted, the backend falls back to a **plan-scoped** key
+(`auto:{plan_id}`), which means **two rapid clicks on the same plan will collide and return the exact
+same cached order/subscription rather than double-charging** — this is a safety net, not a replacement
+for disabling the button on click. A **different** plan_id is unaffected by any previous key. The
+response is cached server-side (Redis, 24h TTL by default) keyed by `(user_id, idempotency_key)`, so a
+retried identical request after a network blip returns the same checkout artifacts instead of creating
+a second charge attempt.
+
+**Frontend validation**: `plan_id` must come from `GET /plans` — there is no other way to discover a
+valid one.
+
+**State update / cache strategy**: no query to invalidate yet at this point — the subscription/payment
+only becomes "real" after the user completes Razorpay's widget and (for one-time orders) after the
+`payment.captured` webhook lands, or (for subscriptions) after `subscription.authenticated`. Invalidate
+`qk.subscription` and `qk.payments` **after** the checkout widget's own success callback fires (see
+below), not immediately on this call's response.
+
+**React Query hook**
+```ts
+function useCreateCheckout() {
+  return useMutation({
+    mutationFn: (input: { planId: string; idempotencyKey: string }) => payment.createCheckout(input),
+    retry: false,
+  });
+}
+```
+
+**Example screen flow — one-time order (web, Razorpay Checkout.js)**:
+```ts
+const checkout = useCreateCheckout();
+const qc = useQueryClient();
+
+async function handleSubscribeClick(planId: string) {
+  const idempotencyKey = crypto.randomUUID();
+  const result = await checkout.mutateAsync({ planId, idempotencyKey });
+
+  if (result.checkout_type === "order") {
+    const rzp = new window.Razorpay({
+      key: result.razorpay_key_id,
+      order_id: result.order_id,
+      amount: result.amount,
+      currency: result.currency,
+      handler: () => {
+        // Razorpay confirms success client-side; the AUTHORITATIVE confirmation is still the
+        // payment.captured webhook processed server-side (async). Treat this handler as "show an
+        // optimistic pending state," not as proof of payment.
+        qc.invalidateQueries({ queryKey: qk.payments });
+        router.push("/billing/processing");
+      },
+      modal: { ondismiss: () => { /* user closed the widget — no charge occurred */ } },
+    });
+    rzp.open();
+  } else {
+    // checkout_type === "subscription" — redirect to Razorpay's hosted mandate page
+    window.location.href = result.short_url;
+  }
+}
+```
+
+**Critical accuracy note**: Razorpay's client-side `handler` firing is **not** the source of truth that
+a payment succeeded — it only means the widget completed its interaction. The real state transition
+happens asynchronously via Razorpay's webhook → `payment-service`'s outbox worker →
+`PaymentSucceededEvent`/`SubscriptionActivatedEvent`. Your UI should show a "processing" state after the
+widget closes and then **poll** `GET /payments` or `GET /subscription` (see below) until the expected
+status actually lands — do not mark a purchase as complete purely from the client-side `handler`
+callback.
+
+---
+
+### `GET /subscription`
+
+| | |
+|---|---|
+| **Purpose** | The caller's current (non-terminal) subscription |
+| **Auth** | Required |
+
+**Success (200)**: `Subscription`. **Errors**: `404 SubscriptionNotFound` if the user has never
+subscribed, or their only subscription(s) are `CANCELLED`/`EXPIRED` (a terminal subscription is not
+"current" — treat a 404 here as "show the pricing page," not as an error state).
+
+**Cache strategy**: `staleTime: 0` while on a billing-related screen (poll after checkout, see above);
+otherwise a normal `staleTime: 30_000` elsewhere in the app (e.g. a small "Pro plan" badge in a nav bar).
+
+**React Query hook**
+```ts
+function useSubscription() {
+  return useQuery({
+    queryKey: qk.subscription,
+    queryFn: payment.getSubscription,
+    retry: (failureCount, error) => (error as ApiError).status !== 404 && failureCount < 1,
+  });
+}
+```
+
+`status` is one of `"PENDING" | "TRIAL" | "ACTIVE" | "PAST_DUE" | "CANCELLED" | "EXPIRED"` — see
+[Chapter 9](09-typescript-models.md) for what each means and the UI treatment per state (in particular,
+`PAST_DUE` means a renewal charge failed and Razorpay is retrying — show a "update payment method"
+nudge, though **there is no endpoint to update the underlying payment method** on an existing
+subscription; today the only remedies are wait for Razorpay's retries or cancel and re-subscribe).
+
+---
+
+### `POST /subscription/cancel`
+
+| | |
+|---|---|
+| **Purpose** | Cancel the current subscription |
+| **Auth** | Required |
+| **Body** | `{ cancel_at_period_end?: boolean }` — **default `true`** |
+
+**Success (200)**: updated `Subscription`.
+- `cancel_at_period_end: true` (default) — the subscription keeps working until its current paid period
+  ends; only a local flag flips immediately (`status` does **not** change to `CANCELLED` yet). Message:
+  `"Subscription will cancel at period end"`.
+- `cancel_at_period_end: false` — cancels **immediately** with Razorpay; `status` becomes `CANCELLED`
+  right away. Message: `"Subscription cancelled"`.
+
+**Errors**: `404 SubscriptionNotFound`; `409 SubscriptionAlreadyTerminal` (already `CANCELLED`/`EXPIRED`
+— nothing to cancel).
+
+**Frontend UX rule**: default your "Cancel subscription" button to the period-end behavior
+(`cancel_at_period_end: true`) — this is what users expect from "cancel my subscription" in virtually
+every consumer SaaS, and it's the field's own server-side default. Only expose the immediate-cancel
+option behind an explicit "cancel immediately instead" secondary action, with a confirm dialog stating
+they lose remaining paid access right now.
+
+**Cache strategy**: `setQueryData(qk.subscription, updated)`.
+
+---
+
+### `POST /subscription/resume`
+
+| | |
+|---|---|
+| **Purpose** | Undo a scheduled (`cancel_at_period_end: true`) cancellation |
+| **Auth** | Required |
+| **Body** | none |
+
+**Success (200)**: updated `Subscription` (`cancel_at_period_end: false` again). **Errors**: `404`;
+`409 SubscriptionAlreadyTerminal` (too late — the period already ended and the subscription is now
+genuinely `CANCELLED`/`EXPIRED`; a new subscription via checkout is required instead); a generic `409
+"No pending cancellation to resume"` if `cancel_at_period_end` wasn't set in the first place (button
+should be hidden/disabled in this state — don't rely on the error for this case).
+
+**Frontend rule**: only show a "Resume" action when `GET /subscription` shows
+`cancel_at_period_end: true` **and** `status` is still non-terminal — this button should not be visible
+otherwise.
+
+---
+
+### `GET /payments`
+
+| | |
+|---|---|
+| **Purpose** | The caller's payment history (one-time orders and every subscription billing-cycle charge) |
+| **Auth** | Required |
+
+**Success (200)**: `Payment[]` (unpaginated).
+
+**Cache strategy**: `staleTime: 30_000`, plus a one-time poll right after a checkout widget closes (see
+above) until the expected row's `status` becomes `CAPTURED`/`FAILED`.
+
+---
+
+### `GET /payments/{payment_id}`
+
+| | |
+|---|---|
+| **Purpose** | One payment's detail |
+| **Auth** | Required |
+| **Params (path)** | `payment_id: string (UUID)` |
+
+**Success (200)**: `Payment`. **Errors**: `404 PaymentNotFound` (not found or not owned).
+
+---
+
+### `GET /invoices`
+
+| | |
+|---|---|
+| **Purpose** | The caller's invoice history — a read-only mirror of Razorpay's own Invoice objects |
+| **Auth** | Required |
+
+**Success (200)**: `Invoice[]` (unpaginated). `invoice_url` links to Razorpay's own hosted
+invoice/receipt page — **there is no Sendlo-generated PDF or invoice numbering**; `provider_invoice_number`
+is Razorpay's value, stored verbatim.
+
+**Example screen**: `InvoiceHistoryScreen` — a simple list, each row linking out to `invoice_url`.
+
+---
+
+### `POST /webhook/razorpay` — **not called by any frontend, documented for completeness only**
+
+Razorpay calls this server-to-server, verified via `X-Razorpay-Signature`. No `Authorization` header.
+Always returns `200` immediately with no business logic run inline (mirrors `webhook-service`'s own
+design) — every state transition described above happens asynchronously afterward, in
+`payment-service`'s outbox worker. Never call this from a client app; it will not do anything useful
+(there is nothing for it to verify without a genuine Razorpay-signed body).
+
+---
+
+## Health checks (all five services)
+
+`GET /health` (unversioned, no `/api/v1` prefix, no auth) exists on every service including
+`payment-service`. Not typically called by application UI — useful only for an internal status page.
+Returns `200` even when `data.status` is `"degraded"` — branch on `data.status`, not the HTTP status
+code, if you ever build this. Behind Nginx, each service's health check is also reachable at a
+dedicated short path (`/auth/health`, `/instagram/health`, `/automation/health`, `/webhook/health`,
+`/payment/health`) — see [Chapter 1 §1.2](01-project-overview.md#12-system-architecture) for the full
+routing table, and `/nginx-health` for the gateway's own liveness check (touches no backend at all).

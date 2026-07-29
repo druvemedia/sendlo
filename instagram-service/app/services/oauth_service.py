@@ -9,6 +9,7 @@ import uuid
 from datetime import timedelta
 
 from app.core.config import Settings
+from app.models.enums import AccountType
 from app.models.instagram_account import InstagramAccount
 from app.repositories.instagram_account_repository import InstagramAccountRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
@@ -29,8 +30,22 @@ logger = get_logger("instagram-service.oauth")
 ACCOUNT_CACHE_TTL_SECONDS = 30 * 24 * 60 * 60
 
 
-class NoInstagramAccountFoundError(Exception):
-    """Raised when none of the user's Facebook Pages have a connected Instagram business account."""
+# --- LEGACY: Facebook Login for Business (commented out, not deleted) ---
+# class NoInstagramAccountFoundError(Exception):
+#     """Raised when none of the user's Facebook Pages have a connected Instagram business account."""
+
+
+class UnsupportedAccountTypeError(Exception):
+    """Raised when the account that completed Instagram Login isn't a
+    professional (Business/Creator) account.
+
+    Under the legacy flow this was never reachable in practice — a
+    Facebook Page's `instagram_business_account` field is only ever
+    populated for a linked *professional* account, so "not a business
+    account" was structurally impossible to observe here. Instagram Login
+    authenticates the Instagram account directly with no such structural
+    guarantee, so this is now an explicit application-level check.
+    """
 
 
 class InstagramOAuthService:
@@ -57,9 +72,13 @@ class InstagramOAuthService:
 
     async def _cache_account_mapping(self, account: InstagramAccount) -> None:
         """Lets webhook-service's outbox worker (Milestone 6) resolve a raw
-        `facebook_page_id` to this account without a synchronous HTTP call
-        to instagram-service on the webhook hot path — see
+        Meta webhook `entry[].id` to this account without a synchronous HTTP
+        call to instagram-service on the webhook hot path — see
         `sendlo_shared.cache.instagram_account` for why.
+
+        Under Instagram Login, `entry[].id` IS `instagram_user_id` directly
+        (there is no Facebook Page indirection), so the cache key is now
+        derived from that column instead of the old `facebook_page_id`.
         """
         if self._redis is None:
             return
@@ -69,7 +88,7 @@ class InstagramOAuthService:
             connected=account.connected,
         )
         await self._redis.set_json(
-            instagram_account_cache_key(account.facebook_page_id),
+            instagram_account_cache_key(account.instagram_user_id),
             entry.model_dump(),
             ttl_seconds=ACCOUNT_CACHE_TTL_SECONDS,
         )
@@ -98,8 +117,85 @@ class InstagramOAuthService:
         )
         return self._graph.build_authorization_url(state=state_record.state)
 
+    # --- LEGACY: Facebook Login for Business (commented out, not deleted).
+    # This is the Page-discovery loop the audit flagged as the single
+    # largest block of Facebook-Login-specific logic: enumerate every
+    # Facebook Page the user manages, find the first one with a linked
+    # Instagram Business Account, and use THAT page's access token. See
+    # `handle_callback` below for the Instagram Login replacement — there
+    # is no Page, no loop, and no "no page qualifies" failure mode, since
+    # the account that authorizes IS the account being connected.
+    # ------------------------------------------------------------------
+    # async def handle_callback_legacy(self, *, code: str, state: str) -> InstagramAccount:
+    #     state_record = await self._oauth_states.get_valid_by_state(state)
+    #     if state_record is None:
+    #         raise UnauthorizedException("Invalid, expired, or already-used OAuth state")
+    #     await self._oauth_states.mark_used(state_record)
+    #
+    #     short_lived_token = await self._graph.exchange_code_for_short_lived_token(code=code)
+    #     long_lived_token, expires_in = await self._graph.exchange_for_long_lived_token(
+    #         short_lived_token=short_lived_token
+    #     )
+    #
+    #     pages = await self._graph.get_facebook_pages(user_access_token=long_lived_token)
+    #
+    #     for page in pages:
+    #         page_id = page["id"]
+    #         page_access_token = page["access_token"]
+    #         instagram_user_id = await self._graph.get_instagram_business_account_id(
+    #             page_id=page_id, page_access_token=page_access_token
+    #         )
+    #         if instagram_user_id is None:
+    #             continue
+    #
+    #         details = await self._graph.get_instagram_account_details_legacy(
+    #             instagram_user_id=instagram_user_id, page_access_token=page_access_token
+    #         )
+    #
+    #         token_expires_at = None
+    #         if expires_in is not None:
+    #             token_expires_at = utcnow() + timedelta(seconds=expires_in)
+    #
+    #         account = await self._accounts.upsert_by_instagram_user_id(
+    #             user_id=state_record.user_id,
+    #             instagram_user_id=instagram_user_id,
+    #             facebook_page_id=page_id,
+    #             access_token=page_access_token,
+    #             business_account_id=instagram_user_id,
+    #             token_expires_at=token_expires_at,
+    #             username=details.get("username"),
+    #             account_type=details.get("account_type"),
+    #         )
+    #         account.last_refreshed_at = utcnow()
+    #
+    #         await self._graph.subscribe_page_webhooks(
+    #             page_id=page_id, page_access_token=page_access_token
+    #         )
+    #         await self._cache_account_mapping(account)
+    #         await self._publish_instagram_status_changed(account)
+    #
+    #         await self._publish(
+    #             InstagramAccountConnectedEvent(
+    #                 user_id=str(state_record.user_id),
+    #                 instagram_account_id=str(account.id),
+    #                 instagram_user_id=instagram_user_id,
+    #                 username=account.username,
+    #             )
+    #         )
+    #         return account
+    #
+    #     raise NoInstagramAccountFoundError(
+    #         "None of this user's Facebook Pages have a connected Instagram professional account"
+    #     )
+
     async def handle_callback(self, *, code: str, state: str) -> InstagramAccount:
-        """Complete the OAuth flow after Meta redirects back with `code`/`state`."""
+        """Complete the OAuth flow after Meta redirects back with `code`/`state`.
+
+        Instagram Login flow: code -> short-lived token (already carries the
+        account's own scoped `user_id`, no Page lookup) -> long-lived token
+        -> account details fetched with the account's OWN token -> persist
+        -> subscribe this account's webhooks -> cache -> publish.
+        """
         state_record = await self._oauth_states.get_valid_by_state(state)
         if state_record is None:
             raise UnauthorizedException("Invalid, expired, or already-used OAuth state")
@@ -107,65 +203,57 @@ class InstagramOAuthService:
         # failed exchange can't be retried by replaying this callback URL.
         await self._oauth_states.mark_used(state_record)
 
-        short_lived_token = await self._graph.exchange_code_for_short_lived_token(code=code)
+        short_lived_token, instagram_user_id = await self._graph.exchange_code_for_short_lived_token(
+            code=code
+        )
         long_lived_token, expires_in = await self._graph.exchange_for_long_lived_token(
             short_lived_token=short_lived_token
         )
 
-        pages = await self._graph.get_facebook_pages(user_access_token=long_lived_token)
+        details = await self._graph.get_instagram_account_details(access_token=long_lived_token)
+        # `/me` echoes the account's own id back — prefer it over the code
+        # exchange's `user_id` as the source of truth (same value in
+        # practice, but this is the more authoritative of the two calls).
+        instagram_user_id = str(details.get("user_id", instagram_user_id))
 
-        for page in pages:
-            page_id = page["id"]
-            page_access_token = page["access_token"]
-            instagram_user_id = await self._graph.get_instagram_business_account_id(
-                page_id=page_id, page_access_token=page_access_token
-            )
-            if instagram_user_id is None:
-                continue
-
-            details = await self._graph.get_instagram_account_details(
-                instagram_user_id=instagram_user_id, page_access_token=page_access_token
+        account_type = details.get("account_type")
+        if account_type == AccountType.PERSONAL.value:
+            raise UnsupportedAccountTypeError(
+                "This Instagram account is a personal account. Connect a "
+                "Business or Creator account to use Sendlo."
             )
 
-            token_expires_at = None
-            if expires_in is not None:
-                token_expires_at = utcnow() + timedelta(seconds=expires_in)
+        token_expires_at = None
+        if expires_in is not None:
+            token_expires_at = utcnow() + timedelta(seconds=expires_in)
 
-            account = await self._accounts.upsert_by_instagram_user_id(
-                user_id=state_record.user_id,
-                instagram_user_id=instagram_user_id,
-                facebook_page_id=page_id,
-                access_token=page_access_token,
-                business_account_id=instagram_user_id,
-                token_expires_at=token_expires_at,
-                username=details.get("username"),
-                account_type=details.get("account_type"),
-            )
-            account.last_refreshed_at = utcnow()
-
-            await self._graph.subscribe_page_webhooks(
-                page_id=page_id, page_access_token=page_access_token
-            )
-            await self._cache_account_mapping(account)
-            await self._publish_instagram_status_changed(account)
-
-            await self._publish(
-                InstagramAccountConnectedEvent(
-                    user_id=str(state_record.user_id),
-                    instagram_account_id=str(account.id),
-                    instagram_user_id=instagram_user_id,
-                    username=account.username,
-                )
-            )
-            logger.info(
-                "instagram_account.connected",
-                extra={"user_id": str(state_record.user_id), "instagram_account_id": str(account.id)},
-            )
-            return account
-
-        raise NoInstagramAccountFoundError(
-            "None of this user's Facebook Pages have a connected Instagram professional account"
+        account = await self._accounts.upsert_by_instagram_user_id(
+            user_id=state_record.user_id,
+            instagram_user_id=instagram_user_id,
+            access_token=long_lived_token,
+            token_expires_at=token_expires_at,
+            username=details.get("username"),
+            account_type=account_type,
         )
+        account.last_refreshed_at = utcnow()
+
+        await self._graph.subscribe_account_webhooks(access_token=long_lived_token)
+        await self._cache_account_mapping(account)
+        await self._publish_instagram_status_changed(account)
+
+        await self._publish(
+            InstagramAccountConnectedEvent(
+                user_id=str(state_record.user_id),
+                instagram_account_id=str(account.id),
+                instagram_user_id=instagram_user_id,
+                username=account.username,
+            )
+        )
+        logger.info(
+            "instagram_account.connected",
+            extra={"user_id": str(state_record.user_id), "instagram_account_id": str(account.id)},
+        )
+        return account
 
     async def list_accounts(self, *, user_id: uuid.UUID) -> list[InstagramAccount]:
         return await self._accounts.list_for_user(user_id)
@@ -175,9 +263,11 @@ class InstagramOAuthService:
         if account is None or account.user_id != user_id:
             raise NotFoundException("Instagram account not found")
 
-        await self._graph.unsubscribe_page_webhooks(
-            page_id=account.facebook_page_id, page_access_token=account.access_token
-        )
+        # --- LEGACY: Facebook Login for Business (commented out) ---
+        # await self._graph.unsubscribe_page_webhooks(
+        #     page_id=account.facebook_page_id, page_access_token=account.access_token
+        # )
+        await self._graph.unsubscribe_account_webhooks(access_token=account.access_token)
         await self._accounts.disconnect(account)
         await self._cache_account_mapping(account)
         await self._publish_instagram_status_changed(account)

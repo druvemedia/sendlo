@@ -73,7 +73,7 @@ def test_parses_single_comment():
 
     assert len(parsed) == 1
     comment = parsed[0]
-    assert comment.facebook_page_id == "17841400000000000"
+    assert comment.instagram_user_id == "17841400000000000"
     assert comment.comment_id == "17865799348089123"
     assert comment.media_id == "17900000000000000"
     assert comment.commenter_instagram_id == "12345678901234567"
@@ -86,7 +86,7 @@ def test_parses_multiple_entries_and_changes_in_one_batch():
 
     assert len(parsed) == 3
     assert [c.comment_id for c in parsed] == ["comment-a", "comment-b", "comment-c"]
-    assert [c.facebook_page_id for c in parsed] == ["page-1", "page-1", "page-2"]
+    assert [c.instagram_user_id for c in parsed] == ["page-1", "page-1", "page-2"]
 
 
 def test_ignores_non_comment_fields():

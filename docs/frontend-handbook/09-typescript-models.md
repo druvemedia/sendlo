@@ -157,6 +157,114 @@ export interface AutomationUpdateInput {
 }
 ```
 
+## `types/payment.ts`
+
+```ts
+export type BillingInterval = "MONTHLY" | "YEARLY" | "ONE_TIME";
+export type SubscriptionStatus = "PENDING" | "TRIAL" | "ACTIVE" | "PAST_DUE" | "CANCELLED" | "EXPIRED";
+export type PaymentStatus = "CREATED" | "AUTHORIZED" | "CAPTURED" | "FAILED" | "REFUNDED";
+export type InvoiceStatus = "ISSUED" | "PAID" | "VOID";
+
+export interface Plan {
+  id: string;                    // UUID
+  slug: string;
+  name: string;
+  description: string | null;
+  amount: number;                 // smallest currency unit (paise for INR — ₹1 = 100)
+  currency: string;               // "INR"
+  billing_interval: BillingInterval;
+  trial_days: number;             // 0 = no trial
+  created_at: string;
+}
+
+// Discriminated union on `checkout_type` — narrow on it before reading order_id/short_url.
+export interface CheckoutOrderResult {
+  checkout_type: "order";
+  razorpay_key_id: string;
+  plan: Plan;
+  order_id: string;
+  amount: number;
+  currency: string;
+}
+export interface CheckoutSubscriptionResult {
+  checkout_type: "subscription";
+  razorpay_key_id: string;
+  plan: Plan;
+  subscription_id: string;
+  provider_subscription_id: string;
+  short_url: string;
+  status: "PENDING";
+}
+export type CheckoutResult = CheckoutOrderResult | CheckoutSubscriptionResult;
+
+export interface CheckoutInput { plan_id: string; }
+
+export interface Subscription {
+  id: string;
+  plan_id: string;
+  status: SubscriptionStatus;
+  trial_end: string | null;
+  current_period_start: string | null;
+  current_period_end: string | null;
+  cancel_at_period_end: boolean;
+  cancelled_at: string | null;
+  short_url: string | null;       // Razorpay's hosted mandate page — present while PENDING
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SubscriptionCancelInput { cancel_at_period_end?: boolean; } // default true
+
+export interface Payment {
+  id: string;
+  plan_id: string;
+  subscription_id: string | null;         // null for a pure one-time purchase
+  provider_order_id: string | null;        // order_xxx — one-time checkout path only
+  provider_payment_id: string | null;      // pay_xxx
+  amount: number;
+  currency: string;
+  status: PaymentStatus;
+  method: string | null;                    // "card" | "upi" | "netbanking" | "wallet" | ...
+  error_code: string | null;
+  error_description: string | null;
+  captured_at: string | null;
+  created_at: string;
+}
+
+export interface Invoice {
+  id: string;
+  subscription_id: string | null;
+  payment_id: string | null;
+  provider_invoice_id: string;              // inv_xxx — Razorpay's id, stored verbatim
+  provider_invoice_number: string | null;    // Razorpay's own numbering — Sendlo generates none of its own
+  amount: number;
+  currency: string;
+  status: InvoiceStatus;
+  invoice_url: string | null;               // Razorpay's own hosted invoice/receipt page
+  issued_at: string | null;
+  paid_at: string | null;
+  created_at: string;
+}
+```
+
+### 9.6a Payment-specific gaps and gotchas
+
+- **No "update payment method" endpoint.** A `PAST_DUE` subscription (a renewal charge failed) has no
+  self-service remedy beyond waiting for Razorpay's automatic retries or cancelling and re-subscribing
+  — do not design a "update card" screen against an endpoint that doesn't exist.
+- **No plan-authoring API.** `GET /plans` is read-only; plan rows are seeded by a backend operational
+  script (`payment-service/app/scripts/seed_plans.py`), not created through any endpoint. There is no
+  admin UI concept here to build against either (consistent with
+  [Chapter 1 §1.3](01-project-overview.md#13-authentication-model) — no admin role exists).
+- **`amount`/`currency` are never client-supplied** — `POST /checkout/order`'s request body is just
+  `{ plan_id }`. Don't build a form that lets a user type a custom amount; there's no field for it and
+  the backend would reject an unknown field.
+- **Entitlement is not currently enforced anywhere else.** See
+  [Chapter 1 §1.6](01-project-overview.md#16-service-responsibilities-frontend-relevant-summary) — a
+  `SubscriptionStatus` of `ACTIVE`/`TRIAL` does not currently unlock or restrict any automation-service
+  behavior. Build the billing UI honestly (show real plan/subscription state) without implying a
+  feature-gate relationship the backend doesn't enforce.
+
 ## 9.7 Known gaps between the JWT/DB model and what `GET /me` exposes
 
 - **No `has_password` / `has_credential` boolean.** The backend's capability gate checks

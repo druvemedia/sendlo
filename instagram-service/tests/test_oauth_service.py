@@ -10,7 +10,7 @@ import pytest
 from app.core.config import get_settings
 from app.repositories.instagram_account_repository import InstagramAccountRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
-from app.services.oauth_service import InstagramOAuthService, NoInstagramAccountFoundError
+from app.services.oauth_service import InstagramOAuthService, UnsupportedAccountTypeError
 from sendlo_shared.exceptions import NotFoundException, UnauthorizedException
 from tests.fake_graph_client import FakeInstagramGraphClient
 
@@ -39,7 +39,6 @@ async def test_connect_then_callback_persists_account(db_session):
 
     assert account.user_id == user_id
     assert account.instagram_user_id == "fake-ig-user-id"
-    assert account.facebook_page_id == "page-1"
     assert account.username == "fake_creator"
     assert account.connected is True
 
@@ -51,9 +50,9 @@ async def test_callback_subscribes_webhooks(db_session):
 
     authorization_url = await service.create_connect_request(user_id=user_id)
     state = authorization_url.split("state=")[1]
-    await service.handle_callback(code="auth-code", state=state)
+    account = await service.handle_callback(code="auth-code", state=state)
 
-    assert graph_client.subscribed_pages == ["page-1"]
+    assert graph_client.subscribed_accounts == [account.access_token]
 
 
 async def test_callback_rejects_unknown_state(db_session):
@@ -75,14 +74,16 @@ async def test_callback_rejects_reused_state(db_session):
         await service.handle_callback(code="another-code", state=state)
 
 
-async def test_callback_raises_when_no_page_has_instagram_account(db_session):
-    graph_client = FakeInstagramGraphClient(instagram_business_account_ids={"page-1": None})
+async def test_callback_rejects_personal_accounts(db_session):
+    graph_client = FakeInstagramGraphClient(
+        account_details={"user_id": "fake-ig-user-id", "username": "joe", "account_type": "PERSONAL"}
+    )
     service = _make_service(db_session, graph_client)
     user_id = uuid.uuid4()
     authorization_url = await service.create_connect_request(user_id=user_id)
     state = authorization_url.split("state=")[1]
 
-    with pytest.raises(NoInstagramAccountFoundError):
+    with pytest.raises(UnsupportedAccountTypeError):
         await service.handle_callback(code="auth-code", state=state)
 
 
@@ -93,12 +94,13 @@ async def test_disconnect_unsubscribes_and_marks_disconnected(db_session):
     authorization_url = await service.create_connect_request(user_id=user_id)
     state = authorization_url.split("state=")[1]
     account = await service.handle_callback(code="auth-code", state=state)
+    access_token = account.access_token
 
     await service.disconnect(user_id=user_id, account_id=account.id)
 
     accounts = await service.list_accounts(user_id=user_id)
     assert accounts[0].connected is False
-    assert graph_client.unsubscribed_pages == ["page-1"]
+    assert graph_client.unsubscribed_accounts == [access_token]
 
 
 async def test_disconnect_rejects_other_users_account(db_session):

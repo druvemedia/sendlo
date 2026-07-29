@@ -63,10 +63,9 @@ class DeliveryManager:
 
         try:
             meta_message_id = await self._graph.send_dm(
-                instagram_user_id=account.instagram_user_id,
                 recipient_id=delivery.recipient_id,
                 message=delivery.message,
-                page_access_token=account.access_token,
+                access_token=account.access_token,
             )
         except ExternalServiceException as exc:
             await self._retry_later(delivery, error=str(exc))

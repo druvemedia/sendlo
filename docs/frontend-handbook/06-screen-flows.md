@@ -121,9 +121,15 @@ and `GET /instagram/status` (fresh, `staleTime: 0`) and routes to the **first** 
 - **Calls**: `GET /me` (cached), `GET /instagram/status` (cached), `GET /automation` (list, for a
   summary count/preview).
 - **State**: purely React Query — no dedicated Dashboard store.
-- **Navigation**: entry points to Automation List, Profile, Settings.
+- **Navigation**: entry points to Automation List, Profile, Settings, **Billing** (§6.17 — a real,
+  implemented section; not a placeholder).
 - **Empty state**: if `GET /automation` returns `[]`, show a "create your first automation" prompt
   instead of an empty list.
+- **Do not gate any Dashboard content on subscription status** — there is no plan/entitlement check
+  anywhere in automation-service today (see
+  [Chapter 1 §1.6](01-project-overview.md#16-service-responsibilities-frontend-relevant-summary)). A
+  "Pro plan" badge sourced from `GET /subscription` is fine to *show*; it must not *hide or disable*
+  anything else on this screen, since the backend doesn't either.
 
 ## 6.10 Automation List
 
@@ -185,3 +191,64 @@ shapes — do not merge them into one list component that tries to handle both.
 A confirm dialog → `POST /auth/logout` → clear `authStore` + entire React Query cache → navigate to
 Login. See [Chapter 4 §4.9](04-authentication-guide.md#auto-logout-triggers) for the other triggers
 that perform this same sequence automatically.
+
+## 6.17 Billing — Plans, Checkout, Subscription, Payment & Invoice History
+
+> This section is **real and implemented** (`payment-service`, Razorpay-based) — it is not one of the
+> Chapter 18 placeholders. Full endpoint detail in
+> [Chapter 5's PAYMENT-SERVICE section](05-api-integration-guide.md#payment-service).
+
+### Plans / Pricing screen
+- **Calls**: `GET /plans`.
+- **Content**: one card per active plan (mix of one-time and recurring — group/filter client-side by
+  `billing_interval`). Each card's action starts checkout for that plan.
+- **Loading/empty**: skeleton cards on load; an empty result (`[]`) is a genuine "nothing to sell yet"
+  state — show a neutral placeholder, not an error.
+
+### Checkout flow
+- **Trigger**: tapping "Subscribe"/"Buy" on a plan card → `POST /checkout/order` with a
+  **client-generated `Idempotency-Key`** (disable the button immediately on tap to avoid a second,
+  differently-keyed submission).
+- **Branch on `checkout_type`**:
+  - `"order"` (one-time plan) → open Razorpay Checkout.js (web) or `react-native-razorpay` (mobile,
+    see [Chapter 15](15-mobile-integration.md)) with the returned `order_id`/`amount`/`currency`.
+  - `"subscription"` (recurring plan) → redirect/open the returned `short_url` (Razorpay's own hosted
+    mandate-authorization page) — there is no in-app widget for this path, it's a full navigation away.
+- **After the widget/hosted page closes**: show a "processing your payment" interstitial and **poll**
+  `GET /subscription` (for the subscription path) or `GET /payments` (for the one-time path) until the
+  expected terminal status (`ACTIVE`/`TRIAL` or `CAPTURED`/`FAILED`) actually appears — the widget's own
+  client-side success callback is not proof of a completed charge (see
+  [Chapter 5](05-api-integration-guide.md#post-checkoutorder) for why). Cap the poll at a reasonable
+  timeout (e.g. 30s) with a "still processing — we'll notify you" fallback, since Razorpay's webhook can
+  take a few seconds to arrive and be processed by the outbox worker.
+- **Errors**: `404 PlanNotFound` (stale plan list — refetch `GET /plans`); `409
+  SubscriptionAlreadyExists` (user already has a non-terminal subscription — route to the existing
+  Subscription screen instead of retrying checkout); `409 CheckoutInProgress` (a genuinely concurrent
+  duplicate — show "checkout already in progress, please wait" rather than resubmitting).
+
+### Subscription management screen
+- **Calls**: `GET /subscription`.
+- **404 handling**: not an error — means "no active subscription," route to the Plans screen instead of
+  showing an error state.
+- **Cancel**: default action is `POST /subscription/cancel` with `cancel_at_period_end: true` (the
+  server-side default too) — label this clearly ("cancels at the end of your current billing period").
+  A secondary, confirm-dialog-gated action can call it with `cancel_at_period_end: false` for immediate
+  cancellation.
+- **Resume**: only show this action when `cancel_at_period_end: true` and `status` is still
+  non-terminal — calls `POST /subscription/resume`.
+- **`PAST_DUE` state**: show a "your last renewal payment failed, Razorpay will retry automatically"
+  notice — there is no "update payment method" action to offer (doesn't exist — see
+  [Chapter 9 §9.6a](09-typescript-models.md#96a-payment-specific-gaps-and-gotchas)).
+
+### Payment History screen
+- **Calls**: `GET /payments`.
+- **Content**: one row per one-time order or subscription billing-cycle charge, each with amount,
+  status, method, and timestamp.
+- Tapping a row can call `GET /payments/{id}` for detail, though the list response already contains
+  every field the detail response does — a detail screen is optional polish, not required to expose new
+  data.
+
+### Invoice History screen
+- **Calls**: `GET /invoices`.
+- **Content**: a simple list; each row links out to `invoice_url` (Razorpay's own hosted invoice page —
+  Sendlo generates no PDF or invoice numbering of its own).

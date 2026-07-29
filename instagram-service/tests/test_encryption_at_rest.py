@@ -21,7 +21,6 @@ async def test_access_token_is_ciphertext_in_the_database(db_session):
     account = await repo.upsert_by_instagram_user_id(
         user_id=uuid.uuid4(),
         instagram_user_id=f"ig-{uuid.uuid4().hex[:8]}",
-        facebook_page_id="page-encryption-test",
         access_token=plaintext_token,
     )
 

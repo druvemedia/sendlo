@@ -52,6 +52,22 @@ markers for anything the generic brief expects but this backend doesn't support 
 - [ ] Delete (+ confirm dialog, soft-delete understood)
 - [ ] Capability-gate 403 handling on all five endpoints
 
+## Billing (payment-service — real, implemented, see Chapter 5/6/9/13)
+- [ ] Plans list (`GET /plans`) — grouped/filtered by `billing_interval`
+- [ ] Checkout — one-time order path (Razorpay Checkout.js / `react-native-razorpay`)
+- [ ] Checkout — recurring subscription path (`short_url` redirect + deep-link return)
+- [ ] `Idempotency-Key` sent on every checkout attempt; button disabled immediately on tap
+- [ ] Post-checkout polling of `GET /subscription`/`GET /payments` (never trust the widget's client-side
+      success callback alone)
+- [ ] Subscription screen — `404` handled as "no subscription yet," not an error
+- [ ] Cancel (period-end default + immediate secondary action, each correctly labeled)
+- [ ] Resume (only shown when `cancel_at_period_end: true` and non-terminal)
+- [ ] `PAST_DUE` state messaging (no "update payment method" action — doesn't exist)
+- [ ] Payment history list
+- [ ] Invoice history list (links to Razorpay's own `invoice_url`, no Sendlo-generated PDF)
+- [ ] Confirmed billing screens are **not** capability-gated and do **not** gate any other feature
+      (automation creation in particular)
+
 ## Capability Gate / Onboarding
 - [ ] Derived onboarding-step selector (§7.4) implemented from `GET /me` + `GET /instagram/status`
 - [ ] All five 403 codes routed to the correct screen
@@ -101,7 +117,6 @@ markers for anything the generic brief expects but this backend doesn't support 
 - [ ] CSP configured appropriately for the chosen web token-storage strategy
 
 ## Explicitly Not Applicable — do not build against a nonexistent backend contract
-- [ ] ~~Payments / Subscriptions / Billing~~ — see [§18.2](18-not-implemented.md#182-payments--subscriptions--billing)
 - [ ] ~~Analytics dashboard data~~ — see [§18.3](18-not-implemented.md#183-analytics)
 - [ ] ~~Notifications feed~~ — see [§18.4](18-not-implemented.md#184-notifications)
 - [ ] ~~Media/file upload~~ — see [§18.5](18-not-implemented.md#185-media-upload)

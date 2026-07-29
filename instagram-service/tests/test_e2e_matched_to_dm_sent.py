@@ -67,8 +67,7 @@ async def test_automation_matched_to_dm_sent_end_to_end(_fresh_worker_connection
         account = await InstagramAccountRepository(session).upsert_by_instagram_user_id(
             user_id=uuid.uuid4(),
             instagram_user_id=f"ig-{uuid.uuid4().hex[:8]}",
-            facebook_page_id=f"page-{uuid.uuid4().hex[:8]}",
-            access_token="fake-page-token",
+            access_token="fake-ig-token",
         )
         account_id, user_id = account.id, account.user_id
 

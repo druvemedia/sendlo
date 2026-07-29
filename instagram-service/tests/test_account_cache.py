@@ -1,6 +1,6 @@
 """Verifies instagram-service actually writes/updates the shared Redis cache
 (`sendlo_shared.cache.instagram_account`) that webhook-service's Milestone 6
-outbox worker will read to resolve `facebook_page_id` -> account, without a
+outbox worker will read to resolve `instagram_user_id` -> account, without a
 synchronous HTTP call between the two services.
 """
 
@@ -39,7 +39,7 @@ def _make_service(db_session, redis_client) -> InstagramOAuthService:
     )
 
 
-async def test_connect_populates_page_id_cache(db_session, redis_client):
+async def test_connect_populates_instagram_user_id_cache(db_session, redis_client):
     service = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     authorization_url = await service.create_connect_request(user_id=user_id)
@@ -47,7 +47,7 @@ async def test_connect_populates_page_id_cache(db_session, redis_client):
 
     account = await service.handle_callback(code="auth-code", state=state)
 
-    cached = await redis_client.get_json(instagram_account_cache_key("page-1"))
+    cached = await redis_client.get_json(instagram_account_cache_key("fake-ig-user-id"))
     assert cached is not None
     entry = InstagramAccountCacheEntry.model_validate(cached)
     assert entry.user_id == str(user_id)
@@ -64,7 +64,7 @@ async def test_disconnect_marks_cache_entry_disconnected_not_deleted(db_session,
 
     await service.disconnect(user_id=user_id, account_id=account.id)
 
-    cached = await redis_client.get_json(instagram_account_cache_key("page-1"))
+    cached = await redis_client.get_json(instagram_account_cache_key("fake-ig-user-id"))
     assert cached is not None
     entry = InstagramAccountCacheEntry.model_validate(cached)
     assert entry.connected is False

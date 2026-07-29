@@ -5,6 +5,11 @@ Flutter/native client, with the equivalent idioms for each platform: a repositor
 of `api/`, a state-management library of that platform's choice instead of Zustand, etc.). Platform
 specifics are in [Chapter 15](15-mobile-integration.md) and [Chapter 16](16-web-integration.md).
 
+Four domains exist: **auth**, **instagram**, **automation**, and **payment** (billing — real and
+implemented, see [Chapter 1 §1.6](01-project-overview.md#16-service-responsibilities-frontend-relevant-summary)).
+Do not create stores/hooks for domains that don't exist yet (creator profile beyond `auth.users`,
+media, chat, notifications, analytics — see [Chapter 18](18-not-implemented.md)).
+
 ## 2.1 Layered architecture
 
 ```mermaid
@@ -35,6 +40,7 @@ src/
     auth.ts                      # auth-service endpoints
     instagram.ts                 # instagram-service endpoints
     automation.ts                 # automation-service endpoints
+    payment.ts                    # payment-service endpoints (plans, checkout, subscription, payments, invoices)
   services/                   # cross-cutting orchestration with its own state (not React state)
     interceptor.ts               # attaches Authorization header, handles 401 flow
     refresh.ts                   # single-flight token refresh mutex
@@ -70,6 +76,14 @@ src/
       useCreateAutomation.ts
       useUpdateAutomation.ts
       useDeleteAutomation.ts
+    payment/
+      usePlans.ts
+      useSubscription.ts
+      useCreateCheckout.ts
+      useCancelSubscription.ts
+      useResumeSubscription.ts
+      usePayments.ts
+      useInvoices.ts
   store/                       # Zustand — see Chapter 7
     authStore.ts
     registrationStore.ts
@@ -116,7 +130,7 @@ for the UI," and it's independently testable/mockable in a way a component-embed
 
 | Concern | Tool | Why |
 |---|---|---|
-| Anything that came from the backend (user profile, sessions, Instagram accounts/status, automations) | **React Query** | It's server state — has its own cache invalidation/staleness lifecycle that Zustand isn't built for |
+| Anything that came from the backend (user profile, sessions, Instagram accounts/status, automations, plans/subscription/payments/invoices) | **React Query** | It's server state — has its own cache invalidation/staleness lifecycle that Zustand isn't built for |
 | Access/refresh tokens, "am I authenticated" flag | **Zustand** (`authStore`) | Needs to be read outside of React Query's lifecycle (the interceptor, the refresh mutex) and persisted to secure storage |
 | In-progress registration (`registration_id`, current step) | **Zustand** (`registrationStore`) | Multi-step client-only flow state, ephemeral, never persisted long-term |
 | Derived onboarding/capability step | **A selector over React Query + Zustand data**, not its own fetched or stored state | There is no backend endpoint that returns "onboarding status" directly — it's computed from `GET /me` + `GET /instagram/status`. Storing it independently risks it drifting out of sync with its sources. |

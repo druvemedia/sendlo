@@ -29,20 +29,27 @@ Product and design may have already designed screens for some of these. The corr
    shows a fake success toast and does nothing server-side is not — it will erode trust in every other
    part of the app that *does* work correctly.
 
-## 18.2 Payments / Subscriptions / Billing
+## 18.2 Payments / Subscriptions / Billing — ⚠️ CORRECTION: this is now real and implemented
 
-- **Current status**: no Stripe/Razorpay/payment-provider integration, no plan/tier model, no
-  subscription table, no billing endpoint anywhere in any service.
-- **What exists instead**: Redis-backed rate limits (per-IP, per-identifier) are the only
-  "usage-limiting" concept in the system — not tied to a plan or purchase in any way.
-- **Future plan**: would need a new `billing-service` (or a `billing` schema in an existing service),
-  a webhook receiver for the payment provider, and a plan/entitlement model that other services (most
-  likely automation-service, to cap automation count per plan) would need to start checking — a
-  structurally similar addition to today's capability gate (§4.11), but on plan tier rather than
-  identity verification.
-- **Placeholder behavior**: a visible, disabled "Billing" section in Settings with a "Coming soon"
-  label. Do not gate any existing feature (automation creation, Instagram connect) behind a fake plan
-  check — nothing in the backend enforces one today.
+> **An earlier revision of this handbook incorrectly said this section did not exist.** It does — a
+> full `payment-service` (Razorpay-based) exists with plan listing, checkout (one-time orders and
+> recurring subscriptions), subscription cancel/resume, payment history, and invoice history. **Do not
+> build a disabled "Coming soon" placeholder for billing** — build the real thing per
+> [Chapter 5's PAYMENT-SERVICE section](05-api-integration-guide.md#payment-service) and
+> [Chapter 6 §6.17](06-screen-flows.md#617-billing--plans-checkout-subscription-payment--invoice-history).
+
+What genuinely remains unbuilt/unavailable within billing, so you don't over-build against it:
+- **No "update payment method" endpoint** on an existing subscription (a `PAST_DUE` subscription has no
+  self-service remedy beyond waiting for Razorpay's retries, or cancel + re-subscribe).
+- **No plan-authoring API** — plans are read-only from the frontend's perspective; rows are seeded by a
+  backend operational script, not created through any endpoint. Do not build an admin "create a plan"
+  screen.
+- **No entitlement enforcement anywhere else in the product yet.** `payment-service` publishes an
+  `EntitlementChangedEvent` on every subscription state change, but nothing consumes it —
+  `automation-service`'s capability gate does not check subscription status. Do not build a paywall
+  gating automation features on plan/subscription state; the backend doesn't enforce one.
+- **No delivery-history/DM-log tie-in to billing** (e.g. "how many DMs has this plan sent me this
+  month") — see §18.9, that data isn't exposed by any service regardless of plan.
 
 ## 18.3 Analytics
 

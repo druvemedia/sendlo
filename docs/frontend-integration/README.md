@@ -1,9 +1,14 @@
 # Sendlo Frontend Integration Documentation
 
 Generated directly from the backend source in this repository (`auth-service`, `instagram-service`,
-`automation-service`, `webhook-service`, `shared-lib`) — not from a generic product brief. Every claim
-in these documents is traceable to a specific file/line in the backend; anything the brief asked for
-that isn't implemented is explicitly labeled **"Not implemented in backend."**
+`automation-service`, `webhook-service`, `payment-service`, `shared-lib`) — not from a generic product
+brief. Every claim in these documents is traceable to a specific file/line in the backend; anything the
+brief asked for that isn't implemented is explicitly labeled **"Not implemented in backend."**
+
+> **Correction notice**: an earlier pass over this codebase missed `payment-service` (real, Razorpay-based
+> billing) and the Nginx reverse-proxy gateway that now fronts every service — both have since been
+> added/fixed throughout these documents, most visibly in [Overview §2.3](00-overview.md#23-api-gateway-nginx),
+> [§3.6a](00-overview.md#36a-payment-service), and the new [Chapter 8](08-payment-service.md).
 
 This directory is structured for direct publishing to GitBook, Docusaurus, or Mintlify — each numbered
 file is one page/section.
@@ -32,12 +37,18 @@ file is one page/section.
 8. [Environment Variables, Best Practices & Checklist](07-env-vars-best-practices-checklist.md) — what
    the frontend actually needs configured, production best practices scoped to this backend's real
    behavior, and a ship-readiness checklist.
+9. [Payment Service (Billing)](08-payment-service.md) — plans, checkout (Razorpay orders and
+   subscriptions), subscription cancel/resume, payment/invoice history. Real and implemented; not gated
+   to anything else in the product.
 
 ## Reading order
 
 - **New to the project?** Read 1 → 2 → 3 in order.
-- **Building the API client layer?** Jump to 3 and 4.
+- **Building the API client layer?** Jump to 3, 4, and 9 (payment).
 - **Building state management/hooks?** Jump to 5.
 - **Debugging an error in QA?** Jump to 6.
 - **Wiring up diagrams for a design review?** Jump to 7.
 - **Pre-launch review?** Jump to 8.
+- **Building billing/checkout screens?** Jump to 9 — and see the companion handbook's
+  [Chapter 6 §6.17](../frontend-handbook/06-screen-flows.md#617-billing--plans-checkout-subscription-payment--invoice-history)
+  for screen-by-screen UX detail.

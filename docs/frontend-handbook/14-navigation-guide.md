@@ -6,8 +6,8 @@
 |---|---|---|
 | **Public** | Onboarding/marketing, Login, Register + OTP steps, Forgot/Reset Password, Instagram OAuth callback | None — must render even with no valid session (the OAuth callback in particular may be opened in a browser context with no app session at all) |
 | **Guest-only** | Login, Register | Redirect **away** to Dashboard if already authenticated — don't show a login form to a logged-in user who deep-links back to `/login` |
-| **Protected** | Dashboard, Profile, Settings, Sessions, Login History | Redirect to Login if `authStore.status !== "authenticated"` (after attempting one silent refresh — see [Chapter 4 §4.8](04-authentication-guide.md#48-session-expiry--silent-refresh)) |
-| **Capability-gated** | Automation List/Create/Detail/Edit | Protected, **plus** the derived onboarding-step check from [Chapter 7 §7.4](07-state-management.md#74-onboarding--capability-state--derived-never-fetched-or-stored-directly) |
+| **Protected** | Dashboard, Profile, Settings, Sessions, Login History, **Billing/Plans/Checkout/Subscription/Payments/Invoices** | Redirect to Login if `authStore.status !== "authenticated"` (after attempting one silent refresh — see [Chapter 4 §4.8](04-authentication-guide.md#48-session-expiry--silent-refresh)) |
+| **Capability-gated** | Automation List/Create/Detail/Edit | Protected, **plus** the derived onboarding-step check from [Chapter 7 §7.4](07-state-management.md#74-onboarding--capability-state--derived-never-fetched-or-stored-directly) — **billing routes are NOT capability-gated**; a user can view plans/manage a subscription regardless of email/phone/Instagram state, since payment-service checks none of those |
 
 There is **no role-based route class** — see [Chapter 1 §1.3](01-project-overview.md#13-authentication-model):
 exactly one account type exists in this backend. Do not build an admin/staff navigation branch.
@@ -64,6 +64,7 @@ check and a later mutating call (e.g. the Instagram token expiring mid-session).
   path on web) | Must resolve **without** requiring an active app session in that browser/webview context — see [Chapter 6 §6.8](06-screen-flows.md#68-connect-instagram--instagram-oauth-callback) |
 | Google OAuth callback | Same — public route, no auth guard |
 | A specific automation (`sendlo://automation/{id}`) | Capability-gated **and** protected — if the deep link is opened pre-auth, stash the target id, run the normal login/capability flow, then navigate to it once `step === "complete"` |
+| Billing checkout callback (`sendlo://billing/checkout-callback`) | Return target for Razorpay's hosted subscription-mandate page (`short_url`) — protected but **not** capability-gated (see §14.1); on arrival, poll `GET /subscription` per [Chapter 6 §6.17](06-screen-flows.md#617-billing--plans-checkout-subscription-payment--invoice-history) |
 
 There is no other deep-linkable resource in the product today (no shareable public profile/campaign
 page — see [Chapter 18](18-not-implemented.md)).
@@ -93,7 +94,20 @@ app/
         index.tsx
         create.tsx
         [id].tsx
+    billing/                      # protected, NOT capability-gated — see route class table above
+      plans.tsx
+      subscription.tsx
+      payments.tsx
+      invoices.tsx
+      checkout-callback.tsx       # deep-link target for the Razorpay subscription hosted-page (short_url) redirect
 ```
+
+> The subscription checkout path (`short_url`) is a **full navigation away** to Razorpay's own hosted
+> page, same shape as the Instagram OAuth flow — it needs a deep-link return target
+> (`sendlo://billing/checkout-callback`) registered the same way as
+> [§14.3](#143-deep-linking)'s Instagram entry. The one-time order path (Razorpay Checkout.js /
+> `react-native-razorpay`) does **not** need a deep link — it's an in-app modal/native SDK, not a
+> browser redirect.
 
 `app.json` must register the custom scheme used for the Instagram/Google callback deep links:
 ```json
@@ -124,6 +138,12 @@ app/
       automation/page.tsx
       automation/create/page.tsx
       automation/[id]/page.tsx
+    billing/                       # protected, NOT capability-gated
+      plans/page.tsx
+      subscription/page.tsx
+      payments/page.tsx
+      invoices/page.tsx
+      checkout-callback/page.tsx   # return target for Razorpay's hosted subscription-mandate page
 middleware.ts                     # lightweight redirect-if-no-token check — see Chapter 16
 ```
 

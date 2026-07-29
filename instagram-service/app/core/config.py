@@ -16,24 +16,79 @@ class Settings(BaseServiceSettings):
     postgres_schema: str = Field(default="instagram", alias="POSTGRES_SCHEMA")
 
     # --- Meta / Instagram Graph API ---
+    # NOTE: as of the Instagram Login migration, these must be the
+    # "Instagram App ID" / "Instagram App Secret" from the Meta App
+    # Dashboard's *Instagram* product page — NOT the top-level Facebook App
+    # ID/Secret used by the old Facebook Login for Business flow below.
     meta_app_id: str = Field(default="", alias="META_APP_ID")
     meta_app_secret: str = Field(default="", alias="META_APP_SECRET")
     meta_redirect_uri: str = Field(
         default="http://localhost:8002/api/v1/oauth/callback", alias="META_REDIRECT_URI"
     )
-    meta_graph_api_base_url: str = Field(
-        default="https://graph.facebook.com/v21.0", alias="META_GRAPH_API_BASE_URL"
-    )
+
+    # --- LEGACY: Facebook Login for Business (commented out, kept for
+    # reference only — see graph_client.py / oauth_service.py for the full
+    # legacy implementation these values fed). Do not re-enable without
+    # re-introducing the Page-discovery flow those files comment out. ---
+    # meta_graph_api_base_url: str = Field(
+    #     default="https://graph.facebook.com/v21.0", alias="META_GRAPH_API_BASE_URL"
+    # )
+    # meta_oauth_dialog_base_url: str = Field(
+    #     default="https://www.facebook.com/v21.0/dialog/oauth", alias="META_OAUTH_DIALOG_BASE_URL"
+    # )
+    # meta_oauth_scopes: str = Field(
+    #     default="instagram_basic,instagram_manage_messages,pages_show_list,"
+    #     "pages_manage_metadata,pages_read_engagement",
+    #     alias="META_OAUTH_SCOPES",
+    # )
+
+    # --- Instagram Login (Business Login for Instagram) — the only active
+    # OAuth flow. Three distinct hosts are involved (see graph_client.py):
+    #   - meta_oauth_dialog_base_url: the browser-facing authorization page
+    #   - meta_token_exchange_base_url: the ONE-TIME code -> short-lived
+    #     token POST (this host only, never used again after this call)
+    #   - meta_graph_api_base_url: every other call (long-lived exchange,
+    #     refresh, account details, webhook subscribe, messaging)
     meta_oauth_dialog_base_url: str = Field(
-        default="https://www.facebook.com/v21.0/dialog/oauth", alias="META_OAUTH_DIALOG_BASE_URL"
+        default="https://www.instagram.com/oauth/authorize", alias="META_OAUTH_DIALOG_BASE_URL"
     )
+    meta_token_exchange_base_url: str = Field(
+        default="https://api.instagram.com", alias="META_TOKEN_EXCHANGE_BASE_URL"
+    )
+    meta_graph_api_base_url: str = Field(
+        default="https://graph.instagram.com/v21.0", alias="META_GRAPH_API_BASE_URL"
+    )
+    # Unversioned host — Meta's documented long-lived-token exchange and
+    # refresh endpoints (`/access_token`, `/refresh_access_token`) live here
+    # without a `/v21.0` prefix, unlike every other graph.instagram.com call.
+    meta_graph_api_host: str = Field(
+        default="https://graph.instagram.com", alias="META_GRAPH_API_HOST"
+    )
+    # Renamed scopes per Meta's Jan 2025 Instagram API permission rename;
+    # no `pages_*`/`instagram_basic` equivalent exists or is needed — there
+    # is no Facebook Page in this flow at all.
     meta_oauth_scopes: str = Field(
-        default="instagram_basic,instagram_manage_messages,pages_show_list,"
-        "pages_manage_metadata,pages_read_engagement",
+        default="instagram_business_basic,instagram_business_manage_messages,"
+        "instagram_business_manage_comments",
         alias="META_OAUTH_SCOPES",
     )
     meta_webhook_fields: str = Field(default="comments", alias="META_WEBHOOK_FIELDS")
     oauth_state_expire_minutes: int = Field(default=10, alias="OAUTH_STATE_EXPIRE_MINUTES")
+
+    # --- Token refresh worker ---
+    # Instagram Login long-lived tokens expire in ~60 days and must be
+    # actively refreshed (unlike the old Page tokens, which were effectively
+    # non-expiring in practice — see the commented-out
+    # `refresh_long_lived_token` docstring history in graph_client.py).
+    # Meta requires a token be at least 24h old before it can be refreshed,
+    # so this worker only acts on tokens inside the "refresh window" near
+    # expiry, not on every poll.
+    token_refresh_poll_interval_seconds: float = Field(
+        default=3600.0, alias="TOKEN_REFRESH_POLL_INTERVAL_SECONDS"
+    )
+    token_refresh_before_expiry_days: int = Field(
+        default=10, alias="TOKEN_REFRESH_BEFORE_EXPIRY_DAYS"
+    )
 
     # Fernet key encrypting `instagram_accounts.access_token` at rest. The
     # default below is a valid but PUBLIC dev-only key — generate a real one

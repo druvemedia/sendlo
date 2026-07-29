@@ -3,16 +3,23 @@ transactional outbox that hands them off to RabbitMQ (see `ProcessingStatus`).
 
 `payload` keeps the full raw Meta payload (JSONB) exactly as received, never
 normalized — the handful of extracted columns (`comment_id`,
-`facebook_page_id`, ...) exist so common queries (idempotency check, outbox
+`instagram_user_id`, ...) exist so common queries (idempotency check, outbox
 polling, "which account is this for") don't need to unpack JSON on every
 read, but `payload` stays the source of truth for replay/debugging.
 
 Deliberately no `instagram_account_id` column: webhook-service only sees
-Meta's raw `facebook_page_id`, and resolving it to a Sendlo account happens
-via `sendlo_shared.cache.instagram_account` (instagram-service-maintained,
+Meta's raw `entry[].id`, and resolving it to a Sendlo account happens via
+`sendlo_shared.cache.instagram_account` (instagram-service-maintained,
 Redis-backed) in the Milestone 6 outbox worker, not here — see that module's
 docstring for why a synchronous cross-service call doesn't belong on this
 request path.
+
+`instagram_user_id` was named `facebook_page_id` before the Instagram Login
+migration — under the old Facebook Login for Business flow, `entry[].id`
+really was a Facebook Page id. Instagram Login's webhook payload carries
+the Instagram-scoped account id directly in that same field, so the column
+was renamed to match what it actually holds (see the migration that
+renamed it).
 """
 
 from datetime import datetime
@@ -39,7 +46,7 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # during a migration to a new shape.
     event_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
 
-    facebook_page_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    instagram_user_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     comment_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     media_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     commenter_instagram_id: Mapped[str | None] = mapped_column(String(255), nullable=True)

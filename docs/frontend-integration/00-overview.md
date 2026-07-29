@@ -2,12 +2,18 @@
 
 > **Scope of this documentation.** This guide is generated directly from the Sendlo backend source
 > (`backend/auth-service`, `backend/instagram-service`, `backend/automation-service`,
-> `backend/webhook-service`, `backend/shared-lib`) as it exists today. Every endpoint, field, event,
-> and behavior described here has a corresponding line of code cited next to it. Where the original
-> product brief asked for something that does **not** exist in the backend (payments, subscriptions,
-> media/file upload, chat, analytics, notifications, WebSockets, pagination, admin roles, etc.), this
+> `backend/webhook-service`, `backend/payment-service`, `backend/shared-lib`) as it exists today. Every
+> endpoint, field, event, and behavior described here has a corresponding line of code cited next to
+> it. Where the original product brief asked for something that does **not** exist in the backend
+> (media/file upload, chat, analytics, notifications, WebSockets, pagination, admin roles, etc.), this
 > guide says so explicitly with **"Not implemented in backend."** rather than inventing a contract the
 > API does not honor. Do not build frontend code against anything marked that way.
+>
+> **Corrections applied after this guide's initial pass**: two claims below were wrong and have been
+> fixed in place — (1) **payments/billing are real and implemented** (`payment-service`, Razorpay-based
+> — see [§3.6a](#36a-payment-service) and [Chapter 8: Payment Service](08-payment-service.md)), and
+> (2) **an Nginx reverse-proxy gateway now exists** in front of every service in production (§2.3 was
+> originally titled "No API gateway (yet)" — that is no longer accurate).
 
 ---
 
@@ -27,23 +33,28 @@ project (web, mobile, or native) can be built against the real API surface.
 
 ## 2. Architecture
 
-Sendlo is split into **four independently deployable FastAPI microservices** plus one shared Python
-library (`sendlo_shared`), all behind their own HTTP ports (no API gateway exists yet — see
-[§2.3](#23-no-api-gateway-yet)). They communicate synchronously over HTTP only for inbound frontend
-traffic, and asynchronously with each other over **RabbitMQ** for the comment → automation → DM
-pipeline.
+Sendlo is split into **five independently deployable FastAPI microservices** plus one shared Python
+library (`sendlo_shared`). An **Nginx reverse proxy** now fronts all five in production (see
+[§2.3](#23-api-gateway-nginx)) — each service also keeps its own directly-reachable port for local
+development. Services communicate synchronously over HTTP only for inbound frontend traffic, and
+asynchronously with each other over **RabbitMQ** for both the comment → automation → DM pipeline and
+the Razorpay billing pipeline.
 
-| Service | Responsibility | Owns Postgres schema | Default port (docker-compose) |
+| Service | Responsibility | Owns Postgres schema | Default dev port (docker-compose override) |
 |---|---|---|---|
 | `auth-service` | Registration, login (password/OTP/Google), JWT issuance & refresh, sessions, password/email/phone change | `auth` | `8015` → container `8000` |
 | `instagram-service` | Meta OAuth connect flow, Instagram account storage, all Graph API calls, sending DMs | `instagram` | `8016` → container `8000` |
 | `automation-service` | Automation rule CRUD, keyword-matching engine, cooldown/trigger-limit enforcement | `automation` | `8017` → container `8000` |
 | `webhook-service` | Meta webhook verification & signature check, durable intake of comment events | `webhook` | `8018` → container `8000` |
+| `payment-service` | Razorpay billing: plans, checkout, subscriptions, payments, invoices | `payment` | `8019` → container `8000` |
 
-All four services share one physical PostgreSQL database (`sendlo`) but each is confined to its own
+All five services share one physical PostgreSQL database (`sendlo`) but each is confined to its own
 schema; there are **no cross-service database foreign keys** — a `user_id` column on
-`instagram.instagram_accounts` or `automation.automations` is a plain UUID trusted only because it
-came out of a verified JWT, not a foreign key into `auth.users`.
+`instagram.instagram_accounts`, `automation.automations`, or `payment.subscriptions`/`payment.payments`
+is a plain UUID trusted only because it came out of a verified JWT, not a foreign key into
+`auth.users`. (`payment.payments`/`payment.subscriptions`/`payment.invoices` *do* have real foreign keys
+to `payment.plans` — that's an intra-schema, same-service relationship, not a cross-service one, so it's
+unaffected by this rule.)
 
 ### 2.1 Request flow (frontend-facing)
 
@@ -51,22 +62,30 @@ came out of a verified JWT, not a foreign key into `auth.users`.
 Frontend
   │  HTTPS, JSON, Bearer JWT
   ▼
-┌─────────────────────────────────────────────────────────────┐
-│  auth-service          instagram-service   automation-service│
-│  :8015/api/v1/auth/*   :8016/api/v1/*      :8017/api/v1/*    │
-└─────────────────────────────────────────────────────────────┘
-  │                         │                     │
-  ▼                         ▼                     ▼
- auth schema          instagram schema      automation schema
- (PostgreSQL)          (PostgreSQL)          (PostgreSQL)
-                              │
-                              ▼
-                        Meta Graph API
+┌───────────────────────────────────────────────────────────────────────────┐
+│  Nginx (production: the ONE public entry point, ports 80/443)              │
+│  routes by exact path prefix, zero rewriting — see §2.3                    │
+└───────────────────────────────────────────────────────────────────────────┘
+  │              │                 │                  │
+  ▼              ▼                 ▼                  ▼
+auth-service  instagram-service  automation-service  payment-service
+/api/v1/auth/* /api/v1/{oauth,   /api/v1/automation*  /api/v1/{plans,checkout,
+               accounts,                              subscription,payments,
+               instagram}/*                           invoices}
+  │              │                 │                  │
+  ▼              ▼                 ▼                  ▼
+auth schema   instagram schema  automation schema   payment schema
+(PostgreSQL)  (PostgreSQL)      (PostgreSQL)         (PostgreSQL)
+                  │                                      │
+                  ▼                                      ▼
+            Meta Graph API                            Razorpay
 ```
 
-The frontend talks to **three** of the four services directly: `auth-service`,
-`instagram-service`, and `automation-service`. It never talks to `webhook-service` — that service
-only receives server-to-server callbacks from Meta.
+The frontend talks to **four** of the five services (through Nginx in production, or directly on each
+service's own dev port — see §2.3): `auth-service`, `instagram-service`, `automation-service`, and
+`payment-service`. It never talks to `webhook-service` — that service only receives server-to-server
+callbacks from Meta (and, distinctly, `payment-service` itself receives Razorpay's server-to-server
+webhook at `/api/v1/webhook/razorpay` — also never called by the frontend).
 
 ### 2.2 Backend-internal event flow (not directly frontend-facing, but drives what the frontend polls for)
 
@@ -97,21 +116,45 @@ and no media/file service exist in this backend (see [§2.5](#25-storage-minios3
 as backend-internal cache/rate-limit/idempotency state; RabbitMQ is used only for backend-internal
 event delivery. The frontend never connects to Postgres, Redis, or RabbitMQ directly.
 
-### 2.3 No API gateway (yet)
+### 2.3 API gateway (Nginx)
 
-There is no reverse proxy / API gateway service in this codebase. In development, the frontend must
-call each service's own port directly (see the table above). Each service has CORS configured via
-`CORS_ORIGINS` (defaults to `["*"]` — see [§18](07-env-vars-best-practices-checklist.md)). If you
-introduce a gateway later (nginx, Kong, an edge worker) it should be treated as a routing-only layer;
-today, treat the three base URLs as three separate API roots your frontend config must know about:
+> **Corrected**: this section originally said "no API gateway exists yet." An Nginx reverse proxy
+> (`infra/nginx/`) now fronts every service. It is a **pure routing/TLS/compression layer** — no
+> authentication, JWT verification, capability checks, or business logic happens in Nginx; every path
+> is proxied to its owning service **verbatim, with zero rewriting**.
+
+**Production**: one public host (Nginx, ports 80/443) routes by path prefix:
+
+| Public path | Routed to |
+|---|---|
+| `/api/v1/auth/*` | `auth-service` |
+| `/api/v1/oauth/*`, `/api/v1/accounts*`, `/api/v1/instagram/*` | `instagram-service` |
+| `/api/v1/automation*` | `automation-service` |
+| `/api/v1/plans`, `/api/v1/checkout`, `/api/v1/subscription`, `/api/v1/payments`, `/api/v1/invoices` | `payment-service` |
+| `/api/v1/webhook*` (including `/api/v1/webhook/razorpay`) | `webhook-service` / `payment-service` — Meta/Razorpay only, never the frontend |
+
+A single frontend config value suffices in production:
+```
+NEXT_PUBLIC_API_URL=https://api.sendlo.com
+```
+
+**Local development**: `docker-compose.override.yml` (auto-loaded by plain `docker compose up`) restores
+each service's direct host port *in addition to* Nginx on `localhost:80` — both are valid, pick one:
 
 ```
+# Option A — through local Nginx (closest to production)
+NEXT_PUBLIC_API_URL=http://localhost
+
+# Option B — direct per-service ports
 NEXT_PUBLIC_AUTH_API_URL=http://localhost:8015/api/v1
 NEXT_PUBLIC_INSTAGRAM_API_URL=http://localhost:8016/api/v1
 NEXT_PUBLIC_AUTOMATION_API_URL=http://localhost:8017/api/v1
+NEXT_PUBLIC_PAYMENT_API_URL=http://localhost:8019/api/v1
 ```
 
-`webhook-service` (`:8018`) is never called by frontend code.
+Each service still has its own CORS configured via `CORS_ORIGINS` (defaults to `["*"]` — see
+[§18](07-env-vars-best-practices-checklist.md)); Nginx does not add or override CORS handling.
+`webhook-service` is never called by frontend code under either topology.
 
 ### 2.4 Storage (MinIO/S3)
 
@@ -123,7 +166,7 @@ implementation would need.
 
 ### 2.5 Background workers
 
-Five long-running worker **processes** (same Docker images as their API services, different
+Seven long-running worker **processes** (same Docker images as their API services, different
 entrypoint command) do all of the asynchronous work; none of them expose HTTP:
 
 | Worker | Lives in | Consumes | Purpose |
@@ -133,12 +176,16 @@ entrypoint command) do all of the asynchronous work; none of them expose HTTP:
 | `automation_matched_consumer` | instagram-service | RabbitMQ `automation_matched_events` | Records a `MessageDelivery` intake row (idempotent) |
 | `dm_delivery_worker` | instagram-service | polls `instagram.message_deliveries` table | Sends the actual DM via Graph API, with eligibility/rate-limit checks and retry/backoff |
 | `capability_cache_consumer` | automation-service | RabbitMQ `capability.changed`, `instagram_status.changed` | Materializes auth-service/instagram-service state into Redis for the capability gate |
+| `payment_outbox_worker` | payment-service | polls `payment.webhook_events` table | Turns a stored Razorpay webhook into published domain events (`PaymentSucceededEvent`, `SubscriptionActivatedEvent`, etc.) — same outbox pattern as `outbox_worker` |
+| `subscription_worker` | payment-service | polls `payment.subscriptions` table (no queue) | Safety-net reconciliation: re-checks Razorpay's authoritative status for subscriptions stuck past a grace period, and enforces period-end cancellation (Razorpay was never told to stop auto-renewing when `cancel_at_period_end` was merely a local flag flip) |
 
 Two more scripts exist purely as **manual, one-off operational recovery tools** (not part of normal
 request handling, no HTTP surface): `auth-service/app/workers/rebuild_capability_cache.py` and
 `instagram-service/app/workers/rebuild_instagram_status.py`. They re-publish current-state events so
 a flushed Redis cache can be rebuilt by replay. Frontend engineers only need to know they exist in
-case a capability check ever looks stale in a lower environment.
+case a capability check ever looks stale in a lower environment. `payment-service` similarly has a
+`seed_plans.py` operational script (not a worker — one-shot, re-runnable) that is the *only* way plan
+rows get into the database — there is no plan-authoring API.
 
 ---
 
@@ -246,6 +293,39 @@ This is enforced entirely from **Redis**, not from claims embedded in the JWT �
 - **Events published**: `CommentReceivedEvent` (via `outbox_worker`, not the API route itself).
 - **Database tables**: `webhook.events`.
 
+### 3.6a `payment-service`
+
+> **Real and implemented** — an earlier pass over this codebase incorrectly listed billing under
+> "does not exist" (§3.6 below, now corrected). Full endpoint contracts are in
+> [Chapter 8: Payment Service](08-payment-service.md).
+
+- **Purpose**: Owns `payment.plans`, `payment.subscriptions`, `payment.payments`, `payment.invoices`,
+  `payment.webhook_events`, and `payment.audit_log`. The only service that talks to Razorpay.
+- **Responsibilities**: plan listing (read-only — no authoring API; rows are seeded by an operational
+  script), checkout (Razorpay Orders API for one-time plans, Razorpay Subscriptions API for recurring
+  plans), subscription cancel/resume, payment history, invoice history (a read-model mirror of
+  Razorpay's own Invoice objects).
+- **Routes**: `GET /api/v1/plans`, `GET /api/v1/plans/{id}`, `POST /api/v1/checkout/order`,
+  `GET /api/v1/subscription`, `POST /api/v1/subscription/cancel`, `POST /api/v1/subscription/resume`,
+  `GET /api/v1/payments`, `GET /api/v1/payments/{id}`, `GET /api/v1/invoices`,
+  `POST /api/v1/webhook/razorpay` (Razorpay-only, never the frontend).
+- **Dependencies**: PostgreSQL (`payment` schema), Redis (checkout idempotency lock + cached response,
+  checkout rate limiting), RabbitMQ (publishes and — indirectly, via its own outbox — reacts to
+  Razorpay webhooks), Razorpay (`api.razorpay.com/v1`).
+- **Events published**: `PaymentSucceededEvent`, `PaymentFailedEvent`, `SubscriptionCreatedEvent`,
+  `SubscriptionActivatedEvent`, `SubscriptionRenewedEvent`, `SubscriptionCancelledEvent`,
+  `SubscriptionExpiredEvent`, `TrialStartedEvent`, `TrialEndedEvent`, `EntitlementChangedEvent`.
+  payment-service **consumes no events** from other services.
+- **Not tied to the capability gate or to automation-service.** `EntitlementChangedEvent` is a
+  current-state snapshot (is the subscription active, in trial, until when) published on every
+  subscription transition, but **nothing consumes it today** — automation-service's capability gate
+  (§3.4) checks only email/phone verification, credential presence, and Instagram connection.
+  **An active/paid subscription is not currently required to create or use automations.**
+- **Idempotency**: `POST /checkout/order` accepts an `Idempotency-Key` header; a duplicate request
+  (same user, same key) returns the exact same cached checkout artifacts rather than creating a second
+  charge. Amount/currency are never client-supplied — always derived server-side from the referenced
+  `plans` row.
+
 ### 3.6 Services requested in the original brief that do not exist in this backend
 
 For completeness, and per this guide's "don't invent APIs" mandate, the following services/features
@@ -256,8 +336,6 @@ codebase**. Do not build frontend integrations for them yet:
 - Media/content service (no image/video/post management, no MinIO/S3)
 - Messaging/chat inbox (no DM *reading* — only outbound automated DMs are sent; there is no
   conversation/thread model)
-- Payments / Subscription / Billing service (no Stripe/Razorpay integration, no plan/quota model
-  beyond Redis rate limits)
 - Permission/Role service (no RBAC, no admin role)
 - Verification service beyond OTP email/phone (no KYC, no creator "verified badge")
 - Notification service (no push notifications, no in-app notification feed — `AuthSecurityEvent` is

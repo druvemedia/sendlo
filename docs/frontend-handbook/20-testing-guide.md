@@ -80,6 +80,43 @@ Redis + RabbitMQ) unless noted.
   [Chapter 4 §4.11](04-authentication-guide.md#capability-gates) and that your app routes to the right
   onboarding screen rather than showing a raw error.
 
+## 20.5a Billing (payment-service)
+
+- `GET /plans` → confirm both one-time (`ONE_TIME`) and recurring (`MONTHLY`/`YEARLY`) plans render
+  correctly, grouped/labeled by `billing_interval`.
+- One-time checkout: `POST /checkout/order` against a `ONE_TIME` plan → confirm `checkout_type: "order"`
+  and that the returned `order_id`/`amount`/`currency` actually open Razorpay's test-mode Checkout.js
+  widget correctly. Complete a test payment (Razorpay provides test card numbers) → confirm `GET
+  /payments` eventually shows a `CAPTURED` row (this requires the webhook + outbox worker to actually
+  run — verify against a real local stack, not a mocked response).
+  Then repeat with a Razorpay test card configured to **fail** → confirm `GET /payments` shows `FAILED`
+  with `error_code`/`error_description` populated, and that your UI's "processing" polling state
+  correctly resolves to a failure message rather than spinning forever.
+- Recurring checkout: `POST /checkout/order` against a `MONTHLY`/`YEARLY` plan → confirm
+  `checkout_type: "subscription"` and a `short_url`. Complete the hosted mandate-authorization flow →
+  confirm `GET /subscription` eventually shows `status: "TRIAL"` (if the plan has `trial_days > 0`) or
+  `"ACTIVE"` (if not).
+- Attempt a second checkout while a non-terminal subscription already exists → confirm `409
+  SubscriptionAlreadyExists`.
+- Double-click the "Subscribe" button rapidly on the same plan → confirm only one order/subscription is
+  actually created server-side (the plan-scoped fallback idempotency key, or your own client-generated
+  `Idempotency-Key`, should prevent a duplicate charge) — verify by checking `GET /payments`/`GET
+  /subscription` doesn't show two rows for the double-click.
+- `POST /subscription/cancel` with default body (`cancel_at_period_end: true`) → confirm `status`
+  does **not** immediately change, only `cancel_at_period_end` does; then `POST
+  /subscription/resume` → confirm it flips back with zero Razorpay-side calls needed (fast, no
+  processing delay).
+- `POST /subscription/cancel` with `cancel_at_period_end: false` → confirm `status` becomes
+  `CANCELLED` immediately, and that a second cancel attempt now returns `409
+  SubscriptionAlreadyTerminal`.
+- `GET /invoices` → confirm rows appear after a successful subscription charge (this depends on
+  Razorpay's `invoice.paid` webhook — may take longer to land than `payment.captured`/
+  `subscription.activated`; don't assume it arrives in the same instant).
+- Confirm no automation-service behavior changes based on subscription status — create/read/update/
+  delete an automation with **no** active subscription at all, and confirm it behaves identically to
+  having one (per [Chapter 1 §1.6](01-project-overview.md#16-service-responsibilities-frontend-relevant-summary),
+  this is expected, not a bug).
+
 ## 20.6 Sessions & Logout
 
 - Log in from two different "devices" (two browsers, or a browser + your Expo app) with distinct
@@ -128,6 +165,24 @@ Redis + RabbitMQ) unless noted.
   "you appear to be offline" state, not an infinite spinner).
 - Reconnect network → confirm affected queries automatically recover (React Query's default refetch-on-
   reconnect) without requiring an app restart.
+
+## 20.9a Nginx gateway routing (if using Option A base-URL config)
+
+- Confirm every path (`/api/v1/auth/*`, `/api/v1/oauth/*`, `/api/v1/accounts*`, `/api/v1/instagram/*`,
+  `/api/v1/automation*`, `/api/v1/plans`, `/api/v1/checkout`, `/api/v1/subscription`,
+  `/api/v1/payments`, `/api/v1/invoices`) resolves identically whether called directly against a
+  service's own port or through `http://localhost` (local Nginx) — see
+  [Chapter 1 §1.2](01-project-overview.md#12-system-architecture) for the full routing table.
+- Specifically test `GET /api/v1/automation` (no trailing slash) through Nginx — the gateway config
+  deliberately avoids a trailing-slash location for this and `/api/v1/accounts`/`/api/v1/webhook`,
+  since Nginx's own trailing-slash redirect behavior doesn't match these bare-path FastAPI routes. If
+  your API client ever appends a trailing slash to a request URL, this is where it would silently break
+  only when routed through Nginx (not when calling the service directly) — worth a specific regression
+  test.
+- Restart a backend container independently of Nginx (e.g. `docker compose restart auth-service`) while
+  Nginx keeps running, then immediately make a request through Nginx → confirm it still routes
+  correctly rather than hanging/502ing (Nginx re-resolves upstream DNS every ~10s; a stale connection
+  pool entry should not cause a lasting outage).
 
 ## 20.10 Cross-cutting
 

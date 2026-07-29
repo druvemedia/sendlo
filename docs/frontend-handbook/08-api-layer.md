@@ -166,12 +166,13 @@ interface RequestOptions {
   method?: "GET" | "POST" | "PATCH" | "DELETE";
   body?: unknown;
   auth?: boolean; // defaults to true — set false for public endpoints (login, register, refresh itself)
+  headers?: Record<string, string>; // endpoint-specific extras, e.g. payment.ts's `Idempotency-Key`
 }
 
 export async function apiRequest<T>(baseUrl: string, path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = "GET", body, auth = true } = options;
+  const { method = "GET", body, auth = true, headers: extraHeaders } = options;
 
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const headers: Record<string, string> = { "Content-Type": "application/json", ...extraHeaders };
   if (auth) {
     const token = await ensureFreshAccessToken();
     headers.Authorization = `Bearer ${token}`;
@@ -320,7 +321,8 @@ import { apiRequest } from "../services/interceptor";
 import { env } from "../config/env";
 import { Automation, AutomationCreateInput, AutomationUpdateInput } from "../types/automation";
 
-const BASE = env.automationApiUrl;
+const BASE = env.automationApiUrl; // or `${env.apiBaseUrl}/api/v1` if using the single-gateway config
+                                     // from Chapter 3 §3.4 Option A — see the note below.
 
 export const automation = {
   create: (input: AutomationCreateInput) =>
@@ -336,6 +338,57 @@ export const automation = {
   remove: (id: string) => apiRequest<null>(BASE, `/automation/${id}`, { method: "DELETE" }),
 };
 ```
+
+## 8.7a `api/payment.ts`
+
+```ts
+import { apiRequest } from "../services/interceptor";
+import { env } from "../config/env";
+import {
+  Plan, CheckoutInput, CheckoutResult, Subscription, SubscriptionCancelInput, Payment, Invoice,
+} from "../types/payment";
+
+const BASE = env.paymentApiUrl; // or `${env.apiBaseUrl}/api/v1` — see the note below.
+
+export const payment = {
+  listPlans: () => apiRequest<Plan[]>(BASE, "/plans"),
+
+  getPlan: (id: string) => apiRequest<Plan>(BASE, `/plans/${id}`),
+
+  createCheckout: ({ planId, idempotencyKey }: { planId: string; idempotencyKey: string }) =>
+    apiRequest<CheckoutResult>(BASE, "/checkout/order", {
+      method: "POST",
+      body: { plan_id: planId } satisfies CheckoutInput,
+      headers: { "Idempotency-Key": idempotencyKey },
+    }),
+
+  getSubscription: () => apiRequest<Subscription>(BASE, "/subscription"),
+
+  cancelSubscription: (input: SubscriptionCancelInput) =>
+    apiRequest<Subscription>(BASE, "/subscription/cancel", { method: "POST", body: input }),
+
+  resumeSubscription: () => apiRequest<Subscription>(BASE, "/subscription/resume", { method: "POST" }),
+
+  listPayments: () => apiRequest<Payment[]>(BASE, "/payments"),
+
+  getPayment: (id: string) => apiRequest<Payment>(BASE, `/payments/${id}`),
+
+  listInvoices: () => apiRequest<Invoice[]>(BASE, "/invoices"),
+};
+```
+
+> `createCheckout` needs a `headers` option on `apiRequest`/`RequestOptions` (§8.4) beyond what's shown
+> there — extend `RequestOptions` with an optional `headers?: Record<string, string>` merged into the
+> request, since `Idempotency-Key` is endpoint-specific, not a universal header every call needs.
+
+### A note on base URLs across all four `api/*.ts` files
+
+Every `BASE` constant above assumes **Option B** from [Chapter 3 §3.1](03-environment-setup.md#31-what-the-frontend-needs-to-know)
+(one env var per service). If your team adopted **Option A** (single Nginx gateway base URL,
+recommended — see [Chapter 1 §1.2](01-project-overview.md#12-system-architecture)), replace every
+`BASE` constant in this chapter with `` `${env.apiBaseUrl}/api/v1` `` instead — the relative paths
+passed to `apiRequest` (`/auth/login`, `/plans`, `/automation`, etc.) do not change either way, since
+Nginx proxies every path verbatim with zero rewriting.
 
 ## 8.8 Best practices for this layer
 

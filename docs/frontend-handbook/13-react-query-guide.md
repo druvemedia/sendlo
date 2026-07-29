@@ -12,6 +12,10 @@ export const qk = {
   instagramAccounts: ["instagram", "accounts"] as const,
   automations: ["automation", "list"] as const,
   automation: (id: string) => ["automation", "detail", id] as const,
+  plans: ["payment", "plans"] as const,
+  subscription: ["payment", "subscription"] as const,
+  payments: ["payment", "payments"] as const,
+  invoices: ["payment", "invoices"] as const,
 };
 ```
 
@@ -29,6 +33,10 @@ site, or invalidation from a different file will silently miss it.
 | `qk.instagramAccounts` | 30s | 1 | |
 | `qk.automations` | 30s | 1 | |
 | `qk.automation(id)` | 30s | 1 | |
+| `qk.plans` | 5 min | 1 | Rarely changes — no plan-authoring API exists at all |
+| `qk.subscription` | 0 while on a billing screen; 30s elsewhere | `retry` disabled for 404 (see below) | Poll briefly right after a checkout widget closes (§13.3-style conditional refetch) |
+| `qk.payments` | 30s (0 briefly after checkout, same reasoning) | 1 | |
+| `qk.invoices` | 60s | 1 | |
 
 All **mutations** (login, register steps, OTP, password/email/phone change, automation create/update/
 delete, Instagram connect/disconnect) use `retry: false` — see
@@ -231,6 +239,51 @@ function useDeleteAutomation() {
     onSuccess: () => qc.invalidateQueries({ queryKey: qk.automations }),
   });
 }
+
+// --- payment ---
+function usePlans() {
+  return useQuery({ queryKey: qk.plans, queryFn: payment.listPlans, staleTime: 5 * 60_000 });
+}
+
+function useSubscription() {
+  return useQuery({
+    queryKey: qk.subscription,
+    queryFn: payment.getSubscription,
+    // A 404 here means "no subscription yet" — not worth retrying; any other error gets one retry.
+    retry: (failureCount, error) => (error as ApiError).status !== 404 && failureCount < 1,
+  });
+}
+
+function useCreateCheckout() {
+  return useMutation({
+    mutationFn: (input: { planId: string; idempotencyKey: string }) => payment.createCheckout(input),
+    retry: false,
+  });
+}
+
+function useCancelSubscription() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (cancelAtPeriodEnd: boolean = true) => payment.cancelSubscription({ cancel_at_period_end: cancelAtPeriodEnd }),
+    onSuccess: (updated) => qc.setQueryData(qk.subscription, updated),
+  });
+}
+
+function useResumeSubscription() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: payment.resumeSubscription,
+    onSuccess: (updated) => qc.setQueryData(qk.subscription, updated),
+  });
+}
+
+function usePayments() {
+  return useQuery({ queryKey: qk.payments, queryFn: payment.listPayments, staleTime: 30_000 });
+}
+
+function useInvoices() {
+  return useQuery({ queryKey: qk.invoices, queryFn: payment.listInvoices, staleTime: 60_000 });
+}
 ```
 
 ## 13.4 Invalidation map
@@ -246,6 +299,8 @@ function useDeleteAutomation() {
 | `useDisconnectInstagram` | `qk.instagramStatus`, `qk.instagramAccounts` |
 | `useCreateAutomation`, `useDeleteAutomation` | `qk.automations` |
 | `useUpdateAutomation(id)` | `setQueryData(qk.automation(id), ...)` + invalidate `qk.automations` |
+| `useCreateCheckout` → Razorpay widget/hosted-page closes | invalidate `qk.subscription`, `qk.payments` (after the widget's own success callback, not the mutation's own response — see [Chapter 5](05-api-integration-guide.md#post-checkoutorder)) |
+| `useCancelSubscription`, `useResumeSubscription` | `setQueryData(qk.subscription, ...)` |
 
 ## 13.5 Refetch triggers
 

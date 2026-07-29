@@ -3,8 +3,10 @@
 Run through this before every release, not just the first one.
 
 ## Authentication
-- [ ] All three base URLs (`AUTH_API_URL`, `INSTAGRAM_API_URL`, `AUTOMATION_API_URL`) point at
-      production hostnames, not `localhost`/LAN IPs (see [Chapter 3](03-environment-setup.md))
+- [ ] `API_URL` (single Nginx gateway origin — or the four direct per-service URLs if you chose
+      Option B) points at production hostnames, not `localhost`/LAN IPs (see
+      [Chapter 3](03-environment-setup.md), corrected for the Nginx gateway now in front of all five
+      services)
 - [ ] `GOOGLE_CLIENT_ID`/`GOOGLE_REDIRECT_URI` are the **production** Google OAuth client, registered as
       "Web application," matching the backend's production `GOOGLE_CLIENT_ID` exactly
 - [ ] Refresh token stored in secure storage on every platform (Keychain/Keystore via
@@ -84,8 +86,20 @@ Run through this before every release, not just the first one.
 - [ ] Confirmed no client-side code attempts to decode the JWT for anything beyond the proactive-refresh
       `exp` check in `services/refresh.ts` (see [Chapter 8 §8.3](08-api-layer.md#83-servicesrefreshts--the-single-flight-refresh-mutex))
 
+## Billing
+- [ ] Both checkout paths (one-time order, recurring subscription) tested against real Razorpay test
+      credentials, not just mocked
+- [ ] `NEXT_PUBLIC_RAZORPAY_KEY_ID`/`EXPO_PUBLIC_RAZORPAY_KEY_ID` is the **production** Razorpay key id
+      (this is a non-secret public identifier, but must still match the environment — a test-mode key
+      against production Razorpay will silently fail checkout)
+- [ ] Post-checkout polling has a sane timeout + fallback message, verified against real webhook
+      latency (not just a mocked instant response)
+- [ ] Confirmed no billing screen gates or is gated by any other part of the app (see
+      [Chapter 1 §1.6](01-project-overview.md#16-service-responsibilities-frontend-relevant-summary))
+
 ## Not-implemented features
-- [ ] Every screen/component for a [Chapter 18](18-not-implemented.md) feature (billing, notifications,
+- [ ] Every screen/component for a [Chapter 18](18-not-implemented.md) feature (notifications,
       analytics, media upload, AI, workspace/team, chat, delivery history, admin, outbound webhooks,
-      search) is either fully hidden behind a feature flag your team controls, or visibly labeled
-      "Coming soon" — **never** silently broken or fabricating fake success
+      search — **billing is no longer in this list, it's real, see above**) is either fully hidden
+      behind a feature flag your team controls, or visibly labeled "Coming soon" — **never** silently
+      broken or fabricating fake success

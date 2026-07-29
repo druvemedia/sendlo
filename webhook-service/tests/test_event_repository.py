@@ -25,7 +25,7 @@ async def test_create_defaults_to_pending(db_session):
         payload={"raw": "payload"},
         payload_fingerprint=_fp(),
         comment_id="comment-1",
-        facebook_page_id="page-1",
+        instagram_user_id="page-1",
         comment_text="link",
     )
 

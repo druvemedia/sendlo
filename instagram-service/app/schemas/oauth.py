@@ -13,7 +13,6 @@ class ConnectResponse(BaseModel):
 class InstagramAccountResponse(BaseModel):
     id: UUID
     instagram_user_id: str
-    facebook_page_id: str
     username: str | None
     account_type: str | None
     connected: bool

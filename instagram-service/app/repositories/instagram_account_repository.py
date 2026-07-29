@@ -22,9 +22,7 @@ class InstagramAccountRepository:
         *,
         user_id: uuid.UUID,
         instagram_user_id: str,
-        facebook_page_id: str,
         access_token: str,
-        business_account_id: str | None = None,
         token_expires_at: datetime | None = None,
         username: str | None = None,
         account_type: str | None = None,
@@ -36,9 +34,7 @@ class InstagramAccountRepository:
             self._session.add(account)
 
         account.user_id = user_id
-        account.facebook_page_id = facebook_page_id
         account.access_token = access_token
-        account.business_account_id = business_account_id
         account.token_expires_at = token_expires_at
         account.username = username
         account.account_type = account_type
@@ -56,13 +52,38 @@ class InstagramAccountRepository:
         )
         return await self._session.scalar(stmt)
 
-    async def get_by_facebook_page_id(self, facebook_page_id: str) -> InstagramAccount | None:
-        """Used by webhook/automation flows to resolve an inbound Meta event to a Sendlo account."""
+    # --- LEGACY: Facebook Login for Business (commented out, not deleted) ---
+    # async def get_by_facebook_page_id(self, facebook_page_id: str) -> InstagramAccount | None:
+    #     """Used by webhook/automation flows to resolve an inbound Meta event to a Sendlo account."""
+    #     stmt = select(InstagramAccount).where(
+    #         InstagramAccount.facebook_page_id == facebook_page_id,
+    #         InstagramAccount.connected.is_(True),
+    #     )
+    #     return await self._session.scalar(stmt)
+
+    async def get_connected_by_instagram_user_id(self, instagram_user_id: str) -> InstagramAccount | None:
+        """Used by webhook/automation flows to resolve an inbound Meta event
+        to a Sendlo account — Meta's Instagram Login webhook payload carries
+        this same id directly in `entry[].id` (see webhook-service's
+        `payload_parser.py`), so no separate Page-id lookup exists anymore.
+        """
         stmt = select(InstagramAccount).where(
-            InstagramAccount.facebook_page_id == facebook_page_id,
+            InstagramAccount.instagram_user_id == instagram_user_id,
             InstagramAccount.connected.is_(True),
         )
         return await self._session.scalar(stmt)
+
+    async def get_by_token_expiring_before(self, cutoff: datetime) -> list[InstagramAccount]:
+        """Connected accounts whose long-lived token expires before
+        `cutoff` — what `token_refresh_worker.py` polls to decide which
+        accounts need a refresh call this pass.
+        """
+        stmt = select(InstagramAccount).where(
+            InstagramAccount.connected.is_(True),
+            InstagramAccount.token_expires_at.is_not(None),
+            InstagramAccount.token_expires_at <= cutoff,
+        )
+        return list(await self._session.scalars(stmt))
 
     async def list_for_user(self, user_id: uuid.UUID) -> list[InstagramAccount]:
         stmt = select(InstagramAccount).where(InstagramAccount.user_id == user_id)
@@ -87,4 +108,11 @@ class InstagramAccountRepository:
 
     async def disconnect(self, account: InstagramAccount) -> None:
         account.connected = False
+        await self._session.flush()
+
+    async def save(self, account: InstagramAccount) -> None:
+        """Flush pending in-place attribute changes on an already-tracked
+        account — used by `token_refresh_worker` after updating
+        `access_token`/`token_expires_at`/`last_refreshed_at` directly.
+        """
         await self._session.flush()

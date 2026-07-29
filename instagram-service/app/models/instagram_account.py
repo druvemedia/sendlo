@@ -1,7 +1,14 @@
 """The `instagram.instagram_accounts` table: a creator's connected Instagram
 professional account, plus everything needed to call the Graph API on their
-behalf (page id, access token) and to look the account up when a webhook
-event arrives (`facebook_page_id`).
+behalf (access token) and to look the account up when a webhook event
+arrives (`instagram_user_id` — the account's own Meta-assigned id, used
+directly under Instagram Login; see `app/services/oauth_service.py`).
+
+`facebook_page_id`/`business_account_id` (below, commented out) were
+Facebook-Login-era columns: there is no Facebook Page in the Instagram
+Login flow, so nothing populates them anymore. Dropped via migration
+(no real users/production data to preserve — see the migration's
+docstring) rather than kept as permanently-null dead columns.
 
 See `app/models/user.py` in auth-service for why `user_id` has no database
 foreign key here.
@@ -29,9 +36,14 @@ class InstagramAccount(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # No database FK to auth.users — see app/models/user.py in auth-service.
     user_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False, index=True)
 
+    # The account's own Instagram-scoped id (Meta's `user_id` from the
+    # OAuth code exchange / `/me`). Under Instagram Login this IS the
+    # account — no separate Page-level or "business account" id exists.
     instagram_user_id: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
-    facebook_page_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
-    business_account_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    # --- LEGACY: Facebook Login for Business (commented out, not deleted) ---
+    # facebook_page_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    # business_account_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     # Encrypted at rest (see `EncryptedString`) — a database dump alone isn't
     # enough to call the Graph API on a creator's behalf. The underlying

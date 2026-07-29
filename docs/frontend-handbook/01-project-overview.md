@@ -20,8 +20,12 @@ pollable).
 
 ## 1.2 System architecture
 
-Sendlo's backend is four independently deployable services plus one shared library. There is
-**no API gateway** — your app talks to each service's own base URL directly.
+> **Correction (this section was wrong in an earlier revision of this handbook):** Sendlo's backend is
+> **five** independently deployable services plus one shared library — a `payment-service` (Razorpay
+> billing) exists alongside `auth-service`, `instagram-service`, `automation-service`, and
+> `webhook-service`. And as of the Nginx reverse-proxy milestone, there **is** a single public gateway
+> in front of all five in production — it did not exist when this handbook was first written. Both
+> corrections are reflected below and throughout this handbook.
 
 ```mermaid
 flowchart TB
@@ -31,41 +35,74 @@ flowchart TB
         Future["Future: Flutter / Native iOS / Native Android"]
     end
 
-    Web -->|HTTPS + Bearer JWT| Auth
-    Web -->|HTTPS + Bearer JWT| IG
-    Web -->|HTTPS + Bearer JWT| Automation
-    Mobile -->|HTTPS + Bearer JWT| Auth
-    Mobile -->|HTTPS + Bearer JWT| IG
-    Mobile -->|HTTPS + Bearer JWT| Automation
-    Future -.-> Auth
-    Future -.-> IG
-    Future -.-> Automation
+    Web -->|HTTPS + Bearer JWT| Nginx
+    Mobile -->|HTTPS + Bearer JWT| Nginx
+    Future -.-> Nginx
 
-    subgraph Backend["Sendlo Backend (4 microservices)"]
-        Auth["auth-service\n:8015 /api/v1/auth/*"]
-        IG["instagram-service\n:8016 /api/v1/*"]
-        Automation["automation-service\n:8017 /api/v1/automation/*"]
-        Webhook["webhook-service\n:8018 (Meta-only, never called by frontend)"]
+    Nginx["Nginx reverse proxy\n(production: the ONE public entry point,\nports 80/443 — path-based routing,\nno auth/business logic here)"]
+
+    Nginx --> Auth
+    Nginx --> IG
+    Nginx --> Automation
+    Nginx --> Payment
+    Nginx -.->|Meta calls this directly, not via frontend| Webhook
+
+    subgraph Backend["Sendlo Backend (5 microservices, internal-only ports behind Nginx)"]
+        Auth["auth-service\n/api/v1/auth/*"]
+        IG["instagram-service\n/api/v1/oauth/*, /accounts*, /instagram/*"]
+        Automation["automation-service\n/api/v1/automation*"]
+        Payment["payment-service\n/api/v1/plans, /checkout, /subscription,\n/payments, /invoices"]
+        Webhook["webhook-service\n/api/v1/webhook* (Meta-only, never called by frontend)"]
     end
 
     Auth --> DB[(PostgreSQL\nauth schema)]
     IG --> DB2[(PostgreSQL\ninstagram schema)]
     Automation --> DB3[(PostgreSQL\nautomation schema)]
+    Payment --> DB5[(PostgreSQL\npayment schema)]
     Webhook --> DB4[(PostgreSQL\nwebhook schema)]
 
     IG <-->|OAuth + Graph API| Meta["Meta / Instagram Graph API"]
     Webhook -->|inbound webhook| Meta
+    Payment <-->|Orders/Subscriptions API + webhook| Razorpay["Razorpay"]
 
     Automation <-.->|RabbitMQ, backend-internal only| IG
     Webhook -.->|RabbitMQ, backend-internal only| Automation
 ```
 
-| Service | Base URL (dev) | Frontend calls it? |
+### Base URLs
+
+**In production**, the frontend talks to **one host** — Nginx — which routes by path prefix to the
+right service behind it, with **zero path rewriting** (every path documented in
+[Chapter 5](05-api-integration-guide.md) is identical whether you call it directly or through Nginx):
+
+| Public path (via Nginx, one host) | Routed to |
+|---|---|
+| `/api/v1/auth/*` | `auth-service` |
+| `/api/v1/oauth/*`, `/api/v1/accounts*`, `/api/v1/instagram/*` | `instagram-service` |
+| `/api/v1/automation*` | `automation-service` |
+| `/api/v1/plans`, `/api/v1/checkout`, `/api/v1/subscription`, `/api/v1/payments`, `/api/v1/invoices` | `payment-service` |
+| `/api/v1/webhook*` (including `/api/v1/webhook/razorpay`) | `webhook-service` / `payment-service` (Meta/Razorpay only — never call from a client app) |
+
+This means a production frontend build needs **exactly one** base URL, not five:
+```
+NEXT_PUBLIC_API_URL=https://api.sendlo.com
+```
+See [Chapter 3](03-environment-setup.md) for the full picture, including why **local development**
+still commonly uses direct per-service ports instead.
+
+**In local development**, both options are available (the dev Compose override restores direct ports
+alongside Nginx, so pick whichever your team prefers):
+
+| Service | Direct dev port | Behind local Nginx (`http://localhost` / port 80) |
 |---|---|---|
-| `auth-service` | `http://localhost:8015/api/v1` | **Yes** — all authentication |
-| `instagram-service` | `http://localhost:8016/api/v1` | **Yes** — OAuth connect + status + accounts |
-| `automation-service` | `http://localhost:8017/api/v1` | **Yes** — automation CRUD |
-| `webhook-service` | `http://localhost:8018/api/v1` | **No** — Meta-to-backend only, never call this from a client app |
+| `auth-service` | `http://localhost:8015/api/v1` | `http://localhost/api/v1/auth/*` |
+| `instagram-service` | `http://localhost:8016/api/v1` | `http://localhost/api/v1/{oauth,accounts,instagram}/*` |
+| `automation-service` | `http://localhost:8017/api/v1` | `http://localhost/api/v1/automation*` |
+| `payment-service` | `http://localhost:8019/api/v1` | `http://localhost/api/v1/{plans,checkout,subscription,payments,invoices}` |
+| `webhook-service` | `http://localhost:8018/api/v1` | `http://localhost/api/v1/webhook*` — **No**, never called by frontend either way |
+
+Frontend calls each of the first four for real feature work; `webhook-service` is never called by a
+client app under either topology.
 
 ## 1.3 Authentication model
 
@@ -131,12 +168,24 @@ Your API layer should have exactly one place that unwraps this envelope (see
 | `auth-service` | Registration (OTP-first, dual-identifier), login (password/Google), tokens, sessions, password/email/phone change, profile (`GET /me`) |
 | `instagram-service` | Instagram OAuth connect flow, connection status, list/disconnect connected accounts |
 | `automation-service` | Full CRUD on automation rules (keyword → DM), gated behind the capability check |
+| `payment-service` | **Real, implemented billing** — plan listing, Razorpay checkout (one-time orders and recurring subscriptions), subscription cancel/resume, payment history, invoice history. See [Chapter 5](05-api-integration-guide.md) for the full endpoint reference. |
 | `webhook-service` | Nothing you call. Exists purely to receive Meta's webhooks and feed the backend's internal pipeline. |
+
+> **Payment/billing is not gated to the rest of the product yet.** `payment-service` publishes an
+> `EntitlementChangedEvent` on every subscription state change (current-state snapshot: is the user's
+> subscription active, is it in trial, until when), but **nothing consumes it today** —
+> `automation-service`'s capability gate (§1.3, [Chapter 4 §4.11](04-authentication-guide.md#capability-gates))
+> checks only email/phone verification, credential presence, and Instagram connection. **Creating an
+> automation does not currently require an active paid subscription.** Do not build a paywall in front
+> of automation features implying the backend enforces one — it doesn't, yet. Build the billing UI
+> (Chapter 6, 13) as its own section, not as a gate on anything else.
 
 ## 1.7 What does NOT exist yet (read this before designing screens)
 
 No creator profile beyond name/email/phone, no media/content upload, no chat/DM-inbox reading, no
-billing/subscription, no notifications feed, no analytics dashboard data, no admin/role system, no
-outbound webhooks for third parties, no team/workspace concept. See
-[Chapter 18](18-not-implemented.md) for the full list and how to handle each in your UI (never delete a
-component for a missing feature — disable and label it, per that chapter's rules).
+notifications feed, no analytics dashboard data, no admin/role system, no outbound webhooks for third
+parties, no team/workspace concept. **Billing/subscription — unlike in an earlier revision of this
+handbook — is real and implemented; see §1.6 above and [Chapter 5](05-api-integration-guide.md).** See
+[Chapter 18](18-not-implemented.md) for the current, corrected list of what's still missing and how to
+handle each in your UI (never delete a component for a missing feature — disable and label it, per
+that chapter's rules).
