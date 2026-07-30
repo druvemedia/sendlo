@@ -10,6 +10,7 @@ actually calls Meta; this file doesn't change.
 """
 
 import asyncio
+import contextlib
 
 from app.core.config import get_settings
 from app.core.rabbitmq import event_consumer, event_publisher, rabbitmq_client
@@ -24,6 +25,7 @@ from app.services.matcher import AutomationMatcher
 from app.services.template_renderer import TemplateRenderer
 from app.services.trigger_counter import TriggerCounter
 from sendlo_shared.event_bus import BaseEvent, CommentReceivedEvent
+from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.rabbitmq import dead_letter_queue_arguments, declare_dead_letter_queue
 
@@ -73,6 +75,7 @@ async def run_forever() -> None:
     )
 
     logger.info("comment_consumer.started", extra={"queue": settings.comment_events_queue})
+    heartbeat_task = asyncio.create_task(run_heartbeat())
     try:
         await event_consumer.consume(
             queue_name=settings.comment_events_queue,
@@ -85,6 +88,9 @@ async def run_forever() -> None:
         # process alive for as long as the connection is.
         await asyncio.Event().wait()
     finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
         await rabbitmq_client.close()
         await redis_client.close()
         await database.dispose()

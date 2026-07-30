@@ -12,6 +12,7 @@ service layer, same role as webhook-service's `_resolve_account`/
 """
 
 import asyncio
+import contextlib
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -31,6 +32,7 @@ from app.services.payment_service import PaymentService
 from app.services.razorpay_provider import RazorpayProvider
 from app.services.subscription_service import SubscriptionService
 from sendlo_shared.event_bus import BaseEvent
+from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
 
@@ -268,6 +270,7 @@ async def run_forever() -> None:
     configure_logging(f"{settings.service_name}.payment-outbox-worker", settings.log_level)
 
     razorpay = RazorpayProvider(settings)
+    heartbeat_task = asyncio.create_task(run_heartbeat())
     await rabbitmq_client.connect()
     logger.info("payment_outbox_worker.started", extra={"poll_interval": settings.outbox_poll_interval_seconds})
 
@@ -277,6 +280,9 @@ async def run_forever() -> None:
             if processed == 0:
                 await asyncio.sleep(settings.outbox_poll_interval_seconds)
     finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
         await razorpay.close()
         await rabbitmq_client.close()
         await redis_client.close()

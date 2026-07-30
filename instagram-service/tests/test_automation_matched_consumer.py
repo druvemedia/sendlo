@@ -62,6 +62,7 @@ async def test_handle_automation_matched_records_pending_delivery():
 
     assert delivery is not None
     assert delivery.recipient_id == "fan-1"
+    assert delivery.comment_id == event.comment_id
     assert delivery.message == "Here's your guide!"
     assert str(delivery.automation_id) == event.automation_id
 

@@ -37,7 +37,18 @@ class MessageDelivery(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     instagram_account_id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True), nullable=False, index=True
     )
+    # The commenter's IG-scoped user id — kept for the creator-facing audit
+    # trail ("who got messaged"), but NOT what the actual send is addressed
+    # to (see `comment_id` below): Meta's generic Send API `recipient:{id:
+    # ...}` only works after that user has themselves DM'd the account
+    # first, which is never true for a fresh commenter.
     recipient_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    # The triggering comment's id. This IS what the actual Graph API call
+    # addresses — Instagram's Private Reply mechanism
+    # (`recipient:{comment_id:...}`) is what lets a comment-triggered
+    # message succeed with no prior DM thread, valid for 7 days from the
+    # comment. See `graph_client.send_dm`.
+    comment_id: Mapped[str] = mapped_column(String(255), nullable=False)
 
     matched_keyword: Mapped[str] = mapped_column(String(255), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)

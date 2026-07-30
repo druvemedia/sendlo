@@ -13,6 +13,7 @@ stuck past a grace period:
 """
 
 import asyncio
+import contextlib
 from datetime import timedelta
 
 from app.core.config import Settings, get_settings
@@ -25,6 +26,7 @@ from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
 from app.services.razorpay_provider import RazorpayProvider
 from app.services.subscription_service import SubscriptionService
+from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import utcnow
 
@@ -116,6 +118,7 @@ async def run_forever() -> None:
     configure_logging(f"{settings.service_name}.subscription-worker", settings.log_level)
 
     razorpay = RazorpayProvider(settings)
+    heartbeat_task = asyncio.create_task(run_heartbeat())
     await rabbitmq_client.connect()
     logger.info(
         "subscription_worker.started", extra={"poll_interval": settings.subscription_worker_poll_interval_seconds}
@@ -126,6 +129,9 @@ async def run_forever() -> None:
             await run_once(settings=settings, razorpay=razorpay)
             await asyncio.sleep(settings.subscription_worker_poll_interval_seconds)
     finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
         await razorpay.close()
         await rabbitmq_client.close()
         await redis_client.close()

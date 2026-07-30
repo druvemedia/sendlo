@@ -29,6 +29,7 @@ from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.redis import RedisClient
 
 from tests.fake_graph_client import FakeInstagramGraphClient
+from tests.redis_test_utils import isolated_redis_url
 
 RABBITMQ_URL = "amqp://sendlo:sendlo@localhost:5672/"
 
@@ -67,7 +68,7 @@ async def _fresh_redis_client():
     Rebind it fresh per test, and flush so the rate limiter's fixed-window
     counters don't leak between tests.
     """
-    dm_delivery_worker.redis_client = RedisClient(get_settings().redis_url)
+    dm_delivery_worker.redis_client = RedisClient(isolated_redis_url())
     await dm_delivery_worker.redis_client.client.flushdb()
     yield
     await dm_delivery_worker.redis_client.close()
@@ -95,6 +96,7 @@ async def _create_committed_delivery(*, instagram_account_id, user_id, comment_c
             user_id=user_id,
             instagram_account_id=instagram_account_id,
             recipient_id="fan-1",
+            comment_id=f"comment-{uuid.uuid4().hex[:8]}",
             matched_keyword="guide",
             message="Here's your guide!",
             comment_created_at=comment_created_at or datetime.now(timezone.utc),
@@ -144,7 +146,9 @@ async def test_run_once_sends_due_delivery_and_marks_sent(fake_graph_client):
 @pytest.mark.asyncio
 async def test_run_once_gives_up_on_ineligible_delivery_without_sending(fake_graph_client):
     account_id, user_id = await _create_account()
-    old_comment = datetime.now(timezone.utc) - timedelta(hours=48)
+    # Private Replies are valid for 7 days (168h) after the comment — must
+    # be older than that to be genuinely ineligible.
+    old_comment = datetime.now(timezone.utc) - timedelta(hours=200)
     event_id = await _create_committed_delivery(
         instagram_account_id=account_id, user_id=user_id, comment_created_at=old_comment
     )

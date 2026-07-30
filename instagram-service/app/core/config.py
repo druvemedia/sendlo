@@ -100,9 +100,13 @@ class Settings(BaseServiceSettings):
     )
 
     # --- DM delivery (Milestone 8) ---
-    # Meta's Instagram messaging customer-service window — outside this, a
-    # free-form reply to the triggering comment is not expected to succeed.
-    messaging_window_hours: int = Field(default=24, alias="MESSAGING_WINDOW_HOURS")
+    # DM delivery uses Instagram's Private Reply API (`recipient:
+    # {"comment_id": ...}`, see graph_client.send_dm), not the generic
+    # messaging Send API — Meta documents Private Replies as valid for up
+    # to 7 days (168h) after the triggering comment, not the 24h
+    # customer-service window that applies to a normal back-and-forth DM
+    # thread. Outside this window, the reply is not expected to succeed.
+    messaging_window_hours: int = Field(default=168, alias="MESSAGING_WINDOW_HOURS")
     # Placeholder defaults, not derived from Meta's actual published limits
     # (no live Meta app in this environment to confirm them against) — tune
     # these once real traffic/quota numbers are known.

@@ -92,10 +92,14 @@ def test_get_webhook_rejects_wrong_verify_token(client):
 
 
 def test_post_webhook_with_valid_signature_stores_event(client):
+    """`POST /api/v1/webhook` (same path the GET verification above answers
+    on) is the canonical route — Meta's App Dashboard configures one
+    callback URL for both verbs.
+    """
     body = json.dumps(_payload(_unique_comment_id())).encode("utf-8")
 
     response = client.post(
-        "/api/v1/webhook/meta",
+        "/api/v1/webhook",
         content=body,
         headers={"X-Hub-Signature-256": _sign(body), "Content-Type": "application/json"},
     )
@@ -108,7 +112,7 @@ def test_post_webhook_with_invalid_signature_is_rejected(client):
     body = json.dumps(_payload(_unique_comment_id())).encode("utf-8")
 
     response = client.post(
-        "/api/v1/webhook/meta",
+        "/api/v1/webhook",
         content=body,
         headers={"X-Hub-Signature-256": "sha256=deadbeef", "Content-Type": "application/json"},
     )
@@ -120,8 +124,25 @@ def test_post_webhook_retry_is_deduped(client):
     body = json.dumps(_payload(_unique_comment_id())).encode("utf-8")
     headers = {"X-Hub-Signature-256": _sign(body), "Content-Type": "application/json"}
 
-    first = client.post("/api/v1/webhook/meta", content=body, headers=headers)
-    second = client.post("/api/v1/webhook/meta", content=body, headers=headers)
+    first = client.post("/api/v1/webhook", content=body, headers=headers)
+    second = client.post("/api/v1/webhook", content=body, headers=headers)
 
     assert first.json()["data"]["events_recorded"] == 1
     assert second.json()["data"]["events_recorded"] == 0
+
+
+def test_post_webhook_meta_legacy_alias_still_works(client):
+    """`/webhook/meta` is a deprecated alias, not a separate implementation —
+    this pins that it keeps working for anything still configured against
+    the old split-path URL.
+    """
+    body = json.dumps(_payload(_unique_comment_id())).encode("utf-8")
+
+    response = client.post(
+        "/api/v1/webhook/meta",
+        content=body,
+        headers={"X-Hub-Signature-256": _sign(body), "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["events_recorded"] == 1

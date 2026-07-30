@@ -10,6 +10,7 @@ must never affect intake of new matched events, and vice versa.
 """
 
 import asyncio
+import contextlib
 
 from app.core.config import Settings, get_settings
 from app.core.graph_client import graph_client
@@ -21,6 +22,7 @@ from app.repositories.message_delivery_repository import MessageDeliveryReposito
 from app.services.delivery_manager import DeliveryManager
 from app.services.eligibility_checker import EligibilityChecker
 from app.services.rate_limiter import MetaRateLimiter
+from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 
 logger = get_logger("instagram-service.dm_delivery_worker")
@@ -61,6 +63,7 @@ async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.dm-delivery-worker", settings.log_level)
 
+    heartbeat_task = asyncio.create_task(run_heartbeat())
     await rabbitmq_client.connect()
     logger.info(
         "dm_delivery_worker.started", extra={"poll_interval": settings.delivery_poll_interval_seconds}
@@ -72,6 +75,9 @@ async def run_forever() -> None:
             if processed == 0:
                 await asyncio.sleep(settings.delivery_poll_interval_seconds)
     finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
         await rabbitmq_client.close()
         await redis_client.close()
         await graph_client.close()

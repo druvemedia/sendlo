@@ -11,8 +11,9 @@ import pytest_asyncio
 from app.core.config import Settings
 from app.services.rate_limiter import MetaRateLimiter
 from sendlo_shared.redis import RedisClient
+from tests.redis_test_utils import isolated_redis_url
 
-REDIS_URL = "redis://localhost:6379/0"
+REDIS_URL = isolated_redis_url()
 
 
 def _make_settings(**overrides) -> Settings:

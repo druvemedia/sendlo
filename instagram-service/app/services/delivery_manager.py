@@ -63,7 +63,8 @@ class DeliveryManager:
 
         try:
             meta_message_id = await self._graph.send_dm(
-                recipient_id=delivery.recipient_id,
+                instagram_user_id=account.instagram_user_id,
+                comment_id=delivery.comment_id,
                 message=delivery.message,
                 access_token=account.access_token,
             )

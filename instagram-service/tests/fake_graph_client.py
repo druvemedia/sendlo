@@ -61,10 +61,17 @@ class FakeInstagramGraphClient:
         self.unsubscribed_accounts.append(access_token)
         return True
 
-    async def send_dm(self, *, recipient_id: str, message: str, access_token: str) -> str | None:
+    async def send_dm(
+        self, *, instagram_user_id: str, comment_id: str, message: str, access_token: str
+    ) -> str | None:
         if self.raise_on_send is not None:
             raise self.raise_on_send
         self.sent_dms.append(
-            {"recipient_id": recipient_id, "message": message, "access_token": access_token}
+            {
+                "instagram_user_id": instagram_user_id,
+                "comment_id": comment_id,
+                "message": message,
+                "access_token": access_token,
+            }
         )
         return self.next_message_id

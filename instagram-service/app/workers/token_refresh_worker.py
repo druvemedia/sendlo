@@ -20,6 +20,7 @@ affect OAuth connects, comment automation, or DM delivery.
 """
 
 import asyncio
+import contextlib
 from datetime import timedelta
 
 from app.core.config import Settings, get_settings
@@ -29,33 +30,14 @@ from app.core.redis import redis_client
 from app.db.session import database
 from app.models.instagram_account import InstagramAccount
 from app.repositories.instagram_account_repository import InstagramAccountRepository
-from sendlo_shared.cache import InstagramAccountCacheEntry, instagram_account_cache_key
+from app.services.account_cache import cache_account_mapping
 from sendlo_shared.event_bus import InstagramStatusChangedEvent
 from sendlo_shared.exceptions import ExternalServiceException
+from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import utcnow
 
 logger = get_logger("instagram-service.token_refresh_worker")
-
-ACCOUNT_CACHE_TTL_SECONDS = 30 * 24 * 60 * 60
-
-
-async def _cache_account_mapping(account: InstagramAccount) -> None:
-    """Same contract as `InstagramOAuthService._cache_account_mapping` —
-    duplicated here (not imported) since that method lives on a
-    request-scoped service class; this worker only ever needs to update
-    the `connected` flag on a failed refresh.
-    """
-    entry = InstagramAccountCacheEntry(
-        user_id=str(account.user_id),
-        instagram_account_id=str(account.id),
-        connected=account.connected,
-    )
-    await redis_client.set_json(
-        instagram_account_cache_key(account.instagram_user_id),
-        entry.model_dump(),
-        ttl_seconds=ACCOUNT_CACHE_TTL_SECONDS,
-    )
 
 
 async def _refresh_one(account: InstagramAccount, *, account_repo: InstagramAccountRepository) -> None:
@@ -76,7 +58,7 @@ async def _refresh_one(account: InstagramAccount, *, account_repo: InstagramAcco
         )
         account.connected = False
         await account_repo.disconnect(account)
-        await _cache_account_mapping(account)
+        await cache_account_mapping(redis_client, account)
         await event_publisher.publish(
             InstagramStatusChangedEvent(
                 user_id=str(account.user_id), connected=False, token_expired=True
@@ -121,6 +103,7 @@ async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.token-refresh-worker", settings.log_level)
 
+    heartbeat_task = asyncio.create_task(run_heartbeat())
     await rabbitmq_client.connect()
     logger.info(
         "token_refresh_worker.started",
@@ -133,6 +116,9 @@ async def run_forever() -> None:
             if processed == 0:
                 await asyncio.sleep(settings.token_refresh_poll_interval_seconds)
     finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
         await rabbitmq_client.close()
         await redis_client.close()
         await graph_client.close()

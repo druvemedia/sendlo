@@ -163,32 +163,97 @@ async def test_unsubscribe_account_webhooks_success():
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_send_dm_returns_meta_message_id():
-    respx.post("https://graph.instagram.com/v21.0/me/messages").mock(
-        return_value=httpx.Response(200, json={"recipient_id": "fan-1", "message_id": "mid.123"})
+async def test_send_dm_uses_private_reply_shape():
+    """DM delivery is Instagram's Private Reply API (`recipient:
+    {"comment_id": ...}`, addressed at `/{instagram_user_id}/messages`) —
+    NOT the generic messaging Send API (`recipient: {"id": <IGSID>}`),
+    which only works after the recipient has themselves first DM'd the
+    account and is what caused live 403s when this call used to be shaped
+    that way.
+    """
+    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+        return_value=httpx.Response(200, json={"message_id": "mid.123"})
     )
     client = _make_client()
 
     message_id = await client.send_dm(
-        recipient_id="fan-1", message="Here's your guide!", access_token="ig-user-token"
+        instagram_user_id="ig-user-1",
+        comment_id="comment-abc",
+        message="Here's your guide!",
+        access_token="ig-user-token",
     )
 
     assert message_id == "mid.123"
     request = respx.calls.last.request
-    assert json.loads(request.content) == {"recipient": {"id": "fan-1"}, "message": {"text": "Here's your guide!"}}
+    assert json.loads(request.content) == {
+        "recipient": {"comment_id": "comment-abc"},
+        "message": {"text": "Here's your guide!"},
+    }
     await client.close()
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_send_dm_raises_external_service_exception_on_error():
-    respx.post("https://graph.instagram.com/v21.0/me/messages").mock(
+    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
         return_value=httpx.Response(400, json={"error": {"message": "Message not sent, recipient not available"}})
     )
     client = _make_client()
 
     with pytest.raises(ExternalServiceException):
         await client.send_dm(
-            recipient_id="fan-1", message="Here's your guide!", access_token="ig-user-token"
+            instagram_user_id="ig-user-1",
+            comment_id="comment-abc",
+            message="Here's your guide!",
+            access_token="ig-user-token",
         )
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_graph_error_logging_captures_meta_error_fields_and_redacts_token(caplog):
+    """The structured error log must surface Meta's own error.code/
+    error_subcode/message/fbtrace_id (what Meta support asks for), and must
+    never leak the access token into the logged URL or payload.
+    """
+    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+        return_value=httpx.Response(
+            403,
+            json={
+                "error": {
+                    "message": "This message is sent outside of allowed window",
+                    "type": "OAuthException",
+                    "code": 200,
+                    "error_subcode": 2207007,
+                    "fbtrace_id": "AbCdEfGhIjK",
+                }
+            },
+        )
+    )
+    client = _make_client()
+
+    with caplog.at_level("ERROR", logger="instagram-service.graph_client"):
+        with pytest.raises(ExternalServiceException):
+            await client.send_dm(
+                instagram_user_id="ig-user-1",
+                comment_id="comment-abc",
+                message="Here's your guide!",
+                access_token="super-secret-token",
+            )
+
+    error_records = [r for r in caplog.records if r.getMessage() == "graph_api.error"]
+    assert len(error_records) == 1
+    graph_error = error_records[0].graph_error
+    assert graph_error["status"] == 403
+    assert graph_error["error_code"] == 200
+    assert graph_error["error_subcode"] == 2207007
+    assert graph_error["fbtrace_id"] == "AbCdEfGhIjK"
+    assert "super-secret-token" not in graph_error["url"]
+    assert "super-secret-token" not in str(graph_error["payload"])
+    assert graph_error["payload"]["json_body"] == {
+        "recipient": {"comment_id": "comment-abc"},
+        "message": {"text": "Here's your guide!"},
+    }
+    assert graph_error["response"]["error"]["code"] == 200
     await client.close()

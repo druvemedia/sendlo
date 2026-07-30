@@ -16,6 +16,7 @@ Flow per due row:
 """
 
 import asyncio
+import contextlib
 from datetime import timedelta
 
 from app.core.config import Settings, get_settings
@@ -25,9 +26,16 @@ from app.db.session import database
 from app.models.event import Event
 from app.repositories.event_repository import EventRepository
 from sendlo_shared.cache import InstagramAccountCacheEntry, instagram_account_cache_key
+from sendlo_shared.constants import DEFAULT_EVENTS_EXCHANGE
 from sendlo_shared.event_bus import CommentReceivedEvent
+from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
+
+# Every event this worker publishes goes out under this one routing key —
+# named explicitly so the structured logging below can report it without
+# hardcoding a duplicate literal at each log call site.
+COMMENT_RECEIVED_ROUTING_KEY = "comment.received"
 
 logger = get_logger("webhook-service.outbox_worker")
 
@@ -60,6 +68,23 @@ def _extract_commenter_username(payload: dict, comment_id: str | None) -> str | 
     return None
 
 
+def _event_log_context(event: Event) -> dict:
+    """Common structured fields every failure/retry log line should carry —
+    enough to diagnose an incident from logs alone, without a manual DB
+    query (see the "No connected account found" incident this was written
+    after, where the retry logs alone didn't say which account/comment was
+    actually stuck).
+    """
+    return {
+        "event_id": str(event.id),
+        "event_name": CommentReceivedEvent.model_fields["event_name"].default,
+        "routing_key": COMMENT_RECEIVED_ROUTING_KEY,
+        "exchange": DEFAULT_EVENTS_EXCHANGE,
+        "instagram_user_id": event.instagram_user_id,
+        "comment_id": event.comment_id,
+    }
+
+
 async def _handle_failure(
     event: Event, *, event_repo: EventRepository, settings: Settings, error: str
 ) -> None:
@@ -68,7 +93,7 @@ async def _handle_failure(
         await event_repo.mark_failed(event, error=error)
         logger.error(
             "outbox.failed_permanently",
-            extra={"event_id": str(event.id), "attempts": attempt_number, "error": error},
+            extra={**_event_log_context(event), "attempts": attempt_number, "error": error},
         )
         return
 
@@ -76,7 +101,12 @@ async def _handle_failure(
     await event_repo.schedule_retry(event, error=error, next_retry_at=utcnow() + timedelta(seconds=delay))
     logger.warning(
         "outbox.retry_scheduled",
-        extra={"event_id": str(event.id), "attempt": attempt_number, "retry_in_seconds": delay},
+        extra={
+            **_event_log_context(event),
+            "attempt": attempt_number,
+            "retry_in_seconds": delay,
+            "error": error,
+        },
     )
 
 
@@ -84,6 +114,13 @@ async def _process_event(event: Event, *, event_repo: EventRepository, settings:
     account = await _resolve_account(event.instagram_user_id)
 
     if account is None:
+        # Not an exception — a clean cache miss (`_resolve_account` found
+        # no Redis entry, or an entry with `connected=False`). Logged with
+        # the same structured context as a genuine publish failure below,
+        # so an operator can tell from the log line alone whether an
+        # account's cache mapping needs rebuilding
+        # (`python -m app.workers.rebuild_instagram_account_cache` in
+        # instagram-service) rather than assuming it's transient.
         await _handle_failure(
             event,
             event_repo=event_repo,
@@ -105,11 +142,20 @@ async def _process_event(event: Event, *, event_repo: EventRepository, settings:
             )
         )
     except Exception as exc:  # noqa: BLE001 - genuinely want to catch/record any publish failure
+        # A REAL exception (Pydantic validation, RabbitMQ channel error,
+        # etc.) — unlike the cache-miss branch above, this one gets the
+        # full traceback via `logger.exception`, not just `str(exc)` (which
+        # for some exception types is only the missing key/attribute, not
+        # where it happened).
+        logger.exception(
+            "outbox.publish_failed",
+            extra={**_event_log_context(event), "attempt": event.publish_attempts + 1, "exception_type": type(exc).__name__},
+        )
         await _handle_failure(event, event_repo=event_repo, settings=settings, error=str(exc))
         return
 
     await event_repo.mark_published(event)
-    logger.info("outbox.published", extra={"event_id": str(event.id)})
+    logger.info("outbox.published", extra=_event_log_context(event))
 
 
 async def run_once(*, settings: Settings | None = None) -> int:
@@ -134,6 +180,7 @@ async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.outbox-worker", settings.log_level)
 
+    heartbeat_task = asyncio.create_task(run_heartbeat())
     await rabbitmq_client.connect()
     logger.info(
         "outbox_worker.started", extra={"poll_interval": settings.outbox_poll_interval_seconds}
@@ -145,6 +192,9 @@ async def run_forever() -> None:
             if processed == 0:
                 await asyncio.sleep(settings.outbox_poll_interval_seconds)
     finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
         await rabbitmq_client.close()
         await redis_client.close()
         await database.dispose()

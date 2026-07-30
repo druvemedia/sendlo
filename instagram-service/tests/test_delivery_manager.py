@@ -59,6 +59,7 @@ async def _make_delivery(db_session, *, instagram_account_id, user_id, comment_c
         user_id=user_id,
         instagram_account_id=instagram_account_id,
         recipient_id="fan-1",
+        comment_id=f"comment-{uuid.uuid4().hex[:8]}",
         matched_keyword="guide",
         message="Here's your guide!",
         comment_created_at=comment_created_at or datetime.now(timezone.utc),
@@ -98,7 +99,8 @@ async def test_eligible_healthy_account_sends_and_marks_sent(db_session):
     assert delivery.status == DeliveryStatus.SENT
     assert delivery.meta_message_id == "fake-meta-message-id"
     assert len(graph_client.sent_dms) == 1
-    assert graph_client.sent_dms[0]["recipient_id"] == "fan-1"
+    assert graph_client.sent_dms[0]["comment_id"] == delivery.comment_id
+    assert graph_client.sent_dms[0]["instagram_user_id"] == account.instagram_user_id
     assert len(publisher.published) == 1
     assert publisher.published[0].success is True
     assert publisher.published[0].delivery_id == str(delivery.id)

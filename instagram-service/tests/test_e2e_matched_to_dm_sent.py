@@ -26,6 +26,7 @@ from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.redis import RedisClient
 
 from tests.fake_graph_client import FakeInstagramGraphClient
+from tests.redis_test_utils import isolated_redis_url
 
 RABBITMQ_URL = "amqp://sendlo:sendlo@localhost:5672/"
 
@@ -36,8 +37,8 @@ async def _fresh_worker_connections(monkeypatch):
     milestone's worker tests: module-level singleton connections must be
     rebuilt per test, and Meta itself must be faked.
     """
-    automation_matched_consumer.redis_client = RedisClient(get_settings().redis_url)
-    dm_delivery_worker.redis_client = RedisClient(get_settings().redis_url)
+    automation_matched_consumer.redis_client = RedisClient(isolated_redis_url())
+    dm_delivery_worker.redis_client = RedisClient(isolated_redis_url())
     await dm_delivery_worker.redis_client.client.flushdb()
     await automation_matched_consumer.rabbitmq_client.connect()
 
@@ -63,10 +64,11 @@ async def test_automation_matched_to_dm_sent_end_to_end(_fresh_worker_connection
         await session.execute(text("DELETE FROM instagram.message_deliveries"))
 
     # 1. A real, connected Instagram account this delivery will send through.
+    instagram_user_id = f"ig-{uuid.uuid4().hex[:8]}"
     async with database.session_scope() as session:
         account = await InstagramAccountRepository(session).upsert_by_instagram_user_id(
             user_id=uuid.uuid4(),
-            instagram_user_id=f"ig-{uuid.uuid4().hex[:8]}",
+            instagram_user_id=instagram_user_id,
             access_token="fake-ig-token",
         )
         account_id, user_id = account.id, account.user_id
@@ -127,7 +129,8 @@ async def test_automation_matched_to_dm_sent_end_to_end(_fresh_worker_connection
     assert delivery.meta_message_id == "fake-meta-message-id"
 
     assert len(fake_graph_client.sent_dms) == 1
-    assert fake_graph_client.sent_dms[0]["recipient_id"] == matched_event.recipient_id
+    assert fake_graph_client.sent_dms[0]["comment_id"] == matched_event.comment_id
+    assert fake_graph_client.sent_dms[0]["instagram_user_id"] == instagram_user_id
     assert fake_graph_client.sent_dms[0]["message"] == matched_event.message
 
     assert len(received_dm_sent) == 1

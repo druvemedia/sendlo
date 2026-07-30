@@ -10,6 +10,7 @@ follow Meta's documented Graph API v21.0 contracts; `tests/test_graph_client.py`
 verifies this client builds the right requests using mocked HTTP responses.
 """
 
+import re
 from urllib.parse import urlencode
 
 import httpx
@@ -19,6 +20,17 @@ from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.logging import get_logger
 
 logger = get_logger("instagram-service.graph_client")
+
+# Redacts `access_token=...` out of a logged URL — every call carries the
+# token as a query param, and it must never land in logs verbatim.
+_ACCESS_TOKEN_IN_URL_RE = re.compile(r"(access_token=)[^&]+")
+_REDACTED = "<redacted>"
+
+
+def _redact_params(params: dict | None) -> dict | None:
+    if params is None:
+        return None
+    return {key: (_REDACTED if key == "access_token" else value) for key, value in params.items()}
 
 
 class InstagramGraphClient:
@@ -33,19 +45,58 @@ class InstagramGraphClient:
     async def close(self) -> None:
         await self._http.aclose()
 
+    def _log_graph_error(
+        self, *, path: str, params: dict | None, json_body: dict | None, response: httpx.Response
+    ) -> None:
+        """Structured logging for any failed Graph API call: HTTP status,
+        Meta's own `error.code`/`error_subcode`/`message`/`fbtrace_id` (the
+        fields Meta support actually asks for when you file a ticket), the
+        request URL and payload (`access_token` redacted from both), and
+        the raw response body. Replaces the old status-code-only logging,
+        which wasn't enough to diagnose a 403 without re-running the
+        request by hand.
+        """
+        try:
+            response_body = response.json()
+        except ValueError:
+            response_body = {"raw_text": response.text}
+
+        meta_error = response_body.get("error", {}) if isinstance(response_body, dict) else {}
+        url = str(response.request.url) if response.request is not None else path
+
+        # Nested under one `graph_error` key rather than spread across
+        # top-level `extra` fields: stdlib `logging` unconditionally raises
+        # `KeyError` if `extra` contains a key named `message` (reserved by
+        # `LogRecord`) — Meta's own error field is called exactly that.
+        # Nesting sidesteps this (and any other accidental collision) for
+        # every field at once instead of one at a time.
+        logger.error(
+            "graph_api.error",
+            extra={
+                "graph_error": {
+                    "status": response.status_code,
+                    "error_code": meta_error.get("code"),
+                    "error_subcode": meta_error.get("error_subcode"),
+                    "message": meta_error.get("message"),
+                    "fbtrace_id": meta_error.get("fbtrace_id"),
+                    "url": _ACCESS_TOKEN_IN_URL_RE.sub(rf"\1{_REDACTED}", url),
+                    "payload": {"params": _redact_params(params), "json_body": json_body},
+                    "response": response_body,
+                }
+            },
+        )
+
     async def _get(self, path: str, *, params: dict) -> dict:
         try:
             response = await self._http.get(path, params=params)
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            logger.warning(
-                "graph_api.http_error", extra={"path": path, "status_code": exc.response.status_code}
-            )
+            self._log_graph_error(path=path, params=params, json_body=None, response=exc.response)
             raise ExternalServiceException(
                 f"Meta Graph API request to {path} failed: {exc.response.text}"
             ) from exc
         except httpx.HTTPError as exc:
-            logger.warning("graph_api.transport_error", extra={"path": path, "error": str(exc)})
+            logger.error("graph_api.transport_error", extra={"path": path, "error": str(exc)})
             raise ExternalServiceException(f"Meta Graph API request to {path} failed: {exc}") from exc
         return response.json()
 
@@ -54,10 +105,12 @@ class InstagramGraphClient:
             response = await self._http.post(path, params=params)
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            self._log_graph_error(path=path, params=params, json_body=None, response=exc.response)
             raise ExternalServiceException(
                 f"Meta Graph API request to {path} failed: {exc.response.text}"
             ) from exc
         except httpx.HTTPError as exc:
+            logger.error("graph_api.transport_error", extra={"path": path, "error": str(exc)})
             raise ExternalServiceException(f"Meta Graph API request to {path} failed: {exc}") from exc
         return response.json()
 
@@ -69,14 +122,12 @@ class InstagramGraphClient:
             response = await self._http.post(path, params=params, json=json_body)
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            logger.warning(
-                "graph_api.http_error", extra={"path": path, "status_code": exc.response.status_code}
-            )
+            self._log_graph_error(path=path, params=params, json_body=json_body, response=exc.response)
             raise ExternalServiceException(
                 f"Meta Graph API request to {path} failed: {exc.response.text}"
             ) from exc
         except httpx.HTTPError as exc:
-            logger.warning("graph_api.transport_error", extra={"path": path, "error": str(exc)})
+            logger.error("graph_api.transport_error", extra={"path": path, "error": str(exc)})
             raise ExternalServiceException(f"Meta Graph API request to {path} failed: {exc}") from exc
         return response.json()
 
@@ -85,10 +136,12 @@ class InstagramGraphClient:
             response = await self._http.delete(path, params=params)
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            self._log_graph_error(path=path, params=params, json_body=None, response=exc.response)
             raise ExternalServiceException(
                 f"Meta Graph API request to {path} failed: {exc.response.text}"
             ) from exc
         except httpx.HTTPError as exc:
+            logger.error("graph_api.transport_error", extra={"path": path, "error": str(exc)})
             raise ExternalServiceException(f"Meta Graph API request to {path} failed: {exc}") from exc
         return response.json()
 
@@ -243,15 +296,17 @@ class InstagramGraphClient:
             )
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            logger.warning(
-                "graph_api.http_error",
-                extra={"path": "/oauth/access_token", "status_code": exc.response.status_code},
+            self._log_graph_error(
+                path="/oauth/access_token",
+                params={"client_id": self._settings.meta_app_id, "redirect_uri": self._settings.meta_redirect_uri},
+                json_body=None,
+                response=exc.response,
             )
             raise ExternalServiceException(
                 f"Instagram token exchange failed: {exc.response.text}"
             ) from exc
         except httpx.HTTPError as exc:
-            logger.warning("graph_api.transport_error", extra={"path": "/oauth/access_token", "error": str(exc)})
+            logger.error("graph_api.transport_error", extra={"path": "/oauth/access_token", "error": str(exc)})
             raise ExternalServiceException(f"Instagram token exchange failed: {exc}") from exc
 
         data = response.json()
@@ -327,12 +382,27 @@ class InstagramGraphClient:
         return bool(data.get("success"))
 
     # ------------------------------------------------------------------
-    # Messaging
+    # Messaging — Private Reply
     # ------------------------------------------------------------------
-    async def send_dm(self, *, recipient_id: str, message: str, access_token: str) -> str | None:
-        """Send a DM via the Instagram messaging API, addressed at `/me`
-        since the access token itself already scopes the request to this
-        one Instagram account — no account id needs to be named in the path.
+    async def send_dm(
+        self, *, instagram_user_id: str, comment_id: str, message: str, access_token: str
+    ) -> str | None:
+        """Send a Private Reply to the comment that triggered this automation.
+
+        This is deliberately NOT Instagram's generic messaging Send API
+        (`recipient: {"id": <IGSID>}`) — that call only succeeds after the
+        recipient has themselves first sent the business account a DM,
+        opening a 24-hour customer-service window; a commenter who has
+        never DM'd the account has no such window, so that call is
+        rejected with a 403. Private Replies
+        (`recipient: {"comment_id": ...}`) are Meta's documented mechanism
+        for exactly this comment-to-DM case, valid for up to 7 days after
+        the comment — see
+        developers.facebook.com/docs/instagram-platform/private-replies.
+
+        Addressed at `/{instagram_user_id}/messages` (not `/me/messages`)
+        to match Meta's Private Reply examples exactly, which always show
+        the account's own id in the path.
 
         Returns Meta's `message_id` for the sent message, or `None` if the
         response didn't include one (defensive — every successful response
@@ -340,8 +410,8 @@ class InstagramGraphClient:
         optional field on a 2xx response).
         """
         data = await self._post_json(
-            "/me/messages",
+            f"/{instagram_user_id}/messages",
             params={"access_token": access_token},
-            json_body={"recipient": {"id": recipient_id}, "message": {"text": message}},
+            json_body={"recipient": {"comment_id": comment_id}, "message": {"text": message}},
         )
         return data.get("message_id")

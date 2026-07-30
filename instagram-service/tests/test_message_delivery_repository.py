@@ -19,6 +19,7 @@ def _kwargs(**overrides) -> dict:
         user_id=uuid.uuid4(),
         instagram_account_id=uuid.uuid4(),
         recipient_id="fan-1",
+        comment_id=f"comment-{uuid.uuid4().hex[:8]}",
         matched_keyword="guide",
         message="Here's your guide!",
         comment_created_at=datetime.now(timezone.utc),

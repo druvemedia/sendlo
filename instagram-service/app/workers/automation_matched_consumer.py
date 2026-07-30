@@ -13,6 +13,7 @@ Runs as its own process (see `__main__` below / the
 """
 
 import asyncio
+import contextlib
 import uuid
 
 from app.core.config import get_settings
@@ -21,6 +22,7 @@ from app.core.redis import redis_client
 from app.db.session import database
 from app.repositories.message_delivery_repository import MessageDeliveryRepository
 from sendlo_shared.event_bus import AutomationMatchedEvent, BaseEvent
+from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.rabbitmq import dead_letter_queue_arguments, declare_dead_letter_queue
 
@@ -46,6 +48,7 @@ async def handle_automation_matched(event: BaseEvent) -> None:
             user_id=uuid.UUID(event.user_id),
             instagram_account_id=uuid.UUID(event.instagram_account_id),
             recipient_id=event.recipient_id,
+            comment_id=event.comment_id,
             matched_keyword=event.matched_keyword,
             message=event.message,
             link=event.link,
@@ -72,6 +75,7 @@ async def run_forever() -> None:
     )
 
     logger.info("automation_matched_consumer.started", extra={"queue": settings.automation_matched_queue})
+    heartbeat_task = asyncio.create_task(run_heartbeat())
     try:
         await event_consumer.consume(
             queue_name=settings.automation_matched_queue,
@@ -81,6 +85,9 @@ async def run_forever() -> None:
         )
         await asyncio.Event().wait()
     finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
         await rabbitmq_client.close()
         await redis_client.close()
         await database.dispose()

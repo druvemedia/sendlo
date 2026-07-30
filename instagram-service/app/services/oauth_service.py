@@ -13,8 +13,8 @@ from app.models.enums import AccountType
 from app.models.instagram_account import InstagramAccount
 from app.repositories.instagram_account_repository import InstagramAccountRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
+from app.services.account_cache import cache_account_mapping
 from app.services.graph_client import InstagramGraphClient
-from sendlo_shared.cache import InstagramAccountCacheEntry, instagram_account_cache_key
 from sendlo_shared.event_bus import EventPublisher, InstagramAccountConnectedEvent, InstagramStatusChangedEvent
 from sendlo_shared.exceptions import NotFoundException, UnauthorizedException
 from sendlo_shared.logging import get_logger
@@ -22,12 +22,6 @@ from sendlo_shared.redis import RedisClient
 from sendlo_shared.utils import utcnow
 
 logger = get_logger("instagram-service.oauth")
-
-# Not a TTL-bounded cache in the usual sense — entries are meant to live as
-# long as the account stays connected. The long TTL is a safety net (so a
-# missed disconnect-event eventually self-heals) rather than the primary
-# invalidation mechanism, which is the explicit write on connect/disconnect.
-ACCOUNT_CACHE_TTL_SECONDS = 30 * 24 * 60 * 60
 
 
 # --- LEGACY: Facebook Login for Business (commented out, not deleted) ---
@@ -82,16 +76,7 @@ class InstagramOAuthService:
         """
         if self._redis is None:
             return
-        entry = InstagramAccountCacheEntry(
-            user_id=str(account.user_id),
-            instagram_account_id=str(account.id),
-            connected=account.connected,
-        )
-        await self._redis.set_json(
-            instagram_account_cache_key(account.instagram_user_id),
-            entry.model_dump(),
-            ttl_seconds=ACCOUNT_CACHE_TTL_SECONDS,
-        )
+        await cache_account_mapping(self._redis, account)
 
     async def _publish_instagram_status_changed(self, account: InstagramAccount) -> None:
         """Milestone 10: the only way `instagram_status:{user_id}` in Redis

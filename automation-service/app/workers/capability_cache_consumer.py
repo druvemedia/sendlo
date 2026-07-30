@@ -17,6 +17,7 @@ API process and the comment consumer — mirrors
 """
 
 import asyncio
+import contextlib
 
 from app.core.config import get_settings
 from app.core.rabbitmq import event_consumer, rabbitmq_client
@@ -28,6 +29,7 @@ from sendlo_shared.cache import (
     instagram_status_cache_key,
 )
 from sendlo_shared.event_bus import BaseEvent, CapabilityChangedEvent, InstagramStatusChangedEvent
+from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.rabbitmq import dead_letter_queue_arguments, declare_dead_letter_queue
 
@@ -75,6 +77,7 @@ async def run_forever() -> None:
     )
 
     logger.info("capability_cache_consumer.started", extra={"queue": settings.capability_events_queue})
+    heartbeat_task = asyncio.create_task(run_heartbeat())
     try:
         await event_consumer.consume(
             queue_name=settings.capability_events_queue,
@@ -84,6 +87,9 @@ async def run_forever() -> None:
         )
         await asyncio.Event().wait()
     finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
         await rabbitmq_client.close()
         await redis_client.close()
 

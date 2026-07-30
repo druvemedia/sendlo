@@ -22,6 +22,26 @@ x-service-defaults: &service-defaults
     rabbitmq:
       condition: service_healthy
 
+# Every worker below reuses its API sibling's Dockerfile (same image,
+# different `command:`), which bakes in an HTTP `curl localhost:8000/health`
+# HEALTHCHECK meant for that sibling's uvicorn process. `command:` replaces
+# the running process but does NOT replace the image's HEALTHCHECK, so
+# without this override every worker is permanently "unhealthy" — it has no
+# HTTP server for curl to reach, regardless of whether the worker itself is
+# actually fine. This checks the liveness heartbeat file each worker's
+# `run_forever()` now touches every 15s via `sendlo_shared.health.run_heartbeat`
+# instead (see that module's docstring) — a real "is this worker's event
+# loop still alive and scheduling tasks" signal, not a fake always-true check.
+x-worker-healthcheck: &worker-healthcheck
+  test: [
+    "CMD", "python", "-c",
+    "import os,sys,time; p='/tmp/worker_healthy'; sys.exit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p)<60 else 1)"
+  ]
+  interval: 30s
+  timeout: 5s
+  start_period: 20s
+  retries: 3
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -182,6 +202,7 @@ services:
     command: ["python", "-m", "app.workers.outbox_worker"]
     env_file:
       - ./webhook-service/.env
+    healthcheck: *worker-healthcheck
 
   comment-consumer:
     <<: *service-defaults
@@ -192,6 +213,7 @@ services:
     command: ["python", "-m", "app.workers.comment_consumer"]
     env_file:
       - ./automation-service/.env
+    healthcheck: *worker-healthcheck
 
   # --- Milestone 8 background workers ---
   automation-matched-consumer:
@@ -203,6 +225,7 @@ services:
     command: ["python", "-m", "app.workers.automation_matched_consumer"]
     env_file:
       - ./instagram-service/.env
+    healthcheck: *worker-healthcheck
 
   dm-delivery-worker:
     <<: *service-defaults
@@ -213,6 +236,7 @@ services:
     command: ["python", "-m", "app.workers.dm_delivery_worker"]
     env_file:
       - ./instagram-service/.env
+    healthcheck: *worker-healthcheck
 
   # --- Instagram Login migration ---
   # Instagram Login long-lived tokens expire in ~60 days and must be
@@ -227,6 +251,7 @@ services:
     command: ["python", "-m", "app.workers.token_refresh_worker"]
     env_file:
       - ./instagram-service/.env
+    healthcheck: *worker-healthcheck
 
   # --- Milestone 10 background worker ---
   # Materializes CapabilityChangedEvent/InstagramStatusChangedEvent into
@@ -242,6 +267,7 @@ services:
     command: ["python", "-m", "app.workers.capability_cache_consumer"]
     env_file:
       - ./automation-service/.env
+    healthcheck: *worker-healthcheck
 
   # --- Milestone 11 background workers ---
   # payment-outbox-worker: the transactional outbox for Razorpay webhooks,
@@ -257,6 +283,7 @@ services:
     command: ["python", "-m", "app.workers.payment_outbox_worker"]
     env_file:
       - ./payment-service/.env
+    healthcheck: *worker-healthcheck
 
   subscription-worker:
     <<: *service-defaults
@@ -267,3 +294,4 @@ services:
     command: ["python", "-m", "app.workers.subscription_worker"]
     env_file:
       - ./payment-service/.env
+    healthcheck: *worker-healthcheck

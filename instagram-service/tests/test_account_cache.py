@@ -16,13 +16,14 @@ from app.services.oauth_service import InstagramOAuthService
 from sendlo_shared.cache import InstagramAccountCacheEntry, instagram_account_cache_key
 from sendlo_shared.redis import RedisClient
 from tests.fake_graph_client import FakeInstagramGraphClient
+from tests.redis_test_utils import isolated_redis_url
 
 pytestmark = pytest.mark.asyncio
 
 
 @pytest_asyncio.fixture
 async def redis_client():
-    client = RedisClient(get_settings().redis_url)
+    client = RedisClient(isolated_redis_url())
     await client.client.flushdb()
     yield client
     await client.close()
