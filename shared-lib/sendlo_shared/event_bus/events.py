@@ -104,6 +104,63 @@ class AutomationMatchedEvent(BaseEvent):
     # the triggering comment happened relative to Meta's messaging window,
     # not how long ago automation-service finished matching it.
     comment_created_at: datetime
+    # Additive (Workflow Engine Phase A): a lightweight reference, never the
+    # full step list — instagram-service materializes the actual steps from
+    # its own `workflow_versions` replica (populated by `WorkflowPublishedEvent`),
+    # keyed by these two fields, not by embedding them here. Both None for
+    # every automation that has no workflow attached yet (the legacy path,
+    # unchanged) — see `Automation.workflow_id`'s docstring.
+    workflow_id: str | None = None
+    workflow_version: int | None = None
+    # Additive (Workflow Engine Phase A, Milestone M1.5): the raw per-match
+    # data a workflow-side VariableResolver needs to render `{{username}}`/
+    # `{{comment}}` at send time — the legacy path already has this
+    # (rendered into `message` above at automation-service, using
+    # `CommentReceivedEvent` directly); the workflow path can't re-derive it
+    # later since instagram-service never queries automation-service after
+    # execution starts, so it has to ride along on this event instead.
+    commenter_username: str | None = None
+    comment_text: str | None = None
+
+
+class InstagramMessageReceivedEvent(BaseEvent):
+    """Published by webhook-service when Meta delivers an inbound Instagram
+    DM. Structurally a separate pipeline from `CommentReceivedEvent`: Meta's
+    messaging webhook payload (`entry[].messaging[]`) is a different shape
+    from the comment payload (`entry[].changes[]`), confirmed via a live
+    webhook delivery to a real connected account — not merged into
+    `CommentReceivedEvent`.
+
+    `instagram_account_id` is the resolved Sendlo account (the one Meta
+    delivered the DM *to*, i.e. `entry[].id`/`recipient.id`), not the sender.
+    """
+
+    event_name: Literal["instagram_message.received"] = "instagram_message.received"
+
+    instagram_account_id: str
+    sender_id: str
+    message_id: str
+    text: str
+
+
+class InstagramPostbackReceivedEvent(BaseEvent):
+    """Published by webhook-service when Meta delivers a button tap
+    (`messaging_postbacks` webhook field) — structurally a sibling of
+    `InstagramMessageReceivedEvent`'s payload shape (`entry[].messaging[]`),
+    but with a `postback` key instead of `message`, so it's parsed and
+    published as its own event rather than folded into the message one.
+    Confirmed live: a real Button Template button tap delivered exactly
+    this shape (`sender.id`, `recipient.id`, `postback.title`,
+    `postback.payload`, `postback.mid`).
+    """
+
+    event_name: Literal["instagram_postback.received"] = "instagram_postback.received"
+
+    instagram_account_id: str
+    sender_id: str
+    payload: str
+    title: str
+    mid: str
 
 
 class DMSentEvent(BaseEvent):
@@ -132,6 +189,114 @@ class LinkClickedEvent(BaseEvent):
     automation_id: str
     recipient_instagram_id: str
     url: str
+
+
+class WorkflowStepSnapshot(BaseModel):
+    """One step within `WorkflowPublishedEvent.steps` — the compiled shape
+    of an automation-service `WorkflowStep` row at publish time. Not a
+    `BaseEvent` itself (no envelope fields); only ever appears nested.
+    """
+
+    step_order: int
+    step_type: str
+    is_active: bool = True
+    config: dict = Field(default_factory=dict)
+    condition: dict | None = None
+
+
+class WorkflowPublishedEvent(BaseEvent):
+    """Published by automation-service exactly once per workflow edit (not
+    per comment match — see `AutomationMatchedEvent.workflow_id`'s
+    docstring for why the two are deliberately kept separate). Carries the
+    full compiled step list because this fires rarely; instagram-service
+    consumes it into its own durable `workflow_versions` replica and never
+    queries automation-service for it again.
+    """
+
+    event_name: Literal["workflow.published"] = "workflow.published"
+
+    automation_id: str
+    workflow_id: str
+    version: int
+    steps: list[WorkflowStepSnapshot]
+    # sha256 of the canonicalized (automation_id, version, steps) payload —
+    # lets the replication consumer detect a replayed/duplicate delivery
+    # cheaply and skip re-storing identical data.
+    content_hash: str
+
+
+class WorkflowStepStartedEvent(BaseEvent):
+    """Published by instagram-service's workflow engine when a step is
+    picked up for execution. Purely observational — the engine's own
+    `workflow_execution_steps` row is the source of truth; this is what
+    lets an analytics/audit subscriber react without polling that table.
+    """
+
+    event_name: Literal["workflow_step.started"] = "workflow_step.started"
+
+    workflow_execution_id: str
+    automation_id: str
+    user_id: str
+    workflow_id: str
+    workflow_version: int
+    step_order: int
+    step_type: str
+
+
+class WorkflowStepCompletedEvent(BaseEvent):
+    """Published when a step's `StepExecutor.execute()` succeeds."""
+
+    event_name: Literal["workflow_step.completed"] = "workflow_step.completed"
+
+    workflow_execution_id: str
+    automation_id: str
+    user_id: str
+    workflow_id: str
+    workflow_version: int
+    step_order: int
+    step_type: str
+    duration_ms: int | None = None
+
+
+class WorkflowStepFailedEvent(BaseEvent):
+    """Published on a step attempt failure — `will_retry` distinguishes a
+    scheduled retry from giving up permanently (mirrors `DMSentEvent`'s
+    `success`/`error_message` split, one level more granular).
+    """
+
+    event_name: Literal["workflow_step.failed"] = "workflow_step.failed"
+
+    workflow_execution_id: str
+    automation_id: str
+    user_id: str
+    workflow_id: str
+    workflow_version: int
+    step_order: int
+    step_type: str
+    error_message: str
+    attempts: int
+    will_retry: bool
+
+
+class WorkflowCompletedEvent(BaseEvent):
+    """Published once a `WorkflowExecution` reaches a terminal state —
+    every step succeeded (`COMPLETED`), one failed permanently (`FAILED`),
+    or a step was deliberately skipped as a business-policy decision
+    (`SKIPPED` — e.g. a WAIT_FOR_MESSAGE conflict with an already-waiting
+    execution for the same recipient), never sent by the WorkflowEngine
+    itself for `SKIPPED` (the intake-time skip in
+    `automation_matched_consumer` never reaches the engine at all).
+    """
+
+    event_name: Literal["workflow.completed"] = "workflow.completed"
+
+    workflow_execution_id: str
+    automation_id: str
+    user_id: str
+    workflow_id: str
+    workflow_version: int
+    status: Literal["COMPLETED", "FAILED", "SKIPPED"]
+    completed_at: datetime
 
 
 class UserRegisteredEvent(BaseEvent):
@@ -380,8 +545,15 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     InstagramAccountConnectedEvent.model_fields["event_name"].default: InstagramAccountConnectedEvent,
     CommentReceivedEvent.model_fields["event_name"].default: CommentReceivedEvent,
     AutomationMatchedEvent.model_fields["event_name"].default: AutomationMatchedEvent,
+    InstagramMessageReceivedEvent.model_fields["event_name"].default: InstagramMessageReceivedEvent,
+    InstagramPostbackReceivedEvent.model_fields["event_name"].default: InstagramPostbackReceivedEvent,
     DMSentEvent.model_fields["event_name"].default: DMSentEvent,
     LinkClickedEvent.model_fields["event_name"].default: LinkClickedEvent,
+    WorkflowPublishedEvent.model_fields["event_name"].default: WorkflowPublishedEvent,
+    WorkflowStepStartedEvent.model_fields["event_name"].default: WorkflowStepStartedEvent,
+    WorkflowStepCompletedEvent.model_fields["event_name"].default: WorkflowStepCompletedEvent,
+    WorkflowStepFailedEvent.model_fields["event_name"].default: WorkflowStepFailedEvent,
+    WorkflowCompletedEvent.model_fields["event_name"].default: WorkflowCompletedEvent,
     UserRegisteredEvent.model_fields["event_name"].default: UserRegisteredEvent,
     UserLoggedInEvent.model_fields["event_name"].default: UserLoggedInEvent,
     AuthSecurityEvent.model_fields["event_name"].default: AuthSecurityEvent,

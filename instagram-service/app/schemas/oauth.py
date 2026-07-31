@@ -15,6 +15,13 @@ class InstagramAccountResponse(BaseModel):
     instagram_user_id: str
     username: str | None
     account_type: str | None
+    name: str | None = None
+    profile_picture_url: str | None = None
+    followers_count: int | None = None
+    media_count: int | None = None
+    biography: str | None = None
+    website: str | None = None
+    profile_refreshed_at: datetime | None = None
     connected: bool
     token_expires_at: datetime | None
     created_at: datetime

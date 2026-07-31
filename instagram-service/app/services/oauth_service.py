@@ -219,6 +219,13 @@ class InstagramOAuthService:
             token_expires_at=token_expires_at,
             username=details.get("username"),
             account_type=account_type,
+            name=details.get("name"),
+            profile_picture_url=details.get("profile_picture_url"),
+            followers_count=details.get("followers_count"),
+            media_count=details.get("media_count"),
+            biography=details.get("biography"),
+            website=details.get("website"),
+            profile_refreshed_at=utcnow(),
         )
         account.last_refreshed_at = utcnow()
 
@@ -242,6 +249,33 @@ class InstagramOAuthService:
 
     async def list_accounts(self, *, user_id: uuid.UUID) -> list[InstagramAccount]:
         return await self._accounts.list_for_user(user_id)
+
+    async def refresh_profile(self, *, user_id: uuid.UUID, account_id: uuid.UUID) -> InstagramAccount:
+        """On-demand profile refresh (`POST /accounts/{id}/refresh-profile`).
+
+        Same Graph call and same fields as connect-time storage — see
+        `graph_client.get_instagram_account_details` — just re-run against
+        the account's existing stored token instead of a fresh OAuth
+        exchange. Does not touch the access token itself; that's
+        `token_refresh_worker`'s concern, on its own schedule.
+        """
+        account = await self._accounts.get_by_id(account_id)
+        if account is None or account.user_id != user_id:
+            raise NotFoundException("Instagram account not found")
+
+        details = await self._graph.get_instagram_account_details(access_token=account.access_token)
+        account.username = details.get("username")
+        account.account_type = details.get("account_type")
+        account.name = details.get("name")
+        account.profile_picture_url = details.get("profile_picture_url")
+        account.followers_count = details.get("followers_count")
+        account.media_count = details.get("media_count")
+        account.biography = details.get("biography")
+        account.website = details.get("website")
+        account.profile_refreshed_at = utcnow()
+
+        await self._accounts.save(account)
+        return account
 
     async def disconnect(self, *, user_id: uuid.UUID, account_id: uuid.UUID) -> None:
         account = await self._accounts.get_by_id(account_id)

@@ -22,18 +22,47 @@ class FakeInstagramGraphClient:
             "user_id": instagram_user_id,
             "username": "fake_creator",
             "account_type": "BUSINESS",
+            "name": "Fake Creator",
+            "profile_picture_url": "https://example.com/fake-profile.jpg",
+            "followers_count": 1234,
+            "media_count": 56,
+            "biography": "Just a fake creator for tests",
+            "website": "https://example.com",
         }
         self.subscribed_accounts: list[str] = []
         self.unsubscribed_accounts: list[str] = []
         self.sent_dms: list[dict] = []
         self.next_message_id: str | None = "fake-meta-message-id"
         self.raise_on_send: Exception | None = None
+        self.raise_on_get_account_details: Exception | None = None
+
+        # Send API (an open conversation only — SendDMExecutor's
+        # conversation_open branch), distinct from sent_dms (Private Reply).
+        self.sent_messages: list[dict] = []
+        self.raise_on_send_message: Exception | None = None
+
+        # Public reply (PublicReplyExecutor) controls.
+        self.public_replies: list[dict] = []
+        self.next_reply_id: str | None = "fake-reply-comment-id"
+        self.raise_on_reply: Exception | None = None
+
+        # Hide comment (HideCommentExecutor) controls.
+        self.hidden_comments: list[dict] = []
+        self.next_hide_result: bool = True
+        self.raise_on_hide: Exception | None = None
 
         # Token refresh (token_refresh_worker) controls.
         self.refresh_calls: list[str] = []
         self.next_refresh_token: str = "refreshed-long-lived-token"
         self.next_refresh_expires_in: int | None = 5184000
         self.raise_on_refresh: Exception | None = None
+
+        # Media sync (MediaSyncService) controls. `media_pages` is consumed
+        # in order, one page per `get_media` call — set it to a list of
+        # `{"data": [...], "paging": {...}}` dicts to simulate multi-page
+        # responses; defaults to one empty page (nothing to sync).
+        self.media_pages: list[dict] = [{"data": [], "paging": {}}]
+        self.get_media_calls: list[str | None] = []
 
     def build_authorization_url(self, *, state: str) -> str:
         return f"https://www.instagram.com/oauth/authorize?state={state}"
@@ -51,6 +80,8 @@ class FakeInstagramGraphClient:
         return self.next_refresh_token, self.next_refresh_expires_in
 
     async def get_instagram_account_details(self, *, access_token: str) -> dict:
+        if self.raise_on_get_account_details is not None:
+            raise self.raise_on_get_account_details
         return self.account_details
 
     async def subscribe_account_webhooks(self, *, access_token: str) -> bool:
@@ -62,7 +93,13 @@ class FakeInstagramGraphClient:
         return True
 
     async def send_dm(
-        self, *, instagram_user_id: str, comment_id: str, message: str, access_token: str
+        self,
+        *,
+        instagram_user_id: str,
+        comment_id: str,
+        message: str,
+        access_token: str,
+        buttons: list[dict] | None = None,
     ) -> str | None:
         if self.raise_on_send is not None:
             raise self.raise_on_send
@@ -72,6 +109,51 @@ class FakeInstagramGraphClient:
                 "comment_id": comment_id,
                 "message": message,
                 "access_token": access_token,
+                "buttons": buttons,
             }
         )
         return self.next_message_id
+
+    async def send_message(
+        self,
+        *,
+        instagram_user_id: str,
+        recipient_id: str,
+        message: str,
+        access_token: str,
+        buttons: list[dict] | None = None,
+    ) -> str | None:
+        if self.raise_on_send_message is not None:
+            raise self.raise_on_send_message
+        self.sent_messages.append(
+            {
+                "buttons": buttons,
+                "instagram_user_id": instagram_user_id,
+                "recipient_id": recipient_id,
+                "message": message,
+                "access_token": access_token,
+            }
+        )
+        return self.next_message_id
+
+    async def reply_to_comment(self, *, comment_id: str, message: str, access_token: str) -> str | None:
+        if self.raise_on_reply is not None:
+            raise self.raise_on_reply
+        self.public_replies.append(
+            {"comment_id": comment_id, "message": message, "access_token": access_token}
+        )
+        return self.next_reply_id
+
+    async def hide_comment(self, *, comment_id: str, access_token: str) -> bool:
+        if self.raise_on_hide is not None:
+            raise self.raise_on_hide
+        self.hidden_comments.append({"comment_id": comment_id, "access_token": access_token})
+        return self.next_hide_result
+
+    async def get_media(
+        self, *, access_token: str, after: str | None = None, limit: int = 25
+    ) -> dict:
+        self.get_media_calls.append(after)
+        if self.media_pages:
+            return self.media_pages.pop(0)
+        return {"data": [], "paging": {}}

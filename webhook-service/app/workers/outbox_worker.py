@@ -27,15 +27,32 @@ from app.models.event import Event
 from app.repositories.event_repository import EventRepository
 from sendlo_shared.cache import InstagramAccountCacheEntry, instagram_account_cache_key
 from sendlo_shared.constants import DEFAULT_EVENTS_EXCHANGE
-from sendlo_shared.event_bus import CommentReceivedEvent
+from sendlo_shared.event_bus import (
+    CommentReceivedEvent,
+    InstagramMessageReceivedEvent,
+    InstagramPostbackReceivedEvent,
+)
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
 
-# Every event this worker publishes goes out under this one routing key —
-# named explicitly so the structured logging below can report it without
-# hardcoding a duplicate literal at each log call site.
+# Every event this worker publishes goes out under one of these routing
+# keys, keyed by the stored row's `meta_field` — named explicitly so the
+# structured logging below can report it without hardcoding a duplicate
+# literal at each log call site.
 COMMENT_RECEIVED_ROUTING_KEY = "comment.received"
+MESSAGE_RECEIVED_ROUTING_KEY = "instagram_message.received"
+POSTBACK_RECEIVED_ROUTING_KEY = "instagram_postback.received"
+_ROUTING_KEY_BY_FIELD = {
+    "comments": COMMENT_RECEIVED_ROUTING_KEY,
+    "messages": MESSAGE_RECEIVED_ROUTING_KEY,
+    "messaging_postbacks": POSTBACK_RECEIVED_ROUTING_KEY,
+}
+_EVENT_NAME_BY_FIELD = {
+    "comments": CommentReceivedEvent.model_fields["event_name"].default,
+    "messages": InstagramMessageReceivedEvent.model_fields["event_name"].default,
+    "messaging_postbacks": InstagramPostbackReceivedEvent.model_fields["event_name"].default,
+}
 
 logger = get_logger("webhook-service.outbox_worker")
 
@@ -77,11 +94,15 @@ def _event_log_context(event: Event) -> dict:
     """
     return {
         "event_id": str(event.id),
-        "event_name": CommentReceivedEvent.model_fields["event_name"].default,
-        "routing_key": COMMENT_RECEIVED_ROUTING_KEY,
+        "event_name": _EVENT_NAME_BY_FIELD.get(
+            event.meta_field, CommentReceivedEvent.model_fields["event_name"].default
+        ),
+        "routing_key": _ROUTING_KEY_BY_FIELD.get(event.meta_field, COMMENT_RECEIVED_ROUTING_KEY),
         "exchange": DEFAULT_EVENTS_EXCHANGE,
         "instagram_user_id": event.instagram_user_id,
         "comment_id": event.comment_id,
+        "meta_message_id": event.meta_message_id,
+        "postback_mid": event.postback_mid,
     }
 
 
@@ -130,17 +151,39 @@ async def _process_event(event: Event, *, event_repo: EventRepository, settings:
         return
 
     try:
-        await event_publisher.publish(
-            CommentReceivedEvent(
-                correlation_id=str(event.id),
-                instagram_account_id=account.instagram_account_id,
-                media_id=event.media_id or "",
-                comment_id=event.comment_id or "",
-                commenter_instagram_id=event.commenter_instagram_id or "",
-                comment_text=event.comment_text or "",
-                commenter_username=_extract_commenter_username(event.payload, event.comment_id),
+        if event.meta_field == "messaging_postbacks":
+            await event_publisher.publish(
+                InstagramPostbackReceivedEvent(
+                    correlation_id=str(event.id),
+                    instagram_account_id=account.instagram_account_id,
+                    sender_id=event.sender_instagram_id or "",
+                    payload=event.postback_payload or "",
+                    title=event.postback_title or "",
+                    mid=event.postback_mid or "",
+                )
             )
-        )
+        elif event.meta_field == "messages":
+            await event_publisher.publish(
+                InstagramMessageReceivedEvent(
+                    correlation_id=str(event.id),
+                    instagram_account_id=account.instagram_account_id,
+                    sender_id=event.sender_instagram_id or "",
+                    message_id=event.meta_message_id or "",
+                    text=event.message_text or "",
+                )
+            )
+        else:
+            await event_publisher.publish(
+                CommentReceivedEvent(
+                    correlation_id=str(event.id),
+                    instagram_account_id=account.instagram_account_id,
+                    media_id=event.media_id or "",
+                    comment_id=event.comment_id or "",
+                    commenter_instagram_id=event.commenter_instagram_id or "",
+                    comment_text=event.comment_text or "",
+                    commenter_username=_extract_commenter_username(event.payload, event.comment_id),
+                )
+            )
     except Exception as exc:  # noqa: BLE001 - genuinely want to catch/record any publish failure
         # A REAL exception (Pydantic validation, RabbitMQ channel error,
         # etc.) — unlike the cache-miss branch above, this one gets the

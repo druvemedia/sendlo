@@ -166,8 +166,8 @@ Your API layer should have exactly one place that unwraps this envelope (see
 | Service | What it owns, from your app's point of view |
 |---|---|
 | `auth-service` | Registration (OTP-first, dual-identifier), login (password/Google), tokens, sessions, password/email/phone change, profile (`GET /me`) |
-| `instagram-service` | Instagram OAuth connect flow, connection status, list/disconnect connected accounts |
-| `automation-service` | Full CRUD on automation rules (keyword → DM), gated behind the capability check |
+| `instagram-service` | Instagram OAuth connect flow (now **Instagram Login**, not Facebook Login for Business — see below), connection status, list/disconnect/refresh-profile connected accounts, and a synced media library (posts/reels) |
+| `automation-service` | Full CRUD on automation rules (keyword → DM), gated behind the capability check; plus a standalone, non-gated message-template library (not yet cross-referenced by automations); **plus a full multi-step workflow-builder engine** (SEND_DM / PUBLIC_REPLY / HIDE_COMMENT / WAIT_FOR_MESSAGE steps, executed by instagram-service) — see [`../WORKFLOW_ENGINE_INTEGRATION.md`](../WORKFLOW_ENGINE_INTEGRATION.md), a separate document one level up from this handbook |
 | `payment-service` | **Real, implemented billing** — plan listing, Razorpay checkout (one-time orders and recurring subscriptions), subscription cancel/resume, payment history, invoice history. See [Chapter 5](05-api-integration-guide.md) for the full endpoint reference. |
 | `webhook-service` | Nothing you call. Exists purely to receive Meta's webhooks and feed the backend's internal pipeline. |
 
@@ -179,6 +179,14 @@ Your API layer should have exactly one place that unwraps this envelope (see
 > automation does not currently require an active paid subscription.** Do not build a paywall in front
 > of automation features implying the backend enforces one — it doesn't, yet. Build the billing UI
 > (Chapter 6, 13) as its own section, not as a gate on anything else.
+
+> **Instagram OAuth migrated from Facebook Login for Business to Instagram Login.** The user now
+> authorizes directly with their Instagram account — there is no Facebook Page selection step, and
+> `InstagramAccount.facebook_page_id` no longer exists in the API response. See
+> [`INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md`](../INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md) (one
+> level up from this handbook) for the full migration writeup, and
+> [Chapter 5](05-api-integration-guide.md) / [Chapter 9](09-typescript-models.md) for the updated
+> contracts.
 
 ## 1.7 What does NOT exist yet (read this before designing screens)
 

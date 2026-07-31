@@ -160,3 +160,74 @@ def test_delete_is_soft_and_hides_from_get(client):
 
     get_response = client.get(f"/api/v1/automation/{automation_id}", headers=headers)
     assert get_response.status_code == 404
+
+
+def test_create_with_instagram_media_id_sets_specific_media_scope(client):
+    headers = _auth_header()
+    response = client.post(
+        "/api/v1/automation", json=_create_payload(instagram_media_id="media-A"), headers=headers
+    )
+    assert response.status_code == 201
+    data = response.json()["data"]
+    assert data["instagram_media_id"] == "media-A"
+    assert data["media_scope"] == "SPECIFIC_MEDIA"
+
+
+def test_create_without_instagram_media_id_defaults_to_all_media(client):
+    headers = _auth_header()
+    response = client.post("/api/v1/automation", json=_create_payload(), headers=headers)
+    assert response.status_code == 201
+    data = response.json()["data"]
+    assert data["instagram_media_id"] is None
+    assert data["media_scope"] == "ALL_MEDIA"
+
+
+def test_list_filters_by_instagram_media_id_query_param(client):
+    headers = _auth_header()
+    client.post("/api/v1/automation", json=_create_payload(keyword="all"), headers=headers)
+    scoped_response = client.post(
+        "/api/v1/automation",
+        json=_create_payload(keyword="scoped", instagram_media_id="media-A"),
+        headers=headers,
+    )
+    scoped_id = scoped_response.json()["data"]["id"]
+
+    response = client.get("/api/v1/automation", params={"instagram_media_id": "media-A"}, headers=headers)
+    assert response.status_code == 200
+    assert [a["id"] for a in response.json()["data"]] == [scoped_id]
+
+
+def test_media_status_bulk_endpoint(client):
+    headers = _auth_header()
+    create_response = client.post(
+        "/api/v1/automation",
+        json=_create_payload(keyword="scoped", instagram_media_id="media-A"),
+        headers=headers,
+    )
+    automation_id = create_response.json()["data"]["id"]
+
+    response = client.get(
+        "/api/v1/automation/media-status",
+        params={"instagram_media_id": ["media-A", "media-B"]},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert set(data.keys()) == {"media-A"}
+    assert data["media-A"]["id"] == automation_id
+
+
+def test_media_status_bulk_endpoint_only_returns_own_automations(client):
+    owner_headers = _auth_header()
+    client.post(
+        "/api/v1/automation",
+        json=_create_payload(keyword="scoped", instagram_media_id="media-A"),
+        headers=owner_headers,
+    )
+
+    other_headers = _auth_header()
+    response = client.get(
+        "/api/v1/automation/media-status", params={"instagram_media_id": ["media-A"]}, headers=other_headers
+    )
+    assert response.status_code == 200
+    assert response.json()["data"] == {}

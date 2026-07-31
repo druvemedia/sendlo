@@ -8,7 +8,7 @@ the original table sketch didn't list but the matching engine needs to know
 which account's comments to watch.
 
 Milestone 7 renamed `message` -> `message_template` (it now supports
-`{{placeholder}}` substitution — see `app.services.template_renderer`) and
+`{{placeholder}}` substitution — see `sendlo_shared.templates.TemplateRenderer`) and
 `url` -> `link`, and added `trigger_type`, `cooldown_seconds`,
 `max_triggers_per_user`, and `dry_run`.
 """
@@ -16,12 +16,12 @@ Milestone 7 renamed `message` -> `message_template` (it now supports
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
-from app.models.enums import MatchType, TriggerType
+from app.models.enums import MatchType, MediaScope, TriggerType
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
 
 
@@ -34,6 +34,39 @@ class Automation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     instagram_account_id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True), nullable=False, index=True
     )
+
+    # instagram-service's Meta-assigned media ID (CreatorMedia.platform_media_id),
+    # not our internal CreatorMedia row UUID — the comment-matching hot path
+    # (see AutomationMatcher) compares this directly against
+    # CommentReceivedEvent.media_id with no cross-service lookup. Plain string,
+    # no DB FK, same reasoning as instagram_account_id above. NULL when
+    # media_scope is ALL_MEDIA.
+    instagram_media_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    media_scope: Mapped[MediaScope] = mapped_column(
+        Enum(
+            MediaScope,
+            name="media_scope_enum",
+            schema=Base.metadata.schema,
+            native_enum=True,
+            values_callable=lambda enum: [e.value for e in enum],
+        ),
+        nullable=False,
+        default=MediaScope.ALL_MEDIA,
+        server_default=MediaScope.ALL_MEDIA.value,
+    )
+
+    # Which published `Workflow` version currently runs when this automation
+    # matches. Both NULL until a workflow is attached — the legacy
+    # message_template/link fields above keep firing exactly as before
+    # (see AutomationMatchedEvent's additive fields); once set,
+    # workflow_version denormalizes Workflow.version onto this row so
+    # building AutomationMatchedEvent needs no join at match time.
+    # Reassigned (not mutated in place) every time a new version is
+    # published — see Workflow's docstring.
+    workflow_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("automation.workflows.id"), nullable=True
+    )
+    workflow_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     trigger_type: Mapped[TriggerType] = mapped_column(
         Enum(
@@ -97,17 +130,31 @@ class Automation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __mapper_args__ = {"version_id_col": version}
 
     __table_args__ = (
-        # Prevents two *active* automations on the same account from
-        # claiming the same normalized keyword. A soft-deleted row's keyword
-        # becomes reusable. (For REGEX automations, normalized_keyword is
-        # still populated — see the service layer — so this constraint
+        # Prevents two *active* ALL_MEDIA automations on the same account
+        # from claiming the same normalized keyword. A soft-deleted row's
+        # keyword becomes reusable. (For REGEX automations, normalized_keyword
+        # is still populated — see the service layer — so this constraint
         # still meaningfully prevents exact pattern-string duplicates.)
+        # Split in two (rather than one index including instagram_media_id)
+        # because Postgres unique indexes treat NULL as distinct per-row —
+        # a single index wouldn't actually prevent two ALL_MEDIA rows
+        # (both instagram_media_id=NULL) from sharing a keyword.
         Index(
-            "ux_automations_account_keyword_active",
+            "ux_automations_account_keyword_active_all_media",
             "instagram_account_id",
             "normalized_keyword",
             unique=True,
-            postgresql_where=deleted_at.is_(None),
+            postgresql_where=(deleted_at.is_(None)) & (media_scope == MediaScope.ALL_MEDIA),
+        ),
+        # Same guarantee, scoped per specific media — the same keyword can
+        # be reused across different media_ids on the same account.
+        Index(
+            "ux_automations_account_media_keyword_active",
+            "instagram_account_id",
+            "instagram_media_id",
+            "normalized_keyword",
+            unique=True,
+            postgresql_where=(deleted_at.is_(None)) & (media_scope == MediaScope.SPECIFIC_MEDIA),
         ),
         # The matching engine's hot-path query: "give me this account's
         # enabled automations, ordered by priority".

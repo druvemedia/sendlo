@@ -78,19 +78,33 @@ export interface VerifyCodeInput { code: string; }
 
 ## `types/instagram.ts`
 
+> **Updated**: `facebook_page_id` removed (Instagram OAuth migrated from Facebook Login for Business to
+> Instagram Login — see
+> [`INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md`](../INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md)).
+> Seven profile-enrichment fields added. `CreatorMedia`/`MediaListResult`/`MediaSyncResult` are new.
+
 ```ts
 export type InstagramAccountType = "BUSINESS" | "MEDIA_CREATOR" | "PERSONAL";
 
 export interface InstagramAccount {
   id: string;                              // UUID — pass as `instagram_account_id` when creating an automation
   instagram_user_id: string;
-  facebook_page_id: string;
   username: string | null;
   account_type: InstagramAccountType | null;
+  name: string | null;                      // profile display name
+  profile_picture_url: string | null;
+  followers_count: number | null;
+  media_count: number | null;
+  biography: string | null;
+  website: string | null;
+  profile_refreshed_at: string | null;      // ISO 8601 — when profile fields were last fetched
   connected: boolean;
   token_expires_at: string | null;
   created_at: string;
 }
+// REMOVED: facebook_page_id — no Facebook Page exists in the Instagram Login flow.
+// All 7 profile fields above are best-effort/nullable; a fully-connected account can legitimately
+// have every one of them null (Meta doesn't guarantee any of them on every response).
 
 export interface InstagramStatus {
   connected: boolean;
@@ -104,12 +118,43 @@ export interface ConnectResponse { authorization_url: string; }
 
 export interface OAuthCallbackDenied { error: string; error_description: string | null; }
 export type OAuthCallbackResult = InstagramAccount | OAuthCallbackDenied | null;
+
+// --- Media (new) ---
+export type MediaType = "IMAGE" | "VIDEO" | "CAROUSEL_ALBUM";
+// A Reel is identified by `media_product_type === "REELS"` — NOT by `media_type`, which never
+// distinguishes a Reel from a regular video post.
+export type MediaProductType = "FEED" | "REELS" | "STORY";
+
+export interface CreatorMedia {
+  id: string;
+  instagram_account_id: string;
+  platform: "INSTAGRAM";              // modeled as a string/enum for future non-Instagram platforms
+  platform_media_id: string;
+  caption: string | null;
+  media_type: MediaType | null;
+  media_product_type: MediaProductType | null;
+  media_url: string | null;
+  thumbnail_url: string | null;
+  permalink: string | null;            // link to the post on instagram.com
+  posted_at: string | null;
+  like_count: number | null;
+  comments_count: number | null;
+  created_at: string;                  // when Sendlo synced it, not when it was originally posted
+}
+
+export interface MediaListResult { items: CreatorMedia[]; total: number; }
+export interface MediaSyncResult { synced_count: number; items: CreatorMedia[]; }
+export interface MediaListParams { limit?: number; offset?: number; } // the ONE paginated endpoint in the product
 ```
 
 ## `types/automation.ts`
 
 ```ts
 export type MatchType = "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX";
+
+// UPDATED — see ../../WORKFLOW_ENGINE_INTEGRATION.md for the full workflow-builder contract
+// (Workflow/WorkflowStep/BuilderOptions/etc.) this file only summarizes the Automation additions.
+export type MediaScope = "ALL_MEDIA" | "SPECIFIC_MEDIA";
 
 export interface Automation {
   id: string;
@@ -120,6 +165,10 @@ export interface Automation {
   match_type: MatchType;
   message_template: string;
   link: string | null;
+  instagram_media_id: string | null;  // NEW — CreatorMedia.platform_media_id; null when media_scope is ALL_MEDIA
+  media_scope: MediaScope;             // NEW — server-derived from instagram_media_id, never client-set directly
+  workflow_id: string | null;          // NEW — read-only; set once a workflow has been published for this automation
+  workflow_version: number | null;     // NEW — read-only, denormalized Workflow.version
   enabled: boolean;
   priority: number;
   cooldown_seconds: number;
@@ -136,6 +185,7 @@ export interface AutomationCreateInput {
   match_type?: MatchType;                 // default CONTAINS
   message_template: string;
   link?: string | null;
+  instagram_media_id?: string | null;      // NEW — presence => SPECIFIC_MEDIA automation
   priority?: number;                       // default 0
   cooldown_seconds?: number;               // default 0
   max_triggers_per_user?: number | null;
@@ -143,19 +193,59 @@ export interface AutomationCreateInput {
 }
 
 // All fields optional. Only include fields you actually intend to change —
-// `link: null` / `max_triggers_per_user: null` explicitly CLEAR those fields.
+// `link: null` / `instagram_media_id: null` / `max_triggers_per_user: null` explicitly CLEAR those fields.
 export interface AutomationUpdateInput {
   keyword?: string;
   match_type?: MatchType;
   message_template?: string;
   link?: string | null;
+  instagram_media_id?: string | null;      // NEW — explicit null switches back to ALL_MEDIA
   priority?: number;
   cooldown_seconds?: number;
   max_triggers_per_user?: number | null;
   dry_run?: boolean;
   enabled?: boolean;
 }
+
+// workflow_id/workflow_version are NOT settable via AutomationCreateInput/AutomationUpdateInput —
+// they're only ever set by publishing a workflow (see WORKFLOW_ENGINE_INTEGRATION.md §4).
+
+// --- Message Templates (new) — a standalone library, NOT yet referenced by Automation.
+// There is no `template_id` field on Automation; do not add one to AutomationCreateInput/
+// AutomationUpdateInput above until the backend actually adds that wiring.
+export type MessageTemplateType = "DM" | "PUBLIC_REPLY" | "GENERIC";
+
+export interface MessageTemplate {
+  id: string;
+  user_id: string;
+  name: string;
+  type: MessageTemplateType;
+  content: string;
+  variables: string[];    // server-computed from `content` — read-only, never send in a request
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MessageTemplateCreateInput {
+  name: string;
+  type?: MessageTemplateType;   // default GENERIC
+  content: string;
+}
+
+export interface MessageTemplateUpdateInput {
+  name?: string;
+  type?: MessageTemplateType;
+  content?: string;
+}
 ```
+
+### 9.5a Allowed template placeholders (shared by `Automation.message_template` and `MessageTemplate.content`)
+
+`{{username}}`, `{{comment}}`, `{{keyword}}`, `{{link}}`, `{{creator_name}}` — the fifth token,
+`{{creator_name}}`, is new. Any other `{{token}}` in a `MessageTemplate.content` is rejected server-side
+at create/update time with a `422` naming the specific bad token; mirror this exact five-item allowlist
+in any placeholder-helper UI.
 
 ## `types/payment.ts`
 

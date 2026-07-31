@@ -26,6 +26,13 @@ class InstagramAccountRepository:
         token_expires_at: datetime | None = None,
         username: str | None = None,
         account_type: str | None = None,
+        name: str | None = None,
+        profile_picture_url: str | None = None,
+        followers_count: int | None = None,
+        media_count: int | None = None,
+        biography: str | None = None,
+        website: str | None = None,
+        profile_refreshed_at: datetime | None = None,
     ) -> InstagramAccount:
         """Create or refresh the row for `instagram_user_id` (idempotent OAuth connect/reconnect)."""
         account = await self.get_by_instagram_user_id(instagram_user_id)
@@ -38,6 +45,13 @@ class InstagramAccountRepository:
         account.token_expires_at = token_expires_at
         account.username = username
         account.account_type = account_type
+        account.name = name
+        account.profile_picture_url = profile_picture_url
+        account.followers_count = followers_count
+        account.media_count = media_count
+        account.biography = biography
+        account.website = website
+        account.profile_refreshed_at = profile_refreshed_at
         account.connected = True
 
         await self._session.flush()
@@ -82,6 +96,21 @@ class InstagramAccountRepository:
             InstagramAccount.connected.is_(True),
             InstagramAccount.token_expires_at.is_not(None),
             InstagramAccount.token_expires_at <= cutoff,
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def get_by_profile_refresh_due(self, cutoff: datetime) -> list[InstagramAccount]:
+        """Connected accounts whose profile data hasn't been refreshed since
+        `cutoff` (or never) — what `profile_refresh_worker.py` polls each
+        pass. Deliberately a separate query from `get_by_token_expiring_before`:
+        token refresh is driven by Meta's 60-day expiry, profile refresh by
+        a fixed cadence — conflating the two would mean profile data only
+        updates on whatever schedule the token happens to need renewing.
+        """
+        stmt = select(InstagramAccount).where(
+            InstagramAccount.connected.is_(True),
+            (InstagramAccount.profile_refreshed_at.is_(None))
+            | (InstagramAccount.profile_refreshed_at <= cutoff),
         )
         return list(await self._session.scalars(stmt))
 

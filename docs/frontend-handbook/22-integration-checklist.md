@@ -33,12 +33,16 @@ markers for anything the generic brief expects but this backend doesn't support 
 - [ ] `GET /me` wired into a shared profile cache
 
 ## Instagram
-- [ ] Connect flow (full redirect / system browser, not a background fetch)
+- [ ] Connect flow (full redirect / system browser, not a background fetch) — confirms **Instagram
+      Login**, no Facebook Page picker step anywhere in the UI or copy
 - [ ] OAuth callback — all 5 branches, all HTTP 200 (success / denied / missing params / invalid state /
-      no IG account found)
+      **not a Business or Creator account** — updated copy)
 - [ ] Status polling (conditional, self-terminating)
-- [ ] Accounts list (connected + disconnected rows)
+- [ ] Accounts list (connected + disconnected rows) — shows the 7 profile fields (name, picture,
+      followers, media count, bio, website, last-refreshed), `facebook_page_id` removed from types
 - [ ] Disconnect (+ confirm dialog)
+- [ ] Refresh-profile action wired (`POST /accounts/{id}/refresh-profile`)
+- [ ] Media Library screen — sync + real paginated list + detail, Reel badge via `media_product_type`
 
 ## Automation CRUD
 - [ ] Create (all 8 fields, all 5 match types)
@@ -48,6 +52,8 @@ markers for anything the generic brief expects but this backend doesn't support 
 - [ ] Detail
 - [ ] Update — partial-field / explicit-null-vs-omitted semantics
 - [ ] Update — 409 optimistic-concurrency refetch-and-reapply flow
+- [ ] Message Template library CRUD (create/list/detail/update/delete) — standalone, not capability-
+      gated, not yet selectable from the automation-create form
 - [ ] Update — optimistic `enabled` toggle with rollback
 - [ ] Delete (+ confirm dialog, soft-delete understood)
 - [ ] Capability-gate 403 handling on all five endpoints
@@ -104,9 +110,10 @@ markers for anything the generic brief expects but this backend doesn't support 
 - [ ] All 401/403/404/409/422/429/500/502 behaviors match [Chapter 10](10-error-handling.md)'s table
 
 ## Loading / Empty / Retry
-- [ ] Skeletons for automation list/detail, sessions, login history, Instagram accounts
+- [ ] Skeletons for automation list/detail, sessions, login history, Instagram accounts, media grid,
+      message templates
 - [ ] Button-loading on every mutation trigger
-- [ ] Empty states for zero automations, zero Instagram accounts
+- [ ] Empty states for zero automations, zero Instagram accounts, zero synced media, zero templates
 - [ ] Retry state on every failed query
 - [ ] Offline banner distinct from generic error state
 

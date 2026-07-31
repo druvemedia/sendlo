@@ -12,7 +12,7 @@ import uuid
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.models.automation import Automation
-from app.models.enums import MatchType, TriggerType
+from app.models.enums import MatchType, MediaScope, TriggerType
 from app.repositories.automation_repository import AutomationRepository
 from app.services.action_executor import ActionExecutor, SendDMAction
 from app.services.cooldown_manager import CooldownManager
@@ -24,11 +24,11 @@ from app.services.exceptions import (
     TriggerLimitExceeded,
 )
 from app.services.matcher import AutomationMatcher
-from app.services.template_renderer import TemplateRenderer
 from app.services.trigger_counter import TriggerCounter
 from sendlo_shared.event_bus import AutomationMatchedEvent, CommentReceivedEvent
 from sendlo_shared.exceptions import ConflictException, ValidationException
 from sendlo_shared.logging import get_logger
+from sendlo_shared.templates import TemplateRenderer
 from sendlo_shared.validators import normalize_keyword, sanitize_text
 
 logger = get_logger("automation-service.automation_service")
@@ -97,12 +97,19 @@ class AutomationService:
         match_type: MatchType,
         message_template: str,
         link: str | None = None,
+        instagram_media_id: str | None = None,
         priority: int = 0,
         cooldown_seconds: int = 0,
         max_triggers_per_user: int | None = None,
         dry_run: bool = False,
     ) -> Automation:
+        """`media_scope` is never a caller-supplied parameter — it's derived
+        entirely from whether `instagram_media_id` was given, so the frontend
+        (which already has the media's `platform_media_id` in hand from
+        instagram-service's media list) never needs to know the enum exists.
+        """
         keyword, normalized_keyword = _validate_and_normalize_keyword(keyword, match_type=match_type)
+        media_scope = MediaScope.SPECIFIC_MEDIA if instagram_media_id else MediaScope.ALL_MEDIA
         return await self._automations.create(
             user_id=user_id,
             instagram_account_id=instagram_account_id,
@@ -112,6 +119,8 @@ class AutomationService:
             link=link,
             match_type=match_type,
             trigger_type=TriggerType.COMMENT,
+            instagram_media_id=instagram_media_id,
+            media_scope=media_scope,
             priority=priority,
             cooldown_seconds=cooldown_seconds,
             max_triggers_per_user=max_triggers_per_user,
@@ -124,8 +133,22 @@ class AutomationService:
             raise AutomationNotFound()
         return automation
 
-    async def list_automations(self, *, user_id: uuid.UUID) -> list[Automation]:
-        return await self._automations.list_for_user(user_id)
+    async def list_automations(
+        self, *, user_id: uuid.UUID, instagram_media_id: str | None = None
+    ) -> list[Automation]:
+        return await self._automations.list_for_user(user_id, instagram_media_id=instagram_media_id)
+
+    async def get_media_status(
+        self, *, user_id: uuid.UUID, instagram_media_ids: list[str]
+    ) -> dict[str, Automation]:
+        """Backs `GET /automation/media-status`: which of the given media IDs
+        already have a SPECIFIC_MEDIA automation. One bulk query for a whole
+        gallery page — see `AutomationRepository.list_for_user_by_media_ids`.
+        """
+        automations = await self._automations.list_for_user_by_media_ids(
+            user_id, instagram_media_ids=instagram_media_ids
+        )
+        return {a.instagram_media_id: a for a in automations}
 
     async def update_automation(
         self,
@@ -136,16 +159,18 @@ class AutomationService:
         match_type: MatchType | None = None,
         message_template: str | None = None,
         link: str | None = ...,
+        instagram_media_id: str | None = ...,
         priority: int | None = None,
         cooldown_seconds: int | None = None,
         max_triggers_per_user: int | None = ...,
         dry_run: bool | None = None,
         enabled: bool | None = None,
     ) -> Automation:
-        """`link`/`max_triggers_per_user` use `...` (Ellipsis) as "not provided",
-        since `None` is itself a meaningful value for both (clear the link /
-        unlimited triggers) — a caller that wants to clear one must pass
-        `None` explicitly; omitting the argument leaves it untouched.
+        """`link`/`instagram_media_id`/`max_triggers_per_user` use `...`
+        (Ellipsis) as "not provided", since `None` is itself a meaningful
+        value for all three (clear the link / switch to ALL_MEDIA / unlimited
+        triggers) — a caller that wants to clear one must pass `None`
+        explicitly; omitting the argument leaves it untouched.
         """
         automation = await self.get_automation(user_id=user_id, automation_id=automation_id)
 
@@ -161,6 +186,9 @@ class AutomationService:
             automation.message_template = message_template
         if link is not ...:
             automation.link = link
+        if instagram_media_id is not ...:
+            automation.instagram_media_id = instagram_media_id
+            automation.media_scope = MediaScope.SPECIFIC_MEDIA if instagram_media_id else MediaScope.ALL_MEDIA
         if priority is not None:
             automation.priority = priority
         if cooldown_seconds is not None:
@@ -199,7 +227,9 @@ class AutomationService:
         instagram_account_id = uuid.UUID(event.instagram_account_id)
 
         automation = await self._matcher.find_match(
-            instagram_account_id=instagram_account_id, comment_text=event.comment_text
+            instagram_account_id=instagram_account_id,
+            comment_text=event.comment_text,
+            media_id=event.media_id,
         )
         if automation is None:
             logger.info(
@@ -225,10 +255,12 @@ class AutomationService:
 
         rendered_message = self._templates.render(
             automation.message_template,
-            username=event.commenter_username,
-            comment=event.comment_text,
-            keyword=automation.keyword,
-            link=automation.link,
+            {
+                "username": event.commenter_username,
+                "comment": event.comment_text,
+                "keyword": automation.keyword,
+                "link": automation.link,
+            },
         )
 
         action = SendDMAction(
@@ -243,6 +275,14 @@ class AutomationService:
             link=automation.link,
             dry_run=automation.dry_run,
             correlation_id=event.correlation_id or event.event_id,
+            # Additive workflow reference (Workflow Engine Phase A) — None
+            # for every automation that hasn't been migrated yet, in which
+            # case instagram-service's automation_matched_consumer takes the
+            # untouched legacy MessageDelivery path exactly as before.
+            workflow_id=str(automation.workflow_id) if automation.workflow_id else None,
+            workflow_version=automation.workflow_version,
+            commenter_username=event.commenter_username,
+            comment_text=event.comment_text,
         )
         result_event = await self._actions.execute(action)
 

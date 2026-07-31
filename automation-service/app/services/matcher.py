@@ -116,8 +116,8 @@ class AutomationMatcher:
     def __init__(self, automation_repo: AutomationRepository) -> None:
         self._automations = automation_repo
 
-    async def find_match(self, *, instagram_account_id, comment_text: str) -> Automation | None:
-        candidates = await self._automations.list_enabled_for_account(instagram_account_id)
+    async def find_match(self, *, instagram_account_id, comment_text: str, media_id: str) -> Automation | None:
+        candidates = await self._automations.list_enabled_for_account(instagram_account_id, media_id=media_id)
         for automation in candidates:
             if await _matches(automation, comment_text):
                 return automation

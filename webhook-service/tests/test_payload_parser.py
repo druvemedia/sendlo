@@ -3,7 +3,7 @@ Meta's documented Instagram webhook format — not real Meta traffic (see
 that module's docstring for why).
 """
 
-from app.services.payload_parser import parse_comment_events
+from app.services.payload_parser import parse_comment_events, parse_message_events, parse_postback_events
 
 SINGLE_COMMENT_PAYLOAD = {
     "object": "instagram",
@@ -96,3 +96,148 @@ def test_ignores_non_comment_fields():
 
 def test_empty_payload_returns_empty_list():
     assert parse_comment_events({}) == []
+
+
+SINGLE_MESSAGE_PAYLOAD = {
+    "object": "instagram",
+    "entry": [
+        {
+            "id": "17841400000000000",
+            "time": 1700000000,
+            "messaging": [
+                {
+                    "sender": {"id": "12345678901234567"},
+                    "recipient": {"id": "17841400000000000"},
+                    "timestamp": 1700000000,
+                    "message": {"mid": "mid.123", "text": "yes please"},
+                }
+            ],
+        }
+    ],
+}
+
+ECHO_MESSAGE_PAYLOAD = {
+    "object": "instagram",
+    "entry": [
+        {
+            "id": "17841400000000000",
+            "time": 1700000000,
+            "messaging": [
+                {
+                    "sender": {"id": "17841400000000000"},
+                    "recipient": {"id": "12345678901234567"},
+                    "timestamp": 1700000000,
+                    "message": {"mid": "mid.echo", "text": "here's your guide!", "is_echo": True},
+                }
+            ],
+        }
+    ],
+}
+
+
+def test_parses_single_message():
+    parsed = parse_message_events(SINGLE_MESSAGE_PAYLOAD)
+
+    assert len(parsed) == 1
+    message = parsed[0]
+    assert message.instagram_user_id == "17841400000000000"
+    assert message.sender_instagram_id == "12345678901234567"
+    assert message.message_id == "mid.123"
+    assert message.message_text == "yes please"
+    assert message.meta_field == "messages"
+
+
+def test_ignores_echo_messages():
+    assert parse_message_events(ECHO_MESSAGE_PAYLOAD) == []
+
+
+READ_RECEIPT_PAYLOAD = {
+    "object": "instagram",
+    "entry": [
+        {
+            "id": "17841400000000000",
+            "time": 1700000000,
+            "messaging": [
+                {
+                    "sender": {"id": "12345678901234567"},
+                    "recipient": {"id": "17841400000000000"},
+                    "timestamp": 1700000000,
+                    "read": {"mid": "mid.something"},
+                }
+            ],
+        }
+    ],
+}
+
+
+def test_ignores_read_receipts():
+    """A real live test caught this: a read receipt has no `message` object
+    at all (just `read`), and was previously misparsed into a `ParsedMessage`
+    with null id/text — which falsely resumed a WAIT_FOR_MESSAGE step that
+    was only waiting for an actual reply.
+    """
+    assert parse_message_events(READ_RECEIPT_PAYLOAD) == []
+
+
+def test_message_parser_ignores_comment_shaped_payload():
+    assert parse_message_events(SINGLE_COMMENT_PAYLOAD) == []
+
+
+def test_comment_parser_ignores_message_shaped_payload():
+    assert parse_comment_events(SINGLE_MESSAGE_PAYLOAD) == []
+
+
+def test_empty_payload_returns_empty_message_list():
+    assert parse_message_events({}) == []
+
+
+POSTBACK_PAYLOAD = {
+    "object": "instagram",
+    "entry": [
+        {
+            "id": "17841400000000000",
+            "time": 1700000000,
+            "messaging": [
+                {
+                    "sender": {"id": "12345678901234567"},
+                    "recipient": {"id": "17841400000000000"},
+                    "timestamp": 1700000000,
+                    "postback": {
+                        "mid": "mid.postback1",
+                        "title": "I've Followed You",
+                        "payload": "confirm_follow",
+                    },
+                }
+            ],
+        }
+    ],
+}
+
+
+def test_parses_single_postback():
+    parsed = parse_postback_events(POSTBACK_PAYLOAD)
+
+    assert len(parsed) == 1
+    postback = parsed[0]
+    assert postback.instagram_user_id == "17841400000000000"
+    assert postback.sender_instagram_id == "12345678901234567"
+    assert postback.postback_mid == "mid.postback1"
+    assert postback.postback_title == "I've Followed You"
+    assert postback.postback_payload == "confirm_follow"
+    assert postback.meta_field == "messaging_postbacks"
+
+
+def test_postback_parser_ignores_message_shaped_payload():
+    assert parse_postback_events(SINGLE_MESSAGE_PAYLOAD) == []
+
+
+def test_postback_parser_ignores_read_receipts():
+    assert parse_postback_events(READ_RECEIPT_PAYLOAD) == []
+
+
+def test_message_parser_ignores_postback_shaped_payload():
+    assert parse_message_events(POSTBACK_PAYLOAD) == []
+
+
+def test_empty_payload_returns_empty_postback_list():
+    assert parse_postback_events({}) == []

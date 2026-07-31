@@ -32,6 +32,10 @@ class SendDMAction:
     link: str | None
     dry_run: bool
     correlation_id: str | None = None
+    workflow_id: str | None = None
+    workflow_version: int | None = None
+    commenter_username: str | None = None
+    comment_text: str | None = None
 
 
 class ActionExecutor:
@@ -51,6 +55,10 @@ class ActionExecutor:
             message=action.message,
             link=action.link,
             dry_run=action.dry_run,
+            workflow_id=action.workflow_id,
+            workflow_version=action.workflow_version,
+            commenter_username=action.commenter_username,
+            comment_text=action.comment_text,
         )
 
         if action.dry_run:

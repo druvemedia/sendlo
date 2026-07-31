@@ -19,6 +19,11 @@ class AutomationCreateRequest(BaseModel):
     match_type: MatchType = MatchType.CONTAINS
     message_template: str = Field(min_length=1, max_length=4000)
     link: str | None = Field(default=None, max_length=2048)
+    # instagram-service's CreatorMedia.platform_media_id (the frontend already
+    # has this in hand from GET /accounts/{id}/media — no backend
+    # cross-service call needed). Presence implies media_scope=SPECIFIC_MEDIA;
+    # omitting it keeps today's ALL_MEDIA behavior. Not a client-facing enum.
+    instagram_media_id: str | None = Field(default=None, max_length=255)
     priority: int = 0
     cooldown_seconds: int = Field(default=0, ge=0)
     max_triggers_per_user: int | None = Field(default=None, ge=1)
@@ -40,6 +45,7 @@ class AutomationUpdateRequest(BaseModel):
     match_type: MatchType | None = None
     message_template: str | None = Field(default=None, min_length=1, max_length=4000)
     link: str | None = None
+    instagram_media_id: str | None = Field(default=None, max_length=255)
     priority: int | None = None
     cooldown_seconds: int | None = Field(default=None, ge=0)
     max_triggers_per_user: int | None = Field(default=None, ge=1)
@@ -58,6 +64,8 @@ class AutomationResponse(BaseModel):
     match_type: str
     message_template: str
     link: str | None
+    instagram_media_id: str | None
+    media_scope: str
     enabled: bool
     priority: int
     cooldown_seconds: int

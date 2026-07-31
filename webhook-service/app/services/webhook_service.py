@@ -9,7 +9,14 @@ import json
 from app.core.config import Settings
 from app.models.event import Event
 from app.repositories.event_repository import EventRepository
-from app.services.payload_parser import ParsedComment, parse_comment_events
+from app.services.payload_parser import (
+    ParsedComment,
+    ParsedMessage,
+    ParsedPostback,
+    parse_comment_events,
+    parse_message_events,
+    parse_postback_events,
+)
 from app.services.signature import verify_meta_signature
 from sendlo_shared.exceptions import ForbiddenException
 from sendlo_shared.logging import get_logger
@@ -24,11 +31,12 @@ logger = get_logger("webhook-service.webhook")
 IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
 
 
-def _fingerprint(change: dict) -> str:
-    """SHA-256 over one comment's change payload (not the whole HTTP body —
-    see `app/models/event.py` for why the granularity has to be per-comment).
+def _fingerprint(item: dict) -> str:
+    """SHA-256 over one comment `change` or message `messaging` item (not
+    the whole HTTP body — see `app/models/event.py` for why the granularity
+    has to be per-item).
     """
-    canonical = json.dumps(change, sort_keys=True, separators=(",", ":"))
+    canonical = json.dumps(item, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -57,24 +65,66 @@ class MetaWebhookService:
         duplicates are silently skipped, not erred on, since Meta only
         needs a 200 either way.
         """
+        payload = self._verify_and_parse(raw_body=raw_body, signature_header=signature_header)
+        comments = parse_comment_events(payload)
+
+        created: list[Event] = []
+        for comment in comments:
+            event = await self._store_comment_if_new(payload=payload, comment=comment)
+            if event is not None:
+                created.append(event)
+        return created
+
+    async def handle_message_webhooks(
+        self, *, raw_body: bytes, signature_header: str | None
+    ) -> list[Event]:
+        """Verify, parse, and durably record every inbound DM in one POST.
+
+        Kept as its own method (not merged into `handle_comment_webhooks`) —
+        `entry[].messaging[]` is a structurally different payload shape from
+        `entry[].changes[]`, and this is the pipeline the "wait for a fan's
+        reply" workflow step depends on, so it deserves to stay independently
+        readable/testable from the comment path.
+        """
+        payload = self._verify_and_parse(raw_body=raw_body, signature_header=signature_header)
+        messages = parse_message_events(payload)
+
+        created: list[Event] = []
+        for message in messages:
+            event = await self._store_message_if_new(payload=payload, message=message)
+            if event is not None:
+                created.append(event)
+        return created
+
+    async def handle_postback_webhooks(
+        self, *, raw_body: bytes, signature_header: str | None
+    ) -> list[Event]:
+        """Verify, parse, and durably record every button tap in one POST.
+
+        A `postback` is a sibling key to `message` on the same
+        `messaging[]` item — kept as its own method for the same reason
+        `handle_message_webhooks` is separate from `handle_comment_webhooks`.
+        """
+        payload = self._verify_and_parse(raw_body=raw_body, signature_header=signature_header)
+        postbacks = parse_postback_events(payload)
+
+        created: list[Event] = []
+        for postback in postbacks:
+            event = await self._store_postback_if_new(payload=payload, postback=postback)
+            if event is not None:
+                created.append(event)
+        return created
+
+    def _verify_and_parse(self, *, raw_body: bytes, signature_header: str | None) -> dict:
         if not verify_meta_signature(
             payload=raw_body,
             signature_header=signature_header,
             app_secret=self._settings.meta_app_secret,
         ):
             raise ForbiddenException("Invalid webhook signature")
+        return json.loads(raw_body)
 
-        payload = json.loads(raw_body)
-        comments = parse_comment_events(payload)
-
-        created: list[Event] = []
-        for comment in comments:
-            event = await self._store_if_new(payload=payload, comment=comment)
-            if event is not None:
-                created.append(event)
-        return created
-
-    async def _store_if_new(self, *, payload: dict, comment: ParsedComment) -> Event | None:
+    async def _store_comment_if_new(self, *, payload: dict, comment: ParsedComment) -> Event | None:
         fingerprint = _fingerprint(comment.raw_change)
 
         # Fast path: a Redis pre-check avoids a DB round-trip for the common
@@ -101,5 +151,52 @@ class MetaWebhookService:
             # Redis was flushed/unavailable and let a genuine duplicate
             # through the fast path. The DB constraint is what actually
             # protected us here.
+            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})
+        return event
+
+    async def _store_message_if_new(self, *, payload: dict, message: ParsedMessage) -> Event | None:
+        fingerprint = _fingerprint(message.raw_messaging)
+
+        is_new = await self._redis.acquire_idempotency_lock(
+            f"webhook_event:{fingerprint}", ttl_seconds=IDEMPOTENCY_TTL_SECONDS
+        )
+        if not is_new:
+            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
+            return None
+
+        event = await self._events.create_if_not_duplicate(
+            meta_field=message.meta_field,
+            payload=payload,
+            payload_fingerprint=fingerprint,
+            instagram_user_id=message.instagram_user_id,
+            sender_instagram_id=message.sender_instagram_id,
+            message_text=message.message_text,
+            meta_message_id=message.message_id,
+        )
+        if event is None:
+            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})
+        return event
+
+    async def _store_postback_if_new(self, *, payload: dict, postback: ParsedPostback) -> Event | None:
+        fingerprint = _fingerprint(postback.raw_messaging)
+
+        is_new = await self._redis.acquire_idempotency_lock(
+            f"webhook_event:{fingerprint}", ttl_seconds=IDEMPOTENCY_TTL_SECONDS
+        )
+        if not is_new:
+            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
+            return None
+
+        event = await self._events.create_if_not_duplicate(
+            meta_field=postback.meta_field,
+            payload=payload,
+            payload_fingerprint=fingerprint,
+            instagram_user_id=postback.instagram_user_id,
+            sender_instagram_id=postback.sender_instagram_id,
+            postback_mid=postback.postback_mid,
+            postback_title=postback.postback_title,
+            postback_payload=postback.postback_payload,
+        )
+        if event is None:
             logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})
         return event

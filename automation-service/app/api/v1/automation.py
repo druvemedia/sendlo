@@ -6,7 +6,7 @@ automations) is enforced inside `AutomationService`, not here.
 
 import uuid
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 
 from app.api.deps import get_automation_service, get_current_user_id
 from app.schemas.automation import AutomationCreateRequest, AutomationResponse, AutomationUpdateRequest
@@ -29,6 +29,7 @@ async def create_automation(
         match_type=payload.match_type,
         message_template=payload.message_template,
         link=payload.link,
+        instagram_media_id=payload.instagram_media_id,
         priority=payload.priority,
         cooldown_seconds=payload.cooldown_seconds,
         max_triggers_per_user=payload.max_triggers_per_user,
@@ -42,12 +43,38 @@ async def create_automation(
 
 @router.get("")
 async def list_automations(
+    instagram_media_id: str | None = Query(default=None),
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: AutomationService = Depends(get_automation_service),
 ) -> dict:
-    automations = await service.list_automations(user_id=user_id)
+    automations = await service.list_automations(user_id=user_id, instagram_media_id=instagram_media_id)
     return success_response(
         data=[AutomationResponse.model_validate(a).model_dump(mode="json") for a in automations]
+    )
+
+
+@router.get("/media-status")
+async def get_media_status(
+    instagram_media_id: list[str] = Query(default_factory=list),
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: AutomationService = Depends(get_automation_service),
+) -> dict:
+    """Bulk lookup for a media gallery page: which of the given media IDs
+    already have an automation attached. One call per gallery page instead
+    of one per card — see `AutomationService.get_media_status`.
+
+    Must stay registered before `/{automation_id}` below — FastAPI matches
+    routes in registration order, and `/media-status` would otherwise be
+    swallowed by the `/{automation_id}` path parameter.
+    """
+    status_by_media_id = await service.get_media_status(
+        user_id=user_id, instagram_media_ids=instagram_media_id
+    )
+    return success_response(
+        data={
+            media_id: AutomationResponse.model_validate(automation).model_dump(mode="json")
+            for media_id, automation in status_by_media_id.items()
+        }
     )
 
 

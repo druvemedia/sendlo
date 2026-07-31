@@ -120,16 +120,33 @@ async def test_refresh_long_lived_token_returns_new_token():
 async def test_get_instagram_account_details_uses_own_token():
     respx.get("https://graph.instagram.com/v21.0/me").mock(
         return_value=httpx.Response(
-            200, json={"user_id": "ig-user-1", "username": "a_creator", "account_type": "BUSINESS"}
+            200,
+            json={
+                "user_id": "ig-user-1",
+                "username": "a_creator",
+                "account_type": "BUSINESS",
+                "name": "A Creator",
+                "profile_picture_url": "https://example.com/pic.jpg",
+                "followers_count": 42,
+                "media_count": 7,
+                "biography": "Hi I'm a creator",
+                "website": "https://example.com",
+            },
         )
     )
     client = _make_client()
 
     details = await client.get_instagram_account_details(access_token="ig-user-token")
 
-    assert details == {"user_id": "ig-user-1", "username": "a_creator", "account_type": "BUSINESS"}
+    assert details["user_id"] == "ig-user-1"
+    assert details["followers_count"] == 42
+    assert details["profile_picture_url"] == "https://example.com/pic.jpg"
     request = respx.calls.last.request
     assert request.url.params["access_token"] == "ig-user-token"
+    assert request.url.params["fields"] == (
+        "user_id,username,account_type,name,profile_picture_url,"
+        "followers_count,media_count,biography,website"
+    )
     await client.close()
 
 
@@ -207,6 +224,183 @@ async def test_send_dm_raises_external_service_exception_on_error():
             message="Here's your guide!",
             access_token="ig-user-token",
         )
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_send_message_uses_send_api_shape():
+    """The regular Send API (`recipient: {"id": <IGSID>}`) — the opposite
+    shape from `send_dm`'s Private Reply, used once a real conversation has
+    opened (confirmed live: Meta rejects a second Private Reply against the
+    same comment_id).
+    """
+    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+        return_value=httpx.Response(200, json={"message_id": "mid.456"})
+    )
+    client = _make_client()
+
+    message_id = await client.send_message(
+        instagram_user_id="ig-user-1",
+        recipient_id="fan-1",
+        message="Welcome back!",
+        access_token="ig-user-token",
+    )
+
+    assert message_id == "mid.456"
+    request = respx.calls.last.request
+    assert json.loads(request.content) == {
+        "recipient": {"id": "fan-1"},
+        "message": {"text": "Welcome back!"},
+    }
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_send_message_raises_external_service_exception_on_error():
+    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+        return_value=httpx.Response(400, json={"error": {"message": "recipient not available"}})
+    )
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException):
+        await client.send_message(
+            instagram_user_id="ig-user-1", recipient_id="fan-1", message="hi", access_token="ig-user-token"
+        )
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_send_dm_with_buttons_sends_button_template():
+    """Confirmed live (not just from docs, which claim this endpoint is
+    text-only): a real Button Template sent via this exact Private Reply
+    endpoint rendered correctly, and a real tap delivered a real
+    `messaging_postbacks` webhook.
+    """
+    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+        return_value=httpx.Response(200, json={"message_id": "mid.789"})
+    )
+    client = _make_client()
+    buttons = [{"type": "postback", "title": "I've Followed You", "payload": "confirm_follow"}]
+
+    message_id = await client.send_dm(
+        instagram_user_id="ig-user-1",
+        comment_id="comment-abc",
+        message="Follow us to unlock your guide!",
+        access_token="ig-user-token",
+        buttons=buttons,
+    )
+
+    assert message_id == "mid.789"
+    request = respx.calls.last.request
+    assert json.loads(request.content) == {
+        "recipient": {"comment_id": "comment-abc"},
+        "message": {
+            "attachment": {
+                "type": "template",
+                "payload": {
+                    "template_type": "button",
+                    "text": "Follow us to unlock your guide!",
+                    "buttons": buttons,
+                },
+            }
+        },
+    }
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_send_message_with_buttons_sends_button_template():
+    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+        return_value=httpx.Response(200, json={"message_id": "mid.999"})
+    )
+    client = _make_client()
+    buttons = [{"type": "web_url", "title": "Visit Website", "url": "https://sendlo.app"}]
+
+    message_id = await client.send_message(
+        instagram_user_id="ig-user-1",
+        recipient_id="fan-1",
+        message="Check this out!",
+        access_token="ig-user-token",
+        buttons=buttons,
+    )
+
+    assert message_id == "mid.999"
+    request = respx.calls.last.request
+    assert json.loads(request.content) == {
+        "recipient": {"id": "fan-1"},
+        "message": {
+            "attachment": {
+                "type": "template",
+                "payload": {"template_type": "button", "text": "Check this out!", "buttons": buttons},
+            }
+        },
+    }
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_reply_to_comment_posts_to_replies_edge():
+    respx.post("https://graph.instagram.com/v21.0/comment-abc/replies").mock(
+        return_value=httpx.Response(200, json={"id": "17873440459141029"})
+    )
+    client = _make_client()
+
+    reply_id = await client.reply_to_comment(
+        comment_id="comment-abc", message="Thanks for the comment!", access_token="ig-user-token"
+    )
+
+    assert reply_id == "17873440459141029"
+    request = respx.calls.last.request
+    assert request.url.params["message"] == "Thanks for the comment!"
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_reply_to_comment_raises_external_service_exception_on_error():
+    respx.post("https://graph.instagram.com/v21.0/comment-abc/replies").mock(
+        return_value=httpx.Response(400, json={"error": {"message": "Invalid comment_id"}})
+    )
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException):
+        await client.reply_to_comment(
+            comment_id="comment-abc", message="Thanks!", access_token="ig-user-token"
+        )
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_hide_comment_posts_hide_true():
+    respx.post("https://graph.instagram.com/v21.0/comment-abc").mock(
+        return_value=httpx.Response(200, json={"success": True})
+    )
+    client = _make_client()
+
+    result = await client.hide_comment(comment_id="comment-abc", access_token="ig-user-token")
+
+    assert result is True
+    request = respx.calls.last.request
+    assert request.url.params["hide"] == "true"
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_hide_comment_raises_external_service_exception_on_error():
+    respx.post("https://graph.instagram.com/v21.0/comment-abc").mock(
+        return_value=httpx.Response(400, json={"error": {"message": "Invalid comment_id"}})
+    )
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException):
+        await client.hide_comment(comment_id="comment-abc", access_token="ig-user-token")
     await client.close()
 
 

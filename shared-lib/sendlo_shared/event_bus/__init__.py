@@ -9,6 +9,8 @@ from sendlo_shared.event_bus.events import (
     DMSentEvent,
     EntitlementChangedEvent,
     InstagramAccountConnectedEvent,
+    InstagramMessageReceivedEvent,
+    InstagramPostbackReceivedEvent,
     InstagramStatusChangedEvent,
     LinkClickedEvent,
     PaymentFailedEvent,
@@ -22,6 +24,12 @@ from sendlo_shared.event_bus.events import (
     TrialStartedEvent,
     UserLoggedInEvent,
     UserRegisteredEvent,
+    WorkflowCompletedEvent,
+    WorkflowPublishedEvent,
+    WorkflowStepCompletedEvent,
+    WorkflowStepFailedEvent,
+    WorkflowStepSnapshot,
+    WorkflowStepStartedEvent,
 )
 from sendlo_shared.event_bus.publisher import EventPublisher
 
@@ -38,6 +46,8 @@ __all__ = [
     "EventHandler",
     "EventPublisher",
     "InstagramAccountConnectedEvent",
+    "InstagramMessageReceivedEvent",
+    "InstagramPostbackReceivedEvent",
     "InstagramStatusChangedEvent",
     "LinkClickedEvent",
     "PaymentFailedEvent",
@@ -51,4 +61,10 @@ __all__ = [
     "TrialStartedEvent",
     "UserLoggedInEvent",
     "UserRegisteredEvent",
+    "WorkflowCompletedEvent",
+    "WorkflowPublishedEvent",
+    "WorkflowStepCompletedEvent",
+    "WorkflowStepFailedEvent",
+    "WorkflowStepSnapshot",
+    "WorkflowStepStartedEvent",
 ]

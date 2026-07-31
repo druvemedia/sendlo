@@ -14,6 +14,16 @@ class AutomationNotFound(NotFoundException):
         super().__init__(message, **kwargs)
 
 
+class WorkflowNotFound(NotFoundException):
+    """Raised when an automation has no ACTIVE workflow version (either
+    never published, or — unreachable in practice, since publishing always
+    leaves exactly one ACTIVE row — a data inconsistency).
+    """
+
+    def __init__(self, message: str = "This automation has no published workflow", **kwargs) -> None:
+        super().__init__(message, **kwargs)
+
+
 class AutomationDisabled(ConflictException):
     """Defensive check in the matching flow: the matched automation was disabled
     between being selected and being executed (the repo query already filters

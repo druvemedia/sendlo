@@ -201,3 +201,70 @@ async def test_send_failure_at_max_attempts_gives_up(db_session):
 
     assert delivery.status == DeliveryStatus.FAILED
     assert publisher.published[0].success is False
+
+
+# ----------------------------------------------------------------------
+# send_message_now — the Send-API counterpart to send_dm_now, used once a
+# conversation has opened (see SendDMExecutor.conversation_open branch)
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_send_message_now_sends_via_send_api_not_private_reply(db_session):
+    account = await _make_account(db_session)
+    graph_client = FakeInstagramGraphClient()
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False))
+
+    meta_message_id = await manager.send_message_now(
+        instagram_account_id=account.id, user_id=account.user_id, recipient_id="fan-1", message="Welcome back!"
+    )
+
+    assert meta_message_id == "fake-meta-message-id"
+    assert graph_client.sent_dms == []  # Private Reply never called
+    assert len(graph_client.sent_messages) == 1
+    assert graph_client.sent_messages[0]["recipient_id"] == "fan-1"
+    assert graph_client.sent_messages[0]["message"] == "Welcome back!"
+
+
+@pytest.mark.asyncio
+async def test_send_message_now_does_not_check_eligibility():
+    """No comment_created_at is even accepted — this path has no Private
+    Reply window to check (see the method's own docstring on why)."""
+    import inspect
+
+    from app.services.delivery_manager import DeliveryManager
+
+    params = inspect.signature(DeliveryManager.send_message_now).parameters
+    assert "comment_created_at" not in params
+
+
+@pytest.mark.asyncio
+async def test_send_message_now_raises_for_disconnected_account(db_session):
+    from app.services.exceptions import AccountUnavailable
+
+    account = await _make_account(db_session, connected=False)
+    graph_client = FakeInstagramGraphClient()
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False))
+
+    with pytest.raises(AccountUnavailable):
+        await manager.send_message_now(
+            instagram_account_id=account.id, user_id=account.user_id, recipient_id="fan-1", message="hi"
+        )
+
+    assert graph_client.sent_messages == []
+
+
+@pytest.mark.asyncio
+async def test_send_message_now_raises_when_rate_limited(db_session):
+    from app.services.exceptions import MetaRateLimited
+
+    account = await _make_account(db_session)
+    graph_client = FakeInstagramGraphClient()
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=True))
+
+    with pytest.raises(MetaRateLimited):
+        await manager.send_message_now(
+            instagram_account_id=account.id, user_id=account.user_id, recipient_id="fan-1", message="hi"
+        )
+
+    assert graph_client.sent_messages == []

@@ -109,9 +109,13 @@ and `GET /instagram/status` (fresh, `staleTime: 0`) and routes to the **first** 
   the returned `authorization_url`.
 - `InstagramCallbackScreen`: the page/deep-link Meta redirects back to. Inspects the five-way branch
   from [Chapter 5](05-api-integration-guide.md#get-oauthcallback) (success / denied / missing params /
-  invalid state / no IG account found) — **all HTTP 200**, branch on body content. On success,
-  invalidates `qk.instagramStatus`/`qk.instagramAccounts` and returns to the capability-check gate
-  (which will now proceed past step 4/5).
+  invalid state / **account isn't a Business/Creator account** — updated copy, no more "Facebook Page"
+  wording) — **all HTTP 200**, branch on body content. On success, invalidates
+  `qk.instagramStatus`/`qk.instagramAccounts` and returns to the capability-check gate (which will now
+  proceed past step 4/5).
+- **Note**: the consent screen itself is now Instagram's own login page — there is no Facebook Page
+  picker step in this flow anymore. Remove any onboarding copy/screenshots that reference selecting a
+  Facebook Page.
 - While waiting for the redirect round-trip to land, poll `GET /instagram/status` (see
   [Chapter 5](05-api-integration-guide.md#get-instagramstatus)) so the app notices the connection even
   if the callback page itself is in a different browser context than the main app (common on mobile).
@@ -252,3 +256,36 @@ that perform this same sequence automatically.
 - **Calls**: `GET /invoices`.
 - **Content**: a simple list; each row links out to `invoice_url` (Razorpay's own hosted invoice page —
   Sendlo generates no PDF or invoice numbering of its own).
+
+## 6.18 Media Library (instagram-service — new)
+
+- **Calls**: `POST /accounts/{id}/media/sync` (a "Sync latest posts" button), `GET
+  /accounts/{id}/media` (the grid), `GET /media/{id}` (detail, optional).
+- **This is the one screen in the app with real pagination** — see
+  [Chapter 5](05-api-integration-guide.md#get-accountsaccount_idmedia) and
+  [Chapter 13 §13.2a](13-react-query-guide.md#132a-real-pagination-get-accountsidmedia). Build genuine
+  offset pagination or infinite scroll here; every other list in the app is unpaginated.
+- **Content**: a thumbnail grid — `thumbnail_url` (fall back to `media_url` if absent), caption preview,
+  like/comment counts, a Reel badge when `media_product_type === "REELS"` (not `media_type`).
+- **Loading**: skeleton grid tiles on first load; a spinner on the sync button while
+  `useSyncMedia` is pending.
+- **Empty state**: "No posts synced yet — tap Sync to pull your latest posts" before the first sync;
+  `synced_count: 0` on a later sync is a normal no-op, not an error — don't show a failure toast for it.
+- **Permissions**: protected, **not** capability-gated (same as Instagram Accounts — a user with a
+  connected account can view/sync media regardless of onboarding-step completion elsewhere).
+
+## 6.19 Message Template Library (automation-service — new)
+
+- **Calls**: `POST/GET/PATCH/DELETE /message-templates*` (full CRUD, per
+  [Chapter 5](05-api-integration-guide.md#message-templates--new-standalone-not-capability-gated)).
+- **Content**: a list of saved templates (name, type badge, content preview, which
+  `{{variables}}` it uses), create/edit form with the same five-token placeholder helper as the
+  automation message field (`{{username}}`, `{{comment}}`, `{{keyword}}`, `{{link}}`,
+  `{{creator_name}}`).
+- **Important**: this library is **not yet selectable from the automation-create form** — there is no
+  `template_id` field on `Automation`. Build it as its own standalone section (e.g. under Settings or a
+  "Templates" nav item), not as a picker wired into Automation Create.
+- **Permissions**: protected, **not** capability-gated — reachable before Instagram is connected, unlike
+  every `/automation/*` screen.
+- **409 handling**: same refetch-and-reapply flow as automation `PATCH` (optimistic-concurrency
+  conflict via the `version` column).

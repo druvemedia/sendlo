@@ -41,6 +41,13 @@ async def test_connect_then_callback_persists_account(db_session):
     assert account.instagram_user_id == "fake-ig-user-id"
     assert account.username == "fake_creator"
     assert account.connected is True
+    assert account.name == "Fake Creator"
+    assert account.profile_picture_url == "https://example.com/fake-profile.jpg"
+    assert account.followers_count == 1234
+    assert account.media_count == 56
+    assert account.biography == "Just a fake creator for tests"
+    assert account.website == "https://example.com"
+    assert account.profile_refreshed_at is not None
 
 
 async def test_callback_subscribes_webhooks(db_session):
@@ -112,3 +119,30 @@ async def test_disconnect_rejects_other_users_account(db_session):
 
     with pytest.raises(NotFoundException):
         await service.disconnect(user_id=uuid.uuid4(), account_id=account.id)
+
+
+async def test_refresh_profile_updates_stored_fields(db_session):
+    graph_client = FakeInstagramGraphClient()
+    service = _make_service(db_session, graph_client)
+    user_id = uuid.uuid4()
+    authorization_url = await service.create_connect_request(user_id=user_id)
+    state = authorization_url.split("state=")[1]
+    account = await service.handle_callback(code="auth-code", state=state)
+    first_refreshed_at = account.profile_refreshed_at
+
+    graph_client.account_details = {**graph_client.account_details, "followers_count": 9999}
+    refreshed = await service.refresh_profile(user_id=user_id, account_id=account.id)
+
+    assert refreshed.followers_count == 9999
+    assert refreshed.profile_refreshed_at >= first_refreshed_at
+
+
+async def test_refresh_profile_rejects_other_users_account(db_session):
+    service = _make_service(db_session)
+    owner_id = uuid.uuid4()
+    authorization_url = await service.create_connect_request(user_id=owner_id)
+    state = authorization_url.split("state=")[1]
+    account = await service.handle_callback(code="auth-code", state=state)
+
+    with pytest.raises(NotFoundException):
+        await service.refresh_profile(user_id=uuid.uuid4(), account_id=account.id)

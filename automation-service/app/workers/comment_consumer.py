@@ -22,12 +22,12 @@ from app.services.automation_service import AutomationService
 from app.services.cooldown_manager import CooldownManager
 from app.services.exceptions import AutomationDisabled, CooldownActive, TriggerLimitExceeded
 from app.services.matcher import AutomationMatcher
-from app.services.template_renderer import TemplateRenderer
 from app.services.trigger_counter import TriggerCounter
 from sendlo_shared.event_bus import BaseEvent, CommentReceivedEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.rabbitmq import dead_letter_queue_arguments, declare_dead_letter_queue
+from sendlo_shared.templates import TemplateRenderer
 
 logger = get_logger("automation-service.comment_consumer")
 

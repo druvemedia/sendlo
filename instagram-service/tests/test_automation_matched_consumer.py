@@ -6,14 +6,18 @@ automation-service's `test_comment_consumer.py` structure.
 
 import asyncio
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import pytest_asyncio
 
 from app.core.config import get_settings
 from app.db.session import database
+from app.models.enums import WorkflowExecutionStatus
 from app.repositories.message_delivery_repository import MessageDeliveryRepository
+from app.repositories.workflow_execution_repository import WorkflowExecutionRepository
+from app.repositories.workflow_version_repository import WorkflowVersionRepository
+from app.services.exceptions import WorkflowVersionNotReplicated
 from app.workers import automation_matched_consumer
 from sendlo_shared.event_bus import AutomationMatchedEvent, EventPublisher
 from sendlo_shared.rabbitmq import RabbitMQClient
@@ -130,3 +134,205 @@ async def test_consumer_receives_published_automation_matched_event():
 
     assert len(received) == 1
     assert received[0].comment_id == event.comment_id
+
+
+# ----------------------------------------------------------------------
+# Milestone 4, Checkpoint 4.1: the workflow path
+# ----------------------------------------------------------------------
+
+async def _make_replicated_version(*, automation_id: str, steps: list[dict], version: int = 1) -> str:
+    workflow_id = str(uuid.uuid4())
+    async with database.session_scope() as session:
+        repo = WorkflowVersionRepository(session)
+        await repo.create_if_not_duplicate(
+            workflow_id=uuid.UUID(workflow_id),
+            automation_id=uuid.UUID(automation_id),
+            version=version,
+            steps=steps,
+            content_hash="test-hash",
+            published_at=datetime.now(timezone.utc),
+        )
+    return workflow_id
+
+
+@pytest.mark.asyncio
+async def test_workflow_path_creates_execution_and_step_snapshot():
+    automation_id = str(uuid.uuid4())
+    workflow_id = await _make_replicated_version(
+        automation_id=automation_id,
+        steps=[
+            {"step_order": 0, "step_type": "SEND_DM", "is_active": True, "config": {"message": "hi"}, "condition": None}
+        ],
+    )
+    event = _make_event(automation_id=automation_id, workflow_id=workflow_id, workflow_version=1)
+
+    await automation_matched_consumer.handle_automation_matched(event)
+
+    async with database.session_scope() as session:
+        executions = WorkflowExecutionRepository(session)
+        execution = await executions.get_by_event_id(event.event_id)
+        steps = await executions.list_steps_for_execution(execution.id)
+
+    assert execution is not None
+    assert execution.status == WorkflowExecutionStatus.PENDING
+    assert execution.workflow_id == uuid.UUID(workflow_id)
+    assert len(steps) == 1
+    assert steps[0].config == {"message": "hi"}  # copied verbatim, not re-derived
+
+
+@pytest.mark.asyncio
+async def test_workflow_path_is_idempotent_on_duplicate_event_id():
+    automation_id = str(uuid.uuid4())
+    workflow_id = await _make_replicated_version(
+        automation_id=automation_id,
+        steps=[{"step_order": 0, "step_type": "SEND_DM", "is_active": True, "config": {}, "condition": None}],
+    )
+    event = _make_event(automation_id=automation_id, workflow_id=workflow_id, workflow_version=1)
+
+    await automation_matched_consumer.handle_automation_matched(event)
+    await automation_matched_consumer.handle_automation_matched(event)  # same event_id
+
+    async with database.session_scope() as session:
+        executions = WorkflowExecutionRepository(session)
+        execution = await executions.get_by_event_id(event.event_id)
+        steps = await executions.list_steps_for_execution(execution.id)
+
+    assert len(steps) == 1  # not duplicated
+
+
+@pytest.mark.asyncio
+async def test_workflow_path_skips_inactive_steps():
+    automation_id = str(uuid.uuid4())
+    workflow_id = await _make_replicated_version(
+        automation_id=automation_id,
+        steps=[
+            {"step_order": 0, "step_type": "SEND_DM", "is_active": False, "config": {"skip": "me"}, "condition": None},
+            {"step_order": 1, "step_type": "SEND_DM", "is_active": True, "config": {"keep": "me"}, "condition": None},
+        ],
+    )
+    event = _make_event(automation_id=automation_id, workflow_id=workflow_id, workflow_version=1)
+
+    await automation_matched_consumer.handle_automation_matched(event)
+
+    async with database.session_scope() as session:
+        executions = WorkflowExecutionRepository(session)
+        execution = await executions.get_by_event_id(event.event_id)
+        steps = await executions.list_steps_for_execution(execution.id)
+
+    assert len(steps) == 1
+    assert steps[0].config == {"keep": "me"}
+
+
+@pytest.mark.asyncio
+async def test_workflow_path_with_all_steps_inactive_completes_immediately():
+    automation_id = str(uuid.uuid4())
+    workflow_id = await _make_replicated_version(
+        automation_id=automation_id,
+        steps=[{"step_order": 0, "step_type": "SEND_DM", "is_active": False, "config": {}, "condition": None}],
+    )
+    event = _make_event(automation_id=automation_id, workflow_id=workflow_id, workflow_version=1)
+
+    await automation_matched_consumer.handle_automation_matched(event)
+
+    async with database.session_scope() as session:
+        executions = WorkflowExecutionRepository(session)
+        execution = await executions.get_by_event_id(event.event_id)
+        steps = await executions.list_steps_for_execution(execution.id)
+
+    assert execution.status == WorkflowExecutionStatus.COMPLETED
+    assert steps == []
+
+
+@pytest.mark.asyncio
+async def test_workflow_path_skips_new_execution_when_recipient_already_waiting():
+    """Live-test-discovered fix: the concurrency guard must fire at intake,
+    before this execution's own SEND_DM ever runs — not only later at the
+    WAIT_FOR_MESSAGE step (by then the "reply to continue" DM has already
+    gone out a second time). No step rows are created at all; the
+    execution itself is marked SKIPPED, not FAILED.
+    """
+    instagram_account_id = str(uuid.uuid4())
+    recipient_id = "same-fan"
+
+    first_automation_id = str(uuid.uuid4())
+    first_workflow_id = await _make_replicated_version(
+        automation_id=first_automation_id,
+        steps=[
+            {"step_order": 0, "step_type": "SEND_DM", "is_active": True, "config": {"message_template": "hi"}, "condition": None},
+            {"step_order": 1, "step_type": "WAIT_FOR_MESSAGE", "is_active": True, "config": {}, "condition": None},
+        ],
+    )
+    first_event = _make_event(
+        automation_id=first_automation_id,
+        workflow_id=first_workflow_id,
+        workflow_version=1,
+        instagram_account_id=instagram_account_id,
+        recipient_id=recipient_id,
+    )
+    await automation_matched_consumer.handle_automation_matched(first_event)
+
+    async with database.session_scope() as session:
+        executions = WorkflowExecutionRepository(session)
+        first_execution = await executions.get_by_event_id(first_event.event_id)
+        first_steps = await executions.list_steps_for_execution(first_execution.id)
+        await executions.mark_step_waiting(
+            first_steps[1], expires_at=datetime.now(timezone.utc) + timedelta(hours=1)
+        )
+        await executions.mark_execution_waiting(first_execution)
+
+    second_automation_id = str(uuid.uuid4())
+    second_workflow_id = await _make_replicated_version(
+        automation_id=second_automation_id,
+        steps=[
+            {"step_order": 0, "step_type": "SEND_DM", "is_active": True, "config": {"message_template": "hi again"}, "condition": None},
+            {"step_order": 1, "step_type": "WAIT_FOR_MESSAGE", "is_active": True, "config": {}, "condition": None},
+        ],
+    )
+    second_event = _make_event(
+        automation_id=second_automation_id,
+        workflow_id=second_workflow_id,
+        workflow_version=1,
+        instagram_account_id=instagram_account_id,
+        recipient_id=recipient_id,
+    )
+
+    await automation_matched_consumer.handle_automation_matched(second_event)
+
+    async with database.session_scope() as session:
+        executions = WorkflowExecutionRepository(session)
+        second_execution = await executions.get_by_event_id(second_event.event_id)
+        second_steps = await executions.list_steps_for_execution(second_execution.id)
+        first_execution_reloaded = await executions.get_by_id(first_execution.id)
+
+    assert second_execution.status == WorkflowExecutionStatus.SKIPPED
+    assert second_steps == []  # SEND_DM never even created, let alone sent
+    assert first_execution_reloaded.status == WorkflowExecutionStatus.WAITING  # untouched
+
+
+@pytest.mark.asyncio
+async def test_workflow_path_raises_when_version_not_yet_replicated():
+    """Simulates workflow_definition_consumer lagging behind — the handler
+    must raise (nacking for redelivery) rather than silently drop the match.
+    """
+    event = _make_event(
+        automation_id=str(uuid.uuid4()), workflow_id=str(uuid.uuid4()), workflow_version=1
+    )
+
+    with pytest.raises(WorkflowVersionNotReplicated):
+        await automation_matched_consumer.handle_automation_matched(event)
+
+
+@pytest.mark.asyncio
+async def test_legacy_path_unaffected_when_workflow_id_is_none():
+    event = _make_event()  # no workflow_id, default None
+
+    await automation_matched_consumer.handle_automation_matched(event)
+
+    async with database.session_scope() as session:
+        repo = MessageDeliveryRepository(session)
+        delivery = await repo.get_by_event_id(event.event_id)
+        executions = WorkflowExecutionRepository(session)
+        execution = await executions.get_by_event_id(event.event_id)
+
+    assert delivery is not None
+    assert execution is None

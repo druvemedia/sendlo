@@ -522,6 +522,14 @@ ahead of the backend.
 
 ### `POST /oauth/connect`
 
+> **Updated**: Instagram OAuth now uses **Instagram Login (Business Login for Instagram)**, not the
+> previous Facebook Login for Business flow. `authorization_url` now points at `instagram.com`, not
+> `facebook.com` — there is **no Facebook Page picker step anywhere in this flow anymore**. Whichever
+> Instagram account the user logs into and authorizes directly becomes the connected account. If your
+> onboarding copy/screenshots reference "select your Facebook Page," update them — see
+> [`INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md`](../INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md) for
+> the full writeup.
+
 | | |
 |---|---|
 | **Purpose** | Start the Instagram OAuth flow — returns Meta's authorization URL |
@@ -571,8 +579,13 @@ function useConnectInstagram() {
 | User denied consent / Meta error | `"Instagram connection was not completed"` | `{ error, error_description }` |
 | `code`/`state` missing | `"Missing code or state"` | `null` |
 | `state` invalid/expired/already used | `"Invalid, expired, or already-used OAuth state"` | `null` |
-| No IG business account on any Facebook Page | *(descriptive error text)* | `null` |
-| Success | `"Instagram account connected"` | `InstagramAccountResponse` |
+| **Updated**: account isn't a Business/Creator account | `"This Instagram account is a personal account. Connect a Business or Creator account to use Sendlo."` | `null` |
+| Success | `"Instagram account connected"` | `InstagramAccount` (see [Chapter 9](09-typescript-models.md) for the current, profile-enriched shape) |
+
+> This replaces the previous "none of your Facebook Pages have a linked Instagram Business account"
+> case — same shape (`data: null`, inspect `message`), different copy, now a **direct** check on the
+> authorizing account itself rather than an indirect Facebook-Page-linkage failure (there is no Page in
+> this flow anymore).
 
 **Your app owns the actual redirect page** at whatever URL matches `META_REDIRECT_URI` in the backend's
 config — that page calls (or proxies to) this endpoint, inspects the five-way branch above, and then
@@ -588,12 +601,22 @@ with a continue button, or a specific failure message with a "try again" button 
 
 ### `GET /accounts`
 
+> **Updated**: `facebook_page_id` has been removed (Instagram OAuth no longer goes through a Facebook
+> Page — see the note under `POST /oauth/connect` above and
+> [`INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md`](../INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md)).
+> Seven profile-enrichment fields were added — see the updated `InstagramAccount` shape in
+> [Chapter 9](09-typescript-models.md).
+
 | | |
 |---|---|
 | **Purpose** | List the user's Instagram accounts, connected and disconnected |
 | **Auth** | Required |
 
-**Success (200)**: `InstagramAccount[]` (unpaginated).
+**Success (200)**: `InstagramAccount[]` (unpaginated) — now includes `name`, `profile_picture_url`,
+`followers_count`, `media_count`, `biography`, `website`, `profile_refreshed_at`, all best-effort/
+nullable (Meta doesn't guarantee any of them; a connected account with `biography: null` is still fully
+functional). They refresh automatically on a schedule (24h default, backend-internal) and on-demand via
+`POST /accounts/{id}/refresh-profile` below.
 
 **Cache strategy**: `staleTime: 30_000`.
 
@@ -605,7 +628,8 @@ function useInstagramAccounts() {
 ```
 
 **Example screen**: `InstagramAccountsScreen` — filter client-side on `connected` to separate active
-from historical rows; each active row has a "Disconnect" action.
+from historical rows; each active row has a "Disconnect" action. Show the new profile fields (picture,
+name, followers) on the card, with a "Refresh" icon calling the new endpoint below.
 
 ---
 
@@ -624,6 +648,98 @@ from historical rows; each active row has a "Disconnect" action.
 
 **Toast**: `"Instagram account disconnected"`. Confirm with a dialog before calling — this is
 destructive to the automation pipeline for that account (any automations tied to it stop firing).
+
+---
+
+### `POST /accounts/{account_id}/refresh-profile` — new
+
+| | |
+|---|---|
+| **Purpose** | On-demand re-fetch of profile fields (picture, followers, bio, name, website, media count) |
+| **Auth** | Required |
+| **Params (path)** | `account_id: string (UUID)` |
+| **Body** | none |
+
+**Success (200)**: updated `InstagramAccount`, `message: "Profile refreshed"`. **Errors**: `404` not
+found/not owned. Does **not** touch the access token (that's the fully automatic, backend-internal
+`token_refresh_worker` — unrelated to this call).
+
+**Cache strategy**: `setQueryData` the affected row in `qk.instagramAccounts`, or just invalidate the
+whole list.
+
+**React Query hook**
+```ts
+function useRefreshProfile(accountId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => instagram.refreshProfile(accountId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: qk.instagramAccounts }),
+  });
+}
+```
+
+**Toast**: `"Profile refreshed"`.
+
+---
+
+### `POST /accounts/{account_id}/media/sync` — new
+
+| | |
+|---|---|
+| **Purpose** | Fetch new posts/reels/videos from Meta and store them locally — incremental, cheap to call repeatedly |
+| **Auth** | Required |
+| **Params (path)** | `account_id: string (UUID)` |
+| **Body** | none |
+
+**Success (200)**: `{ synced_count: number, items: CreatorMedia[] }`. `synced_count: 0` is a normal
+result once everything is already synced — not an error, don't show a failure toast for it. First sync
+on a brand-new account pages up to the latest 50 items; every sync after that only pulls what's new
+(stops as soon as it reaches an already-stored item). **Errors**: `404` not found/not owned.
+
+**Cache strategy**: invalidate the account's media list query on success.
+
+---
+
+### `GET /accounts/{account_id}/media` — new
+
+> **This is the one paginated list endpoint in the entire product.** Every other list endpoint in this
+> handbook is unpaginated (see [Chapter 18 §18.13](18-not-implemented.md#1813-pagination-all-lists)) —
+> build real offset pagination/infinite-scroll specifically here, nowhere else.
+
+| | |
+|---|---|
+| **Purpose** | List locally-synced media for an account — reads Sendlo's own storage, never calls Meta live |
+| **Auth** | Required |
+| **Params (query)** | `limit` (default 25, 1–100), `offset` (default 0) |
+
+**Success (200)**: `{ items: CreatorMedia[], total: number }`.
+
+**React Query hook**
+```ts
+function useMediaList(accountId: string, { limit = 25, offset = 0 } = {}) {
+  return useQuery({
+    queryKey: ["instagram", "media", accountId, offset],
+    queryFn: () => instagram.listMedia(accountId, { limit, offset }),
+    staleTime: 30_000,
+  });
+}
+```
+
+---
+
+### `GET /media/{media_id}` — new
+
+| | |
+|---|---|
+| **Purpose** | Single media item detail |
+| **Auth** | Required |
+| **Params (path)** | `media_id: string (UUID)` |
+
+**Success (200)**: `CreatorMedia`. **Errors**: `404` not found/not owned.
+
+**Frontend note**: identify a Reel via `media_product_type === "REELS"` — **not** `media_type`, which
+is only ever `"IMAGE" | "VIDEO" | "CAROUSEL_ALBUM"` and never distinguishes a Reel from a regular video
+post.
 
 ---
 
@@ -662,9 +778,21 @@ function useInstagramStatus() {
 
 ## AUTOMATION-SERVICE
 
-> Every endpoint below requires **both** a valid access token **and** passing the capability gate (see
-> [Chapter 4 §4.11](04-authentication-guide.md#capability-gates)). A `403` here is almost always a
-> capability failure, not an ownership issue — check `errors[0].code` first.
+> Every `/automation/*` endpoint below requires **both** a valid access token **and** passing the
+> capability gate (see [Chapter 4 §4.11](04-authentication-guide.md#capability-gates)). A `403` here is
+> almost always a capability failure, not an ownership issue — check `errors[0].code` first.
+> `/message-templates/*` (below) is **not** capability-gated.
+>
+> ### ⚠️ A full workflow-builder engine now exists — see `WORKFLOW_ENGINE_INTEGRATION.md`
+> A complete multi-step automation engine (visual workflow builder: SEND_DM / PUBLIC_REPLY /
+> HIDE_COMMENT / WAIT_FOR_MESSAGE steps, with inbound-DM and button-tap handling) is real and in
+> production. It adds **7 more endpoints** (`POST`/`GET /automation/{id}/workflow`,
+> `GET /automation/builder/options`, `POST /automation/workflow/analyze`, `POST /automation/test`,
+> `GET /automation/media-status`) plus two new `Automation` fields (`instagram_media_id`, `media_scope`)
+> covered in full, dedicated detail in
+> [`../WORKFLOW_ENGINE_INTEGRATION.md`](../WORKFLOW_ENGINE_INTEGRATION.md) (one level up from this
+> handbook) — read that document before building any automation-creation or media-gallery screen. The
+> 5 endpoints below are still accurate for the legacy single-message path, now with two additive fields.
 
 ### `POST /automation`
 
@@ -681,6 +809,7 @@ interface AutomationCreateInput {
   match_type?: "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX"; // default CONTAINS
   message_template: string;                    // 1-4000 chars, supports {{username}} {{comment}} {{keyword}} {{link}}
   link?: string | null;                        // ≤2048 chars
+  instagram_media_id?: string | null;           // NEW — CreatorMedia.platform_media_id; presence scopes this rule to one post (media_scope becomes SPECIFIC_MEDIA server-side) — see WORKFLOW_ENGINE_INTEGRATION.md §3
   priority?: number;                            // default 0
   cooldown_seconds?: number;                    // default 0, ≥0
   max_triggers_per_user?: number | null;        // default null (unlimited), ≥1 if set
@@ -688,12 +817,14 @@ interface AutomationCreateInput {
 }
 ```
 
-**Success (201)**: `Automation`.
+**Success (201)**: `Automation` — now also includes `instagram_media_id`, `media_scope`, `workflow_id`,
+`workflow_version` (see [Chapter 9](09-typescript-models.md)).
 
 **Errors**: `422` empty/oversized keyword, or invalid REGEX pattern (message includes the Python regex
 compiler's error text — display it verbatim, it's specific and actionable); `409` an **active**
 automation on this account already has this exact keyword (after case/diacritic-insensitive
-normalization — `"Link"` and `" link "` collide).
+normalization — `"Link"` and `" link "` collide) — uniqueness is scoped separately per `ALL_MEDIA` vs.
+per-`instagram_media_id`, so the same keyword can be reused across different specific posts.
 
 **Frontend validation**: keyword 1–100 chars; message template 1–4000 chars; if `match_type ===
 "REGEX"`, attempt a client-side `new RegExp(pattern)` compile check before submit to catch obviously
@@ -729,12 +860,17 @@ triggers/dry-run toggle).
 |---|---|
 | **Purpose** | List all of the caller's automations |
 | **Auth + capability** | Required |
+| **Params (query)** | `instagram_media_id?: string` — NEW, optional filter to just the automation(s) scoped to one specific post |
 
 **Success (200)**: `Automation[]` — **unpaginated**, server-ordered `priority DESC, created_at ASC`
 (not client-sortable via any param — re-sort the fetched array client-side if you want a different
 order in the UI).
 
 **Cache strategy**: `staleTime: 30_000`.
+
+> For bulk "which of these media items already have an automation" lookups (e.g. badges across a media
+> grid), use `GET /automation/media-status` instead of calling this once per item — see
+> `WORKFLOW_ENGINE_INTEGRATION.md` §3.
 
 **Example screen**: `AutomationListScreen` — list with an enable/disable toggle per row (optimistic,
 see [Chapter 7](07-state-management.md#optimistic-updates)), a "+ Create" FAB/button, and an empty
@@ -821,6 +957,53 @@ deleted server-side — there is no "undo" or restore endpoint exposed to the fr
 invalidate `qk.automations` and navigate back to the list.
 
 **Toast**: `"Automation deleted"`.
+
+---
+
+### Message Templates — new, standalone (not capability-gated)
+
+> A reusable, named message-template library. **Not yet wired to `Automation.message_template`** —
+> there is no `template_id` field on an automation, so creating a template doesn't yet let you
+> reference it from the automation-create form. Build this as its own "template library" section, not
+> as a selector inside automation-create. Full detail:
+> [`INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md`](../INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md).
+
+#### `POST /message-templates`
+
+| | |
+|---|---|
+| **Purpose** | Create a reusable message template |
+| **Auth** | Required — **no capability gate** (a creator can draft templates before finishing Instagram connection) |
+| **Body** | `{ name: string(1-255), type?: "DM" \| "PUBLIC_REPLY" \| "GENERIC", content: string(1-4000) }` — `type` defaults `"GENERIC"` |
+
+**Success (201)**: `MessageTemplate` (see [Chapter 9](09-typescript-models.md)). **Errors**: `422` —
+empty/oversized name or content, or an unknown `{{variable}}` token in `content` (one `errors[]` entry
+per bad token, e.g. `{"field": "content", "message": "unknown_variable:foo"}`).
+
+**Frontend validation**: mirror the five allowed tokens client-side —
+`{{username}}`, `{{comment}}`, `{{keyword}}`, `{{link}}`, `{{creator_name}}` — and flag any other
+`{{token}}` before submit.
+
+**Cache strategy**: invalidate the templates list on success.
+
+#### `GET /message-templates`
+List the caller's templates, unpaginated, newest first.
+
+#### `GET /message-templates/{template_id}`
+Detail. `404` if not found/not owned.
+
+#### `PATCH /message-templates/{template_id}`
+All fields optional (`name`, `type`, `content`) — only send what changed (`{"extra": "forbid"}`, an
+unknown field is `422`). **Errors**: `404`; `422` (same name/content/variable rules as create); `409` —
+optimistic-concurrency conflict, same `version`-column mechanism and same refetch-and-reapply handling
+as `PATCH /automation/{id}`.
+
+#### `DELETE /message-templates/{template_id}`
+Soft delete. `404` if not found/not owned.
+
+**`variables` on the response is server-computed, read-only** — extracted from `content` at
+create/update time, de-duplicated, first-occurrence order. Never send it in a request body (it isn't in
+the request schema at all).
 
 ---
 

@@ -23,7 +23,12 @@ from app.models.enums import ProcessingStatus
 from app.repositories.event_repository import EventRepository
 from app.workers import outbox_worker
 from sendlo_shared.cache import InstagramAccountCacheEntry, instagram_account_cache_key
-from sendlo_shared.event_bus import CommentReceivedEvent, EventConsumer
+from sendlo_shared.event_bus import (
+    CommentReceivedEvent,
+    EventConsumer,
+    InstagramMessageReceivedEvent,
+    InstagramPostbackReceivedEvent,
+)
 from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.redis import RedisClient
 
@@ -136,6 +141,108 @@ async def test_resolved_event_is_published_and_marked_published():
     event = await _fetch_by_comment_id(comment_id)
     assert event.processing_status == ProcessingStatus.PUBLISHED
     assert event.processed_at is not None
+
+    await rabbitmq_client.close()
+
+
+@pytest.mark.asyncio
+async def test_resolved_message_event_is_published_as_instagram_message_received():
+    instagram_user_id = f"ig-user-{uuid.uuid4().hex[:8]}"
+    instagram_account_id = str(uuid.uuid4())
+    await _seed_cache(
+        instagram_user_id, user_id=str(uuid.uuid4()), instagram_account_id=instagram_account_id
+    )
+
+    fingerprint = uuid.uuid4().hex + uuid.uuid4().hex
+    async with database.session_scope() as session:
+        event = await EventRepository(session).create_if_not_duplicate(
+            meta_field="messages",
+            payload={"raw": "payload"},
+            payload_fingerprint=fingerprint,
+            instagram_user_id=instagram_user_id,
+            sender_instagram_id="sender-1",
+            message_text="yes please",
+            meta_message_id=f"mid-{uuid.uuid4().hex[:8]}",
+        )
+        assert event is not None
+
+    rabbitmq_client = RabbitMQClient(RABBITMQ_URL)
+    await rabbitmq_client.connect()
+    consumer = EventConsumer(rabbitmq_client)
+    received: list[InstagramMessageReceivedEvent] = []
+
+    async def handler(received_event):
+        received.append(received_event)
+
+    queue_name = f"test-outbox-message-observer-{uuid.uuid4().hex[:8]}"
+    await consumer.consume(
+        queue_name=queue_name, routing_keys=["instagram_message.received"], handler=handler
+    )
+
+    processed_count = await outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    assert processed_count == 1
+    assert len(received) == 1
+    assert received[0].instagram_account_id == instagram_account_id
+    assert received[0].sender_id == "sender-1"
+    assert received[0].text == "yes please"
+
+    async with database.session_scope() as session:
+        stored = await EventRepository(session).get_by_payload_fingerprint(fingerprint)
+    assert stored.processing_status == ProcessingStatus.PUBLISHED
+
+    await rabbitmq_client.close()
+
+
+@pytest.mark.asyncio
+async def test_resolved_postback_event_is_published_as_instagram_postback_received():
+    instagram_user_id = f"ig-user-{uuid.uuid4().hex[:8]}"
+    instagram_account_id = str(uuid.uuid4())
+    await _seed_cache(
+        instagram_user_id, user_id=str(uuid.uuid4()), instagram_account_id=instagram_account_id
+    )
+
+    fingerprint = uuid.uuid4().hex + uuid.uuid4().hex
+    async with database.session_scope() as session:
+        event = await EventRepository(session).create_if_not_duplicate(
+            meta_field="messaging_postbacks",
+            payload={"raw": "payload"},
+            payload_fingerprint=fingerprint,
+            instagram_user_id=instagram_user_id,
+            sender_instagram_id="sender-1",
+            postback_mid=f"mid-{uuid.uuid4().hex[:8]}",
+            postback_title="I've Followed You",
+            postback_payload="confirm_follow",
+        )
+        assert event is not None
+
+    rabbitmq_client = RabbitMQClient(RABBITMQ_URL)
+    await rabbitmq_client.connect()
+    consumer = EventConsumer(rabbitmq_client)
+    received: list[InstagramPostbackReceivedEvent] = []
+
+    async def handler(received_event):
+        received.append(received_event)
+
+    queue_name = f"test-outbox-postback-observer-{uuid.uuid4().hex[:8]}"
+    await consumer.consume(
+        queue_name=queue_name, routing_keys=["instagram_postback.received"], handler=handler
+    )
+
+    processed_count = await outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    assert processed_count == 1
+    assert len(received) == 1
+    assert received[0].instagram_account_id == instagram_account_id
+    assert received[0].sender_id == "sender-1"
+    assert received[0].payload == "confirm_follow"
+    assert received[0].title == "I've Followed You"
+
+    async with database.session_scope() as session:
+        stored = await EventRepository(session).get_by_payload_fingerprint(fingerprint)
+    assert stored.processing_status == ProcessingStatus.PUBLISHED
 
     await rabbitmq_client.close()
 

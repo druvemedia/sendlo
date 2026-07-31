@@ -227,6 +227,18 @@ services:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck
 
+  # --- Workflow Engine Phase A, Milestone 3 ---
+  workflow-definition-consumer:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: instagram-service/Dockerfile
+    container_name: sendlo-workflow-definition-consumer
+    command: ["python", "-m", "app.workers.workflow_definition_consumer"]
+    env_file:
+      - ./instagram-service/.env
+    healthcheck: *worker-healthcheck
+
   dm-delivery-worker:
     <<: *service-defaults
     build:
@@ -234,6 +246,30 @@ services:
       dockerfile: instagram-service/Dockerfile
     container_name: sendlo-dm-delivery-worker
     command: ["python", "-m", "app.workers.dm_delivery_worker"]
+    env_file:
+      - ./instagram-service/.env
+    healthcheck: *worker-healthcheck
+
+  # --- Workflow Engine Phase A, Milestone 4 ---
+  workflow-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: instagram-service/Dockerfile
+    container_name: sendlo-workflow-worker
+    command: ["python", "-m", "app.workers.workflow_worker"]
+    env_file:
+      - ./instagram-service/.env
+    healthcheck: *worker-healthcheck
+
+  # --- Conversational automations (WAIT_FOR_MESSAGE) ---
+  workflow-interaction-consumer:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: instagram-service/Dockerfile
+    container_name: sendlo-workflow-interaction-consumer
+    command: ["python", "-m", "app.workers.workflow_interaction_consumer"]
     env_file:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck
@@ -249,6 +285,21 @@ services:
       dockerfile: instagram-service/Dockerfile
     container_name: sendlo-token-refresh-worker
     command: ["python", "-m", "app.workers.token_refresh_worker"]
+    env_file:
+      - ./instagram-service/.env
+    healthcheck: *worker-healthcheck
+
+  # --- Foundation Sprint, Feature 1 ---
+  # Keeps profile_picture_url/followers_count/media_count/bio/website
+  # current on a fixed schedule, independent of token expiry (see
+  # app/workers/profile_refresh_worker.py).
+  profile-refresh-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: instagram-service/Dockerfile
+    container_name: sendlo-profile-refresh-worker
+    command: ["python", "-m", "app.workers.profile_refresh_worker"]
     env_file:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck

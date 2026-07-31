@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.exc import StaleDataError
 
+from app.models.enums import MediaScope
 from app.repositories.automation_repository import AutomationRepository
 from sendlo_shared.validators import normalize_keyword
 
@@ -105,3 +106,147 @@ async def test_concurrent_update_raises_stale_data_error(db_session):
     automation.message_template = "my edit"
     with pytest.raises(StaleDataError):
         await db_session.flush()
+
+
+async def test_same_keyword_reusable_across_different_specific_media(db_session):
+    repo = AutomationRepository(db_session)
+    user_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+
+    # Should not raise: the SPECIFIC_MEDIA unique index is scoped per media_id,
+    # so the same keyword on two different pieces of media is not a conflict.
+    first = await repo.create(
+        user_id=user_id,
+        instagram_account_id=account_id,
+        keyword="guide",
+        normalized_keyword=normalize_keyword("guide"),
+        message_template="first",
+        instagram_media_id="media-A",
+        media_scope=MediaScope.SPECIFIC_MEDIA,
+    )
+    second = await repo.create(
+        user_id=user_id,
+        instagram_account_id=account_id,
+        keyword="guide",
+        normalized_keyword=normalize_keyword("guide"),
+        message_template="second",
+        instagram_media_id="media-B",
+        media_scope=MediaScope.SPECIFIC_MEDIA,
+    )
+    assert first.id != second.id
+
+
+async def test_duplicate_keyword_on_same_specific_media_is_rejected(db_session):
+    repo = AutomationRepository(db_session)
+    user_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+
+    await repo.create(
+        user_id=user_id,
+        instagram_account_id=account_id,
+        keyword="guide",
+        normalized_keyword=normalize_keyword("guide"),
+        message_template="first",
+        instagram_media_id="media-A",
+        media_scope=MediaScope.SPECIFIC_MEDIA,
+    )
+
+    with pytest.raises(IntegrityError):
+        await repo.create(
+            user_id=user_id,
+            instagram_account_id=account_id,
+            keyword="guide",
+            normalized_keyword=normalize_keyword("guide"),
+            message_template="second",
+            instagram_media_id="media-A",
+            media_scope=MediaScope.SPECIFIC_MEDIA,
+        )
+
+
+async def test_specific_media_and_all_media_can_share_a_keyword(db_session):
+    """Different unique-index buckets -- an ALL_MEDIA row and a SPECIFIC_MEDIA
+    row on the same account may use the same keyword without conflict.
+    """
+    repo = AutomationRepository(db_session)
+    user_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+
+    await repo.create(
+        user_id=user_id,
+        instagram_account_id=account_id,
+        keyword="guide",
+        normalized_keyword=normalize_keyword("guide"),
+        message_template="all media",
+    )
+    specific = await repo.create(
+        user_id=user_id,
+        instagram_account_id=account_id,
+        keyword="guide",
+        normalized_keyword=normalize_keyword("guide"),
+        message_template="specific media",
+        instagram_media_id="media-A",
+        media_scope=MediaScope.SPECIFIC_MEDIA,
+    )
+    assert specific.instagram_media_id == "media-A"
+
+
+async def test_list_for_user_filters_by_instagram_media_id(db_session):
+    repo = AutomationRepository(db_session)
+    user_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+
+    await repo.create(
+        user_id=user_id,
+        instagram_account_id=account_id,
+        keyword="all",
+        normalized_keyword=normalize_keyword("all"),
+        message_template="all media",
+    )
+    scoped = await repo.create(
+        user_id=user_id,
+        instagram_account_id=account_id,
+        keyword="scoped",
+        normalized_keyword=normalize_keyword("scoped"),
+        message_template="scoped",
+        instagram_media_id="media-A",
+        media_scope=MediaScope.SPECIFIC_MEDIA,
+    )
+
+    results = await repo.list_for_user(user_id, instagram_media_id="media-A")
+    assert [a.id for a in results] == [scoped.id]
+
+
+async def test_list_for_user_by_media_ids_bulk_lookup(db_session):
+    repo = AutomationRepository(db_session)
+    user_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+
+    media_a = await repo.create(
+        user_id=user_id,
+        instagram_account_id=account_id,
+        keyword="a",
+        normalized_keyword=normalize_keyword("a"),
+        message_template="a",
+        instagram_media_id="media-A",
+        media_scope=MediaScope.SPECIFIC_MEDIA,
+    )
+    # media-B has no automation -- must be absent from the result, not null-padded.
+    await repo.create(
+        user_id=user_id,
+        instagram_account_id=account_id,
+        keyword="c",
+        normalized_keyword=normalize_keyword("c"),
+        message_template="c",
+        instagram_media_id="media-C",
+        media_scope=MediaScope.SPECIFIC_MEDIA,
+    )
+
+    results = await repo.list_for_user_by_media_ids(
+        user_id, instagram_media_ids=["media-A", "media-B"]
+    )
+    assert [a.id for a in results] == [media_a.id]
+
+
+async def test_list_for_user_by_media_ids_empty_list_returns_empty(db_session):
+    repo = AutomationRepository(db_session)
+    assert await repo.list_for_user_by_media_ids(uuid.uuid4(), instagram_media_ids=[]) == []

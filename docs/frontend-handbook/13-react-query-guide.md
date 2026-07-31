@@ -16,6 +16,10 @@ export const qk = {
   subscription: ["payment", "subscription"] as const,
   payments: ["payment", "payments"] as const,
   invoices: ["payment", "invoices"] as const,
+  media: (accountId: string, offset: number) => ["instagram", "media", accountId, offset] as const,
+  mediaDetail: (mediaId: string) => ["instagram", "media", "detail", mediaId] as const,
+  templates: ["automation", "templates", "list"] as const,
+  template: (id: string) => ["automation", "templates", "detail", id] as const,
 };
 ```
 
@@ -37,12 +41,22 @@ site, or invalidation from a different file will silently miss it.
 | `qk.subscription` | 0 while on a billing screen; 30s elsewhere | `retry` disabled for 404 (see below) | Poll briefly right after a checkout widget closes (§13.3-style conditional refetch) |
 | `qk.payments` | 30s (0 briefly after checkout, same reasoning) | 1 | |
 | `qk.invoices` | 60s | 1 | |
+| `qk.media(accountId, offset)` | 30s | 1 | The one genuinely paginated query in the app — see §13.2a |
+| `qk.templates` | 30s | 1 | |
 
 All **mutations** (login, register steps, OTP, password/email/phone change, automation create/update/
 delete, Instagram connect/disconnect) use `retry: false` — see
 [Chapter 1](01-project-overview.md) and [Chapter 11](11-loading-states.md#116-retry-offline-and-slow-network)
 for why blind auto-retry on a mutation is unsafe in this API (OTP sends, brute-force windows, duplicate
 side effects).
+
+## 13.2a Real pagination: `GET /accounts/{id}/media`
+
+Every other list query in this app is unpaginated (see
+[Chapter 18 §18.13](18-not-implemented.md#1813-pagination-all-lists)) — `qk.media(accountId, offset)`
+is the one exception. Use real offset-based pagination or infinite scroll (`useInfiniteQuery` with
+`getNextPageParam` computed from `total`/`items.length`) specifically here; don't extend this pattern
+to any other list in the app.
 
 ## 13.3 Full hook catalog
 
@@ -284,6 +298,71 @@ function usePayments() {
 function useInvoices() {
   return useQuery({ queryKey: qk.invoices, queryFn: payment.listInvoices, staleTime: 60_000 });
 }
+
+// --- instagram: profile refresh + media (new) ---
+function useRefreshProfile(accountId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => instagram.refreshProfile(accountId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: qk.instagramAccounts }),
+  });
+}
+
+// The ONE genuinely paginated list in the product — offset-based, real pagination, unlike every
+// other list query in this app (see Chapter 18 §18.13).
+function useMediaList(accountId: string, { limit = 25, offset = 0 } = {}) {
+  return useQuery({
+    queryKey: qk.media(accountId, offset),
+    queryFn: () => instagram.listMedia(accountId, { limit, offset }),
+    staleTime: 30_000,
+  });
+}
+
+function useSyncMedia(accountId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => instagram.syncMedia(accountId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["instagram", "media", accountId] }),
+  });
+}
+
+// --- automation: message templates (new, not capability-gated) ---
+function useMessageTemplates() {
+  return useQuery({ queryKey: qk.templates, queryFn: automation.listTemplates, staleTime: 30_000 });
+}
+
+function useMessageTemplate(id: string) {
+  return useQuery({ queryKey: qk.template(id), queryFn: () => automation.getTemplate(id), staleTime: 30_000 });
+}
+
+function useCreateMessageTemplate() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: automation.createTemplate,
+    retry: false,
+    onSuccess: () => qc.invalidateQueries({ queryKey: qk.templates }),
+  });
+}
+
+function useUpdateMessageTemplate(id: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: MessageTemplateUpdateInput) => automation.updateTemplate(id, input),
+    retry: false,
+    onSuccess: (updated) => {
+      qc.setQueryData(qk.template(id), updated);
+      qc.invalidateQueries({ queryKey: qk.templates });
+    },
+  });
+}
+
+function useDeleteMessageTemplate() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => automation.deleteTemplate(id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: qk.templates }),
+  });
+}
 ```
 
 ## 13.4 Invalidation map
@@ -301,6 +380,10 @@ function useInvoices() {
 | `useUpdateAutomation(id)` | `setQueryData(qk.automation(id), ...)` + invalidate `qk.automations` |
 | `useCreateCheckout` → Razorpay widget/hosted-page closes | invalidate `qk.subscription`, `qk.payments` (after the widget's own success callback, not the mutation's own response — see [Chapter 5](05-api-integration-guide.md#post-checkoutorder)) |
 | `useCancelSubscription`, `useResumeSubscription` | `setQueryData(qk.subscription, ...)` |
+| `useRefreshProfile` | `qk.instagramAccounts` |
+| `useSyncMedia` | every `qk.media(accountId, *)` key for that account |
+| `useCreateMessageTemplate`, `useDeleteMessageTemplate` | `qk.templates` |
+| `useUpdateMessageTemplate(id)` | `setQueryData(qk.template(id), ...)` + invalidate `qk.templates` |
 
 ## 13.5 Refetch triggers
 

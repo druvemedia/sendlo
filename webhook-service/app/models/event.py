@@ -1,4 +1,5 @@
-"""The `webhook.events` table: raw Instagram webhook events, doubling as the
+"""The `webhook.events` table: raw Instagram webhook events (comments AND
+inbound DMs — `meta_field` distinguishes them), doubling as the
 transactional outbox that hands them off to RabbitMQ (see `ProcessingStatus`).
 
 `payload` keeps the full raw Meta payload (JSONB) exactly as received, never
@@ -52,6 +53,21 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     commenter_instagram_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     comment_text: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # Messaging pipeline (`meta_field="messages"`) — a structurally separate
+    # payload shape from comments, so these get their own columns rather
+    # than reusing the comment-named ones above.
+    sender_instagram_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    message_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    meta_message_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    # Postback pipeline (`meta_field="messaging_postbacks"`) — a button tap.
+    # Shares `sender_instagram_id` above (same meaning: who sent this
+    # `messaging[]` item) but gets its own id/title/payload columns, same
+    # "separate columns per payload shape" reasoning as the messaging ones.
+    postback_mid: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    postback_title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    postback_payload: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
     # SHA-256 of the raw request body. Meta's webhook retries resend the
     # byte-identical payload, so this catches duplicate deliveries even for
@@ -97,6 +113,22 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             "comment_id",
             unique=True,
             postgresql_where=comment_id.is_not(None),
+        ),
+        # Same conditional-uniqueness idea as comment_id above, for the
+        # messaging pipeline's natural id (Meta's `message.mid`).
+        Index(
+            "ux_events_meta_message_id",
+            "meta_message_id",
+            unique=True,
+            postgresql_where=meta_message_id.is_not(None),
+        ),
+        # Same conditional-uniqueness idea, for the postback pipeline's
+        # natural id (Meta's `postback.mid`).
+        Index(
+            "ux_events_postback_mid",
+            "postback_mid",
+            unique=True,
+            postgresql_where=postback_mid.is_not(None),
         ),
         # The outbox worker's polling query (Milestone 6): "give me PENDING rows".
         Index("ix_events_processing_status", "processing_status"),

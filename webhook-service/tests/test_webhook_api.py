@@ -131,6 +131,76 @@ def test_post_webhook_retry_is_deduped(client):
     assert second.json()["data"]["events_recorded"] == 0
 
 
+def _message_payload(message_id: str) -> dict:
+    return {
+        "object": "instagram",
+        "entry": [
+            {
+                "id": "page-api-test",
+                "time": 1700000000,
+                "messaging": [
+                    {
+                        "sender": {"id": "sender-api-test"},
+                        "recipient": {"id": "page-api-test"},
+                        "timestamp": 1700000000,
+                        "message": {"mid": message_id, "text": "yes please"},
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def test_post_webhook_with_valid_signature_stores_message(client):
+    body = json.dumps(_message_payload(f"api-mid-{uuid.uuid4().hex}")).encode("utf-8")
+
+    response = client.post(
+        "/api/v1/webhook",
+        content=body,
+        headers={"X-Hub-Signature-256": _sign(body), "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["events_recorded"] == 1
+
+
+def _postback_payload(postback_mid: str) -> dict:
+    return {
+        "object": "instagram",
+        "entry": [
+            {
+                "id": "page-api-test",
+                "time": 1700000000,
+                "messaging": [
+                    {
+                        "sender": {"id": "sender-api-test"},
+                        "recipient": {"id": "page-api-test"},
+                        "timestamp": 1700000000,
+                        "postback": {
+                            "mid": postback_mid,
+                            "title": "I've Followed You",
+                            "payload": "confirm_follow",
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def test_post_webhook_with_valid_signature_stores_postback(client):
+    body = json.dumps(_postback_payload(f"api-postback-mid-{uuid.uuid4().hex}")).encode("utf-8")
+
+    response = client.post(
+        "/api/v1/webhook",
+        content=body,
+        headers={"X-Hub-Signature-256": _sign(body), "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["events_recorded"] == 1
+
+
 def test_post_webhook_meta_legacy_alias_still_works(client):
     """`/webhook/meta` is a deprecated alias, not a separate implementation —
     this pins that it keeps working for anything still configured against

@@ -60,6 +60,23 @@ class InstagramAccount(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     last_refreshed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     username: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # --- Profile enrichment (Foundation Sprint, Feature 1) ---
+    # Fetched via the same `/me` call as username/account_type (see
+    # `graph_client.get_instagram_account_details`) — one Graph round trip
+    # covers both connect-time storage and later refreshes. All nullable:
+    # populated best-effort from whatever Meta returns, never required for
+    # the account to function (an account with a null bio is still a
+    # perfectly connected account).
+    name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    profile_picture_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    followers_count: Mapped[int | None] = mapped_column(nullable=True)
+    media_count: Mapped[int | None] = mapped_column(nullable=True)
+    biography: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    website: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    # Distinct from `last_refreshed_at` (token refresh) — profile data is
+    # refreshed on its own cadence (see `profile_refresh_worker.py`),
+    # independent of token expiry.
+    profile_refreshed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     account_type: Mapped[AccountType | None] = mapped_column(
         Enum(
             AccountType,

@@ -88,3 +88,20 @@ async def disconnect(
     """Disconnect one of the authenticated user's Instagram accounts."""
     await oauth_service.disconnect(user_id=user_id, account_id=account_id)
     return success_response(message="Instagram account disconnected")
+
+
+@router.post("/accounts/{account_id}/refresh-profile")
+async def refresh_profile(
+    account_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    oauth_service: InstagramOAuthService = Depends(get_oauth_service),
+) -> dict:
+    """On-demand refresh of profile fields (picture, followers, bio, etc.)
+    for one of the authenticated user's connected accounts. Also happens
+    automatically on a schedule — see `profile_refresh_worker.py`.
+    """
+    account = await oauth_service.refresh_profile(user_id=user_id, account_id=account_id)
+    return success_response(
+        message="Profile refreshed",
+        data=InstagramAccountResponse.model_validate(account).model_dump(mode="json"),
+    )

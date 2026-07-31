@@ -131,3 +131,25 @@ def test_list_accounts_and_disconnect(client):
         f"/api/v1/accounts/{account_id}/disconnect", headers=headers
     )
     assert disconnect_response.status_code == 200
+
+
+def test_refresh_profile_returns_updated_fields(client):
+    headers = _auth_header()
+    connect_response = client.post("/api/v1/oauth/connect", headers=headers)
+    state = connect_response.json()["data"]["authorization_url"].split("state=")[1]
+    callback_response = client.get(
+        "/api/v1/oauth/callback", params={"code": "test-code", "state": state}
+    )
+    account_id = callback_response.json()["data"]["id"]
+
+    response = client.post(f"/api/v1/accounts/{account_id}/refresh-profile", headers=headers)
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["followers_count"] == 1234
+    assert data["profile_picture_url"] == "https://example.com/fake-profile.jpg"
+
+
+def test_refresh_profile_requires_authentication(client):
+    response = client.post(f"/api/v1/accounts/{uuid.uuid4()}/refresh-profile")
+    assert response.status_code == 401

@@ -289,7 +289,10 @@ export const auth = {
 ```ts
 import { apiRequest } from "../services/interceptor";
 import { env } from "../config/env";
-import { InstagramAccount, InstagramStatus, ConnectResponse } from "../types/instagram";
+import {
+  InstagramAccount, InstagramStatus, ConnectResponse,
+  CreatorMedia, MediaListResult, MediaSyncResult, MediaListParams,
+} from "../types/instagram";
 
 const BASE = env.instagramApiUrl;
 
@@ -311,6 +314,18 @@ export const instagram = {
     apiRequest<null>(BASE, `/accounts/${accountId}/disconnect`, { method: "POST" }),
 
   getStatus: () => apiRequest<InstagramStatus>(BASE, "/instagram/status"),
+
+  // --- new ---
+  refreshProfile: (accountId: string) =>
+    apiRequest<InstagramAccount>(BASE, `/accounts/${accountId}/refresh-profile`, { method: "POST" }),
+
+  syncMedia: (accountId: string) =>
+    apiRequest<MediaSyncResult>(BASE, `/accounts/${accountId}/media/sync`, { method: "POST" }),
+
+  listMedia: (accountId: string, { limit = 25, offset = 0 }: MediaListParams = {}) =>
+    apiRequest<MediaListResult>(BASE, `/accounts/${accountId}/media?limit=${limit}&offset=${offset}`),
+
+  getMedia: (mediaId: string) => apiRequest<CreatorMedia>(BASE, `/media/${mediaId}`),
 };
 ```
 
@@ -319,7 +334,10 @@ export const instagram = {
 ```ts
 import { apiRequest } from "../services/interceptor";
 import { env } from "../config/env";
-import { Automation, AutomationCreateInput, AutomationUpdateInput } from "../types/automation";
+import {
+  Automation, AutomationCreateInput, AutomationUpdateInput,
+  MessageTemplate, MessageTemplateCreateInput, MessageTemplateUpdateInput,
+} from "../types/automation";
 
 const BASE = env.automationApiUrl; // or `${env.apiBaseUrl}/api/v1` if using the single-gateway config
                                      // from Chapter 3 §3.4 Option A — see the note below.
@@ -336,6 +354,19 @@ export const automation = {
     apiRequest<Automation>(BASE, `/automation/${id}`, { method: "PATCH", body: input }),
 
   remove: (id: string) => apiRequest<null>(BASE, `/automation/${id}`, { method: "DELETE" }),
+
+  // --- message templates (new, not capability-gated) ---
+  createTemplate: (input: MessageTemplateCreateInput) =>
+    apiRequest<MessageTemplate>(BASE, "/message-templates", { method: "POST", body: input }),
+
+  listTemplates: () => apiRequest<MessageTemplate[]>(BASE, "/message-templates"),
+
+  getTemplate: (id: string) => apiRequest<MessageTemplate>(BASE, `/message-templates/${id}`),
+
+  updateTemplate: (id: string, input: MessageTemplateUpdateInput) =>
+    apiRequest<MessageTemplate>(BASE, `/message-templates/${id}`, { method: "PATCH", body: input }),
+
+  deleteTemplate: (id: string) => apiRequest<null>(BASE, `/message-templates/${id}`, { method: "DELETE" }),
 };
 ```
 

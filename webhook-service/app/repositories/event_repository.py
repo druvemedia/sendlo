@@ -32,6 +32,12 @@ class EventRepository:
         media_id: str | None = None,
         commenter_instagram_id: str | None = None,
         comment_text: str | None = None,
+        sender_instagram_id: str | None = None,
+        message_text: str | None = None,
+        meta_message_id: str | None = None,
+        postback_mid: str | None = None,
+        postback_title: str | None = None,
+        postback_payload: str | None = None,
     ) -> Event | None:
         """Insert a PENDING outbox row, or return `None` if it's a duplicate.
 
@@ -54,6 +60,12 @@ class EventRepository:
                     media_id=media_id,
                     commenter_instagram_id=commenter_instagram_id,
                     comment_text=comment_text,
+                    sender_instagram_id=sender_instagram_id,
+                    message_text=message_text,
+                    meta_message_id=meta_message_id,
+                    postback_mid=postback_mid,
+                    postback_title=postback_title,
+                    postback_payload=postback_payload,
                 )
                 self._session.add(event)
                 await self._session.flush()

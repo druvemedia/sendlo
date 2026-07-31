@@ -72,7 +72,16 @@ class Settings(BaseServiceSettings):
         "instagram_business_manage_comments",
         alias="META_OAUTH_SCOPES",
     )
-    meta_webhook_fields: str = Field(default="comments", alias="META_WEBHOOK_FIELDS")
+    # "messages" (WAIT_FOR_MESSAGE) and "messaging_postbacks" (button taps)
+    # alongside the original "comments" — both verified live: subscribing a
+    # real connected account to each field delivered real inbound-DM /
+    # real button-tap webhooks respectively. Already-connected accounts
+    # subscribed before this change need a one-off re-subscribe (see
+    # app/scripts/resubscribe_webhook_fields.py); this default only takes
+    # effect for future connects/reconnects.
+    meta_webhook_fields: str = Field(
+        default="comments,messages,messaging_postbacks", alias="META_WEBHOOK_FIELDS"
+    )
     oauth_state_expire_minutes: int = Field(default=10, alias="OAUTH_STATE_EXPIRE_MINUTES")
 
     # --- Token refresh worker ---
@@ -88,6 +97,17 @@ class Settings(BaseServiceSettings):
     )
     token_refresh_before_expiry_days: int = Field(
         default=10, alias="TOKEN_REFRESH_BEFORE_EXPIRY_DAYS"
+    )
+
+    # --- Profile refresh worker (Foundation Sprint, Feature 1) ---
+    # Deliberately separate cadence from token refresh — profile data
+    # (followers, bio, picture) should update on a fixed schedule
+    # regardless of where the account's 60-day token happens to be.
+    profile_refresh_poll_interval_seconds: float = Field(
+        default=3600.0, alias="PROFILE_REFRESH_POLL_INTERVAL_SECONDS"
+    )
+    profile_refresh_interval_hours: int = Field(
+        default=24, alias="PROFILE_REFRESH_INTERVAL_HOURS"
     )
 
     # Fernet key encrypting `instagram_accounts.access_token` at rest. The
@@ -120,6 +140,14 @@ class Settings(BaseServiceSettings):
     delivery_max_attempts: int = Field(default=8, alias="DELIVERY_MAX_ATTEMPTS")
     automation_matched_queue: str = Field(
         default="automation_matched_events", alias="AUTOMATION_MATCHED_QUEUE"
+    )
+    workflow_published_queue: str = Field(
+        default="workflow_published_events", alias="WORKFLOW_PUBLISHED_QUEUE"
+    )
+    workflow_poll_interval_seconds: float = Field(default=2.0, alias="WORKFLOW_POLL_INTERVAL_SECONDS")
+    workflow_batch_size: int = Field(default=50, alias="WORKFLOW_BATCH_SIZE")
+    workflow_interaction_queue: str = Field(
+        default="workflow_interaction_events", alias="WORKFLOW_INTERACTION_QUEUE"
     )
 
 

@@ -126,6 +126,147 @@ async def test_retried_delivery_is_deduped_via_redis(db_session):
     assert len(second) == 0  # deduped — Meta still gets a 200, just no new row
 
 
+def _message_payload(message_id: str, sender_id: str = "sender-1", page_id: str = "page-1") -> dict:
+    return {
+        "object": "instagram",
+        "entry": [
+            {
+                "id": page_id,
+                "time": 1700000000,
+                "messaging": [
+                    {
+                        "sender": {"id": sender_id},
+                        "recipient": {"id": page_id},
+                        "timestamp": 1700000000,
+                        "message": {"mid": message_id, "text": "yes please"},
+                    }
+                ],
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_valid_signed_message_is_stored(db_session):
+    service = _make_service(db_session)
+    body = json.dumps(_message_payload("mid-valid-1")).encode("utf-8")
+
+    events = await service.handle_message_webhooks(raw_body=body, signature_header=_sign(body))
+
+    assert len(events) == 1
+    assert events[0].meta_message_id == "mid-valid-1"
+    assert events[0].message_text == "yes please"
+    assert events[0].sender_instagram_id == "sender-1"
+
+
+@pytest.mark.asyncio
+async def test_invalid_signature_is_rejected_for_messages(db_session):
+    service = _make_service(db_session)
+    body = json.dumps(_message_payload("mid-bad-sig")).encode("utf-8")
+
+    with pytest.raises(ForbiddenException):
+        await service.handle_message_webhooks(raw_body=body, signature_header="sha256=deadbeef")
+
+
+@pytest.mark.asyncio
+async def test_retried_message_delivery_is_deduped_via_redis(db_session):
+    service = _make_service(db_session)
+    body = json.dumps(_message_payload("mid-retry-1")).encode("utf-8")
+    signature = _sign(body)
+
+    first = await service.handle_message_webhooks(raw_body=body, signature_header=signature)
+    second = await service.handle_message_webhooks(raw_body=body, signature_header=signature)
+
+    assert len(first) == 1
+    assert len(second) == 0
+
+
+@pytest.mark.asyncio
+async def test_echo_message_is_not_stored(db_session):
+    service = _make_service(db_session)
+    payload = {
+        "object": "instagram",
+        "entry": [
+            {
+                "id": "page-1",
+                "time": 1700000000,
+                "messaging": [
+                    {
+                        "sender": {"id": "page-1"},
+                        "recipient": {"id": "sender-1"},
+                        "message": {"mid": "mid-echo-1", "text": "hi", "is_echo": True},
+                    }
+                ],
+            }
+        ],
+    }
+    body = json.dumps(payload).encode("utf-8")
+
+    events = await service.handle_message_webhooks(raw_body=body, signature_header=_sign(body))
+
+    assert events == []
+
+
+def _postback_payload(postback_mid: str, sender_id: str = "sender-1", page_id: str = "page-1") -> dict:
+    return {
+        "object": "instagram",
+        "entry": [
+            {
+                "id": page_id,
+                "time": 1700000000,
+                "messaging": [
+                    {
+                        "sender": {"id": sender_id},
+                        "recipient": {"id": page_id},
+                        "timestamp": 1700000000,
+                        "postback": {
+                            "mid": postback_mid,
+                            "title": "I've Followed You",
+                            "payload": "confirm_follow",
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_valid_signed_postback_is_stored(db_session):
+    service = _make_service(db_session)
+    body = json.dumps(_postback_payload("mid-postback-valid-1")).encode("utf-8")
+
+    events = await service.handle_postback_webhooks(raw_body=body, signature_header=_sign(body))
+
+    assert len(events) == 1
+    assert events[0].postback_mid == "mid-postback-valid-1"
+    assert events[0].postback_title == "I've Followed You"
+    assert events[0].postback_payload == "confirm_follow"
+    assert events[0].sender_instagram_id == "sender-1"
+
+
+@pytest.mark.asyncio
+async def test_invalid_signature_is_rejected_for_postbacks(db_session):
+    service = _make_service(db_session)
+    body = json.dumps(_postback_payload("mid-postback-bad-sig")).encode("utf-8")
+
+    with pytest.raises(ForbiddenException):
+        await service.handle_postback_webhooks(raw_body=body, signature_header="sha256=deadbeef")
+
+
+@pytest.mark.asyncio
+async def test_retried_postback_delivery_is_deduped_via_redis(db_session):
+    service = _make_service(db_session)
+    body = json.dumps(_postback_payload("mid-postback-retry-1")).encode("utf-8")
+    signature = _sign(body)
+
+    first = await service.handle_postback_webhooks(raw_body=body, signature_header=signature)
+    second = await service.handle_postback_webhooks(raw_body=body, signature_header=signature)
+
+    assert len(first) == 1
+    assert len(second) == 0
+
+
 @pytest.mark.asyncio
 async def test_batched_payload_creates_one_event_per_comment(db_session):
     service = _make_service(db_session)

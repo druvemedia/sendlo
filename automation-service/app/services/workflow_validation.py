@@ -1,0 +1,169 @@
+"""Publish-time validation for workflow step configs.
+
+Catches creator mistakes when a workflow is *saved*, not the first time a
+real fan triggers it — mirrors the runtime checks already in
+`SendDMExecutor`/etc. (instagram-service), just surfaced far earlier.
+Deliberately covers config *shape* only (button count/types, required
+fields) — instagram-service's executors remain the runtime source of truth
+and are not being duplicated here beyond what a creator can actually fix
+before publishing.
+
+Deliberately does NOT reject unknown `{{template}}` variables —
+`TemplateRenderer` leaves unrecognized tokens untouched by design (so a
+future Instagram-owned variable like `creator_name` degrades gracefully
+instead of breaking existing templates); enforcing "known variables only"
+here would contradict that already-made decision.
+
+Two numeric limits below are carried over from values confirmed live
+against Meta's docs *for a different, adjacent feature* (Quick Replies'
+20-character title limit) or from general knowledge (Instagram's ~2200
+character comment limit) — neither has been independently re-verified here
+against Button Template / public-reply-specific documentation. Flagged
+inline; treat as a reasonable default, not a guaranteed Meta figure.
+"""
+
+from sendlo_shared.enums import InteractionType, StepType
+
+MAX_BUTTONS = 3
+ALLOWED_BUTTON_TYPES = {"web_url", "postback"}
+# Confirmed live for Quick Replies specifically ("titles up to 20
+# characters"); applied here to Button/Generic Template titles too since
+# neither of those pages documented a different limit — not independently
+# re-verified for this exact case.
+MAX_BUTTON_TITLE_LENGTH = 20
+# Instagram's general ~2200 character comment/caption limit — not
+# specifically re-verified against Public Reply's own documentation.
+MAX_PUBLIC_REPLY_LENGTH = 2200
+
+
+def _error(step_order: int, field: str, message: str) -> dict:
+    return {"step": step_order, "field": field, "message": message}
+
+
+def _validate_buttons(step_order: int, buttons: list) -> list[dict]:
+    errors: list[dict] = []
+
+    if len(buttons) > MAX_BUTTONS:
+        errors.append(_error(step_order, "buttons", f"Maximum {MAX_BUTTONS} buttons allowed"))
+
+    titles = [button.get("title") for button in buttons]
+    if len(titles) != len(set(titles)):
+        errors.append(_error(step_order, "buttons", "Button titles must be unique"))
+
+    postback_payloads = [button.get("payload") for button in buttons if button.get("type") == "postback"]
+    if len(postback_payloads) != len(set(postback_payloads)):
+        errors.append(_error(step_order, "buttons", "Postback payloads must be unique"))
+
+    for button in buttons:
+        button_type = button.get("type")
+        if button_type not in ALLOWED_BUTTON_TYPES:
+            errors.append(_error(step_order, "buttons", f"Unsupported button type: {button_type!r}"))
+            continue
+
+        title = button.get("title") or ""
+        if not title:
+            errors.append(_error(step_order, "buttons", "Every button requires a title"))
+        elif len(title) > MAX_BUTTON_TITLE_LENGTH:
+            errors.append(
+                _error(step_order, "buttons", f"Button title must be at most {MAX_BUTTON_TITLE_LENGTH} characters")
+            )
+
+        if button_type == "web_url" and not (button.get("url") or "").startswith("https://"):
+            errors.append(_error(step_order, "buttons", "web_url buttons require an https:// URL"))
+        if button_type == "postback" and not button.get("payload"):
+            errors.append(_error(step_order, "buttons", "postback buttons require a payload"))
+
+    return errors
+
+
+def _validate_send_dm(step_order: int, config: dict) -> list[dict]:
+    errors: list[dict] = []
+    if not config.get("message_template"):
+        errors.append(_error(step_order, "message_template", "message_template is required"))
+
+    buttons = config.get("buttons")
+    if buttons:
+        errors.extend(_validate_buttons(step_order, buttons))
+
+    return errors
+
+
+def _validate_public_reply(step_order: int, config: dict) -> list[dict]:
+    errors: list[dict] = []
+    template = config.get("message_template")
+    if not template:
+        errors.append(_error(step_order, "message_template", "message_template is required"))
+    elif len(template) > MAX_PUBLIC_REPLY_LENGTH:
+        errors.append(
+            _error(step_order, "message_template", f"Must be at most {MAX_PUBLIC_REPLY_LENGTH} characters")
+        )
+    return errors
+
+
+def _validate_wait_for_message(step_order: int, config: dict) -> list[dict]:
+    errors: list[dict] = []
+
+    interaction_types = config.get("interaction_types")
+    if interaction_types is not None:
+        if not interaction_types:
+            errors.append(_error(step_order, "interaction_types", "interaction_types must not be empty"))
+        else:
+            valid_values = {member.value for member in InteractionType}
+            invalid = [value for value in interaction_types if value not in valid_values]
+            if invalid:
+                errors.append(
+                    _error(step_order, "interaction_types", f"Invalid interaction type(s): {invalid}")
+                )
+
+    timeout_hours = config.get("timeout_hours")
+    if timeout_hours is not None and timeout_hours <= 0:
+        errors.append(_error(step_order, "timeout_hours", "timeout_hours must be greater than 0"))
+
+    return errors
+
+
+# HIDE_COMMENT deliberately has no entry — empty config is valid and there
+# is nothing else to check (see HideCommentExecutor's own tests).
+_VALIDATORS_BY_STEP_TYPE = {
+    StepType.SEND_DM: _validate_send_dm,
+    StepType.PUBLIC_REPLY: _validate_public_reply,
+    StepType.WAIT_FOR_MESSAGE: _validate_wait_for_message,
+}
+
+
+def validate_step_configs(steps: list[dict]) -> list[dict]:
+    """Returns every config error found across all steps (not fail-fast on
+    the first) so a creator sees every problem in one publish attempt."""
+    errors: list[dict] = []
+    for step in steps:
+        validator = _VALIDATORS_BY_STEP_TYPE.get(step["step_type"])
+        if validator is not None:
+            errors.extend(validator(step["step_order"], step.get("config") or {}))
+    return errors
+
+
+def validate_basic_shape(steps: list[dict]) -> list[dict]:
+    """Structural checks that have to hold before per-step-type config
+    validation is even meaningful (a duplicate step_order makes "step 2's
+    config" ambiguous)."""
+    if not steps:
+        return [{"step": None, "field": "steps", "message": "A workflow must have at least one step"}]
+
+    orders = [step["step_order"] for step in steps]
+    if len(orders) != len(set(orders)):
+        return [{"step": None, "field": "steps", "message": "Step orders must be unique within a workflow"}]
+
+    return []
+
+
+def validate_workflow(steps: list[dict]) -> list[dict]:
+    """The full publish-time check: structural shape, then (only if the
+    shape itself is sound) per-step-type config validation. Used both by
+    `WorkflowService.publish_workflow` (raises on any error) and the
+    `/automation/workflow/analyze` endpoint (reports errors without
+    raising, alongside lint warnings).
+    """
+    shape_errors = validate_basic_shape(steps)
+    if shape_errors:
+        return shape_errors
+    return validate_step_configs(steps)

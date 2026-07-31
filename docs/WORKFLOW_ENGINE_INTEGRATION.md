@@ -1,0 +1,586 @@
+# Workflow Engine — Frontend Integration Guide
+
+> **This entire feature was undocumented until this pass.** A full multi-step "workflow builder" engine
+> exists in production across `automation-service` (authoring) and `instagram-service` (execution) —
+> real API routes, real database models, real background workers, all currently live. Nothing in this
+> document is speculative; every endpoint/field/enum below is read directly from the current backend
+> source. If your team has any existing frontend work assuming automations are single-message-only,
+> that assumption is now outdated — read this whole document before touching the automation UI.
+>
+> **This also corrects earlier guidance in this project**: a prior answer in this session said
+> automations have no way to be scoped to a specific Instagram post. That is no longer true — see
+> §3 (`instagram_media_id` / `media_scope`), added alongside this workflow engine.
+
+---
+
+## 1. What this is
+
+An automation can now be more than "comment matches keyword → send one DM." It can run a **published
+workflow**: an ordered sequence of steps — send a DM (optionally with buttons), post a public reply,
+hide the triggering comment, or **pause and wait for the fan to reply or tap a button** before
+continuing. This is what a Manychat/Sendwo-style "flow builder" needs, and it is fully wired end to end,
+including inbound-DM/button-tap webhook handling.
+
+**The legacy single-message path still exists and is unaffected.** An automation with no workflow
+attached behaves exactly as documented in the existing handbook — `message_template`/`link` fire a
+single DM as before. Workflows are strictly additive.
+
+## 2. Architecture
+
+```mermaid
+flowchart LR
+    subgraph automation-service["automation-service (definition / authoring)"]
+        A[Automation] -->|workflow_id, workflow_version| W[Workflow v1, v2, ...]
+        W --> WS[WorkflowStep rows]
+    end
+
+    W -->|WorkflowPublishedEvent, RabbitMQ| WDC[workflow_definition_consumer]
+
+    subgraph instagram-service["instagram-service (execution)"]
+        WDC --> WV[WorkflowVersion replica]
+        AMC[automation_matched_consumer] -->|reads| WV
+        AMC --> WE[WorkflowExecution + WorkflowExecutionStep rows]
+        WEng[workflow_worker: WorkflowEngine.advance] --> WE
+        WEng -->|SEND_DM / PUBLIC_REPLY / HIDE_COMMENT| Meta[Instagram Graph API]
+        WIC[workflow_interaction_consumer] -->|resumes WAIT_FOR_MESSAGE| WE
+    end
+
+    Meta -->|inbound DM / button tap webhook| WH[webhook-service] -->|InstagramMessageReceivedEvent /\nInstagramPostbackReceivedEvent| WIC
+```
+
+- **automation-service owns *intent*** — what a workflow *should* do. Publishing creates an immutable,
+  versioned `Workflow` + `WorkflowStep` rows and fires `WorkflowPublishedEvent`.
+- **instagram-service owns *execution*** — it never queries automation-service synchronously. It
+  materializes published versions into its own `workflow_versions` table (via
+  `workflow_definition_consumer`), then executes them (`workflow_worker`, one step per poll pass) when a
+  comment match arrives with a `workflow_id` attached.
+- **Editing a workflow never breaks an in-flight execution** — every edit creates a **new version**
+  (never mutates an existing one); an execution that started on v1 keeps running against its own
+  immutable snapshot even after the creator publishes v2.
+- **A workflow can pause.** `WAIT_FOR_MESSAGE` doesn't send anything — it waits for a real inbound DM or
+  button tap from that specific fan (or times out) before the workflow continues.
+
+## 3. `Automation` model additions — media scoping
+
+Two new fields on `Automation`/`AutomationCreateRequest`/`AutomationUpdateRequest`/`AutomationResponse`:
+
+```ts
+type MediaScope = "ALL_MEDIA" | "SPECIFIC_MEDIA";
+
+interface Automation {
+  // ...all previously-documented fields, unchanged...
+  instagram_media_id: string | null;   // CreatorMedia.platform_media_id — the SAME value you already
+                                         // have from GET /accounts/{id}/media, not a new lookup
+  media_scope: MediaScope;              // server-derived, see below — never send this field yourself
+}
+```
+
+**`media_scope` is never a request field — it's derived automatically** from whether
+`instagram_media_id` was provided:
+- Create/update **with** `instagram_media_id` → automation becomes `SPECIFIC_MEDIA`, watching comments
+  only on that one post.
+- Create/update **without** it (or explicitly `null` on update) → `ALL_MEDIA`, watching comments on
+  every post on the account (today's original, only-ever behavior).
+
+```ts
+// POST /automation — creating a post-specific automation
+{
+  instagram_account_id: "…",
+  keyword: "link",
+  message_template: "Here you go! {{link}}",
+  instagram_media_id: "17912345678901234",   // from CreatorMedia.platform_media_id
+  // media_scope is NOT sent — the backend sets it to SPECIFIC_MEDIA because instagram_media_id is present
+}
+```
+
+**This directly answers "why does tapping a media item go to Instagram instead of automation
+creation."** The correct UX is now: tapping a media card's dedicated **"Create Automation"** action (not
+its `permalink` link, which should stay a separate "View on Instagram" affordance) should navigate to
+the automation-create form **pre-filled with `instagram_media_id` set from that card**, so the resulting
+rule is genuinely scoped to that post. `GET /automation/media-status` (below) is the bulk endpoint for
+showing "this post already has a rule" badges across a whole media grid.
+
+### `GET /automation/media-status`
+
+| | |
+|---|---|
+| **Purpose** | Bulk lookup: which of a set of media IDs already have a `SPECIFIC_MEDIA` automation attached |
+| **Auth + capability** | Required |
+| **Params (query)** | `instagram_media_id` — repeatable, e.g. `?instagram_media_id=A&instagram_media_id=B` |
+
+**Success (200)**: `Record<string, Automation>` — a map keyed by `instagram_media_id`, containing only
+the ids that actually have one. Call this **once per media gallery page** (all visible ids in one call),
+not once per card — it exists specifically to avoid an N+1 pattern.
+
+### `GET /automation?instagram_media_id=...`
+
+`GET /automation` (list) now also accepts an optional `instagram_media_id` query filter — pass it to
+show only the automation(s) scoped to one specific post (e.g. an "automations for this post" panel on a
+media detail screen).
+
+---
+
+## 4. Workflow authoring API (automation-service)
+
+All under the existing `/automation` prefix, same capability gate as the 5 CRUD endpoints
+(`/automation/*` requires email/phone verified, credential, Instagram connected).
+
+### `POST /automation/{automation_id}/workflow`
+
+| | |
+|---|---|
+| **Purpose** | Publish a new workflow version for an automation — creates it, activates it, archives the prior version if any |
+| **Auth + capability** | Required |
+| **Params (path)** | `automation_id: string (UUID)` |
+| **Body** | `{ steps: WorkflowStepInput[] }` — at least 1 step |
+
+```ts
+interface WorkflowStepInput {
+  step_order: number;             // ≥0, must be unique within this publish call
+  step_type: "SEND_DM" | "PUBLIC_REPLY" | "HIDE_COMMENT" | "WAIT_FOR_MESSAGE";
+  is_active?: boolean;            // default true — false preserves the step's config but skips it at runtime
+  config: Record<string, unknown>; // shape depends on step_type — see §5
+  condition?: Record<string, unknown> | null; // reserved, not currently interpreted by the engine — see §9
+}
+```
+
+**Success (201)**:
+```ts
+interface Workflow {
+  id: string;
+  automation_id: string;
+  version: number;                // 1, 2, 3, ... — increments every publish
+  status: "ACTIVE" | "ARCHIVED";  // always "ACTIVE" on the response you just published
+  created_at: string;
+  steps: WorkflowStepResponse[];
+}
+interface WorkflowStepResponse {
+  id: string;
+  step_order: number;
+  step_type: string;
+  is_active: boolean;
+  config: Record<string, unknown>;
+  condition: Record<string, unknown> | null;
+}
+```
+
+**Errors**: `404` automation not found/not owned; `422 "Workflow validation failed"` with `errors[]`
+containing one entry per problem across every step (not fail-fast) — see §6 for exactly what's checked.
+`409`/rate-limit: none specific to this endpoint beyond the standard capability `403`s.
+
+**Frontend rule**: always call `POST /automation/workflow/analyze` (§7) with the same step list
+**before** this endpoint, so validation errors surface in the builder UI pre-publish, not as a raw
+422 on save. This endpoint re-runs the identical validation regardless — analyze is a preview, not a
+substitute for server-side enforcement.
+
+**Cache strategy**: invalidate the automation's `GET /automation/{id}/workflow` query and (if you show
+`workflow_id`/`workflow_version` on the automation card) `qk.automation(id)`.
+
+### `GET /automation/{automation_id}/workflow`
+
+| | |
+|---|---|
+| **Purpose** | Fetch the currently ACTIVE workflow version + its steps |
+| **Auth + capability** | Required |
+
+**Success (200)**: `Workflow` (same shape as publish). **Errors**: `404` — either the automation itself
+isn't found/owned, **or** it has no published workflow yet (`WorkflowNotFound`, message: `"This
+automation has no published workflow"`) — **both are plain 404s with no distinguishing code**; treat
+any 404 here as "show the empty workflow-builder state; the automation still works via its legacy
+`message_template` until a workflow is published."
+
+---
+
+## 5. Step types and their `config` shapes
+
+`config` is stored as freeform JSONB, but each `step_type` has a real, enforced shape — send exactly
+this, no more, no less.
+
+### `SEND_DM`
+
+```ts
+interface SendDmStepConfig {
+  message_template: string;        // required — supports {{username}} {{keyword}} {{comment}} {{link}}
+  link?: string;                    // optional — fills {{link}}; NOT the button URL, see buttons below
+  buttons?: WorkflowButton[];        // optional, max 3
+}
+interface WorkflowButton {
+  type: "web_url" | "postback";
+  title: string;                     // required, ≤20 chars, must be unique among this step's buttons
+  url?: string;                      // required for type "web_url" — MUST start with "https://"
+  payload?: string;                  // required for type "postback" — must be unique among this step's buttons; this exact string comes back in the InstagramPostbackReceivedEvent when tapped
+}
+```
+Sends a DM. If this step runs **before** any real reply has ever come from the fan on this execution,
+it uses Meta's Private Reply transport (valid up to 7 days after the triggering comment); once a real
+conversation has opened (i.e. this workflow already resumed once from a `WAIT_FOR_MESSAGE`), it
+automatically switches to the regular Send API instead — **entirely backend-decided, nothing for the
+frontend to configure.**
+
+### `PUBLIC_REPLY`
+
+```ts
+interface PublicReplyStepConfig {
+  message_template: string;   // required, ≤2200 chars — same placeholder tokens as SEND_DM
+}
+```
+Posts a public reply visible under the original post (distinct from a DM). No buttons (Meta doesn't
+support interactive buttons on public comment replies).
+
+### `HIDE_COMMENT`
+
+```ts
+interface HideCommentStepConfig {}
+```
+No configuration at all — hides the triggering comment. The config object may be sent empty (`{}`).
+
+### `WAIT_FOR_MESSAGE`
+
+```ts
+interface WaitForMessageStepConfig {
+  interaction_types?: ("MESSAGE" | "POSTBACK")[];  // default ["MESSAGE"] if omitted — which inbound signal(s) resume this step
+  timeout_hours?: number;                            // default 24, must be > 0 if provided
+}
+```
+Pauses the workflow. Resumes the moment a matching inbound DM (`MESSAGE`) or button tap (`POSTBACK`,
+matched against a `payload` from a prior `SEND_DM` step's button) arrives from that same fan, or fails
+the step once `timeout_hours` elapses with nothing received.
+
+**Only one `WAIT_FOR_MESSAGE` execution is allowed at a time per (Instagram account, recipient)** — if
+the same fan re-triggers a workflow that would reach another wait while already waiting on one, the
+second execution is silently **skipped** (not failed, not queued) server-side. There is nothing for the
+frontend to configure about this; it's automatic conflict prevention.
+
+## 6. Validation rules enforced at publish time (`POST .../workflow` and `POST /workflow/analyze`)
+
+| Rule | Applies to | Error |
+|---|---|---|
+| At least 1 step | whole workflow | `"A workflow must have at least one step"` |
+| Unique `step_order` values | whole workflow | `"Step orders must be unique within a workflow"` |
+| `message_template` required | `SEND_DM`, `PUBLIC_REPLY` | `"message_template is required"` |
+| `message_template` ≤ 2200 chars | `PUBLIC_REPLY` only | `"Must be at most 2200 characters"` |
+| ≤ 3 buttons | `SEND_DM` | `"Maximum 3 buttons allowed"` |
+| Button titles unique within the step | `SEND_DM` | `"Button titles must be unique"` |
+| Postback payloads unique within the step | `SEND_DM` | `"Postback payloads must be unique"` |
+| Button `type` must be `web_url`/`postback` | `SEND_DM` | `"Unsupported button type: ..."` |
+| Button `title` required, ≤20 chars | `SEND_DM` | `"Every button requires a title"` / `"...at most 20 characters"` |
+| `web_url` button needs an `https://` URL | `SEND_DM` | `"web_url buttons require an https:// URL"` |
+| `postback` button needs a `payload` | `SEND_DM` | `"postback buttons require a payload"` |
+| `interaction_types` non-empty if provided, values must be valid | `WAIT_FOR_MESSAGE` | `"interaction_types must not be empty"` / `"Invalid interaction type(s): ..."` |
+| `timeout_hours` > 0 if provided | `WAIT_FOR_MESSAGE` | `"timeout_hours must be greater than 0"` |
+
+Every `errors[]` entry has the shape `{ step: number | null, field: string, message: string }` — map
+`step` back to the step's `step_order` in your builder UI to highlight exactly which step card has the
+problem.
+
+### Non-blocking lint warnings (`POST /workflow/analyze` only — never blocks publish)
+
+| Pattern | Warning |
+|---|---|
+| Workflow's last active step is `WAIT_FOR_MESSAGE` | "Workflow ends on WAIT_FOR_MESSAGE — if it resumes (or times out), nothing further happens." |
+| Two consecutive `SEND_DM` steps | "Two consecutive SEND_DM steps — consider merging them into one message." |
+| `PUBLIC_REPLY` after a `SEND_DM` | "PUBLIC_REPLY runs after a SEND_DM step — the public reply will post after the DM has already been sent." |
+| `WAIT_FOR_MESSAGE` with `timeout_hours > 72` | "WAIT_FOR_MESSAGE timeout is {N}h — fans may lose context by the time it resumes." |
+| `HIDE_COMMENT` after a `WAIT_FOR_MESSAGE` | "HIDE_COMMENT runs after WAIT_FOR_MESSAGE — the comment stays visible for as long as the wait takes." |
+
+Show these as dismissible warning badges in the builder, distinct visually from the hard `errors[]` —
+a workflow with only warnings is still publishable.
+
+## 7. Builder-support endpoints (automation-service — no persistence, pure reads/computation)
+
+### `GET /automation/builder/options`
+
+Call once when the builder screen mounts; cache aggressively (this is static metadata, not per-user
+data).
+
+```ts
+interface BuilderOptions {
+  step_types: string[];              // ["SEND_DM","PUBLIC_REPLY","HIDE_COMMENT","WAIT_FOR_MESSAGE"]
+  match_types: string[];             // ["EXACT","CONTAINS","STARTS_WITH","ENDS_WITH","REGEX"] — same as automation match types
+  button_types: string[];            // ["postback","web_url"]
+  interaction_types: string[];       // ["MESSAGE","POSTBACK"]
+  supported_variables: string[];     // ["comment","keyword","link","username"] — the {{token}} allowlist
+  limits: {
+    max_buttons: number;             // 3
+    max_button_title_length: number; // 20
+    max_public_reply_length: number; // 2200
+  };
+}
+```
+**Never hardcode these values client-side** — read them from this endpoint so a future backend limit
+change doesn't require a frontend redeploy to match.
+
+### `POST /automation/workflow/analyze`
+
+| | |
+|---|---|
+| **Purpose** | Validate + lint a draft workflow **without publishing it** — the builder's live "preview" check |
+| **Body** | `{ steps: WorkflowStepInput[] }` — same shape as publish, can be empty/incomplete while the creator is still editing |
+
+**Success (200)** — always 200, never errors on an invalid draft (that's the point):
+```ts
+interface WorkflowAnalyzeResult {
+  valid: boolean;
+  errors: Array<{ step: number | null; field: string; message: string }>;
+  warnings: Array<{ step: number | null; message: string }>;
+  estimated_execution: {
+    step_count: number;       // active step count
+    contains_wait: boolean;   // true if any active step is WAIT_FOR_MESSAGE
+  };
+}
+```
+Debounce calls to this while the creator edits (e.g. 300–500ms after the last change) rather than
+calling on every keystroke.
+
+### `POST /automation/test`
+
+| | |
+|---|---|
+| **Purpose** | Dry-run simulate a synthetic comment against the creator's real automations/workflows — no Redis cooldown/trigger-counter writes, no real Meta call, nothing sent |
+| **Body** | `{ instagram_account_id: string, comment_text: string, commenter_username?: string, media_id?: string }` |
+
+**Success (200)**:
+```ts
+interface AutomationTestResult {
+  matched: boolean;
+  automation_id: string | null;
+  workflow_id: string | null;
+  workflow_version?: number;
+  note?: string;              // e.g. "This automation has no published workflow yet — nothing would run."
+  steps: Array<{
+    step_order: number;
+    step_type: string;
+    rendered_message?: string;         // SEND_DM / PUBLIC_REPLY — placeholders already substituted
+    buttons?: WorkflowButton[];        // SEND_DM only, if configured
+    note?: string;                     // WAIT_FOR_MESSAGE / HIDE_COMMENT — human-readable description
+    timeout_hours?: number;            // WAIT_FOR_MESSAGE only
+    interaction_types?: string[];      // WAIT_FOR_MESSAGE only
+  }>;
+}
+```
+This is the **only** way a creator can preview what a workflow will actually say before it goes live —
+build a prominent "Test this automation" panel using it, showing each step in sequence with its
+rendered message, exactly like a chat preview.
+
+---
+
+## 8. TypeScript — full addition set
+
+```ts
+// types/workflow.ts
+export type StepType = "SEND_DM" | "PUBLIC_REPLY" | "HIDE_COMMENT" | "WAIT_FOR_MESSAGE";
+export type InteractionType = "MESSAGE" | "POSTBACK";
+export type WorkflowStatus = "ACTIVE" | "ARCHIVED";
+
+export interface WorkflowButton {
+  type: "web_url" | "postback";
+  title: string;
+  url?: string;
+  payload?: string;
+}
+export interface SendDmStepConfig { message_template: string; link?: string; buttons?: WorkflowButton[]; }
+export interface PublicReplyStepConfig { message_template: string; }
+export interface HideCommentStepConfig {}
+export interface WaitForMessageStepConfig { interaction_types?: InteractionType[]; timeout_hours?: number; }
+export type StepConfig = SendDmStepConfig | PublicReplyStepConfig | HideCommentStepConfig | WaitForMessageStepConfig;
+
+export interface WorkflowStepInput {
+  step_order: number;
+  step_type: StepType;
+  is_active?: boolean;
+  config: StepConfig;
+  condition?: Record<string, unknown> | null;
+}
+export interface WorkflowStepResponse {
+  id: string; step_order: number; step_type: StepType; is_active: boolean;
+  config: StepConfig; condition: Record<string, unknown> | null;
+}
+export interface Workflow {
+  id: string; automation_id: string; version: number; status: WorkflowStatus;
+  created_at: string; steps: WorkflowStepResponse[];
+}
+export interface WorkflowPublishInput { steps: WorkflowStepInput[]; }
+
+export interface BuilderOptions {
+  step_types: StepType[]; match_types: string[]; button_types: string[]; interaction_types: InteractionType[];
+  supported_variables: string[];
+  limits: { max_buttons: number; max_button_title_length: number; max_public_reply_length: number };
+}
+export interface WorkflowAnalyzeError { step: number | null; field: string; message: string; }
+export interface WorkflowAnalyzeWarning { step: number | null; message: string; }
+export interface WorkflowAnalyzeResult {
+  valid: boolean; errors: WorkflowAnalyzeError[]; warnings: WorkflowAnalyzeWarning[];
+  estimated_execution: { step_count: number; contains_wait: boolean };
+}
+export interface AutomationTestInput {
+  instagram_account_id: string; comment_text: string; commenter_username?: string; media_id?: string;
+}
+export interface AutomationTestStepResult {
+  step_order: number; step_type: StepType;
+  rendered_message?: string; buttons?: WorkflowButton[]; note?: string;
+  timeout_hours?: number; interaction_types?: InteractionType[];
+}
+export interface AutomationTestResult {
+  matched: boolean; automation_id: string | null; workflow_id: string | null; workflow_version?: number;
+  note?: string; steps: AutomationTestStepResult[];
+}
+```
+
+```ts
+// Additions to the existing Automation / AutomationCreateInput / AutomationUpdateInput (types/automation.ts)
+export type MediaScope = "ALL_MEDIA" | "SPECIFIC_MEDIA";
+
+// Automation gains:
+//   instagram_media_id: string | null;
+//   media_scope: MediaScope;   // read-only, server-derived — never in a request body
+
+// AutomationCreateInput / AutomationUpdateInput gain:
+//   instagram_media_id?: string | null;  // presence => SPECIFIC_MEDIA; omit/null => ALL_MEDIA
+```
+
+## 9. React Query hooks
+
+```ts
+const qkWorkflow = {
+  builderOptions: ["automation", "builder-options"] as const,
+  workflow: (automationId: string) => ["automation", "workflow", automationId] as const,
+  mediaStatus: (mediaIds: string[]) => ["automation", "media-status", ...mediaIds.sort()] as const,
+};
+
+function useBuilderOptions() {
+  return useQuery({ queryKey: qkWorkflow.builderOptions, queryFn: automation.getBuilderOptions, staleTime: Infinity });
+}
+
+function useWorkflow(automationId: string) {
+  return useQuery({
+    queryKey: qkWorkflow.workflow(automationId),
+    queryFn: () => automation.getWorkflow(automationId),
+    retry: (count, err) => (err as ApiError).status !== 404 && count < 1, // 404 = "no workflow yet", not an error
+  });
+}
+
+function usePublishWorkflow(automationId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: WorkflowPublishInput) => automation.publishWorkflow(automationId, input),
+    retry: false,
+    onSuccess: (workflow) => {
+      qc.setQueryData(qkWorkflow.workflow(automationId), workflow);
+      qc.invalidateQueries({ queryKey: qk.automation(automationId) });
+    },
+  });
+}
+
+// Debounce the caller of this by 300-500ms in the builder UI — see §7.
+function useAnalyzeWorkflow() {
+  return useMutation({ mutationFn: automation.analyzeWorkflow, retry: false });
+}
+
+function useTestAutomation() {
+  return useMutation({ mutationFn: automation.testAutomation, retry: false });
+}
+
+function useMediaAutomationStatus(mediaIds: string[]) {
+  return useQuery({
+    queryKey: qkWorkflow.mediaStatus(mediaIds),
+    queryFn: () => automation.getMediaStatus(mediaIds),
+    enabled: mediaIds.length > 0,
+    staleTime: 30_000,
+  });
+}
+```
+
+```ts
+// api/automation.ts additions
+export const automation = {
+  // ...existing CRUD + message-template functions...
+
+  getBuilderOptions: () => apiRequest<BuilderOptions>(BASE, "/automation/builder/options"),
+
+  analyzeWorkflow: (input: WorkflowPublishInput) =>
+    apiRequest<WorkflowAnalyzeResult>(BASE, "/automation/workflow/analyze", { method: "POST", body: input }),
+
+  testAutomation: (input: AutomationTestInput) =>
+    apiRequest<AutomationTestResult>(BASE, "/automation/test", { method: "POST", body: input }),
+
+  publishWorkflow: (automationId: string, input: WorkflowPublishInput) =>
+    apiRequest<Workflow>(BASE, `/automation/${automationId}/workflow`, { method: "POST", body: input }),
+
+  getWorkflow: (automationId: string) =>
+    apiRequest<Workflow>(BASE, `/automation/${automationId}/workflow`),
+
+  getMediaStatus: (mediaIds: string[]) => {
+    const params = mediaIds.map((id) => `instagram_media_id=${encodeURIComponent(id)}`).join("&");
+    return apiRequest<Record<string, Automation>>(BASE, `/automation/media-status?${params}`);
+  },
+
+  // list() should now optionally accept a filter:
+  listByMedia: (instagramMediaId: string) =>
+    apiRequest<Automation[]>(BASE, `/automation?instagram_media_id=${encodeURIComponent(instagramMediaId)}`),
+};
+```
+
+## 10. Screen / UX recommendations
+
+### Workflow Builder screen (new)
+- A vertical step list (drag-to-reorder sets `step_order`), each step a card showing its type icon +
+  summary (e.g. "Send DM: 'Here you go! …'").
+- "+ Add Step" opens a type picker sourced from `useBuilderOptions().step_types` — never hardcode the
+  four types.
+- Each step type gets its own config sub-form matching §5's shape exactly:
+  - `SEND_DM` / `PUBLIC_REPLY`: message textarea with the `{{token}}` placeholder helper
+    (`supported_variables` from builder options) + live preview.
+  - `SEND_DM` additionally: an optional button list editor (max 3, per §6's rules — validate client-side
+    before calling analyze/publish for instant feedback).
+  - `HIDE_COMMENT`: no config UI at all — just the step card.
+  - `WAIT_FOR_MESSAGE`: interaction-type checkboxes (Message / Button tap) + a timeout-hours number
+    input (default 24).
+- Run `useAnalyzeWorkflow()` debounced on every edit; render `errors[]` inline per step (matched by
+  `step_order`) and `warnings[]` as dismissible badges.
+- "Publish" button calls `usePublishWorkflow()` — disable while `errors.length > 0` from the last
+  analyze call, confirm with a dialog if replacing an existing ACTIVE version ("this creates a new
+  version; in-progress conversations keep running on the old one").
+- A "Test" panel/button opens a modal taking a sample comment (+ optional username/media), calls
+  `useTestAutomation()`, and renders the returned `steps[]` as a simple top-to-bottom chat/action
+  preview.
+
+### Media gallery — "Create Automation" per post
+- Each `CreatorMedia` card gets a **dedicated "Create Automation" action**, separate from any "View on
+  Instagram" link (`permalink`) — **this is the fix for the earlier bug report** where tapping media
+  incorrectly opened Instagram instead of automation creation.
+- Fetch `useMediaAutomationStatus(visibleMediaIds)` once per gallery page/viewport and show an
+  "Automation attached" badge on cards with an entry in the returned map.
+- Tapping "Create Automation" navigates to the create form with `instagram_media_id` pre-filled from
+  that card — the resulting automation is `SPECIFIC_MEDIA` automatically, no extra field for the user to
+  set.
+
+### Automation list / detail
+- Show whether an automation is `ALL_MEDIA` or `SPECIFIC_MEDIA` (and if the latter, which post — you may
+  need to resolve `instagram_media_id` back to a `CreatorMedia` via `GET /media/{id}` if you don't
+  already have it cached from the gallery).
+- Show whether it has a published workflow (`GET /automation/{id}/workflow` — 404 means "legacy
+  single-message only") vs. still running on `message_template`/`link` alone.
+
+## 11. What is genuinely NOT implemented (don't build against these)
+
+- **No creator-facing execution history/log.** `instagram.workflow_executions`/`workflow_execution_steps`
+  are real, fully tracked tables, but **no API route exposes them** — a creator cannot see "did my
+  workflow run for this comment, which step is it on, did it fail" from the frontend today. The only
+  preview mechanism is the dry-run `POST /automation/test`, which never touches real execution state.
+  If product wants a "delivery log" / "execution history" screen, that requires a new backend endpoint
+  first — this is the same class of gap as the pre-existing `MessageDelivery` table having no read API
+  (see the main handbook's Chapter 18).
+- **No time-based (non-message) wait step.** Only `WAIT_FOR_MESSAGE` (an external-event pause) exists;
+  there's no "wait 2 hours then continue" step type.
+- **No branching/conditional steps.** `WorkflowStepInput.condition` exists as a field but is **not
+  currently read or interpreted by the engine anywhere** (confirmed — no code path evaluates it). Do
+  not build a conditional-branching UI implying it works; treat `condition` as reserved/unused.
+- **No retry policy on step failure.** A failed step fails the whole execution immediately — there is no
+  automatic retry (explicitly noted as future work in the engine's own source).
+- **No template-library integration.** The separate Message Template library (see
+  `INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md`) still cannot be selected from a `SEND_DM`/`PUBLIC_REPLY`
+  step's `message_template` field — you type/paste text directly into the step config, same as the
+  legacy automation form.
+- **Instagram-owned template variables** (`creator_name`, `media_caption`, etc.) are not resolvable in
+  workflow step messages yet — only `username`/`keyword`/`comment`/`link` work, same restriction as the
+  legacy path.

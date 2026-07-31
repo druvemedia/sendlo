@@ -19,7 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.automation import Automation
-from app.models.enums import MatchType, TriggerType
+from app.models.enums import MatchType, MediaScope, TriggerType
 
 
 class AutomationRepository:
@@ -39,6 +39,8 @@ class AutomationRepository:
         link: str | None = None,
         match_type: MatchType = MatchType.CONTAINS,
         trigger_type: TriggerType = TriggerType.COMMENT,
+        instagram_media_id: str | None = None,
+        media_scope: MediaScope = MediaScope.ALL_MEDIA,
         priority: int = 0,
         cooldown_seconds: int = 0,
         max_triggers_per_user: int | None = None,
@@ -53,6 +55,8 @@ class AutomationRepository:
             link=link,
             match_type=match_type,
             trigger_type=trigger_type,
+            instagram_media_id=instagram_media_id,
+            media_scope=media_scope,
             priority=priority,
             cooldown_seconds=cooldown_seconds,
             max_triggers_per_user=max_triggers_per_user,
@@ -70,24 +74,51 @@ class AutomationRepository:
             stmt = stmt.where(Automation.deleted_at.is_(None))
         return await self._session.scalar(stmt)
 
-    async def list_for_user(self, user_id: uuid.UUID) -> list[Automation]:
-        stmt = (
-            select(Automation)
-            .where(Automation.user_id == user_id, Automation.deleted_at.is_(None))
-            .order_by(Automation.priority.desc(), Automation.created_at)
-        )
+    async def list_for_user(
+        self, user_id: uuid.UUID, *, instagram_media_id: str | None = None
+    ) -> list[Automation]:
+        stmt = select(Automation).where(Automation.user_id == user_id, Automation.deleted_at.is_(None))
+        if instagram_media_id is not None:
+            stmt = stmt.where(Automation.instagram_media_id == instagram_media_id)
+        stmt = stmt.order_by(Automation.priority.desc(), Automation.created_at)
         return list(await self._session.scalars(stmt))
 
-    async def list_enabled_for_account(self, instagram_account_id: uuid.UUID) -> list[Automation]:
-        """Used by `AutomationMatcher`: this account's active rules, priority-ordered."""
+    async def list_enabled_for_account(
+        self, instagram_account_id: uuid.UUID, *, media_id: str
+    ) -> list[Automation]:
+        """Used by `AutomationMatcher`: this account's active rules that apply
+        to this comment's media (ALL_MEDIA rows, plus any SPECIFIC_MEDIA row
+        scoped to exactly this `media_id`), priority-ordered.
+        """
         stmt = (
             select(Automation)
             .where(
                 Automation.instagram_account_id == instagram_account_id,
                 Automation.enabled.is_(True),
                 Automation.deleted_at.is_(None),
+                (Automation.media_scope == MediaScope.ALL_MEDIA)
+                | (
+                    (Automation.media_scope == MediaScope.SPECIFIC_MEDIA)
+                    & (Automation.instagram_media_id == media_id)
+                ),
             )
             .order_by(Automation.priority.desc())
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def list_for_user_by_media_ids(
+        self, user_id: uuid.UUID, *, instagram_media_ids: list[str]
+    ) -> list[Automation]:
+        """Bulk lookup backing `GET /automation/media-status` — one query for
+        a whole gallery page instead of one round trip per media card.
+        """
+        if not instagram_media_ids:
+            return []
+        stmt = select(Automation).where(
+            Automation.user_id == user_id,
+            Automation.deleted_at.is_(None),
+            Automation.media_scope == MediaScope.SPECIFIC_MEDIA,
+            Automation.instagram_media_id.in_(instagram_media_ids),
         )
         return list(await self._session.scalars(stmt))
 

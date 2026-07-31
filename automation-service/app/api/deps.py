@@ -10,14 +10,19 @@ from app.core.rabbitmq import event_publisher
 from app.core.redis import redis_client
 from app.db.session import get_db
 from app.repositories.automation_repository import AutomationRepository
+from app.repositories.message_template_repository import MessageTemplateRepository
+from app.repositories.workflow_repository import WorkflowRepository
 from app.services.action_executor import ActionExecutor
 from app.services.automation_service import AutomationService
 from app.services.cooldown_manager import CooldownManager
 from app.services.matcher import AutomationMatcher
-from app.services.template_renderer import TemplateRenderer
+from app.services.message_template_service import MessageTemplateService
 from app.services.trigger_counter import TriggerCounter
+from app.services.workflow_service import WorkflowService
+from app.services.workflow_test_service import WorkflowTestService
 from sendlo_shared.capabilities import build_capability_dependency
 from sendlo_shared.security import build_current_user_id_dependency
+from sendlo_shared.templates import TemplateRenderer
 
 settings = get_settings()
 
@@ -31,6 +36,27 @@ def get_automation_service(db: AsyncSession = Depends(get_db)) -> AutomationServ
         cooldown_manager=CooldownManager(redis_client),
         trigger_counter=TriggerCounter(redis_client),
         action_executor=ActionExecutor(event_publisher),
+    )
+
+
+def get_message_template_service(db: AsyncSession = Depends(get_db)) -> MessageTemplateService:
+    return MessageTemplateService(template_repo=MessageTemplateRepository(db))
+
+
+def get_workflow_service(db: AsyncSession = Depends(get_db)) -> WorkflowService:
+    return WorkflowService(
+        workflow_repo=WorkflowRepository(db),
+        automation_repo=AutomationRepository(db),
+        event_publisher=event_publisher,
+    )
+
+
+def get_workflow_test_service(db: AsyncSession = Depends(get_db)) -> WorkflowTestService:
+    repo = AutomationRepository(db)
+    return WorkflowTestService(
+        matcher=AutomationMatcher(repo),
+        workflow_repo=WorkflowRepository(db),
+        renderer=TemplateRenderer(),
     )
 
 

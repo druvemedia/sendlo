@@ -33,6 +33,25 @@ def _redact_params(params: dict | None) -> dict | None:
     return {key: (_REDACTED if key == "access_token" else value) for key, value in params.items()}
 
 
+def _build_message_body(message: str, buttons: list[dict] | None) -> dict:
+    """Plain `{"text": ...}`, or a Button Template attachment when `buttons`
+    is given — confirmed live to work on both `send_dm` (Private Reply) and
+    `send_message` (Send API), same shape either way. `buttons` items are
+    passed through verbatim (each already shaped like Meta's own
+    `{"type": "web_url"|"postback", "title": ..., "url"|"payload": ...}`) —
+    validating/limiting them (max 3, allowed types) is `SendDMExecutor`'s
+    job, not this thin API-shape wrapper's.
+    """
+    if not buttons:
+        return {"text": message}
+    return {
+        "attachment": {
+            "type": "template",
+            "payload": {"template_type": "button", "text": message, "buttons": buttons},
+        }
+    }
+
+
 class InstagramGraphClient:
     """Thin wrapper over Meta's Graph API for connecting and messaging Instagram accounts."""
 
@@ -349,13 +368,26 @@ class InstagramGraphClient:
     # ------------------------------------------------------------------
     # Account details
     # ------------------------------------------------------------------
+    # One field list, one Graph round trip, for every caller that needs
+    # account details — OAuth connect (`oauth_service.handle_callback`),
+    # the manual refresh endpoint, and `profile_refresh_worker`'s periodic
+    # sweep. Verified against Meta's Instagram User field reference
+    # (developers.facebook.com/docs/instagram-platform/instagram-graph-api/
+    # reference/ig-user) as available under Instagram Login; `account_type`
+    # confirmed separately via a live call against a real connected account.
+    _ACCOUNT_DETAIL_FIELDS = (
+        "user_id,username,account_type,name,profile_picture_url,"
+        "followers_count,media_count,biography,website"
+    )
+
     async def get_instagram_account_details(self, *, access_token: str) -> dict:
-        """Username, account type, and the account's own scoped id — using
-        the account's own token directly (`/me`), never a Page's.
+        """Username, account type, profile fields, and the account's own
+        scoped id — using the account's own token directly (`/me`), never
+        a Page's.
         """
         return await self._get(
             "/me",
-            params={"fields": "user_id,username,account_type", "access_token": access_token},
+            params={"fields": self._ACCOUNT_DETAIL_FIELDS, "access_token": access_token},
         )
 
     # ------------------------------------------------------------------
@@ -385,7 +417,13 @@ class InstagramGraphClient:
     # Messaging — Private Reply
     # ------------------------------------------------------------------
     async def send_dm(
-        self, *, instagram_user_id: str, comment_id: str, message: str, access_token: str
+        self,
+        *,
+        instagram_user_id: str,
+        comment_id: str,
+        message: str,
+        access_token: str,
+        buttons: list[dict] | None = None,
     ) -> str | None:
         """Send a Private Reply to the comment that triggered this automation.
 
@@ -404,6 +442,12 @@ class InstagramGraphClient:
         to match Meta's Private Reply examples exactly, which always show
         the account's own id in the path.
 
+        `buttons`, if given, sends a Button Template instead of plain text —
+        confirmed live (not just from docs, which claim this endpoint is
+        text-only): a real Button Template sent via this exact endpoint
+        rendered correctly, and a real button tap delivered a real
+        `messaging_postbacks` webhook.
+
         Returns Meta's `message_id` for the sent message, or `None` if the
         response didn't include one (defensive — every successful response
         is documented to include it, but this shouldn't raise over a missing
@@ -412,6 +456,119 @@ class InstagramGraphClient:
         data = await self._post_json(
             f"/{instagram_user_id}/messages",
             params={"access_token": access_token},
-            json_body={"recipient": {"comment_id": comment_id}, "message": {"text": message}},
+            json_body={
+                "recipient": {"comment_id": comment_id},
+                "message": _build_message_body(message, buttons),
+            },
         )
         return data.get("message_id")
+
+    # ------------------------------------------------------------------
+    # Messaging — Send API (an open conversation only)
+    # ------------------------------------------------------------------
+    async def send_message(
+        self,
+        *,
+        instagram_user_id: str,
+        recipient_id: str,
+        message: str,
+        access_token: str,
+        buttons: list[dict] | None = None,
+    ) -> str | None:
+        """Send a regular message (`recipient: {"id": <IGSID>}`) within an
+        already-open 24-hour customer-service window — see `send_dm`'s
+        docstring for why that's a *different* call from Private Reply, not
+        an interchangeable one. Confirmed live: Meta rejects a second
+        Private Reply against the same comment_id once one has already been
+        sent, so any SEND_DM after a real conversation has opened
+        (`WorkflowExecution.conversation_open`) must go through this method
+        instead — see `SendDMExecutor`.
+
+        Same endpoint as `send_dm` (`/{instagram_user_id}/messages`), only
+        the `recipient` shape differs. `buttons` works the same way as on
+        `send_dm` — see that method's docstring.
+        """
+        data = await self._post_json(
+            f"/{instagram_user_id}/messages",
+            params={"access_token": access_token},
+            json_body={
+                "recipient": {"id": recipient_id},
+                "message": _build_message_body(message, buttons),
+            },
+        )
+        return data.get("message_id")
+
+    # ------------------------------------------------------------------
+    # Comment moderation — public reply
+    # ------------------------------------------------------------------
+    async def reply_to_comment(self, *, comment_id: str, message: str, access_token: str) -> str | None:
+        """Post a *public* reply to a comment — visible under the post,
+        unlike `send_dm`'s Private Reply (which lands in the commenter's
+        DM inbox). `POST /{comment_id}/replies`, `message` as a regular
+        (not JSON-body) param — see
+        developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login/comment-moderation.
+        Requires the `instagram_business_manage_comments` scope, already
+        part of `settings.meta_oauth_scopes`.
+
+        Returns the *new reply's own* comment id (Meta's response is
+        `{"id": "<new-comment-id>"}` — a different id than the comment
+        being replied to), or `None` if absent from the response
+        (defensive, matching `send_dm`'s same posture on a missing
+        optional field).
+        """
+        data = await self._post(
+            f"/{comment_id}/replies",
+            params={"message": message, "access_token": access_token},
+        )
+        return data.get("id")
+
+    async def hide_comment(self, *, comment_id: str, access_token: str) -> bool:
+        """Hide a comment (visible only to its author and the media owner) —
+        `POST /{comment_id}` with `hide=true`. Deliberately no `hide: bool`
+        parameter on this method: it only ever hides, never un-hides — see
+        developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-comment.
+        Requires the same `instagram_business_manage_comments` scope as
+        `reply_to_comment`.
+
+        Note (documented Meta limitation, not a bug here): a comment left by
+        the media owner on their own post always displays regardless of
+        this call — nothing to defend against, since a creator's automation
+        would never target their own comment.
+        """
+        data = await self._post(
+            f"/{comment_id}", params={"hide": "true", "access_token": access_token}
+        )
+        return bool(data.get("success"))
+
+    # ------------------------------------------------------------------
+    # Media (Foundation Sprint, Feature 2)
+    # ------------------------------------------------------------------
+    # Confirmed live against a real connected account (not assumed from
+    # docs alone — the public Instagram Media reference is ambiguous about
+    # exactly this): `/me/media` works under Instagram Login with the
+    # account's own token, `media_type` is only ever IMAGE/VIDEO/
+    # CAROUSEL_ALBUM (Reels are NOT a distinct media_type — identified via
+    # `media_product_type == "REELS"`), and pagination is genuinely
+    # cursor-based (`paging.cursors.after`), not time-window-only as one
+    # doc summary suggested.
+    _MEDIA_FIELDS = (
+        "id,caption,media_type,media_product_type,media_url,permalink,"
+        "thumbnail_url,timestamp,like_count,comments_count"
+    )
+
+    async def get_media(
+        self, *, access_token: str, after: str | None = None, limit: int = 25
+    ) -> dict:
+        """One page of the account's own media, newest first. Returns the
+        raw Graph response (`{"data": [...], "paging": {"cursors": {...}}}`)
+        so the caller can drive its own pagination/stop-early logic — see
+        `MediaSyncService`.
+        """
+        params: dict = {
+            "fields": self._MEDIA_FIELDS,
+            "access_token": access_token,
+            "limit": limit,
+        }
+        if after is not None:
+            params["after"] = after
+        return await self._get("/me/media", params=params)

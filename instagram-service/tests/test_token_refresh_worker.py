@@ -46,6 +46,27 @@ async def _fresh_redis_client():
     await token_refresh_worker.redis_client.close()
 
 
+@pytest_asyncio.fixture(autouse=True)
+async def _isolate_from_preexisting_accounts():
+    """`run_once` processes every due account table-wide, by design — same
+    as production. Without this, a REAL account already in this shared dev
+    database whose token happens to fall within the refresh window at test
+    time would also be processed (refreshed, or even disconnected on the
+    failure-path test) using the monkeypatched fake graph client. Same
+    class of bug confirmed live in `test_profile_refresh_worker.py` — fixed
+    here proactively before it has a chance to happen with a real token
+    expiry coincidence.
+    """
+    settings = get_settings()
+    cutoff = datetime.now(timezone.utc) + timedelta(days=settings.token_refresh_before_expiry_days)
+    async with database.session_scope() as session:
+        repo = InstagramAccountRepository(session)
+        for account in await repo.get_by_token_expiring_before(cutoff):
+            account.token_expires_at = datetime.now(timezone.utc) + timedelta(days=365)
+        await session.flush()
+    yield
+
+
 @pytest_asyncio.fixture
 async def fake_graph_client(monkeypatch):
     fake = FakeInstagramGraphClient()
