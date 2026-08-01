@@ -22,6 +22,21 @@ class SubscriptionStatus(StrEnum):
     EXPIRED = "EXPIRED"
 
 
+class RenewalMode(StrEnum):
+    """How a recurring-priced (`MONTHLY`/`YEARLY`) plan's subscription is
+    kept alive. `AUTO` is a real Razorpay Subscription (auto-debit,
+    `provider_subscription_id` populated). `MANUAL` has no Razorpay
+    Subscription object at all (`provider_subscription_id` stays NULL
+    forever) — the creator pays via a one-time order and renews by paying
+    again before `current_period_end`/`grace_until` passes. Chosen at
+    checkout time, independent of the plan's own `billing_interval` (which
+    only describes the entitlement period length).
+    """
+
+    AUTO = "AUTO"
+    MANUAL = "MANUAL"
+
+
 class PaymentStatus(StrEnum):
     CREATED = "CREATED"
     AUTHORIZED = "AUTHORIZED"

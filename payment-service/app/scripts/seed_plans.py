@@ -23,6 +23,9 @@ from sendlo_shared.logging import configure_logging, get_logger
 logger = get_logger("payment-service.seed_plans")
 
 # Amounts are in paise (smallest currency unit) — ₹1 = 100.
+# `limits`/`features` (Payment Service 2.0) are read by GET /plans/current so
+# the frontend never hardcodes plan capabilities. Not env-driven — this list
+# IS the product catalog, edited here and re-run, never hand-edited in the DB.
 _PLANS = [
     {
         "slug": "test-1rs",
@@ -32,6 +35,8 @@ _PLANS = [
         "currency": "INR",
         "billing_interval": BillingInterval.ONE_TIME,
         "trial_days": 0,
+        "limits": {"connected_accounts": 1, "automations": 1},
+        "features": {"interactive_buttons": True, "priority_support": False, "workflow_steps": "limited"},
     },
     {
         "slug": "starter-monthly",
@@ -41,6 +46,8 @@ _PLANS = [
         "currency": "INR",
         "billing_interval": BillingInterval.MONTHLY,
         "trial_days": 7,
+        "limits": {"connected_accounts": 1, "automations": 10},
+        "features": {"interactive_buttons": True, "priority_support": False, "workflow_steps": "limited"},
     },
     {
         "slug": "pro-monthly",
@@ -50,6 +57,8 @@ _PLANS = [
         "currency": "INR",
         "billing_interval": BillingInterval.MONTHLY,
         "trial_days": 7,
+        "limits": {"connected_accounts": 3, "automations": 50},
+        "features": {"interactive_buttons": True, "priority_support": True, "workflow_steps": "unlimited"},
     },
     {
         "slug": "pro-yearly",
@@ -59,6 +68,8 @@ _PLANS = [
         "currency": "INR",
         "billing_interval": BillingInterval.YEARLY,
         "trial_days": 7,
+        "limits": {"connected_accounts": 3, "automations": 50},
+        "features": {"interactive_buttons": True, "priority_support": True, "workflow_steps": "unlimited"},
     },
 ]
 
@@ -78,6 +89,8 @@ async def seed_plans() -> None:
                 existing.currency = spec["currency"]
                 existing.billing_interval = spec["billing_interval"]
                 existing.trial_days = spec["trial_days"]
+                existing.limits = spec["limits"]
+                existing.features = spec["features"]
                 existing.active = True
                 await plan_repo.save(existing)
                 logger.info("seed_plans.updated", extra={"slug": spec["slug"]})

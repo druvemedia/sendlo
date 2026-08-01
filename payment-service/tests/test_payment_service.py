@@ -113,3 +113,87 @@ async def test_get_payment_ownership_check_returns_not_found_for_other_user(db_s
 
     fetched = await service.get_payment(user_id=payment.user_id, payment_id=payment.id)
     assert fetched.id == payment.id
+
+
+# ----------------------------------------------------------------------
+# Payment Service 2.0, Phase 4 — refunds & disputes
+# ----------------------------------------------------------------------
+
+
+def _refund_payload(*, provider_payment_id: str, amount: int) -> dict:
+    return {"event": "refund.processed", "payload": {"refund": {"entity": {"payment_id": provider_payment_id, "amount": amount}}}}
+
+
+def _dispute_payload(*, provider_payment_id: str, reason_code: str = "goods_not_provided") -> dict:
+    return {
+        "event": "payment.dispute.created",
+        "payload": {"dispute": {"entity": {"payment_id": provider_payment_id, "amount": 199900, "reason_code": reason_code}}},
+    }
+
+
+async def test_record_refunded_full_amount_matches_by_provider_payment_id(db_session):
+    plan = await _make_plan(db_session)
+    payment = await PaymentRepository(db_session).create(
+        Payment(
+            user_id=uuid.uuid4(), plan_id=plan.id, provider_payment_id="pay_refund_1",
+            amount=100, currency="INR", status=PaymentStatus.CAPTURED,
+        )
+    )
+    service = _make_service(db_session)
+
+    event = await service.record_refunded(payload=_refund_payload(provider_payment_id="pay_refund_1", amount=100))
+
+    assert event is not None
+    assert event.is_partial is False
+    assert payment.status == PaymentStatus.REFUNDED
+
+
+async def test_record_refunded_partial_amount_flags_is_partial(db_session):
+    plan = await _make_plan(db_session)
+    payment = await PaymentRepository(db_session).create(
+        Payment(
+            user_id=uuid.uuid4(), plan_id=plan.id, provider_payment_id="pay_refund_2",
+            amount=1000, currency="INR", status=PaymentStatus.CAPTURED,
+        )
+    )
+    service = _make_service(db_session)
+
+    event = await service.record_refunded(payload=_refund_payload(provider_payment_id="pay_refund_2", amount=400))
+
+    assert event.is_partial is True
+    assert event.amount == 400
+    # Full Payment.status still flips to REFUNDED — this service does not
+    # model "partially refunded" as a distinct status, only as an event flag.
+    assert payment.status == PaymentStatus.REFUNDED
+
+
+async def test_record_refunded_with_no_matching_payment_is_safe_no_op(db_session):
+    service = _make_service(db_session)
+    event = await service.record_refunded(payload=_refund_payload(provider_payment_id="pay_never_existed", amount=100))
+    assert event is None
+
+
+async def test_record_disputed_does_not_change_payment_status(db_session):
+    """A dispute is a claim, not a completed refund — recording only,
+    see the module docstring and the plan's explicit decision not to
+    auto-revoke anything on refund/dispute."""
+    plan = await _make_plan(db_session)
+    payment = await PaymentRepository(db_session).create(
+        Payment(
+            user_id=uuid.uuid4(), plan_id=plan.id, provider_payment_id="pay_dispute_1",
+            amount=199900, currency="INR", status=PaymentStatus.CAPTURED,
+        )
+    )
+    service = _make_service(db_session)
+
+    event = await service.record_disputed(payload=_dispute_payload(provider_payment_id="pay_dispute_1"))
+
+    assert event is not None
+    assert event.reason == "goods_not_provided"
+    assert payment.status == PaymentStatus.CAPTURED  # unchanged
+
+
+async def test_record_disputed_with_no_matching_payment_is_safe_no_op(db_session):
+    service = _make_service(db_session)
+    event = await service.record_disputed(payload=_dispute_payload(provider_payment_id="pay_never_existed"))
+    assert event is None

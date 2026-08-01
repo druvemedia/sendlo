@@ -20,14 +20,23 @@ from app.models.subscription import Subscription
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.payment_repository import PaymentRepository
 from app.services.exceptions import PaymentNotFound
-from sendlo_shared.event_bus import PaymentFailedEvent, PaymentSucceededEvent
+from sendlo_shared.event_bus import (
+    PaymentDisputeCreatedEvent,
+    PaymentFailedEvent,
+    PaymentRefundedEvent,
+    PaymentSucceededEvent,
+)
 from sendlo_shared.logging import get_logger
 
 logger = get_logger("payment-service.payment_service")
 
 
+def _extract_entity(payload: dict, name: str) -> dict:
+    return payload.get("payload", {}).get(name, {}).get("entity", {})
+
+
 def _extract_payment_entity(payload: dict) -> dict:
-    return payload.get("payload", {}).get("payment", {}).get("entity", {})
+    return _extract_entity(payload, "payment")
 
 
 class PaymentService:
@@ -146,6 +155,76 @@ class PaymentService:
             plan_id=str(subscription.plan_id),
             amount=payment.amount,
             currency=payment.currency,
+        )
+
+    async def record_refunded(self, *, payload: dict) -> PaymentRefundedEvent | None:
+        """Razorpay's refund webhook (Payment Service 2.0, Phase 4) —
+        **recording only**: flips `Payment.status` to `REFUNDED` and
+        publishes an event; does NOT touch any associated `Subscription`.
+        Whether a refund should also revoke entitlement (e.g. cancel a
+        MANUAL subscription bought via this payment) is a deliberate
+        follow-up product decision, not made here — auto-revoking on every
+        refund, including partial/goodwill ones, could be an unwelcome
+        surprise if decided implicitly.
+
+        Matched by `provider_payment_id` (a refund always references an
+        already-captured payment, never an order) — `None` if no matching
+        payment exists, a safe no-op rather than a processing failure.
+        """
+        refund_entity = _extract_entity(payload, "refund")
+        provider_payment_id = refund_entity.get("payment_id")
+        payment = await self._payments.get_by_provider_payment_id(provider_payment_id) if provider_payment_id else None
+        if payment is None:
+            logger.info("payment.refund_no_matching_payment", extra={"provider_payment_id": provider_payment_id})
+            return None
+
+        refund_amount = refund_entity.get("amount", payment.amount)
+        is_partial = refund_amount < payment.amount
+        payment.status = PaymentStatus.REFUNDED
+        await self._audit.record(
+            entity_type="payment",
+            entity_id=payment.id,
+            action="payment.refunded",
+            payload={"refund_amount": refund_amount, "is_partial": is_partial},
+        )
+        await self._payments.save(payment)
+
+        return PaymentRefundedEvent(
+            user_id=str(payment.user_id),
+            payment_id=str(payment.id),
+            provider_payment_id=payment.provider_payment_id,
+            subscription_id=str(payment.subscription_id) if payment.subscription_id else None,
+            plan_id=str(payment.plan_id),
+            amount=refund_amount,
+            currency=payment.currency,
+            is_partial=is_partial,
+        )
+
+    async def record_disputed(self, *, payload: dict) -> PaymentDisputeCreatedEvent | None:
+        """Razorpay's dispute/chargeback webhook (Payment Service 2.0,
+        Phase 4) — recording only, same reasoning as `record_refunded`. A
+        dispute is a claim, not yet a completed refund — `Payment.status`
+        is deliberately left unchanged here (there is no `DISPUTED` status;
+        `REFUNDED` is reserved for an actual completed refund)."""
+        dispute_entity = _extract_entity(payload, "dispute")
+        provider_payment_id = dispute_entity.get("payment_id")
+        payment = await self._payments.get_by_provider_payment_id(provider_payment_id) if provider_payment_id else None
+        if payment is None:
+            logger.info("payment.dispute_no_matching_payment", extra={"provider_payment_id": provider_payment_id})
+            return None
+
+        reason = dispute_entity.get("reason_code")
+        await self._audit.record(
+            entity_type="payment", entity_id=payment.id, action="payment.disputed", payload={"reason": reason}
+        )
+
+        return PaymentDisputeCreatedEvent(
+            user_id=str(payment.user_id),
+            payment_id=str(payment.id),
+            provider_payment_id=payment.provider_payment_id,
+            amount=dispute_entity.get("amount", payment.amount),
+            currency=payment.currency,
+            reason=reason,
         )
 
 

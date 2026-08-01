@@ -5,6 +5,7 @@ exists (see the 10 API routes); rows are seeded via `app/scripts/seed_plans.py`.
 """
 
 from sqlalchemy import Boolean, Enum, Integer, String, Text, UniqueConstraint
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -40,5 +41,15 @@ class Plan(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # never been checked out yet. Not in the milestone spec's literal field
     # list — see plan deviation #1.
     provider_plan_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # Per-plan caps (e.g. {"connected_accounts": 3, "automations": 50}) and
+    # feature flags (e.g. {"interactive_buttons": true}), read by
+    # GET /plans/current so the frontend never hardcodes plan capabilities.
+    # Payment-service owns and exposes this data directly; it does not
+    # track how much of a limit a creator has actually used — that's
+    # composed by the frontend from automation-service's/instagram-service's
+    # own existing list endpoints.
+    limits: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
+    features: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
 
     __table_args__ = (UniqueConstraint("slug", name="uq_plans_slug"),)

@@ -1,8 +1,11 @@
 """Aggregates all payment-service API routers under a single `api_router`.
-Every group is JWT-protected except `webhook` (Razorpay calls that one)."""
+Every route is JWT-protected except `webhook` (Razorpay calls that one) and
+`billing`'s `/health` (an unauthenticated operational endpoint — see its
+own docstring)."""
 
 from fastapi import APIRouter
 
+from app.api.v1.billing import router as billing_router
 from app.api.v1.checkout import router as checkout_router
 from app.api.v1.invoice import router as invoice_router
 from app.api.v1.payment import router as payment_router
@@ -17,3 +20,4 @@ api_router.include_router(subscription_router, prefix="/subscription", tags=["su
 api_router.include_router(payment_router, prefix="/payments", tags=["payments"])
 api_router.include_router(invoice_router, prefix="/invoices", tags=["invoices"])
 api_router.include_router(webhook_router, prefix="/webhook", tags=["webhook"])
+api_router.include_router(billing_router, prefix="/billing", tags=["billing"])

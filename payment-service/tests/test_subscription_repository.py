@@ -8,7 +8,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from app.models.enums import BillingInterval, SubscriptionStatus
+from app.models.enums import BillingInterval, RenewalMode, SubscriptionStatus
 from app.models.plan import Plan
 from app.models.subscription import Subscription
 from app.repositories.plan_repository import PlanRepository
@@ -116,6 +116,154 @@ async def test_list_stuck_for_reconciliation(db_session):
 
     past_cutoff = utcnow() - timedelta(hours=1)
     assert stuck.id not in {s.id for s in await repo.list_stuck_for_reconciliation(older_than=past_cutoff)}
+
+
+async def test_list_stuck_for_reconciliation_excludes_manual_rows(db_session):
+    """Payment Service 2.0: a MANUAL row's `provider_subscription_id` is
+    always NULL — this sweep calls Razorpay's `fetch_subscription` on
+    every row it returns, which would 4xx for a MANUAL row and (with no
+    per-item error handling in the sweep loop) break reconciliation for
+    every other AUTO row in the same batch. Must be excluded here, not
+    filtered later."""
+    plan = await _make_plan(db_session)
+    repo = SubscriptionRepository(db_session)
+    stuck_auto = await repo.create(
+        _sub(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.PENDING, provider_subscription_id="sub_x")
+    )
+    stuck_manual = await repo.create(
+        _sub(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.PENDING, renewal_mode=RenewalMode.MANUAL)
+    )
+
+    future_cutoff = utcnow() + timedelta(minutes=1)
+    stuck_ids = {s.id for s in await repo.list_stuck_for_reconciliation(older_than=future_cutoff)}
+    assert stuck_auto.id in stuck_ids
+    assert stuck_manual.id not in stuck_ids
+
+
+async def test_list_manual_pending_abandoned(db_session):
+    """Table-wide query against the shared dev DB — other committed test
+    runs (e2e/worker tests, which don't use the rollback fixture) can leave
+    their own MANUAL PENDING rows behind, so this asserts membership, not
+    exact set equality (same convention as `test_list_stuck_for_reconciliation`)."""
+    plan = await _make_plan(db_session)
+    repo = SubscriptionRepository(db_session)
+    abandoned = await repo.create(
+        _sub(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.PENDING, renewal_mode=RenewalMode.MANUAL)
+    )
+    # A MANUAL row that's already ACTIVE, or an AUTO row that's PENDING,
+    # must never show up here.
+    active_manual = await repo.create(
+        _sub(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE, renewal_mode=RenewalMode.MANUAL)
+    )
+    pending_auto = await repo.create(
+        _sub(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.PENDING, provider_subscription_id="sub_y")
+    )
+
+    future_cutoff = utcnow() + timedelta(minutes=1)
+    abandoned_ids = {s.id for s in await repo.list_manual_pending_abandoned(older_than=future_cutoff)}
+    assert abandoned.id in abandoned_ids
+    assert active_manual.id not in abandoned_ids
+    assert pending_auto.id not in abandoned_ids
+
+    past_cutoff = utcnow() - timedelta(hours=1)
+    assert abandoned.id not in {s.id for s in await repo.list_manual_pending_abandoned(older_than=past_cutoff)}
+
+
+async def test_list_manual_active_period_ended(db_session):
+    plan = await _make_plan(db_session)
+    repo = SubscriptionRepository(db_session)
+    now = utcnow()
+    ended = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE, renewal_mode=RenewalMode.MANUAL,
+            current_period_end=now - timedelta(minutes=1),
+        )
+    )
+    not_yet_ended = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE, renewal_mode=RenewalMode.MANUAL,
+            current_period_end=now + timedelta(days=1),
+        )
+    )
+    auto_ended = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE, provider_subscription_id="sub_auto_end",
+            current_period_end=now - timedelta(minutes=1),
+        )
+    )
+
+    ended_ids = {s.id for s in await repo.list_manual_active_period_ended(now=now)}
+    assert ended.id in ended_ids
+    assert not_yet_ended.id not in ended_ids
+    assert auto_ended.id not in ended_ids  # AUTO excluded even though its period also ended
+
+
+async def test_list_manual_grace_expired(db_session):
+    plan = await _make_plan(db_session)
+    repo = SubscriptionRepository(db_session)
+    now = utcnow()
+    expired = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.PAST_DUE, renewal_mode=RenewalMode.MANUAL,
+            grace_until=now - timedelta(minutes=1),
+        )
+    )
+    still_in_grace = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.PAST_DUE, renewal_mode=RenewalMode.MANUAL,
+            grace_until=now + timedelta(days=1),
+        )
+    )
+    auto_past_due_expired = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.PAST_DUE, provider_subscription_id="sub_auto_grace",
+            grace_until=now - timedelta(minutes=1),
+        )
+    )
+
+    expired_ids = {s.id for s in await repo.list_manual_grace_expired(now=now)}
+    assert expired.id in expired_ids
+    assert still_in_grace.id not in expired_ids
+    assert auto_past_due_expired.id not in expired_ids  # AUTO never locally force-expired
+
+
+async def test_list_auto_plan_change_due(db_session):
+    plan = await _make_plan(db_session)
+    other_plan = await _make_plan(db_session)
+    repo = SubscriptionRepository(db_session)
+    now = utcnow()
+    due = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE,
+            provider_subscription_id="sub_change_due", pending_plan_id=other_plan.id,
+            current_period_end=now - timedelta(minutes=1),
+        )
+    )
+    not_yet_due = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE,
+            provider_subscription_id="sub_change_future", pending_plan_id=other_plan.id,
+            current_period_end=now + timedelta(days=1),
+        )
+    )
+    no_pending_change = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE,
+            provider_subscription_id="sub_no_change", current_period_end=now - timedelta(minutes=1),
+        )
+    )
+    manual_due = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE, renewal_mode=RenewalMode.MANUAL,
+            pending_plan_id=other_plan.id, current_period_end=now - timedelta(minutes=1),
+        )
+    )
+
+    due_ids = {s.id for s in await repo.list_auto_plan_change_due(now=now)}
+    assert due.id in due_ids
+    assert not_yet_due.id not in due_ids
+    assert no_pending_change.id not in due_ids
+    assert manual_due.id not in due_ids  # MANUAL applies its pending change at renewal-capture time, not this sweep
 
 
 async def test_list_pending_cancellation_due(db_session):

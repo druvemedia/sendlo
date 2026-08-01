@@ -51,6 +51,14 @@ class Payment(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     error_description: Mapped[str | None] = mapped_column(Text, nullable=True)
     captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # Set by POST /checkout/verify once Checkout.js's client-side callback
+    # signature is confirmed valid. Never set anywhere else, and never
+    # implies `status` changed — the webhook -> outbox worker remains the
+    # only thing that ever moves `status`. Lets GET /checkout/session/{id}
+    # report VERIFYING instead of leaving the frontend polling blind between
+    # "widget closed" and "webhook processed".
+    client_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     __table_args__ = (
         UniqueConstraint("provider_payment_id", name="uq_payments_provider_payment_id"),
         Index("ix_payments_provider_order_id", "provider_order_id"),

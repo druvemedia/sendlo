@@ -54,3 +54,31 @@ class CheckoutInProgress(ConflictException):
 class InvalidWebhookSignature(ForbiddenException):
     def __init__(self, message: str = "Invalid webhook signature", **kwargs) -> None:
         super().__init__(message, **kwargs)
+
+
+class ManualRenewalNotApplicable(ConflictException):
+    """Raised by `POST /subscription/manual-renew` when the caller's current
+    subscription isn't `renewal_mode=MANUAL` — an AUTO subscription renews
+    itself via Razorpay, there's nothing to manually pay here."""
+
+    def __init__(self, message: str = "This subscription does not use manual renewal", **kwargs) -> None:
+        super().__init__(message, **kwargs)
+
+
+class PaymentNotRetryable(ConflictException):
+    """Raised by `POST /payments/{id}/retry` when the payment isn't `FAILED`,
+    or is linked to a subscription that's no longer the caller's current
+    one (already superseded, cancelled, or expired)."""
+
+    def __init__(self, message: str = "This payment cannot be retried", **kwargs) -> None:
+        super().__init__(message, **kwargs)
+
+
+class PlanChangeNotAllowed(ConflictException):
+    """Raised by `POST /subscription/change-plan` for: the same plan
+    requested again, a `ONE_TIME` plan on either side (no period to change
+    between), or `effective=immediate` requested for a downgrade (never
+    supported — see the plan's Phase 5)."""
+
+    def __init__(self, message: str = "This plan change is not allowed", **kwargs) -> None:
+        super().__init__(message, **kwargs)

@@ -12,7 +12,7 @@ Mirrors webhook-service's `test_outbox_worker.py` fixture pattern exactly.
 
 import asyncio
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import pytest_asyncio
@@ -20,7 +20,7 @@ from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.db.session import database
-from app.models.enums import BillingInterval, PaymentStatus, ProcessingStatus, SubscriptionStatus
+from app.models.enums import BillingInterval, PaymentStatus, ProcessingStatus, RenewalMode, SubscriptionStatus
 from app.models.payment import Payment
 from app.models.plan import Plan
 from app.models.subscription import Subscription
@@ -252,6 +252,150 @@ async def test_subscription_charged_before_activation_still_records_payment_but_
             (await SubscriptionRepository(session).get_by_provider_subscription_id(provider_subscription_id)).user_id
         )
     assert len(payments) == 1
+    await observer.close()
+
+
+async def _make_manual_subscription(*, plan_id, status: SubscriptionStatus, **overrides) -> Subscription:
+    async with database.session_scope() as session:
+        return await SubscriptionRepository(session).create(
+            Subscription(user_id=uuid.uuid4(), plan_id=plan_id, status=status, renewal_mode=RenewalMode.MANUAL, **overrides)
+        )
+
+
+@pytest.mark.asyncio
+async def test_payment_captured_activates_pending_manual_subscription():
+    plan = await _make_plan()
+    subscription = await _make_manual_subscription(plan_id=plan.id, status=SubscriptionStatus.PENDING)
+    order_id = f"order_{uuid.uuid4().hex[:8]}"
+    async with database.session_scope() as session:
+        await PaymentRepository(session).create(
+            Payment(
+                user_id=subscription.user_id, plan_id=plan.id, subscription_id=subscription.id,
+                provider_order_id=order_id, amount=plan.amount, currency="INR",
+            )
+        )
+
+    observer, received = await _bind_observer(["payment.succeeded", "subscription.activated", "entitlement.changed"])
+    await _create_committed_webhook_event(
+        event_type="payment.captured",
+        payload={"event": "payment.captured", "payload": {"payment": {"entity": {
+            "id": f"pay_{uuid.uuid4().hex[:8]}", "order_id": order_id, "amount": plan.amount, "currency": "INR", "method": "card",
+        }}}},
+    )
+
+    processed = await payment_outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    assert processed >= 1
+    event_names = {e.event_name for e in received}
+    assert {"payment.succeeded", "subscription.activated", "entitlement.changed"}.issubset(event_names)
+
+    async with database.session_scope() as session:
+        refreshed = await SubscriptionRepository(session).get_by_id(subscription.id)
+        assert refreshed.status == SubscriptionStatus.ACTIVE
+        assert refreshed.current_period_end is not None
+    await observer.close()
+
+
+@pytest.mark.asyncio
+async def test_payment_captured_renews_active_manual_subscription_additively():
+    plan = await _make_plan()
+    old_end = datetime.now(timezone.utc) + timedelta(days=5)
+    subscription = await _make_manual_subscription(
+        plan_id=plan.id, status=SubscriptionStatus.ACTIVE, current_period_end=old_end
+    )
+    order_id = f"order_{uuid.uuid4().hex[:8]}"
+    async with database.session_scope() as session:
+        await PaymentRepository(session).create(
+            Payment(
+                user_id=subscription.user_id, plan_id=plan.id, subscription_id=subscription.id,
+                provider_order_id=order_id, amount=plan.amount, currency="INR",
+            )
+        )
+
+    observer, received = await _bind_observer(["subscription.renewed", "entitlement.changed"])
+    await _create_committed_webhook_event(
+        event_type="payment.captured",
+        payload={"event": "payment.captured", "payload": {"payment": {"entity": {
+            "id": f"pay_{uuid.uuid4().hex[:8]}", "order_id": order_id, "amount": plan.amount, "currency": "INR",
+        }}}},
+    )
+
+    processed = await payment_outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    assert processed >= 1
+    assert {"subscription.renewed", "entitlement.changed"}.issubset({e.event_name for e in received})
+
+    async with database.session_scope() as session:
+        refreshed = await SubscriptionRepository(session).get_by_id(subscription.id)
+        # Extended from the OLD end date, not reset to "now + 1 month".
+        assert refreshed.current_period_end > old_end
+    await observer.close()
+
+
+@pytest.mark.asyncio
+async def test_refund_processed_flips_payment_to_refunded_and_publishes():
+    plan = await _make_plan()
+    async with database.session_scope() as session:
+        payment = await PaymentRepository(session).create(
+            Payment(
+                user_id=uuid.uuid4(), plan_id=plan.id, provider_payment_id=f"pay_{uuid.uuid4().hex[:8]}",
+                amount=199900, currency="INR", status=PaymentStatus.CAPTURED,
+            )
+        )
+
+    observer, received = await _bind_observer(["payment.refunded"])
+    await _create_committed_webhook_event(
+        event_type="refund.processed",
+        payload={"event": "refund.processed", "payload": {"refund": {"entity": {"payment_id": payment.provider_payment_id, "amount": 199900}}}},
+    )
+
+    processed = await payment_outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    assert processed >= 1
+    matching = [e for e in received if e.payment_id == str(payment.id)]
+    assert len(matching) == 1
+    assert matching[0].is_partial is False
+
+    async with database.session_scope() as session:
+        refreshed = await PaymentRepository(session).get_by_id(payment.id)
+        assert refreshed.status == PaymentStatus.REFUNDED
+    await observer.close()
+
+
+@pytest.mark.asyncio
+async def test_dispute_created_publishes_without_changing_payment_status():
+    plan = await _make_plan()
+    async with database.session_scope() as session:
+        payment = await PaymentRepository(session).create(
+            Payment(
+                user_id=uuid.uuid4(), plan_id=plan.id, provider_payment_id=f"pay_{uuid.uuid4().hex[:8]}",
+                amount=199900, currency="INR", status=PaymentStatus.CAPTURED,
+            )
+        )
+
+    observer, received = await _bind_observer(["payment.dispute_created"])
+    await _create_committed_webhook_event(
+        event_type="payment.dispute.created",
+        payload={
+            "event": "payment.dispute.created",
+            "payload": {"dispute": {"entity": {"payment_id": payment.provider_payment_id, "amount": 199900, "reason_code": "fraudulent"}}},
+        },
+    )
+
+    processed = await payment_outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    assert processed >= 1
+    matching = [e for e in received if e.payment_id == str(payment.id)]
+    assert len(matching) == 1
+    assert matching[0].reason == "fraudulent"
+
+    async with database.session_scope() as session:
+        refreshed = await PaymentRepository(session).get_by_id(payment.id)
+        assert refreshed.status == PaymentStatus.CAPTURED  # unchanged — recording only
     await observer.close()
 
 

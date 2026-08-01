@@ -26,6 +26,7 @@ from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
 from app.services.razorpay_provider import RazorpayProvider
 from app.services.subscription_service import SubscriptionService
+from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import utcnow
@@ -93,18 +94,124 @@ async def run_once(*, settings: Settings | None = None, razorpay: RazorpayProvid
 
             grace_cutoff = utcnow() - timedelta(minutes=settings.subscription_reconcile_grace_minutes)
             for subscription in await subscription_repo.list_stuck_for_reconciliation(older_than=grace_cutoff):
-                await _reconcile_stuck_subscription(
-                    subscription, subscription_service=subscription_service, razorpay=razorpay
-                )
+                # A single row's Razorpay call failing (e.g. the provider
+                # genuinely doesn't recognize this provider_subscription_id
+                # anymore — a real, observed case, not hypothetical) must
+                # not abort the whole sweep pass, let alone crash the
+                # worker process — every other stuck row still needs its
+                # own chance to reconcile this pass.
+                try:
+                    await _reconcile_stuck_subscription(
+                        subscription, subscription_service=subscription_service, razorpay=razorpay
+                    )
+                except ExternalServiceException as exc:
+                    logger.warning(
+                        "subscription_worker.reconcile_failed",
+                        extra={"subscription_id": str(subscription.id), "error": str(exc)},
+                    )
+                    continue
                 touched += 1
 
             for subscription in await subscription_repo.list_pending_cancellation_due(now=utcnow()):
-                events = await subscription_service.enforce_period_end_cancellation(subscription=subscription)
+                try:
+                    events = await subscription_service.enforce_period_end_cancellation(subscription=subscription)
+                except ExternalServiceException as exc:
+                    logger.warning(
+                        "subscription_worker.period_end_cancel_failed",
+                        extra={"subscription_id": str(subscription.id), "error": str(exc)},
+                    )
+                    continue
                 for event in events:
                     await event_publisher.publish(event)
                 touched += 1
                 logger.info(
                     "subscription_worker.period_end_cancelled", extra={"subscription_id": str(subscription.id)}
+                )
+
+            # Payment Service 2.0: a MANUAL checkout order that was created
+            # but never paid — no webhook is ever coming for it (there was
+            # never a Razorpay Subscription object), so it needs its own
+            # sweep rather than the AUTO reconciliation above.
+            abandon_cutoff = utcnow() - timedelta(minutes=settings.manual_checkout_abandon_minutes)
+            for subscription in await subscription_repo.list_manual_pending_abandoned(older_than=abandon_cutoff):
+                # Same per-item isolation as the Razorpay-calling sweeps
+                # above: this sweep makes no external call, but a bad row
+                # (an unexpected state, a race with a concurrent webhook)
+                # must not abort the rest of this pass either.
+                try:
+                    events = await subscription_service.mark_manual_abandoned(subscription)
+                except Exception as exc:
+                    logger.warning(
+                        "subscription_worker.manual_abandoned_failed",
+                        extra={"subscription_id": str(subscription.id), "error": str(exc)},
+                    )
+                    continue
+                for event in events:
+                    await event_publisher.publish(event)
+                touched += 1
+                logger.info(
+                    "subscription_worker.manual_abandoned", extra={"subscription_id": str(subscription.id)}
+                )
+
+            # Payment Service 2.0, Phase 4: grace period. Both sweeps are
+            # MANUAL-only — Sendlo is the sole authority for a MANUAL row's
+            # timing (see `SubscriptionService.enter_manual_grace`/
+            # `mark_manual_expired_after_grace`'s docstrings for why AUTO's
+            # equivalent transitions stay webhook-driven instead).
+            now = utcnow()
+            for subscription in await subscription_repo.list_manual_active_period_ended(now=now):
+                try:
+                    events = await subscription_service.enter_manual_grace(subscription)
+                except Exception as exc:
+                    logger.warning(
+                        "subscription_worker.manual_grace_start_failed",
+                        extra={"subscription_id": str(subscription.id), "error": str(exc)},
+                    )
+                    continue
+                for event in events:
+                    await event_publisher.publish(event)
+                touched += 1
+                logger.info(
+                    "subscription_worker.manual_grace_started",
+                    extra={"subscription_id": str(subscription.id), "grace_until": subscription.grace_until.isoformat()},
+                )
+
+            for subscription in await subscription_repo.list_manual_grace_expired(now=now):
+                try:
+                    events = await subscription_service.mark_manual_expired_after_grace(subscription)
+                except Exception as exc:
+                    logger.warning(
+                        "subscription_worker.manual_grace_expiry_failed",
+                        extra={"subscription_id": str(subscription.id), "error": str(exc)},
+                    )
+                    continue
+                for event in events:
+                    await event_publisher.publish(event)
+                touched += 1
+                logger.info(
+                    "subscription_worker.manual_grace_expired", extra={"subscription_id": str(subscription.id)}
+                )
+
+            # Payment Service 2.0, Phase 5: an AUTO subscription with a
+            # scheduled plan change whose period has now ended — cancel the
+            # old Razorpay subscription for real and create a new one for
+            # the pending plan. A Razorpay-call failure here gets the same
+            # per-item isolation as the reconciliation sweep above (a bad
+            # row must never block every other subscription's own sweep).
+            for subscription in await subscription_repo.list_auto_plan_change_due(now=now):
+                try:
+                    events = await subscription_service.apply_auto_plan_change(subscription)
+                except ExternalServiceException as exc:
+                    logger.warning(
+                        "subscription_worker.plan_change_failed",
+                        extra={"subscription_id": str(subscription.id), "error": str(exc)},
+                    )
+                    continue
+                for event in events:
+                    await event_publisher.publish(event)
+                touched += 1
+                logger.info(
+                    "subscription_worker.auto_plan_changed", extra={"subscription_id": str(subscription.id)}
                 )
 
         return touched

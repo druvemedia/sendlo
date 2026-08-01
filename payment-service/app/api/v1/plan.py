@@ -5,8 +5,10 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_current_user_id, get_plan_service
+from app.api.deps import get_billing_service, get_current_user_id, get_plan_service
+from app.core.config import get_settings
 from app.schemas.plan import PlanResponse
+from app.services.billing_service import BillingService
 from app.services.plan_service import PlanService
 from sendlo_shared.responses import success_response
 
@@ -20,6 +22,18 @@ async def list_plans(
 ) -> dict:
     plans = await service.list_active_plans()
     return success_response(data=[PlanResponse.model_validate(p).model_dump(mode="json") for p in plans])
+
+
+@router.get("/current")
+async def get_current_plan(
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: BillingService = Depends(get_billing_service),
+) -> dict:
+    """Registered before `/{plan_id}` — a literal path segment must win over
+    the UUID-typed dynamic route, same convention as automation-service's
+    `/automation/media-status`."""
+    result = await service.get_current_plan(user_id=user_id, settings=get_settings())
+    return success_response(data=result.model_dump(mode="json"))
 
 
 @router.get("/{plan_id}")

@@ -4,10 +4,10 @@ Razorpay calls live in `SubscriptionService`, not here."""
 import uuid
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.enums import SubscriptionStatus
+from app.models.enums import RenewalMode, SubscriptionStatus
 from app.models.subscription import Subscription
 
 _NON_TERMINAL = (
@@ -69,14 +69,99 @@ class SubscriptionRepository:
         await self._session.refresh(subscription)
 
     async def list_stuck_for_reconciliation(self, *, older_than: datetime) -> list[Subscription]:
-        """`subscription_worker`'s missed-webhook sweep: non-terminal rows
-        that haven't been touched since before `older_than` — a webhook
-        that should plausibly have arrived by now, didn't."""
+        """`subscription_worker`'s missed-webhook sweep: non-terminal AUTO
+        rows that haven't been touched since before `older_than` — a webhook
+        that should plausibly have arrived by now, didn't.
+
+        Excludes MANUAL rows on purpose: this sweep calls Razorpay's
+        `fetch_subscription(provider_subscription_id=...)`, but a MANUAL
+        row's `provider_subscription_id` is always NULL (no Razorpay
+        Subscription object exists for it) — that call would 4xx and, with
+        no per-item error handling in the sweep loop, break reconciliation
+        for every other AUTO row in the same batch too. MANUAL's own stuck
+        rows are handled by `list_manual_pending_abandoned` instead.
+        """
         stmt = select(Subscription).where(
             Subscription.status.in_(
                 (SubscriptionStatus.PENDING, SubscriptionStatus.TRIAL, SubscriptionStatus.PAST_DUE)
             ),
+            Subscription.renewal_mode == RenewalMode.AUTO,
             Subscription.updated_at < older_than,
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def list_manual_active_period_ended(self, *, now: datetime) -> list[Subscription]:
+        """A MANUAL subscription whose `current_period_end` has passed
+        while still `ACTIVE` — enters the grace window (`ACTIVE` -> `PAST_DUE`
+        + `grace_until` set), not straight to `EXPIRED`. MANUAL-only: an
+        AUTO row's period-end handling is driven by Razorpay's own webhooks
+        (`subscription.pending`/`.charged`/`.completed`), not a local sweep."""
+        stmt = select(Subscription).where(
+            Subscription.status == SubscriptionStatus.ACTIVE,
+            Subscription.renewal_mode == RenewalMode.MANUAL,
+            Subscription.current_period_end.is_not(None),
+            Subscription.current_period_end <= now,
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def list_manual_grace_expired(self, *, now: datetime) -> list[Subscription]:
+        """A MANUAL subscription still `PAST_DUE` once its own `grace_until`
+        deadline has passed — Sendlo is the sole authority for a MANUAL
+        row's expiry (no external provider will ever confirm it), so this is
+        the thing that actually finalizes it to `EXPIRED`. Deliberately
+        MANUAL-only: an AUTO row's `PAST_DUE` -> `EXPIRED` transition stays
+        webhook-driven (`subscription.completed`/`.halted` -> `mark_expired`)
+        even though `grace_until` is set on AUTO rows too (for the
+        entitlement-window computation) — forcing an AUTO row to EXPIRED
+        locally ahead of Razorpay's own confirmation risks disagreeing with
+        the actual source of truth if a late retry charge succeeds."""
+        stmt = select(Subscription).where(
+            Subscription.status == SubscriptionStatus.PAST_DUE,
+            Subscription.renewal_mode == RenewalMode.MANUAL,
+            Subscription.grace_until.is_not(None),
+            Subscription.grace_until <= now,
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def list_auto_plan_change_due(self, *, now: datetime) -> list[Subscription]:
+        """Payment Service 2.0, Phase 5: an AUTO subscription with a
+        scheduled plan change (`pending_plan_id` set) whose current period
+        has ended — `subscription_worker`'s sweep applies it now (cancel
+        the old Razorpay subscription, create a new one for the pending
+        plan). Independent of `list_pending_cancellation_due` — a plan
+        change is never a real cancellation."""
+        stmt = select(Subscription).where(
+            Subscription.renewal_mode == RenewalMode.AUTO,
+            Subscription.pending_plan_id.is_not(None),
+            Subscription.current_period_end.is_not(None),
+            Subscription.current_period_end <= now,
+            Subscription.status.in_(_NON_TERMINAL),
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def count_stale_manual_active(self, *, cutoff: datetime) -> int:
+        """`GET /billing/health`'s dead-man's-switch signal for
+        `subscription_worker`'s grace-period sweep — a MANUAL row still
+        `ACTIVE` well past its own `current_period_end` (further back than
+        `cutoff`, a generous multiple of the worker's poll interval) means
+        the sweep isn't running, not just "hasn't gotten to it yet"."""
+        stmt = select(func.count()).select_from(Subscription).where(
+            Subscription.status == SubscriptionStatus.ACTIVE,
+            Subscription.renewal_mode == RenewalMode.MANUAL,
+            Subscription.current_period_end.is_not(None),
+            Subscription.current_period_end < cutoff,
+        )
+        return await self._session.scalar(stmt) or 0
+
+    async def list_manual_pending_abandoned(self, *, older_than: datetime) -> list[Subscription]:
+        """A MANUAL checkout order that was created but never paid — stuck
+        PENDING, occupying the one-non-terminal-subscription-per-user slot
+        with nothing that will ever resolve it (no webhook is coming; there
+        was never a Razorpay Subscription object to receive one for)."""
+        stmt = select(Subscription).where(
+            Subscription.status == SubscriptionStatus.PENDING,
+            Subscription.renewal_mode == RenewalMode.MANUAL,
+            Subscription.created_at < older_than,
         )
         return list(await self._session.scalars(stmt))
 

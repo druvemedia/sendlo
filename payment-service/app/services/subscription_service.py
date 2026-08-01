@@ -19,13 +19,18 @@ import uuid
 from datetime import datetime, timedelta
 
 from app.core.config import Settings
-from app.models.enums import BillingInterval, SubscriptionStatus
+from app.models.enums import BillingInterval, RenewalMode, SubscriptionStatus
 from app.models.plan import Plan
 from app.models.subscription import Subscription
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
-from app.services.exceptions import SubscriptionAlreadyExists, SubscriptionAlreadyTerminal, SubscriptionNotFound
+from app.services.exceptions import (
+    PlanChangeNotAllowed,
+    SubscriptionAlreadyExists,
+    SubscriptionAlreadyTerminal,
+    SubscriptionNotFound,
+)
 from app.services.razorpay_provider import RazorpayProvider
 from sendlo_shared.event_bus import (
     BaseEvent,
@@ -40,7 +45,7 @@ from sendlo_shared.event_bus import (
     TrialStartedEvent,
 )
 from sendlo_shared.exceptions import ConflictException
-from sendlo_shared.utils import utcnow
+from sendlo_shared.utils import add_billing_period, utcnow
 
 _TERMINAL = (SubscriptionStatus.CANCELLED, SubscriptionStatus.EXPIRED)
 
@@ -138,6 +143,212 @@ class SubscriptionService:
         await self._event_publisher.publish(self._entitlement_event(subscription))
         return subscription
 
+    async def create_manual_subscription(self, *, user_id: uuid.UUID, plan: Plan) -> Subscription:
+        """Payment Service 2.0: the MANUAL counterpart to `create_subscription`
+        — no Razorpay Subscription object, no `provider_subscription_id`,
+        and no trial: `plan.trial_days` exists to defer Razorpay's `start_at`
+        on a mandate, which has no equivalent meaning for "pay first, then
+        get access." Reuses the same `subscriptions` table and the same
+        one-non-terminal-subscription-per-user guard as AUTO, for free.
+
+        `status` starts `PENDING` here too, for the same reason as AUTO:
+        the row exists the moment checkout starts, but nothing is actually
+        entitled until `CheckoutService`'s Razorpay order is actually paid
+        (`payment.captured` -> `handle_manual_payment_captured` below).
+        """
+        existing = await self._subscriptions.get_active_for_user(user_id)
+        if existing is not None:
+            raise SubscriptionAlreadyExists()
+
+        subscription = Subscription(
+            user_id=user_id,
+            plan_id=plan.id,
+            provider_subscription_id=None,
+            status=SubscriptionStatus.PENDING,
+            renewal_mode=RenewalMode.MANUAL,
+        )
+        await self._subscriptions.create(subscription)
+        await self._audit.record(
+            entity_type="subscription",
+            entity_id=subscription.id,
+            action="subscription.created",
+            payload={"plan_id": str(plan.id), "status": subscription.status.value, "renewal_mode": "MANUAL"},
+        )
+
+        await self._event_publisher.publish(
+            SubscriptionCreatedEvent(
+                user_id=str(user_id),
+                subscription_id=str(subscription.id),
+                plan_id=str(plan.id),
+                status=subscription.status.value,
+                trial_end=None,
+            )
+        )
+        await self._event_publisher.publish(self._entitlement_event(subscription))
+        return subscription
+
+    async def handle_manual_payment_captured(
+        self, *, subscription_id: uuid.UUID, payment_id: uuid.UUID, plan_id: uuid.UUID, amount: int, currency: str
+    ) -> list[BaseEvent]:
+        """Called by `payment_outbox_worker`'s `payment.captured` handler
+        whenever the captured payment is linked to a subscription — the
+        single entry point for every shape a captured MANUAL payment can
+        take: the *first* payment (activation), an ordinary renewal (same
+        plan), a scheduled next-cycle plan change landing (renewal charges
+        `pending_plan_id`'s amount instead — see `CheckoutService.create_manual_renewal`),
+        or an immediate upgrade order (a fresh order for a *different* plan,
+        created outside the normal renewal flow — see `CheckoutService._create_immediate_upgrade`).
+        `plan_id` (the captured payment's own plan, via `PaymentSucceededEvent.plan_id`)
+        is what distinguishes these without needing a separate signal.
+
+        A no-op (not an error) for anything that isn't a PENDING or
+        ACTIVE/PAST_DUE MANUAL subscription — an AUTO subscription's
+        payments never reach here (they're matched via `subscription.charged`
+        -> `record_subscription_charge`, a different webhook entirely, see
+        `payment_outbox_worker`), and a stray capture against an already
+        CANCELLED/EXPIRED subscription has nothing left to do.
+        """
+        subscription = await self._subscriptions.get_by_id(subscription_id)
+        if subscription is None or subscription.renewal_mode != RenewalMode.MANUAL:
+            return []
+        if subscription.status == SubscriptionStatus.PENDING:
+            return await self._mark_manual_activated(subscription)
+        if subscription.status in (SubscriptionStatus.ACTIVE, SubscriptionStatus.PAST_DUE):
+            if subscription.pending_plan_id is not None and plan_id == subscription.pending_plan_id:
+                # The scheduled next-cycle change landing on an ordinary
+                # renewal charge — additive extension, like any renewal,
+                # just applying the new plan as part of it.
+                return await self._mark_manual_renewed(
+                    subscription, payment_id=payment_id, amount=amount, currency=currency,
+                    new_plan_id=plan_id, reset_period=False,
+                )
+            if plan_id != subscription.plan_id:
+                # A different plan with no scheduled change pending — only
+                # `_create_immediate_upgrade`'s order path does this. Resets
+                # the period fresh from now (the confirmed "immediate
+                # upgrade forfeits remaining time" decision), not additive.
+                return await self._mark_manual_renewed(
+                    subscription, payment_id=payment_id, amount=amount, currency=currency,
+                    new_plan_id=plan_id, reset_period=True,
+                )
+            return await self._mark_manual_renewed(
+                subscription, payment_id=payment_id, amount=amount, currency=currency,
+            )
+        return []
+
+    async def _mark_manual_activated(self, subscription: Subscription) -> list[BaseEvent]:
+        plan = await self._plans.get_by_id(subscription.plan_id)
+        period_start = utcnow()
+        subscription.status = SubscriptionStatus.ACTIVE
+        subscription.current_period_start = period_start
+        subscription.current_period_end = add_billing_period(period_start, interval=plan.billing_interval.value)
+
+        await self._audit.record(
+            entity_type="subscription",
+            entity_id=subscription.id,
+            action="subscription.manual_activated",
+            payload={"current_period_end": subscription.current_period_end.isoformat()},
+        )
+        await self._subscriptions.save(subscription)
+
+        return [
+            SubscriptionActivatedEvent(
+                user_id=str(subscription.user_id),
+                subscription_id=str(subscription.id),
+                plan_id=str(subscription.plan_id),
+                current_period_end=subscription.current_period_end,
+            ),
+            self._entitlement_event(subscription),
+        ]
+
+    async def _mark_manual_renewed(
+        self,
+        subscription: Subscription,
+        *,
+        payment_id: uuid.UUID,
+        amount: int,
+        currency: str,
+        new_plan_id: uuid.UUID | None = None,
+        reset_period: bool = False,
+    ) -> list[BaseEvent]:
+        """Covers three shapes of a MANUAL captured payment, unified into
+        one method (see `handle_manual_payment_captured`'s docstring for
+        which caller passes what):
+          - ordinary renewal (`new_plan_id=None`) — additive from the old
+            end date, same plan.
+          - a scheduled next-cycle change landing (`new_plan_id` set,
+            `reset_period=False`) — still additive, just applying the new
+            plan as part of the normal renewal.
+          - an immediate upgrade (`new_plan_id` set, `reset_period=True`) —
+            resets the period fresh from now instead of extending, per the
+            confirmed "immediate upgrade forfeits remaining time" decision.
+
+        Additive-from-the-old-end (not from `now()`) is what makes renewing
+        early never lose already-paid-for time. `current_period_end` is
+        always set once a MANUAL subscription has been activated at least
+        once, so it's never None in the additive branch in practice.
+        """
+        effective_plan_id = new_plan_id or subscription.plan_id
+        plan = await self._plans.get_by_id(effective_plan_id)
+
+        base = utcnow() if reset_period else (subscription.current_period_end or utcnow())
+        subscription.status = SubscriptionStatus.ACTIVE  # clears PAST_DUE if this arrived during grace
+        subscription.grace_until = None
+        subscription.current_period_start = base if reset_period else subscription.current_period_end
+        subscription.current_period_end = add_billing_period(base, interval=plan.billing_interval.value)
+        if new_plan_id is not None:
+            subscription.plan_id = new_plan_id
+        if subscription.pending_plan_id == new_plan_id:
+            subscription.pending_plan_id = None  # consumed, whether it matched or is simply stale
+
+        action = (
+            "subscription.manual_upgraded_immediate"
+            if reset_period
+            else "subscription.manual_plan_changed" if new_plan_id else "subscription.manual_renewed"
+        )
+        audit_payload = {
+            "payment_id": str(payment_id), "amount": amount,
+            "current_period_end": subscription.current_period_end.isoformat(),
+        }
+        if new_plan_id is not None:
+            audit_payload["new_plan_id"] = str(new_plan_id)
+        await self._audit.record(entity_type="subscription", entity_id=subscription.id, action=action, payload=audit_payload)
+        await self._subscriptions.save(subscription)
+
+        return [
+            SubscriptionRenewedEvent(
+                user_id=str(subscription.user_id),
+                subscription_id=str(subscription.id),
+                plan_id=str(subscription.plan_id),
+                payment_id=str(payment_id),
+                amount=amount,
+                currency=currency,
+                current_period_end=subscription.current_period_end,
+            ),
+            self._entitlement_event(subscription),
+        ]
+
+    async def mark_manual_abandoned(self, subscription: Subscription) -> list[BaseEvent]:
+        """`subscription_worker`'s sweep for a MANUAL checkout order that was
+        created but never paid (see `SubscriptionRepository.list_manual_pending_abandoned`).
+        No Razorpay call — there was never a Razorpay Subscription object
+        for this row to begin with."""
+        subscription.status = SubscriptionStatus.EXPIRED
+        await self._audit.record(
+            entity_type="subscription", entity_id=subscription.id, action="subscription.manual_abandoned", payload={}
+        )
+        await self._subscriptions.save(subscription)
+
+        return [
+            SubscriptionExpiredEvent(
+                user_id=str(subscription.user_id),
+                subscription_id=str(subscription.id),
+                plan_id=str(subscription.plan_id),
+                expired_at=utcnow(),
+            ),
+            self._entitlement_event(subscription),
+        ]
+
     async def _get_or_create_provider_plan(self, plan: Plan) -> str:
         if plan.provider_plan_id:
             return plan.provider_plan_id
@@ -207,6 +418,7 @@ class SubscriptionService:
         cancel_at_period_end = sub.cancel_at_period_end
         sub.status = SubscriptionStatus.CANCELLED
         sub.cancelled_at = cancelled_at
+        sub.grace_until = None  # a terminal row shouldn't carry a stale grace deadline
         await self._audit.record(
             entity_type="subscription",
             entity_id=sub.id,
@@ -224,6 +436,62 @@ class SubscriptionService:
             ),
             self._entitlement_event(sub),
         ]
+
+    # ------------------------------------------------------------------
+    # Plan change (Payment Service 2.0, Phase 5) — upgrade or downgrade.
+    # Deferred-to-next-cycle covers both directions and both renewal
+    # modes; immediate is upgrade-only (validated by CheckoutService
+    # before either of these is reached) and is composed entirely from
+    # already-existing primitives — see the plan's Phase 5 for why no new,
+    # unverified Razorpay proration/plan-update API is needed at all.
+    # ------------------------------------------------------------------
+    async def request_plan_change(self, *, user_id: uuid.UUID, new_plan: Plan) -> Subscription:
+        """Schedules `new_plan` effective at the next billing cycle.
+        MANUAL: consulted by `CheckoutService.create_manual_renewal` for
+        the next renewal order's amount, then applied on capture (see
+        `handle_manual_payment_captured`). AUTO: applied by
+        `subscription_worker`'s `list_auto_plan_change_due` sweep once the
+        current period actually ends (`apply_auto_plan_change`, below)."""
+        subscription = await self.get_current_subscription(user_id=user_id)
+        if new_plan.id == subscription.plan_id:
+            raise PlanChangeNotAllowed("Already on this plan")
+
+        subscription.pending_plan_id = new_plan.id
+        await self._audit.record(
+            entity_type="subscription",
+            entity_id=subscription.id,
+            action="subscription.plan_change_scheduled",
+            payload={"new_plan_id": str(new_plan.id)},
+        )
+        await self._subscriptions.save(subscription)
+        return subscription
+
+    async def apply_auto_plan_change(self, subscription: Subscription) -> list[BaseEvent]:
+        """`subscription_worker`'s sweep for an AUTO subscription whose
+        scheduled plan change is now due (period has ended): cancels the
+        old Razorpay subscription for real, then creates a new one for the
+        pending plan — the exact same two primitives an immediate upgrade
+        composes synchronously, just fired here once the deferral window
+        has actually elapsed.
+
+        `create_subscription` publishes its own events synchronously (see
+        its own docstring) — this method's return value is only the
+        cancellation side's events; the new subscription's events already
+        went out from inside the nested `create_subscription` call.
+        """
+        new_plan_id = subscription.pending_plan_id
+        user_id = subscription.user_id
+
+        await self._razorpay.cancel_subscription(
+            provider_subscription_id=subscription.provider_subscription_id, cancel_at_cycle_end=False
+        )
+        cancel_events = await self._apply_cancelled(subscription, cancelled_at=utcnow())
+        subscription.pending_plan_id = None
+        await self._subscriptions.save(subscription)
+
+        new_plan = await self._plans.get_by_id(new_plan_id)
+        await self.create_subscription(user_id=user_id, plan=new_plan)
+        return cancel_events
 
     # ------------------------------------------------------------------
     # Provider-driven transitions — called only by payment_outbox_worker /
@@ -287,6 +555,7 @@ class SubscriptionService:
 
         was_trial = sub.status == SubscriptionStatus.TRIAL
         sub.status = SubscriptionStatus.ACTIVE
+        sub.grace_until = None  # clears a PAST_DUE grace window this reactivation resolves
         if current_period_end is not None:
             sub.current_period_end = current_period_end
 
@@ -361,12 +630,22 @@ class SubscriptionService:
         """Razorpay's `subscription.pending` webhook: a renewal charge
         attempt failed; Razorpay will retry a few times before halting.
         No granular event exists for this transition in the 9-event list —
-        only the entitlement snapshot changes."""
+        only the entitlement snapshot changes.
+
+        Sets `grace_until` here too (Phase 4), even though AUTO's own
+        `PAST_DUE` -> `EXPIRED` transition stays webhook-driven, not swept
+        locally (see `SubscriptionRepository.list_manual_grace_expired`) —
+        this is what lets `_entitlement_event` extend AUTO's access through
+        the grace window using the same field/logic MANUAL uses, rather
+        than a second, AUTO-specific grace computation.
+        """
         sub = await self._get_by_provider_subscription_id_or_raise(provider_subscription_id)
         if sub.status == SubscriptionStatus.PAST_DUE:
             return []
 
         sub.status = SubscriptionStatus.PAST_DUE
+        if sub.current_period_end is not None:
+            sub.grace_until = sub.current_period_end + timedelta(days=self._settings.subscription_grace_period_days)
         await self._audit.record(
             entity_type="subscription",
             entity_id=sub.id,
@@ -389,6 +668,7 @@ class SubscriptionService:
             return []
 
         sub.status = SubscriptionStatus.EXPIRED
+        sub.grace_until = None  # a terminal row shouldn't carry a stale grace deadline
         await self._audit.record(
             entity_type="subscription",
             entity_id=sub.id,
@@ -412,9 +692,24 @@ class SubscriptionService:
         return sub
 
     def _entitlement_event(self, sub: Subscription) -> EntitlementChangedEvent:
-        active = sub.status in (SubscriptionStatus.TRIAL, SubscriptionStatus.ACTIVE)
+        active = sub.status in (SubscriptionStatus.TRIAL, SubscriptionStatus.ACTIVE) or (
+            # A charge failing (or a MANUAL renewal being late) doesn't cut
+            # access off instantly — only once the grace window genuinely
+            # elapses. Applies uniformly to AUTO and MANUAL, since both set
+            # `grace_until` on entering PAST_DUE (see `mark_past_due` /
+            # `enter_manual_grace`) even though only MANUAL's row eventually
+            # gets locally force-expired by a sweep — AUTO's row stays
+            # webhook-driven either way. Fails CLOSED (not entitled) if
+            # `grace_until` is unset — should be unreachable in practice
+            # (`mark_past_due`/`enter_manual_grace` always set it), but an
+            # unknown deadline defaulting to "active forever" would be the
+            # wrong direction to fail in.
+            sub.status == SubscriptionStatus.PAST_DUE
+            and sub.grace_until is not None
+            and sub.grace_until > utcnow()
+        )
         trial = sub.status == SubscriptionStatus.TRIAL
-        effective_until = sub.trial_end if trial else sub.current_period_end
+        effective_until = sub.trial_end if trial else (sub.grace_until or sub.current_period_end)
         return EntitlementChangedEvent(
             user_id=str(sub.user_id),
             subscription_id=str(sub.id),
@@ -423,3 +718,47 @@ class SubscriptionService:
             trial=trial,
             effective_until=effective_until,
         )
+
+    # ------------------------------------------------------------------
+    # Grace period (Payment Service 2.0, Phase 4) — see
+    # `SubscriptionRepository.list_manual_active_period_ended`/
+    # `list_manual_grace_expired` for why the row-status-flipping sweep is
+    # MANUAL-only while `grace_until`/entitlement apply to both modes.
+    # ------------------------------------------------------------------
+    async def enter_manual_grace(self, subscription: Subscription) -> list[BaseEvent]:
+        """`subscription_worker`'s sweep for a MANUAL subscription whose
+        `current_period_end` has passed while still `ACTIVE` — enters the
+        grace window rather than expiring immediately."""
+        subscription.status = SubscriptionStatus.PAST_DUE
+        subscription.grace_until = subscription.current_period_end + timedelta(
+            days=self._settings.subscription_grace_period_days
+        )
+        await self._audit.record(
+            entity_type="subscription",
+            entity_id=subscription.id,
+            action="subscription.manual_grace_started",
+            payload={"grace_until": subscription.grace_until.isoformat()},
+        )
+        await self._subscriptions.save(subscription)
+        return [self._entitlement_event(subscription)]
+
+    async def mark_manual_expired_after_grace(self, subscription: Subscription) -> list[BaseEvent]:
+        """`subscription_worker`'s sweep for a MANUAL subscription whose
+        `grace_until` deadline has passed with no renewal payment — Sendlo
+        is the sole authority for this transition (no external provider
+        will ever confirm it)."""
+        subscription.status = SubscriptionStatus.EXPIRED
+        subscription.grace_until = None
+        await self._audit.record(
+            entity_type="subscription", entity_id=subscription.id, action="subscription.manual_grace_expired", payload={}
+        )
+        await self._subscriptions.save(subscription)
+        return [
+            SubscriptionExpiredEvent(
+                user_id=str(subscription.user_id),
+                subscription_id=str(subscription.id),
+                plan_id=str(subscription.plan_id),
+                expired_at=utcnow(),
+            ),
+            self._entitlement_event(subscription),
+        ]

@@ -2,18 +2,22 @@
 
 import uuid
 
+import httpx
 import pytest
+import respx
 from fastapi.testclient import TestClient
 
 from app.core.config import get_settings
 from app.db.session import database
 from app.main import app
-from app.models.enums import BillingInterval
+from app.models.enums import BillingInterval, PaymentStatus
 from app.models.payment import Payment
 from app.models.plan import Plan
 from app.repositories.payment_repository import PaymentRepository
 from app.repositories.plan_repository import PlanRepository
 from sendlo_shared.security import create_access_token
+
+BASE_URL = "https://api.razorpay.com/v1"
 
 
 def _auth_header(user_id: uuid.UUID) -> dict[str, str]:
@@ -31,12 +35,14 @@ def client():
         yield test_client
 
 
-async def _make_committed_payment(*, user_id: uuid.UUID) -> Payment:
+async def _make_committed_payment(*, user_id: uuid.UUID, status: PaymentStatus = PaymentStatus.CREATED) -> Payment:
     async with database.session_scope() as session:
         plan = await PlanRepository(session).create(
             Plan(slug=f"pay-api-{uuid.uuid4().hex[:8]}", name="Plan", amount=100, currency="INR", billing_interval=BillingInterval.ONE_TIME)
         )
-        payment = await PaymentRepository(session).create(Payment(user_id=user_id, plan_id=plan.id, amount=100, currency="INR"))
+        payment = await PaymentRepository(session).create(
+            Payment(user_id=user_id, plan_id=plan.id, amount=100, currency="INR", status=status)
+        )
     await database.dispose()
     return payment
 
@@ -75,3 +81,42 @@ async def test_get_own_payment_returns_200(client):
     response = client.get(f"/api/v1/payments/{payment.id}", headers=_auth_header(user_id))
     assert response.status_code == 200
     assert response.json()["data"]["id"] == str(payment.id)
+
+
+def test_retry_requires_authentication(client):
+    response = client.post(f"/api/v1/payments/{uuid.uuid4()}/retry")
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_retry_returns_404_for_unowned_payment(client):
+    payment = await _make_committed_payment(user_id=uuid.uuid4(), status=PaymentStatus.FAILED)
+
+    response = client.post(f"/api/v1/payments/{payment.id}/retry", headers=_auth_header(uuid.uuid4()))
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_retry_returns_409_for_non_failed_payment(client):
+    user_id = uuid.uuid4()
+    payment = await _make_committed_payment(user_id=user_id, status=PaymentStatus.CAPTURED)
+
+    response = client.post(f"/api/v1/payments/{payment.id}/retry", headers=_auth_header(user_id))
+    assert response.status_code == 409
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_retry_failed_one_time_payment_returns_new_checkout(client):
+    respx.post(f"{BASE_URL}/orders").mock(return_value=httpx.Response(200, json={"id": "order_api_retry"}))
+    user_id = uuid.uuid4()
+    payment = await _make_committed_payment(user_id=user_id, status=PaymentStatus.FAILED)
+
+    response = client.post(f"/api/v1/payments/{payment.id}/retry", headers=_auth_header(user_id))
+
+    assert response.status_code == 201
+    data = response.json()["data"]
+    assert data["payment_id"] == str(payment.id)
+    assert data["checkout"]["checkout_type"] == "order"
+    assert data["checkout"]["order_id"] == "order_api_retry"
+    assert data["checkout"]["payment_id"] != str(payment.id)

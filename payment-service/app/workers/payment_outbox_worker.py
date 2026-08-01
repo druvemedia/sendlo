@@ -67,7 +67,29 @@ async def _handle_payment_captured(payload: dict, *, session, razorpay: Razorpay
         payment_repo=PaymentRepository(session), audit_log_repo=AuditLogRepository(session)
     )
     event = await payment_service.record_captured(payload=payload)
-    return [event] if event else []
+    if event is None:
+        return []
+
+    events: list[BaseEvent] = [event]
+    if event.subscription_id:
+        # This captured payment is linked to a Subscription — reachable
+        # only for a MANUAL row (see `_checkout_manual`/`create_manual_renewal`
+        # in CheckoutService; AUTO's own subscription charges arrive via the
+        # separate `subscription.charged` webhook / `_handle_subscription_charged`
+        # below, never through here). Whether this is the first payment
+        # (activation) or a later one (renewal) is decided inside
+        # `handle_manual_payment_captured` from the subscription's own
+        # current status — this call site doesn't need to know which.
+        subscription_service = _build_subscription_service(session, razorpay=razorpay)
+        manual_events = await subscription_service.handle_manual_payment_captured(
+            subscription_id=uuid.UUID(event.subscription_id),
+            payment_id=uuid.UUID(event.payment_id),
+            plan_id=uuid.UUID(event.plan_id),
+            amount=event.amount,
+            currency=event.currency,
+        )
+        events.extend(manual_events)
+    return events
 
 
 async def _handle_payment_failed(payload: dict, *, session, razorpay: RazorpayProvider) -> list[BaseEvent]:
@@ -163,6 +185,22 @@ async def _handle_subscription_pending(payload: dict, *, session, razorpay: Razo
     return await subscription_service.mark_past_due(provider_subscription_id=provider_subscription_id)
 
 
+async def _handle_payment_refunded(payload: dict, *, session, razorpay: RazorpayProvider) -> list[BaseEvent]:
+    payment_service = PaymentService(
+        payment_repo=PaymentRepository(session), audit_log_repo=AuditLogRepository(session)
+    )
+    event = await payment_service.record_refunded(payload=payload)
+    return [event] if event else []
+
+
+async def _handle_payment_disputed(payload: dict, *, session, razorpay: RazorpayProvider) -> list[BaseEvent]:
+    payment_service = PaymentService(
+        payment_repo=PaymentRepository(session), audit_log_repo=AuditLogRepository(session)
+    )
+    event = await payment_service.record_disputed(payload=payload)
+    return [event] if event else []
+
+
 async def _handle_invoice_paid(payload: dict, *, session, razorpay: RazorpayProvider) -> list[BaseEvent]:
     invoice_service = InvoiceService(
         invoice_repo=InvoiceRepository(session),
@@ -173,9 +211,19 @@ async def _handle_invoice_paid(payload: dict, *, session, razorpay: RazorpayProv
     return []
 
 
+# "refund.processed" and "payment.dispute.created" are Razorpay's
+# documented event-type strings for these webhooks — NOT independently
+# re-confirmed against a real Razorpay test-mode refund/dispute in this
+# session (flagged in the plan's "Items Requiring Live Verification" list).
+# `_process_event`'s unrecognized-event-type path is SILENT (marks
+# PUBLISHED, logs at info level, no error) — if either string is wrong,
+# refunds/disputes will vanish with no alert. Verify against a real
+# `webhook_events.event_type` row before trusting this in production.
 _HANDLERS = {
     "payment.captured": _handle_payment_captured,
     "payment.failed": _handle_payment_failed,
+    "refund.processed": _handle_payment_refunded,
+    "payment.dispute.created": _handle_payment_disputed,
     "subscription.authenticated": _handle_subscription_authenticated,
     "subscription.activated": _handle_subscription_activated,
     "subscription.charged": _handle_subscription_charged,

@@ -28,6 +28,8 @@ async def test_seed_plans_is_idempotent_and_creates_expected_slugs():
             assert plan is not None
             assert plan.amount == spec["amount"]
             assert plan.billing_interval == spec["billing_interval"]
+            assert plan.limits == spec["limits"]
+            assert plan.features == spec["features"]
 
 
 async def test_seed_plans_updates_amount_on_re_run(monkeypatch):

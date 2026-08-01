@@ -15,7 +15,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
-from app.models.enums import SubscriptionStatus
+from app.models.enums import RenewalMode, SubscriptionStatus
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
 
 
@@ -56,6 +56,46 @@ class Subscription(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # the create-subscription response) — handed to the user to complete
     # checkout, and what the guided live-verification step uses.
     short_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+    # Payment Service 2.0: AUTO (a real Razorpay Subscription,
+    # provider_subscription_id populated) vs. MANUAL (no Razorpay
+    # Subscription object at all — a one-time order, renewed by paying
+    # again). Chosen at checkout time.
+    renewal_mode: Mapped[RenewalMode] = mapped_column(
+        Enum(
+            RenewalMode,
+            name="renewal_mode_enum",
+            schema=Base.metadata.schema,
+            native_enum=True,
+            values_callable=lambda enum: [e.value for e in enum],
+        ),
+        nullable=False,
+        default=RenewalMode.AUTO,
+        server_default=RenewalMode.AUTO.value,
+    )
+    # Set when status transitions to PAST_DUE (either AUTO's mark_past_due
+    # or MANUAL's expiry sweep) to `current_period_end + grace_period_days`;
+    # cleared back to NULL on reactivation. Stored explicitly rather than
+    # recomputed from current_period_end everywhere it's needed, so a
+    # billing page can show "grace ends in N days" off this one column.
+    grace_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Set by POST /checkout/verify once Checkout.js's client-side callback
+    # signature is confirmed valid — same role as Payment.client_verified_at,
+    # for the subscription checkout path. Never implies `status` changed.
+    client_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Payment Service 2.0, Phase 5: a scheduled plan change effective at the
+    # next billing cycle — deliberately independent of `cancel_at_period_end`
+    # (a scheduled plan change and a scheduled real cancellation are two
+    # separate concepts, each with its own sweep). MANUAL: consulted at the
+    # next renewal charge. AUTO: consulted by `subscription_worker`'s
+    # `list_auto_plan_change_due` sweep.
+    pending_plan_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey(f"{Base.metadata.schema}.plans.id", name="fk_subscriptions_pending_plan_id"),
+        nullable=True,
+    )
 
     __table_args__ = (
         Index(

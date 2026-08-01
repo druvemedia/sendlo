@@ -424,6 +424,40 @@ class PaymentFailedEvent(BaseEvent):
     error_description: str | None = None
 
 
+class PaymentRefundedEvent(BaseEvent):
+    """Published by payment-service's outbox worker on Razorpay's refund
+    webhook (Payment Service 2.0, Phase 4) — recording only, no automatic
+    entitlement revocation. Whether a refund should also cancel/expire an
+    associated MANUAL subscription is a deliberate follow-up product
+    decision, not made here — see `PaymentService.record_refunded`."""
+
+    event_name: Literal["payment.refunded"] = "payment.refunded"
+
+    user_id: str
+    payment_id: str
+    provider_payment_id: str
+    subscription_id: str | None = None
+    plan_id: str
+    amount: int
+    currency: str = "INR"
+    is_partial: bool = False
+
+
+class PaymentDisputeCreatedEvent(BaseEvent):
+    """Published by payment-service's outbox worker on Razorpay's dispute/
+    chargeback webhook (Payment Service 2.0, Phase 4) — recording only, same
+    reasoning as `PaymentRefundedEvent`."""
+
+    event_name: Literal["payment.dispute_created"] = "payment.dispute_created"
+
+    user_id: str
+    payment_id: str
+    provider_payment_id: str
+    amount: int
+    currency: str = "INR"
+    reason: str | None = None
+
+
 class SubscriptionCreatedEvent(BaseEvent):
     """Published by payment-service's SubscriptionService right after the
     local row + Razorpay subscription are created — status is `PENDING`
@@ -561,6 +595,8 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     InstagramStatusChangedEvent.model_fields["event_name"].default: InstagramStatusChangedEvent,
     PaymentSucceededEvent.model_fields["event_name"].default: PaymentSucceededEvent,
     PaymentFailedEvent.model_fields["event_name"].default: PaymentFailedEvent,
+    PaymentRefundedEvent.model_fields["event_name"].default: PaymentRefundedEvent,
+    PaymentDisputeCreatedEvent.model_fields["event_name"].default: PaymentDisputeCreatedEvent,
     SubscriptionCreatedEvent.model_fields["event_name"].default: SubscriptionCreatedEvent,
     SubscriptionActivatedEvent.model_fields["event_name"].default: SubscriptionActivatedEvent,
     SubscriptionRenewedEvent.model_fields["event_name"].default: SubscriptionRenewedEvent,

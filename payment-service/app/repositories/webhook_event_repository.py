@@ -7,7 +7,7 @@ mirror of webhook-service's `EventRepository`.
 
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -91,3 +91,18 @@ class WebhookEventRepository:
         event.last_error = error
         event.next_retry_at = next_retry_at
         await self._session.flush()
+
+    async def get_oldest_pending(self) -> WebhookEvent | None:
+        """`GET /billing/health`'s dead-man's-switch signal for `payment_outbox_worker`
+        — how long the oldest unprocessed row has been waiting."""
+        stmt = (
+            select(WebhookEvent)
+            .where(WebhookEvent.processing_status == ProcessingStatus.PENDING)
+            .order_by(WebhookEvent.created_at)
+            .limit(1)
+        )
+        return await self._session.scalar(stmt)
+
+    async def count_failed(self) -> int:
+        stmt = select(func.count()).select_from(WebhookEvent).where(WebhookEvent.processing_status == ProcessingStatus.FAILED)
+        return await self._session.scalar(stmt) or 0

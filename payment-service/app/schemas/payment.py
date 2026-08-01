@@ -3,6 +3,8 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
+from app.schemas.checkout import CheckoutResponse
+
 
 class PaymentResponse(BaseModel):
     id: UUID
@@ -20,3 +22,15 @@ class PaymentResponse(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class PaymentRetryResponse(BaseModel):
+    """`POST /payments/{id}/retry` — `checkout` is the exact same
+    `CheckoutResponse` shape `POST /checkout/order` already returns, not a
+    new one; the frontend already knows how to launch Checkout.js from it.
+    `payment_id` here is the ORIGINAL failed payment (for reference), not
+    the new one — that lives at `checkout.payment_id`.
+    """
+
+    payment_id: UUID
+    checkout: CheckoutResponse

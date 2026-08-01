@@ -11,6 +11,16 @@ from functools import lru_cache
 from pydantic import Field
 from sendlo_shared.config import BaseServiceSettings
 
+# Free tier has no `plans` row (see Plan model docstring — "Free" is
+# represented as "no non-terminal Subscription exists", not a fake
+# amount=0 Plan). These are the fallback limits/features GET /plans/current
+# and GET /billing/status use when a caller has no current subscription.
+# Not `Field`-driven from the environment (unlike Razorpay credentials or
+# tuning knobs) since these are product-catalog data, same category as
+# `seed_plans.py`'s `_PLANS` list — edited in code, not per-deployment config.
+DEFAULT_FREE_TIER_LIMITS: dict = {"connected_accounts": 1, "automations": 3}
+DEFAULT_FREE_TIER_FEATURES: dict = {"interactive_buttons": False, "priority_support": False, "workflow_steps": "limited"}
+
 
 class Settings(BaseServiceSettings):
     service_name: str = Field(default="payment-service", alias="SERVICE_NAME")
@@ -46,6 +56,18 @@ class Settings(BaseServiceSettings):
     subscription_reconcile_grace_minutes: int = Field(
         default=60, alias="SUBSCRIPTION_RECONCILE_GRACE_MINUTES"
     )
+    # How long a PAST_DUE subscription (AUTO or MANUAL) keeps
+    # subscription_active=True in EntitlementChangedEvent after
+    # current_period_end passes, before the worker expires it for real.
+    subscription_grace_period_days: int = Field(default=3, alias="SUBSCRIPTION_GRACE_PERIOD_DAYS")
+    # A MANUAL subscription's checkout order that's never paid — the row
+    # stays PENDING and occupies the one-non-terminal-subscription-per-user
+    # slot until subscription_worker's sweep abandons it after this window.
+    manual_checkout_abandon_minutes: int = Field(default=60, alias="MANUAL_CHECKOUT_ABANDON_MINUTES")
+
+    # --- Free tier fallback (see DEFAULT_FREE_TIER_LIMITS/FEATURES above) ---
+    free_tier_limits: dict = Field(default=DEFAULT_FREE_TIER_LIMITS)
+    free_tier_features: dict = Field(default=DEFAULT_FREE_TIER_FEATURES)
 
 
 @lru_cache

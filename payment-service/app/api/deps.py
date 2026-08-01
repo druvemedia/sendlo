@@ -15,7 +15,11 @@ from app.repositories.payment_repository import PaymentRepository
 from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
 from app.repositories.webhook_event_repository import WebhookEventRepository
+from app.services.billing_health_service import BillingHealthService
+from app.services.billing_service import BillingService
 from app.services.checkout_service import CheckoutService
+from app.services.checkout_session_service import CheckoutSessionService
+from app.services.checkout_verify_service import CheckoutVerifyService
 from app.services.invoice_service import InvoiceService
 from app.services.payment_service import PaymentService
 from app.services.plan_service import PlanService
@@ -51,6 +55,34 @@ def get_checkout_service(db: AsyncSession = Depends(get_db)) -> CheckoutService:
         subscription_service=get_subscription_service(db),
         razorpay=RazorpayProvider(settings),
         redis_client=redis_client,
+        audit_log_repo=AuditLogRepository(db),
+    )
+
+
+def get_checkout_verify_service(db: AsyncSession = Depends(get_db)) -> CheckoutVerifyService:
+    return CheckoutVerifyService(
+        settings=settings, payment_repo=PaymentRepository(db), subscription_repo=SubscriptionRepository(db)
+    )
+
+
+def get_checkout_session_service(db: AsyncSession = Depends(get_db)) -> CheckoutSessionService:
+    return CheckoutSessionService(
+        payment_repo=PaymentRepository(db),
+        subscription_repo=SubscriptionRepository(db),
+        plan_repo=PlanRepository(db),
+    )
+
+
+def get_billing_service(db: AsyncSession = Depends(get_db)) -> BillingService:
+    return BillingService(subscription_repo=SubscriptionRepository(db), plan_repo=PlanRepository(db))
+
+
+def get_billing_health_service(db: AsyncSession = Depends(get_db)) -> BillingHealthService:
+    return BillingHealthService(
+        webhook_event_repo=WebhookEventRepository(db),
+        subscription_repo=SubscriptionRepository(db),
+        razorpay=RazorpayProvider(settings),
+        settings=settings,
     )
 
 

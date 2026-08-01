@@ -161,3 +161,22 @@ class RazorpayProvider:
     async def fetch_payment(self, *, provider_payment_id: str) -> dict:
         """GET /payments/{id}."""
         return await self._get(f"/payments/{provider_payment_id}")
+
+    # ------------------------------------------------------------------
+    # Operational
+    # ------------------------------------------------------------------
+    async def ping(self) -> bool:
+        """`GET /billing/health`'s Razorpay-reachability check — a minimal
+        authenticated read (`GET /payments?count=1`, the cheapest documented
+        list endpoint), never raising: any failure (network, auth, Razorpay
+        outage) just means "not reachable," which is exactly what a health
+        probe should report, not propagate as an error to its own caller.
+        Deliberately bypasses `_get`'s `ExternalServiceException` wrapping —
+        this is the one call site that needs a bool, not an exception.
+        """
+        try:
+            response = await self._http.get("/payments", params={"count": 1})
+            response.raise_for_status()
+            return True
+        except httpx.HTTPError:
+            return False
