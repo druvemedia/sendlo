@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import pytest_asyncio
 
 from app.core.config import Settings
 from app.models.enums import DeliveryStatus
@@ -17,10 +18,33 @@ from app.repositories.instagram_account_repository import InstagramAccountReposi
 from app.repositories.message_delivery_repository import MessageDeliveryRepository
 from app.services.delivery_manager import DeliveryManager
 from app.services.eligibility_checker import EligibilityChecker
+from sendlo_shared.cache import WatermarkCacheEntry, WatermarkConfig, watermark_cache_key
 from sendlo_shared.exceptions import ExternalServiceException
+from sendlo_shared.redis import RedisClient
 
 from tests.fake_event_publisher import FakeEventPublisher
 from tests.fake_graph_client import FakeInstagramGraphClient
+from tests.redis_test_utils import isolated_redis_url
+
+REDIS_URL = isolated_redis_url()
+
+
+@pytest_asyncio.fixture
+async def redis_client():
+    client = RedisClient(REDIS_URL)
+    yield client
+    await client.close()
+
+
+async def _disable_watermark(redis_client: RedisClient, user_id) -> None:
+    """Not every test in this file cares about watermark behavior (that's
+    `test_delivery_manager_watermark.py`'s job) — this keeps their exact
+    message-content assertions unaffected by the free-tier-default-enabled
+    fallback (see `delivery_manager.py`'s `_FREE_TIER_WATERMARK`)."""
+    await redis_client.set_json(
+        watermark_cache_key(str(user_id)),
+        WatermarkCacheEntry(subscription_active=True, watermark=WatermarkConfig(enabled=False)).model_dump(),
+    )
 
 
 class StubRateLimiter:
@@ -66,7 +90,7 @@ async def _make_delivery(db_session, *, instagram_account_id, user_id, comment_c
     )
 
 
-def _manager(db_session, *, graph_client, rate_limiter, settings=None) -> DeliveryManager:
+def _manager(db_session, *, graph_client, rate_limiter, redis_client, settings=None) -> DeliveryManager:
     return DeliveryManager(
         settings=settings or _settings(),
         delivery_repo=MessageDeliveryRepository(db_session),
@@ -75,11 +99,12 @@ def _manager(db_session, *, graph_client, rate_limiter, settings=None) -> Delive
         rate_limiter=rate_limiter,
         graph_client=graph_client,
         event_publisher=FakeEventPublisher(),
+        redis_client=redis_client,
     )
 
 
 @pytest.mark.asyncio
-async def test_eligible_healthy_account_sends_and_marks_sent(db_session):
+async def test_eligible_healthy_account_sends_and_marks_sent(db_session, redis_client):
     account = await _make_account(db_session)
     delivery = await _make_delivery(db_session, instagram_account_id=account.id, user_id=account.user_id)
     graph_client = FakeInstagramGraphClient()
@@ -92,6 +117,7 @@ async def test_eligible_healthy_account_sends_and_marks_sent(db_session):
         rate_limiter=StubRateLimiter(limited=False),
         graph_client=graph_client,
         event_publisher=publisher,
+        redis_client=redis_client,
     )
 
     await manager.attempt_delivery(delivery)
@@ -107,14 +133,14 @@ async def test_eligible_healthy_account_sends_and_marks_sent(db_session):
 
 
 @pytest.mark.asyncio
-async def test_ineligible_comment_marks_failed_without_sending(db_session):
+async def test_ineligible_comment_marks_failed_without_sending(db_session, redis_client):
     account = await _make_account(db_session)
     old_comment = datetime.now(timezone.utc) - timedelta(hours=48)
     delivery = await _make_delivery(
         db_session, instagram_account_id=account.id, user_id=account.user_id, comment_created_at=old_comment
     )
     graph_client = FakeInstagramGraphClient()
-    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False))
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False), redis_client=redis_client)
 
     await manager.attempt_delivery(delivery)
 
@@ -123,10 +149,10 @@ async def test_ineligible_comment_marks_failed_without_sending(db_session):
 
 
 @pytest.mark.asyncio
-async def test_missing_account_marks_failed_without_sending(db_session):
+async def test_missing_account_marks_failed_without_sending(db_session, redis_client):
     delivery = await _make_delivery(db_session, instagram_account_id=uuid.uuid4(), user_id=uuid.uuid4())
     graph_client = FakeInstagramGraphClient()
-    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False))
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False), redis_client=redis_client)
 
     await manager.attempt_delivery(delivery)
 
@@ -135,11 +161,11 @@ async def test_missing_account_marks_failed_without_sending(db_session):
 
 
 @pytest.mark.asyncio
-async def test_disconnected_account_marks_failed_without_sending(db_session):
+async def test_disconnected_account_marks_failed_without_sending(db_session, redis_client):
     account = await _make_account(db_session, connected=False)
     delivery = await _make_delivery(db_session, instagram_account_id=account.id, user_id=account.user_id)
     graph_client = FakeInstagramGraphClient()
-    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False))
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False), redis_client=redis_client)
 
     await manager.attempt_delivery(delivery)
 
@@ -148,11 +174,11 @@ async def test_disconnected_account_marks_failed_without_sending(db_session):
 
 
 @pytest.mark.asyncio
-async def test_rate_limited_schedules_retry_without_sending(db_session):
+async def test_rate_limited_schedules_retry_without_sending(db_session, redis_client):
     account = await _make_account(db_session)
     delivery = await _make_delivery(db_session, instagram_account_id=account.id, user_id=account.user_id)
     graph_client = FakeInstagramGraphClient()
-    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=True))
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=True), redis_client=redis_client)
 
     await manager.attempt_delivery(delivery)
 
@@ -163,13 +189,14 @@ async def test_rate_limited_schedules_retry_without_sending(db_session):
 
 
 @pytest.mark.asyncio
-async def test_send_failure_schedules_retry(db_session):
+async def test_send_failure_schedules_retry(db_session, redis_client):
     account = await _make_account(db_session)
     delivery = await _make_delivery(db_session, instagram_account_id=account.id, user_id=account.user_id)
     graph_client = FakeInstagramGraphClient()
     graph_client.raise_on_send = ExternalServiceException("Meta API 500")
     manager = _manager(
-        db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False), settings=_settings(DELIVERY_MAX_ATTEMPTS=8)
+        db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False),
+        redis_client=redis_client, settings=_settings(DELIVERY_MAX_ATTEMPTS=8),
     )
 
     await manager.attempt_delivery(delivery)
@@ -180,7 +207,7 @@ async def test_send_failure_schedules_retry(db_session):
 
 
 @pytest.mark.asyncio
-async def test_send_failure_at_max_attempts_gives_up(db_session):
+async def test_send_failure_at_max_attempts_gives_up(db_session, redis_client):
     account = await _make_account(db_session)
     delivery = await _make_delivery(db_session, instagram_account_id=account.id, user_id=account.user_id)
     delivery.attempts = 2  # one more failure hits DELIVERY_MAX_ATTEMPTS=3
@@ -195,6 +222,7 @@ async def test_send_failure_at_max_attempts_gives_up(db_session):
         rate_limiter=StubRateLimiter(limited=False),
         graph_client=graph_client,
         event_publisher=publisher,
+        redis_client=redis_client,
     )
 
     await manager.attempt_delivery(delivery)
@@ -210,10 +238,11 @@ async def test_send_failure_at_max_attempts_gives_up(db_session):
 
 
 @pytest.mark.asyncio
-async def test_send_message_now_sends_via_send_api_not_private_reply(db_session):
+async def test_send_message_now_sends_via_send_api_not_private_reply(db_session, redis_client):
     account = await _make_account(db_session)
+    await _disable_watermark(redis_client, account.user_id)  # this test is about the send path, not watermarking
     graph_client = FakeInstagramGraphClient()
-    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False))
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False), redis_client=redis_client)
 
     meta_message_id = await manager.send_message_now(
         instagram_account_id=account.id, user_id=account.user_id, recipient_id="fan-1", message="Welcome back!"
@@ -239,12 +268,12 @@ async def test_send_message_now_does_not_check_eligibility():
 
 
 @pytest.mark.asyncio
-async def test_send_message_now_raises_for_disconnected_account(db_session):
+async def test_send_message_now_raises_for_disconnected_account(db_session, redis_client):
     from app.services.exceptions import AccountUnavailable
 
     account = await _make_account(db_session, connected=False)
     graph_client = FakeInstagramGraphClient()
-    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False))
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=False), redis_client=redis_client)
 
     with pytest.raises(AccountUnavailable):
         await manager.send_message_now(
@@ -255,12 +284,12 @@ async def test_send_message_now_raises_for_disconnected_account(db_session):
 
 
 @pytest.mark.asyncio
-async def test_send_message_now_raises_when_rate_limited(db_session):
+async def test_send_message_now_raises_when_rate_limited(db_session, redis_client):
     from app.services.exceptions import MetaRateLimited
 
     account = await _make_account(db_session)
     graph_client = FakeInstagramGraphClient()
-    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=True))
+    manager = _manager(db_session, graph_client=graph_client, rate_limiter=StubRateLimiter(limited=True), redis_client=redis_client)
 
     with pytest.raises(MetaRateLimited):
         await manager.send_message_now(

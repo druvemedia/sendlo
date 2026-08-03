@@ -140,6 +140,31 @@ async def test_one_time_checkout_returns_local_payment_id(client):
 
 
 # ----------------------------------------------------------------------
+# Payment Service 2.0.1 — allow_auto_subscription / allow_manual_payment gate
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_checkout_returns_409_when_manual_payment_disallowed(client):
+    plan = await _make_committed_plan(billing_interval=BillingInterval.MONTHLY, allow_manual_payment=False)
+
+    response = client.post(
+        "/api/v1/checkout/order", json={"plan_id": str(plan.id), "renewal_mode": "MANUAL"}, headers=_auth_header()
+    )
+
+    assert response.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_checkout_returns_409_when_auto_subscription_disallowed(client):
+    plan = await _make_committed_plan(billing_interval=BillingInterval.MONTHLY, allow_auto_subscription=False)
+
+    response = client.post("/api/v1/checkout/order", json={"plan_id": str(plan.id)}, headers=_auth_header())
+
+    assert response.status_code == 409
+
+
+# ----------------------------------------------------------------------
 # POST /checkout/verify
 # ----------------------------------------------------------------------
 

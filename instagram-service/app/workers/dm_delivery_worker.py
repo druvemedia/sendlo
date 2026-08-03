@@ -37,6 +37,7 @@ def _make_delivery_manager(session, settings: Settings) -> DeliveryManager:
         rate_limiter=MetaRateLimiter(redis_client, settings=settings),
         graph_client=graph_client,
         event_publisher=event_publisher,
+        redis_client=redis_client,
     )
 
 

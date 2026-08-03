@@ -28,6 +28,7 @@ from app.services.exceptions import (
     PaymentNotRetryable,
     PlanChangeNotAllowed,
     PlanNotFound,
+    RenewalModeNotAllowed,
     SubscriptionNotFound,
 )
 from app.services.razorpay_provider import RazorpayProvider
@@ -248,6 +249,44 @@ async def test_manual_renewal_mode_respects_one_non_terminal_subscription_per_us
         await service.create_checkout(
             user_id=user_id, plan_id=plan.id, idempotency_key=str(uuid.uuid4()), renewal_mode=RenewalMode.MANUAL
         )
+
+
+# ----------------------------------------------------------------------
+# Payment Service 2.0.1 — allow_auto_subscription / allow_manual_payment gate
+# ----------------------------------------------------------------------
+
+
+async def test_manual_checkout_rejected_when_plan_disallows_manual_payment(db_session, redis_client):
+    plan = await _make_plan(db_session, billing_interval=BillingInterval.MONTHLY, allow_manual_payment=False)
+    service = _make_checkout_service(db_session, redis_client=redis_client)
+
+    with pytest.raises(RenewalModeNotAllowed):
+        await service.create_checkout(
+            user_id=uuid.uuid4(), plan_id=plan.id, idempotency_key=str(uuid.uuid4()), renewal_mode=RenewalMode.MANUAL
+        )
+
+
+@respx.mock
+async def test_auto_checkout_rejected_when_plan_disallows_auto_subscription(db_session, redis_client):
+    plan = await _make_plan(db_session, billing_interval=BillingInterval.MONTHLY, allow_auto_subscription=False)
+    service = _make_checkout_service(db_session, redis_client=redis_client)
+
+    with pytest.raises(RenewalModeNotAllowed):
+        await service.create_checkout(user_id=uuid.uuid4(), plan_id=plan.id, idempotency_key=str(uuid.uuid4()))
+
+
+async def test_one_time_checkout_ignores_renewal_mode_gate_entirely(db_session, redis_client):
+    """A ONE_TIME plan's renewal_mode branch never runs at all (see
+    `create_checkout`) — allow_auto_subscription/allow_manual_payment must
+    never block it even if both were somehow set False."""
+    with respx.mock:
+        respx.post(f"{BASE_URL}/orders").mock(return_value=httpx.Response(200, json={"id": "order_ot"}))
+        plan = await _make_plan(db_session, allow_auto_subscription=False, allow_manual_payment=False)
+        service = _make_checkout_service(db_session, redis_client=redis_client)
+
+        result = await service.create_checkout(user_id=uuid.uuid4(), plan_id=plan.id, idempotency_key=str(uuid.uuid4()))
+
+    assert result.checkout_type == "order"
 
 
 async def test_manual_renewal_order_requires_a_subscription_at_all(db_session, redis_client):

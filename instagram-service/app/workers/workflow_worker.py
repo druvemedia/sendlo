@@ -45,6 +45,7 @@ def _make_engine(session, settings: Settings) -> WorkflowEngine:
         rate_limiter=rate_limiter,
         graph_client=graph_client,
         event_publisher=event_publisher,
+        redis_client=redis_client,
     )
     guard = MetaCallGuard(account_repo=account_repo, rate_limiter=rate_limiter)
     return WorkflowEngine(

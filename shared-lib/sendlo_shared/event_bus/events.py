@@ -31,6 +31,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from sendlo_shared.cache import WatermarkConfig
 from sendlo_shared.utils import utcnow
 
 
@@ -573,6 +574,12 @@ class EntitlementChangedEvent(BaseEvent):
     subscription_active: bool
     trial: bool = False
     effective_until: datetime | None = None
+    # Payment Service 2.0.2: the current plan's DM watermark config, read
+    # from `Plan.features.branding.watermark` at event-construction time.
+    # `None` only if the plan has no `branding.watermark` key configured
+    # at all — distinct from `WatermarkConfig(enabled=False)`, which means
+    # the plan explicitly has watermarking off.
+    watermark: WatermarkConfig | None = None
 
 
 EVENT_REGISTRY: dict[str, type[BaseEvent]] = {

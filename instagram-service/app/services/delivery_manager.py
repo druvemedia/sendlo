@@ -29,12 +29,31 @@ from app.services.exceptions import AccountUnavailable, DeliveryIneligible, Meta
 from app.services.graph_client import InstagramGraphClient
 from app.services.meta_call_guard import MetaCallGuard
 from app.services.rate_limiter import MetaRateLimiter
+from sendlo_shared.cache import WatermarkConfig
 from sendlo_shared.event_bus import DMSentEvent, EventPublisher
 from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.logging import get_logger
+from sendlo_shared.redis import RedisClient
 from sendlo_shared.utils import capped_exponential_backoff_seconds
+from sendlo_shared.watermark import get_watermark_config
 
 logger = get_logger("instagram-service.delivery_manager")
+
+# Payment Service 2.0.2: the fallback applied whenever `payment-service`
+# has never told us otherwise about a sender — no confirmed active paid
+# entitlement structurally *is* Free tier (a Free user never has a
+# `Subscription` row, so never populates the watermark cache at all), and
+# Free tier's product intent is watermark-on. A small, deliberately
+# duplicated constant against `payment-service`'s own
+# `DEFAULT_FREE_TIER_FEATURES["branding"]["watermark"]`
+# (`payment-service/app/core/config.py`) — the free tier's defaults are
+# already a static, deploy-time constant with no runtime source of truth
+# to fetch from, so this isn't a new kind of staleness risk. Keep the two
+# in sync if either ever changes.
+_FREE_TIER_WATERMARK = WatermarkConfig(
+    enabled=True, type="text", text="Powered by Sendlo", position="footer",
+)
+_WATERMARK_SEPARATOR = "\n\n"
 
 
 class DeliveryManager:
@@ -48,6 +67,7 @@ class DeliveryManager:
         rate_limiter: MetaRateLimiter,
         graph_client: InstagramGraphClient,
         event_publisher: EventPublisher,
+        redis_client: RedisClient,
     ) -> None:
         self._settings = settings
         self._deliveries = delivery_repo
@@ -55,6 +75,24 @@ class DeliveryManager:
         self._guard = MetaCallGuard(account_repo=account_repo, rate_limiter=rate_limiter)
         self._graph = graph_client
         self._events = event_publisher
+        self._redis = redis_client
+
+    async def _apply_watermark(self, *, user_id: uuid.UUID, message: str) -> str:
+        """Payment Service 2.0.2: append/prepend the sending creator's plan
+        watermark, if any. Reads a Redis cache materialized by
+        `watermark_cache_consumer` from `EntitlementChangedEvent` — never a
+        synchronous call to payment-service on this, the highest-frequency
+        send path in the product. `type: "image"` is a deliberate no-op —
+        `Plan.features.branding.watermark.image`/`.size`/`.opacity` are
+        forward-compatible reserved fields with no behavior built yet
+        (Payment Service 2.0.1's own framing), not this pass's scope.
+        """
+        config = await get_watermark_config(self._redis, str(user_id), free_tier_default=_FREE_TIER_WATERMARK)
+        if not config.enabled or config.type != "text" or not config.text:
+            return message
+        if config.position in ("header", "prefix"):
+            return f"{config.text}{_WATERMARK_SEPARATOR}{message}"
+        return f"{message}{_WATERMARK_SEPARATOR}{config.text}"
 
     async def send_dm_now(
         self,
@@ -78,6 +116,7 @@ class DeliveryManager:
             raise DeliveryIneligible("Outside Meta's messaging window")
 
         account = await self._guard.ensure_can_call(instagram_account_id=instagram_account_id, user_id=user_id)
+        message = await self._apply_watermark(user_id=user_id, message=message)
 
         return await self._graph.send_dm(
             instagram_user_id=account.instagram_user_id,
@@ -106,6 +145,7 @@ class DeliveryManager:
         modeled here.
         """
         account = await self._guard.ensure_can_call(instagram_account_id=instagram_account_id, user_id=user_id)
+        message = await self._apply_watermark(user_id=user_id, message=message)
 
         return await self._graph.send_message(
             instagram_user_id=account.instagram_user_id,

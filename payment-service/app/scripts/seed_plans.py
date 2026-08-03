@@ -10,6 +10,21 @@ be deployed by editing `_PLANS` below and re-running this script — never
 by hand-editing rows in the database.
 
     python -m app.scripts.seed_plans
+
+Payment Service 2.0.1 ("Plan Configurability"): `slug` is permanent and
+never renamed here even when the marketing name changes — `display.
+display_name` is what actually changes (e.g. a future "Gold" -> "Creator
+Pro" rename edits `display_name` only, `slug` stays `pro-monthly`). Free is
+deliberately NOT seeded as a row here — it's represented as "no
+non-terminal Subscription exists" (see `app/core/config.py`'s
+`DEFAULT_FREE_TIER_*`). Enterprise is also NOT seeded as a row — `Plan.
+amount`/`currency`/`billing_interval` are non-nullable, so a generic
+"Enterprise" row would be a real, checkoutable Razorpay charge at whatever
+placeholder price got seeded; `PlanService`'s catalog composition
+synthesizes a non-purchasable Enterprise entry instead (`customizable:
+True`, `display.cta: "CONTACT_SALES"`). A real enterprise deal gets its
+own one-off hand-seeded row with a real negotiated price when that's
+actually needed.
 """
 
 import asyncio
@@ -23,9 +38,49 @@ from sendlo_shared.logging import configure_logging, get_logger
 logger = get_logger("payment-service.seed_plans")
 
 # Amounts are in paise (smallest currency unit) — ₹1 = 100.
-# `limits`/`features` (Payment Service 2.0) are read by GET /plans/current so
-# the frontend never hardcodes plan capabilities. Not env-driven — this list
-# IS the product catalog, edited here and re-run, never hand-edited in the DB.
+#
+# `limits`/`features` vocabulary (Payment Service 2.0.1): `limits` values
+# are numeric caps, `-1` meaning unlimited. `features` is grouped by
+# domain (instagram/workflow/branding/support) — only capabilities that
+# actually exist in the product today, no WhatsApp/AI/Email/Telegram
+# placeholders. `monthly_messages`/`monthly_comments`/`monthly_dm` are
+# reserved caps with no corresponding "used" data source anywhere in the
+# backend yet (no service exposes a count of messages/comments/DMs) — safe,
+# harmless configuration now, not a promise of a working usage meter today.
+_starter_limits = {
+    "accounts": 1, "automations": 10, "workflow_steps": 20, "message_templates": 50,
+    "active_workflows": 10, "monthly_messages": 10_000, "monthly_comments": 10_000, "monthly_dm": 10_000,
+}
+_starter_features = {
+    "instagram": {"enabled": True, "interactive_buttons": True, "public_reply": True, "hide_comment": True},
+    "workflow": {"builder": True, "wait_step": True, "media_specific_automation": True},
+    "branding": {
+        "watermark": {
+            "enabled": True, "type": "text", "text": "Powered by Sendlo", "image": None,
+            "position": "footer", "opacity": 30, "size": "small",
+        }
+    },
+    "support": {"priority": False},
+}
+
+_gold_limits = {
+    "accounts": 3, "automations": 50, "workflow_steps": -1, "message_templates": -1,
+    "active_workflows": -1, "monthly_messages": 100_000, "monthly_comments": 100_000, "monthly_dm": 100_000,
+}
+_gold_features = {
+    "instagram": {"enabled": True, "interactive_buttons": True, "public_reply": True, "hide_comment": True},
+    "workflow": {"builder": True, "wait_step": True, "media_specific_automation": True},
+    # Watermark defaults off for Gold (an "optional" toggle, in product terms) —
+    # still fully admin-editable per-row via this same script, same shape as Starter's.
+    "branding": {
+        "watermark": {
+            "enabled": False, "type": "text", "text": "Powered by Sendlo", "image": None,
+            "position": "footer", "opacity": 30, "size": "small",
+        }
+    },
+    "support": {"priority": True},
+}
+
 _PLANS = [
     {
         "slug": "test-1rs",
@@ -35,41 +90,94 @@ _PLANS = [
         "currency": "INR",
         "billing_interval": BillingInterval.ONE_TIME,
         "trial_days": 0,
-        "limits": {"connected_accounts": 1, "automations": 1},
-        "features": {"interactive_buttons": True, "priority_support": False, "workflow_steps": "limited"},
+        "limits": {"accounts": 1, "automations": 1},
+        "features": {"instagram": {"enabled": True, "interactive_buttons": True}},
+        "allow_auto_subscription": True,
+        "allow_manual_payment": True,
+        "customizable": False,
+        # show_in_pricing=False: active (so checkout still works for live
+        # verification) but hidden from the real customer-facing catalog.
+        "display": {"display_name": "Test (₹1)", "show_in_pricing": False, "cta": "BUY_NOW", "button_text": "Pay ₹1"},
     },
     {
         "slug": "starter-monthly",
         "name": "Starter",
-        "description": "Starter plan, billed monthly.",
+        "description": "Perfect for creators just getting started.",
         "amount": 49900,
         "currency": "INR",
         "billing_interval": BillingInterval.MONTHLY,
         "trial_days": 7,
-        "limits": {"connected_accounts": 1, "automations": 10},
-        "features": {"interactive_buttons": True, "priority_support": False, "workflow_steps": "limited"},
+        "limits": _starter_limits,
+        "features": _starter_features,
+        "allow_auto_subscription": True,
+        "allow_manual_payment": True,
+        "customizable": False,
+        "display": {
+            "display_name": "Starter", "is_popular": False, "is_recommended": False, "show_in_pricing": True,
+            "sort_order": 10, "category": "individual", "button_text": "Start Free Trial", "cta": "START_TRIAL",
+            "pricing": {"primary": "₹499/mo"},
+        },
+    },
+    {
+        "slug": "starter-yearly",
+        "name": "Starter (Yearly)",
+        "description": "Perfect for creators just getting started.",
+        "amount": 499900,
+        "currency": "INR",
+        "billing_interval": BillingInterval.YEARLY,
+        "trial_days": 7,
+        "limits": _starter_limits,
+        "features": _starter_features,
+        "allow_auto_subscription": True,
+        "allow_manual_payment": True,
+        "customizable": False,
+        "display": {
+            "display_name": "Starter", "is_popular": False, "is_recommended": False, "show_in_pricing": True,
+            "sort_order": 11, "category": "individual", "button_text": "Start Free Trial", "cta": "START_TRIAL",
+            "pricing": {"primary": "₹4,999/yr", "secondary": "₹499/mo", "savings_badge": "Save 17%"},
+        },
     },
     {
         "slug": "pro-monthly",
         "name": "Pro",
-        "description": "Pro plan, billed monthly.",
+        "description": "Best for growing creators.",
         "amount": 199900,
         "currency": "INR",
         "billing_interval": BillingInterval.MONTHLY,
         "trial_days": 7,
-        "limits": {"connected_accounts": 3, "automations": 50},
-        "features": {"interactive_buttons": True, "priority_support": True, "workflow_steps": "unlimited"},
+        "limits": _gold_limits,
+        "features": _gold_features,
+        "allow_auto_subscription": True,
+        "allow_manual_payment": True,
+        "customizable": False,
+        "display": {
+            # Marketing name is "Gold" — slug stays "pro-monthly" forever (see
+            # module docstring); this is exactly what display_name is for.
+            "display_name": "Gold", "badge": "Most Popular", "is_popular": True, "is_recommended": True,
+            "show_in_pricing": True, "sort_order": 20, "category": "individual",
+            "highlight_color": "#0092FE", "button_text": "Upgrade Now", "cta": "START_TRIAL",
+            "pricing": {"primary": "₹1,999/mo"},
+        },
     },
     {
         "slug": "pro-yearly",
         "name": "Pro (Yearly)",
-        "description": "Pro plan, billed yearly.",
+        "description": "Best for growing creators.",
         "amount": 1999900,
         "currency": "INR",
         "billing_interval": BillingInterval.YEARLY,
         "trial_days": 7,
-        "limits": {"connected_accounts": 3, "automations": 50},
-        "features": {"interactive_buttons": True, "priority_support": True, "workflow_steps": "unlimited"},
+        "limits": _gold_limits,
+        "features": _gold_features,
+        "allow_auto_subscription": True,
+        "allow_manual_payment": True,
+        "customizable": False,
+        "display": {
+            "display_name": "Gold", "badge": "Most Popular", "is_popular": True, "is_recommended": True,
+            "show_in_pricing": True, "sort_order": 21, "category": "individual",
+            "highlight_color": "#0092FE", "button_text": "Upgrade Now", "cta": "START_TRIAL",
+            "pricing": {"primary": "₹19,999/yr", "secondary": "₹1,999/mo", "savings_badge": "Save 17%"},
+        },
     },
 ]
 
@@ -91,6 +199,10 @@ async def seed_plans() -> None:
                 existing.trial_days = spec["trial_days"]
                 existing.limits = spec["limits"]
                 existing.features = spec["features"]
+                existing.allow_auto_subscription = spec["allow_auto_subscription"]
+                existing.allow_manual_payment = spec["allow_manual_payment"]
+                existing.customizable = spec["customizable"]
+                existing.display = spec["display"]
                 existing.active = True
                 await plan_repo.save(existing)
                 logger.info("seed_plans.updated", extra={"slug": spec["slug"]})

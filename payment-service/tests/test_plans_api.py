@@ -53,8 +53,36 @@ async def test_list_plans_returns_active_plans(client):
     assert response.status_code == 200
     body = response.json()
     assert body["success"] is True
-    slugs = {p["slug"] for p in body["data"]}
+    # `data` is the composed catalog ({features, plans}), Payment Service
+    # 2.0.1 — `plans` always includes the synthesized Free/Enterprise
+    # entries alongside every real active row, so this asserts membership
+    # (this sweep is table-wide over the shared dev DB, same reasoning as
+    # every other table-wide-sweep test in this suite), not exact equality.
+    slugs = {p["slug"] for p in body["data"]["plans"]}
     assert plan.slug in slugs
+    assert "free" in slugs
+    assert "enterprise" in slugs
+    assert {f["key"] for f in body["data"]["features"]} == {
+        "public_reply", "interactive_buttons", "hide_comment", "workflow_builder",
+        "wait_step", "media_specific_automation", "watermark", "priority_support",
+    }
+
+
+@pytest.mark.asyncio
+async def test_list_plans_excludes_show_in_pricing_false(client):
+    async with database.session_scope() as session:
+        hidden = await PlanRepository(session).create(
+            Plan(
+                slug=f"hidden-{uuid.uuid4().hex[:8]}", name="Hidden Plan", amount=100, currency="INR",
+                billing_interval=BillingInterval.ONE_TIME, display={"show_in_pricing": False},
+            )
+        )
+    await database.dispose()
+
+    response = client.get("/api/v1/plans", headers=_auth_header())
+
+    slugs = {p["slug"] for p in response.json()["data"]["plans"]}
+    assert hidden.slug not in slugs
 
 
 def test_get_unknown_plan_returns_404(client):

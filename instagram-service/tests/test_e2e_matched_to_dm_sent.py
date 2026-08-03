@@ -21,6 +21,7 @@ from app.models.enums import DeliveryStatus
 from app.repositories.instagram_account_repository import InstagramAccountRepository
 from app.repositories.message_delivery_repository import MessageDeliveryRepository
 from app.workers import automation_matched_consumer, dm_delivery_worker
+from sendlo_shared.cache import WatermarkCacheEntry, WatermarkConfig, watermark_cache_key
 from sendlo_shared.event_bus import AutomationMatchedEvent, DMSentEvent, EventConsumer, EventPublisher
 from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.redis import RedisClient
@@ -72,6 +73,15 @@ async def test_automation_matched_to_dm_sent_end_to_end(_fresh_worker_connection
             access_token="fake-ig-token",
         )
         account_id, user_id = account.id, account.user_id
+
+    # This test is about the match-to-send pipeline, not watermarking (see
+    # `test_delivery_manager_watermark.py` for that) — pre-disable so the
+    # exact-message assertion below isn't affected by the free-tier-
+    # default-enabled fallback a genuine cache miss would otherwise trigger.
+    await dm_delivery_worker.redis_client.set_json(
+        watermark_cache_key(str(user_id)),
+        WatermarkCacheEntry(subscription_active=True, watermark=WatermarkConfig(enabled=False)).model_dump(),
+    )
 
     # 2. A real consumer bound to a real queue to observe whatever the DM
     #    delivery worker actually publishes.

@@ -42,14 +42,44 @@ class Plan(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # list — see plan deviation #1.
     provider_plan_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
-    # Per-plan caps (e.g. {"connected_accounts": 3, "automations": 50}) and
-    # feature flags (e.g. {"interactive_buttons": true}), read by
-    # GET /plans/current so the frontend never hardcodes plan capabilities.
-    # Payment-service owns and exposes this data directly; it does not
-    # track how much of a limit a creator has actually used — that's
-    # composed by the frontend from automation-service's/instagram-service's
-    # own existing list endpoints.
+    # Per-plan caps (e.g. {"accounts": 3, "automations": 50, "workflow_steps": -1})
+    # and feature flags, grouped by domain (e.g.
+    # {"instagram": {"public_reply": true}, "branding": {"watermark": {...}}}),
+    # read by GET /plans (catalog) and GET /plans/current so the frontend
+    # never hardcodes plan capabilities. Payment-service owns and exposes
+    # this data directly; it does not track how much of a limit a creator
+    # has actually used — that's composed by the frontend from
+    # automation-service's/instagram-service's own existing list endpoints.
+    # `-1` means unlimited for a real priced plan; `{}` (Enterprise only)
+    # means "nothing fixed, fully negotiated" rather than a per-key sentinel.
     limits: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
     features: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
+
+    # Payment Service 2.0.1: actually enforced by CheckoutService's
+    # RenewalModeNotAllowed gate (not just descriptive) — kept as typed
+    # columns rather than folded into a JSON blob since they gate a real
+    # money flow. Both default true so every plan seeded before this
+    # migration keeps behaving exactly as it did (both modes allowed).
+    allow_auto_subscription: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+    allow_manual_payment: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+
+    # Enterprise-only marker. Purely descriptive today — nothing branches
+    # on it server-side, since Enterprise is never seeded as a real,
+    # checkoutable row in the first place (see seed_plans.py and the plan
+    # file's Payment Service 2.0.1 section, decision #2 — a real enterprise
+    # deal gets its own one-off hand-seeded row with a real negotiated
+    # price, set customizable=True then).
+    customizable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+
+    # Pure presentation metadata never interpreted server-side: display_name,
+    # badge, is_popular, is_recommended, show_in_pricing, sort_order,
+    # category, highlight_color/background_color/border_color, button_text,
+    # cta ("BUY_NOW" | "START_TRIAL" | "CONTACT_SALES" | "COMING_SOON"),
+    # pricing ({primary, secondary, savings_badge} — pre-formatted display
+    # strings only, never parsed back into a number; amount/currency remain
+    # the actual charged values). JSON rather than typed columns since,
+    # unlike name/description, this is admin-panel-styling metadata
+    # expected to keep growing, same as limits/features already do.
+    display: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
 
     __table_args__ = (UniqueConstraint("slug", name="uq_plans_slug"),)

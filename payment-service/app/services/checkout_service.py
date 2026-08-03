@@ -33,6 +33,7 @@ from app.services.exceptions import (
     PaymentNotRetryable,
     PlanChangeNotAllowed,
     PlanNotFound,
+    RenewalModeNotAllowed,
 )
 from app.services.subscription_service import SubscriptionService
 from app.services.razorpay_provider import RazorpayProvider
@@ -89,8 +90,12 @@ class CheckoutService:
                 # always the plain order path, regardless of what was asked.
                 response = await self._checkout_one_time(user_id=user_id, plan=plan)
             elif renewal_mode == RenewalMode.MANUAL:
+                if not plan.allow_manual_payment:
+                    raise RenewalModeNotAllowed()
                 response = await self._checkout_manual(user_id=user_id, plan=plan)
             else:
+                if not plan.allow_auto_subscription:
+                    raise RenewalModeNotAllowed()
                 response = await self._checkout_subscription(user_id=user_id, plan=plan)
 
             await self._redis.set_json(

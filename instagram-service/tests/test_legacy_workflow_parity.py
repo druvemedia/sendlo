@@ -26,6 +26,7 @@ from app.services.delivery_manager import DeliveryManager
 from app.services.eligibility_checker import EligibilityChecker
 from app.services.executors.send_dm_executor import SendDMExecutor
 from app.services.workflow_context import WorkflowContext
+from sendlo_shared.cache import WatermarkCacheEntry, WatermarkConfig
 from sendlo_shared.templates import TemplateRenderer
 
 from tests.fake_event_publisher import FakeEventPublisher
@@ -41,6 +42,17 @@ _MESSAGE_TEMPLATE = (
 class _StubRateLimiter:
     async def is_rate_limited(self, *, instagram_account_id, user_id) -> bool:
         return False
+
+
+class _NoWatermarkRedisStub:
+    """This test is about template-rendering parity, not watermarking —
+    stubs out the Redis dependency `_apply_watermark` reads so the
+    byte-for-byte content comparison isn't affected by the free-tier-
+    default-enabled fallback (see `test_send_dm_executor.py`'s identical
+    stub for the same reasoning)."""
+
+    async def get_json(self, key: str):
+        return WatermarkCacheEntry(subscription_active=True, watermark=WatermarkConfig(enabled=False)).model_dump()
 
 
 async def test_workflow_path_renders_identically_to_legacy_path(db_session):
@@ -106,6 +118,7 @@ async def test_workflow_path_renders_identically_to_legacy_path(db_session):
         rate_limiter=_StubRateLimiter(),
         graph_client=graph_client,
         event_publisher=FakeEventPublisher(),
+        redis_client=_NoWatermarkRedisStub(),
     )
     executor = SendDMExecutor(delivery_manager=delivery_manager)
 

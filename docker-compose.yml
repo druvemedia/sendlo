@@ -250,6 +250,21 @@ services:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck
 
+  # --- Payment Service 2.0.2: materializes payment-service's
+  # EntitlementChangedEvent.watermark into Redis for DeliveryManager to
+  # read at DM-send time — no synchronous call to payment-service on that
+  # path. Same shape as automation-service's capability-cache-consumer. ---
+  watermark-cache-consumer:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: instagram-service/Dockerfile
+    container_name: sendlo-watermark-cache-consumer
+    command: ["python", "-m", "app.workers.watermark_cache_consumer"]
+    env_file:
+      - ./instagram-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- Workflow Engine Phase A, Milestone 4 ---
   workflow-worker:
     <<: *service-defaults

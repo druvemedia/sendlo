@@ -20,8 +20,12 @@ async def list_plans(
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: PlanService = Depends(get_plan_service),
 ) -> dict:
-    plans = await service.list_active_plans()
-    return success_response(data=[PlanResponse.model_validate(p).model_dump(mode="json") for p in plans])
+    """The single catalog endpoint powering pricing/comparison/upgrade/
+    billing pages (Payment Service 2.0.1) — `{features, plans}`, `plans`
+    including the synthesized Free and Enterprise entries alongside every
+    real, purchasable plan. See `PlanService.list_catalog`."""
+    result = await service.list_catalog(settings=get_settings())
+    return success_response(data=result.model_dump(mode="json"))
 
 
 @router.get("/current")

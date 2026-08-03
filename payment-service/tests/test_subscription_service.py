@@ -612,7 +612,7 @@ async def test_entitlement_active_while_past_due_within_grace(db_session):
     )
     service = _make_service(db_session)
 
-    entitlement = service._entitlement_event(subscription)
+    entitlement = await service._entitlement_event(subscription)
 
     assert entitlement.subscription_active is True
 
@@ -627,7 +627,7 @@ async def test_entitlement_inactive_once_grace_has_passed(db_session):
     )
     service = _make_service(db_session)
 
-    entitlement = service._entitlement_event(subscription)
+    entitlement = await service._entitlement_event(subscription)
 
     assert entitlement.subscription_active is False
 

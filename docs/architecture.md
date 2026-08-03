@@ -3,9 +3,20 @@
 ## Overview
 
 Sendlo automatically sends an Instagram DM when someone comments a trigger
-keyword on a creator's post. The backend is split into four independently
+keyword on a creator's post. The backend is split into independently
 deployable FastAPI microservices plus a shared library, communicating over
 HTTP (synchronous, service-to-service) and RabbitMQ (asynchronous, event-driven).
+
+**Milestone 11 added a fifth service, `payment-service`** (Razorpay-backed
+billing — one-time payments, auto/manual subscriptions, refunds, webhooks),
+plus two of its own background workers. The diagram and event-flow below
+predate that milestone and describe the original four-service comment→DM
+core; they're left as-is rather than redrawn, since that flow is unchanged.
+For `payment-service`'s own architecture (payment/webhook/worker flow
+diagrams, the subscription state machine, DB schema) see
+[`frontend-integration/08-payment-service.md`](frontend-integration/08-payment-service.md#architecture)
+and [`payment-service/RUNBOOK.md`](../payment-service/RUNBOOK.md) for
+operations.
 
 ```
                                    ┌────────────────┐
@@ -43,12 +54,13 @@ HTTP (synchronous, service-to-service) and RabbitMQ (asynchronous, event-driven)
 | `instagram-service`  | Meta OAuth, access token storage/refresh, all Graph API calls, sending DMs      | `instagram`  |
 | `webhook-service`    | Webhook verification (GET challenge), signature verification, publish to MQ    | `webhook`    |
 | `automation-service` | Automation rule CRUD, keyword matching worker, orchestrates sending DMs         | `automation` |
+| `payment-service`    | Razorpay-backed billing: checkout, subscriptions, webhooks, refunds (Milestone 11) | `payment`    |
 
-All four services connect to one physical PostgreSQL database (`sendlo`),
+All five services connect to one physical PostgreSQL database (`sendlo`),
 but each is confined to its own Postgres schema (`auth`, `instagram`,
-`automation`, `webhook`) — set via `POSTGRES_SCHEMA` and baked into that
-service's SQLAlchemy model metadata (`sendlo_shared.models.build_base`), so
-generated SQL is always schema-qualified regardless of `search_path`.
+`automation`, `webhook`, `payment`) — set via `POSTGRES_SCHEMA` and baked into
+that service's SQLAlchemy model metadata (`sendlo_shared.models.build_base`),
+so generated SQL is always schema-qualified regardless of `search_path`.
 
 This is a deliberate MVP-stage tradeoff: one database keeps operational
 overhead low (one connection pool to size, one instance to back up, cheap

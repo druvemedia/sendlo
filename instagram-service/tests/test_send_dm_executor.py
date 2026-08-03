@@ -19,6 +19,7 @@ from app.services.eligibility_checker import EligibilityChecker
 from app.services.exceptions import AccountUnavailable, DeliveryIneligible, MetaRateLimited
 from app.services.executors.send_dm_executor import SendDMExecutor
 from app.services.workflow_context import WorkflowContext
+from sendlo_shared.cache import WatermarkCacheEntry, WatermarkConfig
 from sendlo_shared.exceptions import ExternalServiceException
 
 from tests.fake_event_publisher import FakeEventPublisher
@@ -33,6 +34,18 @@ class StubRateLimiter:
 
     async def is_rate_limited(self, *, instagram_account_id, user_id) -> bool:
         return self.limited
+
+
+class _NoWatermarkRedisStub:
+    """This file is about `SendDMExecutor`'s own behavior, not watermarking
+    (see `test_delivery_manager_watermark.py` for that) — stubs out the
+    Redis dependency `_apply_watermark` reads, same reasoning as
+    `StubRateLimiter` above stubbing out real rate-limiting Redis calls,
+    so every test here keeps its exact message-content assertions
+    unaffected by the free-tier-default-enabled fallback."""
+
+    async def get_json(self, key: str):
+        return WatermarkCacheEntry(subscription_active=True, watermark=WatermarkConfig(enabled=False)).model_dump()
 
 
 def _settings(**overrides) -> Settings:
@@ -91,6 +104,7 @@ def _manager(db_session, *, graph_client, rate_limiter) -> DeliveryManager:
         rate_limiter=rate_limiter,
         graph_client=graph_client,
         event_publisher=FakeEventPublisher(),
+        redis_client=_NoWatermarkRedisStub(),
     )
 
 

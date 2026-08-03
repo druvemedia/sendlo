@@ -15,12 +15,193 @@
 at the same host as every other service — see [Overview §2.3](00-overview.md#23-api-gateway-nginx)).
 Every route below except the Razorpay webhook requires `Authorization: Bearer <access_token>`.
 
+## Architecture
+
+Four flows explain almost everything about how this service behaves. Read this section once; the
+endpoint-by-endpoint reference below will make more sense with this mental model in place.
+
+### Payment flow (checkout → activation)
+
+The frontend's widget callback is never the source of truth — only Razorpay's server-to-server webhook,
+processed through the outbox worker, actually activates anything. `POST /checkout/verify` exists only to
+make the success page feel instant; it writes a `client_verified_at` marker and nothing else.
+
+```mermaid
+sequenceDiagram
+    participant FE as Frontend
+    participant PS as payment-service
+    participant CJS as Checkout.js (Razorpay widget)
+    participant RP as Razorpay
+    participant OW as payment_outbox_worker
+
+    FE->>PS: POST /checkout/order {plan_id}
+    PS->>RP: create Order (one-time) or Subscription (AUTO) — or nothing yet (MANUAL renewal reuses an order)
+    RP-->>PS: order_id / subscription_id
+    PS-->>FE: CheckoutResponse {razorpay_key_id, order_id | subscription_id, payment_id, ...}
+    FE->>CJS: open widget (order_id or subscription_id mode)
+    CJS->>RP: collect payment method, authorize
+    RP-->>CJS: handler callback {razorpay_payment_id, razorpay_signature, ...}
+    CJS-->>FE: handler fires
+    FE->>PS: POST /checkout/verify {razorpay_payment_id, razorpay_signature, ...}
+    PS-->>FE: {verified: true} — sets client_verified_at only, no status change
+    par asynchronously, not driven by the frontend
+        RP->>PS: POST /webhook/razorpay (payment.captured / subscription.activated)
+        PS->>PS: verify signature, insert PENDING webhook_events row, ack 200 immediately
+        OW->>PS: poll for PENDING rows
+        OW->>PS: apply state transition (Payment.status, Subscription.status), publish domain events
+    end
+    loop FE polls
+        FE->>PS: GET /checkout/session/{id}
+        PS-->>FE: {state: "VERIFYING" | ... | "PAID" | "FAILED"}
+    end
+```
+
+### Webhook flow (ingestion → outbox → domain events)
+
+`POST /webhook/razorpay` never does business logic — it only verifies the signature, deduplicates, and
+acks fast (Razorpay expects a quick 200; slow webhook handlers get retried aggressively and can trigger
+Razorpay-side alerting). All actual state transitions happen later, in `payment_outbox_worker`, so a
+slow/failing RabbitMQ publish can never make Razorpay think the webhook failed.
+
+```mermaid
+sequenceDiagram
+    participant RP as Razorpay
+    participant Webhook as POST /webhook/razorpay
+    participant Redis
+    participant DB as Postgres (payment.webhook_events)
+    participant OW as payment_outbox_worker
+    participant MQ as RabbitMQ
+
+    RP->>Webhook: POST {event, payload}, X-Razorpay-Signature
+    Webhook->>Webhook: verify HMAC signature
+    alt invalid signature
+        Webhook-->>RP: 400
+    else valid
+        Webhook->>Redis: SETNX payload_fingerprint (fast-path dedup)
+        alt already seen (Redis hit)
+            Webhook-->>RP: 200 (no-op, already processed)
+        else
+            Webhook->>DB: INSERT webhook_events (PENDING), unique on payload_fingerprint
+            alt duplicate (DB unique violation — Redis miss but already stored)
+                Webhook-->>RP: 200 (no-op)
+            else
+                Webhook-->>RP: 200
+                Note over OW: separate process, polls independently
+                OW->>DB: SELECT ... WHERE processing_status = PENDING
+                OW->>DB: apply handler for event_type (mark payment/subscription state)
+                OW->>MQ: publish domain event(s) (PaymentSucceededEvent, EntitlementChangedEvent, ...)
+                OW->>DB: UPDATE webhook_events SET processing_status = PUBLISHED
+            end
+        end
+    end
+```
+
+An event type with no registered handler is marked `PUBLISHED` with zero domain events — logged, not an
+error. Confirm any new Razorpay event type's exact `event_type` string against a real test-mode delivery
+before assuming it's wired up (see [`payment-service/RUNBOOK.md`](../../payment-service/RUNBOOK.md)'s
+troubleshooting section).
+
+### Worker flow (the two background processes)
+
+Neither worker is reachable via HTTP — they're separate long-running containers polling Postgres.
+`GET /billing/health` (below) is how you check on them without reading container logs.
+
+```mermaid
+flowchart LR
+    subgraph "payment-outbox-worker (poll every 2s by default)"
+        A[list_due: PENDING webhook_events,\nnext_retry_at <= now] --> B[apply handler for event_type]
+        B --> C[publish domain events to RabbitMQ]
+        C --> D[mark_published]
+        B -- handler raises --> E[schedule_retry with backoff,\nor mark_failed after max attempts]
+    end
+    subgraph "subscription-worker (poll every 300s by default)"
+        F[6 sweeps, each with its own repository query] --> G{per-row}
+        G -->|reconciliation / period-end cancel / AUTO plan-change| H[Razorpay call, wrapped —\na failure logs + skips this row only]
+        G -->|MANUAL abandoned / grace-enter / grace-expire| I[local DB transition only —\nan exception logs + skips this row only]
+    end
+```
+
+Every sweep and the outbox loop follow the same rule, hardened after a real incident this project hit
+live (see [`payment-service/RUNBOOK.md`](../../payment-service/RUNBOOK.md)): **one bad row must never
+abort the rest of the batch, let alone crash the container.** Both workers run `try/except` around each
+individual item, not around the loop as a whole.
+
+### Renewal modes — subscription lifecycle
+
+`renewal_mode` is chosen once, at checkout, and never changes for the life of a subscription. It decides
+*who* drives each transition below — Razorpay's webhooks for AUTO, `subscription_worker`'s sweeps for
+MANUAL — but both modes report through the exact same `SubscriptionStatus` enum and the exact same
+`GET /billing/status`/`GET /subscription` shape, so the frontend never needs to branch UI on
+`renewal_mode` except to decide whether to show a "Renew now" button (MANUAL only).
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: checkout
+    PENDING --> TRIAL: webhook/order captured, plan has trial_days (AUTO only)
+    PENDING --> ACTIVE: webhook/order captured, no trial
+    TRIAL --> ACTIVE: trial ends, first real charge succeeds
+    ACTIVE --> PAST_DUE: AUTO — Razorpay charge fails\nMANUAL — current_period_end passes (worker sweep)
+    PAST_DUE --> ACTIVE: reactivating charge succeeds (renewal payment captured)
+    PAST_DUE --> EXPIRED: AUTO — Razorpay gives up (.completed/.halted)\nMANUAL — grace_until passes (worker sweep)
+    ACTIVE --> CANCELLED: immediate cancel, or cancel_at_period_end reaching its actual end
+    PENDING --> EXPIRED: MANUAL only — order never paid (abandoned-order sweep)
+    CANCELLED --> [*]
+    EXPIRED --> [*]
+```
+
+`grace_until` is the one field that unifies AUTO and MANUAL's otherwise differently-driven `PAST_DUE`
+window: whichever mode set it, `EntitlementChangedEvent.subscription_active` stays `true` until it
+passes. Upgrade/downgrade (`POST /subscription/change-plan`) and the immediate-upgrade path don't appear
+in this diagram — they either schedule a `pending_plan_id` swap applied at the next transition into this
+state machine (next-cycle), or short-circuit straight to a fresh `PENDING` (AUTO immediate) / stay on the
+same row with a reset period (MANUAL immediate) without changing the state machine itself.
+
 ## Endpoints
 
 ### `GET /plans`
-List active, purchasable plans. No params. Response: array of `Plan` (see below). Read-only — there is
-no plan-authoring endpoint; rows are seeded by a backend operational script
-(`payment-service/app/scripts/seed_plans.py`).
+**Payment Service 2.0.1**: the single catalog endpoint powering pricing, comparison, upgrade, and
+billing pages — not just a plan list. No params. Response:
+```json
+{
+  "features": [
+    { "key": "public_reply", "label": "Public Reply", "icon": "message-circle" },
+    { "key": "interactive_buttons", "label": "Interactive Buttons", "icon": "mouse-pointer-click" }
+  ],
+  "plans": [
+    { "id": null, "slug": "free", "name": "Free", "amount": null, "currency": null, "billing_interval": null,
+      "limits": {...}, "features": {...}, "allow_auto_subscription": false, "allow_manual_payment": false,
+      "customizable": false, "display": { "display_name": "Free", "cta": "BUY_NOW", ... } },
+    { "id": "...", "slug": "starter-monthly", "name": "Starter", "amount": 49900, "currency": "INR",
+      "billing_interval": "MONTHLY", "limits": {...}, "features": {...}, "allow_auto_subscription": true,
+      "allow_manual_payment": true, "customizable": false, "display": { "display_name": "Starter",
+      "cta": "START_TRIAL", "button_text": "Start Free Trial", ... } },
+    { "id": null, "slug": "enterprise", "name": "Enterprise", "amount": null, "currency": null,
+      "billing_interval": null, "limits": {}, "features": {...}, "allow_auto_subscription": false,
+      "allow_manual_payment": false, "customizable": true, "display": { "display_name": "Enterprise",
+      "cta": "CONTACT_SALES", "button_text": "Contact Sales", ... } }
+  ]
+}
+```
+`plans` always includes two **synthesized, non-purchasable** entries alongside every real seeded row:
+- **Free** (`id: null`) — there is no real `Plan` row for Free (see the confirmed decision below); its
+  `limits`/`features` come from server-side free-tier defaults, same values `GET /plans/current` returns
+  for a subscription-less caller.
+- **Enterprise** (`id: null`, `customizable: true`) — also never a real row (`Plan.amount`/`currency`/
+  `billing_interval` are non-nullable, so a placeholder price would be a real, checkoutable charge).
+  `display.cta: "CONTACT_SALES"` is the signal to render a "Contact Sales" action, not a checkout button
+  — **never branch UI on `slug === "enterprise"` yourself, always render off `display.cta`** (see below).
+
+For every entry, `id: null` means **not directly checkoutable** — don't attempt `POST /checkout/order`
+with a `plan_id` you don't have. Read-only overall — there is no plan-authoring endpoint; real rows are
+seeded by a backend operational script (`payment-service/app/scripts/seed_plans.py`).
+
+**`display.cta`** is `"BUY_NOW" | "START_TRIAL" | "CONTACT_SALES" | "COMING_SOON"` — always render the
+plan's call-to-action button off this field (paired with `display.button_text` for the label), never off
+plan identity. This is what keeps the frontend free of any `if slug === "enterprise"`-style branching.
+
+**`display.show_in_pricing: false`** (only on real rows) hides a plan from this catalog entirely while
+it stays `active` — used for grandfathered/beta/invite-only/internal-test plans that must keep working
+for existing subscribers and direct-link checkout without appearing on the general pricing page.
 
 ### `GET /plans/{plan_id}`
 Fetch one plan. `404` if not found or not active.
@@ -43,7 +224,10 @@ Response shape depends on the plan's `billing_interval`:
   a context where no JS widget can run — not the primary path. Do not redirect the user there by default.
 
 Errors: `404` (`PlanNotFound`), `409` (`SubscriptionAlreadyExists` — one non-terminal subscription per
-user; `CheckoutInProgress` — a genuinely concurrent duplicate), `502` (Razorpay call failed).
+user; `CheckoutInProgress` — a genuinely concurrent duplicate; `RenewalModeNotAllowed` — Payment Service
+2.0.1, the requested `renewal_mode` isn't permitted for this plan, per `GET /plans`'s
+`allow_auto_subscription`/`allow_manual_payment` — check these before offering a mode's button rather
+than letting the user hit the 409), `502` (Razorpay call failed).
 
 **The client-side checkout widget's own success callback is not proof of payment.** The authoritative
 confirmation is Razorpay's webhook → `payment-service`'s outbox worker → a domain event — never the
@@ -199,20 +383,57 @@ waiting, not a direct process check. `"stale"` means "probably stuck or down," n
 
 ## Data models
 
-## Data models
-
 ```ts
 type BillingInterval = "MONTHLY" | "YEARLY" | "ONE_TIME";
 type SubscriptionStatus = "PENDING" | "TRIAL" | "ACTIVE" | "PAST_DUE" | "CANCELLED" | "EXPIRED";
 type PaymentStatus = "CREATED" | "AUTHORIZED" | "CAPTURED" | "FAILED" | "REFUNDED";
 type InvoiceStatus = "ISSUED" | "PAID" | "VOID";
 
+// Payment Service 2.0.1 — limits: numeric caps, -1 = unlimited, {} (Enterprise
+// only) = "fully negotiated, nothing fixed". features: grouped by domain.
+interface PlanLimits {
+  accounts?: number; automations?: number; workflow_steps?: number;
+  message_templates?: number; active_workflows?: number;
+  // Reserved — no "used" data source exists anywhere in the backend yet
+  // (no service exposes a count of messages/comments/DMs sent). Configuration
+  // only; don't build a live usage meter for these three specifically.
+  monthly_messages?: number; monthly_comments?: number; monthly_dm?: number;
+}
+interface WatermarkConfig {
+  enabled: boolean; type: "text" | "image"; text: string | null; image: string | null;
+  position: "footer" | "header" | "prefix" | "suffix"; opacity: number; size: "small" | "medium" | "large";
+}
+interface PlanFeatures {
+  instagram?: { enabled: boolean; interactive_buttons: boolean; public_reply: boolean; hide_comment: boolean };
+  workflow?: { builder: boolean; wait_step: boolean; media_specific_automation: boolean };
+  branding?: { watermark: WatermarkConfig };
+  support?: { priority: boolean };
+}
+interface PlanDisplay {
+  display_name?: string; badge?: string | null; is_popular?: boolean; is_recommended?: boolean;
+  show_in_pricing?: boolean; sort_order?: number; category?: "individual" | "business" | "enterprise";
+  highlight_color?: string | null; background_color?: string | null; border_color?: string | null;
+  button_text?: string; cta?: "BUY_NOW" | "START_TRIAL" | "CONTACT_SALES" | "COMING_SOON";
+  pricing?: { primary?: string; secondary?: string; savings_badge?: string };
+}
+
 interface Plan {
   id: string; slug: string; name: string; description: string | null;
   amount: number; currency: string; billing_interval: BillingInterval;
-  trial_days: number; limits: Record<string, number>; features: Record<string, boolean | string>;
-  created_at: string;
+  trial_days: number; limits: PlanLimits; features: PlanFeatures;
+  allow_auto_subscription: boolean; allow_manual_payment: boolean; customizable: boolean;
+  display: PlanDisplay; created_at: string;
 }
+
+// GET /plans — plans includes real rows (all Plan fields present) plus two
+// synthesized non-purchasable entries (Free, Enterprise) with id/amount/
+// currency/billing_interval all null. See "GET /plans" above.
+interface CatalogPlanEntry extends Omit<Plan, "id" | "amount" | "currency" | "billing_interval" | "trial_days" | "created_at"> {
+  id: string | null; amount: number | null; currency: string | null;
+  billing_interval: BillingInterval | null; trial_days: number | null;
+}
+interface FeatureCatalogEntry { key: string; label: string; icon: string | null; }
+interface PlanCatalog { features: FeatureCatalogEntry[]; plans: CatalogPlanEntry[]; }
 
 interface BillingStatus {
   payment_pending: boolean;
@@ -224,8 +445,8 @@ interface BillingStatus {
 
 interface CurrentPlan {
   plan: string; // plan name, or "Free"
-  limits: Record<string, number>;
-  features: Record<string, boolean | string>;
+  limits: PlanLimits;
+  features: PlanFeatures;
 }
 
 interface Subscription {
@@ -253,6 +474,106 @@ interface Invoice {
   invoice_url: string | null; issued_at: string | null; paid_at: string | null; created_at: string;
 }
 ```
+
+## Database schema
+
+Backend-facing, included for completeness — a frontend engineer doesn't need this to integrate, but it
+explains *why* the API responses above are shaped the way they are. All tables live in the `payment`
+Postgres schema, on the same physical database as every other service (see the top-level
+[architecture.md](../architecture.md)).
+
+```mermaid
+erDiagram
+    plans ||--o{ subscriptions : "plan_id"
+    plans ||--o{ subscriptions : "pending_plan_id (nullable)"
+    plans ||--o{ payments : "plan_id"
+    subscriptions ||--o{ payments : "subscription_id (nullable)"
+    subscriptions ||--o{ invoices : "subscription_id (nullable)"
+    payments ||--o{ invoices : "payment_id (nullable)"
+
+    plans {
+        uuid id PK
+        string slug UK
+        string name
+        int amount "smallest currency unit, paise"
+        string currency
+        enum billing_interval "MONTHLY | YEARLY | ONE_TIME"
+        int trial_days
+        string provider_plan_id "lazily created, cached"
+        jsonb limits
+        jsonb features
+        bool active
+    }
+    subscriptions {
+        uuid id PK
+        uuid user_id
+        uuid plan_id FK
+        uuid pending_plan_id FK "nullable, Phase 5"
+        string provider_subscription_id "NULL forever for MANUAL"
+        enum status "PENDING TRIAL ACTIVE PAST_DUE CANCELLED EXPIRED"
+        enum renewal_mode "AUTO | MANUAL"
+        timestamptz current_period_start
+        timestamptz current_period_end
+        timestamptz grace_until "nullable"
+        timestamptz client_verified_at "nullable"
+        bool cancel_at_period_end
+        timestamptz cancelled_at
+    }
+    payments {
+        uuid id PK
+        uuid user_id
+        uuid plan_id FK
+        uuid subscription_id FK "nullable — NULL for pure one-time"
+        string provider_order_id
+        string provider_payment_id UK
+        enum status "CREATED AUTHORIZED CAPTURED FAILED REFUNDED"
+        int amount
+        timestamptz client_verified_at "nullable"
+        timestamptz captured_at
+    }
+    invoices {
+        uuid id PK
+        uuid subscription_id FK "nullable"
+        uuid payment_id FK "nullable"
+        string provider_invoice_id UK
+        enum status "ISSUED PAID VOID"
+        string invoice_url "Razorpay's own, verbatim"
+    }
+    webhook_events {
+        uuid id PK
+        string provider_event_id UK "nullable, nullability unconfirmed upstream"
+        string payload_fingerprint UK "unconditional dedup key"
+        string event_type
+        enum processing_status "PENDING PUBLISHED FAILED"
+        int publish_attempts
+        timestamptz next_retry_at
+    }
+    audit_log {
+        uuid id PK
+        string entity_type "subscription | payment, no FK"
+        uuid entity_id "polymorphic, no FK"
+        string action
+        jsonb payload
+    }
+```
+
+**Notable constraints, not obvious from the columns alone:**
+
+- **One non-terminal subscription per user** — a partial unique index on `subscriptions(user_id)` `WHERE
+  status IN (PENDING, TRIAL, ACTIVE, PAST_DUE)`. This is what makes `SubscriptionAlreadyExists` a real
+  database guarantee, not just an application-level check racing a concurrent request.
+- **`provider_subscription_id` is unique only where not null** — a MANUAL row's permanently-`NULL` value
+  never collides with itself or with another MANUAL row.
+- **`webhook_events.payload_fingerprint` is the unconditional idempotency key.** `provider_event_id`
+  (Razorpay's own event ID) is also unique-where-not-null and used as a fast secondary check, but
+  fingerprint-based dedup is what's actually relied on, since Razorpay's own ID's reliability across
+  redelivery isn't confirmed.
+- **`audit_log` has no foreign keys on purpose** — `entity_id` is polymorphic (`subscriptions.id` or
+  `payments.id` depending on `entity_type`), and the table's only job is to be a flat, append-only,
+  independently-queryable log — durable even if the referenced row's own transaction rolled back
+  differently than expected. Query via `entity_type`/`entity_id`/`created_at` (indexed together).
+- **`Plan.limits`/`Plan.features` are the single source of truth for plan capabilities.**
+  Payment-service does not track *usage* against those limits — see `GET /plans/current` above.
 
 ## Key facts a frontend engineer must not miss
 

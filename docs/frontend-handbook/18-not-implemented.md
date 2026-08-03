@@ -32,15 +32,26 @@ Product and design may have already designed screens for some of these. The corr
 ## 18.2 Payments / Subscriptions / Billing — ⚠️ CORRECTION: this is now real and implemented
 
 > **An earlier revision of this handbook incorrectly said this section did not exist.** It does — a
-> full `payment-service` (Razorpay-based) exists with plan listing, checkout (one-time orders and
-> recurring subscriptions), subscription cancel/resume, payment history, and invoice history. **Do not
-> build a disabled "Coming soon" placeholder for billing** — build the real thing per
+> full `payment-service` (Razorpay-based, "Payment Service 2.0") exists with plan listing, in-app
+> checkout for both one-time orders and recurring subscriptions (AUTO auto-debit or MANUAL pay-and-
+> renew-yourself), checkout verification + session polling, a billing-status portal, manual renewal,
+> payment retry, grace periods, refund/dispute recording, upgrade/downgrade, subscription cancel/resume,
+> payment history, and invoice history. **Do not build a disabled "Coming soon" placeholder for
+> billing** — build the real thing per
 > [Chapter 5's PAYMENT-SERVICE section](05-api-integration-guide.md#payment-service) and
 > [Chapter 6 §6.17](06-screen-flows.md#617-billing--plans-checkout-subscription-payment--invoice-history).
 
 What genuinely remains unbuilt/unavailable within billing, so you don't over-build against it:
-- **No "update payment method" endpoint** on an existing subscription (a `PAST_DUE` subscription has no
-  self-service remedy beyond waiting for Razorpay's retries, or cancel + re-subscribe).
+- **No "update payment method" endpoint for an AUTO subscription** (a `PAST_DUE` AUTO subscription has
+  no self-service remedy beyond waiting for Razorpay's retries, or cancel + re-subscribe). A **MANUAL**
+  subscription's equivalent is `POST /subscription/manual-renew`, which does exist.
+- **No self-service retry for an AUTO subscription's failed renewal charge** — `POST
+  /payments/{id}/retry` only covers a one-time order or a MANUAL-renewal payment.
+- **No proration on an immediate plan change** — always the new plan's full price, no credit for unused
+  time on the old plan.
+- **No automatic entitlement revocation on refund** — a refund/dispute is recorded (`Payment.status`
+  flips to `REFUNDED`) but does not by itself change subscription access; that decision was deliberately
+  left unmade rather than assumed.
 - **No plan-authoring API** — plans are read-only from the frontend's perspective; rows are seeded by a
   backend operational script, not created through any endpoint. Do not build an admin "create a plan"
   screen.

@@ -149,6 +149,10 @@ class Settings(BaseServiceSettings):
     workflow_interaction_queue: str = Field(
         default="workflow_interaction_events", alias="WORKFLOW_INTERACTION_QUEUE"
     )
+    # Payment Service 2.0.2: watermark_cache_consumer's queue for
+    # `entitlement.changed` — same naming convention as the other
+    # consumer queues above.
+    watermark_events_queue: str = Field(default="watermark_events", alias="WATERMARK_EVENTS_QUEUE")
 
 
 @lru_cache

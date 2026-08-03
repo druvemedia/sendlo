@@ -13,13 +13,36 @@ from sendlo_shared.config import BaseServiceSettings
 
 # Free tier has no `plans` row (see Plan model docstring — "Free" is
 # represented as "no non-terminal Subscription exists", not a fake
-# amount=0 Plan). These are the fallback limits/features GET /plans/current
-# and GET /billing/status use when a caller has no current subscription.
-# Not `Field`-driven from the environment (unlike Razorpay credentials or
-# tuning knobs) since these are product-catalog data, same category as
-# `seed_plans.py`'s `_PLANS` list — edited in code, not per-deployment config.
-DEFAULT_FREE_TIER_LIMITS: dict = {"connected_accounts": 1, "automations": 3}
-DEFAULT_FREE_TIER_FEATURES: dict = {"interactive_buttons": False, "priority_support": False, "workflow_steps": "limited"}
+# amount=0 Plan). These are the fallback limits/features GET /plans/current,
+# GET /billing/status, and the GET /plans catalog's synthesized Free entry
+# all use when a caller has no current subscription. Not `Field`-driven
+# from the environment (unlike Razorpay credentials or tuning knobs) since
+# these are product-catalog data, same category as `seed_plans.py`'s
+# `_PLANS` list — edited in code, not per-deployment config.
+#
+# Vocabulary (Payment Service 2.0.1): `-1` in limits means unlimited;
+# features are grouped by domain, matching every real seeded Plan's shape.
+DEFAULT_FREE_TIER_LIMITS: dict = {
+    "accounts": 1,
+    "automations": 3,
+    "workflow_steps": 5,
+    "message_templates": 10,
+    "active_workflows": 3,
+    "monthly_messages": 1000,
+    "monthly_comments": 1000,
+    "monthly_dm": 1000,
+}
+DEFAULT_FREE_TIER_FEATURES: dict = {
+    "instagram": {"enabled": True, "interactive_buttons": True, "public_reply": True, "hide_comment": True},
+    "workflow": {"builder": True, "wait_step": True, "media_specific_automation": False},
+    "branding": {
+        "watermark": {
+            "enabled": True, "type": "text", "text": "Powered by Sendlo", "image": None,
+            "position": "footer", "opacity": 30, "size": "small",
+        }
+    },
+    "support": {"priority": False},
+}
 
 
 class Settings(BaseServiceSettings):

@@ -203,46 +203,78 @@ that perform this same sequence automatically.
 > [Chapter 5's PAYMENT-SERVICE section](05-api-integration-guide.md#payment-service).
 
 ### Plans / Pricing screen
-- **Calls**: `GET /plans`.
-- **Content**: one card per active plan (mix of one-time and recurring — group/filter client-side by
-  `billing_interval`). Each card's action starts checkout for that plan.
-- **Loading/empty**: skeleton cards on load; an empty result (`[]`) is a genuine "nothing to sell yet"
-  state — show a neutral placeholder, not an error.
+- **Calls**: `GET /plans` — a `PlanCatalog` (`{features, plans}`), not a bare array (Payment Service
+  2.0.1). `plans` always includes synthesized Free and Enterprise entries alongside real ones.
+- **Content**: one card per plan in `plans` (real, Free, and Enterprise render identically — driven by
+  `display`, not special-cased by slug), grouped/filtered client-side by `billing_interval`/`display
+  .category` if your layout separates them. Each card's action button uses `display.cta`/`display
+  .button_text` — `BUY_NOW`/`START_TRIAL` → start checkout with that plan's `id`; `CONTACT_SALES` →
+  a mailto/contact form, no checkout call; `COMING_SOON` → disabled. **Never call `POST /checkout/order`
+  for a card whose `id` is `null`** (Free, Enterprise).
+- **Comparison matrix**: iterate `features` (the `{key, label, icon}` catalog) × `plans`, looking up each
+  plan's actual value from its own (grouped) `features` object per the known key→group mapping in
+  [Chapter 9](09-typescript-models.md#typespaymentts) — the catalog list supplies label/icon copy, not
+  per-plan values.
+- **Loading/empty**: skeleton cards on load; an empty `plans` array is not expected in practice (Free/
+  Enterprise are always present) — treat it the same as any other unexpected-empty-response case, not as
+  a genuine "nothing to sell yet" state.
 
 ### Checkout flow
 - **Trigger**: tapping "Subscribe"/"Buy" on a plan card → `POST /checkout/order` with a
   **client-generated `Idempotency-Key`** (disable the button immediately on tap to avoid a second,
-  differently-keyed submission).
-- **Branch on `checkout_type`**:
-  - `"order"` (one-time plan) → open Razorpay Checkout.js (web) or `react-native-razorpay` (mobile,
-    see [Chapter 15](15-mobile-integration.md)) with the returned `order_id`/`amount`/`currency`.
-  - `"subscription"` (recurring plan) → redirect/open the returned `short_url` (Razorpay's own hosted
-    mandate-authorization page) — there is no in-app widget for this path, it's a full navigation away.
-- **After the widget/hosted page closes**: show a "processing your payment" interstitial and **poll**
-  `GET /subscription` (for the subscription path) or `GET /payments` (for the one-time path) until the
-  expected terminal status (`ACTIVE`/`TRIAL` or `CAPTURED`/`FAILED`) actually appears — the widget's own
-  client-side success callback is not proof of a completed charge (see
-  [Chapter 5](05-api-integration-guide.md#post-checkoutorder) for why). Cap the poll at a reasonable
-  timeout (e.g. 30s) with a "still processing — we'll notify you" fallback, since Razorpay's webhook can
-  take a few seconds to arrive and be processed by the outbox worker.
+  differently-keyed submission). For a recurring plan, offer the `renewal_mode` choice up front if your
+  product supports both (`"AUTO"` — auto-debit, default; `"MANUAL"` — pay once, renew yourself later).
+- **Both checkout types now stay in-app**, via the same Razorpay Checkout.js widget (web) or
+  `react-native-razorpay` (mobile, see [Chapter 15](15-mobile-integration.md)) — this replaced the old
+  "subscription checkout redirects to a Razorpay-hosted page and never comes back" flow. Branch only on
+  which **mode** to open the widget in:
+  - `checkout_type: "order"` (one-time plan, or MANUAL renewal_mode) → open Checkout.js in `order_id`
+    mode with the returned `order_id`/`amount`/`currency`.
+  - `checkout_type: "subscription"` (AUTO renewal_mode) → open the **same widget** in `subscription_id`
+    mode with the returned `provider_subscription_id`. `short_url` is still returned but is a **fallback
+    only** (a payment-reminder link, a context with no JS widget) — do not redirect there by default.
+- **When the widget's `handler` fires**: immediately call `POST /checkout/verify` with the callback's
+  `razorpay_payment_id`/`razorpay_signature` (+ `razorpay_order_id` or `razorpay_subscription_id`,
+  matching the mode) — this only confirms the callback's own signature and lets the success page show
+  "confirming…" instantly, it does not activate anything by itself.
+- **Success/failure page**: route to a screen that **polls** `GET /checkout/session/{id}` (`id` is the
+  `payment_id` from an `"order"` response, or the `subscription_id` from a `"subscription"` response)
+  until `state` leaves `CREATED`/`PENDING`/`VERIFYING`. Build the UI directly off `state`
+  (`PAID`/`FAILED`/`EXPIRED`/`CANCELLED`), not off the widget's own client-side callback — see [Chapter
+  5](05-api-integration-guide.md#get-checkoutsessionid) for the full enum and the `retry_allowed` field.
+  Cap the poll at a reasonable timeout (e.g. 30–60s) with a "still processing — we'll notify you"
+  fallback, since Razorpay's webhook can take a few seconds to arrive and be processed by the outbox
+  worker.
 - **Errors**: `404 PlanNotFound` (stale plan list — refetch `GET /plans`); `409
   SubscriptionAlreadyExists` (user already has a non-terminal subscription — route to the existing
   Subscription screen instead of retrying checkout); `409 CheckoutInProgress` (a genuinely concurrent
   duplicate — show "checkout already in progress, please wait" rather than resubmitting).
 
 ### Subscription management screen
-- **Calls**: `GET /subscription`.
-- **404 handling**: not an error — means "no active subscription," route to the Plans screen instead of
-  showing an error state.
+- **Calls**: `GET /subscription` (or `GET /billing/status` for a single-call billing-summary variant —
+  see [Chapter 5](05-api-integration-guide.md#get-billingstatus)).
+- **404 handling** (on `GET /subscription`): not an error — means "no active subscription," route to the
+  Plans screen instead of showing an error state.
 - **Cancel**: default action is `POST /subscription/cancel` with `cancel_at_period_end: true` (the
   server-side default too) — label this clearly ("cancels at the end of your current billing period").
   A secondary, confirm-dialog-gated action can call it with `cancel_at_period_end: false` for immediate
   cancellation.
 - **Resume**: only show this action when `cancel_at_period_end: true` and `status` is still
   non-terminal — calls `POST /subscription/resume`.
-- **`PAST_DUE` state**: show a "your last renewal payment failed, Razorpay will retry automatically"
-  notice — there is no "update payment method" action to offer (doesn't exist — see
-  [Chapter 9 §9.6a](09-typescript-models.md#96a-payment-specific-gaps-and-gotchas)).
+- **`PAST_DUE` state**: check `grace_until` before treating this as "access lost" — while it's still in
+  the future, the subscription is fully entitled; show a "renewal issue, grace ends <date>" notice, not a
+  hard paywall. For `renewal_mode: "AUTO"` there is still no "update payment method" action to offer
+  (doesn't exist — see [Chapter 9 §9.6a](09-typescript-models.md#96a-payment-specific-gaps-and-gotchas));
+  for `renewal_mode: "MANUAL"`, show a "Renew now" button instead (see below).
+- **Renew now** (MANUAL only): `renewal_mode === "MANUAL"` → `POST /subscription/manual-renew` (no
+  body), then the same widget-open + verify + `GET /checkout/session/{id}` flow as any other checkout
+  (response is a `checkout_type: "order"` shape).
+- **Upgrade/downgrade**: `POST /subscription/change-plan` — offer both `"immediate"` and `"next_cycle"`
+  for an upgrade; only offer `"next_cycle"` for a downgrade (don't let the user pick "immediate" for a
+  downgrade and then show them the resulting `409`). A `"next_cycle"` response needs no further action
+  (just refetch `GET /subscription`, which now shows `pending_plan_id`); an `"immediate"` response
+  returns a `checkout` object — treat it exactly like a fresh checkout (open the widget, verify, poll the
+  session) since for an AUTO subscription this is a brand-new mandate authorization.
 
 ### Payment History screen
 - **Calls**: `GET /payments`.
@@ -251,6 +283,12 @@ that perform this same sequence automatically.
 - Tapping a row can call `GET /payments/{id}` for detail, though the list response already contains
   every field the detail response does — a detail screen is optional polish, not required to expose new
   data.
+- **`FAILED` rows**: show a "Retry payment" action calling `POST /payments/{id}/retry` — but only when
+  the payment is actually retryable this way (a one-time order or a MANUAL-renewal charge; an AUTO
+  subscription's failed renewal has no self-service retry). The safest way to decide whether to show the
+  button is checking `retry_allowed` from `GET /checkout/session/{payment_id}` rather than guessing from
+  `Payment.status` alone. A successful retry returns a fresh `checkout` — same widget-open flow as any
+  other checkout.
 
 ### Invoice History screen
 - **Calls**: `GET /invoices`.

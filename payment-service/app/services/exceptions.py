@@ -82,3 +82,12 @@ class PlanChangeNotAllowed(ConflictException):
 
     def __init__(self, message: str = "This plan change is not allowed", **kwargs) -> None:
         super().__init__(message, **kwargs)
+
+
+class RenewalModeNotAllowed(ConflictException):
+    """Raised by `POST /checkout/order` when the requested `renewal_mode`
+    isn't permitted for the target plan (`Plan.allow_auto_subscription`/
+    `allow_manual_payment` — Payment Service 2.0.1)."""
+
+    def __init__(self, message: str = "This renewal mode is not available for this plan", **kwargs) -> None:
+        super().__init__(message, **kwargs)

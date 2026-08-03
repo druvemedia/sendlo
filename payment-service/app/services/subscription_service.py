@@ -32,6 +32,7 @@ from app.services.exceptions import (
     SubscriptionNotFound,
 )
 from app.services.razorpay_provider import RazorpayProvider
+from sendlo_shared.cache import WatermarkConfig
 from sendlo_shared.event_bus import (
     BaseEvent,
     EntitlementChangedEvent,
@@ -140,7 +141,7 @@ class SubscriptionService:
                 trial_end=trial_end,
             )
         )
-        await self._event_publisher.publish(self._entitlement_event(subscription))
+        await self._event_publisher.publish(await self._entitlement_event(subscription))
         return subscription
 
     async def create_manual_subscription(self, *, user_id: uuid.UUID, plan: Plan) -> Subscription:
@@ -184,7 +185,7 @@ class SubscriptionService:
                 trial_end=None,
             )
         )
-        await self._event_publisher.publish(self._entitlement_event(subscription))
+        await self._event_publisher.publish(await self._entitlement_event(subscription))
         return subscription
 
     async def handle_manual_payment_captured(
@@ -258,7 +259,7 @@ class SubscriptionService:
                 plan_id=str(subscription.plan_id),
                 current_period_end=subscription.current_period_end,
             ),
-            self._entitlement_event(subscription),
+            await self._entitlement_event(subscription),
         ]
 
     async def _mark_manual_renewed(
@@ -325,7 +326,7 @@ class SubscriptionService:
                 currency=currency,
                 current_period_end=subscription.current_period_end,
             ),
-            self._entitlement_event(subscription),
+            await self._entitlement_event(subscription),
         ]
 
     async def mark_manual_abandoned(self, subscription: Subscription) -> list[BaseEvent]:
@@ -346,7 +347,7 @@ class SubscriptionService:
                 plan_id=str(subscription.plan_id),
                 expired_at=utcnow(),
             ),
-            self._entitlement_event(subscription),
+            await self._entitlement_event(subscription),
         ]
 
     async def _get_or_create_provider_plan(self, plan: Plan) -> str:
@@ -434,7 +435,7 @@ class SubscriptionService:
                 cancelled_at=cancelled_at,
                 cancel_at_period_end=cancel_at_period_end,
             ),
-            self._entitlement_event(sub),
+            await self._entitlement_event(sub),
         ]
 
     # ------------------------------------------------------------------
@@ -537,7 +538,7 @@ class SubscriptionService:
             payload={"status": sub.status.value},
         )
         await self._subscriptions.save(sub)
-        events.append(self._entitlement_event(sub))
+        events.append(await self._entitlement_event(sub))
         return events
 
     async def mark_activated(
@@ -582,7 +583,7 @@ class SubscriptionService:
             payload={"status": sub.status.value},
         )
         await self._subscriptions.save(sub)
-        events.append(self._entitlement_event(sub))
+        events.append(await self._entitlement_event(sub))
         return events
 
     async def mark_renewed(
@@ -623,7 +624,7 @@ class SubscriptionService:
                 currency=currency,
                 current_period_end=sub.current_period_end,
             ),
-            self._entitlement_event(sub),
+            await self._entitlement_event(sub),
         ]
 
     async def mark_past_due(self, *, provider_subscription_id: str) -> list[BaseEvent]:
@@ -653,7 +654,7 @@ class SubscriptionService:
             payload={"status": sub.status.value},
         )
         await self._subscriptions.save(sub)
-        return [self._entitlement_event(sub)]
+        return [await self._entitlement_event(sub)]
 
     async def mark_cancelled(self, *, provider_subscription_id: str, cancelled_at: datetime) -> list[BaseEvent]:
         """Razorpay's `subscription.cancelled` webhook."""
@@ -680,7 +681,7 @@ class SubscriptionService:
             SubscriptionExpiredEvent(
                 user_id=str(sub.user_id), subscription_id=str(sub.id), plan_id=str(sub.plan_id), expired_at=expired_at
             ),
-            self._entitlement_event(sub),
+            await self._entitlement_event(sub),
         ]
 
     async def _get_by_provider_subscription_id_or_raise(self, provider_subscription_id: str) -> Subscription:
@@ -691,7 +692,15 @@ class SubscriptionService:
             )
         return sub
 
-    def _entitlement_event(self, sub: Subscription) -> EntitlementChangedEvent:
+    async def _entitlement_event(self, sub: Subscription) -> EntitlementChangedEvent:
+        # `plan_id` is NOT NULL, FK-enforced — this always finds a row.
+        # Payment Service 2.0.2: the watermark config travels on this event
+        # so instagram-service's watermark_cache_consumer never needs a
+        # synchronous call back to payment-service on the DM-send path.
+        plan = await self._plans.get_by_id(sub.plan_id)
+        watermark_data = plan.features.get("branding", {}).get("watermark")
+        watermark = WatermarkConfig.model_validate(watermark_data) if watermark_data else None
+
         active = sub.status in (SubscriptionStatus.TRIAL, SubscriptionStatus.ACTIVE) or (
             # A charge failing (or a MANUAL renewal being late) doesn't cut
             # access off instantly — only once the grace window genuinely
@@ -717,6 +726,7 @@ class SubscriptionService:
             subscription_active=active,
             trial=trial,
             effective_until=effective_until,
+            watermark=watermark,
         )
 
     # ------------------------------------------------------------------
@@ -740,7 +750,7 @@ class SubscriptionService:
             payload={"grace_until": subscription.grace_until.isoformat()},
         )
         await self._subscriptions.save(subscription)
-        return [self._entitlement_event(subscription)]
+        return [await self._entitlement_event(subscription)]
 
     async def mark_manual_expired_after_grace(self, subscription: Subscription) -> list[BaseEvent]:
         """`subscription_worker`'s sweep for a MANUAL subscription whose
@@ -760,5 +770,5 @@ class SubscriptionService:
                 plan_id=str(subscription.plan_id),
                 expired_at=utcnow(),
             ),
-            self._entitlement_event(subscription),
+            await self._entitlement_event(subscription),
         ]
