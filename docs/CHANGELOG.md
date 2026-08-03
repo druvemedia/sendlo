@@ -1,0 +1,132 @@
+# Sendlo Backend — Documentation Changelog
+
+> Tracks what changed **in the backend** and, correspondingly, in the frontend-facing documentation sets
+> (`frontend-handbook/`, `frontend-integration/`, and the standalone root-level prompts). Entries are
+> ordered newest first. Each entry names the actual backend change, which docs were updated in response,
+> and whether it's breaking for an already-in-progress frontend build.
+
+---
+
+## Unreleased — Documentation reconciliation pass (this audit)
+
+**Backend change:** none — this pass verified that `payment-service` had grown into "Payment Service
+2.0" (dual renewal modes, checkout verify/session polling, billing portal, grace periods,
+upgrade/downgrade) sometime after the previous documentation pass, and that the frontend-facing docs
+had, in the meantime, already been updated to match (found accurate on re-verification against the live
+source, file by file).
+
+**Docs added:**
+- `backend/docs/PAYMENT_SERVICE_V2_AUDIT.md` — new. Verifies the Payment Service 2.0 implementation
+  against each of the 15 previously-requested improvements; identifies remaining gaps (two unverified
+  Razorpay webhook event-type strings, no formal `PaymentProvider` interface, no usage-tracking data
+  source, unconfirmed pause/resume webhook handling).
+- `backend/docs/CHANGELOG.md` — this file.
+
+**Docs updated:**
+- `backend/docs/BACKEND_AUDIT_REPORT.md` — added §9 (Payment Service 2.0 dedicated audit summary),
+  updated §1's payment-service row, updated §8 with the `GET /plans` breaking-change entry, renumbered
+  and expanded the priority-recommendations list (was §9, now §10).
+- `backend/docs/FRONTEND_TEAM_KICKOFF_PROMPT.md` — added a second correction notice; updated the Phase
+  3a billing description and the "definition of done" checkout-verification bullet to the 2.0 contract.
+- `backend/docs/PAYMENT_INTEGRATION_AUDIT_PROMPT.md` — reframed throughout: the "two checkout paths"
+  description, the endpoints-to-search-for list, the report template, and the "expected correct state"
+  section all now describe the 2.0 contract (in-app widget for both checkout types, `checkout/verify` +
+  `checkout/session` polling, `renewal_mode`) instead of the original hosted-redirect model.
+- `backend/docs/FULL_INTEGRATION_EXECUTION_PROMPT.md` — section 5 (payment-service integration scope),
+  the platform-wiring bullet, the ground-truth note, and the final correctness checklist all updated to
+  the 2.0 contract.
+
+**Docs verified unchanged (already accurate, no edit needed):**
+- `backend/docs/frontend-integration/08-payment-service.md` — read in full against the real source;
+  every endpoint, response shape, TypeScript interface, and Mermaid diagram confirmed accurate.
+- `backend/docs/frontend-handbook/05-api-integration-guide.md` (PAYMENT-SERVICE section),
+  `09-typescript-models.md` (`types/payment.ts`), `06-screen-flows.md` (§6.17) — all three already
+  reflected the 2.0 contract in full; confirmed against the real source, no corrections required.
+
+**Breaking for frontend:** none introduced by this pass (see the "Payment Service 2.0" entry below for
+the actual breaking change, which predates this pass).
+
+---
+
+## Payment Service 2.0 (backend change, documented across two passes)
+
+**What changed in the backend** (`payment-service`, versioned in-code as 2.0 / 2.0.1 "Plan
+Configurability" / 2.0.2):
+- `RenewalMode` (`AUTO`/`MANUAL`) — a subscription's renewal mechanism is now chosen independently of
+  its billing cadence (`Plan.billing_interval`). `POST /checkout/order` accepts `renewal_mode` in its
+  body; `Plan.allow_auto_subscription`/`allow_manual_payment` gate which modes a given plan permits.
+- **Both checkout types now open in the same in-app Checkout.js widget** — the previous
+  "subscription checkout redirects to a Razorpay-hosted page" flow is gone; `short_url` is now a
+  fallback link only.
+- `POST /checkout/verify` (new) — verifies the widget's own client-side callback signature; writes only
+  a cosmetic `client_verified_at` marker, never activates anything.
+- `GET /checkout/session/{id}` (new) — the endpoint the post-checkout success/failure screen is built
+  on; a single `state` enum instead of composing booleans from `GET /subscription`/`GET /payments`.
+- `GET /billing/status` (new) — single-call billing-portal entry point; never 404s.
+- `GET /plans/current` (new) — the caller's current plan's limits/features in one call.
+- `GET /billing/health` (new) — unauthenticated operational diagnostics endpoint (network-gated, not
+  app-gated, by convention).
+- `POST /subscription/manual-renew` (new) — renews a MANUAL subscription.
+- `POST /subscription/change-plan` (new) — upgrade/downgrade, `effective: "immediate" | "next_cycle"`.
+- `grace_until` on `Subscription` — a PAST_DUE subscription (either renewal mode) stays entitled until
+  this deadline passes, not the instant a charge fails or a period ends.
+- `pending_plan_id` on `Subscription` — a scheduled next-cycle plan change.
+- Refund (`refund.processed`) and dispute (`payment.dispute.created`) webhook handling added — recording
+  only, does not auto-revoke entitlement.
+- `Plan` gained `limits`, `features`, `allow_auto_subscription`, `allow_manual_payment`, `customizable`,
+  `display` — plan capabilities and presentation metadata are now backend-owned, not hardcoded in the
+  frontend.
+
+**Breaking change:** `GET /plans` response shape changed from a bare `Plan[]` array to
+`{ features: FeatureCatalogEntry[], plans: CatalogPlanEntry[] }`, with `plans` including two synthesized,
+non-purchasable entries (Free, Enterprise — both `id: null`). Any frontend built against the old bare-list
+shape breaks on this endpoint specifically; every other addition above is additive.
+
+**Docs affected:** `frontend-integration/08-payment-service.md` (full rewrite, prior pass);
+`frontend-handbook/05-api-integration-guide.md`, `06-screen-flows.md` §6.17, `09-typescript-models.md`
+(prior pass); all three standalone root prompts (this pass, see above);
+`PAYMENT_SERVICE_V2_AUDIT.md` (this pass).
+
+---
+
+## Workflow Builder engine (backend change, documented in a prior pass)
+
+**What changed:** a full multi-step automation engine was added — `Workflow`/`WorkflowStep` (authoring,
+automation-service) and `WorkflowVersion`/`WorkflowExecution`/`WorkflowExecutionStep` (execution,
+instagram-service), with `StepType` (`SEND_DM`/`PUBLIC_REPLY`/`HIDE_COMMENT`/`WAIT_FOR_MESSAGE`),
+inbound-DM/button-tap webhook handling (`InstagramMessageReceivedEvent`/`InstagramPostbackReceivedEvent`),
+and three new instagram-service workers. `Automation` gained `instagram_media_id`/`media_scope`
+(`ALL_MEDIA`/`SPECIFIC_MEDIA`, server-derived) and `workflow_id`/`workflow_version`.
+
+**Breaking change:** none — all additive. (`media_scope`/`instagram_media_id` directly explain a
+previously-reported frontend bug: tapping a media item went to Instagram instead of automation creation,
+because no field existed yet to scope an automation to one specific post.)
+
+**Docs affected:** `WORKFLOW_ENGINE_INTEGRATION.md` (new, prior pass); `BACKEND_AUDIT_REPORT.md` §1, §8.
+
+---
+
+## Instagram Login migration + media sync + message templates (backend change, documented in a prior pass)
+
+**What changed:** Instagram Login (Business Login for Instagram) replaced the legacy Facebook Login for
+Business flow — no Facebook Page indirection anymore. `InstagramAccountResponse.facebook_page_id` was
+removed. Profile-enrichment fields were added. A media-sync feature (`CreatorMedia`, incremental sync
+from Meta) and a standalone Message Templates CRUD (automation-service, not capability-gated, not wired
+to `Automation`) were added.
+
+**Breaking change:** `InstagramAccountResponse.facebook_page_id` removed.
+
+**Docs affected:** `INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md` (new, prior pass).
+
+---
+
+## Nginx gateway + payment-service discovery (backend change, documented in a prior pass)
+
+**What changed:** an Nginx reverse-proxy gateway (`infra/nginx/`) was found fronting all five services in
+production (a `docker-compose.override.yml` restores direct per-service ports for local dev). A full
+`payment-service` (Razorpay billing) was found to already exist, contradicting an earlier (incorrect)
+statement in `PAYMENT_INTEGRATION_AUDIT_PROMPT.md` that no payment service existed at all.
+
+**Docs affected:** `frontend-integration/00-overview.md` (base-URL/service-table correction, prior pass);
+`frontend-integration/08-payment-service.md` (authored, later superseded by the 2.0 rewrite above);
+all three standalone root prompts (corrected, prior pass).

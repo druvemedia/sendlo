@@ -24,7 +24,7 @@ all on step failure) — see §5.
 | Gap | Status |
 |---|---|
 | Entire workflow-builder engine (7 real endpoints, 5 DB tables across 2 services, 3 background workers, inbound-DM/postback webhook handling) had no frontend documentation | **Fixed this pass** — see `WORKFLOW_ENGINE_INTEGRATION.md` |
-| `payment-service` (Razorpay billing, 9 endpoints) had no frontend documentation | **Fixed in a prior pass** — see `frontend-handbook/05-api-integration-guide.md` |
+| `payment-service` (Razorpay billing) had no frontend documentation | **Fixed in a prior pass**, then the service itself grew substantially ("Payment Service 2.0": dual renewal modes, checkout verify/session polling, billing status/health, grace periods, upgrade/downgrade). Re-verified line-by-line against the current source this pass — `frontend-integration/08-payment-service.md` is accurate as of this audit; see §9. |
 | Instagram Login migration (replacing Facebook Login for Business) and the new media-sync/profile-enrichment features had no updated documentation | **Fixed in a prior pass** — see `INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md` |
 | No creator-facing read API for `instagram.workflow_executions`/`workflow_execution_steps` (execution history/status) | **Still open** — see `WORKFLOW_ENGINE_INTEGRATION.md` §11. A creator cannot see "did my workflow actually run" anywhere in the product today. |
 | No creator-facing read API for `instagram.message_deliveries` (legacy DM delivery log) | **Still open** — same class of gap, pre-dates the workflow engine. |
@@ -169,23 +169,91 @@ before it's relied on for anything business-critical.
   `workflow_id`/`workflow_version` (additive, non-breaking, read-only from the frontend's perspective).
 - `AutomationMatcher`'s comment-matching now also considers `media_id` — behaviorally invisible to the
   frontend (backend-internal), but explains why a `SPECIFIC_MEDIA` automation only fires on its own post.
+- **`GET /plans` response shape changed** (Payment Service 2.0.1): was a bare `Plan[]` array, is now
+  `{ features: FeatureCatalogEntry[], plans: CatalogPlanEntry[] }`, with `plans` including two synthesized,
+  non-purchasable entries (`id: null` for Free and Enterprise) alongside real rows. Any frontend build
+  written against the old bare-list shape will break on this endpoint. See §9 and
+  `frontend-integration/08-payment-service.md`'s `GET /plans` section for the full new contract.
 
 See `INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md` and `WORKFLOW_ENGINE_INTEGRATION.md` for the complete,
 endpoint-level detail behind each of these.
 
-## 9. Priority recommendations, ranked
+## 9. Payment Service 2.0 — dedicated audit
+
+Read in full this pass: every model, schema, API route, service, repository, worker, and config file in
+`payment-service` (~30 files). This was triggered by discovering the service had grown substantially
+since the last documentation pass — dual renewal modes, a post-checkout verify/poll flow, a billing
+portal, grace periods, and upgrade/downgrade — all already implemented, not proposed. The standalone
+`PAYMENT_SERVICE_V2_AUDIT.md` in this same `docs/` folder covers this in full detail (mapped against each
+of the 15 improvements previously requested); this section summarizes the findings that belong alongside
+the rest of this report.
+
+**What's genuinely solid:**
+- Single source of truth for activation: the widget's client-side callback (`POST /checkout/verify`)
+  writes only a cosmetic `client_verified_at` marker and **never** touches `status` — only the Razorpay
+  webhook → `payment_outbox_worker` path can activate anything. This is the exact discipline the original
+  "never activate from a redirect alone" requirement asked for.
+- Entitlement logic is genuinely unified, not duplicated — one `SubscriptionService._entitlement_event`
+  method produces `EntitlementChangedEvent` for both AUTO and MANUAL subscriptions, including grace-period
+  handling (`grace_until`), so instagram-service's watermark/entitlement consumer never needs to branch on
+  `renewal_mode`.
+- Every worker sweep (`subscription_worker`'s six sweeps, `payment_outbox_worker`'s dispatch loop) wraps
+  each row/event in its own `try/except` — the exact hardening pattern §5's workflow-engine gap is missing,
+  applied consistently here after (per the code's own comments) a real production incident where one bad
+  `provider_subscription_id` crash-looped the whole worker.
+- Idempotency is layered correctly: a Redis lock during the request, a cached response for retry-safe
+  replay, and a Postgres unique constraint (`payload_fingerprint`) as the unconditional backstop for
+  webhook delivery — duplicate webhook deliveries and double-clicked checkouts are both real no-ops, not
+  just "usually fine."
+
+**Genuine gaps / things to verify before relying on them in production:**
+- **No formal `PaymentProvider` interface.** `RazorpayProvider` correctly isolates every Razorpay HTTP
+  call into one class (nothing else in the service calls Razorpay's API directly), which is most of what
+  "separate the provider from subscription logic" asked for — but `SubscriptionService`/`CheckoutService`
+  type-hint the concrete `RazorpayProvider` class, not an abstract `Protocol`/ABC. Adding a second provider
+  (Stripe/PayPal) today would still require extracting that interface first. Low effort, not urgent with
+  one provider in production, but worth doing before a second provider is actually scheduled.
+- **Two webhook event-type strings are unverified against a live Razorpay delivery**: `refund.processed`
+  and `payment.dispute.created` (`payment_outbox_worker.py`'s `_HANDLERS` dict). The dispatcher's
+  unrecognized-event-type path is silent (marks `PUBLISHED`, logs at `info`, no alert) — if either string
+  is wrong, refunds/chargebacks vanish with no error, just a quiet gap in `GET /invoices`/`GET /payments`
+  history. Confirm both against Razorpay's dashboard or a real test-mode webhook delivery.
+- **The checkout-verify signature construction is unverified against a live Checkout.js callback.**
+  `CheckoutVerifyService`'s field-concatenation-then-HMAC convention is Razorpay's documented pattern, not
+  independently re-confirmed against a real test-mode payment in this codebase. Low risk since this
+  endpoint never activates anything on its own (see above) — a wrong signature just means the "confirming…"
+  UI never appears instant and the user waits for the poll/webhook path instead — but worth a live
+  test-mode run before launch.
+- **Razorpay's `subscription.paused`/`subscription.resumed` webhooks have no handler.** Not necessarily a
+  bug — Sendlo's own API never exposes a "pause" action, so these may be unreachable in practice — but
+  worth confirming Razorpay's dashboard/support tooling can't independently pause a subscription in a way
+  that would silently desync local state from Razorpay's.
+- **No usage-tracking against `Plan.limits`.** `GET /plans/current`/`GET /billing/status` expose what a
+  plan *allows*; no service anywhere in the backend counts actual usage (automations created, messages
+  sent, etc.) against those caps. This matches §1's existing "no usage data source anywhere" finding —
+  not a payment-service-specific gap, but the billing portal cannot show "12 of 50 automations used"
+  until some service starts exposing that count.
+
+## 10. Priority recommendations, ranked
 
 1. **Decide the retry policy for workflow step failures** (§5) before the workflow engine carries
    meaningful production traffic — this is the single highest-impact reliability gap found.
-2. **Consolidate the duplicated button-validation constants** into `shared-lib` (§3) — low effort, real
+2. **Verify the two unconfirmed Razorpay webhook event-type strings** (`refund.processed`,
+   `payment.dispute.created`) and the checkout-verify signature construction (§9) against a real
+   test-mode Razorpay delivery — cheap to check, silent-failure risk if wrong (refunds/disputes simply
+   vanish with no alert).
+3. **Consolidate the duplicated button-validation constants** into `shared-lib` (§3) — low effort, real
    drift risk otherwise.
-3. **Confirm `{{creator_name}}` isn't silently lost** for any legacy automation depending on it, before
+4. **Confirm `{{creator_name}}` isn't silently lost** for any legacy automation depending on it, before
    removing the superseded local `TemplateRenderer` (§2/§4).
-4. **Decide whether `MessageTemplate` gets wired to `Automation`** or is intentionally staying a
+5. **Decide whether `MessageTemplate` gets wired to `Automation`** or is intentionally staying a
    standalone library — currently ambiguous from the code alone (§4).
-5. **Reconsider the webhook full-body/header INFO-level logging** (§7) as a deliberate, not incidental,
+6. **Reconsider the webhook full-body/header INFO-level logging** (§7) as a deliberate, not incidental,
    choice.
-6. **Add a creator-facing execution-history read endpoint** (§1/§6) — the data already exists and is
+7. **Add a creator-facing execution-history read endpoint** (§1/§6) — the data already exists and is
    fully tracked; only the read API is missing, making this comparatively cheap to close relative to its
    product value (a "did this automation actually send?" screen is a natural, expected feature for this
    product category).
+8. **Extract a `PaymentProvider` interface out of `RazorpayProvider`** (§9) — not urgent with a single
+   provider live, but the cheapest time to do it is before a second provider is actually on the roadmap,
+   not after.

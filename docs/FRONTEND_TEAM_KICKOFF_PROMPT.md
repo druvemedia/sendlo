@@ -14,6 +14,17 @@
 > [Chapter 1](frontend-handbook/01-project-overview.md) and
 > [Chapter 5's PAYMENT-SERVICE section](frontend-handbook/05-api-integration-guide.md#payment-service)
 > before continuing — do not assume billing is out of scope.
+>
+> **Second correction notice ("Payment Service 2.0")**: `payment-service` itself has since grown
+> substantially — dual renewal modes (`AUTO`/`MANUAL`), an in-app checkout flow for **both** one-time and
+> recurring plans (no more hosted-page redirect for subscriptions), `POST /checkout/verify` +
+> `GET /checkout/session/{id}` for the post-checkout success/failure screen, `GET /billing/status` /
+> `GET /plans/current` for the billing portal, and `POST /subscription/manual-renew` /
+> `POST /subscription/change-plan`. The handbook's payment sections and
+> [`08-payment-service.md`](frontend-integration/08-payment-service.md) are current as of this notice —
+> see [`PAYMENT_SERVICE_V2_AUDIT.md`](PAYMENT_SERVICE_V2_AUDIT.md) for the full audit. If you built
+> against the older single-checkout-path model, treat the checkout/billing sections as changed, not just
+> extended.
 
 ## 1. What you're building
 
@@ -82,7 +93,7 @@ concurrency; a bug there silently logs users out everywhere.
 | **1 — Authentication** | Registration (OTP-first, dual-identifier) end to end, login (password + Google), refresh/rotation/reuse-detection, sessions, login history, logout, password/email/phone change | 4, 5 (auth-service section), 6 (§6.4–6.6, §6.13–6.16), 10, 12 |
 | **2 — Instagram connection & Capability Gate** | Connect flow (full redirect, not fetch), OAuth callback page handling all 5 always-200 branches, status polling, accounts list/disconnect, the derived onboarding-step selector and route guard | 4 (§4.11), 5 (instagram-service section), 6 (§6.7–6.8), 7 (§7.4), 14 (§14.2) |
 | **3 — Automation CRUD** | Create/list/detail/update/delete, REGEX client validation, optimistic enable/disable toggle, the 409 duplicate-vs-concurrency handling | 5 (automation-service section), 6 (§6.10–6.12), 7 (§7.9), 13 |
-| **3a — Billing** | Plans/pricing, checkout (one-time Razorpay order + recurring Razorpay subscription paths), post-checkout polling, subscription cancel/resume, payment & invoice history — real, build it for real, not a placeholder; confirm it neither gates nor is gated by anything else | 1 (§1.6), 5 (PAYMENT-SERVICE section), 6 (§6.17), 9, 13 |
+| **3a — Billing** | Plans/pricing (`GET /plans` catalog, including synthesized Free/Enterprise entries), checkout (both AUTO and MANUAL renewal modes, both opened via the same in-app Checkout.js widget), `POST /checkout/verify` + `GET /checkout/session/{id}` post-checkout polling, `GET /billing/status` billing-summary, subscription cancel/resume/manual-renew/change-plan, payment & invoice history — real, build it for real, not a placeholder; confirm it neither gates nor is gated by anything else | 1 (§1.6), 5 (PAYMENT-SERVICE section), 6 (§6.17), 9, 13 |
 | **4 — Polish** | Skeletons, empty states, retry/offline states, reusable component library, accessibility pass | 11, 17, 19 (§19.9) |
 | **5 — Not-yet-implemented placeholders** | Any designed-but-unbuildable screens (notifications, analytics, media upload, etc. — **not** billing, see Phase 3a), each disabled + labeled per the Chapter 18 strategy | 18 |
 | **6 — Platform-specific wiring** | Secure storage, deep links, Google/Instagram OAuth via system browser, app-resume handling (mobile) — or middleware, SSR/CSR boundaries, token-storage strategy (web) | 15 (Expo) / 16 (Next.js) |
@@ -112,8 +123,9 @@ correct. Pay special attention to the scenarios that are easy to get wrong on th
   edit) — the universal handling is refetch + re-apply, confirm this is actually wired up, not just
   documented.
 - `POST /checkout/order`'s client-side Razorpay widget success callback is **not** proof of payment —
-  confirm your UI actually polls `GET /subscription`/`GET /payments` for the real, webhook-confirmed
-  status rather than marking the purchase complete the instant the widget closes.
+  confirm your UI calls `POST /checkout/verify` (signature check only, activates nothing) and then polls
+  `GET /checkout/session/{id}` for a terminal `state` (`PAID`/`FAILED`/`EXPIRED`/`CANCELLED`), rather than
+  marking the purchase complete the instant the widget closes.
 
 Before calling anything "shipped," walk the full
 [`21-production-checklist.md`](frontend-handbook/21-production-checklist.md) once.
