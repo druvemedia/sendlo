@@ -6,9 +6,13 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.instagram_account import InstagramAccount
+from sendlo_shared.exceptions import ConflictException
+
+_ALREADY_CONNECTED_MESSAGE = "This Instagram account is already connected to another Sendlo workspace."
 
 
 class InstagramAccountRepository:
@@ -34,9 +38,28 @@ class InstagramAccountRepository:
         website: str | None = None,
         profile_refreshed_at: datetime | None = None,
     ) -> InstagramAccount:
-        """Create or refresh the row for `instagram_user_id` (idempotent OAuth connect/reconnect)."""
-        account = await self.get_by_instagram_user_id(instagram_user_id)
-        if account is None:
+        """Create or refresh the row for `instagram_user_id` (idempotent OAuth
+        connect/reconnect for the SAME owner, or reconnect of a currently-
+        disconnected account by ANY owner) — but raises `ConflictException`
+        if the account is actively connected to a *different* `user_id`.
+
+        `get_locked_by_instagram_user_id` locks the existing row (if any)
+        for the rest of this request's transaction, so a second, concurrent
+        connect attempt for the same `instagram_user_id` blocks until this
+        one commits/rolls back, then re-reads the now-final state — closing
+        the "both requests read connected=False, both proceed" race. For an
+        `instagram_user_id` that has never been seen before, there is no row
+        to lock; two concurrent first-time connects instead race on the
+        table's `UNIQUE(instagram_user_id)` constraint at INSERT time,
+        which we translate into the same friendly error below.
+        """
+        account = await self.get_locked_by_instagram_user_id(instagram_user_id)
+
+        if account is not None and account.connected and account.user_id != user_id:
+            raise ConflictException(_ALREADY_CONNECTED_MESSAGE)
+
+        is_new = account is None
+        if is_new:
             account = InstagramAccount(user_id=user_id, instagram_user_id=instagram_user_id)
             self._session.add(account)
 
@@ -54,7 +77,18 @@ class InstagramAccountRepository:
         account.profile_refreshed_at = profile_refreshed_at
         account.connected = True
 
-        await self._session.flush()
+        if is_new:
+            try:
+                await self._session.flush()
+            except IntegrityError as exc:
+                # Lost the race: another request inserted the same
+                # instagram_user_id first, between our lookup and our
+                # insert. Translate to the same friendly, non-leaky error
+                # rather than a raw constraint-violation 500.
+                await self._session.rollback()
+                raise ConflictException(_ALREADY_CONNECTED_MESSAGE) from exc
+        else:
+            await self._session.flush()
         return account
 
     async def get_by_id(self, account_id: uuid.UUID) -> InstagramAccount | None:
@@ -63,6 +97,19 @@ class InstagramAccountRepository:
     async def get_by_instagram_user_id(self, instagram_user_id: str) -> InstagramAccount | None:
         stmt = select(InstagramAccount).where(
             InstagramAccount.instagram_user_id == instagram_user_id
+        )
+        return await self._session.scalar(stmt)
+
+    async def get_locked_by_instagram_user_id(self, instagram_user_id: str) -> InstagramAccount | None:
+        """Same as `get_by_instagram_user_id`, but takes a row lock
+        (`SELECT ... FOR UPDATE`) held for the rest of this transaction —
+        used only on the connect path, where a concurrent connect attempt
+        for the same account must be serialized, not just read-then-write.
+        """
+        stmt = (
+            select(InstagramAccount)
+            .where(InstagramAccount.instagram_user_id == instagram_user_id)
+            .with_for_update()
         )
         return await self._session.scalar(stmt)
 

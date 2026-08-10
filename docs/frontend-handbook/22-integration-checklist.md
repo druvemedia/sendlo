@@ -34,9 +34,12 @@ markers for anything the generic brief expects but this backend doesn't support 
 
 ## Instagram
 - [ ] Connect flow (full redirect / system browser, not a background fetch) — confirms **Instagram
-      Login**, no Facebook Page picker step anywhere in the UI or copy
-- [ ] OAuth callback — all 5 branches, all HTTP 200 (success / denied / missing params / invalid state /
-      **not a Business or Creator account** — updated copy)
+      Login**, no Facebook Page picker step anywhere in the UI or copy; sends `platform: "web" |
+      "ios" | "android"` on `POST /oauth/connect`
+- [ ] Instagram callback page (web) / deep-link handler (mobile) reads `?instagram=connected|failed&reason=...`
+      off its own URL and calls `GET /instagram/status` — never calls `GET /oauth/callback` itself
+      (that's Meta's redirect target, hit by the backend, not the frontend) and never handles an OAuth
+      `code`
 - [ ] Status polling (conditional, self-terminating)
 - [ ] Accounts list (connected + disconnected rows) — shows the 7 profile fields (name, picture,
       followers, media count, bio, website, last-refreshed), `facebook_page_id` removed from types

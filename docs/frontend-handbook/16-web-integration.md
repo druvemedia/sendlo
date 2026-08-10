@@ -97,8 +97,15 @@ export default function GatedLayout({ children }: { children: React.ReactNode })
 
 ## 16.5 The Instagram/Google OAuth callback pages
 
-Both are **public** routes (no auth guard) that read query params, call the corresponding
-`api/instagram.ts` / `api/auth.ts` function, and branch on the result:
+> **Updated**: the Instagram callback page no longer calls the backend at all. `GET /oauth/callback`
+> is Meta's redirect target, hit directly by the backend — it completes the whole OAuth exchange
+> server-side and 302s the browser to this page with a bare `?instagram=connected|failed&reason=...`
+> status. This page just reads that status off its own URL and refetches real state via
+> `GET /instagram/status` — it never sees an OAuth `code`. (Google's callback page is unchanged — it
+> still receives `code`/`state` directly, since that flow intentionally keeps the exchange
+> client-initiated; see [Chapter 4 §4.4](04-authentication-guide.md#44-google-sign-in).)
+
+Both are **public** routes (no auth guard):
 
 ```tsx
 // app/instagram/callback/page.tsx
@@ -107,33 +114,24 @@ export default function InstagramCallbackPage() {
   const searchParams = useSearchParams();
   const qc = useQueryClient();
   const router = useRouter();
-  const [result, setResult] = useState<"loading" | "success" | "denied" | "error">("loading");
+  const [result, setResult] = useState<"loading" | "success" | "failed">("loading");
+  const reason = searchParams.get("reason"); // only set when result === "failed"
 
   useEffect(() => {
-    instagram.handleCallback({
-      code: searchParams.get("code") ?? undefined,
-      state: searchParams.get("state") ?? undefined,
-      error: searchParams.get("error") ?? undefined,
-    }).then((data) => {
-      if (data && "id" in data) {
-        setResult("success");
-        qc.invalidateQueries({ queryKey: qk.instagramStatus });
-        qc.invalidateQueries({ queryKey: qk.instagramAccounts });
-        setTimeout(() => router.replace("/dashboard"), 1200);
-      } else if (data && "error" in data) {
-        setResult("denied");
-      } else {
-        setResult("error");
-      }
-    });
+    const status = searchParams.get("instagram");
+    if (status === "connected") {
+      qc.invalidateQueries({ queryKey: qk.instagramStatus });
+      qc.invalidateQueries({ queryKey: qk.instagramAccounts });
+      setResult("success");
+      setTimeout(() => router.replace("/dashboard"), 1200);
+    } else {
+      setResult("failed"); // branch further UI copy on `reason` — see Chapter 5's outcome table
+    }
   }, []);
 
-  // render per `result` — see Chapter 6 §6.8 for the full state list
+  // render per `result`/`reason` — see Chapter 6 §6.8 for the full state list
 }
 ```
-
-Remember: `GET /oauth/callback` is **always HTTP 200** — `instagram.handleCallback` will never throw
-for this endpoint's own failure cases; branch on the resolved value's shape, not a try/catch.
 
 ## 16.6 CORS reminder
 

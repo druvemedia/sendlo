@@ -84,6 +84,27 @@ class Settings(BaseServiceSettings):
     )
     oauth_state_expire_minutes: int = Field(default=10, alias="OAUTH_STATE_EXPIRE_MINUTES")
 
+    # --- Post-connect redirect destinations (fixed, backend-controlled —
+    # never taken from client input, so the callback can't become an open
+    # redirect). Chosen by the `platform` recorded on the OAuthState row at
+    # /oauth/connect time. Query params appended at redirect time are just
+    # `?instagram=connected` / `?instagram=failed&reason=...` — never the
+    # OAuth code/token. `sendlo://instagram/callback` is the one value
+    # documented consistently for both iOS and Android today (single Expo
+    # scheme) — see docs/frontend-handbook/15-mobile-integration.md §15.3
+    # and 03-environment-setup.md; kept as independently configurable
+    # per-platform settings so a future iOS/Android divergence (e.g. a real
+    # Universal Link domain) doesn't require another code change.
+    instagram_connect_web_redirect_url: str = Field(
+        default="http://localhost:3000/instagram/callback", alias="INSTAGRAM_CONNECT_WEB_REDIRECT_URL"
+    )
+    instagram_connect_ios_redirect_url: str = Field(
+        default="sendlo://instagram/callback", alias="INSTAGRAM_CONNECT_IOS_REDIRECT_URL"
+    )
+    instagram_connect_android_redirect_url: str = Field(
+        default="sendlo://instagram/callback", alias="INSTAGRAM_CONNECT_ANDROID_REDIRECT_URL"
+    )
+
     # --- Token refresh worker ---
     # Instagram Login long-lived tokens expire in ~60 days and must be
     # actively refreshed (unlike the old Page tokens, which were effectively
@@ -108,6 +129,34 @@ class Settings(BaseServiceSettings):
     )
     profile_refresh_interval_hours: int = Field(
         default=24, alias="PROFILE_REFRESH_INTERVAL_HOURS"
+    )
+
+    # --- Media URL refresh worker ---
+    # media_url/thumbnail_url are temporary, expiring Meta CDN URLs (unlike
+    # permalink, which is a stable page link and never touched here) — see
+    # app/workers/media_url_refresh_worker.py. No Meta-published expiry
+    # timestamp exists to key off, so — same as profile refresh — this is a
+    # fixed cadence, not a deadline-driven one.
+    media_url_refresh_poll_interval_seconds: float = Field(
+        default=3600.0, alias="MEDIA_URL_REFRESH_POLL_INTERVAL_SECONDS"
+    )
+    media_url_refresh_interval_hours: int = Field(
+        default=20, alias="MEDIA_URL_REFRESH_INTERVAL_HOURS"
+    )
+    # How many media rows one worker pass fetches from Meta — each is its
+    # own Graph call (no documented multi-ID batch endpoint on the
+    # Instagram-Login media API surface, verified against Meta's current
+    # reference docs before choosing this over batching).
+    media_url_refresh_batch_size: int = Field(
+        default=50, alias="MEDIA_URL_REFRESH_BATCH_SIZE"
+    )
+    # Deliberately separate from media_url_refresh_interval_hours: a
+    # transient Graph failure (rate limit, timeout) shouldn't make a row
+    # wait a full cycle to retry, but it also must not retry so fast that a
+    # genuinely broken/deleted media item gets hammered every pass — see
+    # `_next_due_after_failure` in the worker for how this is applied.
+    media_url_refresh_failure_retry_minutes: int = Field(
+        default=30, alias="MEDIA_URL_REFRESH_FAILURE_RETRY_MINUTES"
     )
 
     # Fernet key encrypting `instagram_accounts.access_token` at rest. The

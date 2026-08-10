@@ -447,14 +447,18 @@ Base: `/api/v1`
 |---|---|
 | Required | 10 req/60s per IP (`oauth-connect`) |
 
-No body. **Success `200`**:
+**Body** (optional): `{ platform?: "web" | "ios" | "android" }`, defaults to `"web"`. Determines where
+`GET /oauth/callback` redirects the user once Meta's OAuth exchange completes — see below.
+
+**Success `200`**:
 ```ts
 { authorization_url: string; } // redirect the user's browser here
 ```
 Server-side this mints a CSRF `state` (`instagram.oauth_states`, expires in `OAUTH_STATE_EXPIRE_MINUTES`,
-default 10 min) and returns Meta's OAuth dialog URL with that `state` embedded. **Frontend must do a
-full browser redirect (or system browser / `WebView` on mobile) to `authorization_url`** — this cannot
-be done via a background `fetch`, since Meta's own login/consent UI has to render.
+default 10 min, now tagged with `platform`) and returns Meta's OAuth dialog URL with that `state`
+embedded. **Frontend must do a full browser redirect (or system browser / `WebView` on mobile) to
+`authorization_url`** — this cannot be done via a background `fetch`, since Meta's own login/consent UI
+has to render.
 
 #### `GET /oauth/callback`
 
@@ -462,33 +466,41 @@ be done via a background `fetch`, since Meta's own login/consent UI has to rende
 |---|---|
 | **None** — this is Meta redirecting the user's browser, it cannot carry a Sendlo bearer token | 20 req/60s per IP (`oauth-callback`) |
 
-Query params: `code`, `state` (both set on success) or `error`/`error_description` (set if the user
-denied consent). **This endpoint always returns `200`** with a `data`/`message` pair describing the
-outcome — it never itself redirects the browser anywhere further, so **your frontend must own the
-actual redirect page** at whatever URL you configured as `META_REDIRECT_URI`, and that page must call
-this endpoint (or be this endpoint, proxied) and then client-side-navigate based on the result:
+> **Updated**: this endpoint now always issues an **HTTP 302 redirect** — it no longer returns JSON,
+> and your frontend never calls it directly. Meta redirects here with `code`/`state` (success) or
+> `error`/`error_description` (denial); the backend completes the whole OAuth exchange and account
+> linking server-side (unchanged), then redirects the browser/app onward to a URL chosen by the
+> `platform` recorded on `/oauth/connect` — never a client-supplied URL, and never carrying the OAuth
+> code/token/an account id.
+
+Redirect destinations (backend-configured, not overridable per-request):
+
+| `platform` | Setting |
+|---|---|
+| `web` | `INSTAGRAM_CONNECT_WEB_REDIRECT_URL` |
+| `ios` | `INSTAGRAM_CONNECT_IOS_REDIRECT_URL` |
+| `android` | `INSTAGRAM_CONNECT_ANDROID_REDIRECT_URL` |
+
+Redirect query params — a bare status flag, never OAuth material:
 
 ```ts
-// user denied / Meta returned an error
-{ error: string; error_description: string | null; }   // message: "Instagram connection was not completed"
-
-// code/state missing entirely (shouldn't happen from a real Meta redirect)
-null                                                      // message: "Missing code or state"
-
-// state invalid/expired/already used
-null                                                      // message: "Invalid, expired, or already-used OAuth state" (still HTTP 200!)
-
-// no IG business account found on any of the user's Facebook Pages
-null                                                      // message: <NoInstagramAccountFoundError text>, HTTP 200
-
-// success
-InstagramAccountResponse                                  // message: "Instagram account connected"
+"?instagram=connected"
+"?instagram=failed&reason=denied"                      // user declined consent
+"?instagram=failed&reason=oauth_error"                  // any other Meta-side error
+"?instagram=failed&reason=invalid_state"                // missing/invalid/expired/replayed state
+"?instagram=failed&reason=account_type_not_supported"   // not a Business/Creator account
+"?instagram=failed&reason=token_exchange_failed"        // Meta token exchange / Graph API call failed
+"?instagram=failed&reason=instagram_already_connected"  // this Instagram account is actively connected to a different Sendlo user
 ```
 
-**Critical frontend note**: every branch above is **HTTP 200** — there is no `4xx`/`5xx` to branch on
-here. **You must inspect `data`/`message` to know which case occurred.** A generic "treat non-2xx as
-error" HTTP client wrapper will silently treat a failed Instagram connection as success unless you
-special-case this endpoint's body.
+**Ownership rule (new)**: one Instagram account can be actively connected to only one Sendlo user at a
+time — connecting an account that's already connected elsewhere is rejected with
+`reason=instagram_already_connected`, no account/user/workspace details included. Disconnecting
+(`POST /accounts/{id}/disconnect`) frees it up for anyone to connect, same as before.
+
+**Your frontend owns the actual redirect page** at whatever URL those settings point to — that page
+reads `instagram`/`reason` off its own URL and calls `GET /instagram/status` to render real state. It
+never receives or needs the OAuth `code` itself.
 
 #### `GET /accounts`
 Auth required. No params. `data`: array (unpaginated) of:

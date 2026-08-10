@@ -75,6 +75,15 @@ class CreatorMedia(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     like_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     comments_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # When media_url/thumbnail_url were last re-fetched from Meta — both are
+    # temporary, expiring CDN URLs (confirmed via Meta's own docs; permalink
+    # is not affected, it's a stable page link). NULL means "never
+    # refreshed since sync" — see app/workers/media_url_refresh_worker.py,
+    # which treats that as immediately due, so pre-existing stale rows are
+    # picked up organically without a separate backfill script.
+    media_url_refreshed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     # Meta's raw media object verbatim — same escape-hatch pattern as
     # `webhook.events.payload`: the handful of projected columns above

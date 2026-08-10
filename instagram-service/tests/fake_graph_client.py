@@ -64,6 +64,15 @@ class FakeInstagramGraphClient:
         self.media_pages: list[dict] = [{"data": [], "paging": {}}]
         self.get_media_calls: list[str | None] = []
 
+        # Media URL refresh (media_url_refresh_worker) controls. Keyed by
+        # platform_media_id; a ready-to-use "fresh" URL is synthesized for
+        # any id not explicitly seeded, so most tests don't need to set
+        # this up at all. `raise_on_get_media_url_fields` is checked before
+        # any per-id lookup, for simulating a blanket Graph outage.
+        self.media_url_fields: dict[str, dict] = {}
+        self.get_media_url_fields_calls: list[str] = []
+        self.raise_on_get_media_url_fields: Exception | None = None
+
     def build_authorization_url(self, *, state: str) -> str:
         return f"https://www.instagram.com/oauth/authorize?state={state}"
 
@@ -157,3 +166,11 @@ class FakeInstagramGraphClient:
         if self.media_pages:
             return self.media_pages.pop(0)
         return {"data": [], "paging": {}}
+
+    async def get_media_url_fields(self, *, media_id: str, access_token: str) -> dict:
+        self.get_media_url_fields_calls.append(media_id)
+        if self.raise_on_get_media_url_fields is not None:
+            raise self.raise_on_get_media_url_fields
+        return self.media_url_fields.get(
+            media_id, {"media_url": f"https://fresh.example.com/{media_id}", "thumbnail_url": None}
+        )

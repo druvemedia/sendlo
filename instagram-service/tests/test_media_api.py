@@ -104,12 +104,18 @@ def client():
 
 
 def _connect_account(client, headers) -> str:
+    """/oauth/callback now redirects (302) instead of returning the account
+    JSON directly — fetch the connected account back via GET /accounts,
+    same as the frontend would after seeing the redirect land."""
     connect_response = client.post("/api/v1/oauth/connect", headers=headers)
     state = connect_response.json()["data"]["authorization_url"].split("state=")[1]
-    callback_response = client.get(
-        "/api/v1/oauth/callback", params={"code": "test-code", "state": state}
+    client.get(
+        "/api/v1/oauth/callback",
+        params={"code": "test-code", "state": state},
+        follow_redirects=False,
     )
-    return callback_response.json()["data"]["id"]
+    accounts = client.get("/api/v1/accounts", headers=headers).json()["data"]
+    return accounts[-1]["id"]
 
 
 def test_sync_media_requires_authentication(client):

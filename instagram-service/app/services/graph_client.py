@@ -572,3 +572,22 @@ class InstagramGraphClient:
         if after is not None:
             params["after"] = after
         return await self._get("/me/media", params=params)
+
+    async def get_media_url_fields(self, *, media_id: str, access_token: str) -> dict:
+        """Re-fetches just `media_url`/`thumbnail_url` for one already-known
+        media item — used by `media_url_refresh_worker`, not the incremental
+        sync above. Both are temporary, expiring Meta CDN URLs (confirmed
+        against Meta's current IG Media reference), so this is the one call
+        that actually gets a fresh value.
+
+        One media ID per call: the Instagram-Login media API surface
+        (`graph.instagram.com`) has no documented multi-ID batch-fetch
+        endpoint — verified against Meta's current reference docs before
+        choosing this over batching (`graph.facebook.com`'s older `?ids=`
+        convention does not apply here). `media_url_refresh_worker` bounds
+        cost via its own batch-size/poll-interval config instead.
+        """
+        return await self._get(
+            f"/{media_id}",
+            params={"fields": "media_url,thumbnail_url", "access_token": access_token},
+        )

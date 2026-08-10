@@ -172,6 +172,10 @@ sequenceDiagram
 
 ### 17.6 Instagram OAuth connect
 
+> Uses Instagram Login (Business Login for Instagram) — the authorizing account IS the connected
+> account, no Facebook Page picker step. `GET /oauth/callback` is hit by **Meta's** redirect, not by
+> the frontend — the frontend never calls it; it only ever sees the 302 it issues afterward.
+
 ```mermaid
 sequenceDiagram
     participant FE as Frontend
@@ -181,25 +185,21 @@ sequenceDiagram
     participant Redis
     participant MQ as RabbitMQ
 
-    FE->>IG: POST /oauth/connect (authenticated)
-    IG->>DB: create oauth_states row (CSRF state, TTL 10 min)
+    FE->>IG: POST /oauth/connect {platform} (authenticated)
+    IG->>DB: create oauth_states row (CSRF state + platform, TTL 10 min)
     IG-->>FE: 200 {authorization_url}
-    FE->>Meta: full-page redirect to authorization_url
+    FE->>Meta: full-page redirect / system browser to authorization_url
 
-    Meta-->>FE: redirect back to META_REDIRECT_URI?code=...&state=...
-    FE->>IG: GET /oauth/callback?code=...&state=...
+    Meta-->>IG: redirect (browser-mediated) to META_REDIRECT_URI?code=...&state=...
     IG->>DB: validate + burn oauth_states row
     IG->>Meta: exchange code -> short-lived token -> long-lived token
-    IG->>Meta: GET /me/accounts (Facebook Pages)
-    loop each page until one has an IG business account
-        IG->>Meta: get instagram_business_account for page
-    end
-    IG->>Meta: get username/account_type for the IG account
+    IG->>Meta: get account details (username/account_type/etc, own token)
     IG->>DB: upsert instagram_accounts row (access_token encrypted at rest)
-    IG->>Meta: subscribe page webhooks
-    IG->>Redis: cache facebook_page_id -> account mapping
+    IG->>Meta: subscribe account webhooks
+    IG->>Redis: cache instagram_user_id -> account mapping
     Note over IG: publishes InstagramStatusChangedEvent, InstagramAccountConnectedEvent
-    IG-->>FE: 200 {InstagramAccountResponse} (always HTTP 200 — inspect data/message!)
+    IG-->>FE: 302 to platform's configured redirect URL, ?instagram=connected|failed&reason=...
+    FE->>IG: GET /instagram/status (to render real state — no OAuth data in the redirect)
 ```
 
 ### 17.7 Comment → automation match → DM send (fully asynchronous, backend-internal)

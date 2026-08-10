@@ -33,3 +33,9 @@ class OAuthState(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     state: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Which client started this connect attempt ("web" | "ios" | "android")
+    # — read back at callback time to pick the right post-OAuth redirect
+    # destination. Not a security boundary itself (state validation is);
+    # this only ever selects among a small set of backend-configured URLs,
+    # never an arbitrary client-supplied one.
+    platform: Mapped[str] = mapped_column(String(16), nullable=False, default="web")

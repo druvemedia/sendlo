@@ -82,17 +82,26 @@ be finalized independently of anything in this repo.
 
 ## 15.3 Instagram OAuth (Expo)
 
+> **Updated**: `/oauth/connect` now takes `{ platform: "ios" | "android" }` — pass the real platform,
+> not `"web"`. The backend completes the entire OAuth exchange server-side and redirects Meta's
+> browser straight to `sendlo://instagram/callback?instagram=connected|failed&reason=...` — the app
+> never receives or handles an OAuth `code` itself; `openAuthSessionAsync` just needs to recognize the
+> return URL and hand the already-final status back to JS. See [Chapter 5](05-api-integration-guide.md#get-oauthcallback)
+> for the full outcome table.
+
 ```ts
 import * as WebBrowser from "expo-web-browser";
+import { Platform } from "react-native";
 
 async function connectInstagram() {
-  const { authorization_url } = await instagram.connect();
+  const platform = Platform.OS === "ios" ? "ios" : "android";
+  const { authorization_url } = await instagram.connect({ platform });
   const result = await WebBrowser.openAuthSessionAsync(authorization_url, "sendlo://instagram/callback");
   if (result.type === "success" && result.url) {
-    const { code, state, error } = parseQueryParams(result.url);
-    // navigate to the InstagramCallbackScreen with these params, which then calls
-    // instagram.handleCallback({ code, state, error }) per Chapter 5 — remember, always HTTP 200,
-    // branch on the response body.
+    const { instagram: status, reason } = parseQueryParams(result.url);
+    // navigate to InstagramCallbackScreen with { status, reason } — that screen just calls
+    // GET /instagram/status (already polled elsewhere) to render real state, same as the web
+    // callback page; it does not call the backend with these params.
   }
 }
 ```

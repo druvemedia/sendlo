@@ -138,3 +138,46 @@ async def test_get_latest_for_account_returns_most_recently_posted(db_session):
     latest = await repo.get_latest_for_account(account_id)
 
     assert latest.platform_media_id == newer_id
+
+
+async def test_get_by_media_url_refresh_due_includes_never_refreshed(db_session):
+    """NULL (never refreshed — true for every pre-existing row from before
+    this column existed) must count as due, same as an old timestamp."""
+    repo = CreatorMediaRepository(db_session)
+    creator_id, account_id = uuid.uuid4(), uuid.uuid4()
+    never_refreshed = await repo.upsert_by_platform_media_id(
+        creator_id=creator_id, instagram_account_id=account_id, platform_media_id=_uid("media")
+    )
+    assert never_refreshed.media_url_refreshed_at is None
+
+    due = await repo.get_by_media_url_refresh_due(datetime.now(timezone.utc), limit=100)
+
+    assert never_refreshed.id in [m.id for m in due]
+
+
+async def test_get_by_media_url_refresh_due_excludes_recently_refreshed(db_session):
+    repo = CreatorMediaRepository(db_session)
+    creator_id, account_id = uuid.uuid4(), uuid.uuid4()
+    media = await repo.upsert_by_platform_media_id(
+        creator_id=creator_id, instagram_account_id=account_id, platform_media_id=_uid("media")
+    )
+    media.media_url_refreshed_at = datetime.now(timezone.utc)
+    await db_session.flush()
+
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=20)
+    due = await repo.get_by_media_url_refresh_due(cutoff, limit=100)
+
+    assert media.id not in [m.id for m in due]
+
+
+async def test_get_by_media_url_refresh_due_respects_limit(db_session):
+    repo = CreatorMediaRepository(db_session)
+    creator_id, account_id = uuid.uuid4(), uuid.uuid4()
+    for _ in range(3):
+        await repo.upsert_by_platform_media_id(
+            creator_id=creator_id, instagram_account_id=account_id, platform_media_id=_uid("media")
+        )
+
+    due = await repo.get_by_media_url_refresh_due(datetime.now(timezone.utc), limit=2)
+
+    assert len(due) == 2

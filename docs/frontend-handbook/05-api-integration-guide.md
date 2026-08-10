@@ -576,7 +576,12 @@ underlying MinIO object. No body. Returns the updated `User`.
 | **Purpose** | Start the Instagram OAuth flow — returns Meta's authorization URL |
 | **Auth** | Required |
 | **Rate limit** | 10 req / 60s per IP |
-| **Body** | none |
+| **Body** | `{ platform?: "web" \| "ios" \| "android" }` — defaults to `"web"` if omitted |
+
+> **Updated**: `platform` is new. It records which client started the flow, purely so `GET
+> /oauth/callback` knows which app to send the user back to once Meta redirects to the backend — it
+> does not change anything about auth/consent scopes. Web callers can omit it entirely (defaults to
+> `"web"`); Expo apps must pass `"ios"`/`"android"` explicitly.
 
 **Success (200)**: `{ authorization_url: string }`.
 
@@ -589,9 +594,9 @@ Meta's own login/consent screen.
 
 **React Query hook**
 ```ts
-function useConnectInstagram() {
+function useConnectInstagram(platform: "web" | "ios" | "android") {
   return useMutation({
-    mutationFn: instagram.connect,
+    mutationFn: () => instagram.connect({ platform }),
     onSuccess: ({ authorization_url }) => { window.location.href = authorization_url; /* or WebBrowser.openAuthSessionAsync on Expo */ },
   });
 }
@@ -608,35 +613,56 @@ function useConnectInstagram() {
 | **Rate limit** | 20 req / 60s per IP |
 | **Params (query)** | `code`, `state` (success path) or `error`, `error_description` (denial path) |
 
-> ### ⚠️ This endpoint ALWAYS returns HTTP 200 — for every outcome, including failure.
-> There is no 4xx/5xx to branch on. **You must inspect the response body's `data`/`message`** to know
-> what happened. A generic "non-2xx = error" HTTP client wrapper will silently treat a failed
-> connection as a success unless you special-case this one call.
+> ### Updated: this endpoint now ALWAYS issues an HTTP 302 redirect — it never returns JSON.
+> Your app does **not** call this endpoint directly and never sees its response body — Meta's browser
+> redirect lands here, the backend completes the *entire* OAuth exchange and account-linking
+> server-side (unchanged from before), then 302s the browser/app onward to a URL your app owns. You
+> never receive the OAuth `code`, and you never need to — the connection is already complete by the
+> time your app is redirected to.
 
-**Five possible outcomes, all HTTP 200:**
+**Where it redirects to** (chosen by the `platform` sent to `/oauth/connect`, via a small
+backend-configured mapping — never a client-supplied URL):
 
-| Case | `message` | `data` |
-|---|---|---|
-| User denied consent / Meta error | `"Instagram connection was not completed"` | `{ error, error_description }` |
-| `code`/`state` missing | `"Missing code or state"` | `null` |
-| `state` invalid/expired/already used | `"Invalid, expired, or already-used OAuth state"` | `null` |
-| **Updated**: account isn't a Business/Creator account | `"This Instagram account is a personal account. Connect a Business or Creator account to use Sendlo."` | `null` |
-| Success | `"Instagram account connected"` | `InstagramAccount` (see [Chapter 9](09-typescript-models.md) for the current, profile-enriched shape) |
+| `platform` | Destination |
+|---|---|
+| `web` | `INSTAGRAM_CONNECT_WEB_REDIRECT_URL` (e.g. `https://app.sendlo.com/instagram/callback`) |
+| `ios` / `android` | `INSTAGRAM_CONNECT_IOS_REDIRECT_URL` / `INSTAGRAM_CONNECT_ANDROID_REDIRECT_URL` — currently both `sendlo://instagram/callback` (see [Chapter 15 §15.3](15-mobile-integration.md#153-instagram-oauth-expo)) |
+
+**Query params on the redirect** — a minimal status flag only, never the OAuth code/token/any account
+identifier:
+
+| Outcome | Redirect query |
+|---|---|
+| Success | `?instagram=connected` |
+| User denied consent | `?instagram=failed&reason=denied` |
+| Other Meta error | `?instagram=failed&reason=oauth_error` |
+| `state` missing/invalid/expired/already used | `?instagram=failed&reason=invalid_state` |
+| Account isn't a Business/Creator account | `?instagram=failed&reason=account_type_not_supported` |
+| Token exchange / Graph API failure after Meta redirected | `?instagram=failed&reason=token_exchange_failed` |
+| **New**: Instagram account already actively connected to a different Sendlo user | `?instagram=failed&reason=instagram_already_connected` |
 
 > This replaces the previous "none of your Facebook Pages have a linked Instagram Business account"
-> case — same shape (`data: null`, inspect `message`), different copy, now a **direct** check on the
-> authorizing account itself rather than an indirect Facebook-Page-linkage failure (there is no Page in
-> this flow anymore).
+> case — same `reason=account_type_not_supported`, different underlying check (a **direct** check on
+> the authorizing account itself, no Page in this flow anymore).
 
-**Your app owns the actual redirect page** at whatever URL matches `META_REDIRECT_URI` in the backend's
-config — that page calls (or proxies to) this endpoint, inspects the five-way branch above, and then
-client-side-navigates accordingly.
+> **New — ownership rule**: one Instagram account can be actively connected to only one Sendlo user at
+> a time. If a *different* Sendlo user tries to connect an Instagram account that's currently
+> connected elsewhere, the attempt is rejected with `reason=instagram_already_connected` — show
+> something like "This Instagram account is already connected to another Sendlo account" with no
+> further detail (the backend never reveals which account/workspace holds it). Once the original owner
+> disconnects it (`POST /accounts/{id}/disconnect`), anyone can connect it — this is unchanged and
+> already worked before this update.
+
+**Your app owns the actual redirect page** (`/instagram/callback` on web, the `sendlo://` deep link on
+mobile) — it reads `instagram`/`reason` off its own URL, then calls `GET /instagram/status` (already
+polled elsewhere in the app) to render the real current state. It never needs to call `/oauth/callback`
+itself.
 
 **State update on success**: invalidate `qk.instagramStatus`, `qk.instagramAccounts`.
 
-**Example screen**: `InstagramCallbackScreen` — shows a spinner while resolving, then either "Connected!"
-with a continue button, or a specific failure message with a "try again" button back to
-`useConnectInstagram`.
+**Example screen**: `InstagramCallbackScreen` — shows a spinner while `GET /instagram/status` resolves,
+then either "Connected!" with a continue button, or a `reason`-specific failure message with a "try
+again" button back to `useConnectInstagram`.
 
 ---
 

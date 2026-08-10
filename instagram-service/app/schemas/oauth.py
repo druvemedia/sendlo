@@ -1,9 +1,19 @@
 """Request/response schemas for `/oauth/*` and `/accounts/*`."""
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel
+
+
+class ConnectRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    # Which client is starting the flow — determines where /oauth/callback
+    # redirects the user back to once Meta's OAuth exchange completes.
+    # Defaults to "web" so existing callers sending no body are unaffected.
+    platform: Literal["web", "ios", "android"] = "web"
 
 
 class ConnectResponse(BaseModel):

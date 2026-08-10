@@ -360,6 +360,22 @@ services:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck
 
+  # Keeps creator_media.media_url/thumbnail_url current — both are
+  # temporary, expiring Meta CDN URLs the normal incremental media sync
+  # never revisits once a media item is already known (see
+  # app/workers/media_url_refresh_worker.py for why that's by design, not a
+  # bug in that sync path).
+  media-url-refresh-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: instagram-service/Dockerfile
+    container_name: sendlo-media-url-refresh-worker
+    command: ["python", "-m", "app.workers.media_url_refresh_worker"]
+    env_file:
+      - ./instagram-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- Milestone 10 background worker ---
   # Materializes CapabilityChangedEvent/InstagramStatusChangedEvent into
   # Redis for the capability gate — decoupled from both publishers, so it

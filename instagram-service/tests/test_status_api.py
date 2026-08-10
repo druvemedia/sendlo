@@ -37,7 +37,11 @@ def _auth_header() -> dict[str, str]:
 
 @pytest.fixture(autouse=True)
 def _override_graph_client():
-    fake_graph_client = FakeInstagramGraphClient()
+    # Real, non-rolled-back DB (see module docstring) — a fixed default
+    # instagram_user_id would now correctly collide across different
+    # tests' random users, since accounts have single-owner enforcement.
+    # See test_media_api.py's identical fixture for the original rationale.
+    fake_graph_client = FakeInstagramGraphClient(instagram_user_id=f"ig-{uuid.uuid4().hex[:8]}")
 
     def override(db: AsyncSession = Depends(get_db)) -> InstagramOAuthService:
         return InstagramOAuthService(
@@ -75,7 +79,9 @@ def test_status_connected_after_oauth_flow(client):
     headers = _auth_header()
     connect_response = client.post("/api/v1/oauth/connect", headers=headers)
     state = connect_response.json()["data"]["authorization_url"].split("state=")[1]
-    client.get("/api/v1/oauth/callback", params={"code": "test-code", "state": state})
+    client.get(
+        "/api/v1/oauth/callback", params={"code": "test-code", "state": state}, follow_redirects=False
+    )
 
     response = client.get("/api/v1/instagram/status", headers=headers)
     assert response.status_code == 200
@@ -91,8 +97,10 @@ def test_status_not_connected_after_disconnect(client):
     headers = _auth_header()
     connect_response = client.post("/api/v1/oauth/connect", headers=headers)
     state = connect_response.json()["data"]["authorization_url"].split("state=")[1]
-    callback_response = client.get("/api/v1/oauth/callback", params={"code": "test-code", "state": state})
-    account_id = callback_response.json()["data"]["id"]
+    client.get(
+        "/api/v1/oauth/callback", params={"code": "test-code", "state": state}, follow_redirects=False
+    )
+    account_id = client.get("/api/v1/accounts", headers=headers).json()["data"][0]["id"]
 
     client.post(f"/api/v1/accounts/{account_id}/disconnect", headers=headers)
 

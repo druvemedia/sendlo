@@ -114,6 +114,33 @@ class CreatorMediaRepository:
         )
         return await self._session.scalar(stmt) or 0
 
+    async def get_by_media_url_refresh_due(self, cutoff: datetime, *, limit: int) -> list[CreatorMedia]:
+        """What `media_url_refresh_worker.py` polls each pass — never
+        refreshed (`NULL`, includes every pre-existing row from before this
+        column existed) or refreshed before `cutoff`, oldest-first so a
+        backlog drains in order rather than the same rows starving newer
+        ones. Bounded by `limit` (the worker's own batch-size config) — one
+        Graph call per row, so this directly controls Meta API cost per pass.
+        """
+        stmt = (
+            select(CreatorMedia)
+            .where(
+                (CreatorMedia.media_url_refreshed_at.is_(None))
+                | (CreatorMedia.media_url_refreshed_at <= cutoff)
+            )
+            .order_by(CreatorMedia.media_url_refreshed_at.asc().nulls_first())
+            .limit(limit)
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def save(self, media: CreatorMedia) -> None:
+        """Flush pending in-place attribute changes on an already-tracked
+        media row — used by `media_url_refresh_worker` after updating
+        `media_url`/`thumbnail_url`/`media_url_refreshed_at` directly,
+        mirroring `InstagramAccountRepository.save`.
+        """
+        await self._session.flush()
+
     async def get_latest_for_account(self, instagram_account_id: uuid.UUID) -> CreatorMedia | None:
         """The creator's most recently posted synced media — what a future
         `media_scope=LATEST_MEDIA` automation resolves against (Feature 3).

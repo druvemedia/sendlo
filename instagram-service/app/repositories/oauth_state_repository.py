@@ -18,11 +18,12 @@ class OAuthStateRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def create(self, *, user_id: uuid.UUID, expires_in_minutes: int) -> OAuthState:
+    async def create(self, *, user_id: uuid.UUID, expires_in_minutes: int, platform: str = "web") -> OAuthState:
         record = OAuthState(
             user_id=user_id,
             state=secrets.token_urlsafe(32),
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=expires_in_minutes),
+            platform=platform,
         )
         self._session.add(record)
         await self._session.flush()
@@ -35,6 +36,16 @@ class OAuthStateRepository:
             OAuthState.used_at.is_(None),
             OAuthState.expires_at > datetime.now(timezone.utc),
         )
+        return await self._session.scalar(stmt)
+
+    async def get_platform_by_state(self, state: str) -> str | None:
+        """Deliberately tolerant of expired/already-used rows — unlike
+        `get_valid_by_state`, this is never used to authorize anything, only
+        to pick which backend-configured URL to 302 a *failed* callback to.
+        Knowing "this attempt was started by the mobile app" leaks nothing a
+        forged/expired `state` guess doesn't already reveal about itself.
+        """
+        stmt = select(OAuthState.platform).where(OAuthState.state == state)
         return await self._session.scalar(stmt)
 
     async def mark_used(self, record: OAuthState) -> None:

@@ -95,12 +95,31 @@ class InstagramOAuthService:
             )
         )
 
-    async def create_connect_request(self, *, user_id: uuid.UUID) -> str:
-        """Start the OAuth flow: mint a CSRF state, return Meta's authorization URL."""
+    async def create_connect_request(self, *, user_id: uuid.UUID, platform: str = "web") -> str:
+        """Start the OAuth flow: mint a CSRF state (tagged with which client
+        started it, for the callback's post-connect redirect), return Meta's
+        authorization URL."""
         state_record = await self._oauth_states.create(
-            user_id=user_id, expires_in_minutes=self._settings.oauth_state_expire_minutes
+            user_id=user_id,
+            expires_in_minutes=self._settings.oauth_state_expire_minutes,
+            platform=platform,
         )
         return self._graph.build_authorization_url(state=state_record.state)
+
+    async def resolve_redirect_platform(self, state: str | None) -> str:
+        """Which client to send the callback's final redirect to.
+
+        Deliberately tolerant — looked up independently of (and before)
+        state *validation*, so even a failure path Meta redirects to (bad
+        state, denied consent, etc.) still sends the user back to the
+        right app instead of stranding them on a generic page. Falls back
+        to "web" when state is missing/unrecognized entirely, since at
+        that point there is no way to know who initiated the attempt.
+        """
+        if state is None:
+            return "web"
+        platform = await self._oauth_states.get_platform_by_state(state)
+        return platform or "web"
 
     # --- LEGACY: Facebook Login for Business (commented out, not deleted).
     # This is the Page-discovery loop the audit flagged as the single
