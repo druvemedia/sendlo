@@ -67,8 +67,8 @@ def _sign_id_token(**overrides) -> str:
     return pyjwt.encode(claims, _PRIVATE_KEY, algorithm="RS256")
 
 
-def _mock_token_endpoint(id_token: str) -> None:
-    respx.post(_TOKEN_URL).mock(
+def _mock_token_endpoint(id_token: str):
+    return respx.post(_TOKEN_URL).mock(
         return_value=httpx.Response(200, json={"id_token": id_token, "access_token": "ignored"})
     )
 
@@ -198,4 +198,34 @@ async def test_missing_id_token_in_response_raises_external_service_exception():
 
     with pytest.raises(ExternalServiceException):
         await client.exchange_code(code="auth-code-123")
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_exchange_code_includes_code_verifier_when_provided():
+    """Mobile PKCE: code_verifier must reach Google's token endpoint."""
+    route = _mock_token_endpoint(_sign_id_token())
+    client = _make_client()
+
+    await client.exchange_code(code="auth-code-123", code_verifier="pkce-verifier-abc")
+
+    sent_body = route.calls.last.request.content.decode()
+    assert "code_verifier=pkce-verifier-abc" in sent_body
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_exchange_code_omits_code_verifier_when_absent():
+    """Regression guard: the web flow (no code_verifier) must produce a
+    byte-identical request to Google as it did before PKCE support existed.
+    """
+    route = _mock_token_endpoint(_sign_id_token())
+    client = _make_client()
+
+    await client.exchange_code(code="auth-code-123")
+
+    sent_body = route.calls.last.request.content.decode()
+    assert "code_verifier" not in sent_body
     await client.close()

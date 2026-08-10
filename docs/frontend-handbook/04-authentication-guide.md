@@ -74,16 +74,26 @@ backend deliberately returns the identical message for both.
 Uses the **authorization-code flow**: your app obtains a `code` from Google, then hands it to Sendlo,
 which exchanges it server-side (using a client secret your app never sees). This means your Google
 OAuth client must be registered as a **"Web application"** type in Google Cloud Console, even for the
-mobile app.
+mobile app — see [Chapter 15 §15.2](15-mobile-integration.md#152-google-login-expo--pkce) for why
+that's still correct even though Google's own native-app guidance nudges toward platform-specific
+clients for *other* integration patterns.
+
+Mobile additionally uses **PKCE** on top of the same flow: the app generates a `code_verifier`/
+`code_challenge` pair, sends `code_challenge` to Google at authorization time, then sends
+`code_verifier` to `/google/callback` alongside `code`. This defends against a malicious app on the
+same device intercepting the authorization code via the redirect — the backend's client secret
+already protects the token exchange itself, but PKCE additionally protects the *code in transit back
+to the app*, which is the part a confidential-client secret alone doesn't cover. `code_verifier` is
+**optional** on this endpoint — omit it entirely for web, exactly as before.
 
 ```mermaid
 sequenceDiagram
     participant App
     participant Google
     participant Auth as auth-service
-    App->>Google: obtain authorization code (web: @react-oauth/google; Expo: expo-auth-session)
-    App->>Auth: POST /google/callback {code, redirect_uri}
-    Auth->>Google: exchange code -> verified id_token (server-side)
+    App->>Google: obtain authorization code (web: @react-oauth/google; Expo: expo-auth-session + PKCE)
+    App->>Auth: POST /google/callback {code, redirect_uri, code_verifier?}
+    Auth->>Google: exchange code (+ code_verifier if present) -> verified id_token (server-side)
     alt existing Google-linked user
         Auth-->>App: 200 tokens (login)
     else email matches an existing VERIFIED account

@@ -15,6 +15,10 @@ class FakeGoogleOAuthClient:
         )
         self.exchange_calls: list[dict] = []
 
-    async def exchange_code(self, *, code: str, redirect_uri: str | None = None) -> GoogleProfile:
-        self.exchange_calls.append({"code": code, "redirect_uri": redirect_uri})
+    async def exchange_code(
+        self, *, code: str, redirect_uri: str | None = None, code_verifier: str | None = None
+    ) -> GoogleProfile:
+        self.exchange_calls.append(
+            {"code": code, "redirect_uri": redirect_uri, "code_verifier": code_verifier}
+        )
         return self.profile

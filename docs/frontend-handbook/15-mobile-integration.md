@@ -22,12 +22,15 @@ Wire this into `AuthProvider` on boot (read → hydrate `authStore` → attempt 
 `authStore.setTokens`/`clear` (persist on every token update, delete on logout) — see
 [Chapter 7 §7.7](07-state-management.md#77-persistent-storage--what-gets-persisted-what-doesnt).
 
-## 15.2 Google Login (Expo)
+## 15.2 Google Login (Expo) — PKCE
 
 Because auth-service uses the **authorization-code flow** (see
 [Chapter 4 §4.4](04-authentication-guide.md#44-google-sign-in)), Expo apps should use
 `expo-auth-session`'s **authorization code** grant (not the implicit/id-token-only grant), with the
-**same "Web application" Google OAuth client id** the backend is configured with:
+**same "Web application" Google OAuth client id** the backend is configured with — plus **PKCE**,
+which `AuthRequest`/`useAuthRequest` generates automatically for `ResponseType.Code` (`usePKCE`
+defaults to `true`; verify against the installed `expo-auth-session` version, since PKCE defaults have
+shifted across major versions):
 
 ```ts
 import * as AuthSession from "expo-auth-session";
@@ -41,20 +44,41 @@ function useGoogleAuthRequest() {
   return AuthSession.useAuthRequest(
     {
       clientId: env.googleClientId,
-      redirectUri: env.googleRedirectUri, // an Expo/Auth proxy URI, or your own registered scheme
+      redirectUri: env.googleRedirectUri, // see redirect URI note below — do not use a bare custom scheme
       scopes: ["openid", "email", "profile"],
       responseType: AuthSession.ResponseType.Code,
+      usePKCE: true, // generates request.codeVerifier + a code_challenge sent to Google
     },
     discovery
   );
 }
 
-// on result.type === "success": result.params.code -> hand to useGoogleCallback().mutate({ code, redirect_uri: env.googleRedirectUri })
+// on result.type === "success":
+//   useGoogleCallback().mutate({
+//     code: result.params.code,
+//     redirect_uri: env.googleRedirectUri,
+//     code_verifier: request.codeVerifier, // from the AuthRequest object returned by useAuthRequest
+//   })
 ```
 
 Do **not** attempt to send Google's `id_token` directly to the backend — auth-service's
-`/google/callback` expects an authorization **code** and performs the token exchange itself
-server-side with a client secret the mobile app never holds.
+`/google/callback` expects an authorization **code** (+ optional `code_verifier`) and performs the
+token exchange itself server-side with a client secret the mobile app never holds.
+
+### Redirect URI — do not use `auth.expo.io` or a bare custom scheme
+
+The redirect URI must be an **HTTPS** URL (Google's "Web application" client type doesn't accept a
+bare custom scheme like `sendlo://...` — those are documented as increasingly restricted on Android
+specifically, due to app-impersonation risk) — and Expo's own hosted `auth.expo.io` proxy is
+deprecated. The current recommended pattern is an **HTTPS App Link (Android) / Universal Link
+(iOS)**: a real HTTPS URL your domain owns, verified via Digital Asset Links (Android) /
+`apple-app-site-association` (iOS), that the OS hands directly to the app instead of opening a
+browser tab — `expo-auth-session`'s `makeRedirectUri()` supports this when `associatedDomains`
+(iOS) / the equivalent Android intent filter is configured in `app.json`. This keeps the redirect
+URI HTTPS (satisfying Google's Web-client requirement) without relying on a deprecated proxy or a
+scheme Android is moving away from accepting. **Verify this against the current Expo/Google docs at
+implementation time** — this is Google Cloud Console + Expo config, not a backend contract, so it can
+be finalized independently of anything in this repo.
 
 ## 15.3 Instagram OAuth (Expo)
 

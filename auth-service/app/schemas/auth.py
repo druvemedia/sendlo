@@ -70,6 +70,11 @@ class LoginRequest(BaseModel):
 class GoogleCallbackRequest(BaseModel):
     code: str
     redirect_uri: str | None = None
+    # PKCE — mobile clients only. Web omits this; Google's token endpoint
+    # only requires it when the original /authorize request included a
+    # code_challenge, so its presence/absence here is naturally symmetric
+    # with what each platform actually sent Google. Never persisted.
+    code_verifier: str | None = None
     device_id: str | None = Field(default=None, max_length=255)
     device_name: str | None = Field(default=None, max_length=255)
 

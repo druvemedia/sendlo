@@ -218,10 +218,17 @@ same status code, cannot be distinguished from the response alone).
 {
   code: string;               // Google authorization code
   redirect_uri?: string;      // must match what was used to obtain `code`; falls back to server config
+  code_verifier?: string;     // PKCE — mobile only. Omit entirely on web; never store this value.
   device_id?: string;
   device_name?: string;
 }
 ```
+
+`code_verifier` is additive — mobile apps generate a PKCE `code_verifier`/`code_challenge` pair,
+send `code_challenge` to Google's authorization endpoint, then hand `code_verifier` here alongside
+`code` so the backend can present it to Google's token endpoint. The web flow doesn't use PKCE and
+must keep omitting this field — sending it changes nothing for web since Google only requires
+`code_verifier` when the original authorization request carried a matching `code_challenge`.
 
 **Success — `200`**: identical shape to `/login`.
 

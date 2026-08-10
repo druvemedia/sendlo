@@ -217,7 +217,7 @@ def test_google_callback_creates_account_and_logs_in(client, monkeypatch):
         sub=f"g-api-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=True, name="Ada Creator"
     )
 
-    async def fake_exchange_code(self, *, code, redirect_uri=None):
+    async def fake_exchange_code(self, *, code, redirect_uri=None, code_verifier=None):
         return profile
 
     monkeypatch.setattr(GoogleOAuthClient, "exchange_code", fake_exchange_code)
@@ -231,12 +231,34 @@ def test_google_callback_creates_account_and_logs_in(client, monkeypatch):
     assert me.json()["data"]["google_linked"] is True
 
 
+def test_google_callback_forwards_code_verifier_for_pkce(client, monkeypatch):
+    """Mobile PKCE: a caller-supplied code_verifier must reach the OAuth
+    client's exchange_code call untouched."""
+    profile = GoogleProfile(
+        sub=f"g-api-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=True, name="Ada Creator"
+    )
+    captured: dict = {}
+
+    async def fake_exchange_code(self, *, code, redirect_uri=None, code_verifier=None):
+        captured["code_verifier"] = code_verifier
+        return profile
+
+    monkeypatch.setattr(GoogleOAuthClient, "exchange_code", fake_exchange_code)
+
+    response = client.post(
+        "/api/v1/auth/google/callback",
+        json={"code": "auth-code", "code_verifier": "pkce-verifier-mobile"},
+    )
+    assert response.status_code == 200
+    assert captured["code_verifier"] == "pkce-verifier-mobile"
+
+
 def test_google_unlink_requires_password(client, monkeypatch):
     profile = GoogleProfile(
         sub=f"g-api-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=True, name="Ada"
     )
 
-    async def fake_exchange_code(self, *, code, redirect_uri=None):
+    async def fake_exchange_code(self, *, code, redirect_uri=None, code_verifier=None):
         return profile
 
     monkeypatch.setattr(GoogleOAuthClient, "exchange_code", fake_exchange_code)
@@ -472,7 +494,7 @@ def test_google_login_syncs_avatar_via_api(client, monkeypatch):
         picture="https://lh3.googleusercontent.com/a/fake-photo.jpg",
     )
 
-    async def fake_exchange_code(self, *, code, redirect_uri=None):
+    async def fake_exchange_code(self, *, code, redirect_uri=None, code_verifier=None):
         return profile
 
     async def fake_fetch_google_picture(self, url):
@@ -501,7 +523,7 @@ def test_google_login_avatar_failure_does_not_block_login(client, monkeypatch):
         picture="https://lh3.googleusercontent.com/a/unreachable.jpg",
     )
 
-    async def fake_exchange_code(self, *, code, redirect_uri=None):
+    async def fake_exchange_code(self, *, code, redirect_uri=None, code_verifier=None):
         return profile
 
     async def fake_fetch_google_picture(self, url):
@@ -534,7 +556,7 @@ def test_uploaded_avatar_survives_a_later_google_login_via_email_account(client,
         name="Ada", picture="https://lh3.googleusercontent.com/a/should-be-ignored.jpg",
     )
 
-    async def fake_exchange_code(self, *, code, redirect_uri=None):
+    async def fake_exchange_code(self, *, code, redirect_uri=None, code_verifier=None):
         return profile
 
     fetch_calls = []

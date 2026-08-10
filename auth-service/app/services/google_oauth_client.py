@@ -68,18 +68,25 @@ class GoogleOAuthClient:
     async def close(self) -> None:
         await self._http.aclose()
 
-    async def exchange_code(self, *, code: str, redirect_uri: str | None = None) -> GoogleProfile:
+    async def exchange_code(
+        self, *, code: str, redirect_uri: str | None = None, code_verifier: str | None = None
+    ) -> GoogleProfile:
+        data = {
+            "code": code,
+            "client_id": self._settings.google_client_id,
+            "client_secret": self._settings.google_client_secret,
+            "redirect_uri": redirect_uri or self._settings.google_redirect_uri,
+            "grant_type": "authorization_code",
+        }
+        # PKCE (mobile only) — the web flow never sends this, and Google
+        # only expects it when the original /authorize request carried a
+        # matching code_challenge, so omitting the key entirely for web
+        # keeps that request byte-for-byte what it was before PKCE support
+        # existed.
+        if code_verifier:
+            data["code_verifier"] = code_verifier
         try:
-            response = await self._http.post(
-                _GOOGLE_TOKEN_URL,
-                data={
-                    "code": code,
-                    "client_id": self._settings.google_client_id,
-                    "client_secret": self._settings.google_client_secret,
-                    "redirect_uri": redirect_uri or self._settings.google_redirect_uri,
-                    "grant_type": "authorization_code",
-                },
-            )
+            response = await self._http.post(_GOOGLE_TOKEN_URL, data=data)
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             logger.warning("google_oauth.token_exchange_failed", extra={"status_code": exc.response.status_code})

@@ -350,12 +350,15 @@ class AuthService:
         *,
         code: str,
         redirect_uri: str | None = None,
+        code_verifier: str | None = None,
         ip_address: str | None = None,
         device_id: str | None = None,
         device_name: str | None = None,
         user_agent: str | None = None,
     ) -> TokenResponse:
-        profile = await self._google.exchange_code(code=code, redirect_uri=redirect_uri)
+        profile = await self._google.exchange_code(
+            code=code, redirect_uri=redirect_uri, code_verifier=code_verifier
+        )
 
         user = await self._users.get_by_google_id(profile.sub)
         if user is None:

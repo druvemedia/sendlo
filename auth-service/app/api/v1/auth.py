@@ -181,6 +181,7 @@ async def google_callback(
     tokens: TokenResponse = await auth_service.login_with_google(
         code=payload.code,
         redirect_uri=payload.redirect_uri,
+        code_verifier=payload.code_verifier,
         ip_address=_client_ip(request),
         device_id=payload.device_id,
         device_name=payload.device_name,

@@ -95,10 +95,13 @@ Expo env vars must be prefixed `EXPO_PUBLIC_` to be inlined into the client bund
 # Nginx gateway; omit the port entirely if Nginx is on its default.
 EXPO_PUBLIC_API_URL=http://192.168.1.50
 
-# Google Sign-In on Expo uses expo-auth-session's proxy or a native config — the CLIENT_ID is still
-# the same backend-registered "Web application" client id (server-side code exchange, same as web).
+# Google Sign-In on Expo — the CLIENT_ID is still the same backend-registered "Web application"
+# client id (server-side code exchange, same as web); the app additionally uses PKCE
+# (see Chapter 15 §15.2). auth.expo.io is deprecated — REDIRECT_URI should be an HTTPS App
+# Link/Universal Link your domain owns, not the proxy and not a bare custom scheme. Verify the
+# exact value against current Expo/Google docs before setting this for real.
 EXPO_PUBLIC_GOOGLE_CLIENT_ID=<google-oauth-web-client-id>
-EXPO_PUBLIC_GOOGLE_REDIRECT_URI=https://auth.expo.io/@your-org/sendlo-mobile
+EXPO_PUBLIC_GOOGLE_REDIRECT_URI=<https-app-link-or-universal-link, see Chapter 15 §15.2>
 
 # Instagram OAuth callback — a deep link scheme registered in app.json, not an HTTP path
 EXPO_PUBLIC_INSTAGRAM_OAUTH_REDIRECT_SCHEME=sendlo://instagram/callback
@@ -112,7 +115,7 @@ EXPO_PUBLIC_RAZORPAY_KEY_ID=<razorpay-key-id>
 # .env.production
 EXPO_PUBLIC_API_URL=https://api.sendlo.com
 EXPO_PUBLIC_GOOGLE_CLIENT_ID=<production-google-oauth-web-client-id>
-EXPO_PUBLIC_GOOGLE_REDIRECT_URI=https://auth.expo.io/@your-org/sendlo-mobile
+EXPO_PUBLIC_GOOGLE_REDIRECT_URI=<https-app-link-or-universal-link, see Chapter 15 §15.2>
 EXPO_PUBLIC_INSTAGRAM_OAUTH_REDIRECT_SCHEME=sendlo://instagram/callback
 EXPO_PUBLIC_RAZORPAY_KEY_ID=<production-razorpay-key-id>
 ```

@@ -90,7 +90,11 @@ markers for anything the generic brief expects but this backend doesn't support 
 
 ## Mobile (Expo)
 - [ ] `expo-secure-store` for refresh token
-- [ ] `expo-auth-session` authorization-code Google flow (not id-token-only)
+- [ ] `expo-auth-session` authorization-code + PKCE Google flow (not id-token-only) — send
+      `code_verifier` alongside `code` to `POST /auth/google/callback`; see
+      [Chapter 15 §15.2](15-mobile-integration.md#152-google-login-expo--pkce)
+- [ ] Google redirect URI is an HTTPS App Link/Universal Link (not `auth.expo.io`, not a bare
+      custom scheme) — verified against current Google Cloud Console + Expo requirements
 - [ ] `expo-web-browser` `openAuthSessionAsync` for both Google and Instagram OAuth
 - [ ] Deep-link scheme registered and handled for Instagram callback
 - [ ] `AppState` resume handling (proactive refresh + `qk.sessions`/`qk.instagramStatus` invalidation)

@@ -349,6 +349,28 @@ async def test_login_with_google_rejects_unverified_existing_email(db_session, r
         await service_second.login_with_google(code="second-code")
 
 
+async def test_login_with_google_forwards_code_verifier_for_pkce(db_session, redis_client):
+    """Mobile PKCE: the service must pass code_verifier straight through
+    to the OAuth client untouched, and not require it (web omits it)."""
+    profile = GoogleProfile(sub="g-pkce", email=_unique_email(), email_verified=True, name="Ada")
+    fake_google = FakeGoogleOAuthClient(profile=profile)
+    service, _, _ = _make_service(db_session, redis_client, google_client=fake_google)
+
+    await service.login_with_google(code="auth-code", code_verifier="pkce-verifier-xyz")
+
+    assert fake_google.exchange_calls[-1]["code_verifier"] == "pkce-verifier-xyz"
+
+
+async def test_login_with_google_omits_code_verifier_for_web(db_session, redis_client):
+    profile = GoogleProfile(sub="g-web", email=_unique_email(), email_verified=True, name="Ada")
+    fake_google = FakeGoogleOAuthClient(profile=profile)
+    service, _, _ = _make_service(db_session, redis_client, google_client=fake_google)
+
+    await service.login_with_google(code="auth-code")
+
+    assert fake_google.exchange_calls[-1]["code_verifier"] is None
+
+
 async def test_unlink_google_rejects_when_no_password(db_session, redis_client):
     profile = GoogleProfile(sub="g-nopass", email=_unique_email(), email_verified=True, name="Ada")
     service, _, _ = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=profile))

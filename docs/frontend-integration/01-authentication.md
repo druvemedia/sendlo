@@ -175,6 +175,12 @@ POST /api/v1/auth/google/callback
 code from Google (Google validates this server-side during the token exchange); if omitted, the
 backend falls back to `GOOGLE_REDIRECT_URI` from its own config.
 
+**Mobile (PKCE)**: the same endpoint additionally accepts an optional `code_verifier` — the mobile
+app generates a PKCE `code_verifier`/`code_challenge` pair, sends `code_challenge` to Google at
+authorization time, then includes `code_verifier` here. This defends against a malicious app on the
+same device intercepting the redirected authorization code. Web never sends this field and nothing
+about the web flow above changes. See [Chapter 15 of the frontend handbook](../frontend-handbook/15-mobile-integration.md#152-google-login-expo--pkce) for the full mobile flow.
+
 ### 4.1 What happens server-side
 
 1. Sendlo exchanges `code` for Google's `id_token`, and **verifies** its signature (against Google's
