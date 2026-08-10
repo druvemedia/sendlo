@@ -62,16 +62,44 @@ What genuinely remains unbuilt/unavailable within billing, so you don't over-bui
 - **No delivery-history/DM-log tie-in to billing** (e.g. "how many DMs has this plan sent me this
   month") — see §18.9, that data isn't exposed by any service regardless of plan.
 
-## 18.3 Analytics
+## 18.3 Analytics — ⚠️ CORRECTION: this is now real and implemented
 
-- **Current status**: no analytics/reporting endpoint in any service. `DMSentEvent` and
-  `AutomationMatchedEvent` are published to RabbitMQ (see the event catalog in your integration
-  reference) but **nothing consumes them for reporting purposes** — the data isn't aggregated anywhere
-  queryable.
-- **Future plan**: a consumer service subscribing to `DMSentEvent`/`AutomationMatchedEvent`/
-  `CommentReceivedEvent`, materializing counts/timeseries into its own store, with a new read API.
-- **Placeholder behavior**: a Dashboard "Analytics" card/tab showing static/zeroed placeholder charts
-  labeled "Coming soon," not a chart wired to fabricated numbers.
+> **An earlier revision of this handbook incorrectly said this section did not exist.** It does — a
+> full `analytics-service` exists: creator-facing dashboard analytics (overview, messaging, engagement,
+> automation, followers, content, conversions), client-side product event tracking, and a separate
+> internal-only platform analytics surface for the future Admin Panel. **Do not build a disabled
+> "Coming soon" placeholder for the analytics dashboard** — build the real thing per
+> [Chapter 5's ANALYTICS-SERVICE section](05-api-integration-guide.md#analytics-service),
+> [Chapter 6 §6.20](06-screen-flows.md#620-analytics-dashboard-analytics-service--new), and the full contract in
+> [`docs/frontend-integration/09-analytics-service.md`](../frontend-integration/09-analytics-service.md).
+
+**The single most important thing to know before building anything against it: it is hourly-aggregated,
+not realtime.** `period=today` reads back empty/zero until tomorrow's first aggregation pass. See
+[the Data freshness section](../frontend-integration/09-analytics-service.md#data-freshness) before
+promising a live-updating number to product/design.
+
+What genuinely remains unbuilt/unavailable within analytics, so you don't over-build against it:
+- **No realtime/push channel** — every number is at least one hourly aggregation pass old; there is no
+  WebSocket/SSE analytics feed and none is planned as part of this implementation.
+- **No per-post or per-automation ranking** — `GET /content` returns aggregate totals only
+  (`daily_workspace_metrics` dimensions by channel/account, not by individual post or automation). Do
+  not build a "top-performing post" or "top automation" leaderboard against this backend.
+- **No click/button-level conversion tracking** — `GET /conversions` reports a shallow two-stage funnel
+  (automation triggered → message sent) only; the underlying event stream doesn't carry interaction/
+  button-tap detail.
+- **DAU/WAU/MAU and all revenue metrics (MRR/ARR/ARPU, subscriber/churn counts) are platform-only** —
+  never returned by any creator-facing route. Do not build a "your team's activity" or "your revenue
+  contribution" widget on the creator dashboard expecting these numbers; they don't exist there.
+- **No Admin Panel exists yet** to actually consume the platform-analytics surface — that surface is
+  real and implemented in the backend, but has no frontend of any kind today, and must never be called
+  directly from the web dashboard or mobile app (no auth of its own — see
+  [Chapter 9 § Platform analytics](../frontend-integration/09-analytics-service.md#platform-analytics-admin-only)).
+- **No dynamic/extensible client-event taxonomy** — exactly nine allowlisted event names are accepted by
+  `POST /analytics/events`; adding a tenth requires a backend change, not a frontend-only decision.
+- **Client-side product events never move a KPI number** — they're a separate, non-business-critical
+  usage log; messages/automations/revenue counts come exclusively from backend domain events. See
+  [Chapter 9 § Product events are NOT business metrics](../frontend-integration/09-analytics-service.md#product-events-are-not-business-metrics--read-this-before-wiring-anything-up)
+  before wiring up event tracking.
 
 ## 18.4 Notifications
 

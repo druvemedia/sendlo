@@ -375,6 +375,25 @@ class CapabilityChangedEvent(BaseEvent):
     has_credential: bool
 
 
+class InstagramAccountProfileSnapshotEvent(BaseEvent):
+    """Published by instagram-service's `profile_refresh_worker` on every
+    successful refresh cycle (Analytics Platform, Phase 2) — instagram-service
+    itself only ever stores the *current* `followers_count`/`media_count`
+    (overwritten in place each refresh, see `InstagramAccount`); this event
+    is what lets a consumer build a point-in-time history without
+    instagram-service needing a new table of its own. Not published on a
+    failed refresh (the existing `followers_count`/`media_count` haven't
+    actually changed, so there's nothing new to snapshot).
+    """
+
+    event_name: Literal["instagram_account.profile_snapshot"] = "instagram_account.profile_snapshot"
+
+    user_id: str
+    instagram_account_id: str
+    followers_count: int | None = None
+    media_count: int | None = None
+
+
 class InstagramStatusChangedEvent(BaseEvent):
     """Published by instagram-service on connect/disconnect. Same
     current-state-not-delta reasoning as `CapabilityChangedEvent` — a rebuild
@@ -462,35 +481,71 @@ class PaymentDisputeCreatedEvent(BaseEvent):
 class SubscriptionCreatedEvent(BaseEvent):
     """Published by payment-service's SubscriptionService right after the
     local row + Razorpay subscription are created — status is `PENDING`
-    at this point (no webhook has confirmed anything yet)."""
+    at this point (no webhook has confirmed anything yet).
+
+    `event_version=2` (Analytics Platform, Phase 2): the plan/amount/
+    renewal_mode fields below snapshot the billing facts *as they were at
+    this transition* — a consumer computing historical MRR must never
+    re-derive them from payment-service's live `Plan` row, since a plan's
+    price can change after this event was published. `occurred_at`
+    (inherited from `BaseEvent`, set at construction time) already doubles
+    as "when this transition took effect," so no separate `effective_at`
+    field is needed.
+    """
 
     event_name: Literal["subscription.created"] = "subscription.created"
+    event_version: int = 2
 
     user_id: str
     subscription_id: str
     plan_id: str
     status: str
     trial_end: datetime | None = None
+    plan_name: str
+    billing_interval: str
+    amount: int
+    currency: str = "INR"
+    renewal_mode: str
 
 
 class SubscriptionActivatedEvent(BaseEvent):
     """Published when a subscription's first charge succeeds — either
-    directly (no trial) or after a trial converts."""
+    directly (no trial) or after a trial converts.
+
+    `event_version=2` (Analytics Platform, Phase 2): see
+    `SubscriptionCreatedEvent`'s docstring for why the billing-fact fields
+    below are snapshotted here rather than left to be re-derived later.
+    """
 
     event_name: Literal["subscription.activated"] = "subscription.activated"
+    event_version: int = 2
 
     user_id: str
     subscription_id: str
     plan_id: str
     current_period_end: datetime | None = None
+    previous_status: str
+    plan_name: str
+    billing_interval: str
+    amount: int
+    currency: str = "INR"
+    renewal_mode: str
 
 
 class SubscriptionRenewedEvent(BaseEvent):
     """Published on Razorpay's `subscription.charged` webhook for a billing
     cycle after the first (cycle 1 is covered by
-    `SubscriptionActivatedEvent`/`TrialStartedEvent` instead)."""
+    `SubscriptionActivatedEvent`/`TrialStartedEvent` instead).
+
+    `event_version=2` (Analytics Platform, Phase 2): `amount`/`currency`
+    already existed (the actual charged amount, which may differ from the
+    plan's current price — kept as-is); `plan_name`/`billing_interval`/
+    `renewal_mode` are new, same snapshot reasoning as
+    `SubscriptionCreatedEvent`.
+    """
 
     event_name: Literal["subscription.renewed"] = "subscription.renewed"
+    event_version: int = 2
 
     user_id: str
     subscription_id: str
@@ -499,33 +554,61 @@ class SubscriptionRenewedEvent(BaseEvent):
     amount: int
     currency: str = "INR"
     current_period_end: datetime | None = None
+    plan_name: str
+    billing_interval: str
+    renewal_mode: str
 
 
 class SubscriptionCancelledEvent(BaseEvent):
     """Published when a subscription's status becomes `CANCELLED` — either
     immediately (user cancelled now) or when a `cancel_at_period_end`
-    scheduled cancellation actually takes effect."""
+    scheduled cancellation actually takes effect.
+
+    `event_version=2` (Analytics Platform, Phase 2): billing-fact fields
+    snapshotted for the same reason as `SubscriptionCreatedEvent`;
+    `previous_status` additionally lets a churned-MRR consumer distinguish
+    "was actually ACTIVE/TRIAL and churned" from "was already PAST_DUE and
+    finally gave up" without a second lookup.
+    """
 
     event_name: Literal["subscription.cancelled"] = "subscription.cancelled"
+    event_version: int = 2
 
     user_id: str
     subscription_id: str
     plan_id: str
     cancelled_at: datetime
     cancel_at_period_end: bool = False
+    previous_status: str
+    plan_name: str
+    billing_interval: str
+    amount: int
+    currency: str = "INR"
+    renewal_mode: str
 
 
 class SubscriptionExpiredEvent(BaseEvent):
     """Published when Razorpay gives up on a subscription entirely
     (`subscription.halted` after exhausted renewal retries, or
-    `subscription.completed` if `total_count` cycles are ever reached)."""
+    `subscription.completed` if `total_count` cycles are ever reached).
+
+    `event_version=2` (Analytics Platform, Phase 2): same snapshot
+    reasoning as `SubscriptionCancelledEvent`.
+    """
 
     event_name: Literal["subscription.expired"] = "subscription.expired"
+    event_version: int = 2
 
     user_id: str
     subscription_id: str
     plan_id: str
     expired_at: datetime
+    previous_status: str
+    plan_name: str
+    billing_interval: str
+    amount: int
+    currency: str = "INR"
+    renewal_mode: str
 
 
 class TrialStartedEvent(BaseEvent):
@@ -584,6 +667,7 @@ class EntitlementChangedEvent(BaseEvent):
 
 EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     InstagramAccountConnectedEvent.model_fields["event_name"].default: InstagramAccountConnectedEvent,
+    InstagramAccountProfileSnapshotEvent.model_fields["event_name"].default: InstagramAccountProfileSnapshotEvent,
     CommentReceivedEvent.model_fields["event_name"].default: CommentReceivedEvent,
     AutomationMatchedEvent.model_fields["event_name"].default: AutomationMatchedEvent,
     InstagramMessageReceivedEvent.model_fields["event_name"].default: InstagramMessageReceivedEvent,

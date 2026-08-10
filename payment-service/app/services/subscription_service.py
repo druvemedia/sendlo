@@ -139,6 +139,11 @@ class SubscriptionService:
                 plan_id=str(plan.id),
                 status=subscription.status.value,
                 trial_end=trial_end,
+                plan_name=plan.name,
+                billing_interval=plan.billing_interval.value,
+                amount=plan.amount,
+                currency=plan.currency,
+                renewal_mode=subscription.renewal_mode.value,
             )
         )
         await self._event_publisher.publish(await self._entitlement_event(subscription))
@@ -183,6 +188,11 @@ class SubscriptionService:
                 plan_id=str(plan.id),
                 status=subscription.status.value,
                 trial_end=None,
+                plan_name=plan.name,
+                billing_interval=plan.billing_interval.value,
+                amount=plan.amount,
+                currency=plan.currency,
+                renewal_mode=subscription.renewal_mode.value,
             )
         )
         await self._event_publisher.publish(await self._entitlement_event(subscription))
@@ -239,6 +249,7 @@ class SubscriptionService:
 
     async def _mark_manual_activated(self, subscription: Subscription) -> list[BaseEvent]:
         plan = await self._plans.get_by_id(subscription.plan_id)
+        previous_status = subscription.status.value
         period_start = utcnow()
         subscription.status = SubscriptionStatus.ACTIVE
         subscription.current_period_start = period_start
@@ -258,6 +269,12 @@ class SubscriptionService:
                 subscription_id=str(subscription.id),
                 plan_id=str(subscription.plan_id),
                 current_period_end=subscription.current_period_end,
+                previous_status=previous_status,
+                plan_name=plan.name,
+                billing_interval=plan.billing_interval.value,
+                amount=plan.amount,
+                currency=plan.currency,
+                renewal_mode=subscription.renewal_mode.value,
             ),
             await self._entitlement_event(subscription),
         ]
@@ -325,6 +342,9 @@ class SubscriptionService:
                 amount=amount,
                 currency=currency,
                 current_period_end=subscription.current_period_end,
+                plan_name=plan.name,
+                billing_interval=plan.billing_interval.value,
+                renewal_mode=subscription.renewal_mode.value,
             ),
             await self._entitlement_event(subscription),
         ]
@@ -334,6 +354,8 @@ class SubscriptionService:
         created but never paid (see `SubscriptionRepository.list_manual_pending_abandoned`).
         No Razorpay call — there was never a Razorpay Subscription object
         for this row to begin with."""
+        plan = await self._plans.get_by_id(subscription.plan_id)
+        previous_status = subscription.status.value
         subscription.status = SubscriptionStatus.EXPIRED
         await self._audit.record(
             entity_type="subscription", entity_id=subscription.id, action="subscription.manual_abandoned", payload={}
@@ -346,6 +368,12 @@ class SubscriptionService:
                 subscription_id=str(subscription.id),
                 plan_id=str(subscription.plan_id),
                 expired_at=utcnow(),
+                previous_status=previous_status,
+                plan_name=plan.name,
+                billing_interval=plan.billing_interval.value,
+                amount=plan.amount,
+                currency=plan.currency,
+                renewal_mode=subscription.renewal_mode.value,
             ),
             await self._entitlement_event(subscription),
         ]
@@ -416,6 +444,8 @@ class SubscriptionService:
     async def _apply_cancelled(self, sub: Subscription, *, cancelled_at: datetime) -> list[BaseEvent]:
         if sub.status in _TERMINAL:
             return []
+        plan = await self._plans.get_by_id(sub.plan_id)
+        previous_status = sub.status.value
         cancel_at_period_end = sub.cancel_at_period_end
         sub.status = SubscriptionStatus.CANCELLED
         sub.cancelled_at = cancelled_at
@@ -434,6 +464,12 @@ class SubscriptionService:
                 plan_id=str(sub.plan_id),
                 cancelled_at=cancelled_at,
                 cancel_at_period_end=cancel_at_period_end,
+                previous_status=previous_status,
+                plan_name=plan.name,
+                billing_interval=plan.billing_interval.value,
+                amount=plan.amount,
+                currency=plan.currency,
+                renewal_mode=sub.renewal_mode.value,
             ),
             await self._entitlement_event(sub),
         ]
@@ -509,6 +545,7 @@ class SubscriptionService:
         if sub.status != SubscriptionStatus.PENDING:
             return []  # idempotent no-op: already processed
 
+        previous_status = sub.status.value
         events: list[BaseEvent] = []
         if sub.trial_end is not None and sub.trial_end > utcnow():
             sub.status = SubscriptionStatus.TRIAL
@@ -521,6 +558,7 @@ class SubscriptionService:
                 )
             )
         else:
+            plan = await self._plans.get_by_id(sub.plan_id)
             sub.status = SubscriptionStatus.ACTIVE
             events.append(
                 SubscriptionActivatedEvent(
@@ -528,6 +566,12 @@ class SubscriptionService:
                     subscription_id=str(sub.id),
                     plan_id=str(sub.plan_id),
                     current_period_end=sub.current_period_end,
+                    previous_status=previous_status,
+                    plan_name=plan.name,
+                    billing_interval=plan.billing_interval.value,
+                    amount=plan.amount,
+                    currency=plan.currency,
+                    renewal_mode=sub.renewal_mode.value,
                 )
             )
 
@@ -554,6 +598,8 @@ class SubscriptionService:
         if sub.status == SubscriptionStatus.ACTIVE:
             return []
 
+        plan = await self._plans.get_by_id(sub.plan_id)
+        previous_status = sub.status.value
         was_trial = sub.status == SubscriptionStatus.TRIAL
         sub.status = SubscriptionStatus.ACTIVE
         sub.grace_until = None  # clears a PAST_DUE grace window this reactivation resolves
@@ -573,6 +619,12 @@ class SubscriptionService:
                 subscription_id=str(sub.id),
                 plan_id=str(sub.plan_id),
                 current_period_end=sub.current_period_end,
+                previous_status=previous_status,
+                plan_name=plan.name,
+                billing_interval=plan.billing_interval.value,
+                amount=plan.amount,
+                currency=plan.currency,
+                renewal_mode=sub.renewal_mode.value,
             )
         )
 
@@ -604,6 +656,7 @@ class SubscriptionService:
         if sub.status != SubscriptionStatus.ACTIVE:
             return []
 
+        plan = await self._plans.get_by_id(sub.plan_id)
         if current_period_end is not None:
             sub.current_period_end = current_period_end
 
@@ -623,6 +676,9 @@ class SubscriptionService:
                 amount=amount,
                 currency=currency,
                 current_period_end=sub.current_period_end,
+                plan_name=plan.name,
+                billing_interval=plan.billing_interval.value,
+                renewal_mode=sub.renewal_mode.value,
             ),
             await self._entitlement_event(sub),
         ]
@@ -668,6 +724,8 @@ class SubscriptionService:
         if sub.status in _TERMINAL:
             return []
 
+        plan = await self._plans.get_by_id(sub.plan_id)
+        previous_status = sub.status.value
         sub.status = SubscriptionStatus.EXPIRED
         sub.grace_until = None  # a terminal row shouldn't carry a stale grace deadline
         await self._audit.record(
@@ -679,7 +737,16 @@ class SubscriptionService:
         await self._subscriptions.save(sub)
         return [
             SubscriptionExpiredEvent(
-                user_id=str(sub.user_id), subscription_id=str(sub.id), plan_id=str(sub.plan_id), expired_at=expired_at
+                user_id=str(sub.user_id),
+                subscription_id=str(sub.id),
+                plan_id=str(sub.plan_id),
+                expired_at=expired_at,
+                previous_status=previous_status,
+                plan_name=plan.name,
+                billing_interval=plan.billing_interval.value,
+                amount=plan.amount,
+                currency=plan.currency,
+                renewal_mode=sub.renewal_mode.value,
             ),
             await self._entitlement_event(sub),
         ]
@@ -757,6 +824,8 @@ class SubscriptionService:
         `grace_until` deadline has passed with no renewal payment — Sendlo
         is the sole authority for this transition (no external provider
         will ever confirm it)."""
+        plan = await self._plans.get_by_id(subscription.plan_id)
+        previous_status = subscription.status.value
         subscription.status = SubscriptionStatus.EXPIRED
         subscription.grace_until = None
         await self._audit.record(
@@ -769,6 +838,12 @@ class SubscriptionService:
                 subscription_id=str(subscription.id),
                 plan_id=str(subscription.plan_id),
                 expired_at=utcnow(),
+                previous_status=previous_status,
+                plan_name=plan.name,
+                billing_interval=plan.billing_interval.value,
+                amount=plan.amount,
+                currency=plan.currency,
+                renewal_mode=subscription.renewal_mode.value,
             ),
             await self._entitlement_event(subscription),
         ]

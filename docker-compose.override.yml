@@ -50,3 +50,7 @@ services:
   payment-service:
     ports:
       - "8019:8000"
+
+  analytics-service:
+    ports:
+      - "8020:8000"

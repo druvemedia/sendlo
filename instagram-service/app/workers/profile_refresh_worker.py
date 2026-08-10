@@ -30,9 +30,11 @@ from datetime import timedelta
 
 from app.core.config import Settings, get_settings
 from app.core.graph_client import graph_client
+from app.core.rabbitmq import event_publisher, rabbitmq_client
 from app.db.session import database
 from app.models.instagram_account import InstagramAccount
 from app.repositories.instagram_account_repository import InstagramAccountRepository
+from sendlo_shared.event_bus import InstagramAccountProfileSnapshotEvent
 from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
@@ -66,6 +68,21 @@ async def _refresh_one(account: InstagramAccount, *, account_repo: InstagramAcco
     account.profile_refreshed_at = utcnow()
     await account_repo.save(account)
 
+    # Analytics Platform, Phase 2: instagram-service itself only ever keeps
+    # the *current* followers_count/media_count (overwritten in place above)
+    # — this is the one event that lets a consumer build follower-growth
+    # history without a new table here. Published only on success: a failed
+    # refresh (see the `except` branch below) hasn't actually changed either
+    # value, so there's nothing new worth snapshotting.
+    await event_publisher.publish(
+        InstagramAccountProfileSnapshotEvent(
+            user_id=str(account.user_id),
+            instagram_account_id=str(account.id),
+            followers_count=account.followers_count,
+            media_count=account.media_count,
+        )
+    )
+
     logger.info("profile_refresh.succeeded", extra={"instagram_account_id": str(account.id)})
 
 
@@ -92,6 +109,7 @@ async def run_forever() -> None:
     configure_logging(f"{settings.service_name}.profile-refresh-worker", settings.log_level)
 
     heartbeat_task = asyncio.create_task(run_heartbeat())
+    await rabbitmq_client.connect()
     logger.info(
         "profile_refresh_worker.started",
         extra={"poll_interval": settings.profile_refresh_poll_interval_seconds},
@@ -106,6 +124,7 @@ async def run_forever() -> None:
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await heartbeat_task
+        await rabbitmq_client.close()
         await graph_client.close()
         await database.dispose()
 

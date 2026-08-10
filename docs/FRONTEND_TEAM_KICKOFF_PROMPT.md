@@ -64,8 +64,9 @@ All backend facts you need are already documented, generated directly from the b
    it doesn't exist. Do not build a screen/call against something you assume "probably exists" in a
    typical SaaS.
 2. **[`18-not-implemented.md`](frontend-handbook/18-not-implemented.md) is the authoritative "do not
-   build this yet" list** — notifications, analytics, media/file upload, AI features, workspace/team,
-   chat/DM inbox, delivery history, admin/roles, outbound webhooks, search, pagination, and any
+   build this yet" list** — notifications, media/file upload, AI features, workspace/team,
+   chat/DM inbox, delivery history, admin/roles, outbound webhooks, search, pagination (**billing and
+   analytics are no longer on this list — both are real and implemented, see §18.2/§18.3**), and any
    realtime/WebSocket channel. (Billing/subscriptions used to be on this list — it isn't anymore; see
    §1 above and build it for real.) If product/design has mockups for any item still on this list,
    build the screen but **disable it with a "Coming soon" label** per that chapter's placeholder
@@ -94,8 +95,9 @@ concurrency; a bug there silently logs users out everywhere.
 | **2 — Instagram connection & Capability Gate** | Connect flow (full redirect, not fetch), OAuth callback page handling all 5 always-200 branches, status polling, accounts list/disconnect, the derived onboarding-step selector and route guard | 4 (§4.11), 5 (instagram-service section), 6 (§6.7–6.8), 7 (§7.4), 14 (§14.2) |
 | **3 — Automation CRUD** | Create/list/detail/update/delete, REGEX client validation, optimistic enable/disable toggle, the 409 duplicate-vs-concurrency handling | 5 (automation-service section), 6 (§6.10–6.12), 7 (§7.9), 13 |
 | **3a — Billing** | Plans/pricing (`GET /plans` catalog, including synthesized Free/Enterprise entries), checkout (both AUTO and MANUAL renewal modes, both opened via the same in-app Checkout.js widget), `POST /checkout/verify` + `GET /checkout/session/{id}` post-checkout polling, `GET /billing/status` billing-summary, subscription cancel/resume/manual-renew/change-plan, payment & invoice history — real, build it for real, not a placeholder; confirm it neither gates nor is gated by anything else | 1 (§1.6), 5 (PAYMENT-SERVICE section), 6 (§6.17), 9, 13 |
+| **3b — Analytics** | Overview KPI row + messaging/engagement/automation/followers/content/conversions tabs, period selector, client-event tracking helper (`POST /analytics/events`, nine allowlisted names only) — real, build it for real, not a placeholder; label it explicitly as hourly-aggregated (not realtime), never call `/platform-analytics/*` from this app | 1 (§1.7), 5 (ANALYTICS-SERVICE section), 6 (§6.20), [integration reference Ch. 9](frontend-integration/09-analytics-service.md), 13 |
 | **4 — Polish** | Skeletons, empty states, retry/offline states, reusable component library, accessibility pass | 11, 17, 19 (§19.9) |
-| **5 — Not-yet-implemented placeholders** | Any designed-but-unbuildable screens (notifications, analytics, media upload, etc. — **not** billing, see Phase 3a), each disabled + labeled per the Chapter 18 strategy | 18 |
+| **5 — Not-yet-implemented placeholders** | Any designed-but-unbuildable screens (notifications, media upload, etc. — **not** billing or analytics, see Phase 3a/3b), each disabled + labeled per the Chapter 18 strategy | 18 |
 | **6 — Platform-specific wiring** | Secure storage, deep links, Google/Instagram OAuth via system browser, app-resume handling (mobile) — or middleware, SSR/CSR boundaries, token-storage strategy (web) | 15 (Expo) / 16 (Next.js) |
 | **7 — Test & ship** | Work through the full testing guide, then both checklists | 20, 21, 22 |
 

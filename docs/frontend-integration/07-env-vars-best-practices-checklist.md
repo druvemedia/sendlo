@@ -12,6 +12,10 @@ NEXT_PUBLIC_AUTH_API_URL=http://localhost:8015/api/v1
 NEXT_PUBLIC_INSTAGRAM_API_URL=http://localhost:8016/api/v1
 NEXT_PUBLIC_AUTOMATION_API_URL=http://localhost:8017/api/v1
 # webhook-service (:8018) is never called by the frontend — do not add a URL for it here.
+NEXT_PUBLIC_ANALYTICS_API_URL=http://localhost:8020/api/v1
+# analytics-service — creator routes only (GET/POST /api/v1/analytics/*). Never add a URL/env var for
+# /api/v1/platform-analytics/* — it has no public route and must never be called from this app, see
+# Chapter 9's "Platform analytics" section.
 
 # Google Sign-In (authorization-code flow — see Authentication §4)
 # This must be the SAME client id the backend's GOOGLE_CLIENT_ID env var is configured with,
@@ -148,6 +152,22 @@ backend — do not block a release on them, and do not silently build fake versi
 - [ ] `dry_run` toggle understood by the team as "never actually sends a DM" — make sure this is
       clearly labeled in UI copy, since it silently changes the entire pipeline's terminal behavior
 
+### Analytics (analytics-service — real, implemented, see Chapter 9)
+- [ ] Overview KPI row + all six tab endpoints (`messaging`/`engagement`/`automation`/`followers`/
+      `content`/`conversions`) wired to their own dedicated calls, not derived client-side from `overview`
+- [ ] Period selector correctly triggers a refetch of every visible tab, including `custom` requiring
+      both `date_from`/`date_to`
+- [ ] `growth_pct: null` rendered as "New"/"—", never `0%`
+- [ ] `GET /metric-definitions` response filtered by `audience !== "admin"` before driving any label
+- [ ] Dashboard explicitly labeled as hourly-aggregated (not realtime); `period=today` handled as a
+      known-empty special case, not a bug
+- [ ] `POST /analytics/events` routed through one shared helper, sending only the nine allowlisted
+      `event_name` values, always fire-and-forget (never awaited before a navigation/primary action)
+- [ ] Confirmed no screen/service ever calls `/api/v1/platform-analytics/*` — internal/Admin-Panel-only,
+      unauthenticated at the service level, not reachable through the public gateway
+- [ ] Confirmed no client-side event is relied on to move a KPI number (business metrics come
+      exclusively from backend domain events)
+
 ### Capability gate / onboarding
 - [ ] Derived `OnboardingStep` selector (§04 §2.2) built from `GET /me` + `GET /instagram/status`,
       **not** from a dedicated endpoint (none exists)
@@ -170,7 +190,8 @@ backend — do not block a release on them, and do not silently build fake versi
 - [ ] ~~Billing / subscription / payment~~ — not implemented, see §00 §3.6
 - [ ] ~~Chat / DM inbox reading~~ — not implemented, only outbound automated DMs exist
 - [ ] ~~Notifications feed~~ — `AuthSecurityEvent` exists but has no consumer, see §16
-- [ ] ~~Analytics dashboard endpoints~~ — not implemented
+- [x] ~~Analytics dashboard endpoints~~ — **correction: real and implemented**, see
+      [Chapter 9](09-analytics-service.md) — moved out of this "not applicable" list
 - [ ] ~~Webhooks-to-third-parties (outbound)~~ — the only "webhook" concept here is Meta calling
       Sendlo, not Sendlo calling a customer's URL
 - [ ] ~~Admin login / role-based routes~~ — exactly one account type exists

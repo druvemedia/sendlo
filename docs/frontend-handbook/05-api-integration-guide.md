@@ -1578,15 +1578,153 @@ design) — every state transition described above happens asynchronously afterw
 
 ---
 
-## Health checks (all five services)
+## ANALYTICS-SERVICE
+
+> **New section.** An earlier revision of this handbook said no analytics endpoint existed anywhere.
+> That's no longer true — full details, every response shape, and every edge case are documented at
+> exhaustive depth in
+> [`docs/frontend-integration/09-analytics-service.md`](../frontend-integration/09-analytics-service.md);
+> this section is the same content at handbook-integration depth. **Read the linked chapter's
+> "Data freshness" section before building a single chart** — this API is hourly-aggregated, not
+> realtime, and `period=today` reads back empty until tomorrow.
+
+Base path `/api/v1/analytics` (dev: `http://localhost:8020/api/v1`). Every route requires
+`Authorization: Bearer <access_token>`, scoped strictly to the caller's own data (there is no
+`workspace_id` param anywhere — it's always taken from the verified JWT). Shared query params on every
+`GET` below except `metric-definitions`: `period` (`today | yesterday | last_7_days | last_30_days |
+this_week | last_week | this_month | last_month | custom`, default `last_7_days`) and, only for
+`period=custom`, `date_from`/`date_to` (both required together, `YYYY-MM-DD`). An unknown `period` or an
+incomplete `custom` range returns `422`.
+
+### `GET /overview`
+
+| | |
+|---|---|
+| **Purpose** | Dashboard KPI card row — messages, automation executions, workflow completions/failures (each with growth vs. previous period), followers/media counts (latest-in-period gauges), plus a derived completion-rate percentage |
+| **Auth** | Required |
+
+**Success (200)**: see `OverviewResponse` in [Chapter 9's data models](../frontend-integration/09-analytics-service.md#data-models).
+
+---
+
+### `GET /messaging`
+
+| | |
+|---|---|
+| **Purpose** | Messages-sent trend chart + per-Instagram-account breakdown |
+| **Auth** | Required |
+| **Params (query)** | `channel_account_id?: string` — filters to one account; when supplied, `by_channel_account` in the response is always `[]` |
+
+**Success (200)**: `messages_sent` block, `trend` (one point per calendar day in range, zero-filled),
+`by_channel_account`.
+
+---
+
+### `GET /engagement`, `GET /automation`, `GET /conversions`
+
+| | |
+|---|---|
+| **Purpose** | Automation/workflow performance tabs — executions, completions, failures, completion rate, a shallow triggered→sent conversion funnel |
+| **Auth** | Required |
+
+**`GET /automation`'s `workflow_completions`/`workflow_failures` are bare numbers, not growth blocks** —
+different shape from every other endpoint on this page; see the linked reference before reusing a
+generic `MetricBlock` renderer here. **`GET /conversions` has no click-level step** — only
+"automation triggered" → "message sent."
+
+---
+
+### `GET /followers`
+
+| | |
+|---|---|
+| **Purpose** | Follower-count hero tile + growth trend + per-account breakdown |
+| **Auth** | Required |
+
+**Growth math is different here**: `growth_pct`/`followers_gained` compare the earliest vs. latest value
+*inside* the requested period, not against the previous period the way every other endpoint does.
+`current_followers: null` means no data point exists yet (e.g. no Instagram account connected) — render
+an empty state, not `0`. Freshness lags further than other metrics: follower counts refresh roughly
+every ~24h via instagram-service's own worker, on top of the hourly aggregation cadence.
+
+---
+
+### `GET /content`
+
+| | |
+|---|---|
+| **Purpose** | Aggregate automation/workflow totals + per-account breakdown |
+| **Auth** | Required |
+
+**Aggregate only — no per-post or per-automation ranking.** Do not build a "top performing post/
+automation" table against this endpoint; that dimension doesn't exist in this backend yet.
+
+---
+
+### `GET /metric-definitions`
+
+| | |
+|---|---|
+| **Purpose** | Static dictionary describing every metric this service knows about (name, formula, source, `audience`) |
+| **Auth** | Required |
+
+**Returns the full, unfiltered dictionary** — including `mrr`/`dau`/`wau`/`mau`/etc., all tagged
+`audience: "admin"`, even though no creator route ever returns a value for them. **Filter client-side on
+`audience !== "admin"` before using this to drive any creator-facing label** — the endpoint does not do
+this filtering for you.
+
+---
+
+### `POST /events` — client-side product event tracking
+
+| | |
+|---|---|
+| **Purpose** | Records a batch of client-side (web/mobile) product-usage events — screen views, button taps, onboarding progress, etc. |
+| **Auth** | Required |
+| **Rate limit** | 120 requests/min **per client IP** (not per user) |
+| **Body** | `{ events: ClientEventIn[] }`, max 50 events per request |
+
+`event_name` must be one of exactly nine allowlisted values (`screen_view`, `feature_opened`,
+`button_clicked`, `onboarding_started`, `onboarding_completed`, `settings_changed`, `checkout_started`,
+`analytics_page_opened`, `filter_used`) — **any unrecognized name in the batch rejects the entire
+request with `422`, storing nothing.** `platform` is required: `"web" | "ios" | "android"`.
+
+**Success (200)**: `{ accepted: number, stored: number }`.
+
+**Critical rule — read before wiring this up anywhere**: *nothing* sent here ever appears in any
+`GET /analytics/*` response. `messages_sent`, `automation_executions`, and every other KPI come
+exclusively from backend domain events (`dm.sent`, `automation.matched`, etc.), never from client
+events — see
+[Chapter 9 § Product events are NOT business metrics](../frontend-integration/09-analytics-service.md#product-events-are-not-business-metrics--read-this-before-wiring-anything-up).
+Don't fire a `button_clicked` expecting it to move a Messages Sent tile; it structurally cannot.
+
+---
+
+### Platform analytics (`/api/v1/platform-analytics/*`) — **do not call from this app**
+
+Real and implemented, but **internal-only**: no location block exists for this prefix in the Nginx
+gateway, and the routes have no authentication/authorization dependency of their own in the service —
+they rely entirely on not being publicly reachable. This is where DAU/WAU/MAU and all revenue metrics
+(MRR/ARR/ARPU, subscriber/churn counts) live; **none of that is available to the creator app through any
+route**, and none of it should be — this surface exists for a future, not-yet-built Admin Panel backend
+to consume over the internal Docker network only. See
+[Chapter 9 § Platform analytics](../frontend-integration/09-analytics-service.md#platform-analytics-admin-only)
+for the full reasoning.
+
+---
+
+## Health checks (all six services)
 
 `GET /health` (unversioned, no `/api/v1` prefix, no auth) exists on every service including
-`payment-service`. Not typically called by application UI — useful only for an internal status page.
-Returns `200` even when `data.status` is `"degraded"` — branch on `data.status`, not the HTTP status
-code, if you ever build this. Behind Nginx, each service's health check is also reachable at a
-dedicated short path (`/auth/health`, `/instagram/health`, `/automation/health`, `/webhook/health`,
-`/payment/health`) — see [Chapter 1 §1.2](01-project-overview.md#12-system-architecture) for the full
-routing table, and `/nginx-health` for the gateway's own liveness check (touches no backend at all).
+`payment-service` and `analytics-service`. Not typically called by application UI — useful only for an
+internal status page. Returns `200` even when `data.status` is `"degraded"` — branch on `data.status`,
+not the HTTP status code, if you ever build this. Behind Nginx, each service's health check is also
+reachable at a dedicated short path (`/auth/health`, `/instagram/health`, `/automation/health`,
+`/webhook/health`, `/payment/health`, `/analytics/health`) — see
+[Chapter 1 §1.2](01-project-overview.md#12-system-architecture) for the full routing table, and
+`/nginx-health` for the gateway's own liveness check (touches no backend at all). `/analytics/health` is
+generic liveness only — it is **not** a platform-analytics route and requires no auth, same convention
+as every other service's health check.
 
 `payment-service` additionally has `GET /api/v1/billing/health` — a deeper operational check (worker
 liveness, webhook backlog, Razorpay reachability). It's unauthenticated by design, same as `/health`,

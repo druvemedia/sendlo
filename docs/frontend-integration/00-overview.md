@@ -326,6 +326,38 @@ This is enforced entirely from **Redis**, not from claims embedded in the JWT �
   charge. Amount/currency are never client-supplied — always derived server-side from the referenced
   `plans` row.
 
+### 3.6b `analytics-service`
+
+> **Real and implemented** — an earlier pass over this codebase incorrectly listed analytics under
+> "does not exist" (§3.6 below, now corrected). Full endpoint contracts are in
+> [Chapter 9: Analytics Service](09-analytics-service.md).
+
+- **Purpose**: Owns `analytics.raw_events`, `analytics.daily_workspace_metrics`,
+  `analytics.daily_platform_metrics`, `analytics.daily_active_entities`. Consumes domain events from
+  every other service via RabbitMQ and rolls them into daily aggregates — never scans raw events on the
+  request path.
+- **Responsibilities**: creator-facing analytics (`GET /api/v1/analytics/*` — overview, messaging,
+  engagement, automation, followers, content, conversions, metric-definitions), client-side product
+  event ingestion (`POST /api/v1/analytics/events`), and platform-wide analytics for the future Admin
+  Panel (`GET /api/v1/platform-analytics/*` — internal network only, no public route).
+- **Routes exposed publicly (via Nginx)**: `GET/POST /api/v1/analytics/*` only. `/api/v1/platform-analytics/*`
+  has **no public route at all** — reachable exclusively from inside the `sendlo-network` Docker network.
+- **Dependencies**: PostgreSQL (`analytics` schema), Redis (client-event rate limiting), RabbitMQ
+  (consumes nearly every domain event published anywhere in this backend).
+- **Events published**: none. **Events consumed**: `user.registered`, `user.logged_in`,
+  `auth.security_event`, `instagram_account.connected`, `instagram_account.profile_snapshot`,
+  `instagram_status.changed`, `comment.received`, `automation.matched`, `workflow.published`, `dm.sent`,
+  `workflow_step.started/completed/failed`, `workflow.completed`, `instagram_message.received`,
+  `instagram_postback.received`, `payment.succeeded/failed/refunded/dispute_created`,
+  `subscription.created/activated/renewed/cancelled/expired`, `trial.started/ended` — see
+  [Chapter 9](09-analytics-service.md) and [Event Flow](06-events-and-sequence-diagrams.md).
+- **Not realtime.** A background worker recomputes a trailing 3-day aggregate window hourly; today's day
+  is never aggregated. See [Chapter 9 § Data freshness](09-analytics-service.md#data-freshness) before
+  building any chart.
+- **No admin/role system of its own.** Platform analytics is deliberately unauthenticated at the service
+  level, relying entirely on not being publicly routed — see
+  [Chapter 9 § Platform analytics](09-analytics-service.md#platform-analytics-admin-only).
+
 ### 3.6 Services requested in the original brief that do not exist in this backend
 
 For completeness, and per this guide's "don't invent APIs" mandate, the following services/features
@@ -343,7 +375,9 @@ codebase**. Do not build frontend integrations for them yet:
 - Verification service beyond OTP email/phone (no KYC, no creator "verified badge")
 - Notification service (no push notifications, no in-app notification feed — `AuthSecurityEvent` is
   published but **nothing consumes it yet**, see [Event Flow](06-events-and-sequence-diagrams.md))
-- Analytics service (no metrics/reporting API surface for the frontend)
+- ~~Analytics service~~ — **no longer accurate, corrected below.** A real `analytics-service` exists
+  with a creator-facing reporting API; see [§3.6b](#36b-analytics-service) and
+  [Chapter 9: Analytics Service](09-analytics-service.md).
 - Outbound Webhook service for third-party developers (the only "webhook" concept in this codebase is
   *inbound* — Meta calling Sendlo, not Sendlo calling a customer's URL)
 - Campaign service (an "automation" is the closest concept; there is no separate campaign/broadcast

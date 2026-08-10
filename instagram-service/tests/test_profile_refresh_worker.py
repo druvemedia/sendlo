@@ -2,6 +2,14 @@
 Meta itself is faked via `FakeInstagramGraphClient` swapped in for the
 worker's module-level `graph_client` singleton (no real Meta credentials
 in this environment) — same reasoning as `test_token_refresh_worker.py`.
+
+Analytics Platform, Phase 2: a successful refresh now also publishes
+`InstagramAccountProfileSnapshotEvent` via the worker's module-level
+`rabbitmq_client`/`event_publisher` (see `app/workers/profile_refresh_worker.py`).
+`_fresh_worker_connections` connects that RabbitMQ client before each test
+(`run_once` — unlike `run_forever` — never calls `.connect()` itself, same
+reasoning as `test_dm_delivery_worker.py`'s identical fixture) so `_refresh_one`'s
+publish call doesn't raise `RabbitMQClient.connect() must be called before use`.
 """
 
 import uuid
@@ -17,6 +25,13 @@ from app.workers import profile_refresh_worker
 from sendlo_shared.exceptions import ExternalServiceException
 
 from tests.fake_graph_client import FakeInstagramGraphClient
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _fresh_worker_connections():
+    await profile_refresh_worker.rabbitmq_client.connect()
+    yield
+    await profile_refresh_worker.rabbitmq_client.close()
 
 
 @pytest_asyncio.fixture(autouse=True)

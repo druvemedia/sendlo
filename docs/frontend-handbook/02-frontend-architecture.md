@@ -5,10 +5,13 @@ Flutter/native client, with the equivalent idioms for each platform: a repositor
 of `api/`, a state-management library of that platform's choice instead of Zustand, etc.). Platform
 specifics are in [Chapter 15](15-mobile-integration.md) and [Chapter 16](16-web-integration.md).
 
-Four domains exist: **auth**, **instagram**, **automation**, and **payment** (billing — real and
-implemented, see [Chapter 1 §1.6](01-project-overview.md#16-service-responsibilities-frontend-relevant-summary)).
+Five domains exist: **auth**, **instagram**, **automation**, **payment** (billing — real and
+implemented, see [Chapter 1 §1.6](01-project-overview.md#16-service-responsibilities-frontend-relevant-summary)),
+and **analytics** (creator analytics dashboard + client-side event tracking — real and implemented,
+hourly-aggregated, see [§18.3](18-not-implemented.md#183-analytics)
+and [the analytics-service reference](../frontend-integration/09-analytics-service.md)).
 Do not create stores/hooks for domains that don't exist yet (creator profile beyond `auth.users`,
-media, chat, notifications, analytics — see [Chapter 18](18-not-implemented.md)).
+media, chat, notifications — see [Chapter 18](18-not-implemented.md)).
 
 ## 2.1 Layered architecture
 

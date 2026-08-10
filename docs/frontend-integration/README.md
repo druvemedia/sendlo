@@ -40,11 +40,14 @@ file is one page/section.
 9. [Payment Service (Billing)](08-payment-service.md) — plans, checkout (Razorpay orders and
    subscriptions), subscription cancel/resume, payment/invoice history. Real and implemented; not gated
    to anything else in the product.
+10. [Analytics Service](09-analytics-service.md) — creator analytics (`/api/v1/analytics/*`), internal
+    admin-only platform analytics (`/api/v1/platform-analytics/*`), and client-side product event
+    tracking (`POST /api/v1/analytics/events`). Real and implemented; hourly-aggregated, not realtime.
 
 ## Reading order
 
 - **New to the project?** Read 1 → 2 → 3 in order.
-- **Building the API client layer?** Jump to 3, 4, and 9 (payment).
+- **Building the API client layer?** Jump to 3, 4, 9 (payment), and 10 (analytics).
 - **Building state management/hooks?** Jump to 5.
 - **Debugging an error in QA?** Jump to 6.
 - **Wiring up diagrams for a design review?** Jump to 7.
@@ -52,3 +55,5 @@ file is one page/section.
 - **Building billing/checkout screens?** Jump to 9 — and see the companion handbook's
   [Chapter 6 §6.17](../frontend-handbook/06-screen-flows.md#617-billing--plans-checkout-subscription-payment--invoice-history)
   for screen-by-screen UX detail.
+- **Building the analytics dashboard, or wiring up client-side event tracking?** Jump to 10 — read
+  [Data freshness](09-analytics-service.md#data-freshness) before building a single chart.

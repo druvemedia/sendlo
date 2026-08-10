@@ -136,8 +136,9 @@ audit: [`PAYMENT_SERVICE_V2_AUDIT.md`](PAYMENT_SERVICE_V2_AUDIT.md).
   primary flow anymore (Payment Service 2.0) — `short_url` is a fallback link only.
 - Reusable components (Chapter 17): build the shared library once, use it for all four domains'
   screens — do not hand-roll one-off buttons/inputs/skeletons per domain.
-- Chapter 18 placeholders: for anything still genuinely unimplemented (notifications, analytics, media
-  upload, AI, workspace/team, chat, delivery history, admin, outbound webhooks, search) that has
+- Chapter 18 placeholders: for anything still genuinely unimplemented (notifications, media
+  upload, AI, workspace/team, chat, delivery history, admin, outbound webhooks, search — **billing and
+  analytics are no longer on this list, both are real and implemented, see Chapter 18 §18.2/§18.3**) that has
   existing design/mockups, build the screen shell disabled with a "Coming soon" label — never silently
   drop it, never fake success. **Billing is not on this list — it must be fully real.**
 

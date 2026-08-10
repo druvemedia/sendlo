@@ -139,3 +139,53 @@ Every backend service must have your Next.js app's actual origin (including ever
 subdomain, if you deploy previews) in its `CORS_ORIGINS` config — see
 [Chapter 3 §3.5](03-environment-setup.md#35-cors-note-web-only). This is the most common
 "works locally, broken in staging" issue for a new web frontend.
+
+## 16.7 Analytics & Event Tracking (Next.js)
+
+> Full API contract: [Chapter 5](05-api-integration-guide.md#analytics-service) and
+> [`docs/frontend-integration/09-analytics-service.md`](../frontend-integration/09-analytics-service.md).
+
+Fetching analytics for the dashboard (`GET /analytics/overview`, `/messaging`, etc.) is a normal
+authenticated React Query hook — no web-specific behavior beyond what Chapter 13 already covers.
+**Read [Data freshness](../frontend-integration/09-analytics-service.md#data-freshness) before choosing
+a `staleTime`/refetch strategy** — since the backend only updates hourly, a `staleTime` shorter than a
+few minutes just adds load without ever showing newer data; `staleTime: 5 * 60_000` (5 min) with no
+background polling is a reasonable default for every analytics tab.
+
+What's web-specific is **sending** client-side product events (`POST /analytics/events`). Same rule as
+mobile (§15.8): one shared helper, never scattered raw `fetch` calls:
+
+```ts
+// lib/analytics.ts
+import { apiClient } from "./apiClient"; // your Chapter 8 API layer
+
+type ClientEventName =
+  | "screen_view" | "feature_opened" | "button_clicked"
+  | "onboarding_started" | "onboarding_completed" | "settings_changed"
+  | "checkout_started" | "analytics_page_opened" | "filter_used";
+
+export function trackEvent(eventName: ClientEventName, properties: Record<string, unknown> = {}) {
+  // Fire-and-forget — never await this before a navigation or a primary button action.
+  apiClient
+    .post("/analytics/events", { events: [{ event_name: eventName, platform: "web", properties }] })
+    .catch(() => {}); // failures are intentionally swallowed — never surface an error toast for this
+}
+```
+
+- **`platform` is always `"web"`** here — there's no browser/OS branching to do.
+- **Fire-and-forget, always** — same rule as mobile: this data is explicitly non-business-critical (see
+  Chapter 9), never block a user-facing action on it, never surface its failures.
+- **No offline queue, no retry-on-reconnect.** There is no client-supplied idempotency key on this
+  endpoint; a lost event during a flaky connection is an acceptable, by-design trade for this data — do
+  not build `navigator.onLine`-gated queuing for it (unlike, say, a form draft you might genuinely want
+  to preserve).
+- **Batch client-side if you're firing several events in the same tick** (e.g. a multi-field form
+  submission that should log several `settings_changed` events at once) — send them as one
+  `POST /analytics/events` call with multiple entries in `events[]` rather than N separate requests; the
+  batch cap is 50 events per request, and the 120 req/min rate limit is per client IP, so batching also
+  reduces how quickly a busy session could hit it.
+- **Only the nine allowlisted `event_name` values are accepted** — keep `ClientEventName` as a union
+  type, not a bare `string`, so an unlisted name is a build-time error rather than a `422` found in QA.
+- **Never wire a "business" action to this helper expecting it to move a KPI.** `messages_sent`,
+  automation counts, and revenue come exclusively from backend domain events — see
+  [Chapter 9 § Product events are NOT business metrics](../frontend-integration/09-analytics-service.md#product-events-are-not-business-metrics--read-this-before-wiring-anything-up).

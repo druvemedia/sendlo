@@ -6,7 +6,7 @@
 |---|---|---|
 | **Public** | Onboarding/marketing, Login, Register + OTP steps, Forgot/Reset Password, Instagram OAuth callback | None — must render even with no valid session (the OAuth callback in particular may be opened in a browser context with no app session at all) |
 | **Guest-only** | Login, Register | Redirect **away** to Dashboard if already authenticated — don't show a login form to a logged-in user who deep-links back to `/login` |
-| **Protected** | Dashboard, Profile, Settings, Sessions, Login History, **Billing/Plans/Checkout/Subscription/Payments/Invoices** | Redirect to Login if `authStore.status !== "authenticated"` (after attempting one silent refresh — see [Chapter 4 §4.8](04-authentication-guide.md#48-session-expiry--silent-refresh)) |
+| **Protected** | Dashboard, Profile, Settings, Sessions, Login History, **Billing/Plans/Checkout/Subscription/Payments/Invoices**, **Analytics Dashboard** | Redirect to Login if `authStore.status !== "authenticated"` (after attempting one silent refresh — see [Chapter 4 §4.8](04-authentication-guide.md#48-session-expiry--silent-refresh)) |
 | **Capability-gated** | Automation List/Create/Detail/Edit | Protected, **plus** the derived onboarding-step check from [Chapter 7 §7.4](07-state-management.md#74-onboarding--capability-state--derived-never-fetched-or-stored-directly) — **billing routes are NOT capability-gated**; a user can view plans/manage a subscription regardless of email/phone/Instagram state, since payment-service checks none of those |
 
 There is **no role-based route class** — see [Chapter 1 §1.3](01-project-overview.md#13-authentication-model):
@@ -100,6 +100,7 @@ app/
       payments.tsx
       invoices.tsx
       checkout-callback.tsx       # deep-link target for the Razorpay subscription hosted-page (short_url) redirect
+    analytics.tsx                 # protected, NOT capability-gated — see §6.20
 ```
 
 > The subscription checkout path (`short_url`) is a **full navigation away** to Razorpay's own hosted

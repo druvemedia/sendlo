@@ -492,6 +492,122 @@ export interface Invoice {
   behavior. Build the billing UI honestly (show real plan/subscription state) without implying a
   feature-gate relationship the backend doesn't enforce.
 
+## `types/analytics.ts`
+
+> Full field-by-field commentary: [`docs/frontend-integration/09-analytics-service.md` § Data models](../frontend-integration/09-analytics-service.md#data-models).
+> These interfaces are copied verbatim from there — kept in sync with `analytics-service`'s actual
+> response shapes, not invented against a generic analytics-product brief.
+
+```ts
+type Period =
+  | "today" | "yesterday" | "last_7_days" | "last_30_days"
+  | "this_week" | "last_week" | "this_month" | "last_month" | "custom";
+
+interface MetricBlock {
+  value: number | null;
+  previous_period: number | null;
+  growth_pct: number | null; // null = render "New"/"—", never 0%
+}
+
+interface TrendPoint { date: string; value: number; } // one per calendar day, zero-filled, never sparse
+
+interface OverviewResponse {
+  messages_sent: MetricBlock;
+  automation_executions: MetricBlock;
+  workflow_completions: MetricBlock;
+  workflow_failures: MetricBlock;
+  followers_count: MetricBlock;   // gauge — latest-in-period value, never summed
+  media_count: MetricBlock;       // gauge
+  workflow_completion_rate_pct: number | null;
+}
+
+interface MessagingResponse {
+  messages_sent: MetricBlock;
+  trend: TrendPoint[];
+  by_channel_account: { channel_account_id: string; value: number }[]; // [] when channel_account_id filter is set
+}
+
+interface EngagementResponse {
+  automation_executions: MetricBlock;
+  workflow_completions: MetricBlock;
+  workflow_failures: MetricBlock;
+  trend: TrendPoint[]; // automation_executions only
+}
+
+interface AutomationAnalyticsResponse {
+  workflow_completions: number; // bare number here — NOT a MetricBlock, unlike every other endpoint
+  workflow_failures: number;
+  completion_rate_pct: number | null;
+  trend_completions: TrendPoint[];
+  trend_failures: TrendPoint[];
+}
+
+interface FollowersResponse {
+  current_followers: number | null; // null = no data point yet, render an empty state not 0
+  followers_gained: number | null;
+  growth_pct: number | null; // earliest-vs-latest IN period — different basis than every other endpoint
+  trend: TrendPoint[];
+  by_channel_account: { channel_account_id: string; value: number }[];
+}
+
+interface ContentResponse {
+  automation_executions: number;
+  workflow_completions: number;
+  by_channel_account: { channel_account_id: string; value: number }[]; // aggregate only, no per-post rank
+}
+
+interface ConversionsResponse {
+  automations_triggered: number;
+  messages_sent: number;
+  trigger_to_send_rate_pct: number | null; // shallow 2-stage funnel, no click-level step
+}
+
+interface MetricDefinition {
+  name: string; description: string; formula: string; source: string;
+  dimensions: string[];
+  aggregation: "count" | "sum" | "gauge" | "ratio" | "distinct_count";
+  update_frequency: string;
+  audience: "admin" | "creator" | "both"; // MUST filter out "admin" before rendering creator-facing UI
+}
+type MetricDefinitions = Record<string, MetricDefinition>;
+
+// POST /api/v1/analytics/events — exactly these nine event_name values are accepted; anything else
+// rejects the WHOLE batch with 422.
+type ClientEventName =
+  | "screen_view" | "feature_opened" | "button_clicked"
+  | "onboarding_started" | "onboarding_completed" | "settings_changed"
+  | "checkout_started" | "analytics_page_opened" | "filter_used";
+
+interface ClientEventIn {
+  event_name: ClientEventName;
+  occurred_at?: string;              // ISO 8601; defaults server-side to receipt time if omitted
+  platform: "web" | "ios" | "android";
+  properties?: Record<string, unknown>;
+}
+interface ClientEventBatchIn { events: ClientEventIn[]; } // max 50 per request
+interface ClientEventBatchResponse { accepted: number; stored: number; }
+```
+
+### 9.6b Analytics-specific gaps and gotchas
+
+- **`GET /automation` breaks the `MetricBlock` pattern.** Every other analytics endpoint wraps a metric
+  in `{value, previous_period, growth_pct}`; this one endpoint returns bare `number`s for
+  `workflow_completions`/`workflow_failures`. Don't feed this response through a generic
+  `<KpiTile block={...} />` component built for `MetricBlock` without adapting it.
+- **`FollowersResponse.growth_pct` is not comparable to every other endpoint's `growth_pct`** — it's
+  earliest-vs-latest *inside* the period, not vs. the preceding period. Don't average/sum growth
+  percentages across tabs as if they all mean "vs. last period."
+- **No `channel` (as opposed to `channel_account_id`) filter exists on any creator route.** Only
+  `GET /platform-analytics/channels` (internal/admin-only) breaks down by `channel`.
+- **`MetricDefinitions` is not pre-filtered by the backend.** Always filter `audience !== "admin"`
+  client-side before using an entry to label creator-facing UI — the dictionary includes `mrr`, `dau`,
+  `wau`, `mau`, and every revenue metric even though no creator endpoint ever returns their values.
+- **No TypeScript interface is defined here for platform analytics** (`PlatformUsersResponse`,
+  `PlatformRevenueResponse`, etc.) beyond what's in
+  [Chapter 9](../frontend-integration/09-analytics-service.md#data-models) — deliberately, since this
+  app must never call that surface. If an Admin Panel frontend is ever built in a separate codebase, it
+  should copy those interfaces from Chapter 9, not from here.
+
 ## 9.7 Known gaps between the JWT/DB model and what `GET /me` exposes
 
 - **No `has_password` / `has_credential` boolean.** The backend's capability gate checks

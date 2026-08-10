@@ -9,24 +9,39 @@ polling (`GET /instagram/status`, `GET /automation`) will observe, and to be exp
 events are defined but currently unconsumed (a common source of "why didn't X update automatically"
 confusion).
 
+> **Correction**: an earlier pass over this table said several of the rows below had "nothing yet"
+> consuming them, reserved for "future analytics." **`analytics-service` now exists and consumes nearly
+> every event in this table** (see [Chapter 9](09-analytics-service.md)) — the rows below are updated
+> accordingly. This does **not** mean the event is now frontend-observable in realtime: analytics-service
+> only feeds its own hourly-aggregated `GET /api/v1/analytics/*` reporting API, never a push channel to
+> the frontend — see [Chapter 9 § Data freshness](09-analytics-service.md#data-freshness).
+
 | Event | Published by | Consumed by | Frontend-observable effect |
 |---|---|---|---|
-| `user.registered` | auth-service, on `register/set-password` and new-Google-account | *nothing yet* | None directly — reserved for a future onboarding-email/analytics consumer |
-| `user.logged_in` | auth-service, every successful login (password or Google) | *nothing yet* | None directly — reserved for future analytics |
-| `auth.security_event` | auth-service, on password/email/phone change, Google link/unlink, mass session revoke, failed login | *nothing yet* | None directly — a best-effort **email** is sent by auth-service itself alongside most of these (not via this event); the event itself has no consumer, see [§00](00-overview.md#36-services-requested-in-the-original-brief-that-do-not-exist-in-this-backend) re: no notification service |
+| `user.registered` | auth-service, on `register/set-password` and new-Google-account | `analytics-service` (raw event storage; feeds platform `new_users`) | None directly-observable by the frontend — moves a platform-only, admin-facing metric on the next hourly aggregation pass |
+| `user.logged_in` | auth-service, every successful login (password or Google) | `analytics-service` (raw event storage; qualifies as DAU/WAU/MAU activity) | None directly — contributes to platform-only DAU/WAU/MAU, not creator-visible |
+| `auth.security_event` | auth-service, on password/email/phone change, Google link/unlink, mass session revoke, failed login | `analytics-service` (raw event storage only — not read by any metric today) | None directly — a best-effort **email** is sent by auth-service itself alongside most of these (not via this event); no notification consumer exists, see [§00](00-overview.md#36-services-requested-in-the-original-brief-that-do-not-exist-in-this-backend) |
 | `capability.changed` | auth-service, whenever email/phone verification or credential state changes | automation-service's `capability_cache_consumer` (writes Redis) | Makes `/automation/*`'s capability gate reflect the change — practically instantly, since the consumer just writes a Redis key |
-| `instagram_status.changed` | instagram-service, on connect/disconnect | automation-service's `capability_cache_consumer` (writes Redis) | Same as above, for the Instagram-connected capability check |
-| `instagram_account.connected` | instagram-service, once OAuth completes | *nothing yet* | None directly — reserved for future use |
-| `comment.received` | webhook-service's `outbox_worker` (not the webhook route itself) | automation-service's `comment_consumer` | Eventually causes an `Automation`'s implicit "last triggered" behavior (not exposed via any field today — see [Data Models](03-data-models-and-types.md#automation), there's no `last_triggered_at` on `AutomationResponse`) |
-| `automation.matched` | automation-service's `comment_consumer`, unless `dry_run=true` | instagram-service's `automation_matched_consumer` | Eventually results in a DM being sent — not observable by the frontend today (no delivery-log endpoint, see [Data Models § MessageDelivery](03-data-models-and-types.md#messagedelivery--internal-only-no-api-exposure)) |
-| `dm.sent` | instagram-service's `DeliveryManager`, after a Meta send attempt (success or permanent failure) | *nothing yet* | None directly — reserved for future use (e.g. a delivery-log/analytics consumer) |
-| `link.clicked` | *nothing publishes this today* | *nothing consumes this* | Fully reserved for a future click-tracking feature; the type exists, nothing produces or reads it |
+| `instagram_status.changed` | instagram-service, on connect/disconnect | automation-service's `capability_cache_consumer` (writes Redis); `analytics-service` (raw event storage only) | Same automation-gate effect as above; also stored for analytics but not read by any metric today |
+| `instagram_account.connected` | instagram-service, once OAuth completes | `analytics-service` (raw event storage; feeds platform `new_instagram_connections`) | None directly — moves a platform-only metric on the next hourly aggregation pass |
+| `comment.received` | webhook-service's `outbox_worker` (not the webhook route itself) | automation-service's `comment_consumer`; `analytics-service` (raw event storage only — not read by any metric today, see [Chapter 9](09-analytics-service.md)) | Eventually causes an `Automation`'s implicit "last triggered" behavior (not exposed via any field today — see [Data Models](03-data-models-and-types.md#automation), there's no `last_triggered_at` on `AutomationResponse`) |
+| `automation.matched` | automation-service's `comment_consumer`, unless `dry_run=true` | instagram-service's `automation_matched_consumer`; `analytics-service` (feeds `automation_executions` — both creator's `GET /engagement`/`/automation`/`/conversions` and platform metrics) | Eventually results in a DM being sent — not observable by the frontend in realtime today (no delivery-log endpoint, see [Data Models § MessageDelivery](03-data-models-and-types.md#messagedelivery--internal-only-no-api-exposure)); the count itself surfaces on the analytics dashboard after the next hourly aggregation pass |
+| `dm.sent` | instagram-service's `DeliveryManager`, after a Meta send attempt (success or permanent failure) | `analytics-service` (feeds `messages_sent` — both creator's `GET /messaging` and platform metrics, only when `success: true`) | None in realtime — the Messages Sent KPI on the analytics dashboard updates on the next hourly aggregation pass, not immediately |
+| `link.clicked` | *nothing publishes this today* | *nothing consumes this* | Fully reserved for a future click-tracking feature; the type exists, nothing produces or reads it. **Not the same thing as analytics-service's `/conversions` endpoint**, which reports a shallower automation-triggered → message-sent funnel with no click-level step. |
 
-**Key takeaway for frontend engineers**: several events exist purely as forward-compatible contracts
-with **zero consumers today**. Do not assume a security email, a notification, or an analytics event
-firing just because the event type is defined in the shared library — check the table above (or the
-worker source) for whether anything actually reacts to it before promising that behavior in product
-copy or support documentation.
+Also consumed by `analytics-service` (not shown as separate rows above; see
+[Chapter 9](09-analytics-service.md) for the full list): `instagram_account.profile_snapshot`
+(feeds `followers_count`/`media_count`), `workflow.published`, `workflow_step.started/completed/failed`,
+`workflow.completed` (feeds `workflow_completions`/`workflow_failures`), `instagram_message.received`,
+`instagram_postback.received`, every `payment.*`/`subscription.*`/`trial.*` event (feeds platform-only
+MRR/ARR/churn metrics — never a creator-visible number).
+
+**Key takeaway for frontend engineers**: `analytics-service` consuming an event only means it becomes
+part of a **daily-aggregated, backend-internal reporting number** — it is still never pushed to the
+frontend directly, and it can still take up to ~1 hour (next aggregation pass) to appear in
+`GET /api/v1/analytics/*`. Do not assume a notification or a realtime UI update firing just because an
+event now has an analytics consumer; check [Chapter 9](09-analytics-service.md) for exactly which metric
+(if any) a given event feeds, and its update frequency.
 
 ## 17. Complete Sequence Diagrams
 

@@ -2,9 +2,10 @@
 
 This section is **recommendation**, not a description of existing frontend code (no frontend exists in
 this repository) — but every recommendation is scoped tightly to what the real API surface documented
-in [§02](02-api-reference.md) actually supports. Three domains exist: **auth**, **instagram**,
-**automation**. Do not create stores/hooks for domains that don't exist yet (creator profile beyond
-`auth.users`, media, chat, billing, notifications, analytics — see
+in [§02](02-api-reference.md) actually supports. Five domains exist: **auth**, **instagram**,
+**automation**, **payment/billing** (see [Chapter 8](08-payment-service.md)), and **analytics** (see
+[Chapter 9](09-analytics-service.md)). Do not create stores/hooks for domains that don't exist yet
+(creator profile beyond `auth.users`, media, chat, notifications — see
 [§00 §3.6](00-overview.md#36-services-requested-in-the-original-brief-that-do-not-exist-in-this-backend)).
 
 ## 1. Recommended folder structure

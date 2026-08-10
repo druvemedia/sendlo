@@ -145,7 +145,11 @@ resources are worth polling at all:
   in-app bell icon data source. If your product needs "you have 3 new notifications," that requires a
   new consumer service; today the event is captured but goes nowhere.
 - **Live chat** — not implemented.
-- **Realtime analytics** — not implemented; no analytics service/endpoint exists at all.
+- **Realtime analytics** — **correction: a creator-facing analytics API now exists**
+  (`GET /api/v1/analytics/*`, see [Chapter 9](09-analytics-service.md)), but it is **hourly-aggregated,
+  not realtime** — there is no push channel and `period=today` reads back empty until tomorrow's first
+  aggregation pass. Don't build a live-updating analytics widget against it; see
+  [Chapter 9 § Data freshness](09-analytics-service.md#data-freshness).
 - **Reconnect strategy** — not applicable; there is no persistent connection to reconnect. If a future
   WebSocket/SSE channel is added, standard exponential-backoff reconnect with a `last_event_id`/cursor
   resume would be the natural design given this backend's existing `event_id`-based idempotency

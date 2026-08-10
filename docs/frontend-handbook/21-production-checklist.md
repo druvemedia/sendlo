@@ -99,7 +99,14 @@ Run through this before every release, not just the first one.
 
 ## Not-implemented features
 - [ ] Every screen/component for a [Chapter 18](18-not-implemented.md) feature (notifications,
-      analytics, media upload, AI, workspace/team, chat, delivery history, admin, outbound webhooks,
-      search — **billing is no longer in this list, it's real, see above**) is either fully hidden
-      behind a feature flag your team controls, or visibly labeled "Coming soon" — **never** silently
-      broken or fabricating fake success
+      media upload, AI, workspace/team, chat, delivery history, admin, outbound webhooks,
+      search — **billing and analytics are no longer in this list, both are real, see above and
+      [§18.3](18-not-implemented.md#183-analytics)**)
+      is either fully hidden behind a feature flag your team controls, or visibly labeled "Coming soon"
+      — **never** silently broken or fabricating fake success
+- [ ] Analytics dashboard is explicitly labeled/designed as **not realtime** (e.g. "Updated hourly") —
+      never implies a live-updating number; see
+      [Data freshness](../frontend-integration/09-analytics-service.md#data-freshness)
+- [ ] No screen calls `/api/v1/platform-analytics/*` directly from the client — that surface is
+      internal/Admin-Panel-only and has no auth of its own, see
+      [Platform analytics](../frontend-integration/09-analytics-service.md#platform-analytics-admin-only)

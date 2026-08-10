@@ -9,14 +9,21 @@ HTTP (synchronous, service-to-service) and RabbitMQ (asynchronous, event-driven)
 
 **Milestone 11 added a fifth service, `payment-service`** (Razorpay-backed
 billing — one-time payments, auto/manual subscriptions, refunds, webhooks),
-plus two of its own background workers. The diagram and event-flow below
-predate that milestone and describe the original four-service comment→DM
-core; they're left as-is rather than redrawn, since that flow is unchanged.
-For `payment-service`'s own architecture (payment/webhook/worker flow
-diagrams, the subscription state machine, DB schema) see
+plus two of its own background workers. **A sixth service, `analytics-service`,
+has since been added** — it consumes domain events from every other service
+over RabbitMQ, rolls them into daily aggregate tables, and exposes a
+creator-facing reporting API plus a separate internal-only platform-analytics
+API for a future Admin Panel; it runs two of its own background workers (an
+event consumer and an hourly aggregation worker), the same "API process never
+does slow background work" pattern every other service here follows. The
+diagram and event-flow below predate both additions and describe the original
+four-service comment→DM core; they're left as-is rather than redrawn, since
+that flow is unchanged. For `payment-service`'s own architecture see
 [`frontend-integration/08-payment-service.md`](frontend-integration/08-payment-service.md#architecture)
-and [`payment-service/RUNBOOK.md`](../payment-service/RUNBOOK.md) for
-operations.
+and [`payment-service/RUNBOOK.md`](../payment-service/RUNBOOK.md); for
+`analytics-service`'s own architecture (ingestion/aggregation pipeline
+diagram, DB schema, data-freshness model) see
+[`frontend-integration/09-analytics-service.md`](frontend-integration/09-analytics-service.md#architecture).
 
 ```
                                    ┌────────────────┐
@@ -55,10 +62,11 @@ operations.
 | `webhook-service`    | Webhook verification (GET challenge), signature verification, publish to MQ    | `webhook`    |
 | `automation-service` | Automation rule CRUD, keyword matching worker, orchestrates sending DMs         | `automation` |
 | `payment-service`    | Razorpay-backed billing: checkout, subscriptions, webhooks, refunds (Milestone 11) | `payment`    |
+| `analytics-service`  | Consumes domain events, aggregates daily creator + platform metrics, client-event ingestion | `analytics`  |
 
-All five services connect to one physical PostgreSQL database (`sendlo`),
+All six services connect to one physical PostgreSQL database (`sendlo`),
 but each is confined to its own Postgres schema (`auth`, `instagram`,
-`automation`, `webhook`, `payment`) — set via `POSTGRES_SCHEMA` and baked into
+`automation`, `webhook`, `payment`, `analytics`) — set via `POSTGRES_SCHEMA` and baked into
 that service's SQLAlchemy model metadata (`sendlo_shared.models.build_base`),
 so generated SQL is always schema-qualified regardless of `search_path`.
 

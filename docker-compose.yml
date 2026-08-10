@@ -200,9 +200,26 @@ services:
     expose:
       - "8000"
 
-  # --- Milestone 10.5: Nginx reverse proxy — the only service exposing
-  # host ports in a production deployment. Everything else in this file is
-  # reachable only inside `sendlo-network` (see infra/nginx/README.md). ---
+  # --- Analytics Platform ---
+  analytics-service:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: analytics-service/Dockerfile
+    container_name: sendlo-analytics-service
+    env_file:
+      - ./analytics-service/.env
+    expose:
+      - "8000"
+
+  # --- Nginx reverse proxy — the only service exposing host ports in a
+  # production deployment. Everything else in this file is reachable only
+  # inside `sendlo-network` (see infra/nginx/README.md). Deliberately does
+  # NOT depend on analytics-service being publicly routable: creator
+  # analytics IS proxied (see infra/nginx/conf.d/sendlo.conf's
+  # /api/v1/analytics location), but /api/v1/platform-analytics has no
+  # location block at all — reachable only inside sendlo-network, by
+  # design (see app/api/v1/platform_analytics.py's module docstring). ---
   nginx:
     image: nginx:1.27-alpine
     container_name: sendlo-nginx
@@ -212,6 +229,7 @@ services:
       - automation-service
       - webhook-service
       - payment-service
+      - analytics-service
     ports:
       - "${NGINX_HTTP_PORT:-80}:80"
       - "${NGINX_HTTPS_PORT:-443}:443"
@@ -417,4 +435,32 @@ services:
     command: ["python", "-m", "app.workers.subscription_worker"]
     env_file:
       - ./payment-service/.env
+    healthcheck: *worker-healthcheck
+
+  # --- Analytics Platform background workers ---
+  # analytics-event-consumer: ingests every subscribed domain event into
+  # analytics.raw_events (see app/services/event_mapper.py's
+  # SUBSCRIBED_EVENT_NAMES for the full list). analytics-aggregation-worker:
+  # rolls raw_events up into the daily aggregate tables the read APIs
+  # actually query — see app/workers/aggregation_worker.py.
+  analytics-event-consumer:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: analytics-service/Dockerfile
+    container_name: sendlo-analytics-event-consumer
+    command: ["python", "-m", "app.workers.event_consumer_worker"]
+    env_file:
+      - ./analytics-service/.env
+    healthcheck: *worker-healthcheck
+
+  analytics-aggregation-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: analytics-service/Dockerfile
+    container_name: sendlo-analytics-aggregation-worker
+    command: ["python", "-m", "app.workers.aggregation_worker"]
+    env_file:
+      - ./analytics-service/.env
     healthcheck: *worker-healthcheck

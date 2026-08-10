@@ -179,5 +179,10 @@ each service's environment.
   toggles (e.g. `REQUIRE_INSTAGRAM_CONNECTION`); your frontend learns their *effect* at runtime through
   the capability-gate error codes (see [Chapter 4](04-authentication-guide.md#capability-gates)), not
   by reading a flag itself.
-- No analytics/tracking SDK key tied to a Sendlo backend service — any analytics you add is a
-  frontend-only concern, unconnected to any backend endpoint.
+- No **third-party** analytics/tracking SDK key (Mixpanel/Amplitude/GA-style) tied to a Sendlo backend
+  service — if you add one of those, it's a frontend-only concern, unconnected to any backend endpoint.
+  This is distinct from Sendlo's own first-party `analytics-service`, which **does** exist and needs no
+  separate SDK key — it's called with the same `Authorization: Bearer <access_token>` and base URL every
+  other service uses (see [Chapter 5](05-api-integration-guide.md#analytics-service) and
+  [the analytics-service reference](../frontend-integration/09-analytics-service.md)); there is no
+  `ANALYTICS_SDK_KEY`-style env var to configure.

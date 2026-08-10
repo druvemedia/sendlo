@@ -30,6 +30,7 @@ flowchart TD
     AutomationList --> AutomationDetail --> AutomationEdit
     Dashboard --> Profile --> Sessions
     Dashboard --> Settings
+    Dashboard --> Analytics["Analytics Dashboard (§6.20)"]
 ```
 
 ## 6.2 Splash
@@ -125,8 +126,8 @@ and `GET /instagram/status` (fresh, `staleTime: 0`) and routes to the **first** 
 - **Calls**: `GET /me` (cached), `GET /instagram/status` (cached), `GET /automation` (list, for a
   summary count/preview).
 - **State**: purely React Query — no dedicated Dashboard store.
-- **Navigation**: entry points to Automation List, Profile, Settings, **Billing** (§6.17 — a real,
-  implemented section; not a placeholder).
+- **Navigation**: entry points to Automation List, Profile, Settings, **Billing** (§6.17) and
+  **Analytics** (§6.20) — both real, implemented sections; neither is a placeholder.
 - **Empty state**: if `GET /automation` returns `[]`, show a "create your first automation" prompt
   instead of an empty list.
 - **Do not gate any Dashboard content on subscription status** — there is no plan/entitlement check
@@ -341,3 +342,52 @@ that perform this same sequence automatically.
   every `/automation/*` screen.
 - **409 handling**: same refetch-and-reapply flow as automation `PATCH` (optimistic-concurrency
   conflict via the `version` column).
+
+## 6.20 Analytics Dashboard (analytics-service — new)
+
+> Full endpoint contract: [Chapter 5](05-api-integration-guide.md#analytics-service) and
+> [`docs/frontend-integration/09-analytics-service.md`](../frontend-integration/09-analytics-service.md).
+> **Read [Data freshness](../frontend-integration/09-analytics-service.md#data-freshness) before laying
+> out this screen** — every number here is at least one hourly aggregation pass old.
+
+- **Calls**: `GET /analytics/overview` (KPI row), `GET /analytics/messaging` (trend + account
+  breakdown), `GET /analytics/engagement`, `GET /analytics/automation`, `GET /analytics/followers`,
+  `GET /analytics/content`, `GET /analytics/conversions` (tabs/sub-sections), `GET
+  /analytics/metric-definitions` (optional — only if building dynamic tooltips/labels).
+- **Content**:
+  - A period selector driving every call below it: `today | yesterday | last_7_days | last_30_days |
+    this_week | last_week | this_month | last_month | custom` (custom needs a date-range picker).
+    Re-fetch every visible tab's endpoint on period change — there is no single "give me everything"
+    endpoint beyond `overview`'s summary row.
+  - **Overview tab**: 6 KPI tiles (messages sent, automation executions, workflow completions/failures,
+    followers, media count) each with a growth badge — render `growth_pct: null` as "New" or "—", never
+    `0%` — plus a derived workflow-completion-rate tile.
+  - **Messaging tab**: a daily trend chart (`trend`, already zero-filled per day — no client-side
+    gap-filling needed) and, when more than one Instagram account is connected, an account selector
+    (`channel_account_id`) plus a per-account breakdown table/legend.
+  - **Engagement / Automation tabs**: trend chart(s) + completion-rate tile. Note `GET /automation`
+    returns bare numbers for `workflow_completions`/`workflow_failures` (not growth blocks) — don't reuse
+    the same KPI-tile component that expects `{value, previous_period, growth_pct}` here without
+    adapting it.
+  - **Followers tab**: hero tile (`current_followers`) + growth trend. If `current_followers` is `null`,
+    show "Connect an Instagram account to see follower analytics" rather than a `0`.
+  - **Content tab**: two summary tiles + account breakdown only — **do not** design this as a
+    per-post/per-automation leaderboard; that data doesn't exist.
+  - **Conversions tab**: a single two-stage funnel visual (triggered → sent) or one rate tile — not a
+    multi-stage funnel implying click-level tracking.
+- **Freshness banner**: a persistent, non-dismissible note (e.g. "Analytics update hourly") somewhere on
+  this screen. If `period` resolves to including today, either hide today's partial bucket from any
+  trend chart or visually mark it "so far / not yet aggregated" rather than showing a plain `0` next to
+  real historical days.
+- **Loading**: skeleton KPI tiles + skeleton chart on first load per tab; each tab fetches and loads
+  independently (don't block the whole screen on the slowest tab).
+- **Empty state**: a workspace with zero activity in range gets a normal `200` with zeroed/`null`
+  fields, never a `404` — design the empty state around "no automations have run in this period yet,"
+  not around catching an error.
+- **Permissions**: protected, **not** capability-gated — reachable regardless of Instagram-connection or
+  onboarding state (a brand-new workspace just sees all-zero data, which is itself informative).
+- **Explicitly out of scope for this screen**: no realtime/live-updating numbers, no DAU/WAU/MAU or
+  revenue widgets (platform-only, not available to this app at all — see
+  [Chapter 9 § DAU/WAU/MAU](../frontend-integration/09-analytics-service.md#dau--wau--mau) and
+  [§ Revenue](../frontend-integration/09-analytics-service.md#revenue)), no top-post/top-automation
+  leaderboard.

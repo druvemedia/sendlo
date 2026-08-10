@@ -78,8 +78,15 @@ with the specific Sendlo behaviors each one must support (not a generic design-s
 ## 17.9 Placeholder components for not-yet-implemented features
 
 Per [Chapter 18](18-not-implemented.md)'s "never remove UI" rule: build a **`ComingSoonCard`** /
-**`DisabledFeatureRow`** primitive now, so product can wire up Billing/Notifications/Analytics/Chat
-placeholders (§18) consistently, without every team inventing its own disabled-state styling later.
+**`DisabledFeatureRow`** primitive now, so product can wire up Notifications/Chat/Media-upload-beyond-
+avatar/AI/Workspace/Admin placeholders (§18) consistently, without every team inventing its own
+disabled-state styling later. **Billing and Analytics are no longer in this list** — both are real,
+implemented services; build their actual screens per
+[Chapter 5](05-api-integration-guide.md#payment-service) /
+[Chapter 6 §6.17](06-screen-flows.md#617-billing--plans-checkout-subscription-payment--invoice-history)
+for billing, and [Chapter 5](05-api-integration-guide.md#analytics-service) /
+[Chapter 6 §6.20](06-screen-flows.md#620-analytics-dashboard-analytics-service--new) for analytics —
+never a `ComingSoonCard` for either.
 ```tsx
 function ComingSoonCard({ title, description }: { title: string; description: string }) {
   return (

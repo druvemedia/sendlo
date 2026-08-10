@@ -181,3 +181,52 @@ useEffect(() => {
   return () => sub.remove();
 }, []);
 ```
+
+## 15.8 Analytics & Event Tracking (Expo)
+
+> Full API contract: [Chapter 5](05-api-integration-guide.md#analytics-service) and
+> [`docs/frontend-integration/09-analytics-service.md`](../frontend-integration/09-analytics-service.md).
+
+Fetching analytics for the dashboard screen is a normal authenticated `GET`, same pattern as every other
+React Query hook in this handbook — no mobile-specific behavior there. What's mobile-specific is
+**sending** client-side product events via `POST /analytics/events`.
+
+Route every call through one shared helper rather than scattering raw `fetch`/`apiClient.post` calls
+across screens — this is what keeps `platform` and the allowlist enforcement in one place:
+
+```ts
+// lib/analytics.ts
+import { apiClient } from "./apiClient"; // your Chapter 8 API layer
+
+type ClientEventName =
+  | "screen_view" | "feature_opened" | "button_clicked"
+  | "onboarding_started" | "onboarding_completed" | "settings_changed"
+  | "checkout_started" | "analytics_page_opened" | "filter_used";
+
+export function trackEvent(eventName: ClientEventName, properties: Record<string, unknown> = {}) {
+  // Fire-and-forget — never await this in a tap handler or block navigation on it.
+  apiClient
+    .post("/analytics/events", {
+      events: [{ event_name: eventName, platform: Platform.OS === "ios" ? "ios" : "android", properties }],
+    })
+    .catch(() => {}); // see below — failures are intentionally swallowed
+}
+```
+
+- **`platform` must be exactly `"ios"` or `"android"`** on mobile — never `"web"`, and there is no
+  fourth value for a future platform (a `Platform.OS === "windows"` build, say) to fall back to today;
+  confirm with backend before shipping any platform your build target isn't one of these two.
+- **Fire-and-forget, always.** This endpoint's data is explicitly non-business-critical (see Chapter 9)
+  — never `await` a `trackEvent` call before navigating, never block a button's primary action on it, and
+  swallow failures silently (a failed analytics call must never surface an error toast to the user).
+- **No offline queue.** This backend has no offline-mutation support anywhere (§15.6) and
+  `POST /analytics/events` is no exception — there is no client-supplied idempotency key for this
+  endpoint at all (unlike payment-service's checkout). If the device is offline when `trackEvent` fires,
+  the event is simply lost; do not build a persistent local queue/retry-on-reconnect for this data, it
+  isn't worth the complexity for a non-critical usage log.
+- **Only the nine allowlisted `event_name` values are accepted** (see Chapter 9) — an unrecognized name
+  fails the whole request with `422`. Keep `ClientEventName` as a union type (as above), not a bare
+  `string`, so a typo'd event name is a compile-time error, not a silent `422` discovered in QA.
+- **Never send a business-critical signal through this helper.** `messages_sent`, automation counts, and
+  revenue are derived exclusively from backend domain events; `trackEvent("button_clicked", { button:
+  "send_dm" })` does not and will never make a DM count appear on the analytics dashboard.

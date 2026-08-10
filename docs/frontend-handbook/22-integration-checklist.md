@@ -77,6 +77,27 @@ markers for anything the generic brief expects but this backend doesn't support 
 - [ ] Confirmed billing screens are **not** capability-gated and do **not** gate any other feature
       (automation creation in particular)
 
+## Analytics (analytics-service — real, implemented, see Chapter 5/6/9 and the [integration reference](../frontend-integration/09-analytics-service.md))
+- [ ] Overview KPI row (`GET /analytics/overview`) with growth badges rendering `growth_pct: null` as
+      "New"/"—", never `0%`
+- [ ] Messaging trend chart + per-account breakdown (`GET /analytics/messaging`), account filter wired to
+      `channel_account_id`
+- [ ] Engagement, Automation, Followers, Content, Conversions tabs each wired to their own endpoint —
+      not fabricated client-side from `overview`
+- [ ] `GET /analytics/metric-definitions` response filtered client-side by `audience !== "admin"` before
+      driving any creator-facing label/tooltip
+- [ ] Dashboard explicitly labeled "Updated hourly" (or similar) — no live-updating claim, no
+      `period=today` shown as a bare `0` without an explanatory empty state
+- [ ] Empty/zero-data states built around a normal `200` response with zeroed fields, not around a `404`
+      (analytics endpoints never 404 for "no data yet")
+- [ ] Client-event tracking (`POST /analytics/events`) wired through a single shared helper (not scattered
+      raw `fetch` calls), sending only the nine allowlisted `event_name` values
+- [ ] Confirmed no screen/service ever calls `/api/v1/platform-analytics/*` directly — that surface is
+      internal/Admin-Panel-only, unauthenticated at the service level, and not reachable through the
+      public Nginx gateway
+- [ ] Confirmed no client-side event is ever relied on to move a KPI number — business metrics come
+      exclusively from backend domain events
+
 ## Capability Gate / Onboarding
 - [ ] Derived onboarding-step selector (§7.4) implemented from `GET /me` + `GET /instagram/status`
 - [ ] All five 403 codes routed to the correct screen
@@ -131,7 +152,6 @@ markers for anything the generic brief expects but this backend doesn't support 
 - [ ] CSP configured appropriately for the chosen web token-storage strategy
 
 ## Explicitly Not Applicable — do not build against a nonexistent backend contract
-- [ ] ~~Analytics dashboard data~~ — see [§18.3](18-not-implemented.md#183-analytics)
 - [ ] ~~Notifications feed~~ — see [§18.4](18-not-implemented.md#184-notifications)
 - [ ] ~~Media/file upload~~ — see [§18.5](18-not-implemented.md#185-media-upload)
 - [ ] ~~AI features~~ — see [§18.6](18-not-implemented.md#186-ai-features)
