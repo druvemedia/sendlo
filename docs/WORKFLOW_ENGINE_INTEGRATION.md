@@ -332,6 +332,13 @@ interface WorkflowAnalyzeResult {
 Debounce calls to this while the creator edits (e.g. 300–500ms after the last change) rather than
 calling on every keystroke.
 
+A `SEND_DM`/`PUBLIC_REPLY` step whose config carries `template_id` is resolved against the creator's
+own `MessageTemplate` library as part of this call (same resolution `POST /{automation_id}/workflow`
+does at publish time), so `errors[]` also surfaces template problems with `field: "template_id"`:
+template not found / not yours, or the template uses a variable outside `supported_variables` (e.g.
+`{{creator_name}}` — valid on a template generally, not inside a workflow step). This is why analyze
+is the right place to validate a template pick before the creator commits to publishing.
+
 ### `POST /automation/test`
 
 | | |
@@ -378,8 +385,25 @@ export interface WorkflowButton {
   url?: string;
   payload?: string;
 }
-export interface SendDmStepConfig { message_template: string; link?: string; buttons?: WorkflowButton[]; }
-export interface PublicReplyStepConfig { message_template: string; }
+// Exactly one of `message_template` / `template_id` should be sent per step:
+//   - Custom message: set `message_template` (as before), omit `template_id`.
+//   - Use existing template: set `template_id` to a `MessageTemplate.id` the
+//     creator owns, omit `message_template` (the backend materializes it).
+// A `template_id` step is resolved server-side at analyze/publish time — the
+// response/GET-workflow shape always includes BOTH keys once resolved:
+// `message_template` becomes the resolved snapshot (safe to show read-only
+// or in a "preview" pane) and `template_id` is preserved so the builder can
+// re-select the right template + mode when a saved workflow is reloaded for
+// editing. `buttons`/`link` are independent of which mode was used — a
+// template has no buttons of its own, so the step's own button editor keeps
+// working exactly the same in both modes.
+export interface SendDmStepConfig {
+  message_template?: string;
+  template_id?: string;
+  link?: string;
+  buttons?: WorkflowButton[];
+}
+export interface PublicReplyStepConfig { message_template?: string; template_id?: string; }
 export interface HideCommentStepConfig {}
 export interface WaitForMessageStepConfig { interaction_types?: InteractionType[]; timeout_hours?: number; }
 export type StepConfig = SendDmStepConfig | PublicReplyStepConfig | HideCommentStepConfig | WaitForMessageStepConfig;
@@ -528,10 +552,29 @@ export const automation = {
 - "+ Add Step" opens a type picker sourced from `useBuilderOptions().step_types` — never hardcode the
   four types.
 - Each step type gets its own config sub-form matching §5's shape exactly:
-  - `SEND_DM` / `PUBLIC_REPLY`: message textarea with the `{{token}}` placeholder helper
-    (`supported_variables` from builder options) + live preview.
+  - `SEND_DM` / `PUBLIC_REPLY`: a **Message** field with two radio options, matching the existing
+    Message Template screen's design system rather than introducing new components:
+    - **Custom message** (default, and what any existing saved workflow with a plain `message_template`
+      loads into): the existing textarea with the `{{token}}` placeholder helper
+      (`supported_variables` from builder options) + live preview. Writes `config.message_template`,
+      omits `config.template_id`.
+    - **Use existing template**: a `[ Select template ▼ ]` populated from `GET /message-templates`
+      (already creator-scoped — no new endpoint needed), showing name + type badge + a content preview
+      per option. Selecting one shows a read-only preview of `content` (reuse the Message Template
+      screen's own preview rendering) and writes `config.template_id`; leave `config.message_template`
+      unset — the backend fills it in when you call analyze/publish. Filter the dropdown by the
+      template's `type` (`DM` for a `SEND_DM` step, `PUBLIC_REPLY` for a `PUBLIC_REPLY` step; `GENERIC`
+      applies to either) — purely a client-side filter, `type` is already on every list item.
+    - When loading an **existing published workflow** into the builder, reconstruct which radio is
+      selected from the step's own config: `template_id` present → "Use existing template" (preselect
+      that template, note it may have been edited/deleted since — see below); otherwise →
+      "Custom message" with `message_template` as the textarea's initial value.
+    - If a selected template has since been deleted or edited, that's surfaced as an `analyze`/`publish`
+      error (`field: "template_id"`), not a client-side concern — show it inline like any other step
+      error and let the creator re-pick or switch to Custom.
   - `SEND_DM` additionally: an optional button list editor (max 3, per §6's rules — validate client-side
-    before calling analyze/publish for instant feedback).
+    before calling analyze/publish for instant feedback), available identically in both Custom and
+    Template mode (a `MessageTemplate` never carries buttons of its own).
   - `HIDE_COMMENT`: no config UI at all — just the step card.
   - `WAIT_FOR_MESSAGE`: interaction-type checkboxes (Message / Button tap) + a timeout-hours number
     input (default 24).
@@ -577,10 +620,15 @@ export const automation = {
   not build a conditional-branching UI implying it works; treat `condition` as reserved/unused.
 - **No retry policy on step failure.** A failed step fails the whole execution immediately — there is no
   automatic retry (explicitly noted as future work in the engine's own source).
-- **No template-library integration.** The separate Message Template library (see
-  `INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md`) still cannot be selected from a `SEND_DM`/`PUBLIC_REPLY`
-  step's `message_template` field — you type/paste text directly into the step config, same as the
-  legacy automation form.
+- **Template-library integration now exists** (see §8's `SendDmStepConfig`/`PublicReplyStepConfig` and
+  §10's builder UX). A `SEND_DM`/`PUBLIC_REPLY` step can carry `template_id` instead of typing
+  `message_template` directly; it's resolved into a materialized `message_template` snapshot at
+  analyze/publish time, scoped to the authenticated creator. The snapshot is what gets frozen into that
+  published `Workflow` version — editing or deleting the source template afterward never changes an
+  already-published version; publishing again (a new version) re-resolves the template's *current*
+  content at that moment. Custom-typed messages (no `template_id`) are completely unaffected.
 - **Instagram-owned template variables** (`creator_name`, `media_caption`, etc.) are not resolvable in
   workflow step messages yet — only `username`/`keyword`/`comment`/`link` work, same restriction as the
-  legacy path.
+  legacy path. A `MessageTemplate` using `{{creator_name}}` can still be created and used elsewhere, but
+  selecting it for a `SEND_DM`/`PUBLIC_REPLY` step is rejected at analyze/publish time
+  (`field: "template_id"`) rather than silently sending the literal `{{creator_name}}` to a fan.

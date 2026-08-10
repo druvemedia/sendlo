@@ -241,3 +241,127 @@ def test_accepts_hide_comment_step_type_with_empty_config(client):
 
     assert response.status_code == 201
     assert response.json()["data"]["steps"][0]["step_type"] == "HIDE_COMMENT"
+
+
+# ----------------------------------------------------------------------
+# Template selection ("use existing template" vs. custom message)
+# ----------------------------------------------------------------------
+
+
+def _create_template(client, headers, content: str = "Hi {{username}}!") -> str:
+    response = client.post(
+        "/api/v1/message-templates",
+        json={"name": "Welcome", "content": content},
+        headers=headers,
+    )
+    return response.json()["data"]["id"]
+
+
+def test_publish_with_template_id_materializes_message_template(client):
+    headers = _auth_header()
+    automation_id = _create_automation(client, headers)
+    template_id = _create_template(client, headers)
+
+    response = client.post(
+        f"/api/v1/automation/{automation_id}/workflow",
+        json={"steps": [{"step_order": 0, "step_type": "SEND_DM", "config": {"template_id": template_id}}]},
+        headers=headers,
+    )
+
+    assert response.status_code == 201
+    step_config = response.json()["data"]["steps"][0]["config"]
+    assert step_config["message_template"] == "Hi {{username}}!"
+    assert step_config["template_id"] == template_id
+
+
+def test_publish_with_template_id_for_public_reply(client):
+    headers = _auth_header()
+    automation_id = _create_automation(client, headers)
+    template_id = _create_template(client, headers, content="Thanks {{username}}!")
+
+    response = client.post(
+        f"/api/v1/automation/{automation_id}/workflow",
+        json={"steps": [{"step_order": 0, "step_type": "PUBLIC_REPLY", "config": {"template_id": template_id}}]},
+        headers=headers,
+    )
+
+    assert response.status_code == 201
+    assert response.json()["data"]["steps"][0]["config"]["message_template"] == "Thanks {{username}}!"
+
+
+def test_publish_rejects_nonexistent_template_id(client):
+    headers = _auth_header()
+    automation_id = _create_automation(client, headers)
+
+    response = client.post(
+        f"/api/v1/automation/{automation_id}/workflow",
+        json={"steps": [{"step_order": 0, "step_type": "SEND_DM", "config": {"template_id": str(uuid.uuid4())}}]},
+        headers=headers,
+    )
+
+    assert response.status_code == 422
+    errors = response.json()["errors"]
+    assert any(e["field"] == "template_id" for e in errors)
+
+
+def test_publish_rejects_other_users_template_id(client):
+    owner_headers = _auth_header()
+    other_headers = _auth_header()
+    automation_id = _create_automation(client, other_headers)
+    template_id = _create_template(client, owner_headers)
+
+    response = client.post(
+        f"/api/v1/automation/{automation_id}/workflow",
+        json={"steps": [{"step_order": 0, "step_type": "SEND_DM", "config": {"template_id": template_id}}]},
+        headers=other_headers,
+    )
+
+    assert response.status_code == 422
+    errors = response.json()["errors"]
+    assert any(e["field"] == "template_id" for e in errors)
+
+
+def test_send_dm_buttons_still_work_alongside_a_template(client):
+    """`MessageTemplate` has no buttons of its own — buttons stay a pure
+    step-level concern, settable regardless of whether the message comes
+    from a template or custom text."""
+    headers = _auth_header()
+    automation_id = _create_automation(client, headers)
+    template_id = _create_template(client, headers)
+    buttons = [{"type": "postback", "title": "Yes please", "payload": "confirm"}]
+
+    response = client.post(
+        f"/api/v1/automation/{automation_id}/workflow",
+        json={
+            "steps": [
+                {
+                    "step_order": 0,
+                    "step_type": "SEND_DM",
+                    "config": {"template_id": template_id, "buttons": buttons},
+                }
+            ]
+        },
+        headers=headers,
+    )
+
+    assert response.status_code == 201
+    config = response.json()["data"]["steps"][0]["config"]
+    assert config["buttons"] == buttons
+    assert config["message_template"] == "Hi {{username}}!"
+
+
+def test_published_workflow_is_unaffected_by_later_template_edits(client):
+    headers = _auth_header()
+    automation_id = _create_automation(client, headers)
+    template_id = _create_template(client, headers, content="original text")
+
+    client.post(
+        f"/api/v1/automation/{automation_id}/workflow",
+        json={"steps": [{"step_order": 0, "step_type": "SEND_DM", "config": {"template_id": template_id}}]},
+        headers=headers,
+    )
+
+    client.patch(f"/api/v1/message-templates/{template_id}", json={"content": "edited text"}, headers=headers)
+
+    get_response = client.get(f"/api/v1/automation/{automation_id}/workflow", headers=headers)
+    assert get_response.json()["data"]["steps"][0]["config"]["message_template"] == "original text"

@@ -18,6 +18,8 @@ from app.models.workflow import Workflow, WorkflowStep
 from app.repositories.automation_repository import AutomationRepository
 from app.repositories.workflow_repository import WorkflowRepository
 from app.services.exceptions import AutomationNotFound, WorkflowNotFound
+from app.services.message_template_service import MessageTemplateService
+from app.services.workflow_template_resolver import resolve_step_templates
 from app.services.workflow_validation import validate_workflow
 from sendlo_shared.event_bus import EventPublisher, WorkflowPublishedEvent, WorkflowStepSnapshot
 from sendlo_shared.exceptions import ValidationException
@@ -63,10 +65,12 @@ class WorkflowService:
         *,
         workflow_repo: WorkflowRepository,
         automation_repo: AutomationRepository,
+        template_service: MessageTemplateService,
         event_publisher: EventPublisher,
     ) -> None:
         self._workflows = workflow_repo
         self._automations = automation_repo
+        self._templates = template_service
         self._events = event_publisher
 
     async def publish_workflow(
@@ -93,6 +97,16 @@ class WorkflowService:
         automation = await self._automations.get_by_id(automation_id)
         if automation is None or automation.user_id != user_id:
             raise AutomationNotFound()
+
+        # Materializes any `config["template_id"]` reference into a
+        # `config["message_template"]` snapshot *before* validation/
+        # persistence, so what gets hashed, published, and replicated to
+        # instagram-service is always the resolved text — the published
+        # version stays immutable even if the source template is later
+        # edited or deleted.
+        template_errors = await resolve_step_templates(steps, user_id=user_id, template_service=self._templates)
+        if template_errors:
+            raise ValidationException("Workflow validation failed", errors=template_errors)
 
         _validate_steps(steps)
 

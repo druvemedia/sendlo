@@ -89,6 +89,12 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(min_length=8, max_length=128)
 
 
+class ProfileUpdateRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    name: str = Field(min_length=1, max_length=255)
+
+
 class ChangeEmailStartRequest(BaseModel):
     new_email: EmailStr
 
@@ -117,6 +123,7 @@ class UserResponse(BaseModel):
     name: str
     email: str
     phone: str | None
+    avatar_url: str | None
     is_active: bool
     email_verified: bool
     phone_verified: bool
@@ -132,6 +139,7 @@ class UserResponse(BaseModel):
             name=user.name,
             email=user.email,
             phone=user.phone,
+            avatar_url=user.avatar_url,
             is_active=user.is_active,
             email_verified=user.email_verified_at is not None,
             phone_verified=user.phone_verified_at is not None,

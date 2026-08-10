@@ -6,6 +6,7 @@ import uuid
 
 import pytest
 
+from app.models.enums import AvatarSource
 from app.repositories.user_repository import UserRepository
 from sendlo_shared.exceptions import ConflictException
 
@@ -162,6 +163,55 @@ async def test_unlink_google_account_clears_google_id(db_session):
     await repo.unlink_google_account(user)
 
     assert user.google_id is None
+
+
+async def test_update_name_sets_new_name(db_session):
+    repo = UserRepository(db_session)
+    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+
+    await repo.update_name(user, new_name="Ada Lovelace")
+
+    assert user.name == "Ada Lovelace"
+
+
+async def test_update_avatar_sets_url_and_source(db_session):
+    repo = UserRepository(db_session)
+    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+
+    await repo.update_avatar(user, url="http://localhost/avatars/x/y.webp", source=AvatarSource.UPLOADED)
+
+    assert user.avatar_url == "http://localhost/avatars/x/y.webp"
+    assert user.avatar_source == AvatarSource.UPLOADED
+
+
+async def test_update_avatar_can_switch_source(db_session):
+    repo = UserRepository(db_session)
+    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+    await repo.update_avatar(user, url="http://localhost/avatars/x/google.webp", source=AvatarSource.GOOGLE)
+
+    await repo.update_avatar(user, url="http://localhost/avatars/x/uploaded.webp", source=AvatarSource.UPLOADED)
+
+    assert user.avatar_url == "http://localhost/avatars/x/uploaded.webp"
+    assert user.avatar_source == AvatarSource.UPLOADED
+
+
+async def test_clear_avatar_resets_both_fields(db_session):
+    repo = UserRepository(db_session)
+    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+    await repo.update_avatar(user, url="http://localhost/avatars/x/y.webp", source=AvatarSource.UPLOADED)
+
+    await repo.clear_avatar(user)
+
+    assert user.avatar_url is None
+    assert user.avatar_source is None
+
+
+async def test_new_user_has_no_avatar_by_default(db_session):
+    repo = UserRepository(db_session)
+    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+
+    assert user.avatar_url is None
+    assert user.avatar_source is None
 
 
 async def test_soft_delete_hides_user_from_default_queries(db_session):

@@ -332,8 +332,11 @@ For completeness, and per this guide's "don't invent APIs" mandate, the followin
 named in typical product briefs for a platform like this **are not implemented anywhere in this
 codebase**. Do not build frontend integrations for them yet:
 
-- Creator profile service beyond `auth.users` (no bio, avatar, social links table)
-- Media/content service (no image/video/post management, no MinIO/S3)
+- Creator profile service beyond `auth.users` (no bio/social-links table — but as of Profile
+  Management, `auth.users` itself now has `avatar_url`/`avatar_source`; see
+  `docs/frontend-handbook/05-api-integration-guide.md`'s `PATCH /auth/me` / `POST /auth/me/avatar`)
+- General-purpose media/content service (no image/video/post management). MinIO now exists, but scoped
+  narrowly to the avatar feature above — not a general upload capability.
 - Messaging/chat inbox (no DM *reading* — only outbound automated DMs are sent; there is no
   conversation/thread model)
 - Permission/Role service (no RBAC, no admin role)

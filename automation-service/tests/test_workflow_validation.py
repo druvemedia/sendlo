@@ -29,7 +29,17 @@ def test_hide_comment_empty_config_is_always_valid():
 
 def test_send_dm_missing_message_template():
     errors = validate_step_configs([_step(0, "SEND_DM", {})])
-    assert errors == [{"step": 0, "field": "message_template", "message": "message_template is required"}]
+    assert errors == [
+        {"step": 0, "field": "message_template", "message": "message_template or template_id is required"}
+    ]
+
+
+def test_send_dm_template_id_alone_satisfies_shape_check():
+    """`template_id` is resolved into `message_template` upstream (see
+    `workflow_template_resolver`) before this runs — this only checks that
+    *a* message source was provided, not which one."""
+    errors = validate_step_configs([_step(0, "SEND_DM", {"template_id": "11111111-1111-1111-1111-111111111111"})])
+    assert errors == []
 
 
 def test_send_dm_too_many_buttons():
@@ -104,7 +114,16 @@ def test_send_dm_unknown_template_variables_are_not_an_error():
 
 def test_public_reply_missing_message_template():
     errors = validate_step_configs([_step(0, "PUBLIC_REPLY", {})])
-    assert errors == [{"step": 0, "field": "message_template", "message": "message_template is required"}]
+    assert errors == [
+        {"step": 0, "field": "message_template", "message": "message_template or template_id is required"}
+    ]
+
+
+def test_public_reply_template_id_alone_satisfies_shape_check():
+    errors = validate_step_configs(
+        [_step(0, "PUBLIC_REPLY", {"template_id": "11111111-1111-1111-1111-111111111111"})]
+    )
+    assert errors == []
 
 
 def test_public_reply_too_long():

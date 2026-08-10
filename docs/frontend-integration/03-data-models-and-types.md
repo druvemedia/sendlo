@@ -37,9 +37,10 @@ today** (no pagination is implemented anywhere in this backend).
 | Field | Type | Nullable | Editable via API | Notes |
 |---|---|---|---|---|
 | `id` | `string` (UUID) | no | no | Stable identity; this is the JWT `sub` claim |
-| `name` | `string` | no | **no** — there is no `PATCH /me` | Set once at registration; display-name editing is **not implemented in backend** |
+| `name` | `string` | no | **yes** — `PATCH /me` | Set at registration, editable afterward (Profile Management) |
 | `email` | `string` | no | indirectly, via `email/change/start`+`verify` | Always present — Google accounts get a verified email from Google; classic OTP accounts require it at registration |
 | `phone` | `string \| null` | **yes** | indirectly, via `phone/change/start`+`verify` | Null for a Google-only account that hasn't added a phone yet |
+| `avatar_url` | `string \| null` | **yes** | yes — `POST`/`DELETE /me/avatar` | Always a Sendlo-hosted MinIO URL, even when sourced from Google — see Profile Management in [§02](02-api-reference.md) |
 | `is_active` | `boolean` | no | no (no self-service deactivation endpoint) | A `false` account cannot log in (`401 Invalid credentials`, same message as any other login failure) |
 | `email_verified` | `boolean` | no | no (derived from `email_verified_at is not null`) | Feeds the capability gate |
 | `phone_verified` | `boolean` | no | no (derived) | Feeds the capability gate; **false is normal** for a Google-only account |
@@ -52,6 +53,7 @@ interface User {
   name: string;
   email: string;
   phone: string | null;
+  avatar_url: string | null;
   is_active: boolean;
   email_verified: boolean;
   phone_verified: boolean;

@@ -47,6 +47,7 @@ def get_workflow_service(db: AsyncSession = Depends(get_db)) -> WorkflowService:
     return WorkflowService(
         workflow_repo=WorkflowRepository(db),
         automation_repo=AutomationRepository(db),
+        template_service=MessageTemplateService(template_repo=MessageTemplateRepository(db)),
         event_publisher=event_publisher,
     )
 

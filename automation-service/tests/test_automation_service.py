@@ -11,12 +11,14 @@ import pytest_asyncio
 from app.core.config import get_settings
 from app.models.enums import MatchType
 from app.repositories.automation_repository import AutomationRepository
+from app.repositories.message_template_repository import MessageTemplateRepository
 from app.repositories.workflow_repository import WorkflowRepository
 from app.services.action_executor import ActionExecutor
 from app.services.automation_service import AutomationService
 from app.services.cooldown_manager import CooldownManager
 from app.services.exceptions import AutomationNotFound, CooldownActive, InvalidRegex, TriggerLimitExceeded
 from app.services.matcher import AutomationMatcher
+from app.services.message_template_service import MessageTemplateService
 from app.services.trigger_counter import TriggerCounter
 from app.services.workflow_service import WorkflowService
 from sendlo_shared.event_bus import CommentReceivedEvent
@@ -478,6 +480,7 @@ async def test_matched_event_carries_workflow_reference_once_published(db_sessio
     workflow_service = WorkflowService(
         workflow_repo=WorkflowRepository(db_session),
         automation_repo=AutomationRepository(db_session),
+        template_service=MessageTemplateService(template_repo=MessageTemplateRepository(db_session)),
         event_publisher=publisher,
     )
     workflow, _ = await workflow_service.publish_workflow(

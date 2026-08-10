@@ -16,7 +16,9 @@ from app.core.config import get_settings
 from app.core.rabbitmq import event_publisher, rabbitmq_client
 from app.db.session import database
 from app.repositories.automation_repository import AutomationRepository
+from app.repositories.message_template_repository import MessageTemplateRepository
 from app.repositories.workflow_repository import WorkflowRepository
+from app.services.message_template_service import MessageTemplateService
 from app.services.workflow_service import WorkflowService
 from sendlo_shared.event_bus import EventConsumer, WorkflowPublishedEvent
 from sendlo_shared.rabbitmq import RabbitMQClient
@@ -52,6 +54,7 @@ async def test_publish_workflow_puts_real_event_on_the_exchange():
         service = WorkflowService(
             workflow_repo=WorkflowRepository(session),
             automation_repo=automation_repo,
+            template_service=MessageTemplateService(template_repo=MessageTemplateRepository(session)),
             event_publisher=event_publisher,
         )
 

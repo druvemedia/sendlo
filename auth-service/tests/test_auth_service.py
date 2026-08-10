@@ -27,11 +27,16 @@ from sendlo_shared.exceptions import (
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.security.jwt import decode_token
 
+from tests.fake_avatar_service import FakeAvatarService
 from tests.fake_google_oauth_client import FakeGoogleOAuthClient
 
 pytestmark = pytest.mark.asyncio
 
-REDIS_URL = "redis://localhost:6379/0"
+# Same source as `test_auth_api.py`'s Redis fixture (`get_settings().redis_url`,
+# from `.env`) rather than a hardcoded "localhost" — this file is normally
+# run inside the auth-service container, where only the Docker-network
+# hostname (`redis`, per `.env`) resolves, not `localhost`.
+REDIS_URL = get_settings().redis_url
 
 
 class FakeEmailSender:
@@ -71,7 +76,12 @@ def _unique_phone() -> str:
 
 
 def _make_service(
-    db_session, redis_client, *, google_client=None, settings: Settings | None = None
+    db_session,
+    redis_client,
+    *,
+    google_client=None,
+    avatar_service=None,
+    settings: Settings | None = None,
 ) -> tuple[AuthService, FakeEmailSender, FakeSmsSender]:
     email_sender = FakeEmailSender()
     sms_sender = FakeSmsSender()
@@ -87,6 +97,7 @@ def _make_service(
         registration_sessions=registration_sessions,
         email_sender=email_sender,
         google_oauth_client=google_client or FakeGoogleOAuthClient(),
+        avatar_service=avatar_service or FakeAvatarService(),
         redis_client=redis_client,
         event_publisher=None,
     )
@@ -550,3 +561,172 @@ async def test_get_current_user_returns_profile(db_session, redis_client):
 
     fetched = await service.get_current_user(user_id=uuid.UUID(payload.sub))
     assert fetched.email == email
+
+
+# ----------------------------------------------------------------------
+# Profile Management (name + avatar)
+# ----------------------------------------------------------------------
+
+
+def _user_id(tokens) -> uuid.UUID:
+    settings = get_settings()
+    payload = decode_token(
+        tokens.access_token, secret_key=settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
+        issuer=settings.jwt_issuer, audience=settings.jwt_audience,
+    )
+    return uuid.UUID(payload.sub)
+
+
+async def test_update_profile_name_trims_and_persists(db_session, redis_client):
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    tokens, _, _ = await _register_full(service, email_sender, sms_sender)
+    user_id = _user_id(tokens)
+
+    updated = await service.update_profile_name(user_id=user_id, name="  Ada Updated  ")
+
+    assert updated.name == "Ada Updated"
+    fetched = await service.get_current_user(user_id=user_id)
+    assert fetched.name == "Ada Updated"
+
+
+async def test_update_profile_name_rejects_empty_after_trim(db_session, redis_client):
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    tokens, _, _ = await _register_full(service, email_sender, sms_sender)
+    user_id = _user_id(tokens)
+
+    with pytest.raises(ValidationException):
+        await service.update_profile_name(user_id=user_id, name="   ")
+
+
+async def test_upload_avatar_sets_source_uploaded(db_session, redis_client):
+    avatar_service = FakeAvatarService()
+    service, email_sender, sms_sender = _make_service(db_session, redis_client, avatar_service=avatar_service)
+    tokens, _, _ = await _register_full(service, email_sender, sms_sender)
+    user_id = _user_id(tokens)
+
+    updated = await service.upload_avatar(user_id=user_id, raw_bytes=b"fake-bytes")
+
+    assert updated.avatar_url is not None
+    assert updated.avatar_source.value == "UPLOADED"
+    assert len(avatar_service.store_calls) == 1
+    assert avatar_service.store_calls[0]["raw_bytes"] == b"fake-bytes"
+
+
+async def test_upload_avatar_deletes_previous_object(db_session, redis_client):
+    avatar_service = FakeAvatarService()
+    service, email_sender, sms_sender = _make_service(db_session, redis_client, avatar_service=avatar_service)
+    tokens, _, _ = await _register_full(service, email_sender, sms_sender)
+    user_id = _user_id(tokens)
+
+    first = await service.upload_avatar(user_id=user_id, raw_bytes=b"first")
+    # `first` and the second call's return value are the same mutated ORM
+    # object (session identity map) — snapshot the URL as a plain string
+    # before it gets overwritten in place.
+    first_url = first.avatar_url
+    await service.upload_avatar(user_id=user_id, raw_bytes=b"second")
+
+    assert avatar_service.delete_calls[-1] == first_url
+
+
+async def test_upload_avatar_propagates_validation_failure(db_session, redis_client):
+    """A bad upload is a real, user-actionable error — unlike the Google
+    sync path, this must raise, not be swallowed."""
+    avatar_service = FakeAvatarService(fail_store=True)
+    service, email_sender, sms_sender = _make_service(db_session, redis_client, avatar_service=avatar_service)
+    tokens, _, _ = await _register_full(service, email_sender, sms_sender)
+    user_id = _user_id(tokens)
+
+    with pytest.raises(RuntimeError):
+        await service.upload_avatar(user_id=user_id, raw_bytes=b"bad")
+
+
+async def test_remove_avatar_clears_url_and_source(db_session, redis_client):
+    avatar_service = FakeAvatarService()
+    service, email_sender, sms_sender = _make_service(db_session, redis_client, avatar_service=avatar_service)
+    tokens, _, _ = await _register_full(service, email_sender, sms_sender)
+    user_id = _user_id(tokens)
+    uploaded = await service.upload_avatar(user_id=user_id, raw_bytes=b"first")
+    uploaded_url = uploaded.avatar_url  # snapshot before remove_avatar mutates the same object in place
+
+    updated = await service.remove_avatar(user_id=user_id)
+
+    assert updated.avatar_url is None
+    assert updated.avatar_source is None
+    assert avatar_service.delete_calls[-1] == uploaded_url
+
+
+# ----------------------------------------------------------------------
+# Google login avatar sync
+# ----------------------------------------------------------------------
+
+
+async def test_google_login_syncs_avatar_for_new_user(db_session, redis_client):
+    avatar_service = FakeAvatarService()
+    profile = GoogleProfile(
+        sub=f"g-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=True,
+        name="Ada", picture="https://lh3.googleusercontent.com/a/photo.jpg",
+    )
+    google_client = FakeGoogleOAuthClient(profile=profile)
+    service, _, _ = _make_service(db_session, redis_client, google_client=google_client, avatar_service=avatar_service)
+
+    tokens = await service.login_with_google(code="auth-code")
+    user_id = _user_id(tokens)
+
+    assert avatar_service.fetch_calls == [profile.picture]
+    fetched = await service.get_current_user(user_id=user_id)
+    assert fetched.avatar_url is not None
+    assert fetched.avatar_source.value == "GOOGLE"
+
+
+async def test_google_login_skips_sync_without_picture_claim(db_session, redis_client):
+    avatar_service = FakeAvatarService()
+    profile = GoogleProfile(
+        sub=f"g-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=True, name="Ada", picture=None
+    )
+    google_client = FakeGoogleOAuthClient(profile=profile)
+    service, _, _ = _make_service(db_session, redis_client, google_client=google_client, avatar_service=avatar_service)
+
+    await service.login_with_google(code="auth-code")
+
+    assert avatar_service.fetch_calls == []
+
+
+async def test_google_login_never_overwrites_an_uploaded_avatar(db_session, redis_client):
+    """The core safety guarantee: a creator's own uploaded picture is a
+    one-way door a later Google login can never silently reopen."""
+    avatar_service = FakeAvatarService()
+    profile = GoogleProfile(
+        sub=f"g-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=True,
+        name="Ada", picture="https://lh3.googleusercontent.com/a/photo.jpg",
+    )
+    google_client = FakeGoogleOAuthClient(profile=profile)
+    service, _, _ = _make_service(db_session, redis_client, google_client=google_client, avatar_service=avatar_service)
+
+    tokens = await service.login_with_google(code="auth-code")
+    user_id = _user_id(tokens)
+    uploaded = await service.upload_avatar(user_id=user_id, raw_bytes=b"my-own-photo")
+    uploaded_url = uploaded.avatar_url  # snapshot before the second login could (but shouldn't) mutate it
+    avatar_service.fetch_calls.clear()
+
+    await service.login_with_google(code="auth-code-again")
+
+    assert avatar_service.fetch_calls == []  # never even attempted
+    fetched = await service.get_current_user(user_id=user_id)
+    assert fetched.avatar_url == uploaded_url
+    assert fetched.avatar_source.value == "UPLOADED"
+
+
+async def test_google_login_avatar_sync_failure_does_not_fail_login(db_session, redis_client):
+    avatar_service = FakeAvatarService(fail_fetch=True)
+    profile = GoogleProfile(
+        sub=f"g-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=True,
+        name="Ada", picture="https://lh3.googleusercontent.com/a/photo.jpg",
+    )
+    google_client = FakeGoogleOAuthClient(profile=profile)
+    service, _, _ = _make_service(db_session, redis_client, google_client=google_client, avatar_service=avatar_service)
+
+    tokens = await service.login_with_google(code="auth-code")  # must not raise
+
+    user_id = _user_id(tokens)
+    fetched = await service.get_current_user(user_id=user_id)
+    assert fetched.avatar_url is None

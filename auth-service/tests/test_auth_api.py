@@ -7,14 +7,17 @@ this environment can't make — same "fake the true external boundary, keep
 everything else real" tiering as every other service's tests.
 """
 
+import io
 import uuid
 
 import pytest
 import redis as sync_redis
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from app.core.config import get_settings
 from app.main import app
+from app.services.avatar_service import AvatarService
 from app.services.email_sender import EmailSender
 from app.services.google_oauth_client import GoogleOAuthClient, GoogleProfile
 from app.services.sms_sender import SmsSender
@@ -344,3 +347,207 @@ def test_login_history_redacts_ip(client, _capture_otp_codes):
     assert len(entries) == 1
     assert "ip_address" not in entries[0]
     assert entries[0]["login_method"] == "EMAIL_PASSWORD"
+
+
+# ----------------------------------------------------------------------
+# Profile Management (name + avatar) — the avatar tests hit the real
+# MinIO container (already proven reachable at auth-service boot), same
+# "real infra, faked only at the true external boundary" tiering as the
+# rest of this file; Google's own network is what's faked, not MinIO.
+# ----------------------------------------------------------------------
+
+
+def _png_bytes(size=(120, 120), color=(10, 20, 30)) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", size, color=color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def test_update_profile_name_via_api(client, _capture_otp_codes):
+    tokens, _, _ = _register_full_via_api(client, _capture_otp_codes)
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    response = client.patch("/api/v1/auth/me", json={"name": "  Renamed Creator  "}, headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()["data"]["name"] == "Renamed Creator"
+
+    me = client.get("/api/v1/auth/me", headers=headers)
+    assert me.json()["data"]["name"] == "Renamed Creator"
+
+
+def test_update_profile_name_requires_authentication(client):
+    response = client.patch("/api/v1/auth/me", json={"name": "Someone"})
+    assert response.status_code == 401
+
+
+def test_update_profile_name_rejects_empty(client, _capture_otp_codes):
+    tokens, _, _ = _register_full_via_api(client, _capture_otp_codes)
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    response = client.patch("/api/v1/auth/me", json={"name": "   "}, headers=headers)
+
+    assert response.status_code == 422
+
+
+def test_upload_avatar_via_api(client, _capture_otp_codes):
+    tokens, _, _ = _register_full_via_api(client, _capture_otp_codes)
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    response = client.post(
+        "/api/v1/auth/me/avatar",
+        headers=headers,
+        files={"file": ("avatar.png", _png_bytes(), "image/png")},
+    )
+
+    assert response.status_code == 200
+    avatar_url = response.json()["data"]["avatar_url"]
+    assert avatar_url is not None
+    assert avatar_url.endswith(".webp")
+
+    me = client.get("/api/v1/auth/me", headers=headers)
+    assert me.json()["data"]["avatar_url"] == avatar_url
+
+
+def test_upload_avatar_requires_authentication(client):
+    response = client.post("/api/v1/auth/me/avatar", files={"file": ("a.png", _png_bytes(), "image/png")})
+    assert response.status_code == 401
+
+
+def test_upload_avatar_rejects_non_image_file(client, _capture_otp_codes):
+    tokens, _, _ = _register_full_via_api(client, _capture_otp_codes)
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    response = client.post(
+        "/api/v1/auth/me/avatar",
+        headers=headers,
+        files={"file": ("not-an-image.txt", b"just some text", "text/plain")},
+    )
+
+    assert response.status_code == 422
+
+
+def test_upload_avatar_replaces_previous_url(client, _capture_otp_codes):
+    tokens, _, _ = _register_full_via_api(client, _capture_otp_codes)
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    first = client.post(
+        "/api/v1/auth/me/avatar", headers=headers, files={"file": ("a.png", _png_bytes(color=(1, 2, 3)), "image/png")}
+    )
+    second = client.post(
+        "/api/v1/auth/me/avatar", headers=headers, files={"file": ("b.png", _png_bytes(color=(4, 5, 6)), "image/png")}
+    )
+
+    assert first.json()["data"]["avatar_url"] != second.json()["data"]["avatar_url"]
+
+
+def test_delete_avatar_via_api(client, _capture_otp_codes):
+    tokens, _, _ = _register_full_via_api(client, _capture_otp_codes)
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+    client.post("/api/v1/auth/me/avatar", headers=headers, files={"file": ("a.png", _png_bytes(), "image/png")})
+
+    response = client.delete("/api/v1/auth/me/avatar", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()["data"]["avatar_url"] is None
+    me = client.get("/api/v1/auth/me", headers=headers)
+    assert me.json()["data"]["avatar_url"] is None
+
+
+def test_delete_avatar_requires_authentication(client):
+    response = client.delete("/api/v1/auth/me/avatar")
+    assert response.status_code == 401
+
+
+def test_google_login_syncs_avatar_via_api(client, monkeypatch):
+    """Google's own network is faked (no real IdP in this environment);
+    MinIO storage/processing is real, so this proves the whole
+    download-validate-store pipeline end to end, not just the DB write.
+    """
+    profile = GoogleProfile(
+        sub=f"g-api-avatar-{uuid.uuid4().hex[:8]}",
+        email=_unique_email(),
+        email_verified=True,
+        name="Ada Creator",
+        picture="https://lh3.googleusercontent.com/a/fake-photo.jpg",
+    )
+
+    async def fake_exchange_code(self, *, code, redirect_uri=None):
+        return profile
+
+    async def fake_fetch_google_picture(self, url):
+        assert url == profile.picture
+        return _png_bytes()
+
+    monkeypatch.setattr(GoogleOAuthClient, "exchange_code", fake_exchange_code)
+    monkeypatch.setattr(AvatarService, "fetch_google_picture", fake_fetch_google_picture)
+
+    response = client.post("/api/v1/auth/google/callback", json={"code": "auth-code"})
+    assert response.status_code == 200
+    tokens = response.json()["data"]
+
+    me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tokens['access_token']}"})
+    body = me.json()["data"]
+    assert body["avatar_url"] is not None
+    assert body["avatar_url"].endswith(".webp")
+
+
+def test_google_login_avatar_failure_does_not_block_login(client, monkeypatch):
+    profile = GoogleProfile(
+        sub=f"g-api-avatarfail-{uuid.uuid4().hex[:8]}",
+        email=_unique_email(),
+        email_verified=True,
+        name="Ada Creator",
+        picture="https://lh3.googleusercontent.com/a/unreachable.jpg",
+    )
+
+    async def fake_exchange_code(self, *, code, redirect_uri=None):
+        return profile
+
+    async def fake_fetch_google_picture(self, url):
+        raise RuntimeError("simulated network failure")
+
+    monkeypatch.setattr(GoogleOAuthClient, "exchange_code", fake_exchange_code)
+    monkeypatch.setattr(AvatarService, "fetch_google_picture", fake_fetch_google_picture)
+
+    response = client.post("/api/v1/auth/google/callback", json={"code": "auth-code"})
+
+    assert response.status_code == 200
+    tokens = response.json()["data"]
+    me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tokens['access_token']}"})
+    assert me.json()["data"]["avatar_url"] is None
+
+
+def test_uploaded_avatar_survives_a_later_google_login_via_email_account(client, _capture_otp_codes, monkeypatch):
+    """A creator who registered by email/password, uploaded their own
+    avatar, then links/logs in with Google (same email) must keep their
+    own picture — Google must never silently overwrite it."""
+    tokens, email, _ = _register_full_via_api(client, _capture_otp_codes)
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+    upload = client.post(
+        "/api/v1/auth/me/avatar", headers=headers, files={"file": ("a.png", _png_bytes(), "image/png")}
+    )
+    uploaded_url = upload.json()["data"]["avatar_url"]
+
+    profile = GoogleProfile(
+        sub=f"g-api-{uuid.uuid4().hex[:8]}", email=email, email_verified=True,
+        name="Ada", picture="https://lh3.googleusercontent.com/a/should-be-ignored.jpg",
+    )
+
+    async def fake_exchange_code(self, *, code, redirect_uri=None):
+        return profile
+
+    fetch_calls = []
+
+    async def fake_fetch_google_picture(self, url):
+        fetch_calls.append(url)
+        return _png_bytes()
+
+    monkeypatch.setattr(GoogleOAuthClient, "exchange_code", fake_exchange_code)
+    monkeypatch.setattr(AvatarService, "fetch_google_picture", fake_fetch_google_picture)
+
+    client.post("/api/v1/auth/google/callback", json={"code": "auth-code"})
+
+    assert fetch_calls == []  # never even attempted — avatar_source was UPLOADED
+    me = client.get("/api/v1/auth/me", headers=headers)
+    assert me.json()["data"]["avatar_url"] == uploaded_url

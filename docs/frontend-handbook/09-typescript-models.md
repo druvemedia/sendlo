@@ -19,6 +19,9 @@ export interface User {
   name: string;
   email: string;
   phone: string | null;
+  avatar_url: string | null;  // NEW (Profile Management) — always a Sendlo-hosted
+                               // MinIO URL (under /avatars/...), never a raw Google
+                               // CDN URL, even when the picture originated from Google.
   is_active: boolean;
   email_verified: boolean;
   phone_verified: boolean;
@@ -26,6 +29,8 @@ export interface User {
   created_at: string;         // ISO 8601
 }
 // NOTE: there is no `has_password`/`has_credential` field here. See §9.7 below.
+
+export interface ProfileUpdateInput { name: string; }
 
 export interface Session {
   id: string;                             // UUID — also the JWT `sid` claim for that device

@@ -91,14 +91,18 @@ What genuinely remains unbuilt/unavailable within billing, so you don't over-bui
 
 ## 18.5 Media Upload
 
-- **Current status**: no multipart/form-data endpoint anywhere, no MinIO/S3 or any object-storage SDK
-  dependency in any service, no media/content table.
-- **Future plan**: most likely a new `media-service` with presigned-URL uploads against an S3-compatible
-  store, an outbox-pattern events table (mirroring `webhook.events`'s existing shape), and a
-  transcoding/thumbnailing worker.
-- **Placeholder behavior**: if your design includes an avatar/profile-image upload control, render it
-  disabled with "Coming soon" — do not wire it to a client-only base64/local-storage fake upload, since
-  users will expect it to persist across sessions/devices and it won't.
+- **Current status**: **profile-picture upload now exists** — `POST /auth/me/avatar` (see
+  [Chapter 5](05-api-integration-guide.md#post-authmeavatar--profile-management)), backed by a real
+  MinIO object store (the first and, as of this writing, only object storage anywhere in this backend).
+  This is narrowly scoped to the user's own avatar — there is still no general-purpose media/content
+  upload endpoint for anything else (post attachments, message media, etc).
+- **Future plan** (for general media upload beyond avatars): most likely a new `media-service` with
+  presigned-URL uploads, an outbox-pattern events table (mirroring `webhook.events`'s existing shape),
+  and a transcoding/thumbnailing worker — the avatar pipeline intentionally didn't build toward this
+  generality, since a single-field-on-`User` upload didn't warrant it.
+- **Placeholder behavior**: no longer applies to avatar upload — wire it to the real endpoint. Any
+  *other* upload control in your design (post media, message attachments, etc.) should still render
+  disabled with "Coming soon."
 
 ## 18.6 AI Features
 

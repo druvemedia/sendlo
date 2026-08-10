@@ -11,10 +11,12 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_current_user_id, get_workflow_test_service
+from app.api.deps import get_current_user_id, get_message_template_service, get_workflow_test_service
 from app.models.enums import MatchType
 from app.schemas.builder import AutomationTestRequest, WorkflowAnalyzeRequest
+from app.services.message_template_service import MessageTemplateService
 from app.services.workflow_linter import lint_steps
+from app.services.workflow_template_resolver import resolve_step_templates
 from app.services.workflow_test_service import WorkflowTestService
 from app.services.workflow_validation import (
     ALLOWED_BUTTON_TYPES,
@@ -50,10 +52,17 @@ async def get_builder_options(user_id: uuid.UUID = Depends(get_current_user_id))
 
 @router.post("/workflow/analyze")
 async def analyze_workflow(
-    payload: WorkflowAnalyzeRequest, user_id: uuid.UUID = Depends(get_current_user_id)
+    payload: WorkflowAnalyzeRequest,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    template_service: MessageTemplateService = Depends(get_message_template_service),
 ) -> dict:
     steps = [step.model_dump() for step in payload.steps]
-    errors = validate_workflow(steps)
+    # Resolved first so a template-based step's `message_template` is
+    # populated before shape/length validation runs — keeps preview
+    # errors identical to what `POST /{automation_id}/workflow` would
+    # raise for the same steps.
+    template_errors = await resolve_step_templates(steps, user_id=user_id, template_service=template_service)
+    errors = template_errors + validate_workflow(steps)
     warnings = lint_steps(steps) if not errors else []  # linting a structurally-broken workflow isn't meaningful
     active_step_count = sum(1 for step in steps if step.get("is_active", True))
 

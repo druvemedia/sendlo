@@ -54,6 +54,24 @@ class Settings(BaseServiceSettings):
     google_client_secret: str = Field(default="", alias="GOOGLE_CLIENT_SECRET")
     google_redirect_uri: str = Field(default="", alias="GOOGLE_REDIRECT_URI")
 
+    # --- Avatar storage (Profile Management) ---
+    # MinIO/S3-compatible object storage — the only place `User.avatar_url`
+    # images are ever hosted, including pictures whose *source* was Google
+    # (see AvatarService: downloaded, validated, re-encoded, never linked
+    # to Google's own CDN URL directly).
+    minio_endpoint: str = Field(default="minio:9000", alias="MINIO_ENDPOINT")
+    minio_access_key: str = Field(default="sendlo", alias="MINIO_ACCESS_KEY")
+    minio_secret_key: str = Field(default="change-me-minio-secret", alias="MINIO_SECRET_KEY")
+    minio_secure: bool = Field(default=False, alias="MINIO_SECURE")
+    minio_avatars_bucket: str = Field(default="avatars", alias="MINIO_AVATARS_BUCKET")
+    # Public base URL a browser can reach the bucket through — the Nginx
+    # `/avatars/` proxy in front of MinIO, so stored URLs stay under
+    # Sendlo's own origin rather than exposing the MinIO container directly.
+    avatar_public_base_url: str = Field(
+        default="http://localhost/avatars", alias="AVATAR_PUBLIC_BASE_URL"
+    )
+    avatar_max_bytes: int = Field(default=5 * 1024 * 1024, alias="AVATAR_MAX_BYTES")
+
 
 @lru_cache
 def get_settings() -> Settings:

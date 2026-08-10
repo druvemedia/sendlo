@@ -170,13 +170,23 @@ and `GET /instagram/status` (fresh, `staleTime: 0`) and routes to the **first** 
 
 ## 6.13 Profile
 
-- **Calls**: `GET /me`.
+- **Calls**: `GET /me`, `PATCH /me` (name), `POST /me/avatar` (upload/replace picture),
+  `DELETE /me/avatar` (remove picture) — see
+  [Chapter 5](05-api-integration-guide.md#patch-authme--profile-management).
 - **Actions from here**: → Change Password, → Change Email, → Change Phone, → Google link/unlink, →
   Sessions, → Login History, → Logout.
-- There is **no edit-name form** — `name` is not editable via any endpoint (see
-  [Chapter 5](05-api-integration-guide.md#get-authme)). If product wants this affordance to exist ahead
-  of a backend change, follow the placeholder strategy in [Chapter 18](18-not-implemented.md) — a
-  visibly-disabled field with a tooltip, never a silently-broken save button.
+- **Avatar display**: show `avatar_url` if set, else an initials/placeholder avatar (never a broken
+  `<img>` for a `null` URL). A creator who signed up with Google gets one automatically; anyone else
+  starts with none until they upload one.
+- **Editing the name**: an inline-editable field (or an "Edit" affordance opening a small form) calling
+  `PATCH /me` — show a saving state and reconcile the cached `User` on success/failure, same pattern as
+  any other authenticated mutation in this app.
+- **Uploading/changing the picture**: tapping the avatar (or a dedicated "Change photo" button) opens
+  the platform's native image picker, then `POST /me/avatar` as `multipart/form-data`. Show upload
+  progress/a spinner (this request can take a moment — server-side decode+re-encode), and a clear error
+  toast if the backend rejects the file (wrong type, too large, or not a genuinely valid image).
+  Provide a "Remove photo" action calling `DELETE /me/avatar`, confirm-gated the same way any other
+  destructive-feeling-but-recoverable action in this app is.
 
 ## 6.14 Settings
 
@@ -320,9 +330,13 @@ that perform this same sequence automatically.
   `{{variables}}` it uses), create/edit form with the same five-token placeholder helper as the
   automation message field (`{{username}}`, `{{comment}}`, `{{keyword}}`, `{{link}}`,
   `{{creator_name}}`).
-- **Important**: this library is **not yet selectable from the automation-create form** — there is no
-  `template_id` field on `Automation`. Build it as its own standalone section (e.g. under Settings or a
-  "Templates" nav item), not as a picker wired into Automation Create.
+- **Important**: this library is still **not selectable from the legacy automation-create form** — there
+  is no `template_id` field on `Automation` itself. Build it as its own standalone section (e.g. under
+  Settings or a "Templates" nav item), not as a picker wired into Automation Create.
+- **Now wired into the Workflow Builder**: a `SEND_DM`/`PUBLIC_REPLY` step in the workflow builder (see
+  `WORKFLOW_ENGINE_INTEGRATION.md` §10) *can* reference a saved template via `config.template_id`,
+  resolved server-side at analyze/publish time — this is a separate mechanism from the legacy
+  `Automation.template_id` gap above, scoped only to the newer workflow-step config.
 - **Permissions**: protected, **not** capability-gated — reachable before Instagram is connected, unlike
   every `/automation/*` screen.
 - **409 handling**: same refetch-and-reapply flow as automation `PATCH` (optimistic-concurrency

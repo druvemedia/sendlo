@@ -136,5 +136,5 @@ markers for anything the generic brief expects but this backend doesn't support 
 - [ ] ~~Search endpoint~~ — see [§18.12](18-not-implemented.md#1812-search)
 - [ ] ~~Server-side pagination / infinite scroll~~ — see [§18.13](18-not-implemented.md#1813-pagination-all-lists)
 - [ ] ~~WebSocket / SSE / push realtime channel~~ — see [§18.14](18-not-implemented.md#1814-realtime-websocket--sse--push)
-- [ ] ~~Editable display name (`PATCH /me`)~~ — no such endpoint exists; see [Chapter 5](05-api-integration-guide.md#get-authme)
+- [x] Editable display name (`PATCH /me`) + avatar upload/remove (`POST`/`DELETE /me/avatar`) — see [Chapter 5](05-api-integration-guide.md#patch-authme--profile-management)
 - [ ] ~~Account merge~~ — no such flow exists; see [Chapter 4 §4.12 of the prior integration reference / this handbook's §on account merge](04-authentication-guide.md)

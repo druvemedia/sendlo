@@ -402,6 +402,7 @@ Auth required. No params.
   name: string;
   email: string;
   phone: string | null;
+  avatar_url: string | null; // NEW (Profile Management) — always Sendlo-hosted, see PATCH/POST below
   is_active: boolean;
   email_verified: boolean;
   phone_verified: boolean;
@@ -409,8 +410,23 @@ Auth required. No params.
   created_at: string;       // ISO 8601
 }
 ```
-This is the **only** profile-read endpoint in the entire backend — there is no `PATCH /auth/me` to
-edit `name` and no avatar/bio field anywhere. Editing a display name is **not implemented in backend.**
+
+#### `PATCH /me` — Profile Management (NEW)
+Auth required. Body: `{ name: string(1-255) }`. Returns the updated `User` (same shape as `GET /me`).
+`422` if the name is empty after trimming.
+
+#### `POST /me/avatar` — Profile Management (NEW)
+Auth required. `multipart/form-data`, field `file` (JPEG/PNG/WEBP, max 5MB). Server-side: decoded,
+validated, downscaled to ≤1024×1024, re-encoded to WEBP, stored in MinIO — original bytes are never
+persisted. Returns the updated `User` with a new `avatar_url`. `422` for anything that isn't a
+genuinely valid image; `429` beyond 10 uploads/hour per IP.
+
+#### `DELETE /me/avatar` — Profile Management (NEW)
+Auth required. No body. Clears `avatar_url`/`avatar_source` and deletes the underlying object. Returns
+the updated `User`.
+
+There is no separate bio/social-links field or endpoint — profile data beyond name/avatar is still not
+implemented in backend.
 
 ---
 

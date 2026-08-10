@@ -14,8 +14,10 @@ from sqlalchemy import text
 from app.core.rabbitmq import rabbitmq_client
 from app.db.session import database
 from app.repositories.automation_repository import AutomationRepository
+from app.repositories.message_template_repository import MessageTemplateRepository
 from app.repositories.workflow_repository import WorkflowRepository
 from app.scripts.cutover_workflows import cutover_workflows
+from app.services.message_template_service import MessageTemplateService
 from app.services.workflow_service import WorkflowService
 from sendlo_shared.validators import normalize_keyword
 from tests.fake_event_publisher import FakeEventPublisher
@@ -54,6 +56,7 @@ async def _create_migrated_automation(*, message_template: str = "hi") -> uuid.U
         workflow_service = WorkflowService(
             workflow_repo=WorkflowRepository(session),
             automation_repo=automation_repo,
+            template_service=MessageTemplateService(template_repo=MessageTemplateRepository(session)),
             event_publisher=FakeEventPublisher(),
         )
         await workflow_service.publish_workflow(

@@ -10,7 +10,9 @@ import uuid
 from app.core.rabbitmq import event_publisher, rabbitmq_client
 from app.db.session import database
 from app.repositories.automation_repository import AutomationRepository
+from app.repositories.message_template_repository import MessageTemplateRepository
 from app.repositories.workflow_repository import WorkflowRepository
+from app.services.message_template_service import MessageTemplateService
 from app.services.workflow_service import WorkflowService
 
 USER_ID = uuid.UUID("96d108b9-f74b-4919-811b-f69a99520f7b")
@@ -23,6 +25,7 @@ async def main() -> None:
         workflow_service = WorkflowService(
             workflow_repo=WorkflowRepository(session),
             automation_repo=AutomationRepository(session),
+            template_service=MessageTemplateService(template_repo=MessageTemplateRepository(session)),
             event_publisher=event_publisher,
         )
         workflow, steps = await workflow_service.publish_workflow(

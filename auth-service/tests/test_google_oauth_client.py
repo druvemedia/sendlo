@@ -90,6 +90,32 @@ async def test_exchange_code_returns_profile_for_valid_token():
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_exchange_code_extracts_picture_claim():
+    _mock_token_endpoint(_sign_id_token(picture="https://lh3.googleusercontent.com/a/photo.jpg"))
+    client = _make_client()
+
+    profile = await client.exchange_code(code="auth-code-123")
+
+    assert profile.picture == "https://lh3.googleusercontent.com/a/photo.jpg"
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_exchange_code_picture_is_none_when_absent():
+    """Not every Google account has a picture set — must not raise or
+    default to some placeholder."""
+    _mock_token_endpoint(_sign_id_token())
+    client = _make_client()
+
+    profile = await client.exchange_code(code="auth-code-123")
+
+    assert profile.picture is None
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_exchange_code_passes_through_unverified_email_claim():
     """Google's own `email_verified: false` must not be upgraded to true —
     some Workspace/G Suite accounts genuinely have this.

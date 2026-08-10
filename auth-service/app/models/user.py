@@ -11,10 +11,11 @@ client input.
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Index, String, func
+from sqlalchemy import DateTime, Enum, Index, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
+from app.models.enums import AvatarSource
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
 
 
@@ -41,6 +42,25 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     phone_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Always a Sendlo-controlled MinIO URL, never a third-party (Google) URL
+    # directly — see `AvatarService`. `avatar_source` records provenance only
+    # (so a later Google login knows whether it's safe to auto-refresh this),
+    # not where the bytes are actually hosted; both values host from MinIO.
+    avatar_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    avatar_source: Mapped[AvatarSource | None] = mapped_column(
+        Enum(
+            AvatarSource,
+            name="avatar_source_enum",
+            # Must match Base.metadata.schema — see the same note on other
+            # native-enum columns in this codebase (e.g. automation-service's
+            # MessageTemplateType).
+            schema=Base.metadata.schema,
+            native_enum=True,
+            values_callable=lambda enum: [e.value for e in enum],
+        ),
+        nullable=True,
+    )
 
     is_active: Mapped[bool] = mapped_column(default=True, server_default="true")
 

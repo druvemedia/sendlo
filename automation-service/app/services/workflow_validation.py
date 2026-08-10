@@ -78,8 +78,13 @@ def _validate_buttons(step_order: int, buttons: list) -> list[dict]:
 
 def _validate_send_dm(step_order: int, config: dict) -> list[dict]:
     errors: list[dict] = []
-    if not config.get("message_template"):
-        errors.append(_error(step_order, "message_template", "message_template is required"))
+    # A `template_id` that hasn't resolved yet (see `workflow_template_
+    # resolver.resolve_step_templates`, which runs before this) still
+    # satisfies "a message source was provided" — its own resolution
+    # failure (not found, unsupported variable) is reported separately so
+    # this doesn't also emit a redundant "message_template is required".
+    if not config.get("message_template") and not config.get("template_id"):
+        errors.append(_error(step_order, "message_template", "message_template or template_id is required"))
 
     buttons = config.get("buttons")
     if buttons:
@@ -91,9 +96,9 @@ def _validate_send_dm(step_order: int, config: dict) -> list[dict]:
 def _validate_public_reply(step_order: int, config: dict) -> list[dict]:
     errors: list[dict] = []
     template = config.get("message_template")
-    if not template:
-        errors.append(_error(step_order, "message_template", "message_template is required"))
-    elif len(template) > MAX_PUBLIC_REPLY_LENGTH:
+    if not template and not config.get("template_id"):
+        errors.append(_error(step_order, "message_template", "message_template or template_id is required"))
+    elif template and len(template) > MAX_PUBLIC_REPLY_LENGTH:
         errors.append(
             _error(step_order, "message_template", f"Must be at most {MAX_PUBLIC_REPLY_LENGTH} characters")
         )

@@ -97,26 +97,27 @@ goes through `AppException`.
 
 ## 8. File Upload
 
-**Not implemented in backend.** There is no multipart/form-data endpoint, no MinIO/S3 client
-dependency, no image/video/thumbnail model, and no chunked/resumable-upload machinery anywhere in
-`auth-service`, `instagram-service`, `automation-service`, or `webhook-service`. Concretely absent,
-confirmed by reading every router and dependency file in the backend:
+**One upload endpoint exists: the profile avatar.** `POST /auth/me/avatar` (`multipart/form-data`,
+field `file`, JPEG/PNG/WEBP, max 5MB) — see [§02](02-api-reference.md#post-meavatar--profile-management-new).
+This is backed by a real MinIO object store (auth-service only), the first and, as of this writing,
+only object storage anywhere in this backend. Beyond this one field on `User`, general-purpose media
+upload is still **not implemented**:
 
-- Image upload — not implemented
+- Image upload (avatar only) — implemented; anything else — not implemented
 - Video upload — not implemented
 - Thumbnail upload — not implemented
 - Chunked/multipart (resumable) upload — not implemented
-- Upload progress/retry/cancel semantics — not implemented (nothing to attach them to)
-- Any per-plan upload size/format limit — not implemented (no plan/quota model exists at all — see
+- Upload progress/retry/cancel semantics — not implemented beyond a plain single-request upload (no
+  resumability to attach richer semantics to)
+- Any per-plan upload size/format limit — not implemented for anything other than the avatar's own
+  fixed 5MB/JPEG-PNG-WEBP limit (no plan/quota model exists at all — see
   [§00 §3.6](00-overview.md#36-services-requested-in-the-original-brief-that-do-not-exist-in-this-backend))
 
-If/when this is built, based on the stack already in place (Postgres + Redis + RabbitMQ + this
-service-boundary pattern), the natural shape would be a new `media-service` (or a `media` schema
-inside an existing service) with a presigned-URL upload pattern against MinIO/S3, an events-table
-outbox entry (`media.uploaded`) mirroring the existing `webhook.events`/`instagram.message_deliveries`
-outbox pattern, and a background worker for any transcoding/thumbnailing — but none of this exists
-today. Do not scaffold frontend upload components against assumed endpoint names; there is nothing to
-call.
+If/when general media upload is built (post attachments, message media, etc.), the natural shape is
+still most likely a new `media-service` with presigned-URL uploads, an outbox-pattern events table
+(mirroring `webhook.events`), and a transcoding/thumbnailing worker — the avatar pipeline deliberately
+didn't build toward that generality, since a single-field upload didn't warrant it. Do not scaffold
+frontend upload components against assumed endpoint names for anything other than the avatar.
 
 ---
 

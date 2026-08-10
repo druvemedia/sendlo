@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.enums import AvatarSource
 from app.models.user import User
 from sendlo_shared.exceptions import ConflictException
 
@@ -97,6 +98,20 @@ class UserRepository:
 
     async def set_password(self, user: User, *, password_hash: str) -> None:
         user.password_hash = password_hash
+        await self._session.flush()
+
+    async def update_name(self, user: User, *, new_name: str) -> None:
+        user.name = new_name
+        await self._session.flush()
+
+    async def update_avatar(self, user: User, *, url: str, source: AvatarSource) -> None:
+        user.avatar_url = url
+        user.avatar_source = source
+        await self._session.flush()
+
+    async def clear_avatar(self, user: User) -> None:
+        user.avatar_url = None
+        user.avatar_source = None
         await self._session.flush()
 
     async def link_google_account(self, user: User, *, google_id: str) -> None:

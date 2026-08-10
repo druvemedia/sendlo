@@ -37,11 +37,17 @@ _VALID_ISSUERS = {"https://accounts.google.com", "accounts.google.com"}
 
 
 class GoogleProfile:
-    def __init__(self, *, sub: str, email: str, email_verified: bool, name: str) -> None:
+    def __init__(
+        self, *, sub: str, email: str, email_verified: bool, name: str, picture: str | None = None
+    ) -> None:
         self.sub = sub
         self.email = email
         self.email_verified = email_verified
         self.name = name
+        # Google's own CDN URL — never persisted or exposed as-is; see
+        # `AvatarService`, which downloads/validates/re-hosts it before it
+        # ever becomes `User.avatar_url`.
+        self.picture = picture
 
 
 class GoogleOAuthClient:
@@ -111,4 +117,8 @@ class GoogleOAuthClient:
             email=payload["email"],
             email_verified=bool(payload.get("email_verified", False)),
             name=payload.get("name", ""),
+            # Present whenever the `profile` scope is granted — the same
+            # scope already required for `name`, so no additional consent
+            # is needed to read it. Absent for some accounts (no photo set).
+            picture=payload.get("picture"),
         )

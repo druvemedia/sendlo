@@ -159,6 +159,51 @@ def test_analyze_empty_steps_is_invalid_with_no_warnings(client):
 
 
 # ----------------------------------------------------------------------
+# POST /automation/workflow/analyze — template selection
+# ----------------------------------------------------------------------
+
+
+def _create_template(client, headers, content: str = "Hi {{username}}!") -> str:
+    response = client.post(
+        "/api/v1/message-templates",
+        json={"name": "Welcome", "content": content},
+        headers=headers,
+    )
+    return response.json()["data"]["id"]
+
+
+def test_analyze_valid_with_template_id(client):
+    headers = _auth_header()
+    template_id = _create_template(client, headers)
+
+    response = client.post(
+        "/api/v1/automation/workflow/analyze",
+        json={"steps": [{"step_order": 0, "step_type": "SEND_DM", "config": {"template_id": template_id}}]},
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["valid"] is True
+    assert data["errors"] == []
+
+
+def test_analyze_reports_nonexistent_template_id(client):
+    headers = _auth_header()
+
+    response = client.post(
+        "/api/v1/automation/workflow/analyze",
+        json={"steps": [{"step_order": 0, "step_type": "SEND_DM", "config": {"template_id": str(uuid.uuid4())}}]},
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["valid"] is False
+    assert any(e["field"] == "template_id" for e in data["errors"])
+
+
+# ----------------------------------------------------------------------
 # POST /automation/test
 # ----------------------------------------------------------------------
 

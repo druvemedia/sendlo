@@ -17,11 +17,13 @@ import jwt as pyjwt
 from user_agents import parse as parse_user_agent
 
 from app.core.config import Settings
+from app.models.enums import AvatarSource
 from app.models.user import User
 from app.repositories.login_attempt_repository import LoginAttemptRepository
 from app.repositories.session_repository import SessionRepository, hash_refresh_token
 from app.repositories.user_repository import UserRepository
 from app.schemas.auth import TokenResponse
+from app.services.avatar_service import AvatarService
 from app.services.email_sender import EmailSender
 from app.services.google_oauth_client import GoogleOAuthClient
 from app.services.otp_service import Channel, OtpService
@@ -49,7 +51,7 @@ from sendlo_shared.security import (
     verify_password,
 )
 from sendlo_shared.security.jwt import TokenType
-from sendlo_shared.validators import normalize_email, normalize_phone, validate_password_strength
+from sendlo_shared.validators import normalize_email, normalize_phone, sanitize_text, validate_password_strength
 
 logger = get_logger("auth-service.auth")
 
@@ -94,6 +96,7 @@ class AuthService:
         registration_sessions: RegistrationSessionStore,
         email_sender: EmailSender,
         google_oauth_client: GoogleOAuthClient,
+        avatar_service: AvatarService,
         redis_client: RedisClient,
         event_publisher: EventPublisher | None = None,
     ) -> None:
@@ -105,6 +108,7 @@ class AuthService:
         self._registrations = registration_sessions
         self._email_sender = email_sender
         self._google = google_oauth_client
+        self._avatars = avatar_service
         self._redis = redis_client
         self._events = event_publisher
 
@@ -381,6 +385,7 @@ class AuthService:
                     UserRegisteredEvent(user_id=str(user.id), email=user.email, phone=user.phone)
                 )
 
+        await self._sync_google_avatar(user, picture_url=profile.picture)
         await self._publish_capability_changed(user)
         new_session = await self._issue_new_session(
             user=user, login_method="GOOGLE", ip_address=ip_address,
@@ -393,6 +398,25 @@ class AuthService:
             )
         )
         return new_session.tokens
+
+    async def _sync_google_avatar(self, user: User, *, picture_url: str | None) -> None:
+        """Best-effort: a broken/unreachable Google picture must never fail
+        the login it's attached to. Skips entirely if the creator has
+        already uploaded their own picture — `avatar_source == UPLOADED`
+        is a one-way door a Google login can never silently reopen.
+        """
+        if user.avatar_source == AvatarSource.UPLOADED or not picture_url:
+            return
+        try:
+            raw_bytes = await self._avatars.fetch_google_picture(picture_url)
+            new_url = await self._avatars.process_and_store(raw_bytes=raw_bytes, user_id=user.id)
+        except Exception:  # noqa: BLE001 - deliberately swallow: see docstring
+            logger.warning("auth.google_avatar_sync_failed", extra={"user_id": str(user.id)})
+            return
+
+        old_url = user.avatar_url
+        await self._users.update_avatar(user, url=new_url, source=AvatarSource.GOOGLE)
+        await self._avatars.delete_previous(old_url=old_url)
 
     async def unlink_google(self, *, user_id: uuid.UUID) -> None:
         user = await self.get_current_user(user_id=user_id)
@@ -632,6 +656,36 @@ class AuthService:
         user = await self._users.get_by_id(user_id)
         if user is None:
             raise UnauthorizedException("Account no longer exists")
+        return user
+
+    # ------------------------------------------------------------------
+    # Profile Management (name + avatar)
+    # ------------------------------------------------------------------
+    async def update_profile_name(self, *, user_id: uuid.UUID, name: str) -> User:
+        user = await self.get_current_user(user_id=user_id)
+        cleaned = sanitize_text(name)
+        if not cleaned:
+            raise ValidationException("Name must not be empty", errors=[{"field": "name", "message": "required"}])
+        await self._users.update_name(user, new_name=cleaned)
+        return user
+
+    async def upload_avatar(self, *, user_id: uuid.UUID, raw_bytes: bytes) -> User:
+        """Unlike `_sync_google_avatar`, a bad upload here is a real,
+        user-actionable error (raised, not swallowed) — the creator is
+        directly waiting on this request's result.
+        """
+        user = await self.get_current_user(user_id=user_id)
+        new_url = await self._avatars.process_and_store(raw_bytes=raw_bytes, user_id=user.id)
+        old_url = user.avatar_url
+        await self._users.update_avatar(user, url=new_url, source=AvatarSource.UPLOADED)
+        await self._avatars.delete_previous(old_url=old_url)
+        return user
+
+    async def remove_avatar(self, *, user_id: uuid.UUID) -> User:
+        user = await self.get_current_user(user_id=user_id)
+        old_url = user.avatar_url
+        await self._users.clear_avatar(user)
+        await self._avatars.delete_previous(old_url=old_url)
         return user
 
     async def _issue_new_session(

@@ -33,7 +33,9 @@ from app.core.rabbitmq import event_publisher
 from app.db.session import database
 from app.models.automation import Automation
 from app.repositories.automation_repository import AutomationRepository
+from app.repositories.message_template_repository import MessageTemplateRepository
 from app.repositories.workflow_repository import WorkflowRepository
+from app.services.message_template_service import MessageTemplateService
 from app.services.workflow_service import WorkflowService
 from sendlo_shared.logging import configure_logging, get_logger
 
@@ -49,7 +51,9 @@ async def cutover_workflows(*, limit: int | None = None) -> dict[str, list[str]]
         workflow_service = WorkflowService(
             workflow_repo=workflow_repo,
             automation_repo=AutomationRepository(session),
-            event_publisher=event_publisher,  # unused by cutover_to_existing_workflow, kept for a consistent constructor
+            # unused by cutover_to_existing_workflow, kept for a consistent constructor
+            template_service=MessageTemplateService(template_repo=MessageTemplateRepository(session)),
+            event_publisher=event_publisher,
         )
 
         stmt = select(Automation).where(

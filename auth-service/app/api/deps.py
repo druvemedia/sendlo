@@ -11,7 +11,7 @@ from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.core.external_clients import email_sender, google_oauth_client, sms_sender
+from app.core.external_clients import avatar_service, email_sender, google_oauth_client, sms_sender
 from app.core.rabbitmq import event_publisher
 from app.core.redis import redis_client
 from app.db.session import get_db
@@ -39,6 +39,7 @@ def get_auth_service(db: AsyncSession = Depends(get_db)) -> AuthService:
         registration_sessions=registration_sessions,
         email_sender=email_sender,
         google_oauth_client=google_oauth_client,
+        avatar_service=avatar_service,
         redis_client=redis_client,
         event_publisher=event_publisher,
     )

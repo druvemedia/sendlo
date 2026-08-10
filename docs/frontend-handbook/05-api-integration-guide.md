@@ -497,10 +497,15 @@ navigate to login.
 ```json
 {
   "id": "b6b2...", "name": "Jane Creator", "email": "jane@example.com", "phone": "+919876543210",
+  "avatar_url": "http://localhost/avatars/b6b2.../3f9a....webp",
   "is_active": true, "email_verified": true, "phone_verified": true, "google_linked": false,
   "created_at": "2026-01-15T09:00:00Z"
 }
 ```
+`avatar_url` is `null` until the user either logs in via Google (with a Google picture set) or uploads
+one themselves. **Always a Sendlo-hosted URL** (served through Nginx's `/avatars/` proxy in front of
+MinIO) — never a raw Google CDN URL, even when the picture originally came from Google (see Profile
+Management below for why).
 
 **Cache strategy**: `staleTime: 5 * 60_000` (5 min) — rarely changes mid-session.
 
@@ -511,10 +516,46 @@ function useMe() {
 }
 ```
 
-There is **no `PATCH /me`** — editing the display `name` is **not implemented in backend**. Do not
-build an "edit profile name" form that calls a nonexistent endpoint; see
-[Chapter 18](18-not-implemented.md) for the placeholder strategy if product wants this UI to exist
-ahead of the backend.
+### `PATCH /auth/me` — Profile Management
+
+| | |
+|---|---|
+| **Purpose** | Update the authenticated user's display name |
+| **Auth** | Required |
+| **Body** | `{ name: string(1-255) }` — extra fields rejected (`422`) |
+
+**Success (200)**: the updated `User` (same shape as `GET /me`). **Errors**: `422` if the name is
+empty after trimming.
+
+**Cache strategy**: on success, `qc.setQueryData(qk.me, data)`.
+
+### `POST /auth/me/avatar` — Profile Management
+
+| | |
+|---|---|
+| **Purpose** | Upload/replace the authenticated user's profile picture |
+| **Auth** | Required |
+| **Body** | `multipart/form-data`, field name `file` — JPEG/PNG/WEBP, **max 5MB** |
+
+The uploaded image is decoded, validated, downscaled to at most 1024×1024, and re-encoded to WEBP
+server-side — **the original file bytes are never stored**. Any file that isn't a genuinely decodable
+JPEG/PNG/WEBP image is rejected with `422`, regardless of its extension or `Content-Type` header.
+
+**Success (200)**: the updated `User`, with a new `avatar_url`. The previous avatar object (whether it
+came from a prior upload or a Google sync) is deleted server-side once the new one is stored.
+
+**Rate limit**: 10 uploads/hour per IP (`429` beyond that) — coarser than most endpoints since this one
+downloads/decodes/re-encodes a file server-side.
+
+**Frontend behavior**: use a real `<input type="file" accept="image/jpeg,image/png,image/webp">` +
+`FormData` — client-side MIME/size hints are UX only, the backend re-validates independently. Show a
+spinner during upload (this can take longer than a typical JSON request) and update the cached `User`
+optimistically-then-reconciled once the response lands.
+
+### `DELETE /auth/me/avatar` — Profile Management
+
+Removes the current avatar (`avatar_url`/`avatar_source` both reset to `null`) and deletes the
+underlying MinIO object. No body. Returns the updated `User`.
 
 ---
 
@@ -962,11 +1003,15 @@ invalidate `qk.automations` and navigate back to the list.
 
 ### Message Templates — new, standalone (not capability-gated)
 
-> A reusable, named message-template library. **Not yet wired to `Automation.message_template`** —
-> there is no `template_id` field on an automation, so creating a template doesn't yet let you
+> A reusable, named message-template library. **Still not wired to the legacy `Automation.message_template`
+> field** — there is no `template_id` field on an automation, so creating a template doesn't let you
 > reference it from the automation-create form. Build this as its own "template library" section, not
 > as a selector inside automation-create. Full detail:
 > [`INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md`](../INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md).
+>
+> **It IS wired into the newer Workflow Builder**, though: a `SEND_DM`/`PUBLIC_REPLY` workflow step can
+> set `config.template_id` to one of these templates instead of typing `config.message_template`
+> directly — see `WORKFLOW_ENGINE_INTEGRATION.md` §8/§10 for the step-config shape and builder UX.
 
 #### `POST /message-templates`
 

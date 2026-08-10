@@ -5,7 +5,7 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, File, Request, UploadFile, status
 
 from app.api.deps import (
     get_auth_service,
@@ -23,6 +23,7 @@ from app.schemas.auth import (
     GoogleCallbackRequest,
     LoginHistoryEntryResponse,
     LoginRequest,
+    ProfileUpdateRequest,
     RefreshRequest,
     RegisterAddIdentifierRequest,
     RegisterResendOtpRequest,
@@ -37,6 +38,7 @@ from app.schemas.auth import (
     VerifyCodeRequest,
 )
 from app.services.auth_service import AuthService
+from sendlo_shared.exceptions import ValidationException
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import success_response
 from sendlo_shared.security import TokenPayload
@@ -54,6 +56,12 @@ login_rate_limit = build_rate_limit_dependency(
 )
 otp_rate_limit = build_rate_limit_dependency(
     redis_client, limit=10, window_seconds=60, scope="auth-otp"
+)
+# Avatar uploads are the one endpoint here that downloads/decodes/re-encodes
+# a file server-side — a coarser cap than the others, cheap insurance
+# against storage-cost/CPU abuse.
+avatar_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=10, window_seconds=3600, scope="auth-avatar"
 )
 
 
@@ -358,3 +366,54 @@ async def me(
     """Return the authenticated user's profile."""
     user = await auth_service.get_current_user(user_id=user_id)
     return success_response(data=UserResponse.from_user(user).model_dump(mode="json"))
+
+
+# ------------------------------------------------------------------
+# Profile Management (name + avatar)
+# ------------------------------------------------------------------
+async def _read_capped(file: UploadFile, *, max_bytes: int) -> bytes:
+    """Streams the upload in chunks so an oversized/lying-about-its-size
+    file is rejected before it's fully buffered in memory — same reasoning
+    as `AvatarService.fetch_google_picture`'s streaming cap.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValidationException("Image exceeds the size limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@router.patch("/me")
+async def update_profile(
+    payload: ProfileUpdateRequest,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    user = await auth_service.update_profile_name(user_id=user_id, name=payload.name)
+    return success_response(message="Profile updated", data=UserResponse.from_user(user).model_dump(mode="json"))
+
+
+@router.post("/me/avatar", dependencies=[Depends(avatar_rate_limit)])
+async def upload_avatar(
+    file: UploadFile = File(...),
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    raw_bytes = await _read_capped(file, max_bytes=settings.avatar_max_bytes)
+    user = await auth_service.upload_avatar(user_id=user_id, raw_bytes=raw_bytes)
+    return success_response(message="Avatar updated", data=UserResponse.from_user(user).model_dump(mode="json"))
+
+
+@router.delete("/me/avatar")
+async def delete_avatar(
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    user = await auth_service.remove_avatar(user_id=user_id)
+    return success_response(message="Avatar removed", data=UserResponse.from_user(user).model_dump(mode="json"))
