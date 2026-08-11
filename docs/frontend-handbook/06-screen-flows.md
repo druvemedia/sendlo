@@ -316,6 +316,11 @@ that perform this same sequence automatically.
   offset pagination or infinite scroll here; every other list in the app is unpaginated.
 - **Content**: a thumbnail grid — `thumbnail_url` (fall back to `media_url` if absent), caption preview,
   like/comment counts, a Reel badge when `media_product_type === "REELS"` (not `media_type`).
+- **`thumbnail_url`/`media_url` are temporary, expiring Meta CDN URLs** (unlike `permalink`) — a backend
+  worker keeps them fresh automatically (~20h cadence), but the response carries no "last refreshed"
+  field. Let your image component's normal HTTP cache handle this screen's session; do **not** persist
+  these URLs into `AsyncStorage`/a local DB/offline cache for reuse across app launches — refetch
+  `GET /accounts/{id}/media` instead.
 - **Loading**: skeleton grid tiles on first load; a spinner on the sync button while
   `useSyncMedia` is pending.
 - **Empty state**: "No posts synced yet — tap Sync to pull your latest posts" before the first sync;

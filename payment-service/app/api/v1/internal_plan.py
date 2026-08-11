@@ -1,0 +1,65 @@
+"""`/api/v1/internal/plans` — admin-scoped plan authoring.
+
+Consumed exclusively by admin-service (Admin Panel Phase 0 audit, Section
+E/Q). Authenticated with `get_admin_service_caller` (the shared
+`ADMIN_SERVICE_CREDENTIAL`), NOT the creator JWT dependency `plan.py`
+uses. Not registered in `infra/nginx/conf.d/sendlo.conf`'s public ingress
+— internal-network-only, same trust boundary as every other
+`/api/v1/internal/*` route.
+
+This is the ONLY plan-authoring surface in the codebase — `app/scripts/
+seed_plans.py` remains how the initial catalog gets seeded, but this is
+now how it's edited or extended afterward. See `AdminPlanService` for the
+AUTO-subscriber repricing caveat.
+"""
+
+import uuid
+
+from fastapi import APIRouter, Depends
+
+from app.api.deps import get_admin_plan_service, get_admin_service_caller
+from app.schemas.internal_admin import InternalPlanCreateRequest, InternalPlanResponse, InternalPlanUpdateRequest
+from app.services.admin_plan_service import AdminPlanService
+from sendlo_shared.responses import success_response
+from sendlo_shared.security import AdminServiceCaller
+
+router = APIRouter()
+
+
+@router.get("/plans")
+async def list_plans(
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminPlanService = Depends(get_admin_plan_service),
+) -> dict:
+    plans = await service.list_plans()
+    data = [InternalPlanResponse.model_validate(plan).model_dump(mode="json") for plan in plans]
+    return success_response(data=data)
+
+
+@router.post("/plans")
+async def create_plan(
+    payload: InternalPlanCreateRequest,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminPlanService = Depends(get_admin_plan_service),
+) -> dict:
+    plan = await service.create_plan(
+        admin_user_id=caller.admin_user_id, action_id=caller.action_id, data=payload.model_dump()
+    )
+    return success_response(
+        data=InternalPlanResponse.model_validate(plan).model_dump(mode="json"), message="Plan created"
+    )
+
+
+@router.patch("/plans/{plan_id}")
+async def update_plan(
+    plan_id: uuid.UUID,
+    payload: InternalPlanUpdateRequest,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminPlanService = Depends(get_admin_plan_service),
+) -> dict:
+    plan = await service.update_plan(
+        admin_user_id=caller.admin_user_id, action_id=caller.action_id, plan_id=plan_id, changes=payload.to_changes()
+    )
+    return success_response(
+        data=InternalPlanResponse.model_validate(plan).model_dump(mode="json"), message="Plan updated"
+    )

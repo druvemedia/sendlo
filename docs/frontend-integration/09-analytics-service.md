@@ -270,20 +270,31 @@ across all creators, etc.) to whoever holds any valid creator session, or to nob
 routes require no token.
 
 ```
-Creator (web/mobile)              Admin (future)
+Creator (web/mobile)              Admin (separate, not-yet-shipped frontend)
         |                               |
         v                               v
-  /api/v1/analytics/*      Admin Panel backend (not built yet)
+  /api/v1/analytics/*         admin-service's GET /api/v1/dashboard/*
         |                               |
         v                               v
-  analytics-service   <—internal-only—  /api/v1/platform-analytics/*
+  analytics-service   <—internal-only—  admin-service (proxies to /platform-analytics/*)
 ```
 
-The Admin Panel does not exist yet anywhere in this repository. When it's built, its backend will call
-these routes over the internal Docker network after doing its **own** admin authentication/authorization
-— analytics-service still won't know what an "admin" is. Documented here to the same depth as creator
-analytics purely so a future Admin Panel integration has an accurate contract to build against; it is
-**not** part of today's web/mobile integration surface.
+> **Update — an `admin-service` now exists in this repository** (in progress, not yet released), and it
+> already consumes this exact surface: `admin-service/app/api/v1/dashboard.py` proxies
+> `GET /api/v1/dashboard/overview|users|revenue|messaging|channels|growth` straight through to the
+> matching `GET /api/v1/platform-analytics/*` route via `AnalyticsServiceClient`, gated by its own
+> `require_permission` RBAC check — exactly the architecture described below. `admin-service` calls
+> analytics-service with **no service credential/token** (confirmed in
+> `admin-service/app/clients/analytics_service_client.py`'s own docstring): it relies entirely on the
+> same "not publicly routed" boundary every other internal caller does, since analytics-service
+> "doesn't know what an admin is," by design.
+>
+> **This still changes nothing about today's web/mobile creator-app integration** — `admin-service` has
+> its own separate base path/port, its own admin login (`admin-service/app/api/v1/auth.py`), and its own
+> RBAC model, entirely disjoint from the creator JWT this chapter's `/api/v1/analytics/*` routes use.
+> There is still no Admin Panel **frontend** anywhere in this repository — `admin-service` is a backend
+> only. Nothing here changes the rule above: **never call `/api/v1/platform-analytics/*` (or
+> `admin-service`'s own routes) from the creator web dashboard or mobile app.**
 
 Routes (all take the same shared query params as creator analytics, minus `channel_account_id`):
 `GET /overview`, `GET /users`, `GET /revenue`, `GET /messaging`, `GET /channels`, `GET /growth`,

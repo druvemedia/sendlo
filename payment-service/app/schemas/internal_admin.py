@@ -1,0 +1,121 @@
+"""Response/request shapes for `/api/v1/internal/*` — the admin-scoped
+routes consumed only by admin-service. Separate from the creator-facing
+schemas in `plan.py`/`subscription.py`/`payment.py`: those are scoped to
+"my own data" (no `user_id` field needed, since the caller's JWT already
+identifies them) and `PlanResponse` omits `active`/`provider_plan_id`
+(operational fields a creator never needs to see). Admin views need both.
+"""
+
+from datetime import datetime
+from uuid import UUID
+
+from pydantic import BaseModel, Field
+
+
+class InternalPlanResponse(BaseModel):
+    id: UUID
+    slug: str
+    name: str
+    description: str | None
+    amount: int
+    currency: str
+    billing_interval: str
+    trial_days: int
+    active: bool
+    provider_plan_id: str | None
+    limits: dict
+    features: dict
+    allow_auto_subscription: bool
+    allow_manual_payment: bool
+    customizable: bool
+    display: dict
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class InternalPlanCreateRequest(BaseModel):
+    # `extra="forbid"`: Pydantic's default is to silently drop unrecognized
+    # fields, which would make a typo'd or genuinely-unknown field a silent
+    # no-op instead of a clear 422 — the wrong failure mode for an
+    # admin-facing mutation endpoint.
+    model_config = {"extra": "forbid"}
+
+    slug: str
+    name: str
+    description: str | None = None
+    amount: int = Field(ge=0)
+    currency: str = "INR"
+    billing_interval: str
+    trial_days: int = Field(default=0, ge=0)
+    active: bool = True
+    allow_auto_subscription: bool = True
+    allow_manual_payment: bool = True
+    customizable: bool = False
+    limits: dict = Field(default_factory=dict)
+    features: dict = Field(default_factory=dict)
+    display: dict = Field(default_factory=dict)
+
+
+class InternalPlanUpdateRequest(BaseModel):
+    # See `InternalPlanCreateRequest`'s `model_config` comment — same
+    # reasoning applies here, and matters more: `billing_interval`/`slug`
+    # are deliberately NOT fields on this model (structural identity, see
+    # the module docstring), so without `extra="forbid"` an admin trying to
+    # edit either would get a silent no-op 200 instead of a clear 422.
+    model_config = {"extra": "forbid"}
+
+    name: str | None = None
+    description: str | None = None
+    amount: int | None = Field(default=None, ge=0)
+    currency: str | None = None
+    trial_days: int | None = Field(default=None, ge=0)
+    active: bool | None = None
+    allow_auto_subscription: bool | None = None
+    allow_manual_payment: bool | None = None
+    customizable: bool | None = None
+    limits: dict | None = None
+    features: dict | None = None
+    display: dict | None = None
+
+    def to_changes(self) -> dict:
+        return self.model_dump(exclude_none=True)
+
+
+class InternalSubscriptionResponse(BaseModel):
+    id: UUID
+    user_id: UUID
+    plan_id: UUID
+    status: str
+    renewal_mode: str
+    trial_end: datetime | None
+    current_period_start: datetime | None
+    current_period_end: datetime | None
+    cancel_at_period_end: bool
+    cancelled_at: datetime | None
+    grace_until: datetime | None
+    pending_plan_id: UUID | None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class InternalPaymentResponse(BaseModel):
+    id: UUID
+    user_id: UUID
+    plan_id: UUID
+    subscription_id: UUID | None
+    provider_order_id: str | None
+    provider_payment_id: str | None
+    amount: int
+    currency: str
+    status: str
+    method: str | None
+    error_code: str | None
+    error_description: str | None
+    captured_at: datetime | None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}

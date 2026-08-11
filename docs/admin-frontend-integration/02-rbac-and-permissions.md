@@ -1,0 +1,94 @@
+# 2. RBAC & Permissions
+
+## 2.1 The model
+
+Six fixed roles, nine fixed permission codes, seeded once by `admin-service`'s init Alembic migration —
+**not editable via any API**. An admin can hold multiple roles; their effective permission set is the union
+of every role's permissions, with one special case (`SUPER_ADMIN` — see §2.3). There is no "create a role"
+or "edit what a role can do" endpoint anywhere. Build the role-assignment UI as a fixed multi-select against
+these six names, not a dynamic permission editor.
+
+### Roles → permissions (as seeded)
+
+| Role | Permissions |
+|---|---|
+| `SUPER_ADMIN` | All 9 (see §2.3 — implicit, not row-based) |
+| `ADMIN` | `dashboard.read`, `users.read`, `plans.read`, `plans.write`, `subscriptions.read`, `payments.read`, `audit_logs.read` |
+| `SUPPORT` | `dashboard.read`, `users.read`, `subscriptions.read` |
+| `ANALYST` | `dashboard.read`, `users.read` |
+| `FINANCE` | `dashboard.read`, `plans.read`, `subscriptions.read`, `payments.read` |
+| `OPERATIONS` | `dashboard.read`, `users.read`, `subscriptions.read` |
+
+Notice **`ADMIN` does not include `admins.manage` or `roles.manage`** — creating/disabling admin accounts
+and assigning roles is deliberately restricted to `SUPER_ADMIN` only, in the seed data as shipped. Don't
+assume "Admin" role name implies admin-management rights.
+
+### Permission codes → what they gate
+
+| Code | Gates |
+|---|---|
+| `dashboard.read` | All six `GET /dashboard/*` routes |
+| `users.read` | `GET /users`, `GET /users/{id}` |
+| `plans.read` | `GET /plans` |
+| `plans.write` | `POST /plans`, `PATCH /plans/{id}` |
+| `subscriptions.read` | `GET /subscriptions` |
+| `payments.read` | `GET /payments` |
+| `audit_logs.read` | `GET /audit-logs` |
+| `admins.manage` | `GET /admins`, `POST /admins`, `PATCH /admins/{id}/active` |
+| `roles.manage` | `GET /roles`, `POST /admins/{id}/roles`, `DELETE /admins/{id}/roles/{name}` |
+
+Fetch the live catalog from `GET /api/v1/admin/roles` (requires `roles.manage`) rather than hardcoding this
+table in the frontend — it returns both the role list and the permission list with their descriptions, and
+is the correct source for populating a role-assignment multi-select.
+
+## 2.2 Gating routes and UI
+
+`GET /me`'s `permissions` array (Chapter 1.4) is the one source of truth for "what can the current admin
+do." Two layers to build:
+
+1. **Route guards**: redirect away from (or 403-render) any page whose required permission isn't in the
+   current admin's `permissions` array. Don't rely on the backend 403 alone reaching the user gracefully —
+   check before navigating, then still handle a 403 defensively (permissions could theoretically change
+   mid-session via another admin revoking a role — there's no push mechanism, so a stale client-side check
+   is possible; always let the backend's 403 be the final authority).
+2. **UI element gating**: hide/disable actions the current admin can't perform (e.g. don't render the
+   "Edit Plan" button without `plans.write`) rather than showing it disabled with no explanation, to avoid
+   admins wondering why a button doesn't work.
+
+Every list/detail route in Chapter 3 states its required permission — build one small
+`hasPermission(code)` helper reading from the `/me` response, and use it for both layers above.
+
+## 2.3 `SUPER_ADMIN` is computed, not stored — don't hardcode "all 9 codes" anywhere
+
+`RbacService.get_effective_permissions` special-cases the role name `SUPER_ADMIN`: if an admin holds it,
+they get **every permission code that currently exists in the `permissions` table**, computed fresh on
+every `/me` call — not by checking `role_permissions` rows for that role. If a 10th permission code is ever
+added on the backend, every `SUPER_ADMIN`'s effective set grows automatically on their next `/me` call,
+with no code change needed on either side. Consequence for the frontend: **never hardcode "SUPER_ADMIN has
+these 9 permissions"** — always trust the live `permissions` array from `/me`, even for a known
+`SUPER_ADMIN` account. Same applies if you ever cache `/me`'s result client-side — invalidate it after any
+role-assignment action against any admin (including possibly the currently-logged-in one, if a
+`SUPER_ADMIN` revokes their own role, which the backend does not prevent).
+
+## 2.4 The create-admin-then-assign-role flow is two calls, not one
+
+`POST /admins` creates an admin account with **zero roles**. A freshly created admin can log in
+immediately (`is_active` defaults to `true`) but every permission-gated route will `403` for them until a
+`roles.manage` holder calls `POST /admins/{id}/roles` separately. Design the "Create Admin" screen as a
+single wizard/form that captures email + name + password **and** at least one role, then fires both calls
+in sequence (create, then assign) before considering the flow complete — don't let a UI "Create" button
+leave an admin in the zero-permission limbo state without at least a clear next-step prompt ("this admin
+has no roles yet — assign one now").
+
+Two separate mutation endpoints exist for a reason (different permission codes — see §2.1's `admins.manage`
+vs. `roles.manage` split) — a `SUPER_ADMIN` doing this from the UI holds both, but the two-call sequence
+should still be explicit in your API layer (`createAdmin()` then `assignRole()`), not merged into one
+client-side function that hides the two real network calls.
+
+## 2.5 Revoking your own last role / deactivating your own account is not prevented server-side
+
+Nothing in `AdminManagementService` stops a `SUPER_ADMIN` from revoking their own `SUPER_ADMIN` role, or
+deactivating their own account, via the same routes used for any other admin. If your UI allows selecting
+"self" as the target of a role/active-status change, consider a client-side confirmation guard ("you are
+about to remove your own access") — the backend will not stop this and there's no recovery path once the
+last `SUPER_ADMIN` is gone except direct database access.

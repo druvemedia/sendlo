@@ -1,0 +1,281 @@
+# 3. API Reference
+
+All paths below are relative to `/api/v1/admin` (see Chapter 1.2 for base URLs). Every response is wrapped
+in the standard envelope — see Chapter 5.1 before reading the "data" shapes below, which show only the
+`data` field's contents unless noted. Auth routes are covered in full in Chapter 1.4 and not repeated here.
+
+Legend: 🔒 = requires a valid admin access token. Permission codes are exact strings from Chapter 2.
+
+## 3.1 Dashboard — `/dashboard/*`
+
+🔒 + `dashboard.read` on all six routes. Thin passthrough to `analytics-service`'s
+`/platform-analytics/*` — admin-service adds RBAC only, never recomputes anything, so any discrepancy
+between what's documented here and what the backend returns is analytics-service's own responsibility
+(check `analytics-service/app/services/platform_analytics_service.py` if a number looks wrong).
+
+**Shared query params on every route below:**
+
+| Param | Type | Default | Notes |
+|---|---|---|---|
+| `period` | string | `last_7_days` | One of: `today`, `yesterday`, `last_7_days`, `last_30_days`, `this_week`, `last_week`, `this_month`, `last_month`, `custom`. Anything else → `422`. |
+| `date_from` | string (`YYYY-MM-DD`) | — | **Required** when `period=custom`; ignored otherwise. Omitting it with `period=custom` → `422`. |
+| `date_to` | string (`YYYY-MM-DD`) | — | Same as `date_from`. |
+
+Every "metric block" below (`{value, previous_period, growth_pct}`) compares the requested period against
+the immediately-preceding period of equal length — e.g. `last_7_days` compares against the 7 days before
+that. `growth_pct` is `null` if the previous period's value was `0`/`null` (can't compute a percentage
+change from nothing).
+
+### `GET /dashboard/overview`
+```jsonc
+{
+  "dau": 142, "wau": 512, "mau": 1830,
+  "new_users": { "value": 37, "previous_period": 29, "growth_pct": 27.59 },
+  "mrr": { "value": 184500.0, "previous_period": 171200.0, "growth_pct": 7.77 },
+  "arr": { "value": 2214000.0, "previous_period": 2054400.0, "growth_pct": 7.77 },
+  "messages_sent": { "value": 48210, "previous_period": 44900, "growth_pct": 7.37 }
+}
+```
+
+### `GET /dashboard/users`
+```jsonc
+{
+  "dau": 142, "wau": 512, "mau": 1830, "mau_growth_pct": 5.2,
+  "new_users": { "value": 37, "previous_period": 29, "growth_pct": 27.59 }
+}
+```
+`dau`/`wau`/`mau` are counts of distinct active workspaces over the trailing 1/7/30 days **ending on**
+`date_range.date_to` — not a sum over the requested period, so a `period=last_30_days` request still
+returns a 1-day `dau` and a 7-day `wau` anchored to the period's end date, alongside the 30-day `mau`. Label
+these three distinctly in the UI (they're point-in-time-anchored, not period-summed like `new_users`).
+
+### `GET /dashboard/revenue`
+```jsonc
+{
+  "mrr": { "value": 184500.0, "previous_period": 171200.0, "growth_pct": 7.77 },
+  "arr": { "value": 2214000.0, "previous_period": 2054400.0, "growth_pct": 7.77 },
+  "arpu": { "value": 100.8, "previous_period": 98.2, "growth_pct": 2.65 },
+  "paid_subscribers": { "value": 1830, "previous_period": 1744, "growth_pct": 4.93 },
+  "new_mrr": { "value": 12400.0, "previous_period": 9800.0, "growth_pct": 26.53 },
+  "churned_mrr": { "value": 3100.0, "previous_period": 4200.0, "growth_pct": -26.19 },
+  "net_new_mrr": { "value": 9300.0, "previous_period": 5600.0, "growth_pct": 66.07 },
+  "payment_success_rate_pct": 94.2
+}
+```
+`mrr`/`arr`/`arpu`/`paid_subscribers` are **gauge** metrics (latest value as of the period's end date,
+never summed) — `new_mrr`/`churned_mrr`/`net_new_mrr` are **flow** metrics (summed across the period). Don't
+render them with the same chart type by default; a gauge's daily series would be misleading as a bar chart
+the way a flow metric's is appropriate for. `payment_success_rate_pct` is `null` if there were zero payment
+attempts in the period.
+
+### `GET /dashboard/messaging`
+```jsonc
+{
+  "messages_sent": { "value": 48210, "previous_period": 44900, "growth_pct": 7.37 },
+  "automation_executions": { "value": 12040, "previous_period": 11200, "growth_pct": 7.5 },
+  "workflow_completion_rate_pct": 91.4,
+  "trend_messages_sent": [
+    { "date": "2026-08-05", "value": 6890.0 },
+    { "date": "2026-08-06", "value": 7120.0 }
+  ]
+}
+```
+`trend_messages_sent` covers every day in the requested range inclusive, zero-filled for days with no
+activity — safe to feed directly into a line/bar chart without gap-filling client-side.
+
+### `GET /dashboard/channels`
+```jsonc
+{ "channels": [ { "channel": "instagram", "messages_sent": 48210.0, "automation_executions": 12040.0 } ] }
+```
+Currently always a single `"instagram"` entry (or `"unknown"` for unattributed rows) — the shape is
+deliberately channel-agnostic on the backend so a future WhatsApp/Facebook channel appears with zero schema
+change. Render as a generic per-channel table/breakdown, not a hardcoded "Instagram stats" card.
+
+### `GET /dashboard/growth`
+```jsonc
+{
+  "new_users": { "value": 37, "previous_period": 29, "growth_pct": 27.59 },
+  "mau_growth_pct": 5.2,
+  "mrr": { "value": 184500.0, "previous_period": 171200.0, "growth_pct": 7.77 },
+  "net_new_mrr": { "value": 9300.0, "previous_period": 5600.0, "growth_pct": 66.07 },
+  "messages_sent": { "value": 48210, "previous_period": 44900, "growth_pct": 7.37 }
+}
+```
+A consolidated cross-cutting subset of the above four routes, meant for one "Growth" tab — it does not
+carry any field not already available from `overview`/`users`/`revenue`/`messaging`.
+
+## 3.2 Users — `/users/*`
+
+🔒 + `users.read`. Read-only. See Chapter 4.2 for the full `UserResponse` shape.
+
+### `GET /users`
+Query: `page` (int, default `1`), `page_size` (int, default `25`, max `100`), `search` (string, optional —
+free-text, forwarded as-is to auth-service; matches on whatever `UserRepository.list_page`'s search
+implementation covers, likely name/email/phone — treat as an opaque search box, not a field-specific
+filter).
+
+Response `data`: `UserResponse[]`. `metadata`: `{page, page_size, total}`.
+
+### `GET /users/{user_id}`
+`user_id` is a UUID. Response `data`: a single `UserResponse`, **including soft-deleted users**
+(`include_deleted=True` on the backend lookup) — a user who deleted their own account will still resolve
+here with whatever their `is_active` value was; there is no separate "deleted" flag exposed in
+`UserResponse` itself (see Chapter 4.2), so don't assume every returned user is currently a live account.
+`404 NOT_FOUND` if the UUID doesn't exist at all.
+
+## 3.3 Plans — `/plans/*`
+
+The one resource with a write surface in this MVP.
+
+### `GET /plans`
+🔒 + `plans.read`. **Not paginated** — returns the full catalog every time, no `page`/`page_size` params,
+`metadata` is always `null` on this route specifically (unlike every other list route). Response `data`:
+`InternalPlanResponse[]` (Chapter 4.3), includes inactive plans (`active: false`) — filter client-side if
+you only want to show live plans somewhere.
+
+### `POST /plans`
+🔒 + `plans.write`. Creates a new plan. `extra="forbid"` on the request body — an unrecognized field is a
+`422`, not a silent drop.
+
+```jsonc
+// Request — required: slug, name, amount, billing_interval. Everything else has a default.
+{
+  "slug": "pro-monthly", "name": "Pro", "description": "For growing creators",
+  "amount": 99900, "currency": "INR", "billing_interval": "monthly",
+  "trial_days": 7, "active": true,
+  "allow_auto_subscription": true, "allow_manual_payment": true, "customizable": false,
+  "limits": { "automations": 50 }, "features": { "priority_support": true }, "display": { "badge": "Popular" }
+}
+```
+`amount` is an integer in the smallest currency unit (paise for INR — `99900` = ₹999.00), matching
+Razorpay's convention; don't treat it as a float/rupee value anywhere in the UI. `billing_interval` must be
+one of `MONTHLY`, `YEARLY`, `ONE_TIME` (`payment-service/app/models/enums.py::BillingInterval`) — anything
+else is a `422`. `409 CONFLICT` if `slug` already exists. Response `data`: the created
+`InternalPlanResponse`.
+
+### `PATCH /plans/{plan_id}`
+🔒 + `plans.write`. `plan_id` is a UUID. **Deliberately excludes `slug` and `billing_interval`** — sending
+either is a `422` (`extra="forbid"`), not a silent no-op, because both are structural identity fields only
+settable at creation time.
+
+```jsonc
+// Request — every field optional, send only what changed
+{ "amount": 129900, "features": { "priority_support": true, "custom_branding": true } }
+```
+
+**Read this before building the pricing-edit form**: changing `amount`/`currency` does **not**
+retroactively reprice any existing auto-renewing (`AUTO`) subscriber — Razorpay has no live-reprice
+operation, and renewal charges always come from whatever Razorpay's webhook reports, never from the current
+`Plan.amount`. The backend transparently clears the plan's cached Razorpay-side `provider_plan_id` when
+either field changes, so the *next* AUTO checkout mints a fresh Razorpay Plan at the new price — but anyone
+already subscribed keeps renewing at their original price indefinitely. **Show this as an explicit warning
+in the pricing-edit UI** ("this only affects new subscribers — existing subscribers keep their current
+price") rather than letting an admin assume a price change is retroactive. `404 NOT_FOUND` for an unknown
+`plan_id`. Response `data`: the updated `InternalPlanResponse`.
+
+## 3.4 Subscriptions — `/subscriptions`
+
+🔒 + `subscriptions.read`. Read-only, all users, no cancel/refund route exists.
+
+### `GET /subscriptions`
+Query: `page`, `page_size` (same defaults as Users), `status` (optional — must be one of `PENDING`,
+`TRIAL`, `ACTIVE`, `PAST_DUE`, `CANCELLED`, `EXPIRED` (`payment-service/app/models/enums.py::SubscriptionStatus`)
+or `422 VALIDATION_ERROR`. Note `renewal_mode` in the response (`AUTO`/`MANUAL`) is a **separate** field
+from `status` — a subscription is `AUTO`/`MANUAL` *and* `ACTIVE`/`TRIAL`/etc. at the same time; don't
+conflate the two into one filter/badge).
+
+Response `data`: `InternalSubscriptionResponse[]` (Chapter 4.4). `metadata`: `{page, page_size, total}`.
+
+## 3.5 Payments — `/payments`
+
+🔒 + `payments.read`. Read-only, all users, no refund-issuing route exists.
+
+### `GET /payments`
+Query: `page`, `page_size`, `status` (optional — one of `CREATED`, `AUTHORIZED`, `CAPTURED`, `FAILED`,
+`REFUNDED` (`payment-service/app/models/enums.py::PaymentStatus`) or `422`).
+
+Response `data`: `InternalPaymentResponse[]` (Chapter 4.5). `metadata`: `{page, page_size, total}`.
+
+## 3.6 Admins — `/admins/*`
+
+Managing admin-service's own admin accounts. Two different permission codes gate this group — see Chapter
+2.4 for why they're deliberately split.
+
+### `GET /admins`
+🔒 + `admins.manage`. Query: `page`, `page_size`. Response `data`: `AdminUserResponse[]` (Chapter 4.1).
+`metadata`: `{page, page_size, total}`.
+
+### `POST /admins`
+🔒 + `admins.manage`. Creates an admin with **no roles** — see Chapter 2.4, plan the follow-up
+`assignRole` call as part of the same UI flow.
+
+```jsonc
+// Request
+{ "email": "new.admin@sendlo.com", "name": "New Admin", "password": "at-least-8-chars" }
+```
+`409 CONFLICT` if the email already exists. Response `data`: the created `AdminUserResponse` (`roles: []`).
+
+### `PATCH /admins/{target_admin_id}/active`
+🔒 + `admins.manage`. `target_admin_id` is a UUID.
+
+```jsonc
+// Request
+{ "is_active": false }
+```
+Deactivating an admin does **not** revoke an already-issued token — since there's no session table (§1.5),
+a deactivated admin's existing (unexpired) access token keeps working for up to 30 minutes until it
+naturally expires; only their *next* login attempt is blocked (`AdminAuthService.login` checks
+`is_active`). If immediate lockout matters for an incident, this is a real gap to know about, not something
+the frontend can close. `404 NOT_FOUND` for an unknown ID. Response `data`: the updated `AdminUserResponse`.
+
+### `POST /admins/{target_admin_id}/roles`
+🔒 + `roles.manage`. Assigns a role by exact name.
+```jsonc
+{ "role": "SUPPORT" }
+```
+`422 VALIDATION_ERROR` for an unknown role name. Idempotent-ish (re-assigning an already-held role doesn't
+error — confirm current behavior in `RbacRepository.assign_role` if this matters for your UI's optimistic
+update logic). Response has no `data` payload, just `{success:true, message:"Role assigned"}`.
+
+### `DELETE /admins/{target_admin_id}/roles/{role_name}`
+🔒 + `roles.manage`. `role_name` is a path segment, exact match. `422` for an unknown role name; no error
+if the admin didn't hold that role to begin with (revoking a non-held role is a no-op, not a `404`).
+Response: `{success:true, message:"Role revoked"}`, no `data`.
+
+## 3.7 Roles — `/roles`
+
+### `GET /roles`
+🔒 + `roles.manage`. Read-only catalog — see Chapter 2.1.
+```jsonc
+{
+  "roles": [ { "id": "...", "name": "SUPER_ADMIN", "description": null } /* ...6 total */ ],
+  "permissions": [ { "id": "...", "code": "dashboard.read", "description": "View the platform dashboard/analytics overview" } /* ...9 total */ ]
+}
+```
+`description` on roles is currently always `null` for every seeded role (not populated by the init
+migration) — don't build a UI that depends on it being present; use the `name` alone, or a
+frontend-maintained lookup table of human-readable blurbs if you want descriptive copy.
+
+## 3.8 Audit Logs — `/audit-logs`
+
+### `GET /audit-logs`
+🔒 + `audit_logs.read`. Read-only view of **admin-service's own** audit trail only — see the audit
+report's §2 before building this screen; it will never show plan-pricing changes or any other
+owning-service mutation, only admin-identity actions.
+
+Query: `page`, `page_size`.
+```jsonc
+[
+  {
+    "id": "...", "admin_user_id": "...", "action": "admin.login",
+    "target_type": "admin_user", "target_id": "...", "payload": {}, "created_at": "2026-08-12T09:30:00+00:00"
+  }
+]
+```
+`admin_user_id` is `null` only for the one `admin.bootstrap_super_admin` entry that predates any admin
+account existing. The complete set of `action` values you'll ever see, as of this backend version:
+`admin.bootstrap_super_admin`, `admin.login`, `admin.create`, `admin.set_active`, `admin.assign_role`,
+`admin.revoke_role`. `payload` shape varies by `action` — e.g. `admin.set_active`'s payload is
+`{previous_is_active, is_active}`, `admin.assign_role`'s is `{role}` — render it as a generic
+key/value/JSON viewer rather than a per-action custom layout, since there's no schema contract across
+actions beyond "it's a JSON object."

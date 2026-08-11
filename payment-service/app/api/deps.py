@@ -26,8 +26,9 @@ from app.services.plan_service import PlanService
 from app.services.razorpay_provider import RazorpayProvider
 from app.services.subscription_service import SubscriptionService
 from app.services.webhook_service import RazorpayWebhookService
+from app.services.admin_plan_service import AdminPlanService
 from sendlo_shared.redis import build_rate_limit_dependency
-from sendlo_shared.security import build_current_user_id_dependency
+from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
 
 settings = get_settings()
 
@@ -119,3 +120,16 @@ async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) 
 checkout_rate_limiter = build_rate_limit_dependency(
     redis_client, limit=settings.checkout_rate_limit_per_minute, window_seconds=60, scope="checkout"
 )
+
+
+# Gates `app/api/v1/internal_plan.py`, `internal_subscription.py`,
+# `internal_payment.py` — the admin-scoped routes consumed only by
+# admin-service (see those modules' docstrings for why creator JWT auth
+# doesn't apply to them at all).
+get_admin_service_caller = build_admin_service_auth_dependency(
+    expected_credential=settings.admin_service_credential
+)
+
+
+def get_admin_plan_service(db: AsyncSession = Depends(get_db)) -> AdminPlanService:
+    return AdminPlanService(plan_repo=PlanRepository(db), audit_log_repo=AuditLogRepository(db))

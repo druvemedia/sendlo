@@ -3,9 +3,10 @@ webhook payload is `PaymentService`'s job."""
 
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.enums import PaymentStatus
 from app.models.payment import Payment
 
 
@@ -39,3 +40,14 @@ class PaymentRepository:
 
     async def save(self, payment: Payment) -> None:
         await self._session.flush()
+
+    async def list_page(
+        self, *, offset: int, limit: int, status: PaymentStatus | None = None
+    ) -> tuple[list[Payment], int]:
+        """Admin-scoped, paginated, all-users listing — used only by
+        `app/api/v1/internal_payment.py`."""
+        filters = [Payment.status == status] if status is not None else []
+        total = int(await self._session.scalar(select(func.count()).select_from(Payment).where(*filters)) or 0)
+        stmt = select(Payment).where(*filters).order_by(Payment.created_at.desc()).offset(offset).limit(limit)
+        items = list(await self._session.scalars(stmt))
+        return items, total

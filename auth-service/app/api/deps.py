@@ -21,7 +21,11 @@ from app.repositories.user_repository import UserRepository
 from app.services.auth_service import AuthService
 from app.services.otp_service import OtpService
 from app.services.registration_session import RegistrationSessionStore
-from sendlo_shared.security import TokenPayload, build_current_token_dependency
+from sendlo_shared.security import (
+    TokenPayload,
+    build_admin_service_auth_dependency,
+    build_current_token_dependency,
+)
 
 settings = get_settings()
 
@@ -59,3 +63,11 @@ async def get_current_user_id(token: TokenPayload = Depends(get_current_token)) 
 
 async def get_current_session_id(token: TokenPayload = Depends(get_current_token)) -> uuid.UUID:
     return uuid.UUID(token.sid)
+
+
+# Gates `app/api/v1/internal_users.py` — the admin-scoped, paginated user
+# listing consumed only by admin-service (see that module's docstring for
+# why creator JWT auth doesn't apply here at all).
+get_admin_service_caller = build_admin_service_auth_dependency(
+    expected_credential=settings.admin_service_credential
+)

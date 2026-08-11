@@ -212,6 +212,26 @@ services:
     expose:
       - "8000"
 
+  # --- Admin Panel Phase 1 ---
+  # The Admin Panel's backend: owns AdminUser/AdminRole/Permission/
+  # admin_audit_log in the `admin` schema only, holds no shadow copy of any
+  # other service's business data. Calls auth-service's/payment-service's
+  # `/api/v1/internal/*` (admin-scoped, credential-authenticated) and
+  # analytics-service's `/platform-analytics/*` (already internal-only) —
+  # see app/clients/*. Unlike platform-analytics, THIS service does get a
+  # real public (gated) nginx location, since human admins reach it
+  # directly from a browser (see infra/nginx/conf.d/sendlo.conf).
+  admin-service:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: admin-service/Dockerfile
+    container_name: sendlo-admin-service
+    env_file:
+      - ./admin-service/.env
+    expose:
+      - "8000"
+
   # --- Nginx reverse proxy — the only service exposing host ports in a
   # production deployment. Everything else in this file is reachable only
   # inside `sendlo-network` (see infra/nginx/README.md). Deliberately does
@@ -219,7 +239,10 @@ services:
   # analytics IS proxied (see infra/nginx/conf.d/sendlo.conf's
   # /api/v1/analytics location), but /api/v1/platform-analytics has no
   # location block at all — reachable only inside sendlo-network, by
-  # design (see app/api/v1/platform_analytics.py's module docstring). ---
+  # design (see app/api/v1/platform_analytics.py's module docstring). Same
+  # for every `/api/v1/internal/*` route on auth-service/payment-service —
+  # admin-service itself is the one exception that DOES get a public
+  # location (see that service's block above). ---
   nginx:
     image: nginx:1.27-alpine
     container_name: sendlo-nginx
@@ -230,6 +253,7 @@ services:
       - webhook-service
       - payment-service
       - analytics-service
+      - admin-service
     ports:
       - "${NGINX_HTTP_PORT:-80}:80"
       - "${NGINX_HTTPS_PORT:-443}:443"

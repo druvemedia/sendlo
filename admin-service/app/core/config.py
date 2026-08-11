@@ -1,0 +1,51 @@
+"""admin-service configuration.
+
+Extends the shared `BaseServiceSettings` with: the owning-service base URLs
+admin-service calls over the internal Docker network, the one-time
+Super Admin bootstrap credential, and admin-JWT settings.
+
+Admin JWTs reuse the exact same `sendlo_shared.security.jwt` code every
+other service already uses, but are deliberately NOT interchangeable with
+creator JWTs: `jwt_secret_key`/`jwt_audience` here are set to different
+values in this service's own `.env` (never the creator-facing
+`change-me-in-production` shared across auth/instagram/automation/payment/
+analytics) — see `.env.example`'s comment. A creator token minted by
+auth-service will fail to decode here (wrong secret), and an admin token
+will fail to decode anywhere else (wrong secret + wrong audience). Two
+independent trust domains, same underlying mechanism, per the Admin Panel
+Phase 0 audit's Section M.
+"""
+
+from functools import lru_cache
+
+from pydantic import Field
+from sendlo_shared.config import BaseServiceSettings
+
+
+class Settings(BaseServiceSettings):
+    service_name: str = Field(default="admin-service", alias="SERVICE_NAME")
+    postgres_schema: str = Field(default="admin", alias="POSTGRES_SCHEMA")
+
+    # --- Owning-service base URLs (internal Docker network only) ---
+    auth_service_url: str = Field(default="http://auth-service:8000", alias="AUTH_SERVICE_URL")
+    payment_service_url: str = Field(default="http://payment-service:8000", alias="PAYMENT_SERVICE_URL")
+    analytics_service_url: str = Field(default="http://analytics-service:8000", alias="ANALYTICS_SERVICE_URL")
+    service_call_timeout_seconds: float = Field(default=10.0, alias="SERVICE_CALL_TIMEOUT_SECONDS")
+
+    # --- Super Admin bootstrap (see app/services/bootstrap_service.py) ---
+    # Both env-supplied, never DB-stored. The bootstrap path is inert the
+    # moment any SUPER_ADMIN row already exists, regardless of whether
+    # these are still set — so leaving them in a deployed .env after first
+    # use is inert, not merely "shouldn't be used again".
+    admin_bootstrap_email: str | None = Field(default=None, alias="ADMIN_BOOTSTRAP_EMAIL")
+    admin_bootstrap_secret: str | None = Field(default=None, alias="ADMIN_BOOTSTRAP_SECRET")
+
+    # --- Pagination defaults for admin list views ---
+    default_page_size: int = Field(default=25, alias="DEFAULT_PAGE_SIZE")
+    max_page_size: int = Field(default=100, alias="MAX_PAGE_SIZE")
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return a cached `Settings` instance for admin-service."""
+    return Settings()

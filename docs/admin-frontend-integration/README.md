@@ -1,0 +1,45 @@
+# Sendlo Admin Panel — Frontend Integration Docs
+
+Ground-truth reference for building the Admin Panel frontend against `admin-service`. Generated directly
+from the backend source (`admin-service`, plus every `/api/v1/internal/*` route it calls in
+`auth-service`/`payment-service`, and `analytics-service`'s `/platform-analytics/*`), not from a spec sheet.
+
+This is the **Admin Panel's own** doc set — separate from
+[`../frontend-handbook/`](../frontend-handbook/README.md) and [`../frontend-integration/`](../frontend-integration/README.md),
+which cover the **creator-facing** app (auth-service/instagram-service/automation-service/webhook-service/
+payment-service/analytics-service, for end users). The Admin Panel is a distinct application for internal
+platform operators, with its own login, its own JWT trust domain, and its own backend service
+(`admin-service`). Don't reuse the creator app's `api/` layer or token storage for this — see
+[Chapter 1](01-overview-and-auth.md).
+
+Read [`../ADMIN_BACKEND_AUDIT_REPORT.md`](../ADMIN_BACKEND_AUDIT_REPORT.md) once before starting — it
+documents real gaps (no refresh flow, no password reset, a plan-audit visibility gap) that change how
+you should build the auth layer and the Audit Logs screen.
+
+## Chapters
+
+1. [Overview & Authentication](01-overview-and-auth.md) — what the Admin Panel is, base URLs, the admin
+   JWT trust domain, login/bootstrap/`me`, and why there's no refresh flow.
+2. [RBAC & Permissions](02-rbac-and-permissions.md) — the 6 roles, 9 permission codes, how to gate routes
+   and UI, and the create-admin-then-assign-role flow.
+3. [API Reference](03-api-reference.md) — every endpoint, request/response shape, query params, and
+   permission required.
+4. [Data Models (TypeScript)](04-data-models-typescript.md) — every response shape as a TypeScript
+   interface, matching the wire format exactly (`snake_case`, exact nullability).
+5. [Screens, Errors & Environment Checklist](05-screens-errors-and-checklist.md) — a suggested screen
+   list mapped to endpoints, the shared error envelope, pagination, and a pre-build checklist.
+
+## Non-negotiable rules
+
+1. **Never invent an endpoint, field, or behavior.** If it's not in Chapter 3, it doesn't exist. This
+   backend is small and fully enumerated below — there is no "probably also has X" the way a larger REST
+   API might.
+2. **Match field names and types exactly** as given in Chapter 4 — `snake_case` on the wire, exact
+   optionality/nullability. Don't reshape the response inside your `api/` layer beyond unwrapping the
+   envelope.
+3. **The response envelope is universal**: every endpoint returns
+   `{success, message, data, errors, metadata}`. Unwrap it in exactly one place — see Chapter 5.
+4. **Do not build UI for anything listed as out-of-scope** in the audit report's §7 (no user
+   suspend/ban, no subscription cancel/refund, no refund-issuing, no cross-service audit view, no custom
+   role creation). There is no backend surface for any of it.
+5. **If something isn't covered here, stop and ask** — don't guess a contract and move on.

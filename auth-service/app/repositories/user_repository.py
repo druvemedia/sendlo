@@ -83,6 +83,31 @@ class UserRepository:
         stmt = select(User).where(User.deleted_at.is_(None))
         return list(await self._session.scalars(stmt))
 
+    async def list_page(
+        self, *, offset: int, limit: int, search: str | None = None
+    ) -> tuple[list[User], int]:
+        """Admin-scoped, paginated listing — used only by
+        `app/api/v1/internal_users.py` (admin-service, via the service
+        credential). Excludes soft-deleted accounts, same as every other
+        read path in this repository. `search` matches (case-insensitive,
+        substring) against name/email/phone.
+        """
+        filters = [User.deleted_at.is_(None)]
+        if search:
+            like = f"%{search.lower()}%"
+            filters.append(
+                func.lower(User.name).like(like)
+                | func.lower(User.email).like(like)
+                | func.lower(func.coalesce(User.phone, "")).like(like)
+            )
+
+        total = int(
+            await self._session.scalar(select(func.count()).select_from(User).where(*filters)) or 0
+        )
+        stmt = select(User).where(*filters).order_by(User.created_at.desc()).offset(offset).limit(limit)
+        items = list(await self._session.scalars(stmt))
+        return items, total
+
     async def update_email(self, user: User, *, new_email: str) -> None:
         """Used by the authenticated change-email flow — distinct from
         registration, which never mutates an existing row's email.

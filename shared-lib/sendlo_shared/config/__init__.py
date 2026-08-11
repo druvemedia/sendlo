@@ -72,6 +72,18 @@ class BaseServiceSettings(BaseSettings):
     jwt_issuer: str = Field(default="sendlo", alias="JWT_ISSUER")
     jwt_audience: str = Field(default="sendlo-api", alias="JWT_AUDIENCE")
 
+    # --- Admin-service credential ---
+    # Shared secret proving an inbound request to an admin-scoped endpoint
+    # (e.g. payment-service's `/api/v1/internal/plans`) genuinely came from
+    # admin-service, not just from inside the Docker network. Only services
+    # that expose admin-scoped routes actually check this (via
+    # `sendlo_shared.security.build_admin_service_auth_dependency`); it's
+    # defined here, not per-service, so every service already has it
+    # available without extra plumbing, same reasoning as `jwt_secret_key`.
+    admin_service_credential: str = Field(
+        default="change-me-in-production", alias="ADMIN_SERVICE_CREDENTIAL"
+    )
+
     # --- CORS ---
     cors_origins: list[str] = Field(default_factory=lambda: ["*"], alias="CORS_ORIGINS")
 

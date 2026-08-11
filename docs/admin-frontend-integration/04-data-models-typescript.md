@@ -1,0 +1,202 @@
+# 4. Data Models (TypeScript)
+
+Field names and nullability match the wire format exactly (`snake_case`, from the Pydantic schemas listed
+above each interface). Don't rename fields inside your `api/` layer — pass them straight from the unwrapped
+envelope into these shapes.
+
+## 4.1 Admin identity — `admin-service/app/schemas/admin_auth.py`, `admin_management.py`
+
+```ts
+interface AdminUserResponse {
+  id: string;              // UUID
+  email: string;
+  name: string;
+  is_active: boolean;
+  roles: string[];          // e.g. ["ADMIN", "SUPPORT"] — role names, not permission codes
+}
+
+interface TokenResponse {
+  access_token: string;
+  token_type: "bearer";
+  admin: AdminUserResponse;
+}
+
+interface MeResponse {
+  admin: AdminUserResponse;
+  permissions: string[];    // effective permission codes, already resolved (see Chapter 2.3)
+}
+
+// Request bodies
+interface BootstrapRequest { secret: string; name: string; password: string; }
+interface LoginRequest { email: string; password: string; }
+interface CreateAdminRequest { email: string; name: string; password: string; }
+interface SetActiveRequest { is_active: boolean; }
+interface RoleAssignmentRequest { role: string; }
+```
+
+## 4.2 Users — `auth-service/app/schemas/auth.py::UserResponse`
+
+```ts
+interface UserResponse {
+  id: string;               // UUID
+  name: string;
+  email: string;
+  phone: string | null;
+  avatar_url: string | null;
+  is_active: boolean;
+  email_verified: boolean;
+  phone_verified: boolean;
+  google_linked: boolean;
+  created_at: string;       // ISO 8601 datetime
+}
+```
+Note what's **not** here: no `updated_at`, no soft-delete flag, no last-login timestamp, no subscription/
+plan info (join to `/subscriptions` client-side by `user_id` if you need to show a user's plan on their
+detail page — there is no single endpoint that returns both).
+
+## 4.3 Plans — `payment-service/app/schemas/internal_admin.py::InternalPlanResponse`
+
+```ts
+interface InternalPlanResponse {
+  id: string;                       // UUID
+  slug: string;
+  name: string;
+  description: string | null;
+  amount: number;                   // smallest currency unit (paise for INR) — see Chapter 3.3
+  currency: string;                 // e.g. "INR"
+  billing_interval: string;         // BillingInterval enum value — see payment-service/app/models/enums.py
+  trial_days: number;
+  active: boolean;
+  provider_plan_id: string | null;  // Razorpay-side Plan ID cache — null after a repricing edit, see Ch. 3.3
+  limits: Record<string, unknown>;
+  features: Record<string, unknown>;
+  allow_auto_subscription: boolean;
+  allow_manual_payment: boolean;
+  customizable: boolean;
+  display: Record<string, unknown>;
+  created_at: string;               // ISO 8601 datetime
+  updated_at: string;
+}
+
+// Request bodies (admin-service's own admin_management_service/schemas/plan.py — a
+// subset/reshaping of the above; identical fields, see Chapter 3.3 for exact rules)
+interface PlanCreateRequest {
+  slug: string; name: string; description?: string | null;
+  amount: number; currency?: string; billing_interval: string; trial_days?: number;
+  active?: boolean; allow_auto_subscription?: boolean; allow_manual_payment?: boolean; customizable?: boolean;
+  limits?: Record<string, unknown>; features?: Record<string, unknown>; display?: Record<string, unknown>;
+}
+interface PlanUpdateRequest {
+  // Every field optional. slug/billing_interval deliberately absent — see Chapter 3.3.
+  name?: string; description?: string | null; amount?: number; currency?: string; trial_days?: number;
+  active?: boolean; allow_auto_subscription?: boolean; allow_manual_payment?: boolean; customizable?: boolean;
+  limits?: Record<string, unknown>; features?: Record<string, unknown>; display?: Record<string, unknown>;
+}
+```
+`limits`/`features`/`display` are free-form JSON objects on the backend (no fixed schema enforced by
+Pydantic beyond "is a dict") — treat them as opaque key/value data in generic UI (a JSON editor, or a
+frontend-maintained allowlist of known keys you choose to render specially), not as a fixed set of typed
+fields, since the backend itself doesn't constrain their shape.
+
+## 4.4 Subscriptions — `payment-service/app/schemas/internal_admin.py::InternalSubscriptionResponse`
+
+```ts
+interface InternalSubscriptionResponse {
+  id: string;                        // UUID
+  user_id: string;                   // UUID — join to UserResponse client-side via GET /users/{id}
+  plan_id: string;                   // UUID — join to InternalPlanResponse client-side via GET /plans
+  status: "PENDING" | "TRIAL" | "ACTIVE" | "PAST_DUE" | "CANCELLED" | "EXPIRED";
+  renewal_mode: "AUTO" | "MANUAL";   // AUTO = real Razorpay auto-debit subscription; MANUAL = pay-again-before-period-end, no Razorpay Subscription object
+  trial_end: string | null;
+  current_period_start: string | null;
+  current_period_end: string | null;
+  cancel_at_period_end: boolean;
+  cancelled_at: string | null;
+  grace_until: string | null;        // set during a payment-failure grace period
+  pending_plan_id: string | null;    // set mid-upgrade/downgrade, before the change takes effect
+  created_at: string;
+  updated_at: string;
+}
+```
+No embedded user or plan object — every reference is a bare UUID. If the Subscriptions screen needs to
+show a user's name/email or a plan's name inline (it almost certainly should), you must join client-side:
+fetch the page of subscriptions, then batch-resolve the distinct `user_id`s via `GET /users/{id}` and
+`plan_id`s via `GET /plans` (cache the plan list — it's small and unpaginated, see Chapter 3.3). There is no
+"expand"/`include` query param on this endpoint.
+
+## 4.5 Payments — `payment-service/app/schemas/internal_admin.py::InternalPaymentResponse`
+
+```ts
+interface InternalPaymentResponse {
+  id: string;                          // UUID
+  user_id: string;                     // UUID
+  plan_id: string;                     // UUID
+  subscription_id: string | null;      // null for a one-time (non-subscription) payment, if applicable
+  provider_order_id: string | null;    // Razorpay order id
+  provider_payment_id: string | null;  // Razorpay payment id — null until the payment actually reaches Razorpay
+  amount: number;                      // smallest currency unit, same convention as Plan.amount
+  currency: string;
+  status: "CREATED" | "AUTHORIZED" | "CAPTURED" | "FAILED" | "REFUNDED";
+  method: string | null;               // e.g. "card"/"upi"/"netbanking" — null until captured
+  error_code: string | null;
+  error_description: string | null;
+  captured_at: string | null;
+  created_at: string;
+}
+```
+Same join-client-side note as Subscriptions applies for `user_id`/`plan_id`. `error_code`/
+`error_description` are only populated for failed payments — build the Payments table to conditionally show
+an error column/tooltip rather than always rendering an empty cell.
+
+## 4.6 Roles & permissions catalog — `admin-service/app/api/v1/roles.py`
+
+```ts
+interface RoleCatalogEntry { id: string; name: string; description: string | null; }
+interface PermissionCatalogEntry { id: string; code: string; description: string | null; }
+interface RolesResponse { roles: RoleCatalogEntry[]; permissions: PermissionCatalogEntry[]; }
+```
+
+## 4.7 Audit log — `admin-service/app/api/v1/audit_logs.py`
+
+```ts
+interface AdminAuditLogEntry {
+  id: string;                     // UUID
+  admin_user_id: string | null;   // null only for the bootstrap entry
+  action: string;                 // one of the 6 fixed values — see Chapter 3.8
+  target_type: string | null;     // e.g. "admin_user"
+  target_id: string | null;
+  payload: Record<string, unknown>; // shape varies per action, see Chapter 3.8
+  created_at: string;
+}
+```
+
+## 4.8 The dashboard "metric block" shape (repeated across Chapter 3.1)
+
+```ts
+interface MetricBlock {
+  value: number | null;
+  previous_period: number | null;
+  growth_pct: number | null;   // null if previous_period was 0/null
+}
+interface TrendPoint { date: string; value: number; }  // date is "YYYY-MM-DD"
+```
+
+## 4.9 The universal response envelope
+
+```ts
+interface ResponseMetadata {
+  request_id: string | null;
+  page: number | null;
+  page_size: number | null;
+  total: number | null;
+}
+
+interface APIResponse<T> {
+  success: boolean;
+  message: string;
+  data: T | null;
+  errors: Array<{ code?: string; message: string; field?: string; type?: string }>;
+  metadata: ResponseMetadata | null;
+}
+```
+See Chapter 5.1 for the two distinct shapes `errors[]` takes depending on failure type.

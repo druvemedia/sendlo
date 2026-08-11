@@ -1,0 +1,120 @@
+"""Tests for `AdminPlanService` — the plan-authoring surface added for the
+Admin Panel (previously: no plan-authoring API existed at all, only the
+`seed_plans.py` script). Covers the two things that matter most: the
+AUTO-subscriber repricing caveat (clearing `provider_plan_id` on an
+amount/currency change) and that mutations are recorded to the existing
+`payment.audit_log`.
+"""
+
+import uuid
+
+import pytest
+
+from app.models.enums import BillingInterval
+from app.models.plan import Plan
+from app.repositories.audit_log_repository import AuditLogRepository
+from app.repositories.plan_repository import PlanRepository
+from app.services.admin_plan_service import AdminPlanService
+from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
+
+
+def _service(db_session) -> AdminPlanService:
+    return AdminPlanService(plan_repo=PlanRepository(db_session), audit_log_repo=AuditLogRepository(db_session))
+
+
+@pytest.mark.asyncio
+async def test_create_plan_rejects_duplicate_slug(db_session):
+    service = _service(db_session)
+    slug = f"dup-{uuid.uuid4().hex[:8]}"
+    await service.create_plan(
+        admin_user_id="admin-1",
+        data={"slug": slug, "name": "First", "amount": 100, "billing_interval": "MONTHLY"},
+    )
+
+    with pytest.raises(ConflictException):
+        await service.create_plan(
+            admin_user_id="admin-1",
+            data={"slug": slug, "name": "Second", "amount": 200, "billing_interval": "MONTHLY"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_plan_rejects_invalid_billing_interval(db_session):
+    service = _service(db_session)
+    with pytest.raises(ValidationException):
+        await service.create_plan(
+            admin_user_id="admin-1",
+            data={"slug": f"bad-{uuid.uuid4().hex[:8]}", "name": "Bad", "amount": 100, "billing_interval": "WEEKLY"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_plan_writes_audit_log(db_session):
+    service = _service(db_session)
+    plan = await service.create_plan(
+        admin_user_id="admin-7",
+        data={"slug": f"audit-{uuid.uuid4().hex[:8]}", "name": "Audited", "amount": 500, "billing_interval": "YEARLY"},
+    )
+
+    entries = await AuditLogRepository(db_session).list_for_entity(entity_type="plan", entity_id=plan.id)
+    assert any(e.action == "plan.created" and e.payload["admin_user_id"] == "admin-7" for e in entries)
+
+
+@pytest.mark.asyncio
+async def test_update_plan_rejects_unknown_field(db_session):
+    plan_repo = PlanRepository(db_session)
+    plan = await plan_repo.create(
+        Plan(
+            slug=f"upd-{uuid.uuid4().hex[:8]}", name="Updatable", amount=100, currency="INR",
+            billing_interval=BillingInterval.MONTHLY,
+        )
+    )
+    service = _service(db_session)
+
+    with pytest.raises(ValidationException):
+        await service.update_plan(admin_user_id="admin-1", plan_id=plan.id, changes={"slug": "not-editable"})
+
+
+@pytest.mark.asyncio
+async def test_update_plan_raises_not_found_for_unknown_plan(db_session):
+    service = _service(db_session)
+    with pytest.raises(NotFoundException):
+        await service.update_plan(admin_user_id="admin-1", plan_id=uuid.uuid4(), changes={"active": False})
+
+
+@pytest.mark.asyncio
+async def test_update_plan_amount_clears_cached_provider_plan_id(db_session):
+    """The core AUTO-repricing caveat this service exists to handle: a
+    cached `provider_plan_id` from a prior checkout must be cleared on any
+    amount/currency change, or the next AUTO checkout would silently keep
+    charging the OLD price via the stale Razorpay-side Plan object."""
+    plan_repo = PlanRepository(db_session)
+    plan = await plan_repo.create(
+        Plan(
+            slug=f"reprice-{uuid.uuid4().hex[:8]}", name="Reprice Me", amount=100, currency="INR",
+            billing_interval=BillingInterval.MONTHLY, provider_plan_id="plan_cached_old_price",
+        )
+    )
+    service = _service(db_session)
+
+    updated = await service.update_plan(admin_user_id="admin-1", plan_id=plan.id, changes={"amount": 200})
+
+    assert updated.amount == 200
+    assert updated.provider_plan_id is None
+
+
+@pytest.mark.asyncio
+async def test_update_plan_non_reprice_field_does_not_clear_provider_plan_id(db_session):
+    plan_repo = PlanRepository(db_session)
+    plan = await plan_repo.create(
+        Plan(
+            slug=f"noreprice-{uuid.uuid4().hex[:8]}", name="No Reprice", amount=100, currency="INR",
+            billing_interval=BillingInterval.MONTHLY, provider_plan_id="plan_still_valid",
+        )
+    )
+    service = _service(db_session)
+
+    updated = await service.update_plan(admin_user_id="admin-1", plan_id=plan.id, changes={"active": False})
+
+    assert updated.active is False
+    assert updated.provider_plan_id == "plan_still_valid"

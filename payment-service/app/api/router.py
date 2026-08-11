@@ -1,12 +1,19 @@
 """Aggregates all payment-service API routers under a single `api_router`.
 Every route is JWT-protected except `webhook` (Razorpay calls that one) and
 `billing`'s `/health` (an unauthenticated operational endpoint — see its
-own docstring)."""
+own docstring). The three `internal_*` routers are mounted under
+`/internal`, gated by the admin-service credential instead of a creator
+JWT — see their own module docstrings. Nginx grants `/internal` no public
+location block (internal-network-only, same as analytics-service's
+`/platform-analytics/*`)."""
 
 from fastapi import APIRouter
 
 from app.api.v1.billing import router as billing_router
 from app.api.v1.checkout import router as checkout_router
+from app.api.v1.internal_payment import router as internal_payment_router
+from app.api.v1.internal_plan import router as internal_plan_router
+from app.api.v1.internal_subscription import router as internal_subscription_router
 from app.api.v1.invoice import router as invoice_router
 from app.api.v1.payment import router as payment_router
 from app.api.v1.plan import router as plan_router
@@ -21,3 +28,6 @@ api_router.include_router(payment_router, prefix="/payments", tags=["payments"])
 api_router.include_router(invoice_router, prefix="/invoices", tags=["invoices"])
 api_router.include_router(webhook_router, prefix="/webhook", tags=["webhook"])
 api_router.include_router(billing_router, prefix="/billing", tags=["billing"])
+api_router.include_router(internal_plan_router, prefix="/internal", tags=["internal-admin"])
+api_router.include_router(internal_subscription_router, prefix="/internal", tags=["internal-admin"])
+api_router.include_router(internal_payment_router, prefix="/internal", tags=["internal-admin"])

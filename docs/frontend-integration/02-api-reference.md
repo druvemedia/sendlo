@@ -503,14 +503,26 @@ reads `instagram`/`reason` off its own URL and calls `GET /instagram/status` to 
 never receives or needs the OAuth `code` itself.
 
 #### `GET /accounts`
+
+> **Updated**: `facebook_page_id` has been **removed** from this response (Instagram OAuth no longer
+> goes through a Facebook Page — see the update note under `POST /oauth/connect` above). Seven
+> profile-enrichment fields were **added** — see [`INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md`](../INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md)
+> for the full writeup.
+
 Auth required. No params. `data`: array (unpaginated) of:
 ```ts
 interface InstagramAccountResponse {
   id: string;                          // UUID
   instagram_user_id: string;
-  facebook_page_id: string;
   username: string | null;
   account_type: "BUSINESS" | "MEDIA_CREATOR" | "PERSONAL" | null;
+  name: string | null;                 // profile display name
+  profile_picture_url: string | null;
+  followers_count: number | null;
+  media_count: number | null;
+  biography: string | null;
+  website: string | null;
+  profile_refreshed_at: string | null; // ISO 8601 — when the seven fields above were last fetched from Meta
   connected: boolean;
   token_expires_at: string | null;     // ISO 8601
   created_at: string;
@@ -518,11 +530,87 @@ interface InstagramAccountResponse {
 ```
 Includes **both connected and disconnected** accounts — filter client-side on `connected` if you only
 want to show active ones (there's a separate endpoint, below, for "the one connected account" specifically).
+The seven profile-enrichment fields are all best-effort/nullable (Meta doesn't guarantee any of them —
+a connected account with `biography: null` is still fully functional) and refresh automatically on a
+24h backend schedule, or on-demand via `POST /accounts/{account_id}/refresh-profile` below.
 
 #### `POST /accounts/{account_id}/disconnect`
 Auth required. Path param `account_id` (UUID). No body.
 **Success `200`**: `"Instagram account disconnected"`. **Failure**: `404` if the account doesn't exist
 or doesn't belong to the caller (same message either way — no enumeration of other users' accounts).
+
+#### `POST /accounts/{account_id}/refresh-profile` — **new, not yet in this reference**
+
+Auth required. Path param `account_id` (UUID). No body. On-demand re-fetch of the seven profile fields
+(picture, followers, bio, name, website, media count) from Meta — the same refresh the 24h background
+schedule performs automatically. Does **not** touch the OAuth access token itself (that's the fully
+separate, backend-internal `token_refresh_worker`).
+
+**Success `200`**: updated `InstagramAccountResponse`, `message: "Profile refreshed"`. **Failure**:
+`404` not found / not owned by caller.
+
+#### `POST /accounts/{account_id}/media/sync` — **new, not yet in this reference**
+
+Auth required. Path param `account_id` (UUID). No body. Fetches new posts/reels/videos from Meta and
+stores them locally (`instagram.creator_media`) — incremental: stops as soon as it reaches a
+`platform_media_id` already stored, so a repeated call is cheap. First sync on a brand-new account
+pages up to the latest 50 items.
+
+**Success `200`**:
+```ts
+{ synced_count: number; items: CreatorMediaResponse[]; } // see CreatorMediaResponse below
+```
+`synced_count: 0` is a normal result once everything is already synced — not an error. **Failure**:
+`404` not found / not owned.
+
+#### `GET /accounts/{account_id}/media` — **new, not yet in this reference**
+
+> **This is the only paginated list endpoint in the entire API.** Every other list endpoint in this
+> reference is unpaginated — build real offset pagination/infinite-scroll specifically here.
+
+Auth required. Path param `account_id` (UUID). Query params: `limit` (default 25, range 1–100),
+`offset` (default 0). Reads Sendlo's own storage only — never calls Meta live (use
+`POST .../media/sync` above to pull new items first).
+
+**Success `200`**:
+```ts
+{ items: CreatorMediaResponse[]; total: number; }
+```
+
+#### `GET /media/{media_id}` — **new, not yet in this reference**
+
+Auth required. Path param `media_id` (UUID). Single media item detail.
+
+**Success `200`**: `CreatorMediaResponse`. **Failure**: `404` not found / not owned.
+
+```ts
+interface CreatorMediaResponse {
+  id: string;                                              // UUID
+  instagram_account_id: string;                            // UUID
+  platform: "INSTAGRAM";                                   // modeled as a string for future non-Instagram platforms
+  platform_media_id: string;
+  caption: string | null;
+  media_type: "IMAGE" | "VIDEO" | "CAROUSEL_ALBUM" | null;
+  media_product_type: "FEED" | "REELS" | "STORY" | null;   // a Reel is media_product_type === "REELS", NOT media_type
+  media_url: string | null;                                // temporary, expiring Meta CDN URL — see note below
+  thumbnail_url: string | null;                             // temporary, expiring Meta CDN URL — see note below
+  permalink: string | null;                                 // stable link to the post on instagram.com — never expires
+  posted_at: string | null;                                 // ISO 8601 — when originally posted to Instagram
+  like_count: number | null;
+  comments_count: number | null;
+  created_at: string;                                       // ISO 8601 — when Sendlo synced it, not when posted
+}
+```
+
+> **`media_url`/`thumbnail_url` are temporary, expiring Meta CDN URLs — `permalink` is not.** A backend
+> worker (`instagram-service`'s `media_url_refresh_worker`, ~20h cadence by default, entirely
+> independent of the profile-refresh worker above) automatically re-fetches these two fields from Meta
+> before they go stale, so a normal `GET .../media` call reflects a reasonably current URL without any
+> frontend action. There is **no field in this response telling you when they were last refreshed** —
+> don't persist `media_url`/`thumbnail_url` in a long-lived client cache (e.g. `AsyncStorage`, a local
+> DB) expecting them to stay valid; re-fetch from this endpoint at render time (a normal React
+> Query `staleTime` of a few minutes is fine) rather than treating a previously-fetched URL as
+> permanent.
 
 #### `GET /instagram/status`
 Auth required. No params. **Not gated behind the capability dependency** (deliberately — you need to

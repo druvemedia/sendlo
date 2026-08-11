@@ -121,15 +121,27 @@ interface RegistrationStep {
 
 ### InstagramAccount (`GET /accounts`, `GET /oauth/callback` success → `InstagramAccountResponse`)
 
+> **Correction**: `facebook_page_id` has been **removed** — Instagram OAuth no longer goes through a
+> Facebook Page (Instagram Login / Business Login for Instagram directly, see
+> [`INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md`](../INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md)).
+> Seven profile-enrichment fields have been **added**. This table and interface were stale against an
+> earlier flow — both are corrected below.
+
 Backed by `instagram.instagram_accounts`.
 
 | Field | Type | Nullable | Notes |
 |---|---|---|---|
 | `id` | `string` (UUID) | no | Sendlo's own id — this is what you pass as `instagram_account_id` when creating an automation |
 | `instagram_user_id` | `string` | no | Meta's IG user id |
-| `facebook_page_id` | `string` | no | The connected Facebook Page's id — internal plumbing (webhook routing); rarely needed by UI |
 | `username` | `string \| null` | yes | May be null if Meta didn't return it |
 | `account_type` | `"BUSINESS" \| "MEDIA_CREATOR" \| "PERSONAL" \| null` | yes | Mirrors Meta's Graph API values verbatim |
+| `name` | `string \| null` | yes | Profile display name |
+| `profile_picture_url` | `string \| null` | yes | Meta CDN URL, refreshed on the same 24h schedule as the other profile fields |
+| `followers_count` | `number \| null` | yes | |
+| `media_count` | `number \| null` | yes | |
+| `biography` | `string \| null` | yes | |
+| `website` | `string \| null` | yes | |
+| `profile_refreshed_at` | `string \| null` | yes | ISO 8601 — when the six fields above were last fetched from Meta |
 | `connected` | `boolean` | no | `false` after disconnect — the row is **never deleted**, only flagged |
 | `token_expires_at` | `string \| null` | yes | `null` if Meta didn't return an expiry (rare); a long-lived token is ~60 days |
 | `created_at` | `string` | no | |
@@ -138,9 +150,15 @@ Backed by `instagram.instagram_accounts`.
 interface InstagramAccount {
   id: string;
   instagram_user_id: string;
-  facebook_page_id: string;
   username: string | null;
   account_type: "BUSINESS" | "MEDIA_CREATOR" | "PERSONAL" | null;
+  name: string | null;
+  profile_picture_url: string | null;
+  followers_count: number | null;
+  media_count: number | null;
+  biography: string | null;
+  website: string | null;
+  profile_refreshed_at: string | null;
   connected: boolean;
   token_expires_at: string | null;
   created_at: string;
@@ -149,6 +167,58 @@ interface InstagramAccount {
 
 > **Internal-only, never serialized**: `access_token` (Fernet-encrypted at rest — never leaves the
 > database, let alone the API), `business_account_id`, `last_refreshed_at`.
+
+### CreatorMedia (`GET /accounts/{id}/media`, `POST /accounts/{id}/media/sync`, `GET /media/{id}` → `CreatorMediaResponse`) — new, was previously undocumented in this reference
+
+Backed by `instagram.creator_media`. See [§02 API Reference](02-api-reference.md#get-accountsaccount_idmedia--new-not-yet-in-this-reference)
+for the endpoints themselves.
+
+| Field | Type | Nullable | Notes |
+|---|---|---|---|
+| `id` | `string` (UUID) | no | |
+| `instagram_account_id` | `string` (UUID) | no | |
+| `platform` | `"INSTAGRAM"` | no | Modeled as a string for future non-Instagram platforms |
+| `platform_media_id` | `string` | no | Meta's own media id |
+| `caption` | `string \| null` | yes | |
+| `media_type` | `"IMAGE" \| "VIDEO" \| "CAROUSEL_ALBUM" \| null` | yes | |
+| `media_product_type` | `"FEED" \| "REELS" \| "STORY" \| null` | yes | **A Reel is `media_product_type === "REELS"`, never `media_type`** — `media_type` alone never distinguishes a Reel from a regular video post |
+| `media_url` | `string \| null` | yes | **Temporary, expiring Meta CDN URL** — see note below |
+| `thumbnail_url` | `string \| null` | yes | **Temporary, expiring Meta CDN URL** — see note below |
+| `permalink` | `string \| null` | yes | Stable link to the post on instagram.com — never expires |
+| `posted_at` | `string \| null` | yes | ISO 8601 — when originally posted to Instagram |
+| `like_count` | `number \| null` | yes | |
+| `comments_count` | `number \| null` | yes | |
+| `created_at` | `string` | no | ISO 8601 — when Sendlo synced it, not when originally posted |
+
+```ts
+interface CreatorMedia {
+  id: string;
+  instagram_account_id: string;
+  platform: "INSTAGRAM";
+  platform_media_id: string;
+  caption: string | null;
+  media_type: "IMAGE" | "VIDEO" | "CAROUSEL_ALBUM" | null;
+  media_product_type: "FEED" | "REELS" | "STORY" | null;
+  media_url: string | null;
+  thumbnail_url: string | null;
+  permalink: string | null;
+  posted_at: string | null;
+  like_count: number | null;
+  comments_count: number | null;
+  created_at: string;
+}
+interface MediaListResult { items: CreatorMedia[]; total: number; }
+interface MediaSyncResult { synced_count: number; items: CreatorMedia[]; }
+```
+
+> **`media_url`/`thumbnail_url` expire — `permalink` does not.** A dedicated backend worker
+> (`media_url_refresh_worker`, ~20h cadence, independent of the 24h profile-refresh cadence above)
+> automatically re-fetches these two URLs from Meta before they go stale, so a normal `GET` call
+> reflects a reasonably current URL without any frontend action needed. **There is no field in this
+> response indicating when they were last refreshed** — do not persist `media_url`/`thumbnail_url` in a
+> long-lived client cache (`AsyncStorage`, a local DB, etc.) expecting them to remain valid; treat them
+> as good only for the lifetime of the response you just received, and re-fetch rather than reuse an
+> old value across app sessions.
 
 ### InstagramStatus (`GET /instagram/status`)
 

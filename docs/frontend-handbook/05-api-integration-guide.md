@@ -808,6 +808,17 @@ function useMediaList(accountId: string, { limit = 25, offset = 0 } = {}) {
 is only ever `"IMAGE" | "VIDEO" | "CAROUSEL_ALBUM"` and never distinguishes a Reel from a regular video
 post.
 
+> **`media_url`/`thumbnail_url` are temporary, expiring Meta CDN URLs — new, not previously documented
+> here.** `permalink` is unaffected (a stable page link). A dedicated backend worker
+> (`media_url_refresh_worker`, ~20h cadence, separate from the 24h profile-refresh cadence above)
+> automatically re-fetches both URLs before they go stale, so a normal `GET .../media` response reflects
+> a reasonably current URL with zero frontend action required. **There is no `media_url_refreshed_at` (or
+> similar) field in the API response** — the refresh timestamp is backend-internal only. Do not persist
+> `media_url`/`thumbnail_url` in a long-lived client cache (`AsyncStorage`, a local DB, disk image cache
+> keyed indefinitely) expecting them to remain valid across app sessions — treat them as good only for
+> the lifetime of the screen/query that fetched them, and re-fetch (a `staleTime` of a few minutes on the
+> media-list query is enough) rather than reusing an old value.
+
 ---
 
 ### `GET /instagram/status`

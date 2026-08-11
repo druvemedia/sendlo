@@ -152,6 +152,13 @@ export interface MediaSyncResult { synced_count: number; items: CreatorMedia[]; 
 export interface MediaListParams { limit?: number; offset?: number; } // the ONE paginated endpoint in the product
 ```
 
+> **`media_url`/`thumbnail_url` expire — `permalink` does not.** A backend worker
+> (`media_url_refresh_worker`, ~20h cadence) keeps both fresh automatically; there is **no field in
+> `CreatorMedia` exposing when they were last refreshed** (it's tracked backend-internally only — not
+> part of the API response). Don't add a `media_url_refreshed_at` field to this interface, and don't
+> persist either URL in a long-lived client cache expecting it to stay valid — always re-fetch rather
+> than reuse a value from a previous app session.
+
 ## `types/automation.ts`
 
 ```ts

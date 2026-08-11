@@ -1,0 +1,33 @@
+"""`/api/v1/admin/subscriptions/*` — read-only, proxies to payment-service's
+`/api/v1/internal/subscriptions`. No mutation routes in the Admin MVP
+(cancelling/refunding a subscription is explicitly deferred — Admin Panel
+Phase 0 audit, Section Q)."""
+
+import uuid
+
+from fastapi import APIRouter, Depends, Query
+
+from app.api.deps import get_payment_service_client, require_permission
+from app.clients.payment_service_client import PaymentServiceClient
+from app.core.config import get_settings
+from sendlo_shared.responses import ResponseMetadata, success_response
+
+router = APIRouter(prefix="/subscriptions")
+settings = get_settings()
+
+
+@router.get("")
+async def list_subscriptions(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=settings.default_page_size, ge=1, le=settings.max_page_size),
+    status: str | None = Query(default=None),
+    admin_id=Depends(require_permission("subscriptions.read")),
+    client: PaymentServiceClient = Depends(get_payment_service_client),
+) -> dict:
+    result = await client.list_subscriptions(
+        admin_user_id=str(admin_id), action_id=str(uuid.uuid4()), page=page, page_size=page_size, status=status
+    )
+    metadata = result.get("metadata")
+    return success_response(
+        data=result.get("data"), metadata=ResponseMetadata(**metadata) if metadata else None
+    )

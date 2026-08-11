@@ -56,6 +56,21 @@ class SubscriptionRepository:
         await self._session.flush()
         return subscription
 
+    async def list_page(
+        self, *, offset: int, limit: int, status: SubscriptionStatus | None = None
+    ) -> tuple[list[Subscription], int]:
+        """Admin-scoped, paginated, all-users listing — used only by
+        `app/api/v1/internal_subscription.py`."""
+        filters = [Subscription.status == status] if status is not None else []
+        total = int(
+            await self._session.scalar(select(func.count()).select_from(Subscription).where(*filters)) or 0
+        )
+        stmt = (
+            select(Subscription).where(*filters).order_by(Subscription.created_at.desc()).offset(offset).limit(limit)
+        )
+        items = list(await self._session.scalars(stmt))
+        return items, total
+
     async def save(self, subscription: Subscription) -> None:
         await self._session.flush()
         # `updated_at`'s `onupdate=func.now()` is DB-computed, not known

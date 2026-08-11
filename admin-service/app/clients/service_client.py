@@ -1,0 +1,80 @@
+"""HTTP client admin-service uses to call the admin-scoped endpoints an
+owning service (payment-service, auth-service) exposes.
+
+Every request is authenticated with the shared `ADMIN_SERVICE_CREDENTIAL`
+plus identity/audit headers — see
+`sendlo_shared.security.service_credential` for what the target service
+does with them. This is the ONLY way admin-service reads or writes another
+service's business data; it never queries another service's database
+directly (Admin Panel Phase 0 audit's core rule).
+"""
+
+from typing import Any
+
+import httpx
+
+from app.core.config import Settings
+from sendlo_shared.exceptions import (
+    ExternalServiceException,
+    NotFoundException,
+    RateLimitException,
+    UnauthorizedException,
+    ValidationException,
+)
+
+
+class ServiceClient:
+    """Thin authenticated HTTP client for one downstream service."""
+
+    def __init__(self, *, base_url: str, settings: Settings) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._settings = settings
+
+    def _headers(self, *, admin_user_id: str, action_id: str | None) -> dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {self._settings.admin_service_credential}",
+            "X-Admin-Service-Identity": "admin-service",
+            "X-Admin-User-ID": admin_user_id,
+        }
+        if action_id:
+            headers["X-Admin-Action-ID"] = action_id
+        return headers
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        admin_user_id: str,
+        action_id: str | None = None,
+        params: dict[str, Any] | None = None,
+        json: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        headers = self._headers(admin_user_id=admin_user_id, action_id=action_id)
+        try:
+            async with httpx.AsyncClient(
+                base_url=self._base_url, timeout=self._settings.service_call_timeout_seconds
+            ) as client:
+                response = await client.request(method, path, headers=headers, params=params, json=json)
+        except httpx.HTTPError as exc:
+            raise ExternalServiceException(f"Failed to reach {self._base_url}: {exc}") from exc
+
+        if response.status_code == 404:
+            raise NotFoundException("Resource not found upstream")
+        if response.status_code in (401, 403):
+            raise UnauthorizedException("admin-service was rejected by the downstream service")
+        if response.status_code == 422:
+            raise ValidationException("Downstream service rejected the request", errors=_safe_errors(response))
+        if response.status_code == 429:
+            raise RateLimitException("Downstream service is rate-limiting this request")
+        if response.status_code >= 400:
+            raise ExternalServiceException(f"Downstream service returned {response.status_code}")
+
+        return response.json()
+
+
+def _safe_errors(response: httpx.Response) -> list[dict[str, Any]]:
+    try:
+        return response.json().get("errors", [])
+    except ValueError:
+        return []

@@ -24,11 +24,29 @@ class PlanRepository:
         stmt = select(Plan).where(Plan.active.is_(True)).order_by(Plan.amount)
         return list(await self._session.scalars(stmt))
 
+    async def list_all(self) -> list[Plan]:
+        """Admin-scoped — includes inactive plans, unlike `list_active`
+        (used only by `app/api/v1/internal_plan.py`, so an admin can see and
+        re-enable a disabled plan)."""
+        stmt = select(Plan).order_by(Plan.amount)
+        return list(await self._session.scalars(stmt))
+
     async def create(self, plan: Plan) -> Plan:
         self._session.add(plan)
         await self._session.flush()
         return plan
 
     async def save(self, plan: Plan) -> None:
-        """Persists in-place mutations (e.g. a lazily-cached `provider_plan_id`)."""
+        """Persists in-place mutations (e.g. a lazily-cached `provider_plan_id`,
+        or an admin edit via `AdminPlanService`)."""
         await self._session.flush()
+        # `updated_at`'s `onupdate=func.now()` is DB-computed, not known
+        # client-side — after an UPDATE flush, SQLAlchemy marks it expired
+        # pending a re-SELECT. If the caller immediately serializes this
+        # object in the same request (e.g. `internal_plan.py`'s `PATCH`
+        # returning `InternalPlanResponse`), a synchronous Pydantic
+        # attribute access can't perform that lazy async re-SELECT itself
+        # and raises `MissingGreenlet`. Refreshing here, inside an active
+        # `await`, avoids ever hitting that path downstream — same fix
+        # already applied to `SubscriptionRepository.save`.
+        await self._session.refresh(plan)
