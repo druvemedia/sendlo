@@ -28,7 +28,7 @@ from sendlo_shared.redis import RedisClient
 
 logger = get_logger("auth-service.otp_service")
 
-Channel = Literal["email", "phone"]
+Channel = Literal["email", "phone", "admin_email"]
 
 _DAILY_WINDOW_SECONDS = 86400
 
@@ -81,7 +81,12 @@ class OtpService:
             ttl_seconds=self._settings.otp_expire_seconds,
         )
 
-        if channel == "email":
+        # `admin_email` (Admin Panel Phase 1.1 hardening, Phase 4) is a
+        # distinct Redis-key namespace from `email` — so an admin and a
+        # creator resetting with the same address never collide on
+        # `otp:{channel}:{identifier}` — but dispatches through the same
+        # email sender; it was never a phone channel.
+        if channel in ("email", "admin_email"):
             await self._email_sender.send_otp_email(to=identifier, code=code)
         else:
             await self._sms_sender.send_otp_sms(phone=identifier, code=code)

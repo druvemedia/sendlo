@@ -74,12 +74,11 @@ from a spec sheet, not from assumptions):
    Given how small and fully-enumerated this backend is, an uncovered case is more likely a real product
    decision to raise than a documentation miss.
 
-## 3. Stack recommendation (not mandatory)
+## 3. Stack
 
-No existing admin-panel frontend code exists in this repo to match conventions against — you're starting
-from zero. A React SPA (Vite) or a Next.js app both work well; Next.js keeps stack parity with the
-creator-facing web app if the same team maintains both, but SSR buys little for an internal,
-always-authenticated tool. Whichever you choose:
+**React + Vite (SPA), confirmed** — no SSR/routing-layer auth to build against `admin-service`'s stateless,
+refresh-less JWT (Chapter 1.5), and no shared toolchain constraint pulling this toward Next.js. Use whatever
+project already exists rather than re-scaffolding. Regardless of scaffold specifics:
 
 - An admin-UI component kit (e.g. shadcn/ui, Ant Design, Mantine) will save real time here — this is a
   data-table-and-form-heavy app (6 of 8 screens in Chapter 5.2 are paginated lists or CRUD forms), not a

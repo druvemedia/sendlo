@@ -15,7 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
-from tests._helpers import auth_header, create_real_admin
+from tests._helpers import auth_header, create_real_admin, create_real_admin_with_password
 
 
 @pytest.fixture
@@ -69,3 +69,82 @@ def test_creator_jwt_is_rejected_by_admin_auth(client):
 
     response = client.get("/api/v1/admin/auth/me", headers=auth_header(creator_token))
     assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_login_returns_access_and_refresh_tokens(client):
+    admin_user = await create_real_admin_with_password(roles=["ANALYST"])
+
+    response = client.post(
+        "/api/v1/admin/auth/login", json={"email": admin_user.email, "password": "a-real-password-1"}
+    )
+
+    assert response.status_code == 200
+    body = response.json()["data"]
+    assert body["access_token"] and body["refresh_token"]
+    assert body["access_token"] != body["refresh_token"]
+    assert body["expires_in"] > 0
+
+
+@pytest.mark.asyncio
+async def test_refresh_issues_a_new_token_pair(client):
+    admin_user = await create_real_admin_with_password(roles=["ANALYST"])
+    login_response = client.post(
+        "/api/v1/admin/auth/login", json={"email": admin_user.email, "password": "a-real-password-1"}
+    )
+    refresh_token = login_response.json()["data"]["refresh_token"]
+
+    response = client.post("/api/v1/admin/auth/refresh", json={"refresh_token": refresh_token})
+
+    assert response.status_code == 200
+    assert response.json()["data"]["refresh_token"] != refresh_token
+
+
+@pytest.mark.asyncio
+async def test_refresh_rejects_a_reused_token(client):
+    admin_user = await create_real_admin_with_password(roles=["ANALYST"])
+    login_response = client.post(
+        "/api/v1/admin/auth/login", json={"email": admin_user.email, "password": "a-real-password-1"}
+    )
+    refresh_token = login_response.json()["data"]["refresh_token"]
+    client.post("/api/v1/admin/auth/refresh", json={"refresh_token": refresh_token})  # rotates it out
+
+    response = client.post("/api/v1/admin/auth/refresh", json={"refresh_token": refresh_token})
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_logout_revokes_the_session_so_refresh_then_fails(client):
+    admin_user = await create_real_admin_with_password(roles=["ANALYST"])
+    login_response = client.post(
+        "/api/v1/admin/auth/login", json={"email": admin_user.email, "password": "a-real-password-1"}
+    )
+    data = login_response.json()["data"]
+
+    logout_response = client.post("/api/v1/admin/auth/logout", headers=auth_header(data["access_token"]))
+    assert logout_response.status_code == 200
+
+    refresh_response = client.post("/api/v1/admin/auth/refresh", json={"refresh_token": data["refresh_token"]})
+    assert refresh_response.status_code == 401
+
+
+def test_logout_requires_authentication(client):
+    response = client.post("/api/v1/admin/auth/logout")
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_password_forgot_does_not_reveal_whether_the_email_exists(client):
+    response = client.post("/api/v1/admin/auth/password/forgot", json={"email": "nobody-at-all@example.com"})
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_password_reset_rejects_wrong_code(client):
+    admin_user = await create_real_admin_with_password(roles=["ANALYST"])
+
+    response = client.post(
+        "/api/v1/admin/auth/password/reset",
+        json={"email": admin_user.email, "code": "000000", "new_password": "a-new-password-1"},
+    )
+    assert response.status_code == 422

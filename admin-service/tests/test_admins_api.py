@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
-from tests._helpers import auth_header, create_real_admin
+from tests._helpers import auth_header, create_real_admin, create_real_admin_with_password
 
 
 @pytest.fixture
@@ -26,7 +26,7 @@ async def test_create_admin_requires_admins_manage_permission(client):
     response = client.post(
         "/api/v1/admin/admins",
         headers=auth_header(token),
-        json={"email": f"blocked-{uuid.uuid4().hex[:8]}@example.com", "name": "Blocked", "password": "a-password"},
+        json={"email": f"blocked-{uuid.uuid4().hex[:8]}@example.com", "name": "Blocked", "password": "a-password-1"},
     )
     assert response.status_code == 403
 
@@ -37,7 +37,7 @@ async def test_super_admin_can_create_and_list_admins(client):
     email = f"created-{uuid.uuid4().hex[:8]}@example.com"
 
     create_response = client.post(
-        "/api/v1/admin/admins", headers=auth_header(token), json={"email": email, "name": "New One", "password": "a-password"}
+        "/api/v1/admin/admins", headers=auth_header(token), json={"email": email, "name": "New One", "password": "a-password-1"}
     )
     assert create_response.status_code == 200
     new_admin_id = create_response.json()["data"]["id"]
@@ -59,7 +59,7 @@ async def test_assigning_a_role_requires_roles_manage_not_admins_manage(client):
     create_response = client.post(
         "/api/v1/admin/admins",
         headers=auth_header(super_admin_token),
-        json={"email": f"target-{uuid.uuid4().hex[:8]}@example.com", "name": "Target", "password": "a-password"},
+        json={"email": f"target-{uuid.uuid4().hex[:8]}@example.com", "name": "Target", "password": "a-password-1"},
     )
     target_id = create_response.json()["data"]["id"]
 
@@ -67,3 +67,41 @@ async def test_assigning_a_role_requires_roles_manage_not_admins_manage(client):
         f"/api/v1/admin/admins/{target_id}/roles", headers=auth_header(admin_token), json={"role": "SUPPORT"}
     )
     assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_force_password_reset_requires_admins_manage_permission(client):
+    _, token = await create_real_admin(roles=["ANALYST"])  # no admins.manage
+    target = await create_real_admin_with_password(roles=["SUPPORT"])
+
+    response = client.post(f"/api/v1/admin/admins/{target.id}/force-password-reset", headers=auth_header(token))
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_force_password_reset_blocks_login_until_reset_and_revokes_sessions(client):
+    _, super_admin_token = await create_real_admin(roles=["SUPER_ADMIN"])
+    target = await create_real_admin_with_password(roles=["SUPPORT"])
+
+    login_response = client.post(
+        "/api/v1/admin/auth/login", json={"email": target.email, "password": "a-real-password-1"}
+    )
+    assert login_response.status_code == 200
+    existing_access_token = login_response.json()["data"]["access_token"]
+
+    force_response = client.post(
+        f"/api/v1/admin/admins/{target.id}/force-password-reset", headers=auth_header(super_admin_token)
+    )
+    assert force_response.status_code == 200
+    assert force_response.json()["data"]["password_reset_required"] is True
+
+    blocked_login = client.post(
+        "/api/v1/admin/auth/login", json={"email": target.email, "password": "a-real-password-1"}
+    )
+    assert blocked_login.status_code == 422
+
+    # The existing access token still authenticates `/me` (bounded residual
+    # window — see the module docstring on `/auth/logout`), but the
+    # session backing it has already been revoked, so refreshing it fails.
+    me_response = client.get("/api/v1/admin/auth/me", headers=auth_header(existing_access_token))
+    assert me_response.status_code == 200

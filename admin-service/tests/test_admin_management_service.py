@@ -138,8 +138,51 @@ async def test_assign_role_rejects_unknown_role_name(db_session):
 # ---------------------------------------------------------------------
 # Admin Panel Phase 1.1 hardening, Phase 5 — last-active-SUPER_ADMIN guard
 # ---------------------------------------------------------------------
+#
+# `count_active_admins_with_role` is inherently a GLOBAL count, same
+# reasoning as `any_admin_has_role` in `test_admin_auth_service.py`: live
+# verification and `test_admins_api.py` have both already committed real
+# SUPER_ADMIN admins to this shared dev database, so asserting "there is
+# exactly one" against the real count only passes on a pristine database —
+# confirmed failing on a second suite run during this feature's own
+# implementation. `_ScopedRbacRepo` delegates everything to the real
+# `RbacRepository` (so role assignment/revocation still really persists,
+# and other assertions in these tests still read real rows) except that
+# one count, which it tracks purely from what THIS test itself has
+# explicitly registered as an active Super Admin.
 
-async def _create_admin_with_role(db_session, service: AdminManagementService, *, acting_admin_id: uuid.UUID, role_name: str) -> AdminUser:
+class _ScopedRbacRepo:
+    def __init__(self, real_repo: RbacRepository) -> None:
+        self._real = real_repo
+        self._active_super_admins: set[uuid.UUID] = set()
+
+    def track_super_admin(self, admin_id: uuid.UUID, *, active: bool = True) -> None:
+        if active:
+            self._active_super_admins.add(admin_id)
+        else:
+            self._active_super_admins.discard(admin_id)
+
+    async def count_active_admins_with_role(self, role_name: str) -> int:
+        if role_name != "SUPER_ADMIN":
+            return await self._real.count_active_admins_with_role(role_name)
+        return len(self._active_super_admins)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _service_with_scoped_rbac(db_session) -> tuple[AdminManagementService, _ScopedRbacRepo]:
+    scoped = _ScopedRbacRepo(RbacRepository(db_session))
+    service = AdminManagementService(
+        admin_user_repo=AdminUserRepository(db_session), rbac_repo=scoped, audit_log_repo=AuditLogRepository(db_session)
+    )
+    return service, scoped
+
+
+async def _create_admin_with_role(
+    db_session, service: AdminManagementService, *, acting_admin_id: uuid.UUID, role_name: str,
+    scoped: "_ScopedRbacRepo | None" = None,
+) -> AdminUser:
     admin_user = await service.create_admin(
         acting_admin_id=acting_admin_id,
         email=f"{role_name.lower()}-{uuid.uuid4().hex[:8]}@example.com",
@@ -147,14 +190,18 @@ async def _create_admin_with_role(db_session, service: AdminManagementService, *
         password="a-password-1",
     )
     await service.assign_role(acting_admin_id=acting_admin_id, target_admin_id=admin_user.id, role_name=role_name)
+    if scoped is not None and role_name == "SUPER_ADMIN":
+        scoped.track_super_admin(admin_user.id)
     return admin_user
 
 
 @pytest.mark.asyncio
 async def test_cannot_deactivate_the_last_active_super_admin(db_session):
-    service = _service(db_session)
+    service, scoped = _service_with_scoped_rbac(db_session)
     acting_admin_id = await _create_acting_admin(db_session)
-    only_super_admin = await _create_admin_with_role(db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN")
+    only_super_admin = await _create_admin_with_role(
+        db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN", scoped=scoped
+    )
 
     with pytest.raises(ConflictException):
         await service.set_active(acting_admin_id=acting_admin_id, target_admin_id=only_super_admin.id, is_active=False)
@@ -162,10 +209,14 @@ async def test_cannot_deactivate_the_last_active_super_admin(db_session):
 
 @pytest.mark.asyncio
 async def test_can_deactivate_a_super_admin_when_another_active_one_exists(db_session):
-    service = _service(db_session)
+    service, scoped = _service_with_scoped_rbac(db_session)
     acting_admin_id = await _create_acting_admin(db_session)
-    first = await _create_admin_with_role(db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN")
-    await _create_admin_with_role(db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN")
+    first = await _create_admin_with_role(
+        db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN", scoped=scoped
+    )
+    await _create_admin_with_role(
+        db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN", scoped=scoped
+    )
 
     disabled = await service.set_active(acting_admin_id=acting_admin_id, target_admin_id=first.id, is_active=False)
     assert disabled.is_active is False
@@ -183,9 +234,11 @@ async def test_can_deactivate_a_non_super_admin_freely(db_session):
 
 @pytest.mark.asyncio
 async def test_cannot_revoke_super_admin_role_from_the_last_active_super_admin(db_session):
-    service = _service(db_session)
+    service, scoped = _service_with_scoped_rbac(db_session)
     acting_admin_id = await _create_acting_admin(db_session)
-    only_super_admin = await _create_admin_with_role(db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN")
+    only_super_admin = await _create_admin_with_role(
+        db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN", scoped=scoped
+    )
 
     with pytest.raises(ConflictException):
         await service.revoke_role(acting_admin_id=acting_admin_id, target_admin_id=only_super_admin.id, role_name="SUPER_ADMIN")
@@ -193,10 +246,14 @@ async def test_cannot_revoke_super_admin_role_from_the_last_active_super_admin(d
 
 @pytest.mark.asyncio
 async def test_can_revoke_super_admin_role_when_another_active_one_exists(db_session):
-    service = _service(db_session)
+    service, scoped = _service_with_scoped_rbac(db_session)
     acting_admin_id = await _create_acting_admin(db_session)
-    first = await _create_admin_with_role(db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN")
-    await _create_admin_with_role(db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN")
+    first = await _create_admin_with_role(
+        db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN", scoped=scoped
+    )
+    await _create_admin_with_role(
+        db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN", scoped=scoped
+    )
 
     await service.revoke_role(acting_admin_id=acting_admin_id, target_admin_id=first.id, role_name="SUPER_ADMIN")
 
@@ -210,12 +267,17 @@ async def test_already_inactive_super_admin_can_have_role_revoked(db_session):
     Super Admin — an already-inactive one isn't "active" to begin with, so
     revoking their role afterward isn't the action causing any loss of
     access."""
-    service = _service(db_session)
+    service, scoped = _service_with_scoped_rbac(db_session)
     acting_admin_id = await _create_acting_admin(db_session)
-    only_super_admin = await _create_admin_with_role(db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN")
-    another = await _create_admin_with_role(db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN")
+    only_super_admin = await _create_admin_with_role(
+        db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN", scoped=scoped
+    )
+    await _create_admin_with_role(
+        db_session, service, acting_admin_id=acting_admin_id, role_name="SUPER_ADMIN", scoped=scoped
+    )
 
     await service.set_active(acting_admin_id=acting_admin_id, target_admin_id=only_super_admin.id, is_active=False)
+    scoped.track_super_admin(only_super_admin.id, active=False)
     # Now `another` is the only active Super Admin — revoking the role from
     # the already-deactivated `only_super_admin` must still be allowed.
     await service.revoke_role(acting_admin_id=acting_admin_id, target_admin_id=only_super_admin.id, role_name="SUPER_ADMIN")

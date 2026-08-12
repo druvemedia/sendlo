@@ -1,6 +1,14 @@
-"""Persistence for `AdminAuditLog`. `record()` is called synchronously, in
-the same transaction as the action it's describing — same reasoning as
-payment-service's own `payment.audit_log` (`AuditLogRepository.record`)."""
+"""Persistence for `AdminAuditLog`. `record()` commits immediately rather
+than just flushing — Admin Panel Phase 1.1 hardening, Phase 1 found the
+bug this avoids: `Database.get_session()` rolls back the whole request's
+session on any exception, so a route that records a FAILURE audit entry
+and then re-raises the same exception (see `PlanAdminService`) would
+otherwise have that very entry silently rolled back along with everything
+else — the audit record disappearing is exactly the scenario it exists to
+capture. Every current call site already treats `record()` as its last
+meaningful write, so committing early here never truncates a write that
+needed to happen after it. Same reasoning as `SessionRepository.revoke()`
+(auth-service) and `AdminSessionRepository.revoke()`."""
 
 import uuid
 
@@ -31,7 +39,7 @@ class AuditLogRepository:
             payload=payload or {},
         )
         self._session.add(entry)
-        await self._session.flush()
+        await self._session.commit()
         return entry
 
     async def list_page(self, *, offset: int, limit: int) -> tuple[list[AdminAuditLog], int]:

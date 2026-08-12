@@ -49,3 +49,26 @@ async def create_real_admin(*, roles: list[str]) -> tuple[AdminUser, str]:
 
 def auth_header(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+async def create_real_admin_with_password(*, roles: list[str], password: str = "a-real-password-1") -> AdminUser:
+    """Unlike `create_real_admin`, this sets a REAL, known password so the
+    caller can exercise `/auth/login` for real — needed for
+    refresh/logout/password-reset tests, since only a genuine `/auth/login`
+    call creates an `AdminSession` row and embeds a `sid` claim (`
+    create_real_admin`'s directly-minted token has neither)."""
+    async with database.session_scope() as session:
+        admin_user = AdminUser(
+            email=f"test-{uuid.uuid4().hex[:10]}@example.com",
+            name="Test Admin",
+            password_hash=hash_password(password),
+        )
+        await AdminUserRepository(session).save(admin_user)
+
+        rbac_repo = RbacRepository(session)
+        for role_name in roles:
+            role = await rbac_repo.get_role_by_name(role_name)
+            await rbac_repo.assign_role(admin_user_id=admin_user.id, role_id=role.id)
+
+    await database.dispose()
+    return admin_user
