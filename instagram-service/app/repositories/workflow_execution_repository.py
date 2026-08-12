@@ -221,6 +221,21 @@ class WorkflowExecutionRepository:
             return False
         return True
 
+    async def extend_waiting_step(self, step: WorkflowExecutionStep, *, expires_at: datetime) -> None:
+        """Re-arms an ALREADY-WAITING step's deadline and increments its
+        attempt count, without touching its status (still WAITING) or
+        `started_at` (unchanged — reflects when the step first began
+        waiting, not this particular retry). Used by `FOLLOW_GATE`'s
+        NOT_FOLLOWING/transient-error retry loop
+        (`WorkflowEngine.resume_follow_gate`) — the one gap
+        `WAIT_FOR_MESSAGE`'s own state machine never needed: nothing else
+        in this codebase returns a step to WAITING after it's already
+        reached that state once.
+        """
+        step.interaction_expires_at = expires_at
+        step.attempts += 1
+        await self._session.flush()
+
     async def mark_conversation_opened(self, execution: WorkflowExecution) -> None:
         """Set once, the first time a real inbound message resumes this
         execution — see `WorkflowExecution.conversation_open`'s docstring.

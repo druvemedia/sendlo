@@ -30,6 +30,7 @@ from sendlo_shared.event_bus import (
     BaseEvent,
     CommentReceivedEvent,
     DMSentEvent,
+    FollowGateCheckedEvent,
     InstagramAccountConnectedEvent,
     InstagramAccountProfileSnapshotEvent,
     InstagramMessageReceivedEvent,
@@ -140,6 +141,17 @@ def map_event(event: BaseEvent) -> EventDimensions:  # noqa: C901 - one branch p
             product_area="automation", channel="instagram",
             entity_type="automation", entity_id=event.automation_id,
         )
+    if isinstance(event, FollowGateCheckedEvent):
+        # Follow to Get Link: the funnel source (comments -> content
+        # requests -> follow checks -> verified -> delivered) — same
+        # dimension shape as the other workflow-step events above, keyed
+        # on automation_id so per-automation follow-gate conversion can be
+        # queried the same way any other automation metric already is.
+        return EventDimensions(
+            source="instagram-service", actor_type="SYSTEM", workspace_id=event.user_id,
+            product_area="automation", channel="instagram", channel_account_id=event.instagram_account_id,
+            entity_type="automation", entity_id=event.automation_id,
+        )
     if isinstance(event, InstagramMessageReceivedEvent):
         return EventDimensions(
             source="webhook-service", actor_type="SYSTEM", product_area="messaging", channel="instagram",
@@ -194,6 +206,7 @@ SUBSCRIBED_EVENT_NAMES: list[str] = [
     "workflow_step.completed",
     "workflow_step.failed",
     "workflow.completed",
+    "follow_gate.checked",
     "instagram_message.received",
     "instagram_postback.received",
     "payment.succeeded",

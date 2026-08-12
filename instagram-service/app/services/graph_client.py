@@ -33,6 +33,56 @@ def _redact_params(params: dict | None) -> dict | None:
     return {key: (_REDACTED if key == "access_token" else value) for key, value in params.items()}
 
 
+class MetaConsentRequiredError(ExternalServiceException):
+    """Meta's own "User consent is required to access the user profile"
+    error — the specific, expected outcome if this user hasn't (yet, per
+    Meta's documented consent model) messaged the business or clicked an
+    icebreaker/persistent-menu/button interaction. A bare comment does not
+    establish consent. See `FollowVerificationService`'s module docstring
+    (instagram-service) for the full citation and the still-open question
+    of whether Sendlo's own Private-Reply-then-button-tap pattern satisfies
+    this in practice.
+    """
+
+
+class MetaGraphRateLimitedError(ExternalServiceException):
+    """Meta's own Graph API rate limit rejected the call — distinct from
+    `app.services.exceptions.MetaRateLimited`, which is Sendlo's own
+    pre-flight limiter (`MetaRateLimiter`) tripping *before* ever calling
+    Meta. This is Meta's API itself rejecting the request after the fact.
+    """
+
+
+# Meta's documented Graph-API-wide rate-limit error codes (not IG-specific):
+# developers.facebook.com/docs/graph-api/guides/error-handling. Used as a
+# defensive fallback alongside the HTTP 429 status itself.
+_RATE_LIMIT_ERROR_CODES = frozenset({4, 17, 32, 613})
+
+
+def _classify_follow_status_error(response: httpx.Response) -> ExternalServiceException:
+    """Meta's exact error code/subcode for "user consent required" isn't
+    confirmed by documentation alone (see `get_user_follow_status`'s
+    docstring) — this pattern-matches defensively on the response body's
+    error message/status rather than assuming one exact shape, and falls
+    back to a generic `ExternalServiceException` (never a guess at meaning)
+    for anything unrecognized. Callers must map that generic case to
+    `FollowCheckStatus.UNKNOWN`/`TEMPORARY_ERROR`, never to NOT_FOLLOWING.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    meta_error = body.get("error", {}) if isinstance(body, dict) else {}
+    message = str(meta_error.get("message", ""))
+    code = meta_error.get("code")
+
+    if "consent" in message.lower():
+        return MetaConsentRequiredError(f"Meta requires user consent for this profile lookup: {message}")
+    if response.status_code == 429 or code in _RATE_LIMIT_ERROR_CODES:
+        return MetaGraphRateLimitedError(f"Meta Graph API rate limit: {message or response.text}")
+    return ExternalServiceException(f"Meta Graph API request failed: {response.text}")
+
+
 def _build_message_body(message: str, buttons: list[dict] | None) -> dict:
     """Plain `{"text": ...}`, or a Button Template attachment when `buttons`
     is given — confirmed live to work on both `send_dm` (Private Reply) and
@@ -389,6 +439,57 @@ class InstagramGraphClient:
             "/me",
             params={"fields": self._ACCOUNT_DETAIL_FIELDS, "access_token": access_token},
         )
+
+    # ------------------------------------------------------------------
+    # Follow verification (Follow to Get Link) — Instagram User Profile API
+    # ------------------------------------------------------------------
+    _FOLLOW_STATUS_FIELDS = "is_user_follow_business"
+
+    async def get_user_follow_status(self, *, instagram_scoped_id: str, access_token: str) -> dict:
+        """`GET /{IGSID}?fields=is_user_follow_business` — whether this
+        Instagram user follows the connected account, per Meta's documented
+        Instagram User Profile API (Instagram Login scopes
+        `instagram_business_basic`+`instagram_business_manage_messages`,
+        already part of `settings.meta_oauth_scopes`).
+
+        Requires Meta's own "user consent" precondition to already be met
+        for this specific `instagram_scoped_id`: they've messaged the
+        business, or clicked an icebreaker/persistent-menu/button
+        interaction — a bare comment does NOT establish it. See
+        `app/services/follow_verification.py`'s module docstring for the
+        full citation and the still-open question of whether Sendlo's own
+        Private-Reply-then-button-tap pattern satisfies this in practice —
+        that uncertainty is exactly why this method raises a *specific*,
+        recognizable exception for the consent-required case rather than a
+        generic one.
+
+        Raises `MetaConsentRequiredError`/`MetaGraphRateLimitedError` for
+        those two recognized shapes, or a generic `ExternalServiceException`
+        for anything else — callers must never guess at what an
+        unrecognized error means (see `FollowCheckStatus.UNKNOWN`).
+        """
+        try:
+            response = await self._http.get(
+                f"/{instagram_scoped_id}",
+                params={"fields": self._FOLLOW_STATUS_FIELDS, "access_token": access_token},
+            )
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            self._log_graph_error(
+                path=f"/{instagram_scoped_id}",
+                params={"fields": self._FOLLOW_STATUS_FIELDS},
+                json_body=None,
+                response=exc.response,
+            )
+            raise _classify_follow_status_error(exc.response) from exc
+        except httpx.HTTPError as exc:
+            logger.error(
+                "graph_api.transport_error", extra={"path": f"/{instagram_scoped_id}", "error": str(exc)}
+            )
+            raise ExternalServiceException(
+                f"Meta Graph API request to /{instagram_scoped_id} failed: {exc}"
+            ) from exc
+        return response.json()
 
     # ------------------------------------------------------------------
     # Webhook subscription

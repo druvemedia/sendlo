@@ -325,6 +325,29 @@ class WorkflowCompletedEvent(BaseEvent):
     completed_at: datetime
 
 
+class FollowGateCheckedEvent(BaseEvent):
+    """Published by `WorkflowEngine.resume_follow_gate` on every follow-gate
+    verification attempt (Follow to Get Link feature) — one event per tap
+    of "I'm Following", not just on the final outcome, so the funnel
+    (comments -> content requests -> follow checks -> verified -> delivered)
+    and the `follow_verification_consent_required` rate specifically (the
+    signal this feature's staged rollout depends on — see
+    `instagram-service/app/services/follow_verification.py`'s module
+    docstring) are both fully observable from this one event stream.
+    """
+
+    event_name: Literal["follow_gate.checked"] = "follow_gate.checked"
+
+    workflow_execution_id: str
+    automation_id: str
+    user_id: str
+    instagram_account_id: str
+    recipient_id: str
+    step_order: int
+    attempt: int
+    status: Literal["FOLLOWING", "NOT_FOLLOWING", "CONSENT_REQUIRED", "RATE_LIMITED", "TEMPORARY_ERROR", "UNKNOWN"]
+
+
 class UserRegisteredEvent(BaseEvent):
     """Published by auth-service right after a new account is created.
 
@@ -725,6 +748,7 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     WorkflowStepCompletedEvent.model_fields["event_name"].default: WorkflowStepCompletedEvent,
     WorkflowStepFailedEvent.model_fields["event_name"].default: WorkflowStepFailedEvent,
     WorkflowCompletedEvent.model_fields["event_name"].default: WorkflowCompletedEvent,
+    FollowGateCheckedEvent.model_fields["event_name"].default: FollowGateCheckedEvent,
     UserRegisteredEvent.model_fields["event_name"].default: UserRegisteredEvent,
     UserLoggedInEvent.model_fields["event_name"].default: UserLoggedInEvent,
     AuthSecurityEvent.model_fields["event_name"].default: AuthSecurityEvent,

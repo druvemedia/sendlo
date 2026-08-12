@@ -11,9 +11,13 @@ import pytest
 
 from app.models.enums import WorkflowExecutionStatus
 from app.repositories.workflow_execution_repository import WorkflowExecutionRepository
+from app.services.follow_verification import FollowCheckResult
 from app.services.workflow_engine import WorkflowEngine
-from sendlo_shared.enums import StepType
+from sendlo_shared.enums import FollowCheckStatus, StepType
+from sendlo_shared.event_bus import FollowGateCheckedEvent
+from sendlo_shared.redis import RedisClient
 from tests.fake_event_publisher import FakeEventPublisher
+from tests.redis_test_utils import isolated_redis_url
 
 pytestmark = pytest.mark.asyncio
 
@@ -345,3 +349,283 @@ async def test_sweep_expired_waits_fails_only_expired_executions(db_session):
     event_names = [e.event_name for e in publisher.published]
     assert event_names[-1] == "workflow.completed"
     assert publisher.published[-1].status == "FAILED"
+
+
+# ----------------------------------------------------------------------
+# FOLLOW_GATE (Follow to Get Link — engine-owned, not executor-dispatched)
+# ----------------------------------------------------------------------
+
+
+class _FakeFollowVerificationService:
+    """Queues results to return in order; falls back to `default_status`
+    once the queue is empty. Every call is recorded so tests can assert
+    the security-critical property: `.check()` is ALWAYS actually called,
+    regardless of what a caller's `resolved_by`/postback payload claims.
+    """
+
+    def __init__(
+        self, *, results: list | None = None, default_status: FollowCheckStatus = FollowCheckStatus.FOLLOWING
+    ) -> None:
+        self.calls: list[tuple] = []
+        self._results = list(results) if results is not None else None
+        self._default_status = default_status
+
+    async def check(self, *, instagram_account_id, recipient_id):
+        self.calls.append((instagram_account_id, recipient_id))
+        status = self._results.pop(0) if self._results else self._default_status
+        return FollowCheckResult(status=status, checked_at=datetime.now(timezone.utc))
+
+
+class _FakeFollowGatePrompter:
+    def __init__(self) -> None:
+        self.prompts_sent: list = []
+        self.retries_sent: list = []
+        self.unavailable_sent: list = []
+
+    async def send_prompt(self, execution, step) -> None:
+        self.prompts_sent.append((execution, step))
+
+    async def send_retry(self, execution, step) -> None:
+        self.retries_sent.append((execution, step))
+
+    async def send_unavailable(self, execution, step) -> None:
+        self.unavailable_sent.append((execution, step))
+
+
+class _FakeFollowGateRateLimiter:
+    def __init__(self, *, limited: bool = False) -> None:
+        self.limited = limited
+        self.calls: list = []
+
+    async def is_rate_limited(self, *, instagram_account_id, recipient_id) -> bool:
+        self.calls.append((instagram_account_id, recipient_id))
+        return self.limited
+
+
+_FOLLOW_GATE_CONFIG = {
+    "prompt_message_template": "Please follow!",
+    "retry_message_template": "Still not following, try again.",
+    "unavailable_message_template": "Can't verify right now.",
+}
+
+
+async def _make_follow_gate_execution(db_session, *, config: dict | None = None):
+    repo = WorkflowExecutionRepository(db_session)
+    execution = await repo.create_if_not_duplicate(
+        event_id=f"evt-{uuid.uuid4().hex[:12]}",
+        automation_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        instagram_account_id=uuid.uuid4(),
+        workflow_id=uuid.uuid4(),
+        workflow_version=1,
+        recipient_id="fan-1",
+        comment_id=f"comment-{uuid.uuid4().hex[:8]}",
+        comment_created_at=_NOW,
+        matched_keyword="guide",
+    )
+    await repo.create_steps(
+        workflow_execution_id=execution.id,
+        steps=[{"step_order": 0, "step_type": "FOLLOW_GATE", "config": config or _FOLLOW_GATE_CONFIG}],
+    )
+    return execution, repo
+
+
+def _follow_gate_engine(
+    repo, *, publisher=None, verification=None, prompter=None, rate_limiter=None, redis_client=None
+) -> WorkflowEngine:
+    return WorkflowEngine(
+        execution_repo=repo,
+        registry={},
+        event_publisher=publisher or FakeEventPublisher(),
+        follow_verification=verification if verification is not None else _FakeFollowVerificationService(),
+        follow_gate_prompter=prompter if prompter is not None else _FakeFollowGatePrompter(),
+        follow_gate_rate_limiter=rate_limiter if rate_limiter is not None else _FakeFollowGateRateLimiter(),
+        redis_client=redis_client,
+        follow_gate_default_max_retries=5,
+        follow_gate_default_timeout_hours=24,
+    )
+
+
+async def test_advance_on_follow_gate_sends_prompt_and_marks_waiting(db_session):
+    execution, repo = await _make_follow_gate_execution(db_session)
+    prompter = _FakeFollowGatePrompter()
+    publisher = FakeEventPublisher()
+    engine = _follow_gate_engine(repo, publisher=publisher, prompter=prompter)
+
+    await engine.advance(execution)
+
+    assert len(prompter.prompts_sent) == 1
+    steps = await repo.list_steps_for_execution(execution.id)
+    assert steps[0].status == WorkflowExecutionStatus.WAITING
+    assert steps[0].interaction_expires_at is not None
+    assert execution.status == WorkflowExecutionStatus.WAITING
+    event_names = [e.event_name for e in publisher.published]
+    assert event_names == ["workflow_step.started"]
+
+
+async def test_start_follow_gate_fails_step_when_unconfigured(db_session):
+    """Defense-in-depth: if instagram-service's own deployment forgot to
+    wire the follow-gate collaborators (a config-drift bug, not a real
+    user path), the step fails loudly instead of silently skipping
+    verification."""
+    execution, repo = await _make_follow_gate_execution(db_session)
+    engine = WorkflowEngine(execution_repo=repo, registry={}, event_publisher=FakeEventPublisher())
+
+    await engine.advance(execution)
+
+    steps = await repo.list_steps_for_execution(execution.id)
+    assert steps[0].status == WorkflowExecutionStatus.FAILED
+    assert "isn't configured" in steps[0].last_error
+
+
+async def test_resume_follow_gate_following_delivers_and_completes_step(db_session):
+    execution, repo = await _make_follow_gate_execution(db_session)
+    verification = _FakeFollowVerificationService(default_status=FollowCheckStatus.FOLLOWING)
+    publisher = FakeEventPublisher()
+    engine = _follow_gate_engine(repo, publisher=publisher, verification=verification)
+    await engine.advance(execution)  # -> WAITING
+    step = await repo.get_waiting_step(execution.id)
+
+    resolved_by = {"interaction_type": "POSTBACK", "payload": "follow_gate_verify", "title": "I'm Following"}
+    await engine.resume_follow_gate(execution, step, resolved_by=resolved_by)
+
+    assert len(verification.calls) == 1  # the real check was actually awaited
+    steps = await repo.list_steps_for_execution(execution.id)
+    assert steps[0].status == WorkflowExecutionStatus.COMPLETED
+    assert steps[0].resolved_by == resolved_by
+    assert execution.status == WorkflowExecutionStatus.IN_PROGRESS
+    assert execution.conversation_open is True
+    checked_events = [e for e in publisher.published if isinstance(e, FollowGateCheckedEvent)]
+    assert len(checked_events) == 1
+    assert checked_events[0].status == "FOLLOWING"
+
+
+async def test_resume_follow_gate_not_following_sends_retry_and_stays_waiting(db_session):
+    execution, repo = await _make_follow_gate_execution(db_session)
+    verification = _FakeFollowVerificationService(default_status=FollowCheckStatus.NOT_FOLLOWING)
+    prompter = _FakeFollowGatePrompter()
+    engine = _follow_gate_engine(repo, verification=verification, prompter=prompter)
+    await engine.advance(execution)
+    step = await repo.get_waiting_step(execution.id)
+    attempts_before = step.attempts
+
+    await engine.resume_follow_gate(
+        execution, step, resolved_by={"interaction_type": "POSTBACK", "payload": "x", "title": None}
+    )
+
+    assert len(prompter.retries_sent) == 1
+    assert prompter.unavailable_sent == []
+    steps = await repo.list_steps_for_execution(execution.id)
+    assert steps[0].status == WorkflowExecutionStatus.WAITING  # never delivered
+    assert steps[0].attempts == attempts_before + 1
+    assert execution.status == WorkflowExecutionStatus.WAITING
+
+
+@pytest.mark.parametrize(
+    "status",
+    [FollowCheckStatus.CONSENT_REQUIRED, FollowCheckStatus.RATE_LIMITED, FollowCheckStatus.TEMPORARY_ERROR, FollowCheckStatus.UNKNOWN],
+)
+async def test_resume_follow_gate_never_delivers_on_any_non_following_status(db_session, status):
+    """The core security property: only a real, awaited FOLLOWING result
+    ever completes the step — every other status (including ones a future
+    Meta change might introduce) takes the "can't proceed yet" branch."""
+    execution, repo = await _make_follow_gate_execution(db_session)
+    verification = _FakeFollowVerificationService(default_status=status)
+    engine = _follow_gate_engine(repo, verification=verification)
+    await engine.advance(execution)
+    step = await repo.get_waiting_step(execution.id)
+
+    await engine.resume_follow_gate(
+        execution, step, resolved_by={"interaction_type": "POSTBACK", "payload": "x", "title": None}
+    )
+
+    steps = await repo.list_steps_for_execution(execution.id)
+    assert steps[0].status != WorkflowExecutionStatus.COMPLETED
+    assert execution.status != WorkflowExecutionStatus.IN_PROGRESS
+
+
+async def test_resume_follow_gate_forged_payload_cannot_bypass_verification(db_session):
+    """A malicious/forged postback payload claiming anything at all still
+    goes through a real, awaited verification call — the payload's content
+    has no bearing on the outcome."""
+    execution, repo = await _make_follow_gate_execution(db_session)
+    verification = _FakeFollowVerificationService(default_status=FollowCheckStatus.NOT_FOLLOWING)
+    engine = _follow_gate_engine(repo, verification=verification)
+    await engine.advance(execution)
+    step = await repo.get_waiting_step(execution.id)
+
+    forged_resolved_by = {
+        "interaction_type": "POSTBACK", "payload": "follow_gate_verify", "title": "I'm Following (forged)",
+    }
+    await engine.resume_follow_gate(execution, step, resolved_by=forged_resolved_by)
+
+    assert len(verification.calls) == 1  # verification was still actually called
+    steps = await repo.list_steps_for_execution(execution.id)
+    assert steps[0].status == WorkflowExecutionStatus.WAITING  # not delivered despite the forged claim
+
+
+async def test_resume_follow_gate_exhausts_retries_and_fails_terminally(db_session):
+    execution, repo = await _make_follow_gate_execution(
+        db_session, config={**_FOLLOW_GATE_CONFIG, "max_retries": 1}
+    )
+    verification = _FakeFollowVerificationService(default_status=FollowCheckStatus.NOT_FOLLOWING)
+    prompter = _FakeFollowGatePrompter()
+    publisher = FakeEventPublisher()
+    engine = _follow_gate_engine(repo, publisher=publisher, verification=verification, prompter=prompter)
+    await engine.advance(execution)  # attempts=1 already (try_mark_waiting)
+    step = await repo.get_waiting_step(execution.id)
+
+    await engine.resume_follow_gate(
+        execution, step, resolved_by={"interaction_type": "POSTBACK", "payload": "x", "title": None}
+    )
+
+    assert prompter.retries_sent == []  # no more retries - max_retries already reached
+    assert len(prompter.unavailable_sent) == 1
+    steps = await repo.list_steps_for_execution(execution.id)
+    assert steps[0].status == WorkflowExecutionStatus.FAILED
+    assert execution.status == WorkflowExecutionStatus.FAILED
+    assert "did not succeed" in steps[0].last_error
+
+
+async def test_resume_follow_gate_locally_rate_limited_skips_verification_entirely(db_session):
+    execution, repo = await _make_follow_gate_execution(db_session)
+    verification = _FakeFollowVerificationService(default_status=FollowCheckStatus.FOLLOWING)
+    rate_limiter = _FakeFollowGateRateLimiter(limited=True)
+    engine = _follow_gate_engine(repo, verification=verification, rate_limiter=rate_limiter)
+    await engine.advance(execution)
+    step = await repo.get_waiting_step(execution.id)
+
+    await engine.resume_follow_gate(
+        execution, step, resolved_by={"interaction_type": "POSTBACK", "payload": "x", "title": None}
+    )
+
+    assert verification.calls == []  # never even attempted the real check
+    steps = await repo.list_steps_for_execution(execution.id)
+    assert steps[0].status == WorkflowExecutionStatus.WAITING
+
+
+async def test_resume_follow_gate_duplicate_taps_only_verify_once(db_session):
+    """Two distinct rapid taps (simulated by calling `resume_follow_gate`
+    twice back-to-back) on the same WAITING step must only trigger one
+    verification call — the idempotency claim needs real Redis. Called
+    sequentially (not concurrently — a single `AsyncSession` isn't safe
+    for interleaved concurrent use) — this still exercises the real
+    property under test: the claim taken by the first call is still held
+    (FOLLOWING never releases it, left to expire via TTL) when the second
+    call arrives, so it's dropped without ever calling `.check()` again.
+    """
+    redis = RedisClient(isolated_redis_url())
+    try:
+        execution, repo = await _make_follow_gate_execution(db_session)
+        verification = _FakeFollowVerificationService(default_status=FollowCheckStatus.FOLLOWING)
+        engine = _follow_gate_engine(repo, verification=verification, redis_client=redis)
+        await engine.advance(execution)
+        step = await repo.get_waiting_step(execution.id)
+        resolved_by = {"interaction_type": "POSTBACK", "payload": "x", "title": None}
+
+        await engine.resume_follow_gate(execution, step, resolved_by=resolved_by)
+        await engine.resume_follow_gate(execution, step, resolved_by=resolved_by)
+
+        assert len(verification.calls) == 1
+    finally:
+        await redis.close()

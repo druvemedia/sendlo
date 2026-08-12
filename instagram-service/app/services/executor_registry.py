@@ -23,9 +23,13 @@ from sendlo_shared.workflow import StepExecutor
 # Step types handled directly by `WorkflowEngine.advance()` before it ever
 # looks up the registry — they perform no Meta action of their own (nothing
 # to dispatch to a `StepExecutor`), only control execution flow/timing.
-# `WAIT_FOR_MESSAGE` pauses on an external event; a future time-based WAIT
-# would belong here for the same reason.
-ENGINE_HANDLED_STEP_TYPES: frozenset[StepType] = frozenset({StepType.WAIT_FOR_MESSAGE})
+# `WAIT_FOR_MESSAGE` pauses on an external event; `FOLLOW_GATE` does too
+# (it performs a real Meta call, but shares the same "pause an execution
+# until an external event or timeout" shape — see
+# `sendlo_shared.enums.StepType.FOLLOW_GATE`'s docstring and
+# `WorkflowEngine._start_follow_gate`/`resume_follow_gate`, which are NOT
+# wired through this registry).
+ENGINE_HANDLED_STEP_TYPES: frozenset[StepType] = frozenset({StepType.WAIT_FOR_MESSAGE, StepType.FOLLOW_GATE})
 
 
 def build_executor_registry(

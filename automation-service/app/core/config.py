@@ -29,6 +29,16 @@ class Settings(BaseServiceSettings):
     require_instagram_connection: bool = Field(default=True, alias="REQUIRE_INSTAGRAM_CONNECTION")
     capability_events_queue: str = Field(default="capability_events", alias="CAPABILITY_EVENTS_QUEUE")
 
+    # --- Follow to Get Link (FOLLOW_GATE step type) ---
+    # Off by default. Publishing a workflow containing a FOLLOW_GATE step is
+    # rejected while this is off — see workflow_validation.py's
+    # `_validate_follow_gate_availability`. The rollout recommendation
+    # (see instagram-service's `follow_verification.py` module docstring)
+    # is: enable only in staging against a real Meta test account first,
+    # and watch for how often verification comes back CONSENT_REQUIRED,
+    # before enabling for real creators.
+    instagram_follow_gate_enabled: bool = Field(default=False, alias="INSTAGRAM_FOLLOW_GATE")
+
 
 @lru_cache
 def get_settings() -> Settings:

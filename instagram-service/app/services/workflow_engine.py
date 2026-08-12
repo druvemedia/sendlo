@@ -18,16 +18,21 @@ from app.models.enums import WorkflowExecutionStatus
 from app.models.workflow_execution import WorkflowExecution
 from app.models.workflow_execution_step import WorkflowExecutionStep
 from app.repositories.workflow_execution_repository import WorkflowExecutionRepository
+from app.services.follow_gate_prompter import FollowGatePrompter
+from app.services.follow_gate_rate_limiter import FollowGateRateLimiter
+from app.services.follow_verification import FollowVerificationService
 from app.services.workflow_context import WorkflowContext
-from sendlo_shared.enums import StepType
+from sendlo_shared.enums import FollowCheckStatus, StepType
 from sendlo_shared.event_bus import (
     EventPublisher,
+    FollowGateCheckedEvent,
     WorkflowCompletedEvent,
     WorkflowStepCompletedEvent,
     WorkflowStepFailedEvent,
     WorkflowStepStartedEvent,
 )
 from sendlo_shared.logging import get_logger
+from sendlo_shared.redis import RedisClient
 from sendlo_shared.utils import utcnow
 from sendlo_shared.workflow import StepExecutor
 
@@ -44,6 +49,30 @@ _TERMINAL_STATUSES = {
 # rather than a short one that fails executions needlessly.
 DEFAULT_WAIT_FOR_MESSAGE_TIMEOUT_HOURS = 24
 
+# Follow to Get Link: every non-FOLLOWING FollowCheckStatus gets its own
+# distinct structured-log event name (spec's own observability list) —
+# never collapsed into one generic "failed" line, so CONSENT_REQUIRED's
+# rate specifically (the signal this feature's staged rollout depends on
+# — see FollowVerificationService's module docstring) stays visible.
+_FOLLOW_CHECK_LOG_EVENTS = {
+    FollowCheckStatus.NOT_FOLLOWING: "follow_verification_not_following",
+    FollowCheckStatus.CONSENT_REQUIRED: "follow_verification_consent_required",
+    FollowCheckStatus.RATE_LIMITED: "follow_verification_rate_limited",
+    FollowCheckStatus.TEMPORARY_ERROR: "follow_verification_failed",
+    FollowCheckStatus.UNKNOWN: "follow_verification_failed",
+}
+
+
+def _follow_gate_log_context(execution: WorkflowExecution, step: WorkflowExecutionStep) -> dict:
+    return {
+        "automation_id": str(execution.automation_id),
+        "instagram_account_id": str(execution.instagram_account_id),
+        "instagram_user_id": execution.recipient_id,
+        "workflow_execution_id": str(execution.id),
+        "step_order": step.step_order,
+        "attempt": step.attempts,
+    }
+
 
 class WorkflowEngine:
     def __init__(
@@ -52,10 +81,32 @@ class WorkflowEngine:
         execution_repo: WorkflowExecutionRepository,
         registry: dict,  # StepType -> StepExecutor
         event_publisher: EventPublisher,
+        follow_verification: FollowVerificationService | None = None,
+        follow_gate_prompter: FollowGatePrompter | None = None,
+        follow_gate_rate_limiter: FollowGateRateLimiter | None = None,
+        redis_client: RedisClient | None = None,
+        follow_gate_default_max_retries: int = 5,
+        follow_gate_default_timeout_hours: int = 24,
     ) -> None:
         self._executions = execution_repo
         self._registry = registry
         self._events = event_publisher
+        # Follow to Get Link (FOLLOW_GATE step type) — all optional,
+        # defaulting to None, matching this service's established
+        # fail-open-on-missing-dependency convention (e.g. every executor's
+        # own `redis_client: RedisClient | None = None`). A workflow can
+        # never be PUBLISHED with a FOLLOW_GATE step unless automation-
+        # service's own feature flag is on (see workflow_validation.py
+        # there), so in a correctly configured deployment `_start_follow_gate`
+        # should never actually be reached with these unset — if it is
+        # (a config-drift bug, not a real user path), it fails the step
+        # loudly rather than silently skipping verification.
+        self._follow_verification = follow_verification
+        self._follow_gate_prompter = follow_gate_prompter
+        self._follow_gate_rate_limiter = follow_gate_rate_limiter
+        self._redis = redis_client
+        self._follow_gate_default_max_retries = follow_gate_default_max_retries
+        self._follow_gate_default_timeout_hours = follow_gate_default_timeout_hours
 
     async def advance(self, execution: WorkflowExecution) -> None:
         """Advance `execution` by exactly one step. A no-op if it's already
@@ -79,6 +130,10 @@ class WorkflowEngine:
 
         if step.step_type == StepType.WAIT_FOR_MESSAGE:
             await self._start_waiting(execution, step)
+            return
+
+        if step.step_type == StepType.FOLLOW_GATE:
+            await self._start_follow_gate(execution, step)
             return
 
         await self._executions.mark_step_running(step)
@@ -126,25 +181,25 @@ class WorkflowEngine:
             extra={"workflow_execution_id": str(execution.id), "step_order": step.step_order},
         )
 
-    async def _start_waiting(self, execution: WorkflowExecution, step: WorkflowExecutionStep) -> None:
-        """WAIT_FOR_MESSAGE performs no Meta action of its own — it only
-        pauses `execution` until `workflow_interaction_consumer` resumes it
-        (a matching inbound message) or `sweep_expired_waits` fails it
-        (timeout). Not dispatched through the executor registry.
+    async def _try_start_waiting(
+        self, execution: WorkflowExecution, step: WorkflowExecutionStep, *, timeout_hours: float
+    ) -> bool:
+        """Shared conflict-check + WAITING transition for `WAIT_FOR_MESSAGE`
+        and `FOLLOW_GATE` — both need "at most one WAITING execution per
+        `(instagram_account_id, recipient_id)`" (an inbound reply/tap would
+        otherwise be structurally ambiguous — which execution does it
+        belong to?). This is a defense-in-depth backstop:
+        `automation_matched_consumer`'s intake-time check should already
+        have skipped a conflicting execution before it ever ran its first
+        step — this only fires if a race slipped past that check. Marked
+        SKIPPED, not FAILED (a business-policy decision, not a real failure
+        — see `WorkflowExecutionStatus.SKIPPED`'s docstring).
+        `WorkflowExecutionRepository`'s partial unique index is the hard
+        backstop against two workers racing this same check simultaneously.
 
-        At most one WAITING execution is allowed per
-        `(instagram_account_id, recipient_id)` — with two, an inbound reply
-        would be structurally ambiguous (which execution does "READY" belong
-        to?). This is a defense-in-depth backstop: `automation_matched_consumer`'s
-        intake-time check should already have skipped a conflicting execution
-        before it ever ran its own SEND_DM (see that module) — this only
-        fires if a race slipped past that check. Marked SKIPPED, not FAILED
-        (a business-policy decision, not a real failure — see
-        `WorkflowExecutionStatus.SKIPPED`'s docstring, added after a live
-        test showed the old FAILED-based rejection was indistinguishable
-        from a genuine bug). `WorkflowExecutionRepository`'s partial unique
-        index is the hard backstop against two workers racing this same
-        check simultaneously.
+        Returns True if `execution` is now the WAITING one (caller should
+        proceed); False if it was skipped (caller should just return —
+        `_skip_step` has already been called).
         """
         conflicting = await self._executions.get_waiting_execution(
             instagram_account_id=execution.instagram_account_id, sender_id=execution.recipient_id
@@ -158,11 +213,9 @@ class WorkflowEngine:
                     f"recipient (workflow_execution_id={conflicting.id})"
                 ),
             )
-            return
+            return False
 
-        timeout_hours = step.config.get("timeout_hours", DEFAULT_WAIT_FOR_MESSAGE_TIMEOUT_HOURS)
         expires_at = utcnow() + timedelta(hours=timeout_hours)
-
         ok = await self._executions.try_mark_waiting(execution, step, expires_at=expires_at)
         if not ok:
             # The race the app-level check above couldn't catch (a second
@@ -171,7 +224,20 @@ class WorkflowEngine:
             await self._skip_step(
                 execution, step, reason="Another execution won the race to WAIT for this recipient"
             )
+            return False
+        return True
+
+    async def _start_waiting(self, execution: WorkflowExecution, step: WorkflowExecutionStep) -> None:
+        """WAIT_FOR_MESSAGE performs no Meta action of its own — it only
+        pauses `execution` until `workflow_interaction_consumer` resumes it
+        (a matching inbound message) or `sweep_expired_waits` fails it
+        (timeout). Not dispatched through the executor registry.
+        """
+        timeout_hours = step.config.get("timeout_hours", DEFAULT_WAIT_FOR_MESSAGE_TIMEOUT_HOURS)
+        if not await self._try_start_waiting(execution, step, timeout_hours=timeout_hours):
             return
+
+        expires_at = step.interaction_expires_at
         await self._events.publish(
             WorkflowStepStartedEvent(
                 workflow_execution_id=str(execution.id),
@@ -188,9 +254,47 @@ class WorkflowEngine:
             extra={
                 "workflow_execution_id": str(execution.id),
                 "step_order": step.step_order,
-                "interaction_expires_at": expires_at.isoformat(),
+                "interaction_expires_at": expires_at.isoformat() if expires_at else None,
             },
         )
+
+    async def _start_follow_gate(self, execution: WorkflowExecution, step: WorkflowExecutionStep) -> None:
+        """`FOLLOW_GATE` performs a real Meta call (unlike `WAIT_FOR_MESSAGE`)
+        but shares the same "pause an execution until an external event or
+        timeout" shape — see `StepType.FOLLOW_GATE`'s docstring. Sends the
+        "please follow" prompt (a real DM send, unlike `_start_waiting`'s
+        silent pause) then marks the step/execution WAITING for the
+        "I'm Following" tap, handled by `resume_follow_gate`.
+        """
+        if self._follow_gate_prompter is None:
+            await self._fail_step(
+                execution, step,
+                error="FOLLOW_GATE reached but instagram-service isn't configured for it (feature-flag/deployment drift)",
+            )
+            return
+
+        timeout_hours = step.config.get("timeout_hours", self._follow_gate_default_timeout_hours)
+        if not await self._try_start_waiting(execution, step, timeout_hours=timeout_hours):
+            return
+
+        try:
+            await self._follow_gate_prompter.send_prompt(execution, step)
+        except Exception as exc:  # noqa: BLE001 - any send failure fails the step, same as every executor
+            await self._fail_step(execution, step, error=str(exc))
+            return
+
+        await self._events.publish(
+            WorkflowStepStartedEvent(
+                workflow_execution_id=str(execution.id),
+                automation_id=str(execution.automation_id),
+                user_id=str(execution.user_id),
+                workflow_id=str(execution.workflow_id),
+                workflow_version=execution.workflow_version,
+                step_order=step.step_order,
+                step_type=step.step_type.value,
+            )
+        )
+        logger.info("follow_gate.prompt_sent", extra=_follow_gate_log_context(execution, step))
 
     async def resume_from_message(
         self, execution: WorkflowExecution, step: WorkflowExecutionStep, *, resolved_by: dict
@@ -232,6 +336,124 @@ class WorkflowEngine:
         logger.info(
             "workflow_step.resumed_from_message",
             extra={"workflow_execution_id": str(execution.id), "step_order": step.step_order},
+        )
+
+    async def resume_follow_gate(
+        self, execution: WorkflowExecution, step: WorkflowExecutionStep, *, resolved_by: dict
+    ) -> None:
+        """Called by `workflow_interaction_consumer` when a postback tap
+        resumes a WAITING `FOLLOW_GATE` step. Unlike `resume_from_message`,
+        this does NOT unconditionally complete the step — only a real,
+        awaited `FollowCheckStatus.FOLLOWING` result ever does. See
+        `FollowVerificationService`'s module docstring for why every other
+        status takes a "can't proceed yet" branch instead (retry-prompt if
+        attempts remain, terminal fail otherwise) — this is the entire
+        security property Follow to Get Link depends on (the product
+        rule "never assume following", enforced structurally here, not by
+        policy: there is no code path from a forged/replayed postback
+        payload straight to content delivery, only from a `FOLLOWING`
+        result this method itself awaited).
+        """
+        if self._follow_verification is None or self._follow_gate_prompter is None:
+            await self._fail_step(
+                execution, step,
+                error="FOLLOW_GATE reached but instagram-service isn't configured for it (feature-flag/deployment drift)",
+            )
+            return
+
+        # Idempotency: two distinct rapid taps (different event_ids, e.g. a
+        # flaky client double-firing) on the same WAITING step must only
+        # ever trigger one verification call and one send — see the gate
+        # module's own "don't double-charge attempts/retries" reasoning,
+        # applied here to Meta API calls/sends rather than plan quota.
+        claim_key = f"follow_gate_claim:{step.id}"
+        if self._redis is not None and not await self._redis.acquire_idempotency_lock(claim_key, ttl_seconds=15):
+            logger.info("follow_gate.duplicate_interaction_dropped", extra=_follow_gate_log_context(execution, step))
+            return
+
+        if self._follow_gate_rate_limiter is not None and await self._follow_gate_rate_limiter.is_rate_limited(
+            instagram_account_id=execution.instagram_account_id, recipient_id=execution.recipient_id
+        ):
+            logger.warning("follow_verification_rate_limited", extra=_follow_gate_log_context(execution, step))
+            if self._redis is not None:
+                await self._redis.release_idempotency_lock(claim_key)
+            return  # no send - avoid amplifying a hammering scenario; step stays WAITING
+
+        logger.info("follow_verification_requested", extra=_follow_gate_log_context(execution, step))
+        result = await self._follow_verification.check(
+            instagram_account_id=execution.instagram_account_id, recipient_id=execution.recipient_id
+        )
+        await self._events.publish(
+            FollowGateCheckedEvent(
+                workflow_execution_id=str(execution.id),
+                automation_id=str(execution.automation_id),
+                user_id=str(execution.user_id),
+                instagram_account_id=str(execution.instagram_account_id),
+                recipient_id=execution.recipient_id,
+                step_order=step.step_order,
+                attempt=step.attempts,
+                status=result.status.value,
+            )
+        )
+
+        if result.status == FollowCheckStatus.FOLLOWING:
+            logger.info("follow_verification_success", extra=_follow_gate_log_context(execution, step))
+            # "gate passed" -> the very next step (the link-delivery
+            # SEND_DM, by authoring convention) will deliver; logged here
+            # rather than correlated with that step's own later completion,
+            # which would need extra plumbing this simplification avoids.
+            logger.info("follow_gate.content_delivered", extra=_follow_gate_log_context(execution, step))
+            await self._executions.mark_conversation_opened(execution)
+            await self._executions.mark_step_completed_with_resolution(step, resolved_by=resolved_by)
+            await self._executions.mark_execution_resumed(execution)
+            await self._events.publish(
+                WorkflowStepCompletedEvent(
+                    workflow_execution_id=str(execution.id),
+                    automation_id=str(execution.automation_id),
+                    user_id=str(execution.user_id),
+                    workflow_id=str(execution.workflow_id),
+                    workflow_version=execution.workflow_version,
+                    step_order=step.step_order,
+                    step_type=step.step_type.value,
+                    duration_ms=step.duration_ms,
+                )
+            )
+            # Claim left to expire (TTL 15s) rather than released — the
+            # step is now terminal-complete, nothing left to retry.
+            return
+
+        logger.info(_FOLLOW_CHECK_LOG_EVENTS[result.status], extra=_follow_gate_log_context(execution, step))
+        if self._redis is not None:
+            await self._redis.release_idempotency_lock(claim_key)
+
+        max_retries = step.config.get("max_retries", self._follow_gate_default_max_retries)
+        if step.attempts >= max_retries:
+            await self._give_up_on_follow_gate(execution, step, last_status=result.status)
+            return
+
+        timeout_hours = step.config.get("timeout_hours", self._follow_gate_default_timeout_hours)
+        await self._executions.extend_waiting_step(step, expires_at=utcnow() + timedelta(hours=timeout_hours))
+        try:
+            if result.status == FollowCheckStatus.NOT_FOLLOWING:
+                await self._follow_gate_prompter.send_retry(execution, step)
+            else:
+                await self._follow_gate_prompter.send_unavailable(execution, step)
+        except Exception as exc:  # noqa: BLE001 - any send failure fails the step, same as every executor
+            await self._fail_step(execution, step, error=str(exc))
+
+    async def _give_up_on_follow_gate(
+        self, execution: WorkflowExecution, step: WorkflowExecutionStep, *, last_status: FollowCheckStatus
+    ) -> None:
+        try:
+            await self._follow_gate_prompter.send_unavailable(execution, step)
+        except Exception as exc:  # noqa: BLE001 - best-effort; the real terminal reason is last_status, not this send
+            logger.warning(
+                "follow_gate.unavailable_message_send_failed",
+                extra={**_follow_gate_log_context(execution, step), "error": str(exc)},
+            )
+        await self._fail_step(
+            execution, step,
+            error=f"Follow verification did not succeed after {step.attempts} attempt(s) (last status: {last_status.value})",
         )
 
     async def sweep_expired_waits(self, *, limit: int = 100) -> int:

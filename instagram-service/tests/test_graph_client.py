@@ -12,7 +12,11 @@ import pytest
 import respx
 
 from app.core.config import Settings
-from app.services.graph_client import InstagramGraphClient
+from app.services.graph_client import (
+    InstagramGraphClient,
+    MetaConsentRequiredError,
+    MetaGraphRateLimitedError,
+)
 from sendlo_shared.exceptions import ExternalServiceException
 
 
@@ -450,4 +454,88 @@ async def test_graph_error_logging_captures_meta_error_fields_and_redacts_token(
         "message": {"text": "Here's your guide!"},
     }
     assert graph_error["response"]["error"]["code"] == 200
+    await client.close()
+
+
+# ----------------------------------------------------------------------
+# Follow verification (Follow to Get Link) — get_user_follow_status
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_user_follow_status_returns_the_raw_field():
+    respx.get("https://graph.instagram.com/v21.0/igsid-123").mock(
+        return_value=httpx.Response(200, json={"is_user_follow_business": True})
+    )
+    client = _make_client()
+
+    data = await client.get_user_follow_status(instagram_scoped_id="igsid-123", access_token="tok")
+
+    assert data == {"is_user_follow_business": True}
+    request = respx.calls.last.request
+    assert request.method == "GET"
+    assert "fields=is_user_follow_business" in str(request.url)
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_user_follow_status_raises_consent_required_on_consent_error():
+    respx.get("https://graph.instagram.com/v21.0/igsid-123").mock(
+        return_value=httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "User consent is required to access the user profile",
+                    "type": "OAuthException",
+                    "code": 10,
+                }
+            },
+        )
+    )
+    client = _make_client()
+
+    with pytest.raises(MetaConsentRequiredError):
+        await client.get_user_follow_status(instagram_scoped_id="igsid-123", access_token="tok")
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_user_follow_status_raises_rate_limited_on_429():
+    respx.get("https://graph.instagram.com/v21.0/igsid-123").mock(
+        return_value=httpx.Response(429, json={"error": {"message": "Too many calls", "code": 4}})
+    )
+    client = _make_client()
+
+    with pytest.raises(MetaGraphRateLimitedError):
+        await client.get_user_follow_status(instagram_scoped_id="igsid-123", access_token="tok")
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_user_follow_status_raises_rate_limited_on_known_error_code_even_without_429_status():
+    respx.get("https://graph.instagram.com/v21.0/igsid-123").mock(
+        return_value=httpx.Response(400, json={"error": {"message": "Application limit reached", "code": 4}})
+    )
+    client = _make_client()
+
+    with pytest.raises(MetaGraphRateLimitedError):
+        await client.get_user_follow_status(instagram_scoped_id="igsid-123", access_token="tok")
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_get_user_follow_status_raises_generic_error_for_unrecognized_shape():
+    respx.get("https://graph.instagram.com/v21.0/igsid-123").mock(
+        return_value=httpx.Response(400, json={"error": {"message": "Invalid parameter", "code": 100}})
+    )
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException) as exc_info:
+        await client.get_user_follow_status(instagram_scoped_id="igsid-123", access_token="tok")
+    assert not isinstance(exc_info.value, (MetaConsentRequiredError, MetaGraphRateLimitedError))
     await client.close()

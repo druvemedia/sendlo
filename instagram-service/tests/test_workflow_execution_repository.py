@@ -346,3 +346,23 @@ async def test_list_expired_waits_only_returns_past_deadline(db_session):
     execution, step = expired[0]
     assert execution.id == expired_execution.id
     assert step.id == expired_steps[0].id
+
+
+async def test_extend_waiting_step_rearms_deadline_and_increments_attempts_without_changing_status(db_session):
+    repo = WorkflowExecutionRepository(db_session)
+    execution = await _make_execution(repo)
+    steps = await repo.create_steps(
+        workflow_execution_id=execution.id,
+        steps=[{"step_order": 0, "step_type": "FOLLOW_GATE", "config": {}}],
+    )
+    first_expiry = datetime.now(timezone.utc) + timedelta(hours=24)
+    await repo.mark_step_waiting(steps[0], expires_at=first_expiry)
+    original_started_at = steps[0].started_at
+
+    second_expiry = datetime.now(timezone.utc) + timedelta(hours=48)
+    await repo.extend_waiting_step(steps[0], expires_at=second_expiry)
+
+    assert steps[0].status == WorkflowExecutionStatus.WAITING  # still waiting, not re-transitioned
+    assert steps[0].interaction_expires_at == second_expiry
+    assert steps[0].attempts == 2  # incremented from mark_step_waiting's 1
+    assert steps[0].started_at == original_started_at  # unchanged - reflects the FIRST wait, not this retry

@@ -71,6 +71,12 @@ class AutomationResponse(BaseModel):
     cooldown_seconds: int
     max_triggers_per_user: int | None
     dry_run: bool
+    # Follow to Get Link: read-only, derived from the published workflow's
+    # step set — see Automation.follow_gate_enabled's docstring. Absent
+    # from AutomationCreateRequest/AutomationUpdateRequest on purpose; a
+    # creator can't set this directly, only by publishing/republishing a
+    # workflow with (or without) an active FOLLOW_GATE step.
+    follow_gate_enabled: bool
     version: int
     created_at: datetime
     updated_at: datetime

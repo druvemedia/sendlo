@@ -451,3 +451,81 @@ async def test_custom_message_workflow_still_publishes_unchanged(db_session, red
     )
 
     assert steps[0].config == {"message_template": "Hello {{username}}"}
+
+
+# ----------------------------------------------------------------------
+# Follow to Get Link — Automation.follow_gate_enabled denormalization
+# ----------------------------------------------------------------------
+
+import app.services.workflow_validation as workflow_validation_module  # noqa: E402
+from app.core.config import Settings  # noqa: E402
+from app.repositories.automation_repository import AutomationRepository as _AutomationRepository  # noqa: E402
+
+_FOLLOW_GATE_STEP = {
+    "step_order": 0,
+    "step_type": "FOLLOW_GATE",
+    "config": {
+        "prompt_message_template": "Please follow!",
+        "retry_message_template": "Still not following.",
+        "unavailable_message_template": "Can't verify right now.",
+    },
+}
+
+
+def _with_follow_gate_flag_enabled(monkeypatch) -> None:
+    monkeypatch.setattr(
+        workflow_validation_module, "get_settings", lambda: Settings(INSTAGRAM_FOLLOW_GATE=True)
+    )
+
+
+async def test_publishing_a_follow_gate_step_sets_follow_gate_enabled(db_session, redis_client, monkeypatch):
+    _with_follow_gate_flag_enabled(monkeypatch)
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    automation_id = await _make_automation(db_session, user_id=user_id)
+
+    await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=[_FOLLOW_GATE_STEP])
+
+    automation = await _AutomationRepository(db_session).get_by_id(automation_id)
+    assert automation.follow_gate_enabled is True
+
+
+async def test_publishing_without_a_follow_gate_step_leaves_it_false(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    automation_id = await _make_automation(db_session, user_id=user_id)
+
+    await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=_ONE_STEP)
+
+    automation = await _AutomationRepository(db_session).get_by_id(automation_id)
+    assert automation.follow_gate_enabled is False
+
+
+async def test_republishing_without_a_follow_gate_step_turns_it_back_off(db_session, redis_client, monkeypatch):
+    _with_follow_gate_flag_enabled(monkeypatch)
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    automation_id = await _make_automation(db_session, user_id=user_id)
+    await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=[_FOLLOW_GATE_STEP])
+
+    await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=_ONE_STEP)
+
+    automation = await _AutomationRepository(db_session).get_by_id(automation_id)
+    assert automation.follow_gate_enabled is False
+
+
+async def test_draft_publish_does_not_set_follow_gate_enabled(db_session, redis_client, monkeypatch):
+    """activate=False (the migration-script-only draft path) must not flip
+    the flag on for a workflow that isn't actually live yet — same guard
+    workflow_id/workflow_version's own repoint already uses."""
+    _with_follow_gate_flag_enabled(monkeypatch)
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    automation_id = await _make_automation(db_session, user_id=user_id)
+
+    await service.publish_workflow(
+        user_id=user_id, automation_id=automation_id, steps=[_FOLLOW_GATE_STEP], activate=False
+    )
+
+    automation = await _AutomationRepository(db_session).get_by_id(automation_id)
+    assert automation.follow_gate_enabled is False

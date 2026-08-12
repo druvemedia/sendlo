@@ -11,11 +11,31 @@ from enum import StrEnum
 
 
 class StepType(StrEnum):
-    """`SEND_DM`, `PUBLIC_REPLY`, `HIDE_COMMENT`, and `WAIT_FOR_MESSAGE` are
-    implemented. `FOLLOW_REQUEST` deliberately does NOT exist here —
-    verified against Meta's own IG User field/edge reference that no follow
-    action, follow-verification, or followers/following list exists anywhere
-    in the Instagram Graph API, so there is no real capability to back it.
+    """`SEND_DM`, `PUBLIC_REPLY`, `HIDE_COMMENT`, `WAIT_FOR_MESSAGE`, and
+    `FOLLOW_GATE` are implemented.
+
+    An earlier version of this docstring claimed no follow-verification
+    capability exists anywhere in the Instagram Graph API. That was wrong —
+    corrected after a real API-doc check (not just a web search, which
+    under-indexes deep API reference pages): Meta's Instagram User Profile
+    API (`GET /{IGSID}?fields=is_user_follow_business`, Instagram Login
+    scopes `instagram_business_basic`+`instagram_business_manage_messages`)
+    does report follow status — but only once Meta's own "user consent"
+    precondition is met (the user has messaged the business, or clicked an
+    icebreaker/persistent-menu/button interaction — a bare comment does
+    not establish it). Whether Sendlo's own Private-Reply-then-button-tap
+    interaction satisfies that precondition is NOT confirmed by
+    documentation and needs empirical validation against a real Meta test
+    account — see `sendlo_shared.enums.follow_gate` and
+    `instagram-service/app/services/follow_verification.py`'s module
+    docstrings for the full reasoning and how an unresolved/ambiguous Meta
+    response is handled (never fabricated into FOLLOWING or NOT_FOLLOWING).
+
+    `FOLLOW_GATE` is engine-handled, like `WAIT_FOR_MESSAGE` — it performs a
+    real Meta call (unlike `WAIT_FOR_MESSAGE`) but shares the same
+    "pause an execution until an external event or timeout" shape, which is
+    why it isn't dispatched through the `StepExecutor` registry either. See
+    `executor_registry.ENGINE_HANDLED_STEP_TYPES`.
 
     `WAIT_FOR_MESSAGE` is verified live (not just from docs): a real
     connected Instagram Login account was subscribed to the `messages`
@@ -26,8 +46,7 @@ class StepType(StrEnum):
     `StepExecutor` registry: it performs no Meta action of its own (nothing
     to send/reply/hide), it only pauses an execution until a matching
     inbound message arrives or a timeout elapses — an engine-owned concept,
-    same category as a time-based WAIT, not an executor concern. See
-    `executor_registry.ENGINE_HANDLED_STEP_TYPES`.
+    same category as a time-based WAIT, not an executor concern.
 
     Future values (`DELETE_COMMENT`, ...) are added later as new enum
     members — a data migration (`ALTER TYPE ... ADD VALUE`), not a schema
@@ -39,3 +58,4 @@ class StepType(StrEnum):
     PUBLIC_REPLY = "PUBLIC_REPLY"
     HIDE_COMMENT = "HIDE_COMMENT"
     WAIT_FOR_MESSAGE = "WAIT_FOR_MESSAGE"
+    FOLLOW_GATE = "FOLLOW_GATE"

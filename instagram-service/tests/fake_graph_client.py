@@ -73,6 +73,15 @@ class FakeInstagramGraphClient:
         self.get_media_url_fields_calls: list[str] = []
         self.raise_on_get_media_url_fields: Exception | None = None
 
+        # Follow verification (Follow to Get Link) controls.
+        # `next_is_user_follow_business=True/False` for a normal response;
+        # `raise_on_get_user_follow_status` to simulate a Meta error
+        # (MetaConsentRequiredError/MetaGraphRateLimitedError/generic
+        # ExternalServiceException — set to whichever the test needs).
+        self.get_user_follow_status_calls: list[dict] = []
+        self.next_is_user_follow_business: bool | None = True
+        self.raise_on_get_user_follow_status: Exception | None = None
+
     def build_authorization_url(self, *, state: str) -> str:
         return f"https://www.instagram.com/oauth/authorize?state={state}"
 
@@ -174,3 +183,11 @@ class FakeInstagramGraphClient:
         return self.media_url_fields.get(
             media_id, {"media_url": f"https://fresh.example.com/{media_id}", "thumbnail_url": None}
         )
+
+    async def get_user_follow_status(self, *, instagram_scoped_id: str, access_token: str) -> dict:
+        self.get_user_follow_status_calls.append(
+            {"instagram_scoped_id": instagram_scoped_id, "access_token": access_token}
+        )
+        if self.raise_on_get_user_follow_status is not None:
+            raise self.raise_on_get_user_follow_status
+        return {"is_user_follow_business": self.next_is_user_follow_business}

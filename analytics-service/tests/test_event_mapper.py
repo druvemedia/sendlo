@@ -13,6 +13,7 @@ from sendlo_shared.event_bus import (
     AutomationMatchedEvent,
     CommentReceivedEvent,
     DMSentEvent,
+    FollowGateCheckedEvent,
     InstagramAccountProfileSnapshotEvent,
     LinkClickedEvent,
     SubscriptionActivatedEvent,
@@ -104,6 +105,22 @@ def test_comment_received_has_no_workspace_owner():
     )
     assert dims.workspace_id is None
     assert dims.channel == "instagram"
+
+
+def test_follow_gate_checked_maps_workspace_and_channel():
+    user_id, account_id, automation_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    dims = map_event(
+        FollowGateCheckedEvent(
+            workflow_execution_id=str(uuid.uuid4()), automation_id=automation_id, user_id=user_id,
+            instagram_account_id=account_id, recipient_id="fan-1", step_order=2, attempt=1,
+            status="FOLLOWING",
+        )
+    )
+    assert dims.workspace_id == user_id
+    assert dims.channel == "instagram"
+    assert dims.channel_account_id == account_id
+    assert dims.product_area == "automation"
+    assert dims.entity_id == automation_id
 
 
 def test_unmapped_event_type_raises():

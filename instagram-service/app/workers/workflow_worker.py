@@ -25,6 +25,9 @@ from app.repositories.workflow_execution_repository import WorkflowExecutionRepo
 from app.services.delivery_manager import DeliveryManager
 from app.services.eligibility_checker import EligibilityChecker
 from app.services.executor_registry import build_executor_registry
+from app.services.follow_gate_prompter import FollowGatePrompter
+from app.services.follow_gate_rate_limiter import FollowGateRateLimiter
+from app.services.follow_verification import MetaFollowVerificationService
 from app.services.meta_call_guard import MetaCallGuard
 from app.services.rate_limiter import MetaRateLimiter
 from app.services.workflow_engine import WorkflowEngine
@@ -58,6 +61,19 @@ def _make_engine(session, settings: Settings) -> WorkflowEngine:
             event_publisher=event_publisher,
         ),
         event_publisher=event_publisher,
+        # Follow to Get Link — the WAIT step of a FOLLOW_GATE (advance()'s
+        # `_start_follow_gate`) is reached here (workflow_worker); the
+        # RESUME half (`resume_follow_gate`) is reached from
+        # workflow_interaction_consumer instead, which builds its own
+        # identically-wired engine — see that module.
+        follow_verification=MetaFollowVerificationService(graph_client=graph_client, account_repo=account_repo),
+        follow_gate_prompter=FollowGatePrompter(
+            delivery_manager=delivery_manager, account_repo=account_repo, redis_client=redis_client
+        ),
+        follow_gate_rate_limiter=FollowGateRateLimiter(redis_client, settings=settings),
+        redis_client=redis_client,
+        follow_gate_default_max_retries=settings.follow_gate_default_max_retries,
+        follow_gate_default_timeout_hours=settings.follow_gate_default_timeout_hours,
     )
 
 

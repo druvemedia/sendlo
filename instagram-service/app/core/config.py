@@ -203,6 +203,29 @@ class Settings(BaseServiceSettings):
     # consumer queues above.
     watermark_events_queue: str = Field(default="watermark_events", alias="WATERMARK_EVENTS_QUEUE")
 
+    # --- Follow to Get Link (FOLLOW_GATE step type) ---
+    # Defense-in-depth copy of automation-service's own publish-time gate
+    # (`instagram_follow_gate_enabled` there) — a workflow can never be
+    # PUBLISHED with a FOLLOW_GATE step while that flag is off, so this
+    # should never actually be reached with this one off in a healthy
+    # deployment; it exists only to fail loudly (not silently execute a
+    # real Meta call) if the two services' configs ever drift.
+    instagram_follow_gate_enabled: bool = Field(default=False, alias="INSTAGRAM_FOLLOW_GATE")
+    # Verification-attempt rate limits — separate from meta_rate_limit_*
+    # above (Meta *send* rate limiting), see FollowGateRateLimiter's
+    # module docstring.
+    follow_gate_rate_limit_per_recipient_per_hour: int = Field(
+        default=10, alias="FOLLOW_GATE_RATE_LIMIT_PER_RECIPIENT_PER_HOUR"
+    )
+    follow_gate_rate_limit_per_account_per_hour: int = Field(
+        default=500, alias="FOLLOW_GATE_RATE_LIMIT_PER_ACCOUNT_PER_HOUR"
+    )
+    # Default applied when a FOLLOW_GATE step's own config omits
+    # `max_retries` — see workflow_validation.py (automation-service) for
+    # the authoring-time bounds (1-10) this must stay consistent with.
+    follow_gate_default_max_retries: int = Field(default=5, alias="FOLLOW_GATE_DEFAULT_MAX_RETRIES")
+    follow_gate_default_timeout_hours: int = Field(default=24, alias="FOLLOW_GATE_DEFAULT_TIMEOUT_HOURS")
+
 
 @lru_cache
 def get_settings() -> Settings:

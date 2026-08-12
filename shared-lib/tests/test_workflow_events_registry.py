@@ -13,6 +13,7 @@ import pytest
 from sendlo_shared.event_bus import (
     EVENT_REGISTRY,
     AutomationMatchedEvent,
+    FollowGateCheckedEvent,
     InstagramMessageReceivedEvent,
     InstagramPostbackReceivedEvent,
     WorkflowCompletedEvent,
@@ -73,6 +74,16 @@ _EVENTS = [
         status="COMPLETED",
         completed_at=_NOW,
     ),
+    FollowGateCheckedEvent(
+        workflow_execution_id="e1",
+        automation_id="a1",
+        user_id="u1",
+        instagram_account_id="ig1",
+        recipient_id="fan-1",
+        step_order=2,
+        attempt=1,
+        status="FOLLOWING",
+    ),
 ]
 
 
@@ -100,6 +111,10 @@ def test_all_five_workflow_events_present():
         "workflow.completed",
     }
     assert expected_names.issubset(EVENT_REGISTRY.keys())
+
+
+def test_follow_gate_checked_event_is_registered():
+    assert EVENT_REGISTRY["follow_gate.checked"] is FollowGateCheckedEvent
 
 
 def test_automation_matched_event_workflow_fields_are_additive_and_default_none():

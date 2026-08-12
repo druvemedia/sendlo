@@ -22,6 +22,7 @@ against Button Template / public-reply-specific documentation. Flagged
 inline; treat as a reasonable default, not a guaranteed Meta figure.
 """
 
+from app.core.config import get_settings
 from sendlo_shared.enums import InteractionType, StepType
 
 MAX_BUTTONS = 3
@@ -105,6 +106,59 @@ def _validate_public_reply(step_order: int, config: dict) -> list[dict]:
     return errors
 
 
+MIN_FOLLOW_GATE_RETRIES = 1
+MAX_FOLLOW_GATE_RETRIES = 10
+
+
+def _validate_follow_gate(step_order: int, config: dict) -> list[dict]:
+    """Shape-only, same posture as every other validator here — instagram-
+    service's `WorkflowEngine`/`FollowGatePrompter` remain the runtime
+    source of truth (see this module's own docstring). Whether the feature
+    is *allowed to be published at all* is a separate, workflow-level
+    check — see `_validate_follow_gate_availability`.
+    """
+    errors: list[dict] = []
+    for field in ("prompt_message_template", "retry_message_template", "unavailable_message_template"):
+        if not config.get(field):
+            errors.append(_error(step_order, field, f"{field} is required"))
+
+    max_retries = config.get("max_retries")
+    if max_retries is not None and not (MIN_FOLLOW_GATE_RETRIES <= max_retries <= MAX_FOLLOW_GATE_RETRIES):
+        errors.append(
+            _error(
+                step_order, "max_retries",
+                f"max_retries must be between {MIN_FOLLOW_GATE_RETRIES} and {MAX_FOLLOW_GATE_RETRIES}",
+            )
+        )
+
+    timeout_hours = config.get("timeout_hours")
+    if timeout_hours is not None and timeout_hours <= 0:
+        errors.append(_error(step_order, "timeout_hours", "timeout_hours must be greater than 0"))
+
+    return errors
+
+
+def _validate_follow_gate_availability(steps: list[dict]) -> list[dict]:
+    """A workflow-level (not per-step) gate: publishing any FOLLOW_GATE
+    step at all is refused while the feature flag is off — see
+    `Settings.instagram_follow_gate_enabled`'s docstring for the staged-
+    rollout reasoning. Independent of `_validate_follow_gate`'s shape
+    checks above, so a creator authoring a follow-gate step while the
+    feature is off still sees complete, useful validation errors for the
+    step's own config, not just this one blocking message.
+    """
+    if not any(step["step_type"] == StepType.FOLLOW_GATE for step in steps):
+        return []
+    if get_settings().instagram_follow_gate_enabled:
+        return []
+    return [
+        _error(
+            None, "follow_gate",
+            "The follow-gate feature isn't enabled on this account yet.",
+        )
+    ]
+
+
 def _validate_wait_for_message(step_order: int, config: dict) -> list[dict]:
     errors: list[dict] = []
 
@@ -133,6 +187,7 @@ _VALIDATORS_BY_STEP_TYPE = {
     StepType.SEND_DM: _validate_send_dm,
     StepType.PUBLIC_REPLY: _validate_public_reply,
     StepType.WAIT_FOR_MESSAGE: _validate_wait_for_message,
+    StepType.FOLLOW_GATE: _validate_follow_gate,
 }
 
 
@@ -171,4 +226,4 @@ def validate_workflow(steps: list[dict]) -> list[dict]:
     shape_errors = validate_basic_shape(steps)
     if shape_errors:
         return shape_errors
-    return validate_step_configs(steps)
+    return validate_step_configs(steps) + _validate_follow_gate_availability(steps)

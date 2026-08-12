@@ -117,6 +117,16 @@ class Automation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # published — lets a creator test a rule without actually messaging anyone.
     dry_run: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
 
+    # Follow to Get Link: DERIVED, not creator-settable directly (absent
+    # from AutomationCreateRequest/AutomationUpdateRequest — present only
+    # in AutomationResponse, read-only). `WorkflowService.publish_workflow`
+    # sets this automatically from whether the just-published step set
+    # contains an active FOLLOW_GATE step — the single place the "is follow
+    # gating on" toggle actually lives conceptually, so there's no way for
+    # this flag to say "on" while the published workflow doesn't actually
+    # enforce it, or vice versa. Used for admin/analytics filtering only.
+    follow_gate_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+
     # Optimistic concurrency control: two concurrent PATCH /automation/{id}
     # requests should not silently overwrite each other. SQLAlchemy bumps
     # this on every UPDATE and raises `StaleDataError` if the row changed

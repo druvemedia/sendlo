@@ -23,6 +23,7 @@ from app.services.message_template_service import MessageTemplateService
 from app.services.workflow_template_resolver import resolve_step_templates
 from app.services.workflow_validation import validate_workflow
 from sendlo_shared.entitlement import get_effective_limits
+from sendlo_shared.enums import StepType
 from sendlo_shared.event_bus import EventPublisher, WorkflowPublishedEvent, WorkflowStepSnapshot
 from sendlo_shared.exceptions import ValidationException
 from sendlo_shared.redis import RedisClient
@@ -156,6 +157,14 @@ class WorkflowService:
         if activate:
             automation.workflow_id = workflow.id
             automation.workflow_version = next_version
+            # Follow to Get Link: derived from the step set actually being
+            # activated, same guard (`activate=True` only) as
+            # workflow_id/workflow_version's own repoint above — a draft
+            # (`activate=False`) publish must not flip this on for a
+            # workflow that isn't live yet.
+            automation.follow_gate_enabled = any(
+                step["step_type"] == StepType.FOLLOW_GATE and step.get("is_active", True) for step in steps
+            )
             await self._automations.save(automation)
 
         step_payloads = [_step_payload(row) for row in step_rows]

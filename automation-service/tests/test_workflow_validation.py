@@ -174,3 +174,94 @@ def test_collects_errors_across_all_steps_not_fail_fast():
     ]
     errors = validate_step_configs(steps)
     assert {e["step"] for e in errors} == {0, 1}
+
+
+# ----------------------------------------------------------------------
+# FOLLOW_GATE (Follow to Get Link)
+# ----------------------------------------------------------------------
+
+import app.services.workflow_validation as workflow_validation_module
+from app.core.config import Settings
+from app.services.workflow_validation import validate_workflow
+
+_VALID_FOLLOW_GATE_CONFIG = {
+    "prompt_message_template": "Please follow!",
+    "retry_message_template": "Still not following.",
+    "unavailable_message_template": "Can't verify right now.",
+}
+
+
+def _with_flag(monkeypatch, *, enabled: bool) -> None:
+    monkeypatch.setattr(
+        workflow_validation_module, "get_settings", lambda: Settings(INSTAGRAM_FOLLOW_GATE=enabled)
+    )
+
+
+def test_follow_gate_missing_message_templates():
+    errors = validate_step_configs([_step(0, "FOLLOW_GATE", {})])
+    fields = {e["field"] for e in errors}
+    assert fields == {"prompt_message_template", "retry_message_template", "unavailable_message_template"}
+
+
+def test_follow_gate_valid_config_produces_no_shape_errors():
+    assert validate_step_configs([_step(0, "FOLLOW_GATE", _VALID_FOLLOW_GATE_CONFIG)]) == []
+
+
+def test_follow_gate_max_retries_out_of_range():
+    errors = validate_step_configs(
+        [_step(0, "FOLLOW_GATE", {**_VALID_FOLLOW_GATE_CONFIG, "max_retries": 0})]
+    )
+    assert any("max_retries" in e["field"] for e in errors)
+
+    errors = validate_step_configs(
+        [_step(0, "FOLLOW_GATE", {**_VALID_FOLLOW_GATE_CONFIG, "max_retries": 11})]
+    )
+    assert any("max_retries" in e["field"] for e in errors)
+
+
+def test_follow_gate_zero_timeout():
+    errors = validate_step_configs(
+        [_step(0, "FOLLOW_GATE", {**_VALID_FOLLOW_GATE_CONFIG, "timeout_hours": 0})]
+    )
+    assert any("greater than 0" in e["message"] for e in errors)
+
+
+def test_publish_with_follow_gate_step_rejected_while_feature_flag_off(monkeypatch):
+    _with_flag(monkeypatch, enabled=False)
+    steps = [_step(0, "FOLLOW_GATE", _VALID_FOLLOW_GATE_CONFIG)]
+
+    errors = validate_workflow(steps)
+
+    assert any(e["field"] == "follow_gate" and "isn't enabled" in e["message"] for e in errors)
+
+
+def test_publish_with_follow_gate_step_accepted_while_feature_flag_on(monkeypatch):
+    _with_flag(monkeypatch, enabled=True)
+    steps = [_step(0, "FOLLOW_GATE", _VALID_FOLLOW_GATE_CONFIG)]
+
+    errors = validate_workflow(steps)
+
+    assert errors == []
+
+
+def test_publish_without_any_follow_gate_step_is_unaffected_by_the_flag(monkeypatch):
+    _with_flag(monkeypatch, enabled=False)
+    steps = [_step(0, "SEND_DM", {"message_template": "hi"})]
+
+    errors = validate_workflow(steps)
+
+    assert errors == []
+
+
+def test_shape_errors_still_reported_even_while_feature_flag_is_off(monkeypatch):
+    """A creator authoring a follow-gate step while the feature is off
+    still sees complete, useful validation for the step's own config, not
+    just the one blocking "not enabled" message."""
+    _with_flag(monkeypatch, enabled=False)
+    steps = [_step(0, "FOLLOW_GATE", {})]
+
+    errors = validate_workflow(steps)
+
+    fields = {e["field"] for e in errors}
+    assert "follow_gate" in fields
+    assert "prompt_message_template" in fields
