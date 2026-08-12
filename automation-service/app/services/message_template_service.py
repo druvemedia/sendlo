@@ -11,10 +11,14 @@ import uuid
 
 from sqlalchemy.orm.exc import StaleDataError
 
+from app.core.free_tier import FREE_TIER_LIMITS
 from app.models.enums import MessageTemplateType
 from app.models.message_template import MessageTemplate
 from app.repositories.message_template_repository import MessageTemplateRepository
+from sendlo_shared.entitlement import get_effective_limits
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
+from sendlo_shared.redis import RedisClient
+from sendlo_shared.usage import enforce_resource_limit
 from sendlo_shared.validators import sanitize_text
 
 MAX_NAME_LENGTH = 255
@@ -47,8 +51,9 @@ def _extract_and_validate_variables(content: str) -> list[str]:
 
 
 class MessageTemplateService:
-    def __init__(self, *, template_repo: MessageTemplateRepository) -> None:
+    def __init__(self, *, template_repo: MessageTemplateRepository, redis_client: RedisClient) -> None:
         self._templates = template_repo
+        self._redis = redis_client
 
     async def create_template(
         self,
@@ -72,6 +77,14 @@ class MessageTemplateService:
                 errors=[{"field": "content", "message": "too_long"}],
             )
         variables = _extract_and_validate_variables(content)
+
+        # Usage & Limits Tracking, Phase 5: resource-count limit.
+        limits = await get_effective_limits(self._redis, str(user_id), free_tier_default=FREE_TIER_LIMITS)
+        current_count = await self._templates.count_for_user(user_id)
+        enforce_resource_limit(
+            metric="message_templates", current_count=current_count, limit=limits.get("message_templates", 0)
+        )
+
         return await self._templates.create(
             user_id=user_id, name=name, content=content, variables=variables, type=type
         )

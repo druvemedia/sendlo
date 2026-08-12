@@ -91,6 +91,30 @@ class ExternalServiceException(AppException):
         super().__init__(message, **kwargs)
 
 
+class UsageLimitExceededException(AppException):
+    """Raised when a plan-based usage/resource limit would be exceeded
+    (Usage & Limits Tracking, Phase 5+). A dedicated error code rather than
+    a generic 400/409 — per the Phase 0 audit's error-contract
+    recommendation, a creator-facing client needs to distinguish "your plan
+    doesn't allow this" from an ordinary validation failure so it can show
+    an upgrade prompt instead of a generic error message. 403, not 409:
+    this isn't a conflict with existing data, it's a plan-tier permission
+    boundary — same status class as `ForbiddenException`.
+    """
+
+    status_code = 403
+    error_code = "USAGE_LIMIT_EXCEEDED"
+
+    def __init__(self, message: str = "Plan limit exceeded", *, metric: str, limit: int, current: int) -> None:
+        super().__init__(
+            message,
+            errors=[{"field": metric, "message": "limit_exceeded", "limit": limit, "current": current}],
+        )
+        self.metric = metric
+        self.limit = limit
+        self.current = current
+
+
 from sendlo_shared.exceptions.handlers import register_exception_handlers  # noqa: E402
 
 __all__ = [
@@ -102,5 +126,6 @@ __all__ = [
     "ConflictException",
     "RateLimitException",
     "ExternalServiceException",
+    "UsageLimitExceededException",
     "register_exception_handlers",
 ]

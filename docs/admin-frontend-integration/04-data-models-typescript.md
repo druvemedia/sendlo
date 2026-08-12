@@ -4,21 +4,31 @@ Field names and nullability match the wire format exactly (`snake_case`, from th
 above each interface). Don't rename fields inside your `api/` layer — pass them straight from the unwrapped
 envelope into these shapes.
 
-## 4.1 Admin identity — `admin-service/app/schemas/admin_auth.py`, `admin_management.py`
+## 4.1 Admin identity, sessions & password reset — `admin-service/app/schemas/admin_auth.py`, `admin_management.py`, `password_reset.py`
 
 ```ts
 interface AdminUserResponse {
-  id: string;              // UUID
+  id: string;                      // UUID
   email: string;
   name: string;
   is_active: boolean;
-  roles: string[];          // e.g. ["ADMIN", "SUPPORT"] — role names, not permission codes
+  password_reset_required: boolean; // true after a Super-Admin-forced reset, until the admin completes it
+  roles: string[];                  // e.g. ["ADMIN", "SUPPORT"] — role names, not permission codes
 }
 
-interface TokenResponse {
+interface TokenResponse {           // POST /auth/login
   access_token: string;
+  refresh_token: string;
   token_type: "bearer";
+  expires_in: number;               // seconds until access_token expires (900 at defaults)
   admin: AdminUserResponse;
+}
+
+interface RefreshResponse {         // POST /auth/refresh — no `admin` object, re-fetch /me if needed
+  access_token: string;
+  refresh_token: string;
+  token_type: "bearer";
+  expires_in: number;
 }
 
 interface MeResponse {
@@ -29,10 +39,17 @@ interface MeResponse {
 // Request bodies
 interface BootstrapRequest { secret: string; name: string; password: string; }
 interface LoginRequest { email: string; password: string; }
+interface RefreshRequest { refresh_token: string; }
 interface CreateAdminRequest { email: string; name: string; password: string; }
 interface SetActiveRequest { is_active: boolean; }
 interface RoleAssignmentRequest { role: string; }
+// POST /auth/password/forgot
+interface RequestResetRequest { email: string; }
+// POST /auth/password/reset
+interface ConfirmResetRequest { email: string; code: string; new_password: string; }
 ```
+`POST /auth/logout` and `POST /admins/{id}/force-password-reset` take no request body — see Chapter 3.6
+and 1.7/1.8 for their behavior.
 
 ## 4.2 Users — `auth-service/app/schemas/auth.py::UserResponse`
 
@@ -162,10 +179,13 @@ interface RolesResponse { roles: RoleCatalogEntry[]; permissions: PermissionCata
 interface AdminAuditLogEntry {
   id: string;                     // UUID
   admin_user_id: string | null;   // null only for the bootstrap entry
-  action: string;                 // one of the 6 fixed values — see Chapter 3.8
-  target_type: string | null;     // e.g. "admin_user"
-  target_id: string | null;
-  payload: Record<string, unknown>; // shape varies per action, see Chapter 3.8
+  action:
+    | "admin.bootstrap_super_admin" | "admin.login" | "admin.create" | "admin.set_active"
+    | "admin.assign_role" | "admin.revoke_role" | "admin.password_reset" | "admin.force_password_reset"
+    | "plan.create" | "plan.update";                  // see Chapter 3.8's full table
+  target_type: "admin_user" | "plan" | null;
+  target_id: string | null;       // null for a FAILED plan.create specifically — see Chapter 3.8
+  payload: Record<string, unknown>; // shape varies per action, see Chapter 3.8's table
   created_at: string;
 }
 ```

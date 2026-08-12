@@ -232,6 +232,38 @@ services:
     expose:
       - "8000"
 
+  # --- Usage & Limits Tracking, Phase 4 (scaffold) ---
+  # Owns the durable usage ledger + billing-period bookkeeping only
+  # (`usage.usage_periods`/`usage.usage_ledger`). The actual enforcement
+  # gate is a shared-lib primitive called directly by automation-service/
+  # instagram-service against the shared Redis instance — this container
+  # never sits on that hot path. No public nginx route yet (no creator/
+  # admin-facing endpoints exist until Phase 9/10).
+  usage-service:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: usage-service/Dockerfile
+    container_name: sendlo-usage-service
+    env_file:
+      - ./usage-service/.env
+    expose:
+      - "8000"
+
+  # usage-event-consumer (Phase 7): turns AutomationMatchedEvent/DMSentEvent/
+  # PublicReplySentEvent into durable usage.usage_ledger rows - see
+  # app/workers/usage_event_consumer.py's module docstring.
+  usage-event-consumer:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: usage-service/Dockerfile
+    container_name: sendlo-usage-event-consumer
+    command: ["python", "-m", "app.workers.usage_event_consumer"]
+    env_file:
+      - ./usage-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- Nginx reverse proxy — the only service exposing host ports in a
   # production deployment. Everything else in this file is reachable only
   # inside `sendlo-network` (see infra/nginx/README.md). Deliberately does

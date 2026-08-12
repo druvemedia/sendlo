@@ -34,6 +34,7 @@ from app.models.plan import Plan
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.plan_repository import PlanRepository
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
+from sendlo_shared.usage import is_known_metric
 
 _MUTABLE_FIELDS = {
     "name", "description", "trial_days", "active",
@@ -41,6 +42,16 @@ _MUTABLE_FIELDS = {
     "limits", "features", "display",
 }
 _REPRICE_FIELDS = {"amount", "currency"}
+
+
+def _validate_limits_keys(limits: dict) -> None:
+    """Usage & Limits Tracking, Phase 2: reject a `limits` key nothing
+    downstream understands at the point it's saved, not silently later at
+    the enforcement gate — the concrete answer to "don't let Super Admin
+    type an arbitrary JSON key" from the plan review."""
+    unknown = [key for key in limits if not is_known_metric(key)]
+    if unknown:
+        raise ValidationException(f"Unknown usage metric key(s) in limits: {sorted(unknown)}")
 
 
 class AdminPlanService:
@@ -59,6 +70,8 @@ class AdminPlanService:
             billing_interval = BillingInterval(data["billing_interval"])
         except ValueError as exc:
             raise ValidationException(f"Invalid billing_interval '{data['billing_interval']}'") from exc
+
+        _validate_limits_keys(data.get("limits", {}))
 
         plan = Plan(
             slug=data["slug"],
@@ -93,6 +106,8 @@ class AdminPlanService:
         unknown = set(changes) - _MUTABLE_FIELDS - _REPRICE_FIELDS
         if unknown:
             raise ValidationException(f"Fields not editable via this endpoint: {sorted(unknown)}")
+        if "limits" in changes:
+            _validate_limits_keys(changes["limits"])
 
         before = {field: getattr(plan, field) for field in changes}
         reprice = bool(_REPRICE_FIELDS & set(changes))

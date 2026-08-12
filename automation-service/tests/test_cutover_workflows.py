@@ -11,6 +11,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import text
 
+from app.core.config import get_settings
 from app.core.rabbitmq import rabbitmq_client
 from app.db.session import database
 from app.repositories.automation_repository import AutomationRepository
@@ -19,6 +20,7 @@ from app.repositories.workflow_repository import WorkflowRepository
 from app.scripts.cutover_workflows import cutover_workflows
 from app.services.message_template_service import MessageTemplateService
 from app.services.workflow_service import WorkflowService
+from sendlo_shared.redis import RedisClient
 from sendlo_shared.validators import normalize_keyword
 from tests.fake_event_publisher import FakeEventPublisher
 
@@ -42,7 +44,18 @@ async def _fresh_rabbitmq_connection():
     await rabbitmq_client.close()
 
 
-async def _create_migrated_automation(*, message_template: str = "hi") -> uuid.UUID:
+@pytest_asyncio.fixture
+async def redis_client():
+    """A fresh, per-test client — not the shared `app.core.redis` singleton,
+    which isn't lifecycle-managed per test in this file and hits the
+    documented cross-event-loop pool issue once a code path (Usage & Limits
+    Tracking, Phase 5) actually starts using it here."""
+    client = RedisClient(get_settings().redis_url)
+    yield client
+    await client.close()
+
+
+async def _create_migrated_automation(redis_client, *, message_template: str = "hi") -> uuid.UUID:
     """Phase M1: an automation with a published-but-not-activated workflow."""
     async with database.session_scope() as session:
         automation_repo = AutomationRepository(session)
@@ -56,8 +69,9 @@ async def _create_migrated_automation(*, message_template: str = "hi") -> uuid.U
         workflow_service = WorkflowService(
             workflow_repo=WorkflowRepository(session),
             automation_repo=automation_repo,
-            template_service=MessageTemplateService(template_repo=MessageTemplateRepository(session)),
+            template_service=MessageTemplateService(template_repo=MessageTemplateRepository(session), redis_client=redis_client),
             event_publisher=FakeEventPublisher(),
+            redis_client=redis_client,
         )
         await workflow_service.publish_workflow(
             user_id=automation.user_id,
@@ -86,8 +100,8 @@ async def _fetch_automation(automation_id: uuid.UUID):
 
 
 @pytest.mark.asyncio
-async def test_cuts_over_a_migrated_automation():
-    automation_id = await _create_migrated_automation()
+async def test_cuts_over_a_migrated_automation(redis_client):
+    automation_id = await _create_migrated_automation(redis_client)
 
     result = await cutover_workflows()
 
@@ -110,8 +124,8 @@ async def test_skips_automation_with_no_migrated_workflow():
 
 
 @pytest.mark.asyncio
-async def test_limit_caps_batch_size():
-    ids = [await _create_migrated_automation() for _ in range(3)]
+async def test_limit_caps_batch_size(redis_client):
+    ids = [await _create_migrated_automation(redis_client) for _ in range(3)]
 
     result = await cutover_workflows(limit=2)
 
@@ -123,8 +137,8 @@ async def test_limit_caps_batch_size():
 
 
 @pytest.mark.asyncio
-async def test_second_batch_picks_up_where_first_left_off():
-    ids = [await _create_migrated_automation() for _ in range(3)]
+async def test_second_batch_picks_up_where_first_left_off(redis_client):
+    ids = [await _create_migrated_automation(redis_client) for _ in range(3)]
 
     first = await cutover_workflows(limit=2)
     second = await cutover_workflows(limit=2)
@@ -135,8 +149,8 @@ async def test_second_batch_picks_up_where_first_left_off():
 
 
 @pytest.mark.asyncio
-async def test_rerunning_does_not_retouch_already_cutover_automations():
-    automation_id = await _create_migrated_automation()
+async def test_rerunning_does_not_retouch_already_cutover_automations(redis_client):
+    automation_id = await _create_migrated_automation(redis_client)
 
     await cutover_workflows()
     second = await cutover_workflows()

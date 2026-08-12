@@ -11,6 +11,7 @@ from app.models.invoice import Invoice
 from app.models.payment import Payment
 from app.models.plan import Plan
 from app.models.subscription import Subscription
+from app.models.subscription_entitlement_override import SubscriptionEntitlementOverride
 from app.models.webhook_event import WebhookEvent
 
 __all__ = [
@@ -24,6 +25,7 @@ __all__ = [
     "Plan",
     "ProcessingStatus",
     "Subscription",
+    "SubscriptionEntitlementOverride",
     "SubscriptionStatus",
     "WebhookEvent",
 ]

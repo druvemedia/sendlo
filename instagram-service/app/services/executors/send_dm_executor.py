@@ -31,10 +31,14 @@ Template — validated here, not in `InstagramGraphClient` (that's a thin
 API-shape wrapper; this is where step authoring mistakes should surface).
 """
 
+from app.core.free_tier import FREE_TIER_LIMITS
 from app.services.delivery_manager import DeliveryManager
 from app.services.variable_resolver import VariableResolver
 from app.services.workflow_context import WorkflowContext
+from sendlo_shared.exceptions import UsageLimitExceededException
+from sendlo_shared.redis import RedisClient
 from sendlo_shared.templates import TemplateRenderer
+from sendlo_shared.usage import check_and_consume, release, resolve_usage_period
 
 MAX_BUTTONS = 3
 ALLOWED_BUTTON_TYPES = {"web_url", "postback"}
@@ -56,10 +60,12 @@ class SendDMExecutor:
         delivery_manager: DeliveryManager,
         renderer: TemplateRenderer | None = None,
         resolver: VariableResolver | None = None,
+        redis_client: RedisClient | None = None,
     ) -> None:
         self._delivery_manager = delivery_manager
         self._renderer = renderer or TemplateRenderer()
         self._resolver = resolver or VariableResolver()
+        self._redis = redis_client
 
     async def execute(self, context: WorkflowContext, step) -> None:
         template = step.config.get("message_template")
@@ -74,20 +80,58 @@ class SendDMExecutor:
         variables = self._resolver.resolve(execution, step)
         message = self._renderer.render(template, variables)
 
-        if execution.conversation_open:
-            await self._delivery_manager.send_message_now(
-                instagram_account_id=execution.instagram_account_id,
-                user_id=execution.user_id,
-                recipient_id=execution.recipient_id,
-                message=message,
-                buttons=buttons,
+        # Usage & Limits Tracking, Phase 6: the monthly_dm/monthly_messages
+        # flow limit - reserved atomically BEFORE the Meta call so a burst
+        # of concurrent sends can never overshoot the plan's monthly quota
+        # (see sendlo_shared.usage.gate's module docstring). `current` on
+        # the raised exception isn't the live counter value - the gate's
+        # Lua script only reports allowed/denied, not which of the paired
+        # keys (monthly_dm vs the shared monthly_messages pool) was the
+        # actual blocker - `limit` is what a client needs to show an
+        # upgrade prompt. Redis unavailable fails OPEN, same policy as
+        # every other plan-limit check in this service.
+        period_id: str | None = None
+        if self._redis is not None:
+            user_id = str(execution.user_id)
+            limits, period_id, period_end = await resolve_usage_period(
+                self._redis, user_id, free_tier_default_limits=FREE_TIER_LIMITS
             )
-        else:
-            await self._delivery_manager.send_dm_now(
-                instagram_account_id=execution.instagram_account_id,
-                user_id=execution.user_id,
-                comment_id=execution.comment_id,
-                comment_created_at=execution.comment_created_at,
-                message=message,
-                buttons=buttons,
+            result = await check_and_consume(
+                self._redis,
+                user_id=user_id,
+                metric_key="monthly_dm",
+                limits=limits,
+                period_id=period_id,
+                period_end=period_end,
             )
+            if not result.allowed:
+                limit = limits.get("monthly_dm", 0)
+                raise UsageLimitExceededException(
+                    "Plan limit reached for monthly_dm", metric="monthly_dm", limit=limit, current=limit
+                )
+
+        try:
+            if execution.conversation_open:
+                await self._delivery_manager.send_message_now(
+                    instagram_account_id=execution.instagram_account_id,
+                    user_id=execution.user_id,
+                    recipient_id=execution.recipient_id,
+                    message=message,
+                    buttons=buttons,
+                )
+            else:
+                await self._delivery_manager.send_dm_now(
+                    instagram_account_id=execution.instagram_account_id,
+                    user_id=execution.user_id,
+                    comment_id=execution.comment_id,
+                    comment_created_at=execution.comment_created_at,
+                    message=message,
+                    buttons=buttons,
+                )
+        except Exception:
+            # The Meta call itself failed - the reservation above must not
+            # cost quota for a send that never actually happened (the
+            # audit's "don't double-charge attempts/retries" finding).
+            if self._redis is not None and period_id is not None:
+                await release(self._redis, user_id=str(execution.user_id), metric_key="monthly_dm", period_id=period_id)
+            raise

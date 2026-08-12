@@ -102,6 +102,33 @@ class InternalSubscriptionResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class EntitlementOverrideRequest(BaseModel):
+    # `extra="forbid"` — same reasoning as every other admin-mutation
+    # schema in this module: an unrecognized field must 422, not silently
+    # no-op.
+    model_config = {"extra": "forbid"}
+
+    limits_override: dict = Field(default_factory=dict)
+    features_override: dict = Field(default_factory=dict)
+    note: str | None = None
+
+
+class EntitlementOverrideResponse(BaseModel):
+    subscription_id: UUID
+    limits_override: dict
+    features_override: dict
+    note: str | None
+    created_by_admin_id: str | None
+    updated_at: datetime
+
+
+class AdminAssignPlanRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    user_id: UUID
+    plan_id: UUID
+
+
 class InternalPaymentResponse(BaseModel):
     id: UUID
     user_id: UUID

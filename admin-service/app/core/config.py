@@ -30,6 +30,7 @@ class Settings(BaseServiceSettings):
     auth_service_url: str = Field(default="http://auth-service:8000", alias="AUTH_SERVICE_URL")
     payment_service_url: str = Field(default="http://payment-service:8000", alias="PAYMENT_SERVICE_URL")
     analytics_service_url: str = Field(default="http://analytics-service:8000", alias="ANALYTICS_SERVICE_URL")
+    usage_service_url: str = Field(default="http://usage-service:8000", alias="USAGE_SERVICE_URL")
     service_call_timeout_seconds: float = Field(default=10.0, alias="SERVICE_CALL_TIMEOUT_SECONDS")
 
     # --- Super Admin bootstrap (see app/services/bootstrap_service.py) ---

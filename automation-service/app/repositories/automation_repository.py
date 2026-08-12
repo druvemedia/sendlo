@@ -15,7 +15,7 @@ catch that and translate it to `sendlo_shared.exceptions.ConflictException`.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.automation import Automation
@@ -121,6 +121,16 @@ class AutomationRepository:
             Automation.instagram_media_id.in_(instagram_media_ids),
         )
         return list(await self._session.scalars(stmt))
+
+    async def count_for_user(self, user_id: uuid.UUID) -> int:
+        """Usage & Limits Tracking, Phase 5: the `automations` resource-count
+        limit - every non-deleted Automation row, regardless of `enabled`
+        (a disabled automation still counts against "how many you've
+        created")."""
+        stmt = select(func.count()).select_from(Automation).where(
+            Automation.user_id == user_id, Automation.deleted_at.is_(None)
+        )
+        return int(await self._session.scalar(stmt) or 0)
 
     async def save(self, automation: Automation) -> None:
         """Persist in-place mutations (e.g. a PATCH's partial field updates).

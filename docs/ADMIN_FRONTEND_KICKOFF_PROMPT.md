@@ -39,11 +39,14 @@ from a spec sheet, not from assumptions):
   TypeScript data models, and a screens/errors/checklist chapter. Read this front to back before starting,
   then keep it open as you build each screen.
 - **[`docs/ADMIN_BACKEND_AUDIT_REPORT.md`](ADMIN_BACKEND_AUDIT_REPORT.md)** — a code-grounded audit of real
-  gaps and non-obvious behaviors (no refresh-token flow, no admin password reset, a plan-pricing audit-log
-  visibility gap, RBAC quirks). **Read this before designing the auth layer or the Audit Logs screen** —
-  several "normal admin panel" assumptions (silent token refresh, a complete audit trail, self-service
-  password reset) do not hold here, and building against those assumptions will produce a UI that promises
-  things the backend can't deliver.
+  gaps and non-obvious behaviors. Read its revision notice first: an earlier pass flagged "no refresh
+  flow" and "no plan-audit trail" as the two headline gaps — both are now fixed by a backend hardening
+  pass, replaced by more specific behaviors (refresh-token reuse detection, a bounded post-logout token
+  window, two separate audit records per plan mutation, last-Super-Admin protection). **Read this before
+  designing the auth layer or the Audit Logs screen** — the *current* backend behavior is more subtle than
+  "just build a normal login," and building against stale assumptions (either "no refresh at all" or "a
+  fully generic refresh flow with no reuse-detection edge cases") will produce a UI that either can't do
+  what the backend supports or breaks the first time an admin has two tabs open.
 
 ### Non-negotiable rules
 
@@ -54,11 +57,14 @@ from a spec sheet, not from assumptions):
    subscription cancel/refund, payment refund-issuing, custom role creation or permission editing, any
    cross-service audit view beyond admin-service's own identity actions. See the audit report §7 for the
    confirmed list, cited directly from backend docstrings, not inferred.
-3. **This app's auth is structurally different from a typical SPA** — no refresh token, no logout
-   endpoint, no password reset. Build the session layer per
-   [Chapter 1.5](admin-frontend-integration/01-overview-and-auth.md#15-there-is-no-refresh-flow--design-the-session-layer-around-that-not-around-it),
-   not around a pattern borrowed from another app (including Sendlo's own creator-facing frontend, which
-   *does* have refresh/rotation — don't port that logic here, it has nothing to call).
+3. **Auth is a real short-lived-access + rotating-refresh-token model with reuse detection** — build a
+   proper single-flight refresh mutex, tested under actual concurrency (two tabs, or two parallel requests
+   racing an expiry), not a naive "retry once" that can double-fire and force a spurious logout. See
+   [Chapter 1.4–1.5](admin-frontend-integration/01-overview-and-auth.md#14-the-token-model--short-lived-access-token-rotating-refresh-token).
+   Don't port Sendlo's creator-facing frontend's *token storage/trust domain* here (Chapter 1.3 — separate
+   secrets, separate storage key, no shared codebase) — but the *shape* of its refresh-mutex logic is the
+   right pattern to reuse conceptually, since both backends now implement the same rotation-with-reuse-
+   detection design independently.
 4. **RBAC gates both routes and UI elements**, driven entirely by `GET /me`'s live `permissions` array —
    never hardcode a role→permission table. See
    [Chapter 2](admin-frontend-integration/02-rbac-and-permissions.md).
@@ -76,9 +82,11 @@ from a spec sheet, not from assumptions):
 
 ## 3. Stack
 
-**React + Vite (SPA), confirmed** — no SSR/routing-layer auth to build against `admin-service`'s stateless,
-refresh-less JWT (Chapter 1.5), and no shared toolchain constraint pulling this toward Next.js. Use whatever
-project already exists rather than re-scaffolding. Regardless of scaffold specifics:
+**React + Vite (SPA), confirmed** — no SSR/routing-layer auth complexity worth taking on for an
+internal, always-authenticated tool whose entire session model (access+refresh token pair, held
+client-side) is a plain client-side concern (Chapter 1.4), and no shared toolchain constraint pulling this
+toward Next.js. Use whatever project already exists rather than re-scaffolding. Regardless of scaffold
+specifics:
 
 - An admin-UI component kit (e.g. shadcn/ui, Ant Design, Mantine) will save real time here — this is a
   data-table-and-form-heavy app (6 of 8 screens in Chapter 5.2 are paginated lists or CRUD forms), not a
@@ -92,7 +100,7 @@ project already exists rather than re-scaffolding. Regardless of scaffold specif
 | Phase | Deliverable | Primary chapters |
 |---|---|---|
 | **0 — Foundation** | Project scaffold, isolated `api/` layer (envelope unwrapping, error normalization), the `useAuth`/`me` hook, route guards driven by live permissions, TypeScript models | Ch. 1, 2.2, 4, 5.1 |
-| **1 — Auth** | Login screen, session storage, 401→redirect-to-login handling (no refresh logic), the bootstrap screen (likely ops-only, not main nav) | Ch. 1 in full |
+| **1 — Auth** | Login screen, token storage, the refresh mutex + 401→refresh→retry→(redirect-to-login on refresh failure) flow, logout, forgot/reset-password screens, the bootstrap screen (likely ops-only, not main nav) | Ch. 1 in full |
 | **2 — Dashboard** | Overview + the five metric tabs, period selector (including `custom` date range), gauge-vs-flow-metric-aware charting | Ch. 3.1, 4.8 |
 | **3 — Users** | Read-only list + detail, search | Ch. 3.2, 4.2 |
 | **4 — Plans** | List, create form, edit form with the explicit non-retroactive-repricing warning | Ch. 3.3, 4.3 |
@@ -109,14 +117,22 @@ correct. Pay particular attention to the scenarios most likely to be skipped on 
 
 - A freshly created admin (via the Admin Management screen) genuinely 403s on every page until a role is
   assigned — confirm your create-flow actually chains the two calls, don't just assume it from the code.
-- Letting a login session actually sit past `ACCESS_TOKEN_EXPIRE_MINUTES` (or hand-editing a dev token's
-  `exp` claim) and confirming the app cleanly redirects to login with no console errors from a phantom
-  refresh attempt.
+- Letting an access token actually expire (or hand-editing a dev token's `exp` claim) mid-session and
+  confirming the app transparently refreshes and retries — no visible flicker, no lost form input, no
+  duplicate requests — rather than dropping the admin to `/login`.
+- Two tabs (or two parallel requests) racing an expired access token at the same time, confirming exactly
+  one `POST /auth/refresh` fires and both callers succeed off the same result — then separately confirming
+  that presenting an already-used refresh token deliberately produces a real, clean logout (not a crash or
+  an infinite retry loop).
+- A Super-Admin-forced password reset against a test admin, confirming that admin's next login attempt with
+  their old password gets the distinct "reset required" message (not a generic wrong-password error), and
+  that their existing session is actually dead.
 - A plan price edit, followed by checking that the warning copy about non-retroactive AUTO-subscriber
-  repricing actually appeared before the admin confirmed the change.
+  repricing actually appeared before the admin confirmed the change, and then checking the Audit Logs
+  screen shows a `plan.update` entry for it.
 - The Audit Logs screen, checked against a real sequence of admin actions (login, create admin, assign
-  role) to confirm it shows exactly those and does not imply it's tracking plan/subscription/payment
-  changes.
+  role, a plan edit) to confirm it shows exactly the documented action set (Chapter 3.8) and does not imply
+  it's tracking payment-service's own before/after plan-state record.
 
 ## 6. When you're done with a phase
 

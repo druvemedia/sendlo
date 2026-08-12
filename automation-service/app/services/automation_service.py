@@ -11,6 +11,7 @@ import uuid
 
 from sqlalchemy.orm.exc import StaleDataError
 
+from app.core.free_tier import FREE_TIER_LIMITS
 from app.models.automation import Automation
 from app.models.enums import MatchType, MediaScope, TriggerType
 from app.repositories.automation_repository import AutomationRepository
@@ -25,10 +26,13 @@ from app.services.exceptions import (
 )
 from app.services.matcher import AutomationMatcher
 from app.services.trigger_counter import TriggerCounter
+from sendlo_shared.entitlement import get_effective_limits
 from sendlo_shared.event_bus import AutomationMatchedEvent, CommentReceivedEvent
-from sendlo_shared.exceptions import ConflictException, ValidationException
+from sendlo_shared.exceptions import ConflictException, UsageLimitExceededException, ValidationException
 from sendlo_shared.logging import get_logger
+from sendlo_shared.redis import RedisClient
 from sendlo_shared.templates import TemplateRenderer
+from sendlo_shared.usage import check_and_consume, enforce_resource_limit, release, resolve_usage_period
 from sendlo_shared.validators import normalize_keyword, sanitize_text
 
 logger = get_logger("automation-service.automation_service")
@@ -77,6 +81,7 @@ class AutomationService:
         cooldown_manager: CooldownManager,
         trigger_counter: TriggerCounter,
         action_executor: ActionExecutor,
+        redis_client: RedisClient,
     ) -> None:
         self._automations = automation_repo
         self._matcher = matcher
@@ -84,6 +89,7 @@ class AutomationService:
         self._cooldowns = cooldown_manager
         self._triggers = trigger_counter
         self._actions = action_executor
+        self._redis = redis_client
 
     # ------------------------------------------------------------------
     # CRUD
@@ -110,6 +116,14 @@ class AutomationService:
         """
         keyword, normalized_keyword = _validate_and_normalize_keyword(keyword, match_type=match_type)
         media_scope = MediaScope.SPECIFIC_MEDIA if instagram_media_id else MediaScope.ALL_MEDIA
+
+        # Usage & Limits Tracking, Phase 5: resource-count limit - no time
+        # dimension, no Redis gate, just a live count against the
+        # effective limit resolved from the entitlement cache.
+        limits = await get_effective_limits(self._redis, str(user_id), free_tier_default=FREE_TIER_LIMITS)
+        current_count = await self._automations.count_for_user(user_id)
+        enforce_resource_limit(metric="automations", current_count=current_count, limit=limits.get("automations", 0))
+
         return await self._automations.create(
             user_id=user_id,
             instagram_account_id=instagram_account_id,
@@ -219,9 +233,10 @@ class AutomationService:
         """Returns the `AutomationMatchedEvent` that was published (or would have
         been, for a dry run) — `None` if nothing matched.
 
-        Raises `CooldownActive`/`TriggerLimitExceeded`/`AutomationDisabled`
-        for the "matched but suppressed" cases — the comment consumer catches
-        these and logs them as normal outcomes, not processing failures.
+        Raises `CooldownActive`/`TriggerLimitExceeded`/`AutomationDisabled`/
+        `UsageLimitExceededException` for the "matched but suppressed"
+        cases — the comment consumer catches these and logs them as normal
+        outcomes, not processing failures.
         """
         start = time.perf_counter()
         instagram_account_id = uuid.UUID(event.instagram_account_id)
@@ -284,7 +299,47 @@ class AutomationService:
             commenter_username=event.commenter_username,
             comment_text=event.comment_text,
         )
-        result_event = await self._actions.execute(action)
+
+        # Usage & Limits Tracking, Phase 7: the automation_runs flow limit -
+        # "one AutomationMatchedEvent published, non-dry-run, counted at
+        # accept/dispatch time regardless of eventual downstream
+        # success/failure" (locked business definition). Reserved BEFORE
+        # execute() for the same reason SendDMExecutor/PublicReplyExecutor
+        # reserve before their Meta call: checking only after publishing
+        # would let concurrent matches race past the limit (see the gate
+        # module's own docstring). A dry run never counts against or is
+        # blocked by this limit - it's a preview, not a real automation run.
+        period_id: str | None = None
+        if not automation.dry_run:
+            limits, period_id, period_end = await resolve_usage_period(
+                self._redis, str(automation.user_id), free_tier_default_limits=FREE_TIER_LIMITS
+            )
+            gate_result = await check_and_consume(
+                self._redis,
+                user_id=str(automation.user_id),
+                metric_key="automation_runs",
+                limits=limits,
+                period_id=period_id,
+                period_end=period_end,
+            )
+            if not gate_result.allowed:
+                limit = limits.get("automation_runs", 0)
+                raise UsageLimitExceededException(
+                    "Plan limit reached for automation_runs", metric="automation_runs", limit=limit, current=limit
+                )
+
+        try:
+            result_event = await self._actions.execute(action)
+        except Exception:
+            # A publish failure means no AutomationMatchedEvent actually
+            # went out - the reservation above must not cost quota for a
+            # run that never happened (a legitimate consumer retry of this
+            # same comment must see the same quota it saw the first time).
+            if not automation.dry_run and period_id is not None:
+                await release(
+                    self._redis, user_id=str(automation.user_id), metric_key="automation_runs", period_id=period_id
+                )
+            raise
 
         # Only claimed *after* a successful execute: if cooldown/counter were
         # claimed first and `execute()` then failed (e.g. RabbitMQ publish

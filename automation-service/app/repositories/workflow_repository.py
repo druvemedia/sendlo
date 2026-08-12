@@ -7,9 +7,10 @@ persists whatever it's given.
 
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.automation import Automation
 from app.models.enums import WorkflowStatus
 from app.models.workflow import Workflow, WorkflowStep
 from sendlo_shared.enums import StepType
@@ -71,6 +72,20 @@ class WorkflowRepository:
             .order_by(WorkflowStep.step_order)
         )
         return list(await self._session.scalars(stmt))
+
+    async def count_active_for_user(self, user_id: uuid.UUID) -> int:
+        """Usage & Limits Tracking, Phase 5: the `active_workflows`
+        resource-count limit - `Workflow` has no `user_id` of its own
+        (versions are scoped to `automation_id`), so this joins through
+        `Automation` to reach the owning user, same relationship
+        `AutomationMatcher` already traverses the other direction."""
+        stmt = (
+            select(func.count())
+            .select_from(Workflow)
+            .join(Automation, Automation.id == Workflow.automation_id)
+            .where(Automation.user_id == user_id, Workflow.status == WorkflowStatus.ACTIVE)
+        )
+        return int(await self._session.scalar(stmt) or 0)
 
     async def archive(self, workflow: Workflow) -> None:
         workflow.status = WorkflowStatus.ARCHIVED

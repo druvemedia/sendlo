@@ -2,17 +2,22 @@
 RabbitMQ and real Redis — not mocked. Mirrors automation-service's
 `test_capability_cache_consumer.py` (same pattern, aimed at
 `EntitlementChangedEvent` instead of `CapabilityChangedEvent`).
+
+Usage & Limits Tracking, Phase 2: this worker now also writes the
+`entitlement:{user_id}` cache key (limits + billing period) from the same
+event — see `test_handle_entitlement_changed_also_writes_the_entitlement_cache`.
 """
 
 import asyncio
 import uuid
+from datetime import datetime, timezone
 
 import pytest
 import pytest_asyncio
 
 from app.core.config import get_settings
 from app.workers import watermark_cache_consumer
-from sendlo_shared.cache import WatermarkCacheEntry, WatermarkConfig, watermark_cache_key
+from sendlo_shared.cache import EntitlementCacheEntry, WatermarkCacheEntry, WatermarkConfig, entitlement_cache_key, watermark_cache_key
 from sendlo_shared.event_bus import EntitlementChangedEvent, EventPublisher
 from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.redis import RedisClient
@@ -66,6 +71,32 @@ async def test_handle_entitlement_changed_with_no_watermark_key_configured():
     entry = WatermarkCacheEntry.model_validate(cached)
     assert entry.subscription_active is True
     assert entry.watermark is None
+
+
+@pytest.mark.asyncio
+async def test_handle_entitlement_changed_also_writes_the_entitlement_cache():
+    user_id = str(uuid.uuid4())
+    plan_id = str(uuid.uuid4())
+    period_start = datetime(2026, 8, 1, tzinfo=timezone.utc)
+    period_end = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    event = EntitlementChangedEvent(
+        user_id=user_id,
+        plan_id=plan_id,
+        subscription_active=True,
+        limits={"monthly_dm": 10000, "accounts": 3},
+        period_start=period_start,
+        period_end=period_end,
+    )
+
+    await watermark_cache_consumer.handle_entitlement_changed(event)
+
+    cached = await watermark_cache_consumer.redis_client.get_json(entitlement_cache_key(user_id))
+    entry = EntitlementCacheEntry.model_validate(cached)
+    assert entry.subscription_active is True
+    assert entry.plan_id == plan_id
+    assert entry.limits == {"monthly_dm": 10000, "accounts": 3}
+    assert entry.period_start == period_start
+    assert entry.period_end == period_end
 
 
 @pytest.mark.asyncio

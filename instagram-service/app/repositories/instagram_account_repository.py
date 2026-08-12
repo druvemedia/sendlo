@@ -5,7 +5,7 @@ those are service-layer concerns (see Milestone 4).
 import uuid
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -174,6 +174,16 @@ class InstagramAccountRepository:
             InstagramAccount.user_id == user_id, InstagramAccount.connected.is_(True)
         )
         return await self._session.scalar(stmt)
+
+    async def count_connected_for_user(self, user_id: uuid.UUID) -> int:
+        """Usage & Limits Tracking, Phase 5: the `accounts` resource-count
+        limit. Unlike `get_connected_for_user` (assumes at most one today),
+        this genuinely counts - forward-looking for when a plan allows more
+        than one connected account."""
+        stmt = select(func.count()).select_from(InstagramAccount).where(
+            InstagramAccount.user_id == user_id, InstagramAccount.connected.is_(True)
+        )
+        return int(await self._session.scalar(stmt) or 0)
 
     async def list_all(self) -> list[InstagramAccount]:
         """Used by `rebuild_instagram_status` (Milestone 10) to replay

@@ -2,7 +2,8 @@
 
 All paths below are relative to `/api/v1/admin` (see Chapter 1.2 for base URLs). Every response is wrapped
 in the standard envelope — see Chapter 5.1 before reading the "data" shapes below, which show only the
-`data` field's contents unless noted. Auth routes are covered in full in Chapter 1.4 and not repeated here.
+`data` field's contents unless noted. Auth routes (`bootstrap`, `login`, `refresh`, `logout`,
+`password/forgot`, `password/reset`, `me`) are covered in full in Chapter 1.7 and not repeated here.
 
 Legend: 🔒 = requires a valid admin access token. Permission codes are exact strings from Chapter 2.
 
@@ -125,7 +126,10 @@ here with whatever their `is_active` value was; there is no separate "deleted" f
 
 ## 3.3 Plans — `/plans/*`
 
-The one resource with a write surface in this MVP.
+The one resource with a write surface in this MVP. `POST`/`PATCH` here now also write to admin-service's
+own `admin_audit_log` (success **and** failure) via `PlanAdminService` — see the audit report §2 for what
+this does and doesn't give you on the Audit Logs screen (it's a separate record from payment-service's own
+audit log, correlated only by an internal `action_id`, not merged or joined anywhere in the API).
 
 ### `GET /plans`
 🔒 + `plans.read`. **Not paginated** — returns the full catalog every time, no `page`/`page_size` params,
@@ -207,13 +211,15 @@ Managing admin-service's own admin accounts. Two different permission codes gate
 
 ### `POST /admins`
 🔒 + `admins.manage`. Creates an admin with **no roles** — see Chapter 2.4, plan the follow-up
-`assignRole` call as part of the same UI flow.
+`assignRole` call as part of the same UI flow. `password` is validated against the strength policy in
+Chapter 1.10.
 
 ```jsonc
 // Request
-{ "email": "new.admin@sendlo.com", "name": "New Admin", "password": "at-least-8-chars" }
+{ "email": "new.admin@sendlo.com", "name": "New Admin", "password": "at-least-8-chars-1-letter-1-digit" }
 ```
-`409 CONFLICT` if the email already exists. Response `data`: the created `AdminUserResponse` (`roles: []`).
+`409 CONFLICT` if the email already exists. `422` for a weak password (Chapter 1.10). Response `data`: the
+created `AdminUserResponse` (`roles: []`, `password_reset_required: false`).
 
 ### `PATCH /admins/{target_admin_id}/active`
 🔒 + `admins.manage`. `target_admin_id` is a UUID.
@@ -222,11 +228,24 @@ Managing admin-service's own admin accounts. Two different permission codes gate
 // Request
 { "is_active": false }
 ```
-Deactivating an admin does **not** revoke an already-issued token — since there's no session table (§1.5),
-a deactivated admin's existing (unexpired) access token keeps working for up to 30 minutes until it
-naturally expires; only their *next* login attempt is blocked (`AdminAuthService.login` checks
-`is_active`). If immediate lockout matters for an incident, this is a real gap to know about, not something
-the frontend can close. `404 NOT_FOUND` for an unknown ID. Response `data`: the updated `AdminUserResponse`.
+Deactivation is checked on the target's **next refresh attempt** (`AdminAuthService.refresh` re-reads
+`admin_user.is_active` on every call and rejects with `401` if it's now `false`), so it takes effect within
+one access-token lifetime (`ACCESS_TOKEN_EXPIRE_MINUTES`, 15 min by default) even though the admin's
+`admin_sessions` row itself isn't explicitly revoked by this route — the currently-valid access token, if
+any, still works for its own remaining short lifetime, same residual-window caveat as logout (§1.6). Their
+next full login attempt is also blocked (`AdminAuthService.login` checks `is_active`). `404 NOT_FOUND` for
+an unknown ID. **`409 CONFLICT`** ("Cannot deactivate the last active Super Admin") if the target is the
+platform's sole remaining active `SUPER_ADMIN` (Chapter 2.5) — handle this distinctly from a generic
+conflict. Response `data`: the updated `AdminUserResponse`.
+
+### `POST /admins/{target_admin_id}/force-password-reset`
+🔒 + `admins.manage`. No request body. Sets `password_reset_required=true` on the target and immediately
+revokes **all** of their active sessions (`admin_sessions` rows) — any device they're logged in on is
+signed out on its next API call, and their next login attempt with the old password will succeed the
+credential check but then be rejected per Chapter 1.7's login failure modes, directing them into the
+`/password/forgot` → `/password/reset` flow. Build a real confirmation step in the UI before firing this —
+see Chapter 1.8. `404 NOT_FOUND` for an unknown ID. Response `data`: the updated `AdminUserResponse`
+(`password_reset_required: true`), `message: "Password reset required for this admin"`.
 
 ### `POST /admins/{target_admin_id}/roles`
 🔒 + `roles.manage`. Assigns a role by exact name.
@@ -240,7 +259,9 @@ update logic). Response has no `data` payload, just `{success:true, message:"Rol
 ### `DELETE /admins/{target_admin_id}/roles/{role_name}`
 🔒 + `roles.manage`. `role_name` is a path segment, exact match. `422` for an unknown role name; no error
 if the admin didn't hold that role to begin with (revoking a non-held role is a no-op, not a `404`).
-Response: `{success:true, message:"Role revoked"}`, no `data`.
+**`409 CONFLICT`** ("Cannot revoke SUPER_ADMIN from the last active Super Admin") if `role_name` is
+`SUPER_ADMIN` and the target is the platform's sole remaining active Super Admin (Chapter 2.5). Response:
+`{success:true, message:"Role revoked"}`, no `data`.
 
 ## 3.7 Roles — `/roles`
 
@@ -260,8 +281,10 @@ frontend-maintained lookup table of human-readable blurbs if you want descriptiv
 
 ### `GET /audit-logs`
 🔒 + `audit_logs.read`. Read-only view of **admin-service's own** audit trail only — see the audit
-report's §2 before building this screen; it will never show plan-pricing changes or any other
-owning-service mutation, only admin-identity actions.
+report's §2 before building this screen. Plan mutations are now included (as of the Phase 1.1 hardening
+pass), but the underlying domain-level before/after state for a plan change still lives only in
+payment-service's own `payment.audit_log`, unreachable from this endpoint — see the `plan.create`/
+`plan.update` entries below for exactly what you do get.
 
 Query: `page`, `page_size`.
 ```jsonc
@@ -274,8 +297,23 @@ Query: `page`, `page_size`.
 ```
 `admin_user_id` is `null` only for the one `admin.bootstrap_super_admin` entry that predates any admin
 account existing. The complete set of `action` values you'll ever see, as of this backend version:
-`admin.bootstrap_super_admin`, `admin.login`, `admin.create`, `admin.set_active`, `admin.assign_role`,
-`admin.revoke_role`. `payload` shape varies by `action` — e.g. `admin.set_active`'s payload is
-`{previous_is_active, is_active}`, `admin.assign_role`'s is `{role}` — render it as a generic
-key/value/JSON viewer rather than a per-action custom layout, since there's no schema contract across
-actions beyond "it's a JSON object."
+
+| `action` | `target_type` | `payload` shape |
+|---|---|---|
+| `admin.bootstrap_super_admin` | `admin_user` | `{}` |
+| `admin.login` | `admin_user` | `{}` |
+| `admin.create` | `admin_user` | `{email, name}` |
+| `admin.set_active` | `admin_user` | `{previous_is_active, is_active}` |
+| `admin.assign_role` | `admin_user` | `{role}` |
+| `admin.revoke_role` | `admin_user` | `{role}` |
+| `admin.password_reset` | `admin_user` | `{method: "self_service"}` |
+| `admin.force_password_reset` | `admin_user` | `{}` |
+| `plan.create` | `plan` | `{action_id, service: "payment-service", requested?, after?, success, error?}` |
+| `plan.update` | `plan` | `{action_id, service: "payment-service", requested_changes, after?, success, error?}` |
+
+For `plan.create`/`plan.update`: `success: false` entries have `error` (the downstream failure message)
+and no `after`; `success: true` entries have `after` (the resulting plan object) and no `error`. `target_id`
+is `null` for a *failed* `plan.create` (no plan was ever created to attach an ID to) but populated for
+every other row. Render `payload` as a generic key/value/JSON viewer rather than a rigid per-action
+layout — there's no schema contract across actions beyond "it's a JSON object," and the table above only
+describes current, not guaranteed-future, shapes.

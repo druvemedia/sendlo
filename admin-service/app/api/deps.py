@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.clients.analytics_service_client import AnalyticsServiceClient
 from app.clients.auth_service_client import AuthServiceClient
 from app.clients.payment_service_client import PaymentServiceClient
+from app.clients.usage_service_client import UsageServiceClient
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.db.session import get_db
@@ -34,6 +35,7 @@ from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.rbac_repository import RbacRepository
 from app.services.admin_auth_service import AdminAuthService
 from app.services.admin_management_service import AdminManagementService
+from app.services.entitlement_override_admin_service import EntitlementOverrideAdminService
 from app.services.password_reset_service import PasswordResetService
 from app.services.plan_admin_service import PlanAdminService
 from app.services.rbac_service import RbacService
@@ -160,3 +162,14 @@ def get_plan_admin_service(
 
 def get_analytics_service_client() -> AnalyticsServiceClient:
     return AnalyticsServiceClient(settings)
+
+
+def get_usage_service_client() -> UsageServiceClient:
+    return UsageServiceClient(settings)
+
+
+def get_entitlement_override_admin_service(
+    db: AsyncSession = Depends(get_db),
+    client: PaymentServiceClient = Depends(get_payment_service_client),
+) -> EntitlementOverrideAdminService:
+    return EntitlementOverrideAdminService(client=client, audit_log_repo=AuditLogRepository(db))

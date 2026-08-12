@@ -24,6 +24,7 @@ from app.services.exceptions import AutomationDisabled, CooldownActive, TriggerL
 from app.services.matcher import AutomationMatcher
 from app.services.trigger_counter import TriggerCounter
 from sendlo_shared.event_bus import BaseEvent, CommentReceivedEvent
+from sendlo_shared.exceptions import UsageLimitExceededException
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.rabbitmq import dead_letter_queue_arguments, declare_dead_letter_queue
@@ -46,15 +47,18 @@ async def handle_comment_received(event: BaseEvent) -> None:
             cooldown_manager=CooldownManager(redis_client),
             trigger_counter=TriggerCounter(redis_client),
             action_executor=ActionExecutor(event_publisher),
+            redis_client=redis_client,
         )
 
         try:
             await service.process_comment_event(event)
-        except (CooldownActive, TriggerLimitExceeded, AutomationDisabled) as exc:
+        except (CooldownActive, TriggerLimitExceeded, AutomationDisabled, UsageLimitExceededException) as exc:
             # Normal, expected outcomes of matching — not processing
             # failures. Must NOT propagate: re-raising here would nack the
             # message and (with no requeue) dead-letter a perfectly healthy
-            # "we chose not to send a DM" decision.
+            # "we chose not to send a DM" decision. A plan-limit rejection
+            # (Usage & Limits Tracking, Phase 7) is architecturally the
+            # same kind of outcome as the other three.
             logger.info(
                 "automation.match_suppressed",
                 extra={

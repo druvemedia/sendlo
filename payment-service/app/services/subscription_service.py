@@ -23,8 +23,10 @@ from app.models.enums import BillingInterval, RenewalMode, SubscriptionStatus
 from app.models.plan import Plan
 from app.models.subscription import Subscription
 from app.repositories.audit_log_repository import AuditLogRepository
+from app.repositories.entitlement_override_repository import EntitlementOverrideRepository
 from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
+from app.services.effective_limits import compute_effective_limits
 from app.services.exceptions import (
     PlanChangeNotAllowed,
     SubscriptionAlreadyExists,
@@ -66,6 +68,7 @@ class SubscriptionService:
         razorpay: RazorpayProvider,
         event_publisher: EventPublisher,
         settings: Settings,
+        entitlement_override_repo: EntitlementOverrideRepository | None = None,
     ) -> None:
         self._plans = plan_repo
         self._subscriptions = subscription_repo
@@ -73,6 +76,11 @@ class SubscriptionService:
         self._razorpay = razorpay
         self._event_publisher = event_publisher
         self._settings = settings
+        # Optional purely so any existing caller/test that builds a
+        # SubscriptionService without knowing about Phase 3 keeps working
+        # unchanged - `None` here means "no override lookup," same
+        # behavior as before this repo existed. See `_entitlement_event`.
+        self._entitlement_overrides = entitlement_override_repo
 
     # ------------------------------------------------------------------
     # Reads
@@ -786,6 +794,21 @@ class SubscriptionService:
         )
         trial = sub.status == SubscriptionStatus.TRIAL
         effective_until = sub.trial_end if trial else (sub.grace_until or sub.current_period_end)
+        # Usage & Limits Tracking, Phase 3: the override, if any, is what
+        # makes this an *effective* limits snapshot rather than a raw copy
+        # of Plan.limits - this is the one place a subscription-level
+        # entitlement override actually takes effect. `override=None` (no
+        # repo wired, or no row exists for this subscription) means
+        # "effective == plan defaults," never "unlimited" or "no limits
+        # published."
+        override_row = (
+            await self._entitlement_overrides.get_by_subscription_id(sub.id)
+            if self._entitlement_overrides is not None
+            else None
+        )
+        limits = compute_effective_limits(
+            plan_limits=plan.limits, override=override_row.limits_override if override_row else None
+        )
         return EntitlementChangedEvent(
             user_id=str(sub.user_id),
             subscription_id=str(sub.id),
@@ -794,7 +817,83 @@ class SubscriptionService:
             trial=trial,
             effective_until=effective_until,
             watermark=watermark,
+            limits=limits,
+            period_start=sub.current_period_start,
+            period_end=sub.current_period_end,
         )
+
+    async def republish_entitlement(self, subscription_id: uuid.UUID) -> None:
+        """Usage & Limits Tracking, Phase 3: re-publish `entitlement.changed`
+        for a subscription with no other state actually transitioning —
+        the caller for this is `EntitlementOverrideService`, right after
+        setting/removing an override. Every other `_entitlement_event` call
+        site rides along with a real status/period change already
+        happening; an override edit is the one case where the entitlement
+        genuinely changed but nothing else on the `Subscription` row did,
+        so without this the new effective limits would only reach Redis at
+        the next unrelated transition (the next renewal, cancellation,
+        etc.) — silently stale in the meantime.
+        """
+        sub = await self._subscriptions.get_by_id(subscription_id)
+        if sub is None:
+            raise SubscriptionNotFound()
+        await self._event_publisher.publish(await self._entitlement_event(sub))
+
+    # ------------------------------------------------------------------
+    # Admin-initiated assignment (Usage & Limits Tracking, Phase 3) — the
+    # "Enterprise can be manually assigned" path. Deliberately separate
+    # from `create_subscription`: no Razorpay involvement at all (a
+    # negotiated deal is invoiced outside Razorpay), immediately ACTIVE
+    # (no PENDING-until-webhook step, since there is no webhook), and
+    # MANUAL renewal (Sendlo, not a payment gateway, is the sole authority
+    # over this row's lifecycle). Reuses the exact same
+    # one-non-terminal-subscription-per-user guard `create_subscription`
+    # already enforces — an Enterprise assignment for a user who already
+    # has a subscription must go through cancelling that one first, same
+    # as any other plan change would.
+    # ------------------------------------------------------------------
+    async def admin_assign_plan(
+        self, *, user_id: uuid.UUID, plan: Plan, admin_user_id: str
+    ) -> Subscription:
+        existing = await self._subscriptions.get_active_for_user(user_id)
+        if existing is not None:
+            raise SubscriptionAlreadyExists()
+
+        now = utcnow()
+        period_end = add_billing_period(now, interval=plan.billing_interval.value)
+        subscription = Subscription(
+            user_id=user_id,
+            plan_id=plan.id,
+            provider_subscription_id=None,
+            status=SubscriptionStatus.ACTIVE,
+            renewal_mode=RenewalMode.MANUAL,
+            current_period_start=now,
+            current_period_end=period_end,
+        )
+        await self._subscriptions.create(subscription)
+        await self._audit.record(
+            entity_type="subscription",
+            entity_id=subscription.id,
+            action="subscription.admin_assigned",
+            payload={"plan_id": str(plan.id), "admin_user_id": admin_user_id, "user_id": str(user_id)},
+        )
+
+        await self._event_publisher.publish(
+            SubscriptionCreatedEvent(
+                user_id=str(user_id),
+                subscription_id=str(subscription.id),
+                plan_id=str(plan.id),
+                status=subscription.status.value,
+                trial_end=None,
+                plan_name=plan.name,
+                billing_interval=plan.billing_interval.value,
+                amount=plan.amount,
+                currency=plan.currency,
+                renewal_mode=subscription.renewal_mode.value,
+            )
+        )
+        await self._event_publisher.publish(await self._entitlement_event(subscription))
+        return subscription
 
     # ------------------------------------------------------------------
     # Grace period (Payment Service 2.0, Phase 4) — see

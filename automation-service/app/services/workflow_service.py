@@ -13,6 +13,7 @@ import hashlib
 import json
 import uuid
 
+from app.core.free_tier import FREE_TIER_LIMITS
 from app.models.automation import Automation
 from app.models.workflow import Workflow, WorkflowStep
 from app.repositories.automation_repository import AutomationRepository
@@ -21,8 +22,11 @@ from app.services.exceptions import AutomationNotFound, WorkflowNotFound
 from app.services.message_template_service import MessageTemplateService
 from app.services.workflow_template_resolver import resolve_step_templates
 from app.services.workflow_validation import validate_workflow
+from sendlo_shared.entitlement import get_effective_limits
 from sendlo_shared.event_bus import EventPublisher, WorkflowPublishedEvent, WorkflowStepSnapshot
 from sendlo_shared.exceptions import ValidationException
+from sendlo_shared.redis import RedisClient
+from sendlo_shared.usage import enforce_resource_limit
 
 
 def _validate_steps(steps: list[dict]) -> None:
@@ -67,11 +71,13 @@ class WorkflowService:
         automation_repo: AutomationRepository,
         template_service: MessageTemplateService,
         event_publisher: EventPublisher,
+        redis_client: RedisClient,
     ) -> None:
         self._workflows = workflow_repo
         self._automations = automation_repo
         self._templates = template_service
         self._events = event_publisher
+        self._redis = redis_client
 
     async def publish_workflow(
         self,
@@ -110,8 +116,32 @@ class WorkflowService:
 
         _validate_steps(steps)
 
+        # Usage & Limits Tracking, Phase 5: resource-count limits.
+        limits = await get_effective_limits(self._redis, str(user_id), free_tier_default=FREE_TIER_LIMITS)
+        # workflow_steps caps how big a SINGLE workflow can be (N steps
+        # allowed, N+1 rejected), not a total across the account - checked
+        # on every publish (draft or active). `enforce_resource_limit`'s
+        # contract is "would the NEXT item past current_count exceed
+        # limit" (one-at-a-time creation); here all N steps arrive as one
+        # batch, so `current_count=len(steps) - 1` asks the same question
+        # about the batch's own last step - raises exactly when
+        # len(steps) > limit, never when len(steps) == limit.
+        enforce_resource_limit(
+            metric="workflow_steps", current_count=len(steps) - 1, limit=limits.get("workflow_steps", 0)
+        )
+
         current_active = await self._workflows.get_active_for_automation(automation_id)
         next_version = (current_active.version + 1) if current_active is not None else 1
+
+        # active_workflows only grows when this automation is getting its
+        # FIRST active workflow - replacing an existing ACTIVE version with
+        # a new one (archive old, activate new) leaves the count unchanged,
+        # so no check is needed in that case.
+        if activate and current_active is None:
+            active_workflow_count = await self._workflows.count_active_for_user(user_id)
+            enforce_resource_limit(
+                metric="active_workflows", current_count=active_workflow_count, limit=limits.get("active_workflows", 0)
+            )
 
         # Archived, never deleted or rewritten — an in-flight execution in
         # instagram-service may still need this version's steps. Only the

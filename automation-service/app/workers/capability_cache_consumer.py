@@ -1,14 +1,22 @@
-"""Consumes `CapabilityChangedEvent` (auth-service) and
-`InstagramStatusChangedEvent` (instagram-service) and materializes them
-into Redis, which `CapabilityService`'s dependency (wired in `app/api/deps.py`)
-reads on every gated request.
+"""Consumes `CapabilityChangedEvent` (auth-service),
+`InstagramStatusChangedEvent` (instagram-service), and — since Usage &
+Limits Tracking Phase 2 — `EntitlementChangedEvent` (payment-service), and
+materializes each into Redis. The first two feed `CapabilityService`'s
+dependency (wired in `app/api/deps.py`); `EntitlementChangedEvent` feeds the
+`entitlement:{user_id}` cache the resource-count checks (Phase 5) and usage
+gate (Phase 7, for `automation_runs`) read directly — no synchronous call
+to payment-service from automation-service's hot paths. Reusing this
+existing queue/worker for the third event type (rather than standing up a
+dedicated one) follows the exact reasoning instagram-service's
+`watermark_cache_consumer` already applies to its own second cache key.
 
-Both events represent *current state*, not deltas — a duplicate delivery or
-a manual replay (`rebuild_capability_cache`/`rebuild_instagram_status`,
-Milestone 10's operational recovery tools) is a safe, idempotent overwrite,
-not a correctness risk. This is what lets a full Redis data loss be
-repaired by simply re-running those two scripts, with no HTTP call between
-services and no service reaching into another's database.
+All three events represent *current state*, not deltas — a duplicate
+delivery or a manual replay (`rebuild_capability_cache`/
+`rebuild_instagram_status`, Milestone 10's operational recovery tools) is a
+safe, idempotent overwrite, not a correctness risk. This is what lets a
+full Redis data loss be repaired by simply re-running those scripts, with
+no HTTP call between services and no service reaching into another's
+database.
 
 Runs as its own process (see `__main__` below / the
 `capability-cache-consumer` service in docker-compose), separate from the
@@ -24,11 +32,13 @@ from app.core.rabbitmq import event_consumer, rabbitmq_client
 from app.core.redis import redis_client
 from sendlo_shared.cache import (
     CapabilityCacheEntry,
+    EntitlementCacheEntry,
     InstagramStatusCacheEntry,
     capability_cache_key,
+    entitlement_cache_key,
     instagram_status_cache_key,
 )
-from sendlo_shared.event_bus import BaseEvent, CapabilityChangedEvent, InstagramStatusChangedEvent
+from sendlo_shared.event_bus import BaseEvent, CapabilityChangedEvent, EntitlementChangedEvent, InstagramStatusChangedEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.rabbitmq import dead_letter_queue_arguments, declare_dead_letter_queue
@@ -60,11 +70,28 @@ async def handle_instagram_status_changed(event: BaseEvent) -> None:
     logger.info("instagram_status_cache.updated", extra={"user_id": event.user_id})
 
 
+async def handle_entitlement_changed(event: BaseEvent) -> None:
+    assert isinstance(event, EntitlementChangedEvent)
+    await redis_client.set_json(
+        entitlement_cache_key(event.user_id),
+        EntitlementCacheEntry(
+            subscription_active=event.subscription_active,
+            plan_id=event.plan_id,
+            limits=event.limits,
+            period_start=event.period_start,
+            period_end=event.period_end,
+        ).model_dump(mode="json"),
+    )
+    logger.info("entitlement_cache.updated", extra={"user_id": event.user_id})
+
+
 async def _dispatch(event: BaseEvent) -> None:
     if isinstance(event, CapabilityChangedEvent):
         await handle_capability_changed(event)
     elif isinstance(event, InstagramStatusChangedEvent):
         await handle_instagram_status_changed(event)
+    elif isinstance(event, EntitlementChangedEvent):
+        await handle_entitlement_changed(event)
 
 
 async def run_forever() -> None:
@@ -81,7 +108,7 @@ async def run_forever() -> None:
     try:
         await event_consumer.consume(
             queue_name=settings.capability_events_queue,
-            routing_keys=["capability.changed", "instagram_status.changed"],
+            routing_keys=["capability.changed", "instagram_status.changed", "entitlement.changed"],
             handler=_dispatch,
             queue_arguments=dead_letter_queue_arguments(dead_letter_routing_key=DEAD_LETTER_ROUTING_KEY),
         )

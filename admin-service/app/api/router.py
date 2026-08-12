@@ -15,6 +15,7 @@ from app.api.v1.payments import router as payments_router
 from app.api.v1.plans import router as plans_router
 from app.api.v1.roles import router as roles_router
 from app.api.v1.subscriptions import router as subscriptions_router
+from app.api.v1.usage import router as usage_router
 from app.api.v1.users import router as users_router
 
 _admin_router = APIRouter(prefix="/admin")
@@ -23,6 +24,7 @@ _admin_router.include_router(dashboard_router, tags=["admin-dashboard"])
 _admin_router.include_router(users_router, tags=["admin-users"])
 _admin_router.include_router(plans_router, tags=["admin-plans"])
 _admin_router.include_router(subscriptions_router, tags=["admin-subscriptions"])
+_admin_router.include_router(usage_router, tags=["admin-usage"])
 _admin_router.include_router(payments_router, tags=["admin-payments"])
 _admin_router.include_router(admins_router, tags=["admin-admins"])
 _admin_router.include_router(roles_router, tags=["admin-roles"])

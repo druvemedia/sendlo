@@ -26,7 +26,12 @@ from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.schemas.oauth import ConnectRequest, ConnectResponse, InstagramAccountResponse
 from app.services.oauth_service import InstagramOAuthService, UnsupportedAccountTypeError
-from sendlo_shared.exceptions import ConflictException, ExternalServiceException, UnauthorizedException
+from sendlo_shared.exceptions import (
+    ConflictException,
+    ExternalServiceException,
+    UnauthorizedException,
+    UsageLimitExceededException,
+)
 from sendlo_shared.logging import get_logger
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import success_response
@@ -122,6 +127,9 @@ async def callback(
     except UnsupportedAccountTypeError:
         logger.info("instagram_oauth.callback_unsupported_account_type", extra={"platform": platform})
         return _client_redirect(platform, status="failed", reason="account_type_not_supported")
+    except UsageLimitExceededException:
+        logger.info("instagram_oauth.callback_account_limit_reached", extra={"platform": platform})
+        return _client_redirect(platform, status="failed", reason="account_limit_reached")
     except ExternalServiceException:
         logger.warning("instagram_oauth.callback_token_exchange_failed", extra={"platform": platform})
         return _client_redirect(platform, status="failed", reason="token_exchange_failed")

@@ -34,7 +34,7 @@ assume "Admin" role name implies admin-management rights.
 | `subscriptions.read` | `GET /subscriptions` |
 | `payments.read` | `GET /payments` |
 | `audit_logs.read` | `GET /audit-logs` |
-| `admins.manage` | `GET /admins`, `POST /admins`, `PATCH /admins/{id}/active` |
+| `admins.manage` | `GET /admins`, `POST /admins`, `PATCH /admins/{id}/active`, `POST /admins/{id}/force-password-reset` |
 | `roles.manage` | `GET /roles`, `POST /admins/{id}/roles`, `DELETE /admins/{id}/roles/{name}` |
 
 Fetch the live catalog from `GET /api/v1/admin/roles` (requires `roles.manage`) rather than hardcoding this
@@ -85,10 +85,23 @@ vs. `roles.manage` split) — a `SUPER_ADMIN` doing this from the UI holds both,
 should still be explicit in your API layer (`createAdmin()` then `assignRole()`), not merged into one
 client-side function that hides the two real network calls.
 
-## 2.5 Revoking your own last role / deactivating your own account is not prevented server-side
+## 2.5 The platform can no longer be locked out of its last Super Admin — but a solo Super Admin can still lock out *themselves*
 
-Nothing in `AdminManagementService` stops a `SUPER_ADMIN` from revoking their own `SUPER_ADMIN` role, or
-deactivating their own account, via the same routes used for any other admin. If your UI allows selecting
-"self" as the target of a role/active-status change, consider a client-side confirmation guard ("you are
-about to remove your own access") — the backend will not stop this and there's no recovery path once the
-last `SUPER_ADMIN` is gone except direct database access.
+A backend hardening pass added a server-side guard: `PATCH /admins/{id}/active` (deactivating) and
+`DELETE /admins/{id}/roles/SUPER_ADMIN` (revoking) both now raise `409 CONFLICT` ("Cannot deactivate the
+last active Super Admin" / "Cannot revoke SUPER_ADMIN from the last active Super Admin") if the action
+would leave zero active `SUPER_ADMIN`s platform-wide (`AdminManagementService._would_remove_last_super_admin`).
+This applies **regardless of whose account is being changed** — including the caller's own, if they happen
+to be the sole remaining Super Admin. Handle the `409` on these two actions with a specific message ("this
+is the last Super Admin — promote another admin first") rather than a generic conflict error.
+
+This is not a race-proof guarantee — the check re-reads the live count inside the same transaction as the
+mutation, so two *concurrent* requests each independently targeting one of the last two Super Admins could
+theoretically both succeed (each reads a count of 2, neither alone is blocked). Not a practical concern for
+normal UI usage (one admin, one action at a time), but avoid ever firing bulk/parallel deactivation
+requests against a set of admins that might include multiple Super Admins.
+
+**Still not prevented**: a `SUPER_ADMIN` who is *not* the last one can still deactivate themselves or
+revoke their own `SUPER_ADMIN` role — the guard only fires on the *last* one. If your UI allows selecting
+"self" as the target of a role/active-status change, keep a client-side confirmation guard ("you are about
+to remove your own access") on top of the server-side one — the two aren't the same protection.

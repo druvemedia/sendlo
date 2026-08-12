@@ -51,7 +51,11 @@ def _make_engine(session, settings: Settings) -> WorkflowEngine:
     return WorkflowEngine(
         execution_repo=WorkflowExecutionRepository(session),
         registry=build_executor_registry(
-            delivery_manager=delivery_manager, graph_client=graph_client, guard=guard
+            delivery_manager=delivery_manager,
+            graph_client=graph_client,
+            guard=guard,
+            redis_client=redis_client,
+            event_publisher=event_publisher,
         ),
         event_publisher=event_publisher,
     )

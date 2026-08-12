@@ -9,16 +9,19 @@ import uuid
 from datetime import timedelta
 
 from app.core.config import Settings
+from app.core.free_tier import FREE_TIER_LIMITS
 from app.models.enums import AccountType
 from app.models.instagram_account import InstagramAccount
 from app.repositories.instagram_account_repository import InstagramAccountRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
 from app.services.account_cache import cache_account_mapping
 from app.services.graph_client import InstagramGraphClient
+from sendlo_shared.entitlement import get_effective_limits
 from sendlo_shared.event_bus import EventPublisher, InstagramAccountConnectedEvent, InstagramStatusChangedEvent
 from sendlo_shared.exceptions import NotFoundException, UnauthorizedException
 from sendlo_shared.logging import get_logger
 from sendlo_shared.redis import RedisClient
+from sendlo_shared.usage import enforce_resource_limit
 from sendlo_shared.utils import utcnow
 
 logger = get_logger("instagram-service.oauth")
@@ -230,6 +233,24 @@ class InstagramOAuthService:
         token_expires_at = None
         if expires_in is not None:
             token_expires_at = utcnow() + timedelta(seconds=expires_in)
+
+        # Usage & Limits Tracking, Phase 5: the `accounts` resource-count
+        # limit - only applies to a genuinely NEW connection for this user.
+        # Re-authenticating/refreshing an account this same user already
+        # has connected must stay a no-op against the limit (it consumes
+        # no new slot); reclaiming a disconnected row, or connecting one
+        # never seen before, does. Redis unavailable fails OPEN (same
+        # policy as `get_watermark_config`'s missing-cache-entry default) -
+        # a plan-limit check must never be why a real OAuth connect fails.
+        if self._redis is not None:
+            existing = await self._accounts.get_by_instagram_user_id(instagram_user_id)
+            is_reconnect_of_own_account = existing is not None and existing.user_id == state_record.user_id and existing.connected
+            if not is_reconnect_of_own_account:
+                limits = await get_effective_limits(
+                    self._redis, str(state_record.user_id), free_tier_default=FREE_TIER_LIMITS
+                )
+                current_count = await self._accounts.count_connected_for_user(state_record.user_id)
+                enforce_resource_limit(metric="accounts", current_count=current_count, limit=limits.get("accounts", 0))
 
         account = await self._accounts.upsert_by_instagram_user_id(
             user_id=state_record.user_id,

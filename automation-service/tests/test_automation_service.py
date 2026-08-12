@@ -21,8 +21,9 @@ from app.services.matcher import AutomationMatcher
 from app.services.message_template_service import MessageTemplateService
 from app.services.trigger_counter import TriggerCounter
 from app.services.workflow_service import WorkflowService
+from sendlo_shared.cache import EntitlementCacheEntry, entitlement_cache_key
 from sendlo_shared.event_bus import CommentReceivedEvent
-from sendlo_shared.exceptions import ConflictException, ValidationException
+from sendlo_shared.exceptions import ConflictException, UsageLimitExceededException, ValidationException
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.templates import TemplateRenderer
 from tests.fake_event_publisher import FailingEventPublisher, FakeEventPublisher
@@ -47,6 +48,7 @@ def _make_service(db_session, redis_client, publisher=None) -> tuple[AutomationS
         cooldown_manager=CooldownManager(redis_client),
         trigger_counter=TriggerCounter(redis_client),
         action_executor=ActionExecutor(fake_publisher),
+        redis_client=redis_client,
     )
     return service, fake_publisher
 
@@ -82,6 +84,67 @@ async def test_create_and_get_automation(db_session, redis_client):
     fetched = await service.get_automation(user_id=user_id, automation_id=created.id)
     assert fetched.id == created.id
     assert fetched.normalized_keyword == "link"
+
+
+async def test_create_automation_rejects_once_free_tier_limit_reached(db_session, redis_client):
+    """Usage & Limits Tracking, Phase 5: no entitlement cache entry -> falls
+    back to FREE_TIER_LIMITS (`automations: 3`) - the 4th create must be
+    rejected, not silently allowed."""
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    for i in range(3):
+        await service.create_automation(
+            user_id=user_id, instagram_account_id=uuid.uuid4(), keyword=f"kw{i}",
+            match_type=MatchType.CONTAINS, message_template="hi",
+        )
+
+    with pytest.raises(UsageLimitExceededException) as exc_info:
+        await service.create_automation(
+            user_id=user_id, instagram_account_id=uuid.uuid4(), keyword="kw4",
+            match_type=MatchType.CONTAINS, message_template="hi",
+        )
+    assert exc_info.value.metric == "automations"
+    assert exc_info.value.limit == 3
+    assert exc_info.value.current == 3
+
+
+async def test_create_automation_respects_a_higher_entitlement_cache_limit(db_session, redis_client):
+    """A real paid-plan limit (via the Redis entitlement cache Phase 2
+    populates) overrides the Free-tier fallback - creating past 3 succeeds
+    when the effective limit says 5."""
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(subscription_active=True, limits={"automations": 5}).model_dump(mode="json"),
+    )
+
+    for i in range(5):
+        await service.create_automation(
+            user_id=user_id, instagram_account_id=uuid.uuid4(), keyword=f"kw{i}",
+            match_type=MatchType.CONTAINS, message_template="hi",
+        )
+
+    with pytest.raises(UsageLimitExceededException):
+        await service.create_automation(
+            user_id=user_id, instagram_account_id=uuid.uuid4(), keyword="kw6",
+            match_type=MatchType.CONTAINS, message_template="hi",
+        )
+
+
+async def test_create_automation_unlimited_sentinel_allows_many(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(subscription_active=True, limits={"automations": -1}).model_dump(mode="json"),
+    )
+
+    for i in range(10):
+        await service.create_automation(
+            user_id=user_id, instagram_account_id=uuid.uuid4(), keyword=f"kw{i}",
+            match_type=MatchType.CONTAINS, message_template="hi",
+        )  # no raise, even well past the Free-tier default of 3
 
 
 async def test_create_rejects_empty_keyword(db_session, redis_client):
@@ -335,6 +398,105 @@ async def test_failed_publish_does_not_claim_cooldown(db_session, redis_client):
 
 
 # ----------------------------------------------------------------------
+# Usage & Limits Tracking, Phase 7: automation_runs flow limit
+# ----------------------------------------------------------------------
+
+
+async def test_process_comment_event_rejected_once_entitlement_cache_automation_runs_limit_reached(
+    db_session, redis_client
+):
+    service, publisher = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+    await service.create_automation(
+        user_id=user_id, instagram_account_id=account_id, keyword="guide",
+        match_type=MatchType.CONTAINS, message_template="hi",
+    )
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(subscription_active=True, limits={"automation_runs": 1}).model_dump(mode="json"),
+    )
+
+    first = await service.process_comment_event(
+        _comment_event(account_id, text="guide", commenter_id="fan-1")
+    )
+    assert first is not None
+    assert len(publisher.published) == 1
+
+    with pytest.raises(UsageLimitExceededException) as exc_info:
+        await service.process_comment_event(_comment_event(account_id, text="guide", commenter_id="fan-2"))
+    assert exc_info.value.metric == "automation_runs"
+    assert exc_info.value.limit == 1
+    assert len(publisher.published) == 1  # rejected before ever publishing
+
+
+async def test_dry_run_never_counts_against_or_is_blocked_by_automation_runs_limit(db_session, redis_client):
+    service, publisher = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+    await service.create_automation(
+        user_id=user_id, instagram_account_id=account_id, keyword="guide",
+        match_type=MatchType.CONTAINS, message_template="hi", dry_run=True,
+    )
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(subscription_active=True, limits={"automation_runs": 0}).model_dump(mode="json"),
+    )
+
+    result = await service.process_comment_event(_comment_event(account_id, text="guide", commenter_id="fan-1"))
+
+    assert result is not None  # not rejected, despite a 0 (disabled) limit
+    assert publisher.published == []  # still a dry run - never actually published
+
+
+async def test_unlimited_sentinel_allows_many_automation_runs(db_session, redis_client):
+    service, publisher = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+    await service.create_automation(
+        user_id=user_id, instagram_account_id=account_id, keyword="guide",
+        match_type=MatchType.CONTAINS, message_template="hi",
+    )
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(subscription_active=True, limits={"automation_runs": -1}).model_dump(mode="json"),
+    )
+
+    for i in range(5):
+        await service.process_comment_event(_comment_event(account_id, text="guide", commenter_id=f"fan-{i}"))
+    assert len(publisher.published) == 5
+
+
+async def test_a_failed_publish_releases_the_automation_runs_reservation(db_session, redis_client):
+    """Mirrors test_failed_publish_does_not_claim_cooldown: a publish that
+    never actually went out must not have cost quota either - a legitimate
+    consumer retry of the same comment must see the same limit-of-1 quota
+    it saw the first time, not a pre-consumed one."""
+    user_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+    failing_service, _ = _make_service(db_session, redis_client, publisher=FailingEventPublisher())
+    await failing_service.create_automation(
+        user_id=user_id, instagram_account_id=account_id, keyword="guide",
+        match_type=MatchType.CONTAINS, message_template="hi",
+    )
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(subscription_active=True, limits={"automation_runs": 1}).model_dump(mode="json"),
+    )
+
+    with pytest.raises(ConnectionError):
+        await failing_service.process_comment_event(_comment_event(account_id, text="guide", commenter_id="fan-1"))
+
+    # released - the same limit-of-1 quota is available again on retry
+    working_service, publisher = _make_service(db_session, redis_client)
+    result = await working_service.process_comment_event(
+        _comment_event(account_id, text="guide", commenter_id="fan-1")
+    )
+    assert result is not None
+    assert len(publisher.published) == 1
+
+
+# ----------------------------------------------------------------------
 # Media-scoped automations
 # ----------------------------------------------------------------------
 
@@ -480,8 +642,9 @@ async def test_matched_event_carries_workflow_reference_once_published(db_sessio
     workflow_service = WorkflowService(
         workflow_repo=WorkflowRepository(db_session),
         automation_repo=AutomationRepository(db_session),
-        template_service=MessageTemplateService(template_repo=MessageTemplateRepository(db_session)),
+        template_service=MessageTemplateService(template_repo=MessageTemplateRepository(db_session), redis_client=redis_client),
         event_publisher=publisher,
+        redis_client=redis_client,
     )
     workflow, _ = await workflow_service.publish_workflow(
         user_id=user_id,

@@ -10,6 +10,7 @@ from app.core.rabbitmq import event_publisher
 from app.core.redis import redis_client
 from app.db.session import get_db
 from app.repositories.audit_log_repository import AuditLogRepository
+from app.repositories.entitlement_override_repository import EntitlementOverrideRepository
 from app.repositories.invoice_repository import InvoiceRepository
 from app.repositories.payment_repository import PaymentRepository
 from app.repositories.plan_repository import PlanRepository
@@ -27,6 +28,7 @@ from app.services.razorpay_provider import RazorpayProvider
 from app.services.subscription_service import SubscriptionService
 from app.services.webhook_service import RazorpayWebhookService
 from app.services.admin_plan_service import AdminPlanService
+from app.services.entitlement_override_service import EntitlementOverrideService
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
 
@@ -45,6 +47,7 @@ def get_subscription_service(db: AsyncSession = Depends(get_db)) -> Subscription
         razorpay=RazorpayProvider(settings),
         event_publisher=event_publisher,
         settings=settings,
+        entitlement_override_repo=EntitlementOverrideRepository(db),
     )
 
 
@@ -75,7 +78,11 @@ def get_checkout_session_service(db: AsyncSession = Depends(get_db)) -> Checkout
 
 
 def get_billing_service(db: AsyncSession = Depends(get_db)) -> BillingService:
-    return BillingService(subscription_repo=SubscriptionRepository(db), plan_repo=PlanRepository(db))
+    return BillingService(
+        subscription_repo=SubscriptionRepository(db),
+        plan_repo=PlanRepository(db),
+        entitlement_override_repo=EntitlementOverrideRepository(db),
+    )
 
 
 def get_billing_health_service(db: AsyncSession = Depends(get_db)) -> BillingHealthService:
@@ -133,3 +140,11 @@ get_admin_service_caller = build_admin_service_auth_dependency(
 
 def get_admin_plan_service(db: AsyncSession = Depends(get_db)) -> AdminPlanService:
     return AdminPlanService(plan_repo=PlanRepository(db), audit_log_repo=AuditLogRepository(db))
+
+
+def get_entitlement_override_service(db: AsyncSession = Depends(get_db)) -> EntitlementOverrideService:
+    return EntitlementOverrideService(
+        override_repo=EntitlementOverrideRepository(db),
+        subscription_repo=SubscriptionRepository(db),
+        subscription_service=get_subscription_service(db),
+    )

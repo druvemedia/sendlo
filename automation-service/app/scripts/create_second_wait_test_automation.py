@@ -9,6 +9,7 @@ import asyncio
 import uuid
 
 from app.core.rabbitmq import event_publisher, rabbitmq_client
+from app.core.redis import redis_client
 from app.db.session import database
 from app.models.enums import MatchType
 from app.repositories.automation_repository import AutomationRepository
@@ -43,8 +44,9 @@ async def main() -> None:
         workflow_service = WorkflowService(
             workflow_repo=WorkflowRepository(session),
             automation_repo=automations,
-            template_service=MessageTemplateService(template_repo=MessageTemplateRepository(session)),
+            template_service=MessageTemplateService(template_repo=MessageTemplateRepository(session), redis_client=redis_client),
             event_publisher=event_publisher,
+            redis_client=redis_client,
         )
         workflow, steps = await workflow_service.publish_workflow(
             user_id=USER_ID,

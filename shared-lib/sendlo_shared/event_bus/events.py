@@ -182,6 +182,31 @@ class DMSentEvent(BaseEvent):
     error_message: str | None = None
 
 
+class PublicReplySentEvent(BaseEvent):
+    """Published by instagram-service once it's finished attempting a public
+    comment reply — mirrors `DMSentEvent`'s shape/semantics exactly
+    (`success` distinguishes a confirmed Meta 2xx from a failed attempt),
+    added in Usage & Limits Tracking Phase 1 to close two gaps the audit
+    found together: public replies had no domain event at all, so they were
+    invisible to both analytics (`aggregation_worker.py` only special-cases
+    `step_type == "SEND_DM"`) and to usage metering (`monthly_comments` has
+    no data source without this). `PublicReplyExecutor` has no
+    `MessageDelivery`-style retry/delivery-record bookkeeping today and this
+    event doesn't add any — it's a direct one-shot outcome signal, same as
+    the executor's own send call.
+    """
+
+    event_name: Literal["public_reply.sent"] = "public_reply.sent"
+
+    automation_id: str
+    user_id: str
+    instagram_account_id: str
+    comment_id: str
+    reply_comment_id: str | None = None
+    success: bool = True
+    error_message: str | None = None
+
+
 class LinkClickedEvent(BaseEvent):
     """Reserved for a future click-tracking feature on links sent via DM. Not yet produced."""
 
@@ -663,6 +688,26 @@ class EntitlementChangedEvent(BaseEvent):
     # at all — distinct from `WatermarkConfig(enabled=False)`, which means
     # the plan explicitly has watermarking off.
     watermark: WatermarkConfig | None = None
+    # Usage & Limits Tracking, Phase 1 (additive, no version bump - same
+    # convention as AutomationMatchedEvent.workflow_id): the *effective*
+    # limits (plan defaults merged with any subscription-level entitlement
+    # override - see subscription_entitlement_overrides), never the raw
+    # Plan.limits row. Consumers must never re-derive limits by reading
+    # Plan.limits directly; this snapshot is the one source of truth for
+    # "what can this user do right now." Empty dict for a Free user (no
+    # Subscription row, so no override to merge and no event fired at all
+    # - Free's limits are resolved locally by each consumer from its own
+    # already-established free-tier default, unchanged by this feature).
+    limits: dict[str, int] = Field(default_factory=dict)
+    # The billing period these limits apply to - mirrors
+    # Subscription.current_period_start/current_period_end. Informational
+    # only (e.g. a "renews on X" UI) - as of Usage & Limits Tracking Phase
+    # 8, usage counters are deliberately NOT keyed off this (see
+    # sendlo_shared.usage.current_usage_period's docstring for why a
+    # billing-cycle anchor can't satisfy yearly-plan monthly resets and
+    # upgrade/downgrade usage carry-over at the same time).
+    period_start: datetime | None = None
+    period_end: datetime | None = None
 
 
 EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
@@ -673,6 +718,7 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     InstagramMessageReceivedEvent.model_fields["event_name"].default: InstagramMessageReceivedEvent,
     InstagramPostbackReceivedEvent.model_fields["event_name"].default: InstagramPostbackReceivedEvent,
     DMSentEvent.model_fields["event_name"].default: DMSentEvent,
+    PublicReplySentEvent.model_fields["event_name"].default: PublicReplySentEvent,
     LinkClickedEvent.model_fields["event_name"].default: LinkClickedEvent,
     WorkflowPublishedEvent.model_fields["event_name"].default: WorkflowPublishedEvent,
     WorkflowStepStartedEvent.model_fields["event_name"].default: WorkflowStepStartedEvent,

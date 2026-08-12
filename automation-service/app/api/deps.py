@@ -36,19 +36,21 @@ def get_automation_service(db: AsyncSession = Depends(get_db)) -> AutomationServ
         cooldown_manager=CooldownManager(redis_client),
         trigger_counter=TriggerCounter(redis_client),
         action_executor=ActionExecutor(event_publisher),
+        redis_client=redis_client,
     )
 
 
 def get_message_template_service(db: AsyncSession = Depends(get_db)) -> MessageTemplateService:
-    return MessageTemplateService(template_repo=MessageTemplateRepository(db))
+    return MessageTemplateService(template_repo=MessageTemplateRepository(db), redis_client=redis_client)
 
 
 def get_workflow_service(db: AsyncSession = Depends(get_db)) -> WorkflowService:
     return WorkflowService(
         workflow_repo=WorkflowRepository(db),
         automation_repo=AutomationRepository(db),
-        template_service=MessageTemplateService(template_repo=MessageTemplateRepository(db)),
+        template_service=MessageTemplateService(template_repo=MessageTemplateRepository(db), redis_client=redis_client),
         event_publisher=event_publisher,
+        redis_client=redis_client,
     )
 
 

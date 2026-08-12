@@ -12,14 +12,16 @@ platform operators, with its own login, its own JWT trust domain, and its own ba
 (`admin-service`). Don't reuse the creator app's `api/` layer or token storage for this — see
 [Chapter 1](01-overview-and-auth.md).
 
-Read [`../ADMIN_BACKEND_AUDIT_REPORT.md`](../ADMIN_BACKEND_AUDIT_REPORT.md) once before starting — it
-documents real gaps (no refresh flow, no password reset, a plan-audit visibility gap) that change how
-you should build the auth layer and the Audit Logs screen.
+Read [`../ADMIN_BACKEND_AUDIT_REPORT.md`](../ADMIN_BACKEND_AUDIT_REPORT.md) once before starting, including
+its revision notice — a backend hardening pass added a real refresh-token flow and self-service password
+reset since the first version of this doc set, and both now carry their own non-obvious behaviors (reuse
+detection, a bounded post-logout token window, a two-separate-audit-records design for plan mutations)
+that should shape how you build the auth layer and the Audit Logs screen.
 
 ## Chapters
 
 1. [Overview & Authentication](01-overview-and-auth.md) — what the Admin Panel is, base URLs, the admin
-   JWT trust domain, login/bootstrap/`me`, and why there's no refresh flow.
+   JWT trust domain, the access+refresh token model, login/refresh/logout/password-reset/bootstrap/`me`.
 2. [RBAC & Permissions](02-rbac-and-permissions.md) — the 6 roles, 9 permission codes, how to gate routes
    and UI, and the create-admin-then-assign-role flow.
 3. [API Reference](03-api-reference.md) — every endpoint, request/response shape, query params, and

@@ -14,11 +14,18 @@ from app.core.config import get_settings
 from app.workers import capability_cache_consumer
 from sendlo_shared.cache import (
     CapabilityCacheEntry,
+    EntitlementCacheEntry,
     InstagramStatusCacheEntry,
     capability_cache_key,
+    entitlement_cache_key,
     instagram_status_cache_key,
 )
-from sendlo_shared.event_bus import CapabilityChangedEvent, EventPublisher, InstagramStatusChangedEvent
+from sendlo_shared.event_bus import (
+    CapabilityChangedEvent,
+    EntitlementChangedEvent,
+    EventPublisher,
+    InstagramStatusChangedEvent,
+)
 from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.redis import RedisClient
 
@@ -65,6 +72,35 @@ async def test_handle_instagram_status_changed_writes_redis_directly():
     assert InstagramStatusCacheEntry.model_validate(cached) == InstagramStatusCacheEntry(
         connected=True, token_expired=False
     )
+
+
+@pytest.mark.asyncio
+async def test_handle_entitlement_changed_writes_redis_directly():
+    user_id = str(uuid.uuid4())
+    event = EntitlementChangedEvent(
+        user_id=user_id,
+        plan_id=str(uuid.uuid4()),
+        subscription_active=True,
+        limits={"automations": 10, "automation_runs": 5000},
+    )
+
+    await capability_cache_consumer.handle_entitlement_changed(event)
+
+    cached = await capability_cache_consumer.redis_client.get_json(entitlement_cache_key(user_id))
+    entry = EntitlementCacheEntry.model_validate(cached)
+    assert entry.subscription_active is True
+    assert entry.limits == {"automations": 10, "automation_runs": 5000}
+
+
+@pytest.mark.asyncio
+async def test_dispatch_routes_entitlement_changed_to_its_handler():
+    user_id = str(uuid.uuid4())
+    event = EntitlementChangedEvent(user_id=user_id, subscription_active=True, limits={"automations": 3})
+
+    await capability_cache_consumer._dispatch(event)
+
+    cached = await capability_cache_consumer.redis_client.get_json(entitlement_cache_key(user_id))
+    assert cached is not None
 
 
 @pytest.mark.asyncio

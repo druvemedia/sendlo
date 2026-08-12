@@ -104,6 +104,53 @@ async def test_update_plan_amount_clears_cached_provider_plan_id(db_session):
 
 
 @pytest.mark.asyncio
+async def test_create_plan_rejects_unknown_limits_key(db_session):
+    """Usage & Limits Tracking, Phase 2: a `limits` key nothing downstream
+    understands must be rejected at save time, not silently unenforceable
+    later - see `_validate_limits_keys`."""
+    service = _service(db_session)
+
+    with pytest.raises(ValidationException):
+        await service.create_plan(
+            admin_user_id="admin-1",
+            data={
+                "slug": f"badlimit-{uuid.uuid4().hex[:8]}", "name": "Bad Limit", "amount": 100,
+                "billing_interval": "MONTHLY", "limits": {"abc123": 50},
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_plan_accepts_known_limits_keys(db_session):
+    service = _service(db_session)
+
+    plan = await service.create_plan(
+        admin_user_id="admin-1",
+        data={
+            "slug": f"goodlimit-{uuid.uuid4().hex[:8]}", "name": "Good Limit", "amount": 100,
+            "billing_interval": "MONTHLY", "limits": {"accounts": 3, "monthly_dm": 10000},
+        },
+    )
+
+    assert plan.limits == {"accounts": 3, "monthly_dm": 10000}
+
+
+@pytest.mark.asyncio
+async def test_update_plan_rejects_unknown_limits_key(db_session):
+    plan_repo = PlanRepository(db_session)
+    plan = await plan_repo.create(
+        Plan(
+            slug=f"updbadlimit-{uuid.uuid4().hex[:8]}", name="Updatable", amount=100, currency="INR",
+            billing_interval=BillingInterval.MONTHLY,
+        )
+    )
+    service = _service(db_session)
+
+    with pytest.raises(ValidationException):
+        await service.update_plan(admin_user_id="admin-1", plan_id=plan.id, changes={"limits": {"abc123": 1}})
+
+
+@pytest.mark.asyncio
 async def test_update_plan_non_reprice_field_does_not_clear_provider_plan_id(db_session):
     plan_repo = PlanRepository(db_session)
     plan = await plan_repo.create(

@@ -14,6 +14,7 @@ import pytest_asyncio
 
 from app.core.config import get_settings
 from app.core.rabbitmq import event_publisher, rabbitmq_client
+from app.core.redis import redis_client
 from app.db.session import database
 from app.repositories.automation_repository import AutomationRepository
 from app.repositories.message_template_repository import MessageTemplateRepository
@@ -54,8 +55,9 @@ async def test_publish_workflow_puts_real_event_on_the_exchange():
         service = WorkflowService(
             workflow_repo=WorkflowRepository(session),
             automation_repo=automation_repo,
-            template_service=MessageTemplateService(template_repo=MessageTemplateRepository(session)),
+            template_service=MessageTemplateService(template_repo=MessageTemplateRepository(session), redis_client=redis_client),
             event_publisher=event_publisher,
+            redis_client=redis_client,
         )
 
         observer_rabbitmq = RabbitMQClient(RABBITMQ_URL)

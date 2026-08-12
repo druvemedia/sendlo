@@ -43,13 +43,15 @@ logger = get_logger("payment-service.seed_plans")
 # are numeric caps, `-1` meaning unlimited. `features` is grouped by
 # domain (instagram/workflow/branding/support) — only capabilities that
 # actually exist in the product today, no WhatsApp/AI/Email/Telegram
-# placeholders. `monthly_messages`/`monthly_comments`/`monthly_dm` are
-# reserved caps with no corresponding "used" data source anywhere in the
-# backend yet (no service exposes a count of messages/comments/DMs) — safe,
-# harmless configuration now, not a promise of a working usage meter today.
+# placeholders. `monthly_messages`/`monthly_comments`/`monthly_dm`/
+# `automation_runs` are enforced (Usage & Limits Tracking, Phases 6-7) by
+# instagram-service/automation-service directly against Redis — see
+# sendlo_shared.usage.METRIC_REGISTRY for the full, code-defined catalog of
+# valid `limits` keys (an unrecognized key is rejected at plan-save time).
 _starter_limits = {
     "accounts": 1, "automations": 10, "workflow_steps": 20, "message_templates": 50,
     "active_workflows": 10, "monthly_messages": 10_000, "monthly_comments": 10_000, "monthly_dm": 10_000,
+    "automation_runs": 10_000,
 }
 _starter_features = {
     "instagram": {"enabled": True, "interactive_buttons": True, "public_reply": True, "hide_comment": True},
@@ -66,6 +68,7 @@ _starter_features = {
 _gold_limits = {
     "accounts": 3, "automations": 50, "workflow_steps": -1, "message_templates": -1,
     "active_workflows": -1, "monthly_messages": 100_000, "monthly_comments": 100_000, "monthly_dm": 100_000,
+    "automation_runs": 100_000,
 }
 _gold_features = {
     "instagram": {"enabled": True, "interactive_buttons": True, "public_reply": True, "hide_comment": True},

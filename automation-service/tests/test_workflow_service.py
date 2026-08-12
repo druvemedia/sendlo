@@ -7,18 +7,29 @@
 import uuid
 
 import pytest
+import pytest_asyncio
 
+from app.core.config import get_settings
 from app.repositories.automation_repository import AutomationRepository
 from app.repositories.message_template_repository import MessageTemplateRepository
 from app.repositories.workflow_repository import WorkflowRepository
 from app.services.exceptions import AutomationNotFound, WorkflowNotFound
 from app.services.message_template_service import MessageTemplateService
 from app.services.workflow_service import WorkflowService
-from sendlo_shared.exceptions import ValidationException
+from sendlo_shared.cache import EntitlementCacheEntry, entitlement_cache_key
+from sendlo_shared.exceptions import UsageLimitExceededException, ValidationException
+from sendlo_shared.redis import RedisClient
 from sendlo_shared.validators import normalize_keyword
 from tests.fake_event_publisher import FakeEventPublisher
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest_asyncio.fixture
+async def redis_client():
+    client = RedisClient(get_settings().redis_url)
+    yield client
+    await client.close()
 
 
 async def _make_automation(db_session, *, user_id: uuid.UUID | None = None) -> uuid.UUID:
@@ -33,13 +44,14 @@ async def _make_automation(db_session, *, user_id: uuid.UUID | None = None) -> u
     return automation.id
 
 
-def _make_service(db_session, publisher=None) -> tuple[WorkflowService, FakeEventPublisher]:
+def _make_service(db_session, redis_client, publisher=None) -> tuple[WorkflowService, FakeEventPublisher]:
     fake_publisher = publisher or FakeEventPublisher()
     service = WorkflowService(
         workflow_repo=WorkflowRepository(db_session),
         automation_repo=AutomationRepository(db_session),
-        template_service=MessageTemplateService(template_repo=MessageTemplateRepository(db_session)),
+        template_service=MessageTemplateService(template_repo=MessageTemplateRepository(db_session), redis_client=redis_client),
         event_publisher=fake_publisher,
+        redis_client=redis_client,
     )
     return service, fake_publisher
 
@@ -47,8 +59,84 @@ def _make_service(db_session, publisher=None) -> tuple[WorkflowService, FakeEven
 _ONE_STEP = [{"step_order": 0, "step_type": "SEND_DM", "config": {"message_template": "hi"}}]
 
 
-async def test_publish_creates_version_1_and_publishes_event(db_session):
-    service, publisher = _make_service(db_session)
+def _n_steps(n: int) -> list[dict]:
+    return [{"step_order": i, "step_type": "SEND_DM", "config": {"message_template": "hi"}} for i in range(n)]
+
+
+async def test_publish_rejects_once_free_tier_workflow_steps_limit_exceeded(db_session, redis_client):
+    """Usage & Limits Tracking, Phase 5: FREE_TIER_LIMITS['workflow_steps'] = 5
+    - caps a SINGLE workflow's size, checked regardless of `activate`."""
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    automation_id = await _make_automation(db_session, user_id=user_id)
+
+    with pytest.raises(UsageLimitExceededException) as exc_info:
+        await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=_n_steps(6))
+    assert exc_info.value.metric == "workflow_steps"
+    assert exc_info.value.limit == 5
+
+
+async def test_publish_allows_exactly_the_free_tier_workflow_steps_limit(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    automation_id = await _make_automation(db_session, user_id=user_id)
+
+    workflow, steps = await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=_n_steps(5))
+    assert len(steps) == 5
+
+
+async def test_publish_rejects_once_free_tier_active_workflows_limit_reached(db_session, redis_client):
+    """FREE_TIER_LIMITS['active_workflows'] = 3 - each of these automations
+    is getting its FIRST active workflow, so the count grows by one each
+    time; the 4th distinct automation must be rejected."""
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    for _ in range(3):
+        automation_id = await _make_automation(db_session, user_id=user_id)
+        await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=_ONE_STEP)
+
+    fourth_automation_id = await _make_automation(db_session, user_id=user_id)
+    with pytest.raises(UsageLimitExceededException) as exc_info:
+        await service.publish_workflow(user_id=user_id, automation_id=fourth_automation_id, steps=_ONE_STEP)
+    assert exc_info.value.metric == "active_workflows"
+
+
+async def test_republishing_the_same_automations_workflow_never_counts_against_active_workflows_limit(
+    db_session, redis_client
+):
+    """Replacing an automation's ACTIVE workflow with a new version
+    (archive old, activate new) leaves the active_workflows count
+    unchanged - re-publishing the same 3 automations repeatedly must never
+    trip the limit."""
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    automation_ids = []
+    for _ in range(3):
+        automation_id = await _make_automation(db_session, user_id=user_id)
+        await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=_ONE_STEP)
+        automation_ids.append(automation_id)
+
+    for automation_id in automation_ids:
+        await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=_ONE_STEP)  # v2, no raise
+
+
+async def test_publish_respects_a_higher_entitlement_cache_limit(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    automation_id = await _make_automation(db_session, user_id=user_id)
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(subscription_active=True, limits={"workflow_steps": -1, "active_workflows": -1}).model_dump(
+            mode="json"
+        ),
+    )
+
+    workflow, steps = await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=_n_steps(20))
+    assert len(steps) == 20  # well past the Free-tier default of 5
+
+
+async def test_publish_creates_version_1_and_publishes_event(db_session, redis_client):
+    service, publisher = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
 
@@ -69,8 +157,8 @@ async def test_publish_creates_version_1_and_publishes_event(db_session):
     assert event.steps[0].step_type == "SEND_DM"
 
 
-async def test_publish_repoints_automation_workflow_reference(db_session):
-    service, _ = _make_service(db_session)
+async def test_publish_repoints_automation_workflow_reference(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
 
@@ -83,9 +171,9 @@ async def test_publish_repoints_automation_workflow_reference(db_session):
     assert automation.workflow_version == 1
 
 
-async def test_publish_with_activate_false_does_not_repoint_automation(db_session):
+async def test_publish_with_activate_false_does_not_repoint_automation(db_session, redis_client):
     """Phase M1 of the migration: populate, don't switch."""
-    service, publisher = _make_service(db_session)
+    service, publisher = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
 
@@ -105,8 +193,8 @@ async def test_publish_with_activate_false_does_not_repoint_automation(db_sessio
     assert publisher.published[0].event_name == "workflow.published"
 
 
-async def test_second_publish_archives_first_and_increments_version(db_session):
-    service, publisher = _make_service(db_session)
+async def test_second_publish_archives_first_and_increments_version(db_session, redis_client):
+    service, publisher = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
 
@@ -131,8 +219,8 @@ async def test_second_publish_archives_first_and_increments_version(db_session):
     assert publisher.published[0].workflow_id != publisher.published[1].workflow_id
 
 
-async def test_publish_rejects_empty_steps(db_session):
-    service, _ = _make_service(db_session)
+async def test_publish_rejects_empty_steps(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
 
@@ -140,8 +228,8 @@ async def test_publish_rejects_empty_steps(db_session):
         await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=[])
 
 
-async def test_publish_rejects_duplicate_step_order(db_session):
-    service, _ = _make_service(db_session)
+async def test_publish_rejects_duplicate_step_order(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
 
@@ -156,8 +244,8 @@ async def test_publish_rejects_duplicate_step_order(db_session):
         )
 
 
-async def test_publish_rejects_other_users_automation(db_session):
-    service, _ = _make_service(db_session)
+async def test_publish_rejects_other_users_automation(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
     owner_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=owner_id)
 
@@ -167,8 +255,8 @@ async def test_publish_rejects_other_users_automation(db_session):
         )
 
 
-async def test_get_active_workflow_returns_current_version(db_session):
-    service, _ = _make_service(db_session)
+async def test_get_active_workflow_returns_current_version(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
     published, _ = await service.publish_workflow(
@@ -181,8 +269,8 @@ async def test_get_active_workflow_returns_current_version(db_session):
     assert len(steps) == 1
 
 
-async def test_get_active_workflow_raises_when_never_published(db_session):
-    service, _ = _make_service(db_session)
+async def test_get_active_workflow_raises_when_never_published(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
 
@@ -194,11 +282,11 @@ async def test_get_active_workflow_raises_when_never_published(db_session):
 # Phase M2: cutover_to_existing_workflow
 # ----------------------------------------------------------------------
 
-async def test_cutover_repoints_automation_to_existing_active_workflow(db_session):
+async def test_cutover_repoints_automation_to_existing_active_workflow(db_session, redis_client):
     """Simulates Phase M1 (activate=False) followed by Phase M2 cutover —
     no new Workflow row, no new event, just the repoint.
     """
-    service, publisher = _make_service(db_session)
+    service, publisher = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
     workflow, _ = await service.publish_workflow(
@@ -213,16 +301,16 @@ async def test_cutover_repoints_automation_to_existing_active_workflow(db_sessio
     assert publisher.published == []  # no new event -- nothing new was published
 
 
-async def test_cutover_raises_when_automation_has_no_workflow(db_session):
-    service, _ = _make_service(db_session)
+async def test_cutover_raises_when_automation_has_no_workflow(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
     automation_id = await _make_automation(db_session)
 
     with pytest.raises(WorkflowNotFound):
         await service.cutover_to_existing_workflow(automation_id=automation_id)
 
 
-async def test_cutover_raises_when_automation_does_not_exist(db_session):
-    service, _ = _make_service(db_session)
+async def test_cutover_raises_when_automation_does_not_exist(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
 
     with pytest.raises(AutomationNotFound):
         await service.cutover_to_existing_workflow(automation_id=uuid.uuid4())
@@ -233,16 +321,16 @@ async def test_cutover_raises_when_automation_does_not_exist(db_session):
 # ----------------------------------------------------------------------
 
 
-async def _make_template(db_session, *, user_id: uuid.UUID, content: str = "Hi {{username}}!"):
-    templates = MessageTemplateService(template_repo=MessageTemplateRepository(db_session))
+async def _make_template(db_session, redis_client, *, user_id: uuid.UUID, content: str = "Hi {{username}}!"):
+    templates = MessageTemplateService(template_repo=MessageTemplateRepository(db_session), redis_client=redis_client)
     return await templates.create_template(user_id=user_id, name="Welcome", content=content)
 
 
-async def test_publish_materializes_template_into_message_template(db_session):
-    service, _ = _make_service(db_session)
+async def test_publish_materializes_template_into_message_template(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
-    template = await _make_template(db_session, user_id=user_id)
+    template = await _make_template(db_session, redis_client, user_id=user_id)
 
     _, steps = await service.publish_workflow(
         user_id=user_id,
@@ -254,8 +342,8 @@ async def test_publish_materializes_template_into_message_template(db_session):
     assert steps[0].config["template_id"] == str(template.id)
 
 
-async def test_publish_rejects_nonexistent_template(db_session):
-    service, _ = _make_service(db_session)
+async def test_publish_rejects_nonexistent_template(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
 
@@ -267,12 +355,12 @@ async def test_publish_rejects_nonexistent_template(db_session):
         )
 
 
-async def test_publish_rejects_another_users_template(db_session):
-    service, _ = _make_service(db_session)
+async def test_publish_rejects_another_users_template(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
     owner_id = uuid.uuid4()
     other_user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=other_user_id)
-    template = await _make_template(db_session, user_id=owner_id)
+    template = await _make_template(db_session, redis_client, user_id=owner_id)
 
     with pytest.raises(ValidationException):
         await service.publish_workflow(
@@ -282,16 +370,16 @@ async def test_publish_rejects_another_users_template(db_session):
         )
 
 
-async def test_published_version_is_immutable_after_template_is_edited(db_session):
+async def test_published_version_is_immutable_after_template_is_edited(db_session, redis_client):
     """Publishing v1 with a template freezes that template's *current*
     content into v1's own `WorkflowStep` row. Editing the template
     afterward must not change what v1 already published — same guarantee
     as a custom-typed message."""
-    service, _ = _make_service(db_session)
-    templates = MessageTemplateService(template_repo=MessageTemplateRepository(db_session))
+    service, _ = _make_service(db_session, redis_client)
+    templates = MessageTemplateService(template_repo=MessageTemplateRepository(db_session), redis_client=redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
-    template = await _make_template(db_session, user_id=user_id, content="v1 content")
+    template = await _make_template(db_session, redis_client, user_id=user_id, content="v1 content")
 
     v1, v1_steps = await service.publish_workflow(
         user_id=user_id,
@@ -307,16 +395,16 @@ async def test_published_version_is_immutable_after_template_is_edited(db_sessio
     assert reloaded_v1_steps[0].config["message_template"] == "v1 content"
 
 
-async def test_republish_picks_up_latest_template_content(db_session):
+async def test_republish_picks_up_latest_template_content(db_session, redis_client):
     """A *new* publish action explicitly re-resolves the template — unlike
     an already-published version (frozen forever), a fresh publish is a
     live, creator-initiated action, so it should reflect the template as
     it is right now."""
-    service, _ = _make_service(db_session)
-    templates = MessageTemplateService(template_repo=MessageTemplateRepository(db_session))
+    service, _ = _make_service(db_session, redis_client)
+    templates = MessageTemplateService(template_repo=MessageTemplateRepository(db_session), redis_client=redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
-    template = await _make_template(db_session, user_id=user_id, content="v1 content")
+    template = await _make_template(db_session, redis_client, user_id=user_id, content="v1 content")
 
     await service.publish_workflow(
         user_id=user_id,
@@ -335,11 +423,11 @@ async def test_republish_picks_up_latest_template_content(db_session):
     assert v2_steps[0].config["message_template"] == "v2 content"
 
 
-async def test_publish_rejects_template_with_workflow_unsupported_variable(db_session):
-    service, _ = _make_service(db_session)
+async def test_publish_rejects_template_with_workflow_unsupported_variable(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
-    template = await _make_template(db_session, user_id=user_id, content="Hi from {{creator_name}}")
+    template = await _make_template(db_session, redis_client, user_id=user_id, content="Hi from {{creator_name}}")
 
     with pytest.raises(ValidationException):
         await service.publish_workflow(
@@ -349,10 +437,10 @@ async def test_publish_rejects_template_with_workflow_unsupported_variable(db_se
         )
 
 
-async def test_custom_message_workflow_still_publishes_unchanged(db_session):
+async def test_custom_message_workflow_still_publishes_unchanged(db_session, redis_client):
     """Backward-compatibility guard: a plain custom `message_template`
     step (no `template_id` at all) must publish exactly as it always has."""
-    service, _ = _make_service(db_session)
+    service, _ = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
     automation_id = await _make_automation(db_session, user_id=user_id)
 

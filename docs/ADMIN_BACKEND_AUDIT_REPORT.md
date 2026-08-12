@@ -2,60 +2,118 @@
 
 > Produced by reading the complete `admin-service` source, plus every `/api/v1/internal/*` route it calls
 > in `auth-service` and `payment-service`, `analytics-service`'s `/platform-analytics/*`,
-> `shared-lib`'s `service_credential`/`responses`/`exceptions` modules, the admin-service Alembic seed
+> `shared-lib`'s `service_credential`/`responses`/`exceptions` modules, every admin-service Alembic
 > migration, `infra/nginx/conf.d/sendlo.conf`, and `docker-compose.yml`. This is a **code-grounded audit**
 > for the purpose of briefing a frontend team — every finding cites the file/behavior it's based on. It is
 > the admin-panel counterpart to [`BACKEND_AUDIT_REPORT.md`](BACKEND_AUDIT_REPORT.md) (the creator-facing
 > app's audit).
+>
+> **Revision notice**: this audit was re-run after a backend hardening pass the team calls "Admin Panel
+> Phase 1.1 hardening." That pass directly addressed the two headline findings from the first version of
+> this report — a missing refresh-token flow and an invisible plan-audit trail — plus added self-service
+> password reset, a Super-Admin-forced password reset, timing-attack-resistant login, and last-Super-Admin
+> deletion guards. §1 and §2 below now describe the **current, fixed** behavior; §8's original priority
+> recommendations #1–#3 are now done and have been struck from the list.
 
 ---
 
 ## Executive summary
 
 `admin-service` is a small, cleanly-scoped backend: its own Postgres schema (`admin`) holds only
-`admin_users`/`admin_roles`/`permissions`/`role_permissions`/`admin_user_roles`/`admin_audit_log` — no
-shadow copy of any creator, plan, subscription, or payment data. Everything else is read (and, for plans,
-written) through three thin HTTP clients (`AuthServiceClient`, `PaymentServiceClient`,
+`admin_users`/`admin_roles`/`permissions`/`role_permissions`/`admin_user_roles`/`admin_sessions`/
+`admin_audit_log` — no shadow copy of any creator, plan, subscription, or payment data. Everything else is
+read (and, for plans, written) through three thin HTTP clients (`AuthServiceClient`, `PaymentServiceClient`,
 `AnalyticsServiceClient`) that call the owning service's own `/api/v1/internal/*` routes over the Docker
 network, authenticated by a shared `ADMIN_SERVICE_CREDENTIAL` bearer token. This is a deliberately narrow
 MVP: **9 permission codes, 6 fixed roles, 9 route groups, exactly one mutation surface that touches another
 service's business data (plan pricing)**. Nothing here is speculative — every endpoint below is live,
 tested (`admin-service/tests/`, `auth-service/tests/test_internal_users_api.py`,
-`payment-service/tests/test_internal_*_api.py`), and reachable today.
+`auth-service/tests/test_internal_otp_api.py`, `payment-service/tests/test_internal_*_api.py`), and
+reachable today.
 
-The two findings most likely to surprise a frontend team building against this for the first time:
+Auth is now a proper short-lived-access + rotating-refresh-token model, mirroring `auth-service`'s own
+creator-facing session design (§1), and every plan mutation now lands in admin-service's own audit log
+regardless of whether the downstream call succeeded (§2). What's most likely to still surprise a frontend
+team building against this today:
 
-1. **Admin auth has no refresh flow at all** — a bare 30-minute access token, no refresh token, no
-   sessions, no logout endpoint, no password-reset/self-service password-change endpoint. See §1.
-2. **Plan-pricing changes are audited in `payment-service`'s own audit log, not admin-service's** — the
-   Admin Panel's own "Audit Logs" screen (`GET /audit-logs`) will **never** show who changed a plan's
-   price, despite `admin_audit_log.py`'s own docstring implying otherwise. See §2.
+1. **Logout revokes the session (blocks future refreshes), but does not invalidate an already-issued
+   access token** — a bounded residual window of up to `ACCESS_TOKEN_EXPIRE_MINUTES` (15 min by default)
+   after logout where a leaked access token would still work. See §1.
+2. **admin-service's own audit entry for a plan mutation and payment-service's own `payment.audit_log`
+   entry are two separate, uncorrelated-by-ID-in-the-UI records** (linked only by a shared `action_id`
+   inside each `payload`, not surfaced together anywhere) — see §2 for what this means for the Audit Logs
+   screen's design.
+3. **RBAC has no permission-catalog changes** in this pass — still 9 codes, 6 roles — but two new
+   guardrails exist (last-Super-Admin protection, forced password reset) that change what "delete/deactivate
+   an admin" or "reset someone's password" can safely assume. See §3.
 
 ---
 
-## 1. Admin authentication is deliberately minimal — no refresh, no logout, no password reset
+## 1. Admin authentication — now a full session-backed refresh model (previously flagged as missing, now fixed)
 
-Confirmed by reading `admin-service/app/api/v1/auth.py` in full: it has exactly three routes —
-`POST /bootstrap`, `POST /login`, `GET /me`. There is no `POST /refresh`, no `POST /logout`, no
-`sessions` table (unlike `auth-service`'s creator-facing `auth.sessions`/`auth.login_attempts`), and no
-route anywhere in `admin-service` that lets an admin change their own password or trigger a reset.
+`admin-service/app/api/v1/auth.py` now has **seven** routes: `POST /bootstrap`, `POST /login`,
+`POST /refresh`, `POST /logout`, `POST /password/forgot`, `POST /password/reset`, `GET /me`. Backed by a
+new `admin.admin_sessions` table (`admin-service/app/models/admin_session.py`), deliberately modeled on
+`auth-service`'s own `auth.sessions` — this is now a real short-lived-access + rotating-refresh-token
+design, not a bare stateless JWT.
 
-- **Token lifetime is `ACCESS_TOKEN_EXPIRE_MINUTES` (default `30`,** `admin-service/.env.example`), and
-  when it expires the only recovery is a full re-login — there is nothing to silently refresh. A frontend
-  built assuming the same single-flight-refresh-mutex pattern used for creator JWTs
-  (`frontend-handbook/04-authentication-guide.md`) will find **no endpoint to call**. Build the 401
-  handler as "clear token, redirect to login" only — do not build a refresh interceptor against this
-  service.
-- **No way to change or reset a password once an admin account exists.** `AdminManagementService` only
-  has `create_admin` (which sets the initial password), `set_active`, `assign_role`, `revoke_role` — no
-  `change_password`/`reset_password`. An admin who forgets their password, or a `SUPER_ADMIN` who wants to
-  rotate a compromised admin's credential, has no API path today; it would require direct database access.
-  Worth flagging to product/backend before launch — not something the frontend can work around.
+- **Access token lifetime dropped to `ACCESS_TOKEN_EXPIRE_MINUTES=15`** (`admin-service/.env.example`,
+  down from the earlier `30`) precisely because there's now something to refresh it with —
+  `REFRESH_TOKEN_EXPIRE_DAYS=7` governs the much longer-lived refresh token. Build the standard
+  single-flight-refresh-mutex pattern here (the same shape used for creator JWTs in
+  `frontend-handbook/04-authentication-guide.md`, not a new invention): on a `401`, attempt exactly one
+  `POST /auth/refresh` with the stored refresh token, replay the original request on success, and only
+  redirect to `/login` if the refresh call itself fails.
+- **Refresh token rotation with reuse detection**, exactly mirroring `auth-service`'s creator-facing
+  design: every `POST /refresh` call invalidates the presented refresh token and issues a new one
+  (`AdminSessionRepository.rotate`). Presenting an already-rotated-out token a second time is treated as a
+  compromise signal — the **entire session is revoked** defensively
+  (`AdminAuthService.refresh`'s reuse-detection branch, logged as
+  `admin.refresh_token_reuse_detected`), not just that one refresh call rejected. A frontend with a buggy
+  double-refresh (e.g. two tabs racing, or a retry-on-failure loop that doesn't dedupe) will force its own
+  logout — confirm your refresh mutex is airtight under real concurrency, not just read as code, same
+  caution the creator-app handbook gives for its own refresh mutex.
+- **Logout revokes the session but not the still-valid access token.** `POST /auth/logout` revokes the
+  `admin_sessions` row (blocking any *future* refresh), but the access token already issued for that
+  session keeps validating normally until its own short expiry — `AdminAuthService`'s own module docstring
+  calls this "an accepted, bounded tradeoff." With a 15-minute access-token lifetime this window is small,
+  but it means "logout" is not instantaneous revocation — don't describe it as such in any security-facing
+  UI copy.
+- **Self-service password reset now exists**: `POST /auth/password/forgot` (email → OTP sent, silently
+  no-ops for an unknown/inactive email — no account-enumeration signal either way, always `200`) and
+  `POST /auth/password/reset` (email + OTP code + new password). The OTP itself is issued/verified via
+  `auth-service`'s generic internal OTP endpoints (`/api/v1/internal/otp/request`/`verify`, a dedicated
+  `admin_email` channel kept separate from creator password-reset OTPs so the two never collide in Redis)
+  — `auth-service` never learns the address belongs to an admin; it only sees an email string. A
+  successful reset **revokes every active session for that admin** (`revoke_all_for_admin`), so build the
+  post-reset UX as "you've been logged out everywhere, log in again with your new password," not a
+  same-session continuation.
+- **A Super Admin can force another admin's password reset**:
+  `POST /admins/{id}/force-password-reset` (`admins.manage`-gated) sets `password_reset_required=true` and
+  immediately revokes all of that admin's sessions. The target's **next login attempt with their old
+  password still succeeds at the credential check**, but is then rejected with a distinct
+  `422 VALIDATION_ERROR` ("Password reset required before login...") — checked only *after* password
+  verification, deliberately, so an attacker who doesn't know the password can't use this state to learn
+  anything. Surface this as a distinct login-form message pointing at the forgot-password flow, not a
+  generic login failure. `AdminUserResponse.password_reset_required` (now on every admin-identity response)
+  is the field to check anywhere you render an admin's status.
+- **Login is now timing-attack-resistant**: an unknown email still pays the full Argon2 verification cost
+  against a fixed dummy hash (`_DUMMY_PASSWORD_HASH` in `admin_auth_service.py`), closing a side-channel
+  that let a timed request distinguish "unknown email" from "wrong password for a real email" even though
+  the response body was already identical. No frontend action needed — noted here only so a QA pass
+  measuring login latency doesn't mistake the (now-deliberate) uniform slowness for a bug.
+- **Password strength is enforced server-side** (`sendlo_shared.validators.password.validate_password_strength`,
+  used by bootstrap/create-admin/self-reset, though notably **not** re-run in `force_reset`, which only
+  flips a flag) on top of Pydantic's `min_length=8`: at least one letter and one digit, in addition to the
+  8-character minimum. A `422` for a weak password carries `errors: [{field: "password", message: "..."}]`
+  entries (one per failed rule, can be more than one at once) — surface all of them on the password field,
+  not just the first.
 - **Login rate limiting is per-source-IP, not per-account** (`sendlo_shared.redis.rate_limit`:
-  `identifier = f"{scope}:{client_ip}"`, 10 attempts/60s under scope `admin-login`). Any shared office
-  NAT/VPN egress IP shares one bucket across every admin behind it — a burst of failed logins from one
-  admin (e.g. testing a password manager) can 429 a colleague on the same network. Surface the 429 clearly
-  in the UI ("too many attempts, wait a minute") rather than a generic error.
+  `identifier = f"{scope}:{client_ip}"`, 10 attempts/60s under scope `admin-login`; `admin-refresh` gets
+  20/min, `admin-password-reset` gets 5/min). Any shared office NAT/VPN egress IP shares one bucket across
+  every admin behind it — a burst of failed logins from one admin (e.g. testing a password manager) can
+  429 a colleague on the same network. Surface the 429 clearly in the UI ("too many attempts, wait a
+  minute") rather than a generic error.
 - **Bootstrap (`POST /auth/bootstrap`) is reachable on the public internet** — it's inside the one gated
   `/api/v1/admin` nginx location (`infra/nginx/conf.d/sendlo.conf`), not internal-only. It's inert forever
   once any `SUPER_ADMIN` row exists (checked fresh on every call,
@@ -65,30 +123,36 @@ route anywhere in `admin-service` that lets an admin change their own password o
   bootstrap env vars immediately after first use), not a frontend one — but the frontend's own bootstrap
   screen (if built at all — see §4) should never suggest this is a repeatable "create org" flow.
 
-## 2. Plan-pricing audit trail is not visible through admin-service's own Audit Logs endpoint
+## 2. Plan-pricing audit trail — now visible in admin-service's own Audit Logs (previously flagged as invisible, now fixed)
 
-`admin-service/app/models/admin_audit_log.py`'s docstring states the table holds a record of "every call
-made against another service's admin-scoped endpoints (**plan pricing changes first**, more as later
-phases add mutations)". Reading `admin-service/app/api/v1/plans.py` end to end shows this isn't what
-happens: the route handlers for `create_plan`/`update_plan` call `PaymentServiceClient` directly and never
-touch `AuditLogRepository` — no row is written to `admin.admin_audit_log` for a plan mutation.
+The first version of this audit found that plan-price changes were recorded only in `payment-service`'s
+own `payment.audit_log`, invisible to `GET /api/v1/admin/audit-logs`. That gap is closed: plan mutations
+now go through a new `PlanAdminService` (`admin-service/app/services/plan_admin_service.py`), which wraps
+every `PaymentServiceClient.create_plan`/`update_plan` call and writes its own `admin.admin_audit_log`
+entry — **on both success and failure** — before/after the downstream call, not instead of it.
 
-The actual audit trail for plan changes lives in **`payment-service`'s own `payment.audit_log`**, written
-by `AdminPlanService.create_plan`/`update_plan` (`payment-service/app/services/admin_plan_service.py`,
-`entity_type="plan"`, `action="plan.created"`/`"plan.updated"`, `payload` includes
-`admin_user_id`/before/after). But `admin-service/app/api/v1/audit_logs.py`'s own docstring is explicit
-that `GET /api/v1/admin/audit-logs` **"does not surface any owning service's own audit log (e.g.
-`payment.audit_log`)"** — that's an intentional MVP scope cut, not an oversight in that file.
+What to know for the Audit Logs and Plans screens:
 
-**Net effect**: an admin who wants to see "who changed the Pro plan's price and when" has no screen in the
-Admin Panel that answers this, even though the data exists (in `payment-service`'s database, not exposed
-by any `/api/v1/internal/*` route). Only the 6 admin-identity actions actually appear in
-`GET /audit-logs`: `admin.bootstrap_super_admin`, `admin.login`, `admin.create`, `admin.set_active`,
-`admin.assign_role`, `admin.revoke_role`. **Build the Audit Logs screen's copy/empty-state around this
-reality** ("Admin account activity" rather than "All admin actions"), and do not promise plan-change
-history there. If this gap matters for launch, it's a backend fix (either write a mirrored audit row from
-`admin-service/app/api/v1/plans.py`, or expose `payment.audit_log` filtered by `entity_type="plan"` through
-a new `/api/v1/internal/*` route) — not something the frontend can paper over.
+- **Two separate audit records now exist per plan mutation**, correlated only by a shared `action_id`
+  embedded inside each one's `payload` field, never joined or surfaced together anywhere in either
+  service's API. admin-service's record (`action: "plan.create"`/`"plan.update"`) captures *who initiated
+  it, what was requested, and whether the call to payment-service succeeded* — payment-service's own
+  `payment.audit_log` remains the authoritative domain-level before/after plan-state record, and is still
+  not exposed through any `/api/v1/internal/*` route or visible from the Admin Panel. Don't build a UI that
+  implies these are one unified trail; if you want to show "what actually changed" (the before/after
+  field values), that data lives only in admin-service's own payload for a *successful* mutation (it
+  includes `after`, i.e. the resulting plan object) — there is no separate `before` snapshot on this side
+  (payment-service's own log has that, but it's unreachable).
+- **A failed plan mutation now leaves an audit trail too** — `plan.create`/`plan.update` entries with
+  `payload.success: false` and `payload.error` (the downstream error message). This is new: previously a
+  failed attempt left no trace anywhere admin-service could see. Render these distinctly in the Audit Logs
+  table (e.g. a status badge) rather than assuming every logged plan action was a completed change.
+- Every other audit-log finding from the first pass still holds: this is still **admin-service's own audit
+  trail only** — it does not, and per `audit_logs.py`'s own docstring, will not ever surface any other
+  owning service's audit log wholesale. It's just that plan mutations are no longer the one blind spot.
+  The complete current set of `action` values is listed in Chapter 3.8 of the integration docs — it now
+  includes `admin.password_reset`, `admin.force_password_reset`, `plan.create`, `plan.update` alongside the
+  original six admin-identity actions.
 
 ## 3. RBAC is a fixed, non-extensible catalog — no "create custom role" path
 
@@ -108,6 +172,19 @@ created admin can log in immediately (`is_active=True` by default) but has **no 
 route 403s for them — until a `roles.manage` holder makes a separate `POST /admins/{id}/roles` call. The
 "Create Admin" flow in the UI should be a single wizard step that chains create → assign-role, not two
 disconnected screens, or new admins will log in to a Admin Panel that 403s on every page.
+
+**New in the Phase 1.1 hardening pass — the platform can no longer be locked out of its own last Super
+Admin.** `AdminManagementService._would_remove_last_super_admin` is now checked by both `set_active(False)`
+and `revoke_role("SUPER_ADMIN")`: either call raises `409 CONFLICT` ("Cannot deactivate the last active
+Super Admin" / "Cannot revoke SUPER_ADMIN from the last active Super Admin") if it would leave zero active
+`SUPER_ADMIN`s. This previously had no guard at all (§2.5 of the integration handbook's original advice —
+"consider a client-side confirmation guard" — is now backed by a real server-side one too, though the
+client-side confirmation is still worth keeping for UX). One caveat straight from the code's own comment:
+the check re-reads the live count inside the same transaction as the mutation, so it is **not race-proof
+against two concurrent requests each independently targeting one of the last two Super Admins** — both
+could read a count of 2 and neither alone gets blocked, i.e. a rare double-revoke race is still
+theoretically possible. Accepted as sufficient for this MVP-scale, low-concurrency admin surface — not
+something the frontend needs to work around beyond not parallelizing bulk admin-deactivation actions.
 
 ## 4. `SUPER_ADMIN` is special-cased outside the permission table
 
@@ -181,15 +258,28 @@ wire them to. If product wants any of these for a later phase, that's a backend 
 
 ## 8. Priority recommendations, ranked
 
-1. **Decide on an admin password-reset/change path before real admins are onboarded** (§1) — right now a
-   locked-out admin has no self-service recovery and no `SUPER_ADMIN`-initiated reset either.
-2. **Reconcile the plan-pricing audit gap** (§2) — either write a mirrored `admin_audit_log` row from
-   `admin-service/app/api/v1/plans.py` on every plan mutation, or add a filtered read route for
-   `payment.audit_log` — before telling anyone the Audit Logs screen is a complete record of admin activity.
-3. **Add a refresh-token flow or explicitly extend `ACCESS_TOKEN_EXPIRE_MINUTES`** (§1) if a 30-minute
-   forced re-login is not the intended admin UX — cheap decision to make now, expensive to retrofit once
-   the frontend has shipped around one assumption or the other.
-4. **Rate-limit admin login per-account (email) in addition to per-IP** (§1) if shared-office egress IPs
-   are a realistic deployment scenario — low effort, avoids a real support-ticket class.
-5. **Confirm `GET /audit-logs` ordering and add a documented `metadata.total` contract for `GET /plans`**
+~~1. Decide on an admin password-reset/change path before real admins are onboarded~~ — **done**, Phase
+1.1 hardening (§1): self-service forgot/reset via OTP, plus Super-Admin-forced reset.
+
+~~2. Reconcile the plan-pricing audit gap~~ — **done**, Phase 1.1 hardening (§2): `PlanAdminService` now
+writes admin-service's own audit entry for every plan mutation, success or failure.
+
+~~3. Add a refresh-token flow or explicitly extend `ACCESS_TOKEN_EXPIRE_MINUTES`~~ — **done**, Phase 1.1
+hardening (§1): full rotating-refresh-token model with reuse detection, access token intentionally
+shortened to 15 minutes now that refresh exists.
+
+Remaining, still open:
+
+1. **Rate-limit admin login per-account (email) in addition to per-IP** (§1) if shared-office egress IPs
+   are a realistic deployment scenario — low effort, avoids a real support-ticket class. (Refresh and
+   password-reset rate limits added in this pass are also still per-IP only, same caveat applies to both.)
+2. **Confirm `GET /audit-logs` ordering and add a documented `metadata.total` contract for `GET /plans`**
    (§6) before the frontend hardcodes assumptions either way.
+3. **Consider whether the post-logout residual access-token window (§1) needs to shrink further** for any
+   admin action considered especially sensitive (e.g. immediately after a suspected credential compromise)
+   — 15 minutes is a reasonable default, but if incident response ever needs "kill this admin's access
+   *right now*," today's logout doesn't fully deliver that.
+4. **Decide whether `plan.create`/`plan.update`'s two-separate-audit-record design (§2) needs a joining
+   view** — e.g. a `GET /audit-logs/{id}/downstream-detail` that resolves the shared `action_id` into
+   payment-service's own before/after record — if "what exactly changed on this plan" needs to be
+   answerable from the Admin Panel itself rather than by cross-referencing two databases.

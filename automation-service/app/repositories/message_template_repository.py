@@ -6,7 +6,7 @@ persists whatever it's given (same split as `AutomationRepository`).
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import MessageTemplateType
@@ -50,6 +50,14 @@ class MessageTemplateRepository:
             .order_by(MessageTemplate.created_at.desc())
         )
         return list(await self._session.scalars(stmt))
+
+    async def count_for_user(self, user_id: uuid.UUID) -> int:
+        """Usage & Limits Tracking, Phase 5: the `message_templates`
+        resource-count limit."""
+        stmt = select(func.count()).select_from(MessageTemplate).where(
+            MessageTemplate.user_id == user_id, MessageTemplate.deleted_at.is_(None)
+        )
+        return int(await self._session.scalar(stmt) or 0)
 
     async def save(self, template: MessageTemplate) -> None:
         """Persist in-place mutations (e.g. a PATCH's partial field

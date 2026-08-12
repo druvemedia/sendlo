@@ -30,6 +30,7 @@ import asyncio
 from sqlalchemy import select
 
 from app.core.rabbitmq import event_publisher
+from app.core.redis import redis_client
 from app.db.session import database
 from app.models.automation import Automation
 from app.repositories.automation_repository import AutomationRepository
@@ -52,8 +53,9 @@ async def cutover_workflows(*, limit: int | None = None) -> dict[str, list[str]]
             workflow_repo=workflow_repo,
             automation_repo=AutomationRepository(session),
             # unused by cutover_to_existing_workflow, kept for a consistent constructor
-            template_service=MessageTemplateService(template_repo=MessageTemplateRepository(session)),
+            template_service=MessageTemplateService(template_repo=MessageTemplateRepository(session), redis_client=redis_client),
             event_publisher=event_publisher,
+            redis_client=redis_client,
         )
 
         stmt = select(Automation).where(

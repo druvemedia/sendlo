@@ -11,18 +11,27 @@ import uuid
 
 from app.core.config import Settings
 from app.models.enums import SubscriptionStatus
+from app.repositories.entitlement_override_repository import EntitlementOverrideRepository
 from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
 from app.schemas.billing import BillingStatusResponse
 from app.schemas.plan import CurrentPlanResponse, PlanResponse
+from app.services.effective_limits import compute_effective_limits
 
 _FREE_PLAN_NAME = "Free"
 
 
 class BillingService:
-    def __init__(self, *, subscription_repo: SubscriptionRepository, plan_repo: PlanRepository) -> None:
+    def __init__(
+        self,
+        *,
+        subscription_repo: SubscriptionRepository,
+        plan_repo: PlanRepository,
+        entitlement_override_repo: EntitlementOverrideRepository | None = None,
+    ) -> None:
         self._subscriptions = subscription_repo
         self._plans = plan_repo
+        self._entitlement_overrides = entitlement_override_repo
 
     async def get_status(self, *, user_id: uuid.UUID) -> BillingStatusResponse:
         subscription = await self._subscriptions.get_active_for_user(user_id)
@@ -54,4 +63,16 @@ class BillingService:
             )
 
         plan = await self._plans.get_by_id(subscription.plan_id)
-        return CurrentPlanResponse(plan=plan.name, limits=plan.limits, features=plan.features)
+        # Usage & Limits Tracking, Phase 2/3: same effective-limits merge
+        # the entitlement event uses (`SubscriptionService._entitlement_event`),
+        # so the billing portal never shows a different number than what's
+        # actually enforced.
+        override_row = (
+            await self._entitlement_overrides.get_by_subscription_id(subscription.id)
+            if self._entitlement_overrides is not None
+            else None
+        )
+        limits = compute_effective_limits(
+            plan_limits=plan.limits, override=override_row.limits_override if override_row else None
+        )
+        return CurrentPlanResponse(plan=plan.name, limits=limits, features=plan.features)

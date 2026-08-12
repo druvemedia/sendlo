@@ -1,7 +1,14 @@
-"""Consumes `EntitlementChangedEvent` (payment-service) and materializes
-its `watermark` field into Redis, which `DeliveryManager._apply_watermark`
-reads on every DM send — no synchronous call to payment-service on that,
-the highest-frequency send path in the product.
+"""Consumes `EntitlementChangedEvent` (payment-service) and materializes it
+into Redis under two separate cache keys — `watermark:{user_id}` (read by
+`DeliveryManager._apply_watermark` on every DM send) and, since Usage &
+Limits Tracking Phase 2, `entitlement:{user_id}` (read by the resource-count
+checks and usage gate added in later phases). Both facets come off the same
+event, so one worker/queue/subscription handles both — a second consumer
+bound to the identical routing key would just double RabbitMQ delivery for
+no benefit. The file/queue name stays `watermark_cache_consumer` (renaming
+would touch `WATERMARK_EVENTS_QUEUE`/docker-compose for no functional
+gain); its actual scope is "instagram-service's view of current
+entitlement," of which watermark was simply the first field consumed.
 
 Same idempotent-overwrite reasoning as automation-service's
 `capability_cache_consumer`: `EntitlementChangedEvent` is a current-state
@@ -17,7 +24,7 @@ import contextlib
 from app.core.config import get_settings
 from app.core.rabbitmq import event_consumer, rabbitmq_client
 from app.core.redis import redis_client
-from sendlo_shared.cache import WatermarkCacheEntry, watermark_cache_key
+from sendlo_shared.cache import EntitlementCacheEntry, WatermarkCacheEntry, entitlement_cache_key, watermark_cache_key
 from sendlo_shared.event_bus import BaseEvent, EntitlementChangedEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
@@ -33,6 +40,16 @@ async def handle_entitlement_changed(event: BaseEvent) -> None:
     await redis_client.set_json(
         watermark_cache_key(event.user_id),
         WatermarkCacheEntry(subscription_active=event.subscription_active, watermark=event.watermark).model_dump(),
+    )
+    await redis_client.set_json(
+        entitlement_cache_key(event.user_id),
+        EntitlementCacheEntry(
+            subscription_active=event.subscription_active,
+            plan_id=event.plan_id,
+            limits=event.limits,
+            period_start=event.period_start,
+            period_end=event.period_end,
+        ).model_dump(mode="json"),
     )
     logger.info("watermark_cache.updated", extra={"user_id": event.user_id})
 

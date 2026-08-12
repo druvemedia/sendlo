@@ -41,6 +41,46 @@ class PaymentServiceClient:
             "GET", "/api/v1/internal/subscriptions", admin_user_id=admin_user_id, action_id=action_id, params=params
         )
 
+    async def get_entitlement_override(self, *, admin_user_id: str, action_id: str, subscription_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET",
+            f"/api/v1/internal/subscriptions/{subscription_id}/entitlement-overrides",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+        )
+
+    async def set_entitlement_override(
+        self, *, admin_user_id: str, action_id: str, subscription_id: str, override: dict[str, Any]
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "PUT",
+            f"/api/v1/internal/subscriptions/{subscription_id}/entitlement-overrides",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            json=override,
+        )
+
+    async def delete_entitlement_override(
+        self, *, admin_user_id: str, action_id: str, subscription_id: str
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "DELETE",
+            f"/api/v1/internal/subscriptions/{subscription_id}/entitlement-overrides",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+        )
+
+    async def admin_assign_plan(
+        self, *, admin_user_id: str, action_id: str, user_id: str, plan_id: str
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "POST",
+            "/api/v1/internal/subscriptions/admin-assign",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            json={"user_id": user_id, "plan_id": plan_id},
+        )
+
     async def list_payments(
         self, *, admin_user_id: str, action_id: str, page: int, page_size: int, status: str | None = None
     ) -> dict[str, Any]:

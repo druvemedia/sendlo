@@ -16,6 +16,8 @@ from app.services.executors.send_dm_executor import SendDMExecutor
 from app.services.graph_client import InstagramGraphClient
 from app.services.meta_call_guard import MetaCallGuard
 from sendlo_shared.enums import StepType
+from sendlo_shared.event_bus import EventPublisher
+from sendlo_shared.redis import RedisClient
 from sendlo_shared.workflow import StepExecutor
 
 # Step types handled directly by `WorkflowEngine.advance()` before it ever
@@ -27,10 +29,17 @@ ENGINE_HANDLED_STEP_TYPES: frozenset[StepType] = frozenset({StepType.WAIT_FOR_ME
 
 
 def build_executor_registry(
-    *, delivery_manager: DeliveryManager, graph_client: InstagramGraphClient, guard: MetaCallGuard
+    *,
+    delivery_manager: DeliveryManager,
+    graph_client: InstagramGraphClient,
+    guard: MetaCallGuard,
+    redis_client: RedisClient | None = None,
+    event_publisher: EventPublisher | None = None,
 ) -> dict[StepType, StepExecutor]:
     return {
-        StepType.SEND_DM: SendDMExecutor(delivery_manager=delivery_manager),
-        StepType.PUBLIC_REPLY: PublicReplyExecutor(graph_client=graph_client, guard=guard),
+        StepType.SEND_DM: SendDMExecutor(delivery_manager=delivery_manager, redis_client=redis_client),
+        StepType.PUBLIC_REPLY: PublicReplyExecutor(
+            graph_client=graph_client, guard=guard, redis_client=redis_client, event_publisher=event_publisher
+        ),
         StepType.HIDE_COMMENT: HideCommentExecutor(graph_client=graph_client, guard=guard),
     }
