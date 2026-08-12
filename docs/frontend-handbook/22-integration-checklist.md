@@ -98,6 +98,24 @@ markers for anything the generic brief expects but this backend doesn't support 
 - [ ] Confirmed no client-side event is ever relied on to move a KPI number — business metrics come
       exclusively from backend domain events
 
+## Usage & Plan Limits (usage-service — real, implemented, see Chapter 5/10 and the [integration reference](../frontend-integration/10-usage-service.md))
+- [ ] `GET /usage` wired into the Dashboard (and anywhere else a creator should see plan consumption),
+      rendering `limit`/`remaining: -1` as "Unlimited"
+- [ ] Warning surfaced before `remaining` hits zero on `monthly_dm`/`monthly_comments`/`automation_runs`
+      specifically — these three never produce a live, catchable error anywhere in the app
+- [ ] Plan-limit `403`s detected via `errors[0].message === "limit_exceeded"`, **not** `errors[0].code`
+      (this error type never populates `code`) — on `POST /automation`, `POST /message-templates`,
+      `POST /automation/{id}/workflow`
+- [ ] `GET /oauth/callback`'s `reason=account_limit_reached` redirect handled with an upgrade prompt,
+      distinct from every other OAuth failure reason
+- [ ] Plan-limit `403`s never confused with capability-gate `403`s in the same error handler — both are
+      status `403` but need entirely different UI (upgrade prompt vs. onboarding redirect)
+- [ ] "X of Y used" indicators for the 5 resource metrics (`accounts`, `automations`, `workflow_steps`,
+      `message_templates`, `active_workflows`) built from list-endpoint array lengths + `GET
+      /plans/current`'s `limits` — confirmed **not** built against a nonexistent summary endpoint (none
+      exists for these five)
+- [ ] Confirmed no screen calls `usage-service`'s `/api/v1/internal/*` — internal/Admin-Panel-only
+
 ## Capability Gate / Onboarding
 - [ ] Derived onboarding-step selector (§7.4) implemented from `GET /me` + `GET /instagram/status`
 - [ ] All five 403 codes routed to the correct screen

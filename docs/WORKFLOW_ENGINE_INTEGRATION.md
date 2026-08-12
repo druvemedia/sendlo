@@ -166,7 +166,15 @@ interface WorkflowStepResponse {
 
 **Errors**: `404` automation not found/not owned; `422 "Workflow validation failed"` with `errors[]`
 containing one entry per problem across every step (not fail-fast) — see §6 for exactly what's checked.
-`409`/rate-limit: none specific to this endpoint beyond the standard capability `403`s.
+`409`/rate-limit: none specific to this endpoint beyond the standard capability `403`s. **Two plan-limit
+`403`s, distinct from the capability gate's own `403`s**: `workflow_steps` (this publish's `steps.length`
+exceeds the plan's per-workflow step cap — checked on every publish, draft or active) and
+`active_workflows` (only when `steps` would give this automation its **first** active workflow — a
+republish of an automation that already has an active workflow never re-checks this one). Both use the
+same non-standard error body shape as every other plan-limit rejection — see
+[`docs/frontend-integration/10-usage-service.md`](frontend-integration/10-usage-service.md) — **not**
+the capability-gate error codes from [§01 §9](frontend-integration/01-authentication.md#9-the-capability-gate);
+branch on `errors[0].message === "limit_exceeded"` to tell the two 403 kinds apart.
 
 **Frontend rule**: always call `POST /automation/workflow/analyze` (§7) with the same step list
 **before** this endpoint, so validation errors surface in the builder UI pre-publish, not as a raw
@@ -251,6 +259,58 @@ the same fan re-triggers a workflow that would reach another wait while already 
 second execution is silently **skipped** (not failed, not queued) server-side. There is nothing for the
 frontend to configure about this; it's automatic conflict prevention.
 
+### `FOLLOW_GATE` — new, feature-flagged OFF by default, staged rollout
+
+> **Read this before building any UI for this step type.** `FOLLOW_GATE` ("Follow to Get Link") is real
+> code, not a stub, but it is **disabled by default** (`INSTAGRAM_FOLLOW_GATE=false` on both
+> automation-service and instagram-service) and its real-world reliability is **explicitly unconfirmed**
+> — see the caveat below. Don't add a "Require a follow" step option to the builder UI unless you've
+> confirmed with backend that this flag is on for the environment you're targeting, and that staging
+> validation of the caveat below has actually happened.
+
+```ts
+interface FollowGateStepConfig {
+  prompt_message_template: string;       // required — the initial "please follow to continue" DM
+  retry_message_template: string;        // required — sent if a verification attempt finds the user still not following
+  unavailable_message_template: string;  // required — sent if verification can't be confirmed at all (see caveat)
+  max_retries?: number;                  // 1-10, default 5 (instagram-service's FOLLOW_GATE_DEFAULT_MAX_RETRIES)
+  timeout_hours?: number;                // must be > 0, default 24
+}
+```
+All three message templates support the same placeholder tokens as `SEND_DM`, **plus one additional
+token specific to this step**: `{{creator_username}}` (the connected account's own username, for
+"follow @creator_username to continue" copy) — not part of the shared `WORKFLOW_SUPPORTED_VARIABLES`
+list used elsewhere, so don't offer it in the placeholder helper for any other step type.
+
+**Runtime behavior**: sends `prompt_message_template` with a fixed two-button pair ("Visit Profile" /
+"I'm Following," both backend-generated — nothing to configure), then pauses. A tap on "I'm Following"
+triggers a real check against Meta's Instagram User Profile API (`is_user_follow_business`). If
+confirmed following, the workflow proceeds past this step; if confirmed not following,
+`retry_message_template` is sent (up to `max_retries` times) with the same two buttons; if the check
+result is ambiguous/unrecognized, `unavailable_message_template` is sent instead — **an ambiguous
+result is never treated as "following."** `timeout_hours` with no resolution fails the step. Every
+prompt/retry send is itself a real DM — it consumes `monthly_dm`/`monthly_messages` plan-usage quota
+exactly like a `SEND_DM` step (see [Chapter 10](frontend-integration/10-usage-service.md)), and is
+separately rate-limited (10 verification attempts/hour per recipient, 500/hour per connected account —
+distinct from Meta's own send rate limits).
+
+**The unconfirmed reliability caveat** (`instagram-service/app/services/follow_verification.py`'s own
+module docstring, quoted near-verbatim because it matters): Meta's follow-status field is real and
+gated behind Meta's own "user consent" precondition — the Instagram user must have messaged the
+business or clicked an icebreaker/persistent-menu/button interaction first. **What is NOT confirmed is
+whether Sendlo's own interaction pattern (Private Reply → user taps a Button Template postback) actually
+satisfies that precondition**, versus Meta requiring a literal typed message instead. This can only be
+resolved by empirical staging validation against a real Meta test account, watching specifically for how
+often verification comes back ambiguous. Until that validation has happened and been confirmed by
+backend, treat this feature as **beta** in any product copy, and do not promise creators a reliable
+"gate content behind a follow" guarantee.
+
+**`Automation.follow_gate_enabled`** (`GET`/`POST`/`PATCH /automation` responses) is a **read-only,
+derived** boolean — `true` iff the automation's currently-published workflow has an active `FOLLOW_GATE`
+step. It cannot be set directly via `AutomationCreateRequest`/`AutomationUpdateRequest`; it only changes
+by publishing (or republishing without) a `FOLLOW_GATE` step via `POST .../workflow`. Useful for a list
+badge ("Follow-gated") but not something a create/edit form should expose as a toggle.
+
 ## 6. Validation rules enforced at publish time (`POST .../workflow` and `POST /workflow/analyze`)
 
 | Rule | Applies to | Error |
@@ -295,8 +355,10 @@ data).
 
 ```ts
 interface BuilderOptions {
-  step_types: string[];              // ["SEND_DM","PUBLIC_REPLY","HIDE_COMMENT","WAIT_FOR_MESSAGE"]
-  match_types: string[];             // ["EXACT","CONTAINS","STARTS_WITH","ENDS_WITH","REGEX"] — same as automation match types
+  step_types: string[];              // ["SEND_DM","PUBLIC_REPLY","HIDE_COMMENT","WAIT_FOR_MESSAGE","FOLLOW_GATE"]
+  match_types: string[];             // ["EXACT","CONTAINS","STARTS_WITH","ENDS_WITH","REGEX","ANY_COMMENT"] — same as automation match types.
+                                      // ANY_COMMENT matches every valid comment unconditionally and needs no keyword — see
+                                      // frontend-integration/03-data-models-and-types.md#any_comment--match-every-comment-no-keyword-required
   button_types: string[];            // ["postback","web_url"]
   interaction_types: string[];       // ["MESSAGE","POSTBACK"]
   supported_variables: string[];     // ["comment","keyword","link","username"] — the {{token}} allowlist

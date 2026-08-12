@@ -285,12 +285,12 @@ Backed by `automation.automations`.
 | `user_id` | `string` (UUID) | no | no | Owner — used for the ownership check, not itself meaningful to render |
 | `instagram_account_id` | `string` (UUID) | no | **no** — not in `AutomationUpdateRequest` at all | Set only at creation; to "move" a rule to a different account, delete and recreate it |
 | `trigger_type` | `string` | no | no | Always `"COMMENT"` today — the only trigger type that exists |
-| `keyword` | `string` | no | yes | As entered (not lowercased in the response — see normalization note below) |
-| `match_type` | `"EXACT" \| "CONTAINS" \| "STARTS_WITH" \| "ENDS_WITH" \| "REGEX"` | no | yes | |
+| `keyword` | `string` | no | yes | As entered (not lowercased in the response — see normalization note below). Always populated even for `ANY_COMMENT`, which defaults it to `"Any comment"` if omitted — see the ANY_COMMENT section below |
+| `match_type` | `"EXACT" \| "CONTAINS" \| "STARTS_WITH" \| "ENDS_WITH" \| "REGEX" \| "ANY_COMMENT"` | no | yes | |
 | `message_template` | `string` | no | yes | Raw template, **not** rendered — placeholders like `{{username}}` are substituted only at send time |
 | `link` | `string \| null` | yes | yes (send `null` explicitly to clear) | |
 | `enabled` | `boolean` | no | yes | |
-| `priority` | `number` | no | yes | Higher runs first when multiple automations on the same account could match the same comment |
+| `priority` | `number` | no | yes | Higher runs first when multiple automations on the same account could match the same comment. **Only the single highest-priority matching automation ever fires** — this is not additive. Since `ANY_COMMENT` matches every comment, if you also have keyword automations on the same account, give them a higher `priority` than any `ANY_COMMENT` automation, or the catch-all will win every time and the keyword rules will never fire. |
 | `cooldown_seconds` | `number` | no | yes | `0` = no cooldown; enforced per (automation, commenter) pair in Redis |
 | `max_triggers_per_user` | `number \| null` | yes | yes (send `null` explicitly to clear) | Lifetime cap per commenter, enforced in Redis with no TTL |
 | `dry_run` | `boolean` | no | yes | When true, a match is logged but **no DM is ever sent** — useful for testing a rule |
@@ -298,8 +298,15 @@ Backed by `automation.automations`.
 | `created_at` | `string` | no | no | |
 | `updated_at` | `string` | no | no | |
 
+> **Correction — this interface was stale**: `instagram_media_id`, `media_scope`, `workflow_id`,
+> `workflow_version`, and `follow_gate_enabled` were missing below (added when this backend's workflow
+> engine and Follow Gate feature shipped — see
+> [`WORKFLOW_ENGINE_INTEGRATION.md`](../WORKFLOW_ENGINE_INTEGRATION.md), one level up from this
+> directory, for the full contract those five fields are part of). All five are now included.
+
 ```ts
-type MatchType = "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX";
+type MatchType = "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX" | "ANY_COMMENT";
+type MediaScope = "ALL_MEDIA" | "SPECIFIC_MEDIA";
 
 interface Automation {
   id: string;
@@ -310,6 +317,13 @@ interface Automation {
   match_type: MatchType;
   message_template: string;
   link: string | null;
+  instagram_media_id: string | null;  // CreatorMedia.platform_media_id; null when media_scope is ALL_MEDIA
+  media_scope: MediaScope;             // server-derived from instagram_media_id, never client-set directly
+  workflow_id: string | null;          // read-only; set once a workflow has been published for this automation
+  workflow_version: number | null;     // read-only, denormalized Workflow.version
+  follow_gate_enabled: boolean;        // read-only, derived — true iff the published workflow has an active
+                                        // FOLLOW_GATE step; feature-flagged off by default, staged rollout —
+                                        // see WORKFLOW_ENGINE_INTEGRATION.md before building UI around this
   enabled: boolean;
   priority: number;
   cooldown_seconds: number;
@@ -322,7 +336,7 @@ interface Automation {
 
 interface AutomationCreateInput {
   instagram_account_id: string;
-  keyword: string;
+  keyword?: string;                     // required for every match_type EXCEPT "ANY_COMMENT" — see below
   match_type?: MatchType;               // default CONTAINS
   message_template: string;
   link?: string | null;
@@ -345,6 +359,32 @@ interface AutomationUpdateInput {
   enabled?: boolean;
 }
 ```
+
+#### `ANY_COMMENT` — match every comment, no keyword required
+
+`match_type: "ANY_COMMENT"` matches every valid incoming comment unconditionally — plain text, emoji-only,
+mixed text+emoji, punctuation-only, all of it. It never inspects `keyword` for matching purposes.
+
+- **`keyword` is optional when creating/updating with `match_type: "ANY_COMMENT"`.** If omitted, the
+  server stores a display label, `"Any comment"`, in its place. You may also supply your own label (e.g.
+  `"Catch all comments"`) — it's stored verbatim and shown back in `keyword`, but still never affects
+  matching.
+- **The UI should hide or disable the keyword input** when `ANY_COMMENT` is selected, and show the
+  effective label (default or custom) as read-only/placeholder text instead — there's no "invalid keyword"
+  state to validate against for this mode.
+- **When switching an automation's `match_type` AWAY from `ANY_COMMENT`** to any keyword-based type
+  (`EXACT`/`CONTAINS`/etc.), **always send a real `keyword` in the same request.** If you omit it, the
+  automation's existing stored value (which may be the auto-generated `"Any comment"` label) is reused as
+  the new keyword — which usually isn't what the creator intended. Require a real keyword input in the UI
+  before allowing that particular mode switch to submit.
+- **Priority still applies** (see the `priority` row above) — `ANY_COMMENT` does not automatically defer to
+  keyword automations. Surface a warning in the automation builder when a creator saves an `ANY_COMMENT`
+  automation while keyword automations exist on the same account, e.g.: *"Any comment matches every
+  comment. Automations with a higher priority number are checked first — set this lower than your specific
+  keyword automations if you want them to take precedence."*
+- Only one *active* `ANY_COMMENT` automation with the same effective `keyword` label can exist per account
+  (or per specific media, if media-scoped) — this reuses the same uniqueness rule described below, so a
+  second `ANY_COMMENT` automation needs a distinct custom label to coexist with the first.
 
 #### Keyword normalization & the uniqueness constraint
 

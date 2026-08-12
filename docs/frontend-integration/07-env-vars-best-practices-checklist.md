@@ -168,6 +168,19 @@ backend — do not block a release on them, and do not silently build fake versi
 - [ ] Confirmed no client-side event is relied on to move a KPI number (business metrics come
       exclusively from backend domain events)
 
+### Usage & plan limits (usage-service — real, implemented, see Chapter 10)
+- [ ] `GET /usage` surfaced somewhere the creator can proactively check consumption — the only signal
+      for `monthly_dm`/`monthly_comments`/`automation_runs`, which never produce a live `403`
+- [ ] Plan-limit `403`s (from `POST /automation`, `POST /message-templates`,
+      `POST /automation/{id}/workflow`) detected via `errors[0].message === "limit_exceeded"`, not
+      `errors[0].code` — this error type never populates `code`
+- [ ] `GET /oauth/callback`'s `reason=account_limit_reached` handled distinctly from every other OAuth
+      failure reason
+- [ ] Resource-metric "X of Y used" indicators (`accounts`/`automations`/`workflow_steps`/
+      `message_templates`/`active_workflows`) derived from list-endpoint lengths + `GET
+      /plans/current`'s `limits` — confirmed no summary endpoint was assumed to exist for these five
+- [ ] Confirmed no screen ever calls `usage-service`'s `/api/v1/internal/*` — internal/Admin-Panel-only
+
 ### Capability gate / onboarding
 - [ ] Derived `OnboardingStep` selector (§04 §2.2) built from `GET /me` + `GET /instagram/status`,
       **not** from a dedicated endpoint (none exists)

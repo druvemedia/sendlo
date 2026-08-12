@@ -39,8 +39,15 @@ logger = get_logger("automation-service.automation_service")
 
 MAX_KEYWORD_LENGTH = 100
 
+# ANY_COMMENT never uses `keyword` for matching (see matcher.py::_matches) -
+# this is purely a display label, needed only because `keyword`/
+# `normalized_keyword` are NOT NULL columns backing two uniqueness indexes.
+# A creator can override it with a custom label; this is just the default
+# when they don't supply one.
+ANY_COMMENT_DEFAULT_LABEL = "Any comment"
 
-def _validate_and_normalize_keyword(keyword: str, *, match_type: MatchType) -> tuple[str, str]:
+
+def _validate_and_normalize_keyword(keyword: str | None, *, match_type: MatchType) -> tuple[str, str]:
     """Returns `(keyword, normalized_keyword)`. Raises `ValidationException`/`InvalidRegex`.
 
     The raw `keyword` is preserved as-entered (lowercasing a REGEX pattern
@@ -49,10 +56,20 @@ def _validate_and_normalize_keyword(keyword: str, *, match_type: MatchType) -> t
     EXACT/CONTAINS/STARTS_WITH/ENDS_WITH matching and for the DB uniqueness
     constraint (including for REGEX rows, where it just distinguishes
     distinct pattern strings — it's never used to *match* a REGEX rule).
+
+    `ANY_COMMENT` is the one match type where an empty/omitted `keyword` is
+    not an error - it defaults to `ANY_COMMENT_DEFAULT_LABEL` instead of
+    raising. Every other match type keeps requiring a real, non-empty
+    keyword exactly as before.
     """
-    trimmed = sanitize_text(keyword)
+    trimmed = sanitize_text(keyword) if keyword else ""
     if not trimmed:
-        raise ValidationException("Keyword must not be empty", errors=[{"field": "keyword", "message": "required"}])
+        if match_type == MatchType.ANY_COMMENT:
+            trimmed = ANY_COMMENT_DEFAULT_LABEL
+        else:
+            raise ValidationException(
+                "Keyword must not be empty", errors=[{"field": "keyword", "message": "required"}]
+            )
     if len(trimmed) > MAX_KEYWORD_LENGTH:
         raise ValidationException(
             f"Keyword must be at most {MAX_KEYWORD_LENGTH} characters",
@@ -99,7 +116,7 @@ class AutomationService:
         *,
         user_id: uuid.UUID,
         instagram_account_id: uuid.UUID,
-        keyword: str,
+        keyword: str | None,
         match_type: MatchType,
         message_template: str,
         link: str | None = None,

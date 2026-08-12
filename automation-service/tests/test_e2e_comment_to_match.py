@@ -111,3 +111,61 @@ async def test_comment_to_automation_matched_end_to_end():
 
     await observer_rabbitmq.close()
     await observer_redis.close()
+
+
+@pytest.mark.asyncio
+async def test_e2e_any_comment_matches_emoji_only_comment():
+    """ANY_COMMENT end to end: an emoji-only comment with no keyword overlap
+    at all must still produce a real AutomationMatchedEvent."""
+    account_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+
+    async with database.session_scope() as session:
+        repo = AutomationRepository(session)
+        automation = await repo.create(
+            user_id=user_id,
+            instagram_account_id=account_id,
+            keyword="Any comment",
+            normalized_keyword=normalize_keyword("Any comment"),
+            message_template="Hi {{username}}, thanks for the comment!",
+            match_type=MatchType.ANY_COMMENT,
+        )
+        automation_id = automation.id
+
+    observer_rabbitmq = RabbitMQClient(RABBITMQ_URL)
+    await observer_rabbitmq.connect()
+    observer_redis = RedisClient(get_settings().redis_url)
+    observer_consumer = EventConsumer(observer_rabbitmq, redis_client=observer_redis)
+
+    received_matches = []
+
+    async def on_automation_matched(event):
+        received_matches.append(event)
+
+    observer_queue = f"test-automation-matched-observer-{uuid.uuid4().hex[:8]}"
+    await observer_consumer.consume(
+        queue_name=observer_queue, routing_keys=["automation.matched"], handler=on_automation_matched
+    )
+
+    comment_event = CommentReceivedEvent(
+        instagram_account_id=str(account_id),
+        media_id="media-1",
+        comment_id=f"comment-{uuid.uuid4().hex[:8]}",
+        commenter_instagram_id=f"fan-{uuid.uuid4().hex[:8]}",
+        comment_text="🔥",
+        commenter_username="a_real_fan",
+    )
+
+    await comment_consumer.handle_comment_received(comment_event)
+    await asyncio.sleep(0.5)
+
+    assert len(received_matches) == 1
+    matched = received_matches[0]
+    assert matched.automation_id == str(automation_id)
+    assert matched.user_id == str(user_id)
+    assert matched.recipient_id == comment_event.commenter_instagram_id
+    assert matched.message == "Hi a_real_fan, thanks for the comment!"
+    assert matched.dry_run is False
+
+    await observer_rabbitmq.close()
+    await observer_redis.close()

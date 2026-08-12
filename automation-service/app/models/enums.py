@@ -4,13 +4,23 @@ from enum import StrEnum
 
 
 class MatchType(StrEnum):
-    """How an automation's `keyword` is compared against incoming comment text."""
+    """How an automation's `keyword` is compared against incoming comment text.
+
+    `ANY_COMMENT` is the one exception to "compared against `keyword`" — it
+    matches every valid incoming comment unconditionally and never inspects
+    `keyword`/`comment_text` at all (see `matcher.py::_matches`). `keyword`
+    is still populated for an `ANY_COMMENT` automation (a display label,
+    defaulting to "Any comment" if the creator doesn't supply one) purely
+    because the `keyword`/`normalized_keyword` columns are NOT NULL and back
+    two uniqueness indexes — see `automation_service._validate_and_normalize_keyword`.
+    """
 
     EXACT = "EXACT"
     CONTAINS = "CONTAINS"
     STARTS_WITH = "STARTS_WITH"
     ENDS_WITH = "ENDS_WITH"
     REGEX = "REGEX"
+    ANY_COMMENT = "ANY_COMMENT"
 
 
 class MediaScope(StrEnum):

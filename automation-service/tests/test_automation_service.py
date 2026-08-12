@@ -14,7 +14,7 @@ from app.repositories.automation_repository import AutomationRepository
 from app.repositories.message_template_repository import MessageTemplateRepository
 from app.repositories.workflow_repository import WorkflowRepository
 from app.services.action_executor import ActionExecutor
-from app.services.automation_service import AutomationService
+from app.services.automation_service import ANY_COMMENT_DEFAULT_LABEL, AutomationService
 from app.services.cooldown_manager import CooldownManager
 from app.services.exceptions import AutomationNotFound, CooldownActive, InvalidRegex, TriggerLimitExceeded
 from app.services.matcher import AutomationMatcher
@@ -678,3 +678,186 @@ async def test_matched_event_has_no_workflow_reference_for_legacy_automation(db_
 
     assert result.workflow_id is None
     assert result.workflow_version is None
+
+
+# ----------------------------------------------------------------------
+# ANY_COMMENT — matches every valid comment, no keyword required
+# ----------------------------------------------------------------------
+
+
+async def test_create_any_comment_without_keyword_defaults_to_label(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
+    automation = await service.create_automation(
+        user_id=uuid.uuid4(),
+        instagram_account_id=uuid.uuid4(),
+        keyword=None,
+        match_type=MatchType.ANY_COMMENT,
+        message_template="hi",
+    )
+
+    assert automation.keyword == ANY_COMMENT_DEFAULT_LABEL
+
+
+async def test_create_any_comment_with_custom_keyword_label_is_preserved(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
+    automation = await service.create_automation(
+        user_id=uuid.uuid4(),
+        instagram_account_id=uuid.uuid4(),
+        keyword="Catch all comments",
+        match_type=MatchType.ANY_COMMENT,
+        message_template="hi",
+    )
+
+    assert automation.keyword == "Catch all comments"
+
+
+async def test_create_second_any_comment_with_default_label_conflicts(db_session, redis_client):
+    """Reuses the existing normalized_keyword uniqueness index unmodified -
+    two simultaneously-active ANY_COMMENT automations on the same account/
+    media scope with the same (default) label collide exactly like two
+    identical-keyword CONTAINS automations would today."""
+    from sqlalchemy.exc import IntegrityError
+
+    service, _ = _make_service(db_session, redis_client)
+    account_id = uuid.uuid4()
+    await service.create_automation(
+        user_id=uuid.uuid4(), instagram_account_id=account_id, keyword=None,
+        match_type=MatchType.ANY_COMMENT, message_template="hi",
+    )
+
+    with pytest.raises(IntegrityError):
+        await service.create_automation(
+            user_id=uuid.uuid4(), instagram_account_id=account_id, keyword=None,
+            match_type=MatchType.ANY_COMMENT, message_template="hi",
+        )
+
+
+async def test_create_second_any_comment_with_distinct_custom_label_succeeds(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
+    account_id = uuid.uuid4()
+    await service.create_automation(
+        user_id=uuid.uuid4(), instagram_account_id=account_id, keyword=None,
+        match_type=MatchType.ANY_COMMENT, message_template="hi",
+    )
+
+    second = await service.create_automation(
+        user_id=uuid.uuid4(), instagram_account_id=account_id, keyword="Catch all comments",
+        match_type=MatchType.ANY_COMMENT, message_template="hi",
+    )
+    assert second.keyword == "Catch all comments"
+
+
+async def test_update_keyword_automation_to_any_comment_preserves_existing_keyword_as_label(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    automation = await service.create_automation(
+        user_id=user_id, instagram_account_id=uuid.uuid4(), keyword="price",
+        match_type=MatchType.CONTAINS, message_template="hi",
+    )
+
+    updated = await service.update_automation(user_id=user_id, automation_id=automation.id, match_type=MatchType.ANY_COMMENT)
+
+    assert updated.keyword == "price"
+    assert updated.match_type == MatchType.ANY_COMMENT
+
+
+async def test_update_any_comment_back_to_keyword_type_requires_real_keyword(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    automation = await service.create_automation(
+        user_id=user_id, instagram_account_id=uuid.uuid4(), keyword=None,
+        match_type=MatchType.ANY_COMMENT, message_template="hi",
+    )
+
+    updated = await service.update_automation(
+        user_id=user_id, automation_id=automation.id, match_type=MatchType.CONTAINS, keyword="price"
+    )
+    assert updated.keyword == "price"
+    assert updated.match_type == MatchType.CONTAINS
+
+
+async def test_process_comment_event_any_comment_matches_and_publishes(db_session, redis_client):
+    service, publisher = _make_service(db_session, redis_client)
+    account_id = uuid.uuid4()
+    await service.create_automation(
+        user_id=uuid.uuid4(), instagram_account_id=account_id, keyword=None,
+        match_type=MatchType.ANY_COMMENT, message_template="Hi {{username}}, thanks for {{keyword}}!",
+    )
+    event = _comment_event(account_id, text="🔥")
+
+    result = await service.process_comment_event(event)
+
+    assert result is not None
+    assert len(publisher.published) == 1
+    assert publisher.published[0].matched_keyword == ANY_COMMENT_DEFAULT_LABEL
+    assert publisher.published[0].message == f"Hi creator_fan, thanks for {ANY_COMMENT_DEFAULT_LABEL}!"
+
+
+async def test_any_comment_respects_cooldown(db_session, redis_client):
+    service, publisher = _make_service(db_session, redis_client)
+    account_id = uuid.uuid4()
+    await service.create_automation(
+        user_id=uuid.uuid4(), instagram_account_id=account_id, keyword=None,
+        match_type=MatchType.ANY_COMMENT, message_template="hi", cooldown_seconds=60,
+    )
+    commenter_id = f"user-{uuid.uuid4().hex[:8]}"
+
+    first = await service.process_comment_event(_comment_event(account_id, text="hello", commenter_id=commenter_id))
+    assert first is not None
+
+    with pytest.raises(CooldownActive):
+        await service.process_comment_event(_comment_event(account_id, text="anything else", commenter_id=commenter_id))
+    assert len(publisher.published) == 1
+
+
+async def test_any_comment_respects_trigger_limit(db_session, redis_client):
+    service, publisher = _make_service(db_session, redis_client)
+    account_id = uuid.uuid4()
+    await service.create_automation(
+        user_id=uuid.uuid4(), instagram_account_id=account_id, keyword=None,
+        match_type=MatchType.ANY_COMMENT, message_template="hi", max_triggers_per_user=1,
+    )
+    commenter_id = f"user-{uuid.uuid4().hex[:8]}"
+
+    await service.process_comment_event(_comment_event(account_id, text="hello", commenter_id=commenter_id))
+    with pytest.raises(TriggerLimitExceeded):
+        await service.process_comment_event(_comment_event(account_id, text="hi again", commenter_id=commenter_id))
+    assert len(publisher.published) == 1
+
+
+async def test_any_comment_respects_automation_runs_limit(db_session, redis_client):
+    service, publisher = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+    await service.create_automation(
+        user_id=user_id, instagram_account_id=account_id, keyword=None,
+        match_type=MatchType.ANY_COMMENT, message_template="hi",
+    )
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(subscription_active=True, limits={"automation_runs": 1}).model_dump(mode="json"),
+    )
+
+    first = await service.process_comment_event(_comment_event(account_id, text="hello", commenter_id="fan-1"))
+    assert first is not None
+
+    with pytest.raises(UsageLimitExceededException) as exc_info:
+        await service.process_comment_event(_comment_event(account_id, text="hi", commenter_id="fan-2"))
+    assert exc_info.value.metric == "automation_runs"
+    assert len(publisher.published) == 1
+
+
+async def test_any_comment_dry_run_does_not_publish(db_session, redis_client):
+    service, publisher = _make_service(db_session, redis_client)
+    account_id = uuid.uuid4()
+    await service.create_automation(
+        user_id=uuid.uuid4(), instagram_account_id=account_id, keyword=None,
+        match_type=MatchType.ANY_COMMENT, message_template="hi", dry_run=True,
+    )
+    event = _comment_event(account_id, text="😍😍")
+
+    result = await service.process_comment_event(event)
+
+    assert result is not None
+    assert result.dry_run is True
+    assert publisher.published == []

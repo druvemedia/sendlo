@@ -33,12 +33,13 @@ project (web, mobile, or native) can be built against the real API surface.
 
 ## 2. Architecture
 
-Sendlo is split into **five independently deployable FastAPI microservices** plus one shared Python
-library (`sendlo_shared`). An **Nginx reverse proxy** now fronts all five in production (see
-[§2.3](#23-api-gateway-nginx)) — each service also keeps its own directly-reachable port for local
-development. Services communicate synchronously over HTTP only for inbound frontend traffic, and
-asynchronously with each other over **RabbitMQ** for both the comment → automation → DM pipeline and
-the Razorpay billing pipeline.
+Sendlo is split into **seven independently deployable FastAPI microservices** plus one shared Python
+library (`sendlo_shared`). An **Nginx reverse proxy** now fronts the six creator/public-facing services
+in production (see [§2.3](#23-api-gateway-nginx)) — each service also keeps its own directly-reachable
+port for local development (except `usage-service`, which has none — see the table below). Services
+communicate synchronously over HTTP only for inbound frontend traffic, and asynchronously with each
+other over **RabbitMQ** for the comment → automation → DM pipeline, the Razorpay billing pipeline, and
+now also analytics-service's event ingestion and usage-service's usage-ledger recording.
 
 | Service | Responsibility | Owns Postgres schema | Default dev port (docker-compose override) |
 |---|---|---|---|
@@ -47,8 +48,10 @@ the Razorpay billing pipeline.
 | `automation-service` | Automation rule CRUD, keyword-matching engine, cooldown/trigger-limit enforcement | `automation` | `8017` → container `8000` |
 | `webhook-service` | Meta webhook verification & signature check, durable intake of comment events | `webhook` | `8018` → container `8000` |
 | `payment-service` | Razorpay billing: plans, checkout, subscriptions, payments, invoices | `payment` | `8019` → container `8000` |
+| `analytics-service` | Creator analytics dashboard, client-event tracking, internal-only platform analytics — see [Chapter 9](09-analytics-service.md) | `analytics` | `8020` → container `8000` |
+| `usage-service` | Read-only plan-usage summary (`GET /usage`) — actual limit *enforcement* lives in instagram-service/automation-service, not here — see [Chapter 10](10-usage-service.md) | `usage` | **none** — reach it via local Nginx even in dev |
 
-All five services share one physical PostgreSQL database (`sendlo`) but each is confined to its own
+All seven services share one physical PostgreSQL database (`sendlo`) but each is confined to its own
 schema; there are **no cross-service database foreign keys** — a `user_id` column on
 `instagram.instagram_accounts`, `automation.automations`, or `payment.subscriptions`/`payment.payments`
 is a plain UUID trusted only because it came out of a verified JWT, not a foreign key into
@@ -80,12 +83,20 @@ auth schema   instagram schema  automation schema   payment schema
                   ▼                                      ▼
             Meta Graph API                            Razorpay
 ```
+> This diagram predates `analytics-service` and `usage-service` and is left as-is rather than redrawn,
+> since the original four-service request flow it depicts is unchanged — both new services sit
+> alongside `payment-service` in the same position (Nginx → service → own Postgres schema). See
+> [Chapter 9's architecture diagram](09-analytics-service.md#architecture) and
+> [Chapter 10](10-usage-service.md) for their own request/event flow.
 
-The frontend talks to **four** of the five services (through Nginx in production, or directly on each
-service's own dev port — see §2.3): `auth-service`, `instagram-service`, `automation-service`, and
-`payment-service`. It never talks to `webhook-service` — that service only receives server-to-server
-callbacks from Meta (and, distinctly, `payment-service` itself receives Razorpay's server-to-server
-webhook at `/api/v1/webhook/razorpay` — also never called by the frontend).
+The frontend talks to **six** of the seven services (through Nginx in production, or directly on each
+service's own dev port — see §2.3): `auth-service`, `instagram-service`, `automation-service`,
+`payment-service`, `analytics-service`, and `usage-service`. It never talks to `webhook-service` — that
+service only receives server-to-server callbacks from Meta (and, distinctly, `payment-service` itself
+receives Razorpay's server-to-server webhook at `/api/v1/webhook/razorpay` — also never called by the
+frontend). It also never talks to `analytics-service`'s `/api/v1/platform-analytics/*` or
+`usage-service`'s `/api/v1/internal/*` — both internal-only, consumed exclusively by the not-yet-shipped
+Admin Panel backend (`admin-service`).
 
 ### 2.2 Backend-internal event flow (not directly frontend-facing, but drives what the frontend polls for)
 
@@ -357,6 +368,39 @@ This is enforced entirely from **Redis**, not from claims embedded in the JWT �
 - **No admin/role system of its own.** Platform analytics is deliberately unauthenticated at the service
   level, relying entirely on not being publicly routed — see
   [Chapter 9 § Platform analytics](09-analytics-service.md#platform-analytics-admin-only).
+
+### 3.6c `usage-service`
+
+> **New.** Did not exist in any earlier pass over this codebase. Full contract, including the exact 403
+> error shape a plan-limit rejection returns, is in [Chapter 10: Usage & Plan Limits](10-usage-service.md).
+
+- **Purpose**: Owns `usage.usage_periods`/`usage.usage_ledger` — a durable, read-only record of
+  billing-period plan-usage consumption. **Deliberately not on the hot enforcement path** — actual
+  limit checks happen inside instagram-service/automation-service's own request handlers, calling
+  `sendlo_shared.usage.check_and_consume`/`enforce_resource_limit` directly (the former against a
+  shared Redis instance, the latter a live `COUNT(*)`), never an HTTP call to this service.
+- **Responsibilities**: `GET /api/v1/usage` / `GET /api/v1/usage/{metric}` — the caller's own
+  consumption for the four billing-period "usage" metrics (`monthly_messages`, `monthly_dm`,
+  `monthly_comments`, `automation_runs`) only. The other five plan-limit metrics (`accounts`,
+  `automations`, `workflow_steps`, `message_templates`, `active_workflows` — point-in-time resource
+  counts) have **no summary endpoint anywhere**, in this service or any other.
+- **Routes exposed publicly (via Nginx)**: `GET /api/v1/usage/*` only. `/api/v1/internal/*` has **no
+  public route at all** — admin-service-only, gated by a shared service credential
+  (`ADMIN_SERVICE_CREDENTIAL`), same internal-network-only pattern as analytics-service's
+  `/platform-analytics/*`.
+- **Dependencies**: PostgreSQL (`usage` schema), Redis (reads the same entitlement-limits cache
+  `get_effective_limits` populates for every other consumer), RabbitMQ (consumes
+  `AutomationMatchedEvent`/`DMSentEvent`/`PublicReplySentEvent` to build the durable ledger this
+  service's own read API queries — a separate `usage-event-consumer` worker process, not the API).
+- **Events published**: none. **Events consumed**: `automation.matched`, `dm.sent`,
+  `public_reply.sent` (only `success=true` for the latter two — a failed send already had its Redis
+  reservation released, so it's never ledgered).
+- **The actual enforcement points are spread across other services**, not this one: `POST /automation`
+  (`automations`), `POST /message-templates` (`message_templates`), `POST /automation/{id}/workflow`
+  (`workflow_steps`/`active_workflows`), `GET /oauth/callback` (`accounts`, surfaced via a redirect
+  `reason`, not JSON), plus `monthly_dm`/`monthly_comments`/`automation_runs` enforced silently inside
+  async workers with no live-request signal at all. See [Chapter 10](10-usage-service.md) for the
+  complete map.
 
 ### 3.6 Services requested in the original brief that do not exist in this backend
 

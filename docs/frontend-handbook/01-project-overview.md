@@ -21,10 +21,13 @@ pollable).
 ## 1.2 System architecture
 
 > **Correction (this section was wrong in an earlier revision of this handbook):** Sendlo's backend is
-> **five** independently deployable services plus one shared library — a `payment-service` (Razorpay
-> billing) exists alongside `auth-service`, `instagram-service`, `automation-service`, and
-> `webhook-service`. And as of the Nginx reverse-proxy milestone, there **is** a single public gateway
-> in front of all five in production — it did not exist when this handbook was first written. Both
+> **seven** independently deployable services plus one shared library — a `payment-service` (Razorpay
+> billing), an `analytics-service` (creator + platform analytics, client event tracking — see
+> [the integration reference](../frontend-integration/09-analytics-service.md)), and a `usage-service`
+> (plan usage/limits — see [the integration reference](../frontend-integration/10-usage-service.md))
+> exist alongside `auth-service`, `instagram-service`, `automation-service`, and `webhook-service`. And
+> as of the Nginx reverse-proxy milestone, there **is** a single public gateway in front of the
+> creator-facing services in production — it did not exist when this handbook was first written. All
 > corrections are reflected below and throughout this handbook.
 
 ```mermaid
@@ -45,13 +48,17 @@ flowchart TB
     Nginx --> IG
     Nginx --> Automation
     Nginx --> Payment
+    Nginx --> Analytics
+    Nginx --> Usage
     Nginx -.->|Meta calls this directly, not via frontend| Webhook
 
-    subgraph Backend["Sendlo Backend (5 microservices, internal-only ports behind Nginx)"]
+    subgraph Backend["Sendlo Backend (7 microservices, internal-only ports behind Nginx)"]
         Auth["auth-service\n/api/v1/auth/*"]
         IG["instagram-service\n/api/v1/oauth/*, /accounts*, /instagram/*"]
         Automation["automation-service\n/api/v1/automation*"]
         Payment["payment-service\n/api/v1/plans, /checkout, /subscription,\n/payments, /invoices"]
+        Analytics["analytics-service\n/api/v1/analytics/* (public)\n/api/v1/platform-analytics/* (internal only)"]
+        Usage["usage-service\n/api/v1/usage/* (public)\n/api/v1/internal/* (internal only)"]
         Webhook["webhook-service\n/api/v1/webhook* (Meta-only, never called by frontend)"]
     end
 
@@ -59,6 +66,8 @@ flowchart TB
     IG --> DB2[(PostgreSQL\ninstagram schema)]
     Automation --> DB3[(PostgreSQL\nautomation schema)]
     Payment --> DB5[(PostgreSQL\npayment schema)]
+    Analytics --> DB6[(PostgreSQL\nanalytics schema)]
+    Usage --> DB7[(PostgreSQL\nusage schema)]
     Webhook --> DB4[(PostgreSQL\nwebhook schema)]
 
     IG <-->|OAuth + Graph API| Meta["Meta / Instagram Graph API"]
@@ -67,7 +76,22 @@ flowchart TB
 
     Automation <-.->|RabbitMQ, backend-internal only| IG
     Webhook -.->|RabbitMQ, backend-internal only| Automation
+    Auth -.->|domain events, RabbitMQ| Analytics
+    IG -.->|domain events, RabbitMQ| Analytics
+    Automation -.->|domain events, RabbitMQ| Analytics
+    Payment -.->|domain events, RabbitMQ| Analytics
+    Automation -.->|automation.matched, RabbitMQ| Usage
+    IG -.->|dm.sent / public_reply.sent, RabbitMQ| Usage
+    Automation <-.->|check_and_consume, shared Redis| Usage
+    IG <-.->|check_and_consume, shared Redis| Usage
 ```
+
+`Automation`/`IG` also call `sendlo_shared.usage.check_and_consume` directly against the **shared Redis
+instance** for real-time plan-limit enforcement (dashed lines above) — this is not an HTTP call to
+`usage-service` at all; `usage-service` only durably records the *result* of those checks (via RabbitMQ)
+for `GET /usage` to read back later. See
+[the integration reference's Usage & Plan Limits chapter](../frontend-integration/10-usage-service.md)
+for the full architecture.
 
 ### Base URLs
 
@@ -81,9 +105,15 @@ right service behind it, with **zero path rewriting** (every path documented in
 | `/api/v1/oauth/*`, `/api/v1/accounts*`, `/api/v1/instagram/*` | `instagram-service` |
 | `/api/v1/automation*` | `automation-service` |
 | `/api/v1/plans`, `/api/v1/checkout`, `/api/v1/subscription`, `/api/v1/payments`, `/api/v1/invoices` | `payment-service` |
+| `/api/v1/analytics/*` (creator analytics + client event tracking) | `analytics-service` |
+| `/api/v1/usage/*` | `usage-service` |
 | `/api/v1/webhook*` (including `/api/v1/webhook/razorpay`) | `webhook-service` / `payment-service` (Meta/Razorpay only — never call from a client app) |
 
-This means a production frontend build needs **exactly one** base URL, not five:
+**No public route exists for `/api/v1/platform-analytics/*` or `usage-service`'s `/api/v1/internal/*`**
+— both are internal-network-only (no Nginx location block), consumed exclusively by the not-yet-shipped
+Admin Panel backend (`admin-service`). Never call either from this app.
+
+This means a production frontend build needs **exactly one** base URL, not seven:
 ```
 NEXT_PUBLIC_API_URL=https://api.sendlo.com
 ```
@@ -99,9 +129,12 @@ alongside Nginx, so pick whichever your team prefers):
 | `instagram-service` | `http://localhost:8016/api/v1` | `http://localhost/api/v1/{oauth,accounts,instagram}/*` |
 | `automation-service` | `http://localhost:8017/api/v1` | `http://localhost/api/v1/automation*` |
 | `payment-service` | `http://localhost:8019/api/v1` | `http://localhost/api/v1/{plans,checkout,subscription,payments,invoices}` |
+| `analytics-service` | `http://localhost:8020/api/v1` | `http://localhost/api/v1/analytics/*` |
+| `usage-service` | **No direct dev port mapped** — reach it through local Nginx even in dev | `http://localhost/api/v1/usage/*` |
 | `webhook-service` | `http://localhost:8018/api/v1` | `http://localhost/api/v1/webhook*` — **No**, never called by frontend either way |
 
-Frontend calls each of the first four for real feature work; `webhook-service` is never called by a
+Frontend calls each service above except `webhook-service` for real feature work (and never calls
+`platform-analytics`/usage-service's internal routes either) — `webhook-service` is never called by a
 client app under either topology.
 
 ## 1.3 Authentication model
@@ -169,6 +202,8 @@ Your API layer should have exactly one place that unwraps this envelope (see
 | `instagram-service` | Instagram OAuth connect flow (now **Instagram Login**, not Facebook Login for Business — see below), connection status, list/disconnect/refresh-profile connected accounts, and a synced media library (posts/reels) |
 | `automation-service` | Full CRUD on automation rules (keyword → DM), gated behind the capability check; plus a standalone, non-gated message-template library (not yet cross-referenced by automations); **plus a full multi-step workflow-builder engine** (SEND_DM / PUBLIC_REPLY / HIDE_COMMENT / WAIT_FOR_MESSAGE steps, executed by instagram-service) — see [`../WORKFLOW_ENGINE_INTEGRATION.md`](../WORKFLOW_ENGINE_INTEGRATION.md), a separate document one level up from this handbook |
 | `payment-service` | **Real, implemented billing** — plan listing, Razorpay checkout (one-time orders and recurring subscriptions), subscription cancel/resume, payment history, invoice history. See [Chapter 5](05-api-integration-guide.md) for the full endpoint reference. |
+| `analytics-service` | **Real, implemented** creator analytics dashboard (overview/messaging/engagement/automation/followers/content/conversions, hourly-aggregated) plus client-side product-event tracking. Also owns an internal-only platform-analytics surface — not part of this app's integration. See [the integration reference](../frontend-integration/09-analytics-service.md). |
+| `usage-service` | **Real, implemented** read-only view of the four billing-period plan-usage metrics (`GET /usage`); actual limit *enforcement* for these and five more resource-count metrics happens inside instagram-service/automation-service's own write endpoints, not here. See [the integration reference](../frontend-integration/10-usage-service.md). |
 | `webhook-service` | Nothing you call. Exists purely to receive Meta's webhooks and feed the backend's internal pipeline. |
 
 > **Payment/billing is not gated to the rest of the product yet.** `payment-service` publishes an

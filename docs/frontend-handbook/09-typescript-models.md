@@ -162,7 +162,12 @@ export interface MediaListParams { limit?: number; offset?: number; } // the ONE
 ## `types/automation.ts`
 
 ```ts
-export type MatchType = "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX";
+export type MatchType = "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX" | "ANY_COMMENT";
+// ANY_COMMENT matches every valid incoming comment unconditionally (emoji-only, mixed, punctuation-only,
+// all of it) and never inspects `keyword`. `keyword` is optional for this mode — the server defaults it
+// to the display label "Any comment" if omitted, or stores a custom label verbatim otherwise. See
+// ../frontend-integration/03-data-models-and-types.md#any_comment--match-every-comment-no-keyword-required
+// for the full contract, including the priority-ordering and mode-switch caveats.
 
 // UPDATED — see ../../WORKFLOW_ENGINE_INTEGRATION.md for the full workflow-builder contract
 // (Workflow/WorkflowStep/BuilderOptions/etc.) this file only summarizes the Automation additions.
@@ -181,6 +186,11 @@ export interface Automation {
   media_scope: MediaScope;             // NEW — server-derived from instagram_media_id, never client-set directly
   workflow_id: string | null;          // NEW — read-only; set once a workflow has been published for this automation
   workflow_version: number | null;     // NEW — read-only, denormalized Workflow.version
+  follow_gate_enabled: boolean;        // NEW — read-only, derived; true iff the published workflow has an
+                                        // active FOLLOW_GATE step. Not settable directly — see
+                                        // WORKFLOW_ENGINE_INTEGRATION.md's FOLLOW_GATE section (staged
+                                        // rollout, feature-flagged off by default — don't build UI around
+                                        // this without confirming the flag's on for your environment).
   enabled: boolean;
   priority: number;
   cooldown_seconds: number;
@@ -193,7 +203,7 @@ export interface Automation {
 
 export interface AutomationCreateInput {
   instagram_account_id: string;
-  keyword: string;
+  keyword?: string;                       // required for every match_type EXCEPT "ANY_COMMENT"
   match_type?: MatchType;                 // default CONTAINS
   message_template: string;
   link?: string | null;
@@ -614,6 +624,68 @@ interface ClientEventBatchResponse { accepted: number; stored: number; }
   [Chapter 9](../frontend-integration/09-analytics-service.md#data-models) — deliberately, since this
   app must never call that surface. If an Admin Panel frontend is ever built in a separate codebase, it
   should copy those interfaces from Chapter 9, not from here.
+
+## `types/usage.ts`
+
+> Full contract: [`docs/frontend-integration/10-usage-service.md`](../frontend-integration/10-usage-service.md).
+
+```ts
+// Only these 4 metrics are ever queryable via GET /usage — the other 5 plan-limit metrics
+// (accounts, automations, workflow_steps, message_templates, active_workflows) have no summary
+// endpoint at all; derive them from a list endpoint's array length + GET /plans/current's `limits`.
+type QueryableUsageMetric = "monthly_messages" | "monthly_dm" | "monthly_comments" | "automation_runs";
+
+interface UsageMetricSummary {
+  metric: QueryableUsageMetric;
+  label: string;               // human-readable, e.g. "Direct Messages" — safe to render directly
+  unit: string;                // e.g. "messages", "runs"
+  used: number;
+  limit: number;                // -1 = unlimited — render as "Unlimited", never a literal -1
+  remaining: number;            // -1 = unlimited; otherwise max(limit - used, 0), pre-computed server-side
+  period_start: string;         // ISO 8601 — always the 1st of the current UTC calendar month
+  period_end: string;           // ISO 8601 — always the 1st of next UTC calendar month
+}
+type UsageSummaryResponse = UsageMetricSummary[]; // GET /usage — always exactly 4 entries, never empty/404
+
+// The 403 body every plan-limit rejection returns, across every service (POST /automation,
+// POST /message-templates, POST .../workflow, and the GET /oauth/callback JSON-equivalent redirect
+// reason `account_limit_reached`). NOTE: no `code` field — this is the one exception to this
+// handbook's "check error.code first" rule (Chapter 10).
+interface UsageLimitErrorDetail {
+  field: string;                 // the metric key that was hit — one of the 9 registry keys
+  message: "limit_exceeded";
+  limit: number;
+  current: number;
+}
+function isUsageLimitError(error: ApiError): boolean {
+  return error.status === 403 && (error.errors?.[0] as UsageLimitErrorDetail | undefined)?.message === "limit_exceeded";
+}
+```
+
+### 9.6c Usage-specific gaps and gotchas
+
+- **Only 4 of the platform's 9 plan-limit metrics are ever readable through any API.** The other 5
+  (resource counts: `accounts`, `automations`, `workflow_steps`, `message_templates`,
+  `active_workflows`) have zero summary endpoints — you already have what you need from
+  `GET /accounts`/`GET /automation`/`GET /message-templates`'s array lengths plus
+  `GET /plans/current`'s `limits` object (payment-service, [Chapter 5](05-api-integration-guide.md)).
+  `active_workflows` specifically has no proactive count source at all today (no "list my active
+  workflows across every automation" endpoint) — you'd only learn you're at that limit reactively, via
+  the `403` on your next workflow-activation attempt.
+- **The plan-limit `403` never has `errors[0].code`.** Detect it via
+  `errors[0].message === "limit_exceeded"` instead — see `isUsageLimitError` above. Don't reuse your
+  capability-gate error-code switch (Chapter 10 §10.2) for this; it's a structurally different error.
+- **Three metrics never produce a live, catchable error at all** — `monthly_dm`, `monthly_comments`,
+  `automation_runs` are enforced inside async background workers (instagram-service's send executors,
+  automation-service's comment consumer), never on a request your app makes. `GET /usage` is the *only*
+  way a creator learns they're near/at these three limits — there is no "your automation didn't fire
+  because you're out of quota" signal anywhere else in the product.
+- **`monthly_dm`/`monthly_comments` are sub-breakdowns of `monthly_messages`**, consumed together
+  atomically — a creator can be blocked by the shared `monthly_messages` pool while still having
+  headroom on the specific sub-metric they were using. Don't present the three as independent siblings.
+- **Usage periods are UTC calendar months, not the subscription's billing-cycle date.** Don't source a
+  "resets in N days" countdown from `payment-service`'s `next_billing` for this data — use `period_end`
+  from `GET /usage` itself.
 
 ## 9.7 Known gaps between the JWT/DB model and what `GET /me` exposes
 

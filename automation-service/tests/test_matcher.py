@@ -205,3 +205,154 @@ async def test_specific_media_wins_by_priority_over_all_media(db_session):
 
     result = await matcher.find_match(instagram_account_id=account_id, media_id="media-A", comment_text="send guide")
     assert result.id == specific.id
+
+
+# ----------------------------------------------------------------------
+# ANY_COMMENT — matches every valid comment unconditionally, never
+# inspects keyword/comment_text at all (see matcher.py::_matches).
+# ----------------------------------------------------------------------
+
+
+async def test_any_comment_matches_plain_text(db_session):
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    await _create(repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT)
+    matcher = AutomationMatcher(repo)
+
+    for text in ("hello", "price?", "interested", "send me the link", "asdfgh"):
+        result = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text=text)
+        assert result is not None, f"expected a match for {text!r}"
+
+
+async def test_any_comment_matches_emoji_only(db_session):
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    await _create(repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT)
+    matcher = AutomationMatcher(repo)
+
+    for text in ("🔥", "😍😍", "😂", "👍", "❤️"):
+        result = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text=text)
+        assert result is not None, f"expected a match for {text!r}"
+
+
+async def test_any_comment_matches_mixed_text_and_emoji(db_session):
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    await _create(repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT)
+    matcher = AutomationMatcher(repo)
+
+    result = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="hello 🔥")
+    assert result is not None
+
+
+async def test_any_comment_matches_punctuation_only(db_session):
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    await _create(repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT)
+    matcher = AutomationMatcher(repo)
+
+    result = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="!!!")
+    assert result is not None
+
+
+async def test_any_comment_matches_empty_string(db_session):
+    """Existence of a valid comment event is sufficient - ANY_COMMENT never
+    inspects the text, so even an empty string (Meta shouldn't realistically
+    send this, but the pipeline defensively falls back to "" for a missing
+    field) matches."""
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    await _create(repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT)
+    matcher = AutomationMatcher(repo)
+
+    result = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="")
+    assert result is not None
+
+
+async def test_any_comment_respects_all_media_scope(db_session):
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    await _create(repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT)
+    matcher = AutomationMatcher(repo)
+
+    assert (await matcher.find_match(instagram_account_id=account_id, media_id="media-A", comment_text="🔥")) is not None
+    assert (await matcher.find_match(instagram_account_id=account_id, media_id="media-B", comment_text="🔥")) is not None
+
+
+async def test_any_comment_respects_specific_media_scope(db_session):
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    await _create(
+        repo,
+        instagram_account_id=account_id,
+        keyword="Any comment",
+        match_type=MatchType.ANY_COMMENT,
+        instagram_media_id="media-A",
+    )
+    matcher = AutomationMatcher(repo)
+
+    assert (await matcher.find_match(instagram_account_id=account_id, media_id="media-A", comment_text="🔥")) is not None
+    # Scoped to media-A only - a comment on a different media must not match.
+    assert (await matcher.find_match(instagram_account_id=account_id, media_id="media-B", comment_text="🔥")) is None
+
+
+async def test_any_comment_respects_priority_ordering_keyword_wins(db_session):
+    """Automation A: keyword="price", priority=10. Automation B: ANY_COMMENT,
+    priority=0. Comment "price" -> A wins (higher priority evaluated first)."""
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    keyword_automation = await _create(
+        repo, instagram_account_id=account_id, keyword="price", match_type=MatchType.CONTAINS, priority=10
+    )
+    await _create(repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT, priority=0)
+    matcher = AutomationMatcher(repo)
+
+    result = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="price")
+    assert result.id == keyword_automation.id
+
+
+async def test_any_comment_respects_priority_ordering_any_comment_wins(db_session):
+    """Automation A: keyword="price", priority=0. Automation B: ANY_COMMENT,
+    priority=10. Comment "price" -> B wins (evaluated first, matches everything)."""
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    await _create(repo, instagram_account_id=account_id, keyword="price", match_type=MatchType.CONTAINS, priority=0)
+    any_comment_automation = await _create(
+        repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT, priority=10
+    )
+    matcher = AutomationMatcher(repo)
+
+    result = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="price")
+    assert result.id == any_comment_automation.id
+
+
+async def test_disabled_any_comment_automation_is_never_matched(db_session):
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    automation = await _create(
+        repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT
+    )
+    automation.enabled = False
+    await db_session.flush()
+    matcher = AutomationMatcher(repo)
+
+    assert (await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="hello")) is None
+
+
+async def test_any_comment_does_not_affect_existing_five_match_types(db_session):
+    """Regression: an ANY_COMMENT automation coexisting on the same account
+    must not change how the other five match types evaluate when the
+    keyword automation is the higher-priority (winning) candidate."""
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    exact = await _create(repo, instagram_account_id=account_id, keyword="link", match_type=MatchType.EXACT, priority=10)
+    await _create(repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT, priority=0)
+    matcher = AutomationMatcher(repo)
+
+    result = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="link")
+    assert result.id == exact.id
+    # A non-matching-for-EXACT comment still falls through to ANY_COMMENT,
+    # not treated as "no match" — proves EXACT's own evaluation is untouched.
+    fallback = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="link please")
+    assert fallback is not None
+    assert fallback.match_type == MatchType.ANY_COMMENT

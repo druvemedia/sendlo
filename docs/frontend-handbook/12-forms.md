@@ -67,11 +67,11 @@ registration, reset, and change.
 | Field | Client validation | Notes |
 |---|---|---|
 | `instagram_account_id` | required, must be one of the values from `useInstagramAccounts()` | No server-side ownership check beyond UUID shape — **never** offer an account id the user doesn't own in the picker |
-| `keyword` | required, 1–100 chars, trimmed | Server rejects empty/oversized with `422`; duplicate (post-normalization) with `409` — normalization is case/diacritic-insensitive, so don't try to pre-check uniqueness by comparing raw strings against the fetched list |
-| `match_type` | one of the 5 enum values, default `CONTAINS` | See [Chapter 9](09-typescript-models.md) for the type |
+| `keyword` | required for every `match_type` **except `ANY_COMMENT`**, 1–100 chars, trimmed | Server rejects empty/oversized with `422`; duplicate (post-normalization) with `409` — normalization is case/diacritic-insensitive, so don't try to pre-check uniqueness by comparing raw strings against the fetched list. For `ANY_COMMENT`, hide/disable this field — it's optional and never affects matching (see below) |
+| `match_type` | one of the 6 enum values, default `CONTAINS` | See [Chapter 9](09-typescript-models.md) for the type |
 | `message_template` | required, 1–4000 chars | Provide inline help text for the four supported placeholders: `{{username}}`, `{{comment}}`, `{{keyword}}`, `{{link}}`, and a live preview substituting sample values |
 | `link` | optional, ≤2048 chars, valid URL format if present | |
-| `priority` | integer, any value (no bound enforced server-side) | Default 0; explain "higher runs first" in a tooltip |
+| `priority` | integer, any value (no bound enforced server-side) | Default 0; explain "higher runs first" in a tooltip. Since only the single highest-priority match ever fires (not all matches), warn the user when saving an `ANY_COMMENT` automation alongside keyword automations that it must have a **lower** priority than any keyword rule to avoid always winning |
 | `cooldown_seconds` | integer ≥ 0 | Default 0 = no cooldown |
 | `max_triggers_per_user` | integer ≥ 1, or left blank for unlimited | Sending `null` explicitly on update clears it back to unlimited — distinct from omitting the field |
 | `dry_run` | boolean toggle | Label clearly: "Test mode — matches will be logged but no DM will be sent" |
@@ -81,6 +81,13 @@ before submit and show the JS engine's error inline if it throws — this won't 
 backend's Python `re.compile` would (regex dialects differ subtly), but it catches the obvious ones
 before a round trip. The backend's own `422` error message for an invalid pattern includes Python's
 compiler error text — display it verbatim, it's specific and actionable.
+
+**ANY_COMMENT-specific validation**: when `match_type === "ANY_COMMENT"`, there is no keyword to
+validate — hide/disable the `keyword` field and show the effective label (the server's default,
+`"Any comment"`, or a custom one if the user typed one) as read-only/placeholder text instead. When the
+user changes `match_type` **away from** `ANY_COMMENT` to any keyword type, require them to type a real
+keyword before allowing submit — otherwise the PATCH would silently reuse the old `ANY_COMMENT` label as
+the new keyword (see [Chapter 5](05-api-integration-guide.md#patch-automationautomation_id)).
 
 ## 12.6 Instagram — no form to validate
 

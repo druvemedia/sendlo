@@ -106,14 +106,24 @@ and `GET /instagram/status` (fresh, `staleTime: 0`) and routes to the **first** 
 ## 6.8 Connect Instagram / Instagram OAuth Callback
 
 - `ConnectInstagramScreen`: a single "Connect your Instagram account" button calling
-  `POST /oauth/connect`, then performing a full redirect (web) or opening a system browser (mobile) to
-  the returned `authorization_url`.
-- `InstagramCallbackScreen`: the page/deep-link Meta redirects back to. Inspects the five-way branch
-  from [Chapter 5](05-api-integration-guide.md#get-oauthcallback) (success / denied / missing params /
-  invalid state / **account isn't a Business/Creator account** — updated copy, no more "Facebook Page"
-  wording) — **all HTTP 200**, branch on body content. On success, invalidates
-  `qk.instagramStatus`/`qk.instagramAccounts` and returns to the capability-check gate (which will now
-  proceed past step 4/5).
+  `POST /oauth/connect` (passing `platform: "web" | "ios" | "android"` on mobile — see
+  [Chapter 15 §15.3](15-mobile-integration.md#153-instagram-oauth-expo)), then performing a full
+  redirect (web) or opening a system browser (mobile) to the returned `authorization_url`.
+- `InstagramCallbackScreen`: the page/deep-link Meta redirects back to — **correction: `GET
+  /oauth/callback` itself always issues an HTTP 302 redirect, it never returns JSON your app reads
+  directly.** Your own callback page (`/instagram/callback` on web, the `sendlo://instagram/callback`
+  deep link on mobile) is what the backend redirects *to*, carrying a bare `?instagram=connected` or
+  `?instagram=failed&reason=...` query string — see
+  [Chapter 5](05-api-integration-guide.md#get-oauthcallback) for the full up-to-date `reason` table
+  (eight outcomes total: success, denied, oauth_error, invalid_state, account_type_not_supported,
+  token_exchange_failed, instagram_already_connected, **account_limit_reached** — the last two are new
+  since an earlier revision of this section, which also incorrectly described this endpoint as
+  returning JSON with a five-way branch). Read `instagram`/`reason` off your own page's URL, not off any
+  response body. On success, invalidate `qk.instagramStatus`/`qk.instagramAccounts` and return to the
+  capability-check gate (which will now proceed past step 4/5).
+- **`reason=account_limit_reached`**: the caller is already at their plan's `accounts` limit — show an
+  upgrade prompt (see [Chapter 10](10-error-handling.md#403-usage-limit-exceeded--the-one-exception-to-101s-check-errorcode-first-rule)),
+  not a generic "connection failed" message.
 - **Note**: the consent screen itself is now Instagram's own login page — there is no Facebook Page
   picker step in this flow anymore. Remove any onboarding copy/screenshots that reference selecting a
   Facebook Page.
@@ -124,17 +134,25 @@ and `GET /instagram/status` (fresh, `staleTime: 0`) and routes to the **first** 
 ## 6.9 Dashboard
 
 - **Calls**: `GET /me` (cached), `GET /instagram/status` (cached), `GET /automation` (list, for a
-  summary count/preview).
+  summary count/preview), `GET /usage` (new — see below).
 - **State**: purely React Query — no dedicated Dashboard store.
 - **Navigation**: entry points to Automation List, Profile, Settings, **Billing** (§6.17) and
   **Analytics** (§6.20) — both real, implemented sections; neither is a placeholder.
 - **Empty state**: if `GET /automation` returns `[]`, show a "create your first automation" prompt
   instead of an empty list.
-- **Do not gate any Dashboard content on subscription status** — there is no plan/entitlement check
-  anywhere in automation-service today (see
-  [Chapter 1 §1.6](01-project-overview.md#16-service-responsibilities-frontend-relevant-summary)). A
-  "Pro plan" badge sourced from `GET /subscription` is fine to *show*; it must not *hide or disable*
-  anything else on this screen, since the backend doesn't either.
+- **Usage/plan-limit surface — correction, this now exists**: an earlier revision of this handbook said
+  "no plan/entitlement check anywhere in automation-service" — that's no longer accurate. Plan-based
+  resource/usage limits are real and enforced (see [Chapter 5's USAGE-SERVICE section](05-api-integration-guide.md#usage-service)
+  and the [integration reference](../frontend-integration/10-usage-service.md)). This does **not** mean
+  a feature is gated behind a paid plan — Free tier can still create automations/connect an account/
+  send messages, just at lower caps than a paid plan. Fetch `GET /usage` here and show a compact
+  warning (not a blocking banner) when any of the three silently-enforced metrics (`monthly_dm`,
+  `monthly_comments`, `automation_runs` — see [Chapter 10](05-api-integration-guide.md#usage-service))
+  is above ~90% used, since those three never produce a live error anywhere else in the app — this
+  dashboard check is the only place a creator finds out before automations silently stop firing.
+- **Subscription status may still be shown, never used to hide/disable anything beyond the real
+  plan-limit enforcement above.** A "Pro plan" badge sourced from `GET /subscription` is fine to
+  *display*; don't invent an additional client-side feature gate the backend doesn't itself enforce.
 
 ## 6.10 Automation List
 
@@ -159,6 +177,10 @@ and `GET /instagram/status` (fresh, `staleTime: 0`) and routes to the **first** 
 - **On success**: navigate to the new automation's detail screen (or back to the list); toast
   `"Automation created"`.
 - **On 409 (duplicate keyword)**: inline error on the keyword field, not a toast.
+- **On 403 plan-limit reached** (new — see [Chapter 10](10-error-handling.md#403-usage-limit-exceeded--the-one-exception-to-101s-check-errorcode-first-rule)):
+  detect via `errors[0].message === "limit_exceeded"`, **not** `error.code` (this error has none) — show
+  the upgrade-prompt pattern from that chapter instead of a generic error toast, and don't confuse it
+  with the capability-gate `403` this same screen can also receive.
 
 ## 6.12 Automation Detail / Edit
 

@@ -83,6 +83,14 @@ async def _safe_regex_search(pattern: re.Pattern, text: str) -> bool:
 
 
 async def _matches(automation: Automation, comment_text: str) -> bool:
+    # Matches every valid comment unconditionally - deliberately checked
+    # first and returns before any text is inspected at all (no
+    # normalize_keyword, no casefolding, no regex, no tokenization). This is
+    # the entire contract of ANY_COMMENT: existence of a comment event is
+    # sufficient, the text itself is never compared against `keyword`.
+    if automation.match_type == MatchType.ANY_COMMENT:
+        return True
+
     if automation.match_type == MatchType.REGEX:
         try:
             pattern = re.compile(automation.keyword, re.IGNORECASE)

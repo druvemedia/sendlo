@@ -61,9 +61,16 @@ Redis + RabbitMQ) unless noted.
 
 ## 20.5 Automation CRUD
 
-- Create with each of the 5 `match_type` values; for `REGEX`, test one valid pattern and one
+- Create with each of the 6 `match_type` values; for `REGEX`, test one valid pattern and one
   intentionally invalid one (e.g. unbalanced parentheses) → confirm the invalid one returns `422` with
   the Python regex-compiler error text in `errors[]`.
+- Create with `match_type: "ANY_COMMENT"` and no `keyword` at all → confirm `201` and `keyword: "Any
+  comment"` in the response. Create a second one with an explicit custom `keyword` → confirm it's stored
+  verbatim. Test that plain text, an emoji-only comment, and a punctuation-only comment against
+  `POST /automation/test` all report `matched: true` for an `ANY_COMMENT` automation.
+- Create an `ANY_COMMENT` automation and a keyword automation on the same account with the keyword
+  automation at a higher `priority` → confirm a matching comment triggers the keyword automation, not
+  the catch-all. Flip the priorities → confirm the catch-all wins instead.
 - Create two automations on the same account with colliding keywords after normalization (e.g.
   `"Link"` then `"  link  "`) → confirm the second is rejected `409`.
 - Delete the first, then retry creating the second with the same keyword → confirm it now succeeds (soft

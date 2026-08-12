@@ -27,6 +27,11 @@ Every error, from every service, is one of exactly three shapes (see
 **Rule**: check `error.code` (shape A) first; if absent, fall back to per-field `errors[].field`/
 `message` (shape B); if `errors` is empty, show the generic fallback (shape C).
 
+> **One documented exception**: a plan-usage-limit `403` (see [§10.2 below](#403-usage-limit-exceeded--the-one-exception-to-101s-check-errorcode-first-rule))
+> has a non-empty `errors[]` with no `code` field at all — it doesn't cleanly match shape A or B. Check
+> for it explicitly (`errors[0].message === "limit_exceeded"`) before falling through to the generic
+> shape-B/C handling.
+
 ## 10.2 Status-by-status catalog and required frontend behavior
 
 ### 401 Unauthorized
@@ -72,6 +77,58 @@ function handleCapabilityError(error: ApiError, navigate: NavigateFn) {
 │  account before creating automations.    │
 │                                           │
 │         [ Connect Instagram ]            │
+└─────────────────────────────────────────┘
+```
+
+### 403 Usage Limit Exceeded — the one exception to §10.1's "check `error.code` first" rule
+
+> **New.** A plan-usage/resource limit (see [`docs/frontend-integration/10-usage-service.md`](../frontend-integration/10-usage-service.md))
+> raises `UsageLimitExceededException` — `403`, but with a body shape that **breaks the "three error
+> shapes" rule at the top of this chapter**: it always supplies its own non-empty `errors` array, so the
+> shared exception handler's usual `errors[0].code` fallback never fires. There is no `code` field
+> anywhere in this error's JSON body, even though `USAGE_LIMIT_EXCEEDED` exists as an internal class
+> attribute server-side — it is never actually serialized into the response.
+
+**Actual response body**:
+```json
+{ "success": false, "message": "Plan limit reached for automations (3/3)", "data": null,
+  "errors": [{ "field": "automations", "message": "limit_exceeded", "limit": 3, "current": 3 }],
+  "metadata": null }
+```
+
+**Detect it like this — not by checking `error.code`**:
+```ts
+function isUsageLimitError(error: ApiError): boolean {
+  return error.status === 403 && error.errors?.[0]?.message === "limit_exceeded";
+}
+```
+`errors[0].field` names the metric that was hit; `errors[0].limit`/`errors[0].current` give you the
+exact numbers for an upgrade prompt without a second round trip. Never confuse this with the
+capability-gate `403` above — check `isUsageLimitError` **before** falling through to the capability
+`code` switch, since both are `403`s but need entirely different UI (an upgrade prompt vs. an onboarding
+redirect).
+
+| Source | Metric | Frontend behavior |
+|---|---|---|
+| `POST /automation` | `automations` | Inline error or a modal: "You've reached your plan's automation limit — upgrade to create more" |
+| `POST /message-templates` | `message_templates` | Same pattern |
+| `POST /automation/{id}/workflow` (publish) | `workflow_steps` or `active_workflows` | Same pattern, in the workflow builder |
+| `GET /oauth/callback` redirect | `accounts` | **Not this JSON shape at all** — surfaced as `?instagram=failed&reason=account_limit_reached` instead; branch on `reason`, not on a response body |
+
+**Never live-catchable**: `monthly_dm`, `monthly_comments`, `automation_runs` are enforced inside async
+background workers, not on any request your app makes — you will never see this error for these three
+metrics. Poll `GET /usage` proactively and warn before `remaining` hits zero instead; see
+[the integration reference](../frontend-integration/10-usage-service.md#where-a-limit-is-enforced-but-you-will-never-see-any-live-error-at-all).
+
+**UI example** (upgrade prompt, not a generic error toast):
+```
+┌─────────────────────────────────────────┐
+│      🚀  Automation limit reached        │
+│                                           │
+│  You're using 3 of 3 automations on      │
+│  your current plan.                      │
+│                                           │
+│         [ Upgrade your plan ]            │
 └─────────────────────────────────────────┘
 ```
 

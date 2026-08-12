@@ -80,6 +80,7 @@ def test_builder_options_returns_expected_shape(client):
     assert response.status_code == 200
     data = response.json()["data"]
     assert set(data["step_types"]) == {"SEND_DM", "PUBLIC_REPLY", "HIDE_COMMENT", "WAIT_FOR_MESSAGE", "FOLLOW_GATE"}
+    assert set(data["match_types"]) == {"EXACT", "CONTAINS", "STARTS_WITH", "ENDS_WITH", "REGEX", "ANY_COMMENT"}
     assert set(data["button_types"]) == {"web_url", "postback"}
     assert set(data["interaction_types"]) == {"MESSAGE", "POSTBACK"}
     assert "username" in data["supported_variables"]

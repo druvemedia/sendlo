@@ -640,6 +640,7 @@ identifier:
 | Account isn't a Business/Creator account | `?instagram=failed&reason=account_type_not_supported` |
 | Token exchange / Graph API failure after Meta redirected | `?instagram=failed&reason=token_exchange_failed` |
 | **New**: Instagram account already actively connected to a different Sendlo user | `?instagram=failed&reason=instagram_already_connected` |
+| **New**: caller is already at their plan's `accounts` limit | `?instagram=failed&reason=account_limit_reached` |
 
 > This replaces the previous "none of your Facebook Pages have a linked Instagram Business account"
 > case — same `reason=account_type_not_supported`, different underlying check (a **direct** check on
@@ -652,6 +653,12 @@ identifier:
 > further detail (the backend never reveals which account/workspace holds it). Once the original owner
 > disconnects it (`POST /accounts/{id}/disconnect`), anyone can connect it — this is unchanged and
 > already worked before this update.
+
+> **New — plan limit**: connecting past the caller's plan `accounts` limit is rejected with
+> `reason=account_limit_reached` — show an upgrade prompt (e.g. "You've reached your plan's connected
+> account limit — upgrade to connect more"), not a generic error. See
+> [the integration reference's Usage & Plan Limits chapter](../frontend-integration/10-usage-service.md)
+> for the equivalent JSON error shape everywhere else this same limit type is enforced.
 
 **Your app owns the actual redirect page** (`/instagram/callback` on web, the `sendlo://` deep link on
 mobile) — it reads `instagram`/`reason` off its own URL, then calls `GET /instagram/status` (already
@@ -883,8 +890,10 @@ function useInstagramStatus() {
 ```ts
 interface AutomationCreateInput {
   instagram_account_id: string;               // UUID — from GET /accounts, must be the user's own
-  keyword: string;                             // 1-100 chars
-  match_type?: "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX"; // default CONTAINS
+  keyword?: string;                            // 1-100 chars. Required for every match_type EXCEPT "ANY_COMMENT",
+                                                // where it's optional and defaults to the label "Any comment" if
+                                                // omitted — see Chapter 9's ANY_COMMENT note.
+  match_type?: "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX" | "ANY_COMMENT"; // default CONTAINS
   message_template: string;                    // 1-4000 chars, supports {{username}} {{comment}} {{keyword}} {{link}}
   link?: string | null;                        // ≤2048 chars
   instagram_media_id?: string | null;           // NEW — CreatorMedia.platform_media_id; presence scopes this rule to one post (media_scope becomes SPECIFIC_MEDIA server-side) — see WORKFLOW_ENGINE_INTEGRATION.md §3
@@ -906,7 +915,10 @@ per-`instagram_media_id`, so the same keyword can be reused across different spe
 
 **Frontend validation**: keyword 1–100 chars; message template 1–4000 chars; if `match_type ===
 "REGEX"`, attempt a client-side `new RegExp(pattern)` compile check before submit to catch obviously
-broken patterns early (the backend is the authority, but this saves a round trip).
+broken patterns early (the backend is the authority, but this saves a round trip). If
+`match_type === "ANY_COMMENT"`, hide/disable the keyword input entirely (it's optional and doesn't
+affect matching) and warn about priority ordering if the account has other enabled automations — see
+Chapter 9's `ANY_COMMENT` note for the exact contract and copy.
 
 **Cache strategy**: invalidate `qk.automations` on success.
 
@@ -994,6 +1006,11 @@ interface AutomationUpdateInput {
 refetch `GET /automation/{id}`, show a "this was changed elsewhere, please review" banner, and let the
 user re-apply their edit against fresh data.
 
+> **Switching `match_type` away from `"ANY_COMMENT"`**: always send a real `keyword` in the same PATCH
+> request. If omitted, the automation's current stored value (possibly the auto-generated `"Any comment"`
+> label) is reused as the new keyword — require a real keyword input in the UI before submitting this
+> particular mode change.
+
 **Frontend rule**: never send a field you didn't intend to change — an unrelated field accidentally
 included as `null` (e.g. `link: null` when the user never touched the link field) will silently clear
 it. Build your form diffing to only include actually-edited fields in the PATCH body.
@@ -1060,7 +1077,10 @@ invalidate `qk.automations` and navigate back to the list.
 
 **Success (201)**: `MessageTemplate` (see [Chapter 9](09-typescript-models.md)). **Errors**: `422` —
 empty/oversized name or content, or an unknown `{{variable}}` token in `content` (one `errors[]` entry
-per bad token, e.g. `{"field": "content", "message": "unknown_variable:foo"}`).
+per bad token, e.g. `{"field": "content", "message": "unknown_variable:foo"}`); `403` if the caller is
+already at their plan's `message_templates` limit — see the
+[USAGE-SERVICE section](#usage-service) below for the exact error body shape (it does not carry the
+`errors[0].code` field you'd normally check first).
 
 **Frontend validation**: mirror the five allowed tokens client-side —
 `{{username}}`, `{{comment}}`, `{{keyword}}`, `{{link}}`, `{{creator_name}}` — and flag any other
@@ -1724,18 +1744,89 @@ for the full reasoning.
 
 ---
 
-## Health checks (all six services)
+## USAGE-SERVICE
+
+> **New section.** A full `usage-service` now exists, plus plan-limit enforcement wired into
+> instagram-service and automation-service. Full detail, every enforcement call site, and the exact
+> non-standard error shape are documented in
+> [`docs/frontend-integration/10-usage-service.md`](../frontend-integration/10-usage-service.md); this
+> section is the same content at handbook depth. **Read that chapter's error-shape section before
+> writing any `error.code === "USAGE_LIMIT_EXCEEDED"` check — that field does not actually exist in the
+> response.**
+
+Base path `/api/v1/usage` (no direct host port in local dev — reach it through the Nginx gateway even
+when developing locally, unlike every other service). Every route requires
+`Authorization: Bearer <access_token>`, scoped to the caller's own data.
+
+**Only 4 of the platform's 9 plan-limit metrics are ever queryable through any API** —
+`monthly_messages`, `monthly_dm`, `monthly_comments`, `automation_runs` (all billing-period flow
+metrics, reset every UTC calendar month). The other 5 (`accounts`, `automations`, `workflow_steps`,
+`message_templates`, `active_workflows` — point-in-time resource counts, never reset) have **no summary
+endpoint anywhere**; derive "X of Y used" for those from a list endpoint's array length (`GET /accounts`,
+`GET /automation`, `GET /message-templates`) plus `GET /plans/current`'s `limits` object.
+
+### `GET /usage`
+
+| | |
+|---|---|
+| **Purpose** | All four queryable usage metrics for the caller's current billing period, in one call |
+| **Auth** | Required |
+
+**Success (200)**: array of exactly 4 `UsageMetricSummary` objects (see [Chapter 9](09-typescript-models.md)),
+always present even for a brand-new user (`used: 0`, never a 404). `limit`/`remaining` are `-1` for an
+unlimited plan — render as "Unlimited," never as a literal `-1`.
+
+### `GET /usage/{metric}`
+
+| | |
+|---|---|
+| **Purpose** | One metric's state |
+| **Auth** | Required |
+| **Params (path)** | `metric` — one of `monthly_messages`, `monthly_dm`, `monthly_comments`, `automation_runs` |
+
+**Success (200)**: one `UsageMetricSummary` (not an array). **Errors**: `404` for any other metric name
+— **including a real resource-metric name like `"automations"`**; it's not queryable via this route at
+all, under any path.
+
+### The 403 you'll get elsewhere — not from this router at all
+
+`GET`/`GET /{metric}` above never themselves return a plan-limit `403` — that error comes from the
+*other* services' write endpoints when a creator tries to create/send past their limit: `POST
+/automation` (`automations`), `POST /message-templates` (`message_templates`), `POST
+/automation/{id}/workflow` (`workflow_steps`/`active_workflows` — see
+[`WORKFLOW_ENGINE_INTEGRATION.md`](../WORKFLOW_ENGINE_INTEGRATION.md)), and `GET /oauth/callback`'s
+redirect (`accounts`, surfaced as `reason=account_limit_reached`, not JSON — see the
+`POST /oauth/connect` section above). Three metrics (`monthly_dm`, `monthly_comments`,
+`automation_runs`) are enforced **inside async background workers**, never on a live request your app
+makes — see the full breakdown in
+[the integration reference](../frontend-integration/10-usage-service.md#where-a-limit-is-enforced-but-you-will-never-see-any-live-error-at-all).
+For those three specifically, `GET /usage` is the *only* way a creator finds out they're close to or at
+their limit — poll it on the dashboard and warn well before `remaining` hits zero.
+
+**The error body itself, when you do get one**:
+```json
+{ "success": false, "message": "Plan limit reached for automations (3/3)", "data": null,
+  "errors": [{ "field": "automations", "message": "limit_exceeded", "limit": 3, "current": 3 }],
+  "metadata": null }
+```
+Detect it with `response.status === 403 && errors[0]?.message === "limit_exceeded"` — **not** by looking
+for a `code` field, which this error type never populates (the one exception to
+[Chapter 10](10-error-handling.md)'s general "check `error.code` first" rule).
+
+---
+
+## Health checks (all seven services)
 
 `GET /health` (unversioned, no `/api/v1` prefix, no auth) exists on every service including
-`payment-service` and `analytics-service`. Not typically called by application UI — useful only for an
-internal status page. Returns `200` even when `data.status` is `"degraded"` — branch on `data.status`,
-not the HTTP status code, if you ever build this. Behind Nginx, each service's health check is also
-reachable at a dedicated short path (`/auth/health`, `/instagram/health`, `/automation/health`,
-`/webhook/health`, `/payment/health`, `/analytics/health`) — see
+`payment-service`, `analytics-service`, and `usage-service`. Not typically called by application UI —
+useful only for an internal status page. Returns `200` even when `data.status` is `"degraded"` — branch
+on `data.status`, not the HTTP status code, if you ever build this. Behind Nginx, each service's health
+check is also reachable at a dedicated short path (`/auth/health`, `/instagram/health`,
+`/automation/health`, `/webhook/health`, `/payment/health`, `/analytics/health`, `/usage/health`) — see
 [Chapter 1 §1.2](01-project-overview.md#12-system-architecture) for the full routing table, and
-`/nginx-health` for the gateway's own liveness check (touches no backend at all). `/analytics/health` is
-generic liveness only — it is **not** a platform-analytics route and requires no auth, same convention
-as every other service's health check.
+`/nginx-health` for the gateway's own liveness check (touches no backend at all). `/analytics/health`
+and `/usage/health` are generic liveness only — neither is the platform-analytics/internal-usage route,
+and neither requires auth, same convention as every other service's health check.
 
 `payment-service` additionally has `GET /api/v1/billing/health` — a deeper operational check (worker
 liveness, webhook backlog, Razorpay reachability). It's unauthenticated by design, same as `/health`,

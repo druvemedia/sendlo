@@ -103,6 +103,37 @@ def test_create_rejects_invalid_regex(client):
     assert response.status_code == 422
 
 
+def test_create_any_comment_without_keyword_returns_201(client):
+    payload = _create_payload(match_type="ANY_COMMENT")
+    del payload["keyword"]  # omitted entirely, not just empty
+
+    response = client.post("/api/v1/automation", json=payload, headers=_auth_header())
+
+    assert response.status_code == 201
+    assert response.json()["data"]["keyword"] == "Any comment"
+    assert response.json()["data"]["match_type"] == "ANY_COMMENT"
+
+
+def test_create_any_comment_with_custom_keyword_returns_201(client):
+    response = client.post(
+        "/api/v1/automation",
+        json=_create_payload(match_type="ANY_COMMENT", keyword="Catch all comments"),
+        headers=_auth_header(),
+    )
+
+    assert response.status_code == 201
+    assert response.json()["data"]["keyword"] == "Catch all comments"
+
+
+def test_create_contains_still_rejects_empty_keyword(client):
+    """Regression: the ANY_COMMENT relaxation must not loosen the required-
+    keyword rule for any other match type."""
+    response = client.post(
+        "/api/v1/automation", json=_create_payload(match_type="CONTAINS", keyword=""), headers=_auth_header()
+    )
+    assert response.status_code == 422
+
+
 def test_list_only_returns_own_automations(client):
     user_a_headers = _auth_header()
     user_b_headers = _auth_header()

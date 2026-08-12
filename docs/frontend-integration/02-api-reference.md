@@ -491,6 +491,7 @@ Redirect query params — a bare status flag, never OAuth material:
 "?instagram=failed&reason=account_type_not_supported"   // not a Business/Creator account
 "?instagram=failed&reason=token_exchange_failed"        // Meta token exchange / Graph API call failed
 "?instagram=failed&reason=instagram_already_connected"  // this Instagram account is actively connected to a different Sendlo user
+"?instagram=failed&reason=account_limit_reached"        // caller is already at their plan's `accounts` limit — see Chapter 10
 ```
 
 **Ownership rule (new)**: one Instagram account can be actively connected to only one Sendlo user at a
@@ -644,8 +645,10 @@ Auth + capability required. Status `201`.
 // Request
 {
   instagram_account_id: string;      // UUID — must be one of the caller's connected accounts (not validated for ownership server-side beyond being a UUID — see note below)
-  keyword: string;                   // 1–100 chars
-  match_type?: "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX"; // default "CONTAINS"
+  keyword?: string;                  // 1–100 chars. Required for every match_type EXCEPT "ANY_COMMENT", where it's
+                                      // optional and defaults server-side to the display label "Any comment" if omitted
+                                      // (see Data Models § ANY_COMMENT) — it never affects matching for that mode.
+  match_type?: "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX" | "ANY_COMMENT"; // default "CONTAINS"
   message_template: string;          // 1–4000 chars, supports {{username}} {{comment}} {{keyword}} {{link}}
   link?: string | null;              // ≤2048 chars
   priority?: number;                 // default 0, higher runs first among matches on the same account
@@ -665,7 +668,10 @@ Auth + capability required. Status `201`.
 **Failure**: `422` (empty/too-long keyword, invalid REGEX pattern — `InvalidRegex`, message includes
 the Python `re` compile error text), `409 Conflict` (an **active** automation on this
 `instagram_account_id` already has this exact normalized keyword — see
-[Data Models § Automation](03-data-models-and-types.md#automation) for what "normalized" means).
+[Data Models § Automation](03-data-models-and-types.md#automation) for what "normalized" means), `403`
+if the caller is already at their plan's `automations` limit — see
+[Chapter 10 § Usage & Plan Limits](10-usage-service.md#when-a-limit-is-hit--the-exact-error-shape-read-this-before-building-an-upgrade-prompt)
+for the exact (non-standard) error body shape.
 
 #### `GET /automation`
 Auth + capability required. No params — **returns every one of the caller's automations, unpaginated,
@@ -684,8 +690,11 @@ the link, while omitting `link` entirely **leaves it untouched**; same for `max_
 ```ts
 // Request — all optional
 {
-  keyword?: string;              // 1–100 chars
-  match_type?: "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX";
+  keyword?: string;              // 1–100 chars. If omitted while switching match_type AWAY from
+                                  // "ANY_COMMENT", the automation's existing stored keyword (which may be
+                                  // the auto-generated "Any comment" label) is reused as-is — always send
+                                  // a real keyword explicitly in that request instead (see Data Models § ANY_COMMENT).
+  match_type?: "EXACT" | "CONTAINS" | "STARTS_WITH" | "ENDS_WITH" | "REGEX" | "ANY_COMMENT";
   message_template?: string;     // 1–4000 chars
   link?: string | null;
   priority?: number;

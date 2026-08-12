@@ -15,7 +15,14 @@ from app.models.enums import MatchType
 
 class AutomationCreateRequest(BaseModel):
     instagram_account_id: UUID
-    keyword: str = Field(min_length=1, max_length=100)
+    # Required for every match_type except ANY_COMMENT, which defaults to a
+    # display label ("Any comment") when omitted — see
+    # AutomationService._validate_and_normalize_keyword. Every other
+    # match_type still requires a non-empty keyword; that's enforced in the
+    # service layer (empty string still validated), not by a stricter
+    # Pydantic constraint here, since the requirement is conditional on
+    # match_type.
+    keyword: str | None = Field(default=None, min_length=1, max_length=100)
     match_type: MatchType = MatchType.CONTAINS
     message_template: str = Field(min_length=1, max_length=4000)
     link: str | None = Field(default=None, max_length=2048)

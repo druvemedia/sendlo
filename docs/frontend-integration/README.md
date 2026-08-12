@@ -43,11 +43,15 @@ file is one page/section.
 10. [Analytics Service](09-analytics-service.md) — creator analytics (`/api/v1/analytics/*`), internal
     admin-only platform analytics (`/api/v1/platform-analytics/*`), and client-side product event
     tracking (`POST /api/v1/analytics/events`). Real and implemented; hourly-aggregated, not realtime.
+11. [Usage & Plan Limits](10-usage-service.md) — `GET /api/v1/usage`, the 403 error shape a plan-limit
+    rejection actually returns (it does **not** follow the usual `errors[0].code` pattern), and exactly
+    which endpoints across auth/instagram/automation-service can reject a request for being over-plan.
+    Real and implemented.
 
 ## Reading order
 
 - **New to the project?** Read 1 → 2 → 3 in order.
-- **Building the API client layer?** Jump to 3, 4, 9 (payment), and 10 (analytics).
+- **Building the API client layer?** Jump to 3, 4, 9 (payment), 10 (analytics), and 11 (usage limits).
 - **Building state management/hooks?** Jump to 5.
 - **Debugging an error in QA?** Jump to 6.
 - **Wiring up diagrams for a design review?** Jump to 7.
@@ -57,3 +61,7 @@ file is one page/section.
   for screen-by-screen UX detail.
 - **Building the analytics dashboard, or wiring up client-side event tracking?** Jump to 10 — read
   [Data freshness](09-analytics-service.md#data-freshness) before building a single chart.
+- **Building an "X of Y used" indicator, an upgrade prompt, or handling a 403 on automation/template/
+  workflow/account creation?** Jump to 11 — read
+  [the exact error shape](10-usage-service.md#when-a-limit-is-hit--the-exact-error-shape-read-this-before-building-an-upgrade-prompt)
+  before writing any `error.code === "USAGE_LIMIT_EXCEEDED"` check, since that field doesn't actually exist.
