@@ -25,6 +25,29 @@ class PaymentRepository:
         stmt = select(Payment).where(Payment.provider_payment_id == provider_payment_id)
         return await self._session.scalar(stmt)
 
+    async def get_latest_captured_for_subscription(self, subscription_id: uuid.UUID) -> Payment | None:
+        """Admin Cancel + Refund: what an admin-initiated refund actually
+        refunds - the most recent successfully-captured payment tied to
+        this subscription. `None` if the subscription was never actually
+        paid for (e.g. still PENDING, or a Free-tier-adjacent edge case) -
+        callers treat that as "nothing to refund," not an error.
+
+        Ordered by `captured_at`, not `created_at`: `captured_at` is the
+        real-world moment the payment actually completed (what "most
+        recent" should mean here); `created_at` would reflect this exact
+        row's own creation instant, and - inside a single Postgres
+        transaction - `now()` is transaction-scoped, so two payments
+        inserted in the same transaction can share an identical
+        `created_at` with no defined tie-break order.
+        """
+        stmt = (
+            select(Payment)
+            .where(Payment.subscription_id == subscription_id, Payment.status == PaymentStatus.CAPTURED)
+            .order_by(Payment.captured_at.desc())
+            .limit(1)
+        )
+        return await self._session.scalar(stmt)
+
     async def list_for_user(self, user_id: uuid.UUID) -> list[Payment]:
         stmt = (
             select(Payment)

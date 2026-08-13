@@ -8,6 +8,7 @@ import uuid
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_settings
 from app.main import app
@@ -19,6 +20,18 @@ from tests._helpers import auth_header, create_real_admin
 def client():
     with TestClient(app) as test_client:
         yield test_client
+
+
+async def _admin_audit_entries_for(admin_user_id: uuid.UUID) -> list:
+    """Own throwaway engine, not the app's shared `database` singleton -
+    same reasoning as `test_plans_api.py`'s own helper of this name."""
+    settings = get_settings()
+    engine = create_async_engine(settings.database_url)
+    session_factory = async_sessionmaker(bind=engine, expire_on_commit=False)
+    async with session_factory() as session:
+        entries, _ = await AuditLogRepository(session).list_page(offset=0, limit=50)
+    await engine.dispose()
+    return [e for e in entries if e.admin_user_id == admin_user_id]
 
 
 def _enterprise_plan_id(client, token) -> str:
@@ -77,6 +90,44 @@ async def test_admin_assign_plan_creates_a_real_subscription_and_is_audited(clie
     assert matches, "admin_assign_plan mutation was not recorded in admin-service's own audit log"
     assert matches[0].admin_user_id == admin_user.id
     assert matches[0].payload["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_admin_cancel_subscription_requires_subscriptions_write_permission(client):
+    _, admin_token = await create_real_admin(roles=["ADMIN"])
+    _, support_token = await create_real_admin(roles=["SUPPORT"])  # subscriptions.read only
+    subscription_id, _user_id = _assign_new_subscription(client, admin_token)
+
+    response = client.post(
+        f"/api/v1/admin/subscriptions/{subscription_id}/cancel",
+        headers=auth_header(support_token),
+        json={"refund": False},
+    )
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_admin_cancel_subscription_cancels_and_is_audited(client):
+    """The admin-assigned subscription used here is MANUAL renewal mode
+    (no provider_subscription_id) - real proof the cancel path doesn't
+    require a live Razorpay mock for this shape of subscription."""
+    admin_user, token = await create_real_admin(roles=["ADMIN"])
+    subscription_id, _user_id = _assign_new_subscription(client, token)
+
+    response = client.post(
+        f"/api/v1/admin/subscriptions/{subscription_id}/cancel",
+        headers=auth_header(token),
+        json={"refund": False, "reason": "test cancellation"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["status"] == "CANCELLED"
+
+    entries = await _admin_audit_entries_for(admin_user.id)
+    matches = [e for e in entries if e.action == "subscription.admin_cancelled" and e.target_id == subscription_id]
+    assert matches, "admin_cancel_subscription mutation was not recorded in admin-service's own audit log"
+    assert matches[0].payload["success"] is True
+    assert matches[0].payload["requested"] == {"refund": False, "reason": "test cancellation"}
 
 
 @pytest.mark.asyncio

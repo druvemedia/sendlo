@@ -48,6 +48,7 @@ def get_subscription_service(db: AsyncSession = Depends(get_db)) -> Subscription
         event_publisher=event_publisher,
         settings=settings,
         entitlement_override_repo=EntitlementOverrideRepository(db),
+        payment_repo=PaymentRepository(db),
     )
 
 

@@ -24,6 +24,7 @@ from app.models.plan import Plan
 from app.models.subscription import Subscription
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.entitlement_override_repository import EntitlementOverrideRepository
+from app.repositories.payment_repository import PaymentRepository
 from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
 from app.services.effective_limits import compute_effective_features, compute_effective_limits
@@ -69,6 +70,7 @@ class SubscriptionService:
         event_publisher: EventPublisher,
         settings: Settings,
         entitlement_override_repo: EntitlementOverrideRepository | None = None,
+        payment_repo: PaymentRepository | None = None,
     ) -> None:
         self._plans = plan_repo
         self._subscriptions = subscription_repo
@@ -81,6 +83,10 @@ class SubscriptionService:
         # unchanged - `None` here means "no override lookup," same
         # behavior as before this repo existed. See `_entitlement_event`.
         self._entitlement_overrides = entitlement_override_repo
+        # Optional, same reasoning - only `admin_cancel_and_refund` (Admin
+        # Cancel + Refund) needs payment lookups; every existing caller/test
+        # keeps working unchanged without it.
+        self._payments = payment_repo
 
     # ------------------------------------------------------------------
     # Reads
@@ -903,6 +909,94 @@ class SubscriptionService:
         )
         await self._event_publisher.publish(await self._entitlement_event(subscription))
         return subscription
+
+    async def admin_cancel_and_refund(
+        self, *, subscription_id: uuid.UUID, admin_user_id: str, refund: bool, reason: str | None = None
+    ) -> Subscription:
+        """Admin Cancel + Refund: the deferred admin-panel capability
+        `internal_subscription.py`'s own docstring flagged as MVP-deferred.
+        Admin-scoped (no creator-ownership check, same as `admin_assign_plan`
+        above) and always cancels IMMEDIATELY - there is no
+        `cancel_at_period_end` option here, unlike the creator-facing
+        `cancel_subscription`.
+
+        Only calls Razorpay's cancel-subscription API when this row actually
+        has one (`provider_subscription_id is not None`, i.e. AUTO renewal
+        mode) - an admin-assigned Enterprise subscription is MANUAL with no
+        Razorpay subscription object, same "Sendlo is the sole authority for
+        MANUAL rows, no Razorpay call" reasoning `enter_manual_grace`/
+        `mark_manual_abandoned` already apply elsewhere in this file.
+
+        Writes its own single audit entry (mirrors `admin_assign_plan`'s own
+        shape) rather than going through `_apply_cancelled` (which would add
+        a second, redundant `subscription.cancelled` entry) - one admin
+        action, one audit record, with the admin-specific context
+        (`admin_user_id`, `refund`, `reason`) `_apply_cancelled` has no way
+        to carry.
+        """
+        sub = await self._subscriptions.get_by_id(subscription_id)
+        if sub is None:
+            raise SubscriptionNotFound(f"No subscription found for id={subscription_id!r}")
+        if sub.status in _TERMINAL:
+            raise SubscriptionAlreadyTerminal()
+
+        if sub.provider_subscription_id is not None:
+            await self._razorpay.cancel_subscription(
+                provider_subscription_id=sub.provider_subscription_id, cancel_at_cycle_end=False
+            )
+
+        plan = await self._plans.get_by_id(sub.plan_id)
+        cancelled_at = utcnow()
+        previous_status = sub.status.value
+        cancel_at_period_end = sub.cancel_at_period_end
+        sub.status = SubscriptionStatus.CANCELLED
+        sub.cancelled_at = cancelled_at
+        sub.grace_until = None
+
+        refund_initiated = False
+        refunded_payment_id: uuid.UUID | None = None
+        if refund and self._payments is not None:
+            payment = await self._payments.get_latest_captured_for_subscription(sub.id)
+            if payment is not None:
+                await self._razorpay.create_refund(provider_payment_id=payment.provider_payment_id)
+                refund_initiated = True
+                refunded_payment_id = payment.id
+            # No captured payment at all: not an error, nothing to refund -
+            # cancellation still proceeds. The refund's actual completion is
+            # confirmed later by the existing `refund.processed` webhook ->
+            # `PaymentService.record_refunded`, not by this call.
+
+        await self._audit.record(
+            entity_type="subscription",
+            entity_id=sub.id,
+            action="subscription.admin_cancelled",
+            payload={
+                "admin_user_id": admin_user_id,
+                "reason": reason,
+                "refund_requested": refund,
+                "refund_initiated": refund_initiated,
+                "refunded_payment_id": str(refunded_payment_id) if refunded_payment_id else None,
+            },
+        )
+        await self._subscriptions.save(sub)
+
+        await self._event_publisher.publish(
+            SubscriptionCancelledEvent(
+                user_id=str(sub.user_id),
+                subscription_id=str(sub.id),
+                plan_id=str(sub.plan_id),
+                cancelled_at=cancelled_at,
+                cancel_at_period_end=cancel_at_period_end,
+                previous_status=previous_status,
+                plan_name=plan.name,
+                billing_interval=plan.billing_interval.value,
+                amount=plan.amount,
+                currency=plan.currency,
+                renewal_mode=sub.renewal_mode.value,
+            )
+        )
+        await self._event_publisher.publish(await self._entitlement_event(sub))
+        return sub
 
     # ------------------------------------------------------------------
     # Grace period (Payment Service 2.0, Phase 4) — see

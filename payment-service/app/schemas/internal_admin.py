@@ -129,6 +129,13 @@ class AdminAssignPlanRequest(BaseModel):
     plan_id: UUID
 
 
+class AdminCancelSubscriptionRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    refund: bool = False
+    reason: str | None = None
+
+
 class InternalPaymentResponse(BaseModel):
     id: UUID
     user_id: UUID

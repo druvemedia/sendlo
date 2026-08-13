@@ -11,13 +11,15 @@ import httpx
 import pytest
 import respx
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 from app.core.config import Settings
-from app.models.enums import BillingInterval, RenewalMode, SubscriptionStatus
+from app.models.enums import BillingInterval, PaymentStatus, RenewalMode, SubscriptionStatus
+from app.models.payment import Payment
 from app.models.plan import Plan
 from app.models.subscription import Subscription
 from app.repositories.audit_log_repository import AuditLogRepository
+from app.repositories.payment_repository import PaymentRepository
 from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
 from app.services.exceptions import (
@@ -50,7 +52,9 @@ def _settings() -> Settings:
     return Settings(RAZORPAY_KEY_ID="k", RAZORPAY_KEY_SECRET="s", RAZORPAY_BASE_URL=BASE_URL, SUBSCRIPTION_TOTAL_COUNT=1200)
 
 
-def _make_service(db_session, *, publisher: FakeEventPublisher | None = None) -> SubscriptionService:
+def _make_service(
+    db_session, *, publisher: FakeEventPublisher | None = None, with_payments: bool = False
+) -> SubscriptionService:
     settings = _settings()
     return SubscriptionService(
         plan_repo=PlanRepository(db_session),
@@ -59,6 +63,7 @@ def _make_service(db_session, *, publisher: FakeEventPublisher | None = None) ->
         razorpay=RazorpayProvider(settings),
         event_publisher=publisher or FakeEventPublisher(),
         settings=settings,
+        payment_repo=PaymentRepository(db_session) if with_payments else None,
     )
 
 
@@ -316,6 +321,147 @@ async def test_cancel_immediate_calls_razorpay_and_publishes_cancelled(db_sessio
     assert result.status == SubscriptionStatus.CANCELLED
     assert result.cancelled_at is not None
     assert any(isinstance(e, SubscriptionCancelledEvent) for e in publisher.published)
+
+
+# ----------------------------------------------------------------------
+# Admin Cancel + Refund
+# ----------------------------------------------------------------------
+
+
+@respx.mock
+async def test_admin_cancel_without_refund_calls_razorpay_cancel_only(db_session):
+    cancel_route = respx.post(f"{BASE_URL}/subscriptions/sub_admin1/cancel").mock(
+        return_value=httpx.Response(200, json={"status": "cancelled"})
+    )
+    plan = await _make_plan(db_session)
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(
+            user_id=uuid.uuid4(), plan_id=plan.id, provider_subscription_id="sub_admin1",
+            status=SubscriptionStatus.ACTIVE,
+        )
+    )
+    publisher = FakeEventPublisher()
+    service = _make_service(db_session, publisher=publisher, with_payments=True)
+
+    result = await service.admin_cancel_and_refund(
+        subscription_id=subscription.id, admin_user_id="admin-1", refund=False, reason="creator requested"
+    )
+
+    assert result.status == SubscriptionStatus.CANCELLED
+    assert cancel_route.called
+    assert any(isinstance(e, SubscriptionCancelledEvent) for e in publisher.published)
+
+
+@respx.mock
+async def test_admin_cancel_with_refund_calls_razorpay_refund_on_latest_captured_payment(db_session):
+    respx.post(f"{BASE_URL}/subscriptions/sub_admin2/cancel").mock(
+        return_value=httpx.Response(200, json={"status": "cancelled"})
+    )
+    refund_route = respx.post(f"{BASE_URL}/payments/pay_captured2/refund").mock(
+        return_value=httpx.Response(200, json={"id": "rfnd_1", "status": "processed"})
+    )
+    plan = await _make_plan(db_session)
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(
+            user_id=uuid.uuid4(), plan_id=plan.id, provider_subscription_id="sub_admin2",
+            status=SubscriptionStatus.ACTIVE,
+        )
+    )
+    # An older, superseded payment - must NOT be the one refunded. Explicit,
+    # clearly-separated `captured_at` values: both rows are created in the
+    # same transaction, and Postgres's `now()` is transaction-scoped, so
+    # relying on a server-default timestamp here would make the "latest"
+    # ordering non-deterministic between the two.
+    await PaymentRepository(db_session).create(
+        Payment(
+            user_id=subscription.user_id, plan_id=plan.id, subscription_id=subscription.id,
+            provider_payment_id="pay_captured1", amount=plan.amount, status=PaymentStatus.CAPTURED,
+            captured_at=datetime(2024, 1, 1, tzinfo=UTC),
+        )
+    )
+    await PaymentRepository(db_session).create(
+        Payment(
+            user_id=subscription.user_id, plan_id=plan.id, subscription_id=subscription.id,
+            provider_payment_id="pay_captured2", amount=plan.amount, status=PaymentStatus.CAPTURED,
+            captured_at=datetime(2024, 1, 2, tzinfo=UTC),
+        )
+    )
+    service = _make_service(db_session, with_payments=True)
+
+    result = await service.admin_cancel_and_refund(
+        subscription_id=subscription.id, admin_user_id="admin-1", refund=True, reason=None
+    )
+
+    assert result.status == SubscriptionStatus.CANCELLED
+    assert refund_route.called
+    assert json.loads(refund_route.calls.last.request.content) == {}  # no amount => full refund
+
+
+@respx.mock
+async def test_admin_cancel_with_refund_but_no_captured_payment_still_cancels(db_session):
+    """No refund route is mocked at all here on purpose - if `create_refund`
+    were ever called (a bug), respx would raise for the unmocked request and
+    fail this test; the absence of that failure IS the assertion that no
+    refund call happened."""
+    respx.post(f"{BASE_URL}/subscriptions/sub_admin3/cancel").mock(
+        return_value=httpx.Response(200, json={"status": "cancelled"})
+    )
+    plan = await _make_plan(db_session)
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(
+            user_id=uuid.uuid4(), plan_id=plan.id, provider_subscription_id="sub_admin3",
+            status=SubscriptionStatus.ACTIVE,
+        )
+    )
+    service = _make_service(db_session, with_payments=True)
+
+    result = await service.admin_cancel_and_refund(
+        subscription_id=subscription.id, admin_user_id="admin-1", refund=True, reason=None
+    )
+
+    assert result.status == SubscriptionStatus.CANCELLED
+
+
+async def test_admin_cancel_manual_subscription_never_calls_razorpay_cancel(db_session):
+    """MANUAL renewal mode (e.g. admin_assign_plan's Enterprise path) has no
+    provider_subscription_id - Sendlo is the sole authority, same reasoning
+    enter_manual_grace/mark_manual_abandoned already apply."""
+    plan = await _make_plan(db_session)
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(
+            user_id=uuid.uuid4(), plan_id=plan.id, provider_subscription_id=None,
+            status=SubscriptionStatus.ACTIVE, renewal_mode=RenewalMode.MANUAL,
+        )
+    )
+    service = _make_service(db_session, with_payments=True)
+
+    result = await service.admin_cancel_and_refund(
+        subscription_id=subscription.id, admin_user_id="admin-1", refund=False, reason=None
+    )
+
+    assert result.status == SubscriptionStatus.CANCELLED  # no respx mock registered at all - would raise if called
+
+
+async def test_admin_cancel_on_already_terminal_subscription_raises(db_session):
+    plan = await _make_plan(db_session)
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.CANCELLED)
+    )
+    service = _make_service(db_session, with_payments=True)
+
+    with pytest.raises(SubscriptionAlreadyTerminal):
+        await service.admin_cancel_and_refund(
+            subscription_id=subscription.id, admin_user_id="admin-1", refund=False, reason=None
+        )
+
+
+async def test_admin_cancel_unknown_subscription_raises_not_found(db_session):
+    service = _make_service(db_session, with_payments=True)
+
+    with pytest.raises(SubscriptionNotFound):
+        await service.admin_cancel_and_refund(
+            subscription_id=uuid.uuid4(), admin_user_id="admin-1", refund=False, reason=None
+        )
 
 
 async def test_resume_clears_pending_cancellation_with_no_razorpay_call(db_session):

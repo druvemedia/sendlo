@@ -268,14 +268,20 @@ the same fan re-triggers a workflow that would reach another wait while already 
 second execution is silently **skipped** (not failed, not queued) server-side. There is nothing for the
 frontend to configure about this; it's automatic conflict prevention.
 
-### `FOLLOW_GATE` — new, feature-flagged OFF by default, staged rollout
+### `FOLLOW_GATE` — a plan-gated feature, not an environment flag
 
 > **Read this before building any UI for this step type.** `FOLLOW_GATE` ("Follow to Get Link") is real
-> code, not a stub, but it is **disabled by default** (`INSTAGRAM_FOLLOW_GATE=false` on both
-> automation-service and instagram-service) and its real-world reliability is **explicitly unconfirmed**
-> — see the caveat below. Don't add a "Require a follow" step option to the builder UI unless you've
-> confirmed with backend that this flag is on for the environment you're targeting, and that staging
-> validation of the caveat below has actually happened.
+> code, not a stub. As of Payment Service 2.0.2 it is **no longer controlled by a deployment-wide env
+> var** — availability is a per-plan entitlement, exactly like every other capability in `Plan.features`.
+> A creator can only publish a workflow containing a `FOLLOW_GATE` step if their current plan has
+> `features.workflow.follow_gate: true` (`GET /plans/current` — see the `PlanFeatures` interface above);
+> the backend independently enforces this at both publish time (`POST .../workflow`) and at execution
+> time on every single run (so a downgrade blocks the *next* attempt immediately, with no redeploy) —
+> never rely on the frontend alone to hide the option. Show/hide the "Require a follow" step option in
+> the builder UI based on the creator's own `features.workflow.follow_gate` value, the same way you'd
+> gate any other plan-limited capability. Independent of entitlement, its real-world reliability is
+> **explicitly unconfirmed** — see the caveat below — so don't promise creators a guarantee regardless of
+> which plan they're on.
 
 ```ts
 interface FollowGateStepConfig {
@@ -318,7 +324,11 @@ backend, treat this feature as **beta** in any product copy, and do not promise 
 derived** boolean — `true` iff the automation's currently-published workflow has an active `FOLLOW_GATE`
 step. It cannot be set directly via `AutomationCreateRequest`/`AutomationUpdateRequest`; it only changes
 by publishing (or republishing without) a `FOLLOW_GATE` step via `POST .../workflow`. Useful for a list
-badge ("Follow-gated") but not something a create/edit form should expose as a toggle.
+badge ("Follow-gated") but not something a create/edit form should expose as a toggle. This is
+deliberately a *separate* signal from plan entitlement above — `follow_gate_enabled: true` on an
+automation whose creator has since downgraded away from a follow_gate-entitled plan is not a bug and not
+cleaned up automatically; the automation's config is left alone, execution is simply blocked live until
+they're entitled again (upgrade, or an admin re-enabling the feature on their plan).
 
 ## 6. Validation rules enforced at publish time (`POST .../workflow` and `POST /workflow/analyze`)
 

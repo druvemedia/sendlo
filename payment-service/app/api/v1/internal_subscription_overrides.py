@@ -18,6 +18,7 @@ from app.api.deps import get_admin_service_caller, get_db, get_entitlement_overr
 from app.repositories.plan_repository import PlanRepository
 from app.schemas.internal_admin import (
     AdminAssignPlanRequest,
+    AdminCancelSubscriptionRequest,
     EntitlementOverrideRequest,
     EntitlementOverrideResponse,
     InternalSubscriptionResponse,
@@ -91,4 +92,23 @@ async def admin_assign_plan(
     return success_response(
         data=InternalSubscriptionResponse.model_validate(subscription).model_dump(mode="json"),
         message="Plan assigned",
+    )
+
+
+@router.post("/subscriptions/{subscription_id}/admin-cancel")
+async def admin_cancel_subscription(
+    subscription_id: uuid.UUID,
+    payload: AdminCancelSubscriptionRequest,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    subscription_service: SubscriptionService = Depends(get_subscription_service),
+) -> dict:
+    subscription = await subscription_service.admin_cancel_and_refund(
+        subscription_id=subscription_id,
+        admin_user_id=caller.admin_user_id,
+        refund=payload.refund,
+        reason=payload.reason,
+    )
+    return success_response(
+        data=InternalSubscriptionResponse.model_validate(subscription).model_dump(mode="json"),
+        message="Subscription cancelled",
     )

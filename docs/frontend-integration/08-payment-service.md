@@ -415,7 +415,12 @@ interface WatermarkConfig {
 // WORKFLOW_ENGINE_INTEGRATION.md's SEND_DM section.
 interface PlanFeatures {
   instagram?: { enabled: boolean; interactive_buttons: boolean; public_reply: boolean; hide_comment: boolean };
-  workflow?: { builder: boolean; wait_step: boolean; media_specific_automation: boolean };
+  // follow_gate (Follow Gate / Payment Service 2.0.2): whether this plan entitles a creator to publish
+  // a FOLLOW_GATE workflow step at all — admin-set per plan via PATCH /admin/plans/{id}, same as every
+  // other key here. No longer an env-var flag. See WORKFLOW_ENGINE_INTEGRATION.md's FOLLOW_GATE section
+  // for the full creator-facing contract (this is the entitlement half; Automation.follow_gate_enabled
+  // is the separate "did the creator actually add the step" half).
+  workflow?: { builder: boolean; wait_step: boolean; media_specific_automation: boolean; follow_gate: boolean };
   branding?: { watermark: WatermarkConfig };
   support?: { priority: boolean };
 }

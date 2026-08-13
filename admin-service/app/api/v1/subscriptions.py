@@ -1,11 +1,13 @@
 """`/api/v1/admin/subscriptions/*` — proxies to payment-service's
 `/api/v1/internal/subscriptions`. Listing/reading is unrestricted read
-access (`subscriptions.read`); cancelling/refunding a subscription remains
-explicitly deferred past the Admin MVP (Admin Panel Phase 0 audit, Section
-Q), but Usage & Limits Tracking Phase 3 adds two narrowly-scoped mutations
-gated by a new `subscriptions.write` permission: per-subscription
-entitlement overrides and manual Enterprise plan assignment — neither
-touches cancellation/refund/billing state."""
+access (`subscriptions.read`); every mutation (per-subscription entitlement
+overrides, manual Enterprise plan assignment, and — Admin Cancel + Refund —
+admin-initiated cancellation with an optional Razorpay refund) is gated by
+the same `subscriptions.write` permission, same blast-radius reasoning as
+the other two. Cancellation is always immediate (no `cancel_at_period_end`
+option here, unlike the creator-facing endpoint); a requested refund only
+initiates it at Razorpay — actual completion is still confirmed by the
+existing `refund.processed` webhook, unchanged by this."""
 
 import uuid
 
@@ -18,7 +20,11 @@ from app.api.deps import (
 )
 from app.clients.payment_service_client import PaymentServiceClient
 from app.core.config import get_settings
-from app.schemas.entitlement_override import AdminAssignPlanRequest, EntitlementOverrideRequest
+from app.schemas.entitlement_override import (
+    AdminAssignPlanRequest,
+    AdminCancelSubscriptionRequest,
+    EntitlementOverrideRequest,
+)
 from app.services.entitlement_override_admin_service import EntitlementOverrideAdminService
 from sendlo_shared.responses import ResponseMetadata, success_response
 
@@ -84,3 +90,16 @@ async def admin_assign_plan(
 ) -> dict:
     result = await service.admin_assign_plan(admin_id=admin_id, user_id=payload.user_id, plan_id=payload.plan_id)
     return success_response(data=result.get("data"), message="Plan assigned")
+
+
+@router.post("/{subscription_id}/cancel")
+async def admin_cancel_subscription(
+    subscription_id: str,
+    payload: AdminCancelSubscriptionRequest,
+    admin_id=Depends(require_permission("subscriptions.write")),
+    service: EntitlementOverrideAdminService = Depends(get_entitlement_override_admin_service),
+) -> dict:
+    result = await service.admin_cancel_subscription(
+        admin_id=admin_id, subscription_id=subscription_id, refund=payload.refund, reason=payload.reason
+    )
+    return success_response(data=result.get("data"), message="Subscription cancelled")

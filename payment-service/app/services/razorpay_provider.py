@@ -162,6 +162,18 @@ class RazorpayProvider:
         """GET /payments/{id}."""
         return await self._get(f"/payments/{provider_payment_id}")
 
+    async def create_refund(self, *, provider_payment_id: str, amount: int | None = None) -> dict:
+        """POST /payments/{id}/refund. Admin Cancel + Refund: initiates a
+        refund at Razorpay - the refund's actual completion/amount is
+        confirmed asynchronously by the existing `refund.processed` webhook
+        -> `PaymentService.record_refunded`, not by this call's response.
+        Omitting `amount` is a full refund of the original payment, per
+        Razorpay's own API contract - never guessed/computed here."""
+        body: dict = {}
+        if amount is not None:
+            body["amount"] = amount
+        return await self._post(f"/payments/{provider_payment_id}/refund", json_body=body)
+
     # ------------------------------------------------------------------
     # Operational
     # ------------------------------------------------------------------

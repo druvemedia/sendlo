@@ -81,6 +81,17 @@ class PaymentServiceClient:
             json={"user_id": user_id, "plan_id": plan_id},
         )
 
+    async def admin_cancel_subscription(
+        self, *, admin_user_id: str, action_id: str, subscription_id: str, refund: bool, reason: str | None
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "POST",
+            f"/api/v1/internal/subscriptions/{subscription_id}/admin-cancel",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            json={"refund": refund, "reason": reason},
+        )
+
     async def list_payments(
         self, *, admin_user_id: str, action_id: str, page: int, page_size: int, status: str | None = None
     ) -> dict[str, Any]:

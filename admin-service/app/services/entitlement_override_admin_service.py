@@ -123,3 +123,43 @@ class EntitlementOverrideAdminService:
             },
         )
         return result
+
+    async def admin_cancel_subscription(
+        self, *, admin_id: uuid.UUID, subscription_id: str, refund: bool, reason: str | None
+    ) -> dict:
+        action_id = str(uuid.uuid4())
+        try:
+            result = await self._client.admin_cancel_subscription(
+                admin_user_id=str(admin_id), action_id=action_id, subscription_id=subscription_id,
+                refund=refund, reason=reason,
+            )
+        except AppException as exc:
+            await self._audit_log_repo.record(
+                admin_user_id=admin_id,
+                action="subscription.admin_cancelled",
+                target_type="subscription",
+                target_id=subscription_id,
+                payload={
+                    "action_id": action_id,
+                    "service": "payment-service",
+                    "requested": {"refund": refund, "reason": reason},
+                    "success": False,
+                    "error": exc.message,
+                },
+            )
+            raise
+
+        await self._audit_log_repo.record(
+            admin_user_id=admin_id,
+            action="subscription.admin_cancelled",
+            target_type="subscription",
+            target_id=subscription_id,
+            payload={
+                "action_id": action_id,
+                "service": "payment-service",
+                "requested": {"refund": refund, "reason": reason},
+                "after": result.get("data"),
+                "success": True,
+            },
+        )
+        return result

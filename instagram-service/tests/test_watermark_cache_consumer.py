@@ -146,6 +146,67 @@ async def test_consumer_receives_published_entitlement_changed_event():
 
 
 @pytest.mark.asyncio
+async def test_entitlement_changed_reaches_both_independent_consumers():
+    """Part 10 / Test Coverage: `entitlement.changed` is the one multi-
+    consumer event from the original EventBus audit where NEITHER
+    consumer has DB-level idempotency (both are pure Redis overwrites) -
+    and it's exactly what Follow Gate's entitlement propagation depends
+    on. This proves Phase 1 (queue-scoped idempotency, so two independent
+    queues both process the same event) and Phase 2 (the new `features`
+    field) work together for this specific event, end to end against real
+    RabbitMQ/Redis. automation-service's own `capability_cache_consumer`
+    can't be imported from this process (separate service) - a second,
+    independent `EventConsumer` on its own queue stands in for it, exactly
+    proving the property that matters: a different queue bound to the same
+    routing key is NOT blocked by the real consumer having claimed the
+    idempotency lock first (or vice versa).
+    """
+    from sendlo_shared.event_bus import EventConsumer
+
+    user_id = str(uuid.uuid4())
+    real_queue = f"test-{get_settings().watermark_events_queue}-{uuid.uuid4().hex[:8]}"
+    other_queue = f"test-capability-events-{uuid.uuid4().hex[:8]}"  # stands in for automation-service
+
+    real_consumer = EventConsumer(
+        watermark_cache_consumer.rabbitmq_client, redis_client=watermark_cache_consumer.redis_client
+    )
+    other_consumer = EventConsumer(
+        watermark_cache_consumer.rabbitmq_client, redis_client=watermark_cache_consumer.redis_client
+    )
+    other_received = []
+
+    async def other_handler(event):
+        other_received.append(event)
+
+    await real_consumer.consume(
+        queue_name=real_queue, routing_keys=["entitlement.changed"],
+        handler=watermark_cache_consumer.handle_entitlement_changed,
+    )
+    await other_consumer.consume(
+        queue_name=other_queue, routing_keys=["entitlement.changed"], handler=other_handler
+    )
+
+    publisher = EventPublisher(watermark_cache_consumer.rabbitmq_client)
+    event = EntitlementChangedEvent(
+        user_id=user_id, plan_id=str(uuid.uuid4()), subscription_active=True,
+        features={"workflow": {"follow_gate": True}},
+    )
+    await publisher.publish(event)
+    await asyncio.sleep(0.5)
+
+    # The real consumer actually processed it - not blocked by the other
+    # queue's independent claim on the same event_id.
+    cached = await watermark_cache_consumer.redis_client.get_json(entitlement_cache_key(user_id))
+    entry = EntitlementCacheEntry.model_validate(cached)
+    assert entry.features == {"workflow": {"follow_gate": True}}
+
+    # The independent second consumer also processed it - not blocked by
+    # the real consumer having claimed the lock first.
+    assert len(other_received) == 1
+    assert other_received[0].user_id == user_id
+
+
+@pytest.mark.asyncio
 async def test_duplicate_delivery_is_a_safe_overwrite_not_accumulation():
     user_id = str(uuid.uuid4())
     event = EntitlementChangedEvent(
