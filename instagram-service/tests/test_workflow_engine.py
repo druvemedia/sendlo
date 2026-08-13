@@ -13,6 +13,7 @@ from app.models.enums import WorkflowExecutionStatus
 from app.repositories.workflow_execution_repository import WorkflowExecutionRepository
 from app.services.follow_verification import FollowCheckResult
 from app.services.workflow_engine import WorkflowEngine
+from sendlo_shared.cache import EntitlementCacheEntry, entitlement_cache_key
 from sendlo_shared.enums import FollowCheckStatus, StepType
 from sendlo_shared.event_bus import FollowGateCheckedEvent
 from sendlo_shared.redis import RedisClient
@@ -430,6 +431,15 @@ async def _make_follow_gate_execution(db_session, *, config: dict | None = None)
     return execution, repo
 
 
+async def _seed_follow_gate_entitlement(redis_client, user_id, *, follow_gate: bool) -> None:
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(
+            subscription_active=True, features={"workflow": {"follow_gate": follow_gate}}
+        ).model_dump(mode="json"),
+    )
+
+
 def _follow_gate_engine(
     repo, *, publisher=None, verification=None, prompter=None, rate_limiter=None, redis_client=None
 ) -> WorkflowEngine:
@@ -476,6 +486,65 @@ async def test_start_follow_gate_fails_step_when_unconfigured(db_session):
     steps = await repo.list_steps_for_execution(execution.id)
     assert steps[0].status == WorkflowExecutionStatus.FAILED
     assert "isn't configured" in steps[0].last_error
+
+
+# Follow Gate / Phase 2 — Scenario H: runtime execution is blocked when the
+# creator's plan doesn't entitle them to Follow Gate, even though the
+# automation/step itself is fully configured (automation.follow_gate_enabled
+# would be True in the real DB row — this test operates at the execution/
+# step level, which is what actually gates a real Meta call).
+async def test_start_follow_gate_blocked_when_plan_does_not_entitle_follow_gate(db_session):
+    redis = RedisClient(isolated_redis_url())
+    try:
+        execution, repo = await _make_follow_gate_execution(db_session)
+        await _seed_follow_gate_entitlement(redis, execution.user_id, follow_gate=False)
+        prompter = _FakeFollowGatePrompter()
+        engine = _follow_gate_engine(repo, prompter=prompter, redis_client=redis)
+
+        await engine.advance(execution)
+
+        steps = await repo.list_steps_for_execution(execution.id)
+        assert steps[0].status == WorkflowExecutionStatus.FAILED
+        assert "no longer available" in steps[0].last_error
+        assert prompter.prompts_sent == []  # never sent - nothing was ever offered to the fan
+    finally:
+        await redis.close()
+
+
+# Scenario E (instagram-service half): a downgrade blocks execution but
+# never touches the step's own stored config - the next execution attempt
+# re-checks live and would succeed again if entitlement is restored.
+async def test_start_follow_gate_blocked_leaves_step_config_untouched(db_session):
+    redis = RedisClient(isolated_redis_url())
+    try:
+        execution, repo = await _make_follow_gate_execution(db_session)
+        await _seed_follow_gate_entitlement(redis, execution.user_id, follow_gate=False)
+        engine = _follow_gate_engine(repo, redis_client=redis)
+
+        await engine.advance(execution)
+
+        steps = await repo.list_steps_for_execution(execution.id)
+        assert steps[0].config == _FOLLOW_GATE_CONFIG  # config untouched, only this execution is blocked
+    finally:
+        await redis.close()
+
+
+# No entitlement cache entry at all (Free tier, no Subscription row) is
+# treated the same as an explicit False - fail-open to FREE_TIER_FEATURES={}.
+async def test_start_follow_gate_blocked_when_no_entitlement_cache_entry_exists(db_session):
+    redis = RedisClient(isolated_redis_url())
+    try:
+        execution, repo = await _make_follow_gate_execution(db_session)
+        # deliberately not seeding any entitlement cache entry
+        engine = _follow_gate_engine(repo, redis_client=redis)
+
+        await engine.advance(execution)
+
+        steps = await repo.list_steps_for_execution(execution.id)
+        assert steps[0].status == WorkflowExecutionStatus.FAILED
+        assert "no longer available" in steps[0].last_error
+    finally:
+        await redis.close()
 
 
 async def test_resume_follow_gate_following_delivers_and_completes_step(db_session):
@@ -617,6 +686,7 @@ async def test_resume_follow_gate_duplicate_taps_only_verify_once(db_session):
     redis = RedisClient(isolated_redis_url())
     try:
         execution, repo = await _make_follow_gate_execution(db_session)
+        await _seed_follow_gate_entitlement(redis, execution.user_id, follow_gate=True)
         verification = _FakeFollowVerificationService(default_status=FollowCheckStatus.FOLLOWING)
         engine = _follow_gate_engine(repo, verification=verification, redis_client=redis)
         await engine.advance(execution)

@@ -32,6 +32,25 @@ async def get_effective_limits(
     return entry.limits
 
 
+async def get_effective_features(
+    redis_client: RedisClient, user_id: str, *, free_tier_default: dict
+) -> dict:
+    """`features` counterpart to `get_effective_limits` - same fail-open-to-
+    free-tier reasoning (a missing/inactive cache entry means Free tier, not
+    an error), same shape of contract. `free_tier_default` is the caller's
+    own product decision (e.g. `{}` - Free tier has no plan-gated features)
+    for what an unconfirmed/Free user's features are.
+    """
+    cached = await redis_client.get_json(entitlement_cache_key(user_id))
+    if cached is None:
+        return free_tier_default
+
+    entry = EntitlementCacheEntry.model_validate(cached)
+    if not entry.subscription_active:
+        return free_tier_default
+    return entry.features
+
+
 async def get_entitlement(redis_client: RedisClient, user_id: str) -> EntitlementCacheEntry | None:
     """The full cached entry (including billing period), for callers that
     need more than just the limits dict - e.g. the usage gate, which also

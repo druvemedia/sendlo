@@ -12,6 +12,7 @@ import uuid
 from fastapi import APIRouter, Depends
 
 from app.api.deps import get_current_user_id, get_message_template_service, get_workflow_test_service
+from app.core.redis import redis_client
 from app.models.enums import MatchType
 from app.schemas.builder import AutomationTestRequest, WorkflowAnalyzeRequest
 from app.services.message_template_service import MessageTemplateService
@@ -62,7 +63,7 @@ async def analyze_workflow(
     # errors identical to what `POST /{automation_id}/workflow` would
     # raise for the same steps.
     template_errors = await resolve_step_templates(steps, user_id=user_id, template_service=template_service)
-    errors = template_errors + validate_workflow(steps)
+    errors = template_errors + await validate_workflow(steps, user_id=user_id, redis_client=redis_client)
     warnings = lint_steps(steps) if not errors else []  # linting a structurally-broken workflow isn't meaningful
     active_step_count = sum(1 for step in steps if step.get("is_active", True))
 

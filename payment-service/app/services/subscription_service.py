@@ -26,7 +26,7 @@ from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.entitlement_override_repository import EntitlementOverrideRepository
 from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
-from app.services.effective_limits import compute_effective_limits
+from app.services.effective_limits import compute_effective_features, compute_effective_limits
 from app.services.exceptions import (
     PlanChangeNotAllowed,
     SubscriptionAlreadyExists,
@@ -809,6 +809,14 @@ class SubscriptionService:
         limits = compute_effective_limits(
             plan_limits=plan.limits, override=override_row.limits_override if override_row else None
         )
+        # Follow Gate / Phase 2: same override-merge treatment as limits
+        # above, just a deep merge instead of shallow (see
+        # compute_effective_features's own docstring for why) - this is
+        # what makes SubscriptionEntitlementOverride.features_override
+        # actually take effect, generically, not just for Follow Gate.
+        features = compute_effective_features(
+            plan_features=plan.features, override=override_row.features_override if override_row else None
+        )
         return EntitlementChangedEvent(
             user_id=str(sub.user_id),
             subscription_id=str(sub.id),
@@ -818,6 +826,7 @@ class SubscriptionService:
             effective_until=effective_until,
             watermark=watermark,
             limits=limits,
+            features=features,
             period_start=sub.current_period_start,
             period_end=sub.current_period_end,
         )

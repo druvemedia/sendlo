@@ -180,9 +180,15 @@ def test_collects_errors_across_all_steps_not_fail_fast():
 # FOLLOW_GATE (Follow to Get Link)
 # ----------------------------------------------------------------------
 
-import app.services.workflow_validation as workflow_validation_module
-from app.core.config import Settings
+import uuid
+
+import pytest
+import pytest_asyncio
+
+from app.core.config import get_settings
 from app.services.workflow_validation import validate_workflow
+from sendlo_shared.cache import EntitlementCacheEntry, entitlement_cache_key
+from sendlo_shared.redis import RedisClient
 
 _VALID_FOLLOW_GATE_CONFIG = {
     "prompt_message_template": "Please follow!",
@@ -191,9 +197,23 @@ _VALID_FOLLOW_GATE_CONFIG = {
 }
 
 
-def _with_flag(monkeypatch, *, enabled: bool) -> None:
-    monkeypatch.setattr(
-        workflow_validation_module, "get_settings", lambda: Settings(INSTAGRAM_FOLLOW_GATE=enabled)
+@pytest_asyncio.fixture
+async def redis_client():
+    client = RedisClient(get_settings().redis_url)
+    yield client
+    await client.close()
+
+
+async def _seed_entitlement(redis_client, user_id, *, follow_gate: bool | None) -> None:
+    """`follow_gate=None` seeds no cache entry at all (Free tier, no
+    Subscription row - the real-world shape for scenario A)."""
+    if follow_gate is None:
+        return
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(
+            subscription_active=True, features={"workflow": {"follow_gate": follow_gate}}
+        ).model_dump(mode="json"),
     )
 
 
@@ -226,42 +246,78 @@ def test_follow_gate_zero_timeout():
     assert any("greater than 0" in e["message"] for e in errors)
 
 
-def test_publish_with_follow_gate_step_rejected_while_feature_flag_off(monkeypatch):
-    _with_flag(monkeypatch, enabled=False)
+# Scenario A: Free plan (no entitlement cache entry at all) cannot enable.
+@pytest.mark.asyncio
+async def test_publish_with_follow_gate_step_rejected_on_free_plan(redis_client):
+    user_id = uuid.uuid4()
+    await _seed_entitlement(redis_client, user_id, follow_gate=None)
     steps = [_step(0, "FOLLOW_GATE", _VALID_FOLLOW_GATE_CONFIG)]
 
-    errors = validate_workflow(steps)
+    errors = await validate_workflow(steps, user_id=user_id, redis_client=redis_client)
 
-    assert any(e["field"] == "follow_gate" and "isn't enabled" in e["message"] for e in errors)
+    assert any(e["field"] == "follow_gate" and "isn't available" in e["message"] for e in errors)
 
 
-def test_publish_with_follow_gate_step_accepted_while_feature_flag_on(monkeypatch):
-    _with_flag(monkeypatch, enabled=True)
+# Scenario C: paid plan with the feature disabled by admin cannot enable.
+@pytest.mark.asyncio
+async def test_publish_with_follow_gate_step_rejected_when_plan_feature_is_false(redis_client):
+    user_id = uuid.uuid4()
+    await _seed_entitlement(redis_client, user_id, follow_gate=False)
     steps = [_step(0, "FOLLOW_GATE", _VALID_FOLLOW_GATE_CONFIG)]
 
-    errors = validate_workflow(steps)
+    errors = await validate_workflow(steps, user_id=user_id, redis_client=redis_client)
+
+    assert any(e["field"] == "follow_gate" and "isn't available" in e["message"] for e in errors)
+
+
+# Scenario B: paid plan with the feature enabled can enable.
+@pytest.mark.asyncio
+async def test_publish_with_follow_gate_step_accepted_when_plan_feature_is_true(redis_client):
+    user_id = uuid.uuid4()
+    await _seed_entitlement(redis_client, user_id, follow_gate=True)
+    steps = [_step(0, "FOLLOW_GATE", _VALID_FOLLOW_GATE_CONFIG)]
+
+    errors = await validate_workflow(steps, user_id=user_id, redis_client=redis_client)
 
     assert errors == []
 
 
-def test_publish_without_any_follow_gate_step_is_unaffected_by_the_flag(monkeypatch):
-    _with_flag(monkeypatch, enabled=False)
+@pytest.mark.asyncio
+async def test_publish_without_any_follow_gate_step_is_unaffected_by_entitlement(redis_client):
+    user_id = uuid.uuid4()
+    await _seed_entitlement(redis_client, user_id, follow_gate=None)
     steps = [_step(0, "SEND_DM", {"message_template": "hi"})]
 
-    errors = validate_workflow(steps)
+    errors = await validate_workflow(steps, user_id=user_id, redis_client=redis_client)
 
     assert errors == []
 
 
-def test_shape_errors_still_reported_even_while_feature_flag_is_off(monkeypatch):
-    """A creator authoring a follow-gate step while the feature is off
-    still sees complete, useful validation for the step's own config, not
-    just the one blocking "not enabled" message."""
-    _with_flag(monkeypatch, enabled=False)
+@pytest.mark.asyncio
+async def test_shape_errors_still_reported_even_while_unentitled(redis_client):
+    """A creator authoring a follow-gate step while unentitled still sees
+    complete, useful validation for the step's own config, not just the
+    one blocking "not available" message."""
+    user_id = uuid.uuid4()
+    await _seed_entitlement(redis_client, user_id, follow_gate=False)
     steps = [_step(0, "FOLLOW_GATE", {})]
 
-    errors = validate_workflow(steps)
+    errors = await validate_workflow(steps, user_id=user_id, redis_client=redis_client)
 
     fields = {e["field"] for e in errors}
     assert "follow_gate" in fields
     assert "prompt_message_template" in fields
+
+
+# Scenario G: a direct API-level publish call while unentitled is rejected -
+# same mechanism as the tests above, this just spells out the "API bypass"
+# framing explicitly.
+@pytest.mark.asyncio
+async def test_direct_publish_call_is_rejected_when_unentitled_even_with_valid_step_config(redis_client):
+    user_id = uuid.uuid4()
+    await _seed_entitlement(redis_client, user_id, follow_gate=False)
+    steps = [_step(0, "FOLLOW_GATE", _VALID_FOLLOW_GATE_CONFIG)]
+
+    errors = await validate_workflow(steps, user_id=user_id, redis_client=redis_client)
+
+    assert errors == [{"step": None, "field": "follow_gate", "message": "The follow-gate feature isn't available on your current plan."}]

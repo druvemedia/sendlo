@@ -17,11 +17,13 @@ from datetime import timedelta
 from app.models.enums import WorkflowExecutionStatus
 from app.models.workflow_execution import WorkflowExecution
 from app.models.workflow_execution_step import WorkflowExecutionStep
+from app.core.free_tier import FREE_TIER_FEATURES
 from app.repositories.workflow_execution_repository import WorkflowExecutionRepository
 from app.services.follow_gate_prompter import FollowGatePrompter
 from app.services.follow_gate_rate_limiter import FollowGateRateLimiter
 from app.services.follow_verification import FollowVerificationService
 from app.services.workflow_context import WorkflowContext
+from sendlo_shared.entitlement import get_effective_features
 from sendlo_shared.enums import FollowCheckStatus, StepType
 from sendlo_shared.event_bus import (
     EventPublisher,
@@ -265,7 +267,23 @@ class WorkflowEngine:
         "please follow" prompt (a real DM send, unlike `_start_waiting`'s
         silent pause) then marks the step/execution WAITING for the
         "I'm Following" tap, handled by `resume_follow_gate`.
+
+        Follow Gate / Phase 2: entitlement is re-checked live here, every
+        time — not just once at workflow-publish time. A creator's plan can
+        change after `automation.follow_gate_enabled` was already set (a
+        downgrade, or an admin turning the feature off for their plan); the
+        step's own config is never touched by that, only execution is
+        blocked, and it re-checks live on the very next attempt, same as
+        the existing usage-metric gates already do.
         """
+        if self._redis is not None:
+            features = await get_effective_features(
+                self._redis, str(execution.user_id), free_tier_default=FREE_TIER_FEATURES
+            )
+            if not features.get("workflow", {}).get("follow_gate", False):
+                await self._fail_follow_gate_unentitled(execution, step)
+                return
+
         if self._follow_gate_prompter is None:
             await self._fail_step(
                 execution, step,
@@ -440,6 +458,24 @@ class WorkflowEngine:
                 await self._follow_gate_prompter.send_unavailable(execution, step)
         except Exception as exc:  # noqa: BLE001 - any send failure fails the step, same as every executor
             await self._fail_step(execution, step, error=str(exc))
+
+    async def _fail_follow_gate_unentitled(
+        self, execution: WorkflowExecution, step: WorkflowExecutionStep
+    ) -> None:
+        """Follow Gate / Phase 2: the creator's current plan doesn't entitle
+        them to Follow Gate (they never were, or a downgrade/admin change
+        took it away since the workflow was published). No prompt is ever
+        sent — unlike `_give_up_on_follow_gate` (which sends an "unavailable"
+        DM after real verification attempts were made), there's nothing to
+        tell the fan here since nothing was ever offered to them. Deliberately
+        does NOT touch `automation.follow_gate_enabled` or this step's own
+        config — only this one execution is blocked; the next one re-checks
+        entitlement live and proceeds normally if it's since been restored.
+        """
+        await self._fail_step(
+            execution, step, error="Follow Gate is no longer available on the creator's current plan"
+        )
+        logger.info("follow_verification_unavailable", extra=_follow_gate_log_context(execution, step))
 
     async def _give_up_on_follow_gate(
         self, execution: WorkflowExecution, step: WorkflowExecutionStep, *, last_status: FollowCheckStatus

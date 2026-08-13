@@ -617,6 +617,55 @@ async def test_entitlement_active_while_past_due_within_grace(db_session):
     assert entitlement.subscription_active is True
 
 
+# Follow Gate / Phase 2 — Scenario D: a subscription pointing at a plan with
+# follow_gate entitled produces an EntitlementChangedEvent carrying that
+# feature - this is the exact mechanism an upgrade (Free -> a plan with
+# follow_gate=True) makes available with no manual intervention, since
+# _entitlement_event is recomputed live from the plan row on every call.
+async def test_entitlement_event_carries_the_plans_current_features(db_session):
+    plan = await PlanRepository(db_session).create(
+        Plan(
+            slug=f"plan-{uuid.uuid4().hex[:12]}", name="Pro", amount=199900, currency="INR",
+            billing_interval=BillingInterval.MONTHLY,
+            features={"workflow": {"follow_gate": True}},
+        )
+    )
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE)
+    )
+    service = _make_service(db_session)
+
+    entitlement = await service._entitlement_event(subscription)
+
+    assert entitlement.features == {"workflow": {"follow_gate": True}}
+
+
+async def test_entitlement_event_reflects_plan_after_admin_disables_the_feature(db_session):
+    """Scenario F (admin toggle, true -> false half): the event is always
+    computed live from the plan row - no caching in subscription_service
+    itself - so an admin's PATCH to Plan.features is what an existing
+    subscriber's next entitlement event reflects, without any extra code."""
+    plan = await PlanRepository(db_session).create(
+        Plan(
+            slug=f"plan-{uuid.uuid4().hex[:12]}", name="Pro", amount=199900, currency="INR",
+            billing_interval=BillingInterval.MONTHLY,
+            features={"workflow": {"follow_gate": True}},
+        )
+    )
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE)
+    )
+    service = _make_service(db_session)
+    assert (await service._entitlement_event(subscription)).features == {"workflow": {"follow_gate": True}}
+
+    # Simulates an admin's PATCH /admin/plans/{id} turning the feature off.
+    plan.features = {"workflow": {"follow_gate": False}}
+    await PlanRepository(db_session).save(plan)
+
+    entitlement = await service._entitlement_event(subscription)
+    assert entitlement.features == {"workflow": {"follow_gate": False}}
+
+
 async def test_entitlement_inactive_once_grace_has_passed(db_session):
     plan = await _make_plan(db_session)
     subscription = await SubscriptionRepository(db_session).create(

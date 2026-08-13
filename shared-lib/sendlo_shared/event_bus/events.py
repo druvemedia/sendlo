@@ -722,6 +722,15 @@ class EntitlementChangedEvent(BaseEvent):
     # - Free's limits are resolved locally by each consumer from its own
     # already-established free-tier default, unchanged by this feature).
     limits: dict[str, int] = Field(default_factory=dict)
+    # Follow Gate / Phase 2: the *effective* plan feature flags (plan
+    # defaults merged with any subscription-level features_override),
+    # domain-grouped exactly like Plan.features (e.g.
+    # {"workflow": {"follow_gate": true}}) - a generic passthrough, unlike
+    # `watermark` above (which predates this and stays as its own field for
+    # backward compatibility). A new plan-gated feature should read this
+    # dict, not add another bespoke field. Empty dict for a Free user, same
+    # reasoning as `limits` above.
+    features: dict = Field(default_factory=dict)
     # The billing period these limits apply to - mirrors
     # Subscription.current_period_start/current_period_end. Informational
     # only (e.g. a "renews on X" UI) - as of Usage & Limits Tracking Phase

@@ -403,6 +403,16 @@ interface WatermarkConfig {
   enabled: boolean; type: "text" | "image"; text: string | null; image: string | null;
   position: "footer" | "header" | "prefix" | "suffix"; opacity: number; size: "small" | "medium" | "large";
 }
+// Runtime behavior — not previously documented anywhere: instagram-service's DeliveryManager appends
+// (position "footer"/"suffix") or prepends (position "header"/"prefix") `text` to the ACTUAL message
+// content of every DM it sends — the legacy comment→DM path, every workflow-engine SEND_DM step, and
+// every FOLLOW_GATE prompt/retry/unavailable message. Free tier defaults to
+// `{enabled: true, type: "text", text: "Powered by Sendlo", position: "footer"}` — a Free-tier creator's
+// fans will see this appended text on every DM even though it's never part of the `message_template`
+// the creator typed. **`type: "image"`/`image`/`opacity`/`size` are reserved fields with NO behavior
+// built yet** — don't build an image-watermark upload UI expecting it to do anything server-side today.
+// **Not applied to `PUBLIC_REPLY` steps** — only DMs. See the message-template preview note in
+// WORKFLOW_ENGINE_INTEGRATION.md's SEND_DM section.
 interface PlanFeatures {
   instagram?: { enabled: boolean; interactive_buttons: boolean; public_reply: boolean; hide_comment: boolean };
   workflow?: { builder: boolean; wait_step: boolean; media_specific_automation: boolean };

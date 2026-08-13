@@ -55,7 +55,11 @@ _starter_limits = {
 }
 _starter_features = {
     "instagram": {"enabled": True, "interactive_buttons": True, "public_reply": True, "hide_comment": True},
-    "workflow": {"builder": True, "wait_step": True, "media_specific_automation": True},
+    # follow_gate: Follow to Get Link's plan entitlement (Follow Gate /
+    # Phase 2) - False here on purpose (existing plans default off; an
+    # admin explicitly opts a plan in later via PATCH /admin/plans/{id},
+    # not via this seed script's own defaults).
+    "workflow": {"builder": True, "wait_step": True, "media_specific_automation": True, "follow_gate": False},
     "branding": {
         "watermark": {
             "enabled": True, "type": "text", "text": "Powered by Sendlo", "image": None,
@@ -72,7 +76,9 @@ _gold_limits = {
 }
 _gold_features = {
     "instagram": {"enabled": True, "interactive_buttons": True, "public_reply": True, "hide_comment": True},
-    "workflow": {"builder": True, "wait_step": True, "media_specific_automation": True},
+    # follow_gate: False here too, same reasoning as Starter's - nothing is
+    # auto-enabled by this change; an admin turns it on per plan explicitly.
+    "workflow": {"builder": True, "wait_step": True, "media_specific_automation": True, "follow_gate": False},
     # Watermark defaults off for Gold (an "optional" toggle, in product terms) —
     # still fully admin-editable per-row via this same script, same shape as Starter's.
     "branding": {

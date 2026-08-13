@@ -82,6 +82,7 @@ async def test_handle_entitlement_changed_writes_redis_directly():
         plan_id=str(uuid.uuid4()),
         subscription_active=True,
         limits={"automations": 10, "automation_runs": 5000},
+        features={"workflow": {"follow_gate": True}},
     )
 
     await capability_cache_consumer.handle_entitlement_changed(event)
@@ -90,6 +91,7 @@ async def test_handle_entitlement_changed_writes_redis_directly():
     entry = EntitlementCacheEntry.model_validate(cached)
     assert entry.subscription_active is True
     assert entry.limits == {"automations": 10, "automation_runs": 5000}
+    assert entry.features == {"workflow": {"follow_gate": True}}
 
 
 @pytest.mark.asyncio

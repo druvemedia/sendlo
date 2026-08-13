@@ -127,6 +127,87 @@ async def test_failed_handler_releases_lock_for_legitimate_retry(rabbitmq_client
 
 
 @pytest.mark.asyncio
+async def test_two_independent_queues_both_process_the_same_event(rabbitmq_client, redis_client):
+    """The confirmed production bug: two independent consumers (different
+    queue_name, same routing key) must each get their own idempotency lock,
+    not contend for one global event_id-only lock - both handlers must run.
+    """
+    queue_a = f"test-queue-a-{uuid.uuid4().hex[:8]}"
+    queue_b = f"test-queue-b-{uuid.uuid4().hex[:8]}"
+    publisher = EventPublisher(rabbitmq_client)
+    consumer_a = EventConsumer(rabbitmq_client, redis_client=redis_client)
+    consumer_b = EventConsumer(rabbitmq_client, redis_client=redis_client)
+
+    received_a: list[CommentReceivedEvent] = []
+    received_b: list[CommentReceivedEvent] = []
+
+    async def handler_a(event):
+        received_a.append(event)
+
+    async def handler_b(event):
+        received_b.append(event)
+
+    await consumer_a.consume(queue_name=queue_a, routing_keys=["comment.received"], handler=handler_a)
+    await consumer_b.consume(queue_name=queue_b, routing_keys=["comment.received"], handler=handler_b)
+
+    event = _make_event()
+    await publisher.publish(event)
+    await asyncio.sleep(0.5)
+
+    assert len(received_a) == 1
+    assert len(received_b) == 1
+    assert received_a[0].event_id == event.event_id
+    assert received_b[0].event_id == event.event_id
+
+
+@pytest.mark.asyncio
+async def test_three_independent_queues_all_process_the_same_event(rabbitmq_client, redis_client):
+    """Directly mirrors automation.matched's real 3-way fan-out (instagram-
+    service / usage-service / analytics-service) - the exact incident shape."""
+    queue_names = [f"test-queue-{label}-{uuid.uuid4().hex[:8]}" for label in ("instagram", "usage", "analytics")]
+    publisher = EventPublisher(rabbitmq_client)
+    counts = {name: 0 for name in queue_names}
+
+    for name in queue_names:
+        consumer = EventConsumer(rabbitmq_client, redis_client=redis_client)
+
+        async def handler(event, name=name):
+            counts[name] += 1
+
+        await consumer.consume(queue_name=name, routing_keys=["comment.received"], handler=handler)
+
+    await publisher.publish(_make_event())
+    await asyncio.sleep(0.5)
+
+    assert all(count == 1 for count in counts.values()), counts
+
+
+@pytest.mark.asyncio
+async def test_same_queue_redelivery_is_still_deduped_after_the_fix(rabbitmq_client, redis_client):
+    """Regression guard: the queue-scoped key must not accidentally disable
+    same-queue redelivery dedup - the key still contains event_id, scoped to
+    the one queue that will ever see that redelivery."""
+    queue_name = f"test-queue-{uuid.uuid4().hex[:8]}"
+    publisher = EventPublisher(rabbitmq_client)
+    consumer = EventConsumer(rabbitmq_client, redis_client=redis_client)
+
+    call_count = 0
+
+    async def handler(event):
+        nonlocal call_count
+        call_count += 1
+
+    await consumer.consume(queue_name=queue_name, routing_keys=["comment.received"], handler=handler)
+
+    event = _make_event()
+    await publisher.publish(event)
+    await publisher.publish(event)  # same queue, same event_id, redelivered
+    await asyncio.sleep(0.5)
+
+    assert call_count == 1
+
+
+@pytest.mark.asyncio
 async def test_dead_letter_queue_receives_messages_from_failed_handler(rabbitmq_client):
     """A handler that always raises: the message should end up on the DLQ,
     not requeued forever or silently dropped.

@@ -66,7 +66,17 @@ class EventConsumer:
 
             event = event_cls.model_validate(payload)
 
-            processed_key = f"event_processed:{event.event_id}"
+            # Scoped by queue_name, not just event_id: two independent
+            # consumers bound to the same routing key (e.g. instagram-
+            # service's automation-matched-consumer and usage-service's
+            # usage-event-consumer both consuming automation.matched) must
+            # each get their own lock - a global event_id-only key would let
+            # whichever consumer wins the race silently block every other
+            # consumer's handler from ever running (confirmed production
+            # incident). Redelivery to the SAME queue is still deduped,
+            # since the key still contains event_id, scoped to the one
+            # queue that will ever see that redelivery.
+            processed_key = f"event_processed:{queue_name}:{event.event_id}"
             if self._redis is not None:
                 is_new = await self._redis.acquire_idempotency_lock(
                     processed_key, ttl_seconds=PROCESSED_MARKER_TTL_SECONDS

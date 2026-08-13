@@ -225,6 +225,15 @@ conversation has opened (i.e. this workflow already resumed once from a `WAIT_FO
 automatically switches to the regular Send API instead — **entirely backend-decided, nothing for the
 frontend to configure.**
 
+> **Not previously documented anywhere: the fan may see more text than `message_template` alone.**
+> Every DM sent through this step (and the legacy comment→DM path, and every `FOLLOW_GATE` prompt/retry
+> message) has the sending creator's plan watermark appended/prepended server-side —
+> `Plan.features.branding.watermark` (see [Chapter 8](frontend-integration/08-payment-service.md)). Free
+> tier defaults to appending `"Powered by Sendlo"` as a footer. **Build the message-template preview to
+> reflect this** (e.g. a faint "+ your plan's watermark" note under the preview) rather than showing only
+> the literal `message_template` as what the fan will receive — otherwise a creator's actual delivered
+> message will visibly differ from what your preview promised. Does **not** apply to `PUBLIC_REPLY`.
+
 ### `PUBLIC_REPLY`
 
 ```ts

@@ -2,26 +2,29 @@
 
 ## 2.1 The model
 
-Six fixed roles, nine fixed permission codes, seeded once by `admin-service`'s init Alembic migration —
-**not editable via any API**. An admin can hold multiple roles; their effective permission set is the union
-of every role's permissions, with one special case (`SUPER_ADMIN` — see §2.3). There is no "create a role"
-or "edit what a role can do" endpoint anywhere. Build the role-assignment UI as a fixed multi-select against
-these six names, not a dynamic permission editor.
+Six fixed roles, **eleven** fixed permission codes (corrected — an earlier revision of this chapter said
+nine; two were added by later migrations, `c3d8f2a591b7`/`d4e9f7a2b5c1`, after this doc set was first
+written: `subscriptions.write` and `usage.read` — see below), seeded once by `admin-service`'s Alembic
+migrations — **not editable via any API**. An admin can hold multiple roles; their effective permission
+set is the union of every role's permissions, with one special case (`SUPER_ADMIN` — see §2.3). There is
+no "create a role" or "edit what a role can do" endpoint anywhere. Build the role-assignment UI as a fixed
+multi-select against these six names, not a dynamic permission editor.
 
 ### Roles → permissions (as seeded)
 
 | Role | Permissions |
 |---|---|
-| `SUPER_ADMIN` | All 9 (see §2.3 — implicit, not row-based) |
-| `ADMIN` | `dashboard.read`, `users.read`, `plans.read`, `plans.write`, `subscriptions.read`, `payments.read`, `audit_logs.read` |
-| `SUPPORT` | `dashboard.read`, `users.read`, `subscriptions.read` |
+| `SUPER_ADMIN` | All 11 (see §2.3 — implicit, not row-based) |
+| `ADMIN` | `dashboard.read`, `users.read`, `plans.read`, `plans.write`, `subscriptions.read`, `payments.read`, `usage.read`, `audit_logs.read` |
+| `SUPPORT` | `dashboard.read`, `users.read`, `subscriptions.read`, `usage.read` |
 | `ANALYST` | `dashboard.read`, `users.read` |
-| `FINANCE` | `dashboard.read`, `plans.read`, `subscriptions.read`, `payments.read` |
-| `OPERATIONS` | `dashboard.read`, `users.read`, `subscriptions.read` |
+| `FINANCE` | `dashboard.read`, `plans.read`, `subscriptions.read`, `payments.read`, `usage.read` |
+| `OPERATIONS` | `dashboard.read`, `users.read`, `subscriptions.read`, `usage.read` |
 
-Notice **`ADMIN` does not include `admins.manage` or `roles.manage`** — creating/disabling admin accounts
-and assigning roles is deliberately restricted to `SUPER_ADMIN` only, in the seed data as shipped. Don't
-assume "Admin" role name implies admin-management rights.
+Notice **`ADMIN` does not include `admins.manage`, `roles.manage`, or `subscriptions.write`** — creating/
+disabling admin accounts, assigning roles, and setting entitlement overrides/manually assigning a plan are
+all deliberately restricted to `SUPER_ADMIN` only, in the seed data as shipped. Don't assume "Admin" role
+name implies admin-management or entitlement-override rights.
 
 ### Permission codes → what they gate
 
@@ -31,8 +34,10 @@ assume "Admin" role name implies admin-management rights.
 | `users.read` | `GET /users`, `GET /users/{id}` |
 | `plans.read` | `GET /plans` |
 | `plans.write` | `POST /plans`, `PATCH /plans/{id}` |
-| `subscriptions.read` | `GET /subscriptions` |
+| `subscriptions.read` | `GET /subscriptions`, `GET /subscriptions/{id}/entitlement-overrides` |
+| `subscriptions.write` | `PUT`/`DELETE /subscriptions/{id}/entitlement-overrides`, `POST /subscriptions/admin-assign` — new, see [Chapter 3.4](03-api-reference.md#34-subscriptions--subscriptions), granted **only to `SUPER_ADMIN`** by default |
 | `payments.read` | `GET /payments` |
+| `usage.read` | `GET /usage/platform`, `GET /usage/{user_id}` — new, see [Chapter 3.9](03-api-reference.md#39-usage--usage) |
 | `audit_logs.read` | `GET /audit-logs` |
 | `admins.manage` | `GET /admins`, `POST /admins`, `PATCH /admins/{id}/active`, `POST /admins/{id}/force-password-reset` |
 | `roles.manage` | `GET /roles`, `POST /admins/{id}/roles`, `DELETE /admins/{id}/roles/{name}` |
@@ -65,7 +70,8 @@ they get **every permission code that currently exists in the `permissions` tabl
 every `/me` call — not by checking `role_permissions` rows for that role. If a 10th permission code is ever
 added on the backend, every `SUPER_ADMIN`'s effective set grows automatically on their next `/me` call,
 with no code change needed on either side. Consequence for the frontend: **never hardcode "SUPER_ADMIN has
-these 9 permissions"** — always trust the live `permissions` array from `/me`, even for a known
+these 11 permissions"** (the count itself has already changed once, silently, from 9 — see the correction
+note at the top of this chapter) — always trust the live `permissions` array from `/me`, even for a known
 `SUPER_ADMIN` account. Same applies if you ever cache `/me`'s result client-side — invalidate it after any
 role-assignment action against any admin (including possibly the currently-logged-in one, if a
 `SUPER_ADMIN` revokes their own role, which the backend does not prevent).

@@ -179,7 +179,10 @@ price") rather than letting an admin assume a price change is retroactive. `404 
 
 ## 3.4 Subscriptions — `/subscriptions`
 
-🔒 + `subscriptions.read`. Read-only, all users, no cancel/refund route exists.
+🔒 + `subscriptions.read` for the two read routes below. **Correction — this section previously said
+"no cancel/refund route exists" and stopped there; that's still true for cancel/refund specifically, but
+two other real mutation routes exist**, gated by a separate `subscriptions.write` permission (granted
+only to `SUPER_ADMIN` by default — see [Chapter 2.1](02-rbac-and-permissions.md#roles--permissions-as-seeded)).
 
 ### `GET /subscriptions`
 Query: `page`, `page_size` (same defaults as Users), `status` (optional — must be one of `PENDING`,
@@ -189,6 +192,64 @@ from `status` — a subscription is `AUTO`/`MANUAL` *and* `ACTIVE`/`TRIAL`/etc. 
 conflate the two into one filter/badge).
 
 Response `data`: `InternalSubscriptionResponse[]` (Chapter 4.4). `metadata`: `{page, page_size, total}`.
+
+### `GET /subscriptions/{subscription_id}/entitlement-overrides` — new, not previously documented
+🔒 + `subscriptions.read`. `subscription_id` is a UUID path param. Returns the subscription's current
+override, or `null` in `data` if none has ever been set (not a `404`) — a subscription with no override
+simply uses its plan's own `limits`/`features` untouched. Response `data`:
+`EntitlementOverrideResponse | null` (Chapter 4.4a).
+
+### `PUT /subscriptions/{subscription_id}/entitlement-overrides` — new, not previously documented
+🔒 + `subscriptions.write` (**SUPER_ADMIN only** by default seed data). Sets (creating or replacing
+wholesale) a per-subscription override — this is **not** a merge-patch of an existing override; sending
+`{ limits_override: { accounts: 10 } }` when a prior override also had `features_override` set will
+**wipe** the `features_override` half unless you resend it too. Build the edit form to always submit both
+halves together, pre-filled from the current `GET`.
+
+```jsonc
+// Request
+{
+  "limits_override": { "accounts": 10, "monthly_messages": -1 },  // -1 = unlimited, 0 = disabled — same
+                                                                     // convention as Plan.limits itself
+  "features_override": { "branding": { "watermark": { "enabled": false } } },
+  "note": "Negotiated deal, Aug 2026 — 10 accounts, unlimited messages, no watermark"
+}
+```
+Only the keys present here are overridden — any key **absent** from `limits_override`/`features_override`
+falls back to the subscription's plan's own value untouched (override wins per-key, not per-object).
+`note` is free-text, never interpreted server-side, purely for the Admin Panel's own display/audit
+context — always show it prominently on the Subscriptions detail screen so a future admin understands
+*why* a deal-specific override exists. Response `data`: the updated `EntitlementOverrideResponse`
+(Chapter 4.4a), `message: "Entitlement override set"`.
+
+### `DELETE /subscriptions/{subscription_id}/entitlement-overrides` — new, not previously documented
+🔒 + `subscriptions.write`. Removes the override entirely (deletes the row, doesn't zero it) — the
+subscription's plan defaults apply again with nothing left behind. **Not an error if no override
+existed** — response `data: { deleted: false }`, `message: "No entitlement override existed"` in that
+case, vs. `data: { deleted: true }`, `message: "Entitlement override removed"` when one actually was
+removed. Branch your success toast on `data.deleted`, not just the `200` status, if you want to tell an
+admin the delete was a genuine no-op.
+
+### `POST /subscriptions/admin-assign` — new, not previously documented
+🔒 + `subscriptions.write`. Directly assigns a plan to a user **with no Razorpay checkout involved at
+all** — the manual-Enterprise-deal path.
+```jsonc
+// Request
+{ "user_id": "...", "plan_id": "..." }
+```
+`404 NOT_FOUND` (`"Plan not found"`) if `plan_id` doesn't exist. **`409 CONFLICT`
+(`SubscriptionAlreadyExists`) if the user already has a non-terminal subscription** — this route only
+creates a brand-new one, it never replaces/upgrades an existing active/trial/past-due subscription; the
+target user must have none (i.e. be on the implicit Free tier, or have only `CANCELLED`/`EXPIRED`
+subscriptions) before this succeeds. The created subscription is always `status: "ACTIVE"`,
+`renewal_mode: "MANUAL"`, one full billing period starting immediately — there is no trial period on
+this path regardless of the plan's own `trial_days`. Response `data`: `InternalSubscriptionResponse`
+(Chapter 4.4) for the newly-assigned subscription, `message: "Plan assigned"`. **There is no "unassign,"
+"revert," or "change the plan on an existing manually-assigned subscription" endpoint** — the
+entitlement-override endpoints above only layer limit/feature *deltas* on top of whatever plan the
+subscription already has, they don't change `plan_id` itself. If a manually-assigned subscriber needs a
+genuinely different plan later, that's a backend/data change today, not something this API surface
+supports — don't build a "change plan" action against this endpoint expecting it to update an existing row.
 
 ## 3.5 Payments — `/payments`
 
@@ -270,7 +331,7 @@ if the admin didn't hold that role to begin with (revoking a non-held role is a 
 ```jsonc
 {
   "roles": [ { "id": "...", "name": "SUPER_ADMIN", "description": null } /* ...6 total */ ],
-  "permissions": [ { "id": "...", "code": "dashboard.read", "description": "View the platform dashboard/analytics overview" } /* ...9 total */ ]
+  "permissions": [ { "id": "...", "code": "dashboard.read", "description": "View the platform dashboard/analytics overview" } /* ...11 total, corrected from an earlier "9 total" — see Chapter 2 */ ]
 }
 ```
 `description` on roles is currently always `null` for every seeded role (not populated by the init
@@ -310,10 +371,58 @@ account existing. The complete set of `action` values you'll ever see, as of thi
 | `admin.force_password_reset` | `admin_user` | `{}` |
 | `plan.create` | `plan` | `{action_id, service: "payment-service", requested?, after?, success, error?}` |
 | `plan.update` | `plan` | `{action_id, service: "payment-service", requested_changes, after?, success, error?}` |
+| `subscription.entitlement_override.set` | `subscription` | `{action_id, service: "payment-service", requested?, after?, success, error?}` — new, not previously documented |
+| `subscription.entitlement_override.delete` | `subscription` | `{action_id, service: "payment-service", success, error?}` — new, not previously documented |
+| `subscription.admin_assign` | `subscription` | `{action_id, service: "payment-service", user_id, plan_id, after?, success, error?}` — new, not previously documented |
 
-For `plan.create`/`plan.update`: `success: false` entries have `error` (the downstream failure message)
-and no `after`; `success: true` entries have `after` (the resulting plan object) and no `error`. `target_id`
-is `null` for a *failed* `plan.create` (no plan was ever created to attach an ID to) but populated for
-every other row. Render `payload` as a generic key/value/JSON viewer rather than a rigid per-action
-layout — there's no schema contract across actions beyond "it's a JSON object," and the table above only
+For `plan.create`/`plan.update` and all three new `subscription.*` rows above: `success: false` entries
+have `error` (the downstream failure message) and no `after`; `success: true` entries have `after` (the
+resulting object) and no `error` — same shared pattern `EntitlementOverrideAdminService` deliberately
+copied from `PlanAdminService`. `target_id` is `null` for a *failed* `plan.create` (no plan was ever
+created to attach an ID to) but populated for every other row. Render `payload` as a generic
+key/value/JSON viewer rather than a rigid per-action layout — there's no schema contract across actions
+beyond "it's a JSON object," and the table above only
 describes current, not guaranteed-future, shapes.
+
+## 3.9 Usage — `/usage` — new, not previously documented
+
+🔒 + `usage.read`. Read-only, proxies `usage-service`'s own `/api/v1/internal/usage/*`. No `subscriptions.write`-style mutation exists here at all — this router only ever reads.
+
+### `GET /usage/platform`
+No params. Aggregate consumption across **every** user for the current billing period — no per-user
+limit concept (different users are on different plans, so there's no single number to compare "used"
+against platform-wide). Response `data`: `PlatformMetricSummary[]`, always exactly 4 entries (one per
+queryable usage metric — see below).
+```jsonc
+[
+  { "metric": "monthly_messages", "label": "Messages (Total)", "unit": "messages", "used": 184213,
+    "period_start": "2026-08-01T00:00:00Z", "period_end": "2026-09-01T00:00:00Z" }
+  // ...monthly_dm, monthly_comments, automation_runs
+]
+```
+
+### `GET /usage/{user_id}`
+`user_id` is a UUID path param (the same id as `auth.users.id` / the creator JWT `sub` claim — resolve a
+human-readable email/name for display via `GET /admin/users/{user_id}` separately, this endpoint returns
+none). Response `data`: `UsageMetricSummary[]` — **the exact same shape and exact same 4 metrics** a
+creator's own `GET /usage` (usage-service, creator-facing) returns for themselves, just for a `user_id`
+an admin supplies instead of one resolved from a JWT.
+```jsonc
+[
+  { "metric": "monthly_messages", "label": "Messages (Total)", "unit": "messages",
+    "used": 812, "limit": 1000, "remaining": 188,
+    "period_start": "2026-08-01T00:00:00Z", "period_end": "2026-09-01T00:00:00Z" }
+  // ...monthly_dm, monthly_comments, automation_runs
+]
+```
+
+**Only 4 of the platform's 9 plan-limit metrics are queryable through this router or any other** —
+`monthly_messages`, `monthly_dm`, `monthly_comments`, `automation_runs`. The other 5 (`accounts`,
+`automations`, `workflow_steps`, `message_templates`, `active_workflows` — point-in-time resource
+counts) have **no summary endpoint anywhere in this backend**, admin-facing or creator-facing. If a
+"how many automations does this user have" admin screen is needed, it has to be derived from a separate
+call this admin surface doesn't currently proxy (there is no `admin-service` route for automation-service
+at all today) — flag this as a real gap to backend rather than assuming a workaround exists. `limit: -1`/
+`remaining: -1` means unlimited, same convention as everywhere else in this backend's usage system — see
+[`../frontend-integration/10-usage-service.md`](../frontend-integration/10-usage-service.md) for the full
+creator-facing contract this admin surface mirrors.

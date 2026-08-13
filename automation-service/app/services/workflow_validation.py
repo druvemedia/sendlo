@@ -22,8 +22,12 @@ against Button Template / public-reply-specific documentation. Flagged
 inline; treat as a reasonable default, not a guaranteed Meta figure.
 """
 
-from app.core.config import get_settings
+import uuid
+
+from app.core.free_tier import FREE_TIER_FEATURES
+from sendlo_shared.entitlement import get_effective_features
 from sendlo_shared.enums import InteractionType, StepType
+from sendlo_shared.redis import RedisClient
 
 MAX_BUTTONS = 3
 ALLOWED_BUTTON_TYPES = {"web_url", "postback"}
@@ -138,23 +142,28 @@ def _validate_follow_gate(step_order: int, config: dict) -> list[dict]:
     return errors
 
 
-def _validate_follow_gate_availability(steps: list[dict]) -> list[dict]:
+async def _validate_follow_gate_availability(
+    steps: list[dict], *, user_id: uuid.UUID, redis_client: RedisClient
+) -> list[dict]:
     """A workflow-level (not per-step) gate: publishing any FOLLOW_GATE
-    step at all is refused while the feature flag is off — see
-    `Settings.instagram_follow_gate_enabled`'s docstring for the staged-
-    rollout reasoning. Independent of `_validate_follow_gate`'s shape
-    checks above, so a creator authoring a follow-gate step while the
-    feature is off still sees complete, useful validation errors for the
-    step's own config, not just this one blocking message.
+    step at all is refused unless the creator's current plan entitles them
+    to it (Follow Gate / Phase 2 — a plan-level entitlement, admin-
+    configurable via `Plan.features["workflow"]["follow_gate"]`, propagated
+    through the existing entitlement cache; no longer an env-var flag).
+    Independent of `_validate_follow_gate`'s shape checks above, so a
+    creator authoring a follow-gate step while unentitled still sees
+    complete, useful validation errors for the step's own config, not just
+    this one blocking message.
     """
     if not any(step["step_type"] == StepType.FOLLOW_GATE for step in steps):
         return []
-    if get_settings().instagram_follow_gate_enabled:
+    features = await get_effective_features(redis_client, str(user_id), free_tier_default=FREE_TIER_FEATURES)
+    if features.get("workflow", {}).get("follow_gate", False):
         return []
     return [
         _error(
             None, "follow_gate",
-            "The follow-gate feature isn't enabled on this account yet.",
+            "The follow-gate feature isn't available on your current plan.",
         )
     ]
 
@@ -216,14 +225,17 @@ def validate_basic_shape(steps: list[dict]) -> list[dict]:
     return []
 
 
-def validate_workflow(steps: list[dict]) -> list[dict]:
+async def validate_workflow(steps: list[dict], *, user_id: uuid.UUID, redis_client: RedisClient) -> list[dict]:
     """The full publish-time check: structural shape, then (only if the
     shape itself is sound) per-step-type config validation. Used both by
     `WorkflowService.publish_workflow` (raises on any error) and the
     `/automation/workflow/analyze` endpoint (reports errors without
-    raising, alongside lint warnings).
+    raising, alongside lint warnings). Async solely because of the
+    entitlement check below (a real Redis read) — every other validator
+    in this module stays plain sync shape-checking.
     """
     shape_errors = validate_basic_shape(steps)
     if shape_errors:
         return shape_errors
-    return validate_step_configs(steps) + _validate_follow_gate_availability(steps)
+    availability_errors = await _validate_follow_gate_availability(steps, user_id=user_id, redis_client=redis_client)
+    return validate_step_configs(steps) + availability_errors

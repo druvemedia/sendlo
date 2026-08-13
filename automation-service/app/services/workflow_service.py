@@ -30,12 +30,12 @@ from sendlo_shared.redis import RedisClient
 from sendlo_shared.usage import enforce_resource_limit
 
 
-def _validate_steps(steps: list[dict]) -> None:
+async def _validate_steps(steps: list[dict], *, user_id: uuid.UUID, redis_client: RedisClient) -> None:
     # Every problem found across every step, in one response — a creator
     # shouldn't have to publish repeatedly to discover each mistake one at
     # a time. Same `validate_workflow` the `/automation/workflow/analyze`
     # endpoint uses to preview errors without publishing.
-    errors = validate_workflow(steps)
+    errors = await validate_workflow(steps, user_id=user_id, redis_client=redis_client)
     if errors:
         raise ValidationException("Workflow validation failed", errors=errors)
 
@@ -115,7 +115,7 @@ class WorkflowService:
         if template_errors:
             raise ValidationException("Workflow validation failed", errors=template_errors)
 
-        _validate_steps(steps)
+        await _validate_steps(steps, user_id=user_id, redis_client=self._redis)
 
         # Usage & Limits Tracking, Phase 5: resource-count limits.
         limits = await get_effective_limits(self._redis, str(user_id), free_tier_default=FREE_TIER_LIMITS)

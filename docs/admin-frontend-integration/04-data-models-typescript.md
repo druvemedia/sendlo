@@ -141,6 +141,25 @@ fetch the page of subscriptions, then batch-resolve the distinct `user_id`s via 
 `plan_id`s via `GET /plans` (cache the plan list — it's small and unpaginated, see Chapter 3.3). There is no
 "expand"/`include` query param on this endpoint.
 
+## 4.4a Entitlement overrides — `payment-service/app/schemas/internal_admin.py::EntitlementOverrideResponse` — new, not previously documented
+
+```ts
+interface EntitlementOverrideResponse {
+  subscription_id: string;             // UUID
+  limits_override: Record<string, number>;    // only overridden keys present; -1 = unlimited, 0 = disabled
+  features_override: Record<string, unknown>; // only overridden keys present, same shape as Plan.features
+  note: string | null;                 // free-text reason an admin set this — always show it in the UI
+  created_by_admin_id: string | null;  // the admin who last set it — a plain string, not a joinable FK
+                                        // (admin.admin_users lives in a different service's schema)
+  updated_at: string;                  // ISO 8601
+}
+```
+`GET .../entitlement-overrides` returns this shape or bare `null` in `data` (no override set — not a
+`404`). `limits_override`/`features_override` are **deltas only** — any key absent here falls back to
+the subscription's plan's own value untouched; `PUT` replaces both objects wholesale (not a merge-patch),
+so always resend both halves together from a form pre-filled with the current `GET`. See
+[Chapter 3.4](03-api-reference.md#34-subscriptions--subscriptions) for the full endpoint contract.
+
 ## 4.5 Payments — `payment-service/app/schemas/internal_admin.py::InternalPaymentResponse`
 
 ```ts
@@ -164,6 +183,35 @@ interface InternalPaymentResponse {
 Same join-client-side note as Subscriptions applies for `user_id`/`plan_id`. `error_code`/
 `error_description` are only populated for failed payments — build the Payments table to conditionally show
 an error column/tooltip rather than always rendering an empty cell.
+
+## 4.5a Usage — `usage-service/app/schemas/usage.py` (proxied via `/admin/usage/*`) — new, not previously documented
+
+```ts
+type QueryableUsageMetric = "monthly_messages" | "monthly_dm" | "monthly_comments" | "automation_runs";
+
+interface UsageMetricSummary {
+  metric: QueryableUsageMetric;
+  label: string;                // human-readable, e.g. "Direct Messages"
+  unit: string;                 // e.g. "messages", "runs"
+  used: number;
+  limit: number;                 // -1 = unlimited
+  remaining: number;             // -1 = unlimited; otherwise max(limit - used, 0), pre-computed server-side
+  period_start: string;          // ISO 8601 — always the 1st of the current UTC calendar month
+  period_end: string;            // ISO 8601 — always the 1st of next UTC calendar month
+}
+// GET /usage/{user_id} → UsageMetricSummary[], always exactly 4 entries
+
+interface PlatformMetricSummary {
+  metric: QueryableUsageMetric;
+  label: string; unit: string;
+  used: number;                  // aggregate across every user — no per-user `limit` concept at this scope
+  period_start: string; period_end: string;
+}
+// GET /usage/platform → PlatformMetricSummary[], always exactly 4 entries
+```
+Only these 4 of the platform's 9 plan-limit metrics are ever queryable — see
+[Chapter 3.9](03-api-reference.md#39-usage--usage) for which 5 have no summary endpoint at all, admin or
+creator-facing.
 
 ## 4.6 Roles & permissions catalog — `admin-service/app/api/v1/roles.py`
 

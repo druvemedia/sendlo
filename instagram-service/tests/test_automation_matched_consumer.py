@@ -136,6 +136,58 @@ async def test_consumer_receives_published_automation_matched_event():
     assert received[0].comment_id == event.comment_id
 
 
+@pytest.mark.asyncio
+async def test_second_independent_consumer_does_not_block_instagram_processing():
+    """Incident replay (queue-scoped idempotency fix): a second, independent
+    consumer racing for the same event_id - representing analytics-service's/
+    usage-service's real role in the confirmed production bug, where
+    analytics-service won the shared Redis lock and instagram-service's own
+    consumer was silently skipped - must NOT prevent instagram-service's real
+    automation_matched_consumer.handle_automation_matched from running.
+    """
+    from sendlo_shared.event_bus import EventConsumer
+
+    instagram_queue = f"test-{get_settings().automation_matched_queue}-{uuid.uuid4().hex[:8]}"
+    observer_queue = f"test-observer-{uuid.uuid4().hex[:8]}"
+
+    instagram_consumer = EventConsumer(
+        automation_matched_consumer.rabbitmq_client, redis_client=automation_matched_consumer.redis_client
+    )
+    observer_consumer = EventConsumer(
+        automation_matched_consumer.rabbitmq_client, redis_client=automation_matched_consumer.redis_client
+    )
+
+    observer_received: list[AutomationMatchedEvent] = []
+
+    async def observer_handler(event):
+        observer_received.append(event)
+
+    # instagram-service's REAL handler, bound to a queue name shaped like its
+    # real one - this is what a lost race against the observer used to
+    # silently skip entirely before the fix.
+    await instagram_consumer.consume(
+        queue_name=instagram_queue, routing_keys=["automation.matched"], handler=automation_matched_consumer.handle_automation_matched
+    )
+    # The independent second consumer - stands in for analytics-service/
+    # usage-service, which also subscribe to automation.matched today.
+    await observer_consumer.consume(
+        queue_name=observer_queue, routing_keys=["automation.matched"], handler=observer_handler
+    )
+
+    event = _make_event()
+    publisher = EventPublisher(automation_matched_consumer.rabbitmq_client)
+    await publisher.publish(event)
+    await asyncio.sleep(0.5)
+
+    async with database.session_scope() as session:
+        repo = MessageDeliveryRepository(session)
+        delivery = await repo.get_by_event_id(event.event_id)
+
+    assert delivery is not None  # instagram-service's own consumer actually ran, unlike the incident
+    assert len(observer_received) == 1  # the independent observer consumer also ran
+    assert observer_received[0].event_id == event.event_id
+
+
 # ----------------------------------------------------------------------
 # Milestone 4, Checkpoint 4.1: the workflow path
 # ----------------------------------------------------------------------

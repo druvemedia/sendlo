@@ -22,7 +22,10 @@ no shared token storage.
 admin-scoped `/api/v1/internal/*` routes it calls in `auth-service`/`payment-service`, and
 `analytics-service`'s `/platform-analytics/*`, are all live, tested, and documented. **Your job is the
 client only** — do not modify backend code, and do not design around features the backend doesn't have.
-This is a genuinely small backend surface: 9 permission codes, 6 fixed roles, roughly 20 endpoints total.
+This is a genuinely small backend surface: 11 permission codes (corrected from an earlier "9" — two,
+`subscriptions.write` and `usage.read`, were added by later migrations), 6 fixed roles, roughly 34
+endpoints total across auth/dashboard/users/plans/subscriptions (including entitlement overrides and
+manual plan assignment)/payments/admins/roles/audit-logs/usage.
 Read the docs below before assuming anything is missing — most "obvious admin panel features" (user
 suspend/ban, subscription cancel, refund issuing, custom roles) are **deliberately not built** in this MVP;
 see §2's non-negotiable rule 2.

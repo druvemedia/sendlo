@@ -204,13 +204,15 @@ class Settings(BaseServiceSettings):
     watermark_events_queue: str = Field(default="watermark_events", alias="WATERMARK_EVENTS_QUEUE")
 
     # --- Follow to Get Link (FOLLOW_GATE step type) ---
-    # Defense-in-depth copy of automation-service's own publish-time gate
-    # (`instagram_follow_gate_enabled` there) — a workflow can never be
-    # PUBLISHED with a FOLLOW_GATE step while that flag is off, so this
-    # should never actually be reached with this one off in a healthy
-    # deployment; it exists only to fail loudly (not silently execute a
-    # real Meta call) if the two services' configs ever drift.
-    instagram_follow_gate_enabled: bool = Field(default=False, alias="INSTAGRAM_FOLLOW_GATE")
+    # Follow Gate / Phase 2: the old `instagram_follow_gate_enabled`
+    # deployment-wide flag (a defense-in-depth copy of automation-service's
+    # own env var) is removed — it was already dead code (never read
+    # anywhere in this service beyond its own definition). Runtime
+    # authorization is now the live entitlement check in
+    # `WorkflowEngine._start_follow_gate` (Plan.features["workflow"]
+    # ["follow_gate"], via the entitlement cache), re-checked on every
+    # execution attempt, not a one-time deployment switch.
+    #
     # Verification-attempt rate limits — separate from meta_rate_limit_*
     # above (Meta *send* rate limiting), see FollowGateRateLimiter's
     # module docstring.

@@ -36,6 +36,12 @@ class EntitlementCacheEntry(BaseModel):
     subscription_active: bool
     plan_id: str | None = None
     limits: dict[str, int] = Field(default_factory=dict)
+    # Effective (plan defaults merged with any subscription-level
+    # features_override) plan feature flags, domain-grouped exactly like
+    # Plan.features itself (e.g. {"workflow": {"follow_gate": true}}) - a
+    # generic passthrough, not a bespoke per-feature field, so a new
+    # plan-gated feature never needs another shared-lib/event/cache change.
+    features: dict = Field(default_factory=dict)
     # The billing period - informational only (see EntitlementChangedEvent's
     # docstring). The usage gate uses sendlo_shared.usage.current_usage_period
     # instead, never these fields.

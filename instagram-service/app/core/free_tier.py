@@ -23,3 +23,7 @@ FREE_TIER_LIMITS: dict[str, int] = {
     "monthly_comments": 1000,
     "monthly_dm": 1000,
 }
+
+# Follow Gate / Phase 2: Free tier has no plan-gated features at all - same
+# fail-open-to-Free-tier reasoning as FREE_TIER_LIMITS above.
+FREE_TIER_FEATURES: dict = {}

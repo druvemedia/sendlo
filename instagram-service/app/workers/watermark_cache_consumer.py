@@ -47,6 +47,7 @@ async def handle_entitlement_changed(event: BaseEvent) -> None:
             subscription_active=event.subscription_active,
             plan_id=event.plan_id,
             limits=event.limits,
+            features=event.features,
             period_start=event.period_start,
             period_end=event.period_end,
         ).model_dump(mode="json"),

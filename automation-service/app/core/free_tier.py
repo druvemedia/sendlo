@@ -25,3 +25,9 @@ FREE_TIER_LIMITS: dict[str, int] = {
     "monthly_dm": 1000,
     "automation_runs": 1000,
 }
+
+# Follow Gate / Phase 2: Free tier has no plan-gated features at all (no
+# Subscription row exists to publish an EntitlementChangedEvent in the
+# first place) - same fail-open-to-Free-tier reasoning as FREE_TIER_LIMITS
+# above, just an empty dict since nothing is enabled by default.
+FREE_TIER_FEATURES: dict = {}

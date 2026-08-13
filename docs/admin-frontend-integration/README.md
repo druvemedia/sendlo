@@ -22,7 +22,7 @@ that should shape how you build the auth layer and the Audit Logs screen.
 
 1. [Overview & Authentication](01-overview-and-auth.md) — what the Admin Panel is, base URLs, the admin
    JWT trust domain, the access+refresh token model, login/refresh/logout/password-reset/bootstrap/`me`.
-2. [RBAC & Permissions](02-rbac-and-permissions.md) — the 6 roles, 9 permission codes, how to gate routes
+2. [RBAC & Permissions](02-rbac-and-permissions.md) — the 6 roles, 11 permission codes, how to gate routes
    and UI, and the create-admin-then-assign-role flow.
 3. [API Reference](03-api-reference.md) — every endpoint, request/response shape, query params, and
    permission required.

@@ -14,6 +14,15 @@
 > password reset, a Super-Admin-forced password reset, timing-attack-resistant login, and last-Super-Admin
 > deletion guards. §1 and §2 below now describe the **current, fixed** behavior; §8's original priority
 > recommendations #1–#3 are now done and have been struck from the list.
+>
+> **Second revision notice**: "Usage & Limits Tracking" landed after the pass above and was never folded
+> into this report — the executive summary's counts below (9 permission codes, 9 route groups, "one
+> mutation surface") were accurate at the time and are **not current**. The real, current numbers: **11**
+> permission codes (`subscriptions.write` and `usage.read` added), **10** route groups (a new `/usage`
+> group), a **fourth** thin HTTP client (`UsageServiceClient`), and a **second** mutation surface that
+> touches another service's business data — subscription entitlement overrides and manual plan assignment,
+> gated by the new `subscriptions.write` (granted only to `SUPER_ADMIN` by default). Full detail:
+> [`admin-frontend-integration/03-api-reference.md` §3.4/§3.9](admin-frontend-integration/03-api-reference.md).
 
 ---
 
@@ -22,11 +31,13 @@
 `admin-service` is a small, cleanly-scoped backend: its own Postgres schema (`admin`) holds only
 `admin_users`/`admin_roles`/`permissions`/`role_permissions`/`admin_user_roles`/`admin_sessions`/
 `admin_audit_log` — no shadow copy of any creator, plan, subscription, or payment data. Everything else is
-read (and, for plans, written) through three thin HTTP clients (`AuthServiceClient`, `PaymentServiceClient`,
-`AnalyticsServiceClient`) that call the owning service's own `/api/v1/internal/*` routes over the Docker
-network, authenticated by a shared `ADMIN_SERVICE_CREDENTIAL` bearer token. This is a deliberately narrow
-MVP: **9 permission codes, 6 fixed roles, 9 route groups, exactly one mutation surface that touches another
-service's business data (plan pricing)**. Nothing here is speculative — every endpoint below is live,
+read (and, for plans and subscription entitlement overrides, written) through four thin HTTP clients
+(`AuthServiceClient`, `PaymentServiceClient`, `AnalyticsServiceClient`, `UsageServiceClient`) that call the
+owning service's own `/api/v1/internal/*` routes over the Docker network, authenticated by a shared
+`ADMIN_SERVICE_CREDENTIAL` bearer token. This is a deliberately narrow MVP: **11 permission codes, 6 fixed
+roles, 10 route groups, two mutation surfaces that touch another service's business data (plan pricing;
+subscription entitlement overrides/manual plan assignment)** — see the second revision notice above.
+Nothing here is speculative — every endpoint below is live,
 tested (`admin-service/tests/`, `auth-service/tests/test_internal_users_api.py`,
 `auth-service/tests/test_internal_otp_api.py`, `payment-service/tests/test_internal_*_api.py`), and
 reachable today.
@@ -157,8 +168,12 @@ What to know for the Audit Logs and Plans screens:
 ## 3. RBAC is a fixed, non-extensible catalog — no "create custom role" path
 
 `GET /api/v1/admin/roles` is read-only (`admin-service/app/api/v1/roles.py`) and the 6 roles
-(`SUPER_ADMIN`, `ADMIN`, `SUPPORT`, `ANALYST`, `FINANCE`, `OPERATIONS`) plus 9 permission codes are seeded
-once, in the init Alembic migration (`admin-service/alembic/versions/f3a8c2d1e6b9_init.py`) — there is no
+(`SUPER_ADMIN`, `ADMIN`, `SUPPORT`, `ANALYST`, `FINANCE`, `OPERATIONS`) are seeded once, in the init
+Alembic migration (`admin-service/alembic/versions/f3a8c2d1e6b9_init.py`), which also seeded the first 9
+permission codes — **two more, `subscriptions.write` and `usage.read`, were added later by their own
+migrations** (`c3d8f2a591b7`, `d4e9f7a2b5c1`), bringing the current total to 11 — see the second revision
+notice at the top of this report. Permission codes ARE independently, additively extensible via a new
+migration (unlike roles, which have never gained a new one) — there is no
 `POST /roles` anywhere. `POST /admins/{id}/roles` only accepts a `role` string that must exactly match one
 of the seeded names (`RbacRepository.get_role_by_name`, case-sensitive, raises `ValidationException` for
 anything else). **Do not build a "create new role" or "edit role permissions" screen** — there is no

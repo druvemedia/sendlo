@@ -15,3 +15,6 @@ venv/
 
 .DS_Store
 .venv_test/
+
+docker-compose.override.yml
+docker-compose.yml

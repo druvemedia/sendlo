@@ -84,6 +84,7 @@ async def test_handle_entitlement_changed_also_writes_the_entitlement_cache():
         plan_id=plan_id,
         subscription_active=True,
         limits={"monthly_dm": 10000, "accounts": 3},
+        features={"workflow": {"follow_gate": True}},
         period_start=period_start,
         period_end=period_end,
     )
@@ -95,6 +96,7 @@ async def test_handle_entitlement_changed_also_writes_the_entitlement_cache():
     assert entry.subscription_active is True
     assert entry.plan_id == plan_id
     assert entry.limits == {"monthly_dm": 10000, "accounts": 3}
+    assert entry.features == {"workflow": {"follow_gate": True}}
     assert entry.period_start == period_start
     assert entry.period_end == period_end
 

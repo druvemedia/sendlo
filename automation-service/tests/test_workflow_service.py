@@ -457,9 +457,8 @@ async def test_custom_message_workflow_still_publishes_unchanged(db_session, red
 # Follow to Get Link — Automation.follow_gate_enabled denormalization
 # ----------------------------------------------------------------------
 
-import app.services.workflow_validation as workflow_validation_module  # noqa: E402
-from app.core.config import Settings  # noqa: E402
 from app.repositories.automation_repository import AutomationRepository as _AutomationRepository  # noqa: E402
+from sendlo_shared.cache import EntitlementCacheEntry, entitlement_cache_key  # noqa: E402
 
 _FOLLOW_GATE_STEP = {
     "step_order": 0,
@@ -472,16 +471,28 @@ _FOLLOW_GATE_STEP = {
 }
 
 
-def _with_follow_gate_flag_enabled(monkeypatch) -> None:
-    monkeypatch.setattr(
-        workflow_validation_module, "get_settings", lambda: Settings(INSTAGRAM_FOLLOW_GATE=True)
+_GENEROUS_LIMITS = {"workflow_steps": 20, "active_workflows": 10}
+
+
+async def _seed_follow_gate_entitled(redis_client, user_id) -> None:
+    # limits must be seeded too, not just features - an entitlement cache
+    # entry that EXISTS is authoritative (unlike a missing entry, which
+    # falls back to FREE_TIER_LIMITS); leaving `limits={}` here would make
+    # publish_workflow's own resource-limit checks (workflow_steps,
+    # active_workflows) see a real entitled 0-limit plan and reject the
+    # publish for an unrelated reason.
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(
+            subscription_active=True, limits=_GENEROUS_LIMITS, features={"workflow": {"follow_gate": True}}
+        ).model_dump(mode="json"),
     )
 
 
-async def test_publishing_a_follow_gate_step_sets_follow_gate_enabled(db_session, redis_client, monkeypatch):
-    _with_follow_gate_flag_enabled(monkeypatch)
+async def test_publishing_a_follow_gate_step_sets_follow_gate_enabled(db_session, redis_client):
     service, _ = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
+    await _seed_follow_gate_entitled(redis_client, user_id)
     automation_id = await _make_automation(db_session, user_id=user_id)
 
     await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=[_FOLLOW_GATE_STEP])
@@ -501,10 +512,10 @@ async def test_publishing_without_a_follow_gate_step_leaves_it_false(db_session,
     assert automation.follow_gate_enabled is False
 
 
-async def test_republishing_without_a_follow_gate_step_turns_it_back_off(db_session, redis_client, monkeypatch):
-    _with_follow_gate_flag_enabled(monkeypatch)
+async def test_republishing_without_a_follow_gate_step_turns_it_back_off(db_session, redis_client):
     service, _ = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
+    await _seed_follow_gate_entitled(redis_client, user_id)
     automation_id = await _make_automation(db_session, user_id=user_id)
     await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=[_FOLLOW_GATE_STEP])
 
@@ -514,13 +525,13 @@ async def test_republishing_without_a_follow_gate_step_turns_it_back_off(db_sess
     assert automation.follow_gate_enabled is False
 
 
-async def test_draft_publish_does_not_set_follow_gate_enabled(db_session, redis_client, monkeypatch):
+async def test_draft_publish_does_not_set_follow_gate_enabled(db_session, redis_client):
     """activate=False (the migration-script-only draft path) must not flip
     the flag on for a workflow that isn't actually live yet — same guard
     workflow_id/workflow_version's own repoint already uses."""
-    _with_follow_gate_flag_enabled(monkeypatch)
     service, _ = _make_service(db_session, redis_client)
     user_id = uuid.uuid4()
+    await _seed_follow_gate_entitled(redis_client, user_id)
     automation_id = await _make_automation(db_session, user_id=user_id)
 
     await service.publish_workflow(
@@ -529,3 +540,48 @@ async def test_draft_publish_does_not_set_follow_gate_enabled(db_session, redis_
 
     automation = await _AutomationRepository(db_session).get_by_id(automation_id)
     assert automation.follow_gate_enabled is False
+
+
+# Scenario D/E: upgrade/downgrade reflected on the very next publish attempt,
+# no manual intervention - entitlement is re-read live from Redis every call.
+async def test_upgrade_then_publish_succeeds_after_entitlement_cache_updates(db_session, redis_client):
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    automation_id = await _make_automation(db_session, user_id=user_id)
+
+    with pytest.raises(ValidationException):
+        await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=[_FOLLOW_GATE_STEP])
+
+    await _seed_follow_gate_entitled(redis_client, user_id)  # simulates the upgrade's EntitlementChangedEvent landing
+
+    await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=[_FOLLOW_GATE_STEP])
+    automation = await _AutomationRepository(db_session).get_by_id(automation_id)
+    assert automation.follow_gate_enabled is True
+
+
+async def test_downgrade_blocks_new_follow_gate_publishes_but_does_not_touch_existing_automation(
+    db_session, redis_client
+):
+    service, _ = _make_service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    await _seed_follow_gate_entitled(redis_client, user_id)
+    automation_id = await _make_automation(db_session, user_id=user_id)
+    await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=[_FOLLOW_GATE_STEP])
+    automation = await _AutomationRepository(db_session).get_by_id(automation_id)
+    assert automation.follow_gate_enabled is True
+
+    # Simulate a downgrade's EntitlementChangedEvent landing - follow_gate flips false.
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(
+            subscription_active=True, limits=_GENEROUS_LIMITS, features={"workflow": {"follow_gate": False}}
+        ).model_dump(mode="json"),
+    )
+
+    # The already-published automation/step config is untouched by the cache change alone.
+    automation = await _AutomationRepository(db_session).get_by_id(automation_id)
+    assert automation.follow_gate_enabled is True
+
+    # But a *new* publish attempt with a FOLLOW_GATE step is rejected.
+    with pytest.raises(ValidationException):
+        await service.publish_workflow(user_id=user_id, automation_id=automation_id, steps=[_FOLLOW_GATE_STEP])

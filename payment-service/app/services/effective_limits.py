@@ -18,3 +18,29 @@ def compute_effective_limits(*, plan_limits: dict[str, int], override: dict[str,
     if override:
         effective.update(override)
     return effective
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def compute_effective_features(*, plan_features: dict, override: dict | None = None) -> dict:
+    """`features` counterpart to `compute_effective_limits` - but a DEEP
+    merge, not a shallow one: `features` is nested/domain-grouped (e.g.
+    {"workflow": {"follow_gate": ..., "wait_step": ...}}), so a shallow
+    `dict.update()` would let a features_override of
+    {"workflow": {"follow_gate": true}} silently wipe out the plan's own
+    workflow.wait_step/workflow.builder values for that one subscription -
+    wrong for what's meant to be a surgical, single-key exception. Override
+    wins per-leaf-key, recursively; a key absent from override falls back
+    to the plan's own value untouched, same as compute_effective_limits.
+    """
+    if not override:
+        return dict(plan_features)
+    return _deep_merge(plan_features, override)

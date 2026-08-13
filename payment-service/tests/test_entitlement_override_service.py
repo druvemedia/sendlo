@@ -155,6 +155,57 @@ async def test_setting_an_override_publishes_effective_not_raw_plan_limits(db_se
     assert republished.limits == {"accounts": 500, "monthly_dm": 100000}  # merged, override wins
 
 
+async def test_setting_a_features_override_publishes_effective_deep_merged_features(db_session):
+    """Follow Gate / Phase 2, Scenario F equivalent via a subscription-level
+    override rather than a plan-wide admin edit: features_override is now a
+    real, functional input to the published entitlement, deep-merged (not
+    shallow) so a single overridden leaf key doesn't wipe out the plan's
+    other feature domains for this one subscription."""
+    plan = await _make_enterprise_like_plan(db_session)
+    plan.features = {"workflow": {"follow_gate": False, "wait_step": True}, "support": {"priority": False}}
+    await PlanRepository(db_session).save(plan)
+    publisher = FakeEventPublisher()
+    subscription = await _assign(db_session, publisher=publisher, plan=plan)
+    service = _override_service(db_session, publisher=publisher)
+    publisher.published.clear()
+
+    await service.set_override(
+        subscription_id=subscription.id,
+        admin_user_id="admin-1",
+        limits_override={},
+        features_override={"workflow": {"follow_gate": True}},
+        note="Enterprise deal includes Follow Gate",
+    )
+
+    assert len(publisher.published) == 1
+    republished = publisher.published[0]
+    assert republished.event_name == "entitlement.changed"
+    assert republished.features == {
+        "workflow": {"follow_gate": True, "wait_step": True},  # follow_gate overridden, wait_step untouched
+        "support": {"priority": False},  # untouched domain, not wiped out by the deep merge
+    }
+
+
+async def test_removing_a_features_override_falls_back_to_plan_defaults(db_session):
+    plan = await _make_enterprise_like_plan(db_session)
+    plan.features = {"workflow": {"follow_gate": False}}
+    await PlanRepository(db_session).save(plan)
+    publisher = FakeEventPublisher()
+    subscription = await _assign(db_session, publisher=publisher, plan=plan)
+    service = _override_service(db_session, publisher=publisher)
+    await service.set_override(
+        subscription_id=subscription.id, admin_user_id="admin-1",
+        limits_override={}, features_override={"workflow": {"follow_gate": True}}, note=None,
+    )
+    publisher.published.clear()
+
+    deleted = await service.delete_override(subscription_id=subscription.id)
+
+    assert deleted is True
+    assert len(publisher.published) == 1
+    assert publisher.published[0].features == {"workflow": {"follow_gate": False}}  # back to plan default
+
+
 async def test_removing_an_override_falls_back_to_plan_defaults(db_session):
     plan = await _make_enterprise_like_plan(db_session, limits={"accounts": 10, "monthly_dm": 100000})
     publisher = FakeEventPublisher()
