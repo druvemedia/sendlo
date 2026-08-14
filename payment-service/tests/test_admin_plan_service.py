@@ -151,6 +151,58 @@ async def test_update_plan_rejects_unknown_limits_key(db_session):
 
 
 @pytest.mark.asyncio
+async def test_create_plan_rejects_follow_gate_nested_under_instagram_instead_of_workflow(db_session):
+    """The Follow Gate entitlement investigation's exact production bug:
+    `follow_gate` must live at `workflow.follow_gate` (what automation-
+    service's `_validate_follow_gate_availability` actually reads) - nesting
+    it under `instagram` instead is a silently-inert typo, now rejected at
+    save time by the feature registry the same way an unknown `limits` key
+    already is."""
+    service = _service(db_session)
+
+    with pytest.raises(ValidationException):
+        await service.create_plan(
+            admin_user_id="admin-1",
+            data={
+                "slug": f"badfeature-{uuid.uuid4().hex[:8]}", "name": "Bad Feature", "amount": 100,
+                "billing_interval": "MONTHLY", "features": {"instagram": {"follow_gate": True}},
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_plan_accepts_follow_gate_under_workflow(db_session):
+    service = _service(db_session)
+
+    plan = await service.create_plan(
+        admin_user_id="admin-1",
+        data={
+            "slug": f"goodfeature-{uuid.uuid4().hex[:8]}", "name": "Good Feature", "amount": 100,
+            "billing_interval": "MONTHLY", "features": {"workflow": {"follow_gate": True}},
+        },
+    )
+
+    assert plan.features == {"workflow": {"follow_gate": True}}
+
+
+@pytest.mark.asyncio
+async def test_update_plan_rejects_follow_gate_nested_under_instagram_instead_of_workflow(db_session):
+    plan_repo = PlanRepository(db_session)
+    plan = await plan_repo.create(
+        Plan(
+            slug=f"updbadfeature-{uuid.uuid4().hex[:8]}", name="Updatable", amount=100, currency="INR",
+            billing_interval=BillingInterval.MONTHLY,
+        )
+    )
+    service = _service(db_session)
+
+    with pytest.raises(ValidationException):
+        await service.update_plan(
+            admin_user_id="admin-1", plan_id=plan.id, changes={"features": {"instagram": {"follow_gate": True}}}
+        )
+
+
+@pytest.mark.asyncio
 async def test_update_plan_non_reprice_field_does_not_clear_provider_plan_id(db_session):
     plan_repo = PlanRepository(db_session)
     plan = await plan_repo.create(

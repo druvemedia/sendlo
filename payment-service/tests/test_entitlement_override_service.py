@@ -251,6 +251,23 @@ async def test_set_override_rejects_unknown_metric_key(db_session):
         )
 
 
+async def test_set_override_rejects_follow_gate_nested_under_instagram_instead_of_workflow(db_session):
+    """The Follow Gate entitlement investigation's exact production bug,
+    reachable via the override path too: `follow_gate` must be set at
+    `workflow.follow_gate`, not `instagram.follow_gate` - the latter is
+    never read by any consumer."""
+    plan = await _make_enterprise_like_plan(db_session)
+    publisher = FakeEventPublisher()
+    subscription = await _assign(db_session, publisher=publisher, plan=plan)
+    service = _override_service(db_session, publisher=publisher)
+
+    with pytest.raises(ValidationException):
+        await service.set_override(
+            subscription_id=subscription.id, admin_user_id="admin-1",
+            limits_override={}, features_override={"instagram": {"follow_gate": True}}, note=None,
+        )
+
+
 async def test_set_override_raises_not_found_for_unknown_subscription(db_session):
     publisher = FakeEventPublisher()
     service = _override_service(db_session, publisher=publisher)

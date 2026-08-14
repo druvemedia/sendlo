@@ -19,6 +19,7 @@ from app.repositories.entitlement_override_repository import EntitlementOverride
 from app.repositories.subscription_repository import SubscriptionRepository
 from app.services.subscription_service import SubscriptionService
 from sendlo_shared.exceptions import NotFoundException, ValidationException
+from sendlo_shared.feature_registry import find_unknown_feature_paths
 from sendlo_shared.usage import is_known_metric
 
 
@@ -29,6 +30,14 @@ def _validate_limits_override_keys(limits_override: dict) -> None:
     unknown = [key for key in limits_override if not is_known_metric(key)]
     if unknown:
         raise ValidationException(f"Unknown usage metric key(s) in limits_override: {sorted(unknown)}")
+
+
+def _validate_features_override_keys(features_override: dict) -> None:
+    """`features_override` counterpart — same reasoning as
+    `_validate_limits_override_keys`, one level down."""
+    unknown = find_unknown_feature_paths(features_override)
+    if unknown:
+        raise ValidationException(f"Unknown feature key(s) in features_override: {sorted(unknown)}")
 
 
 class EntitlementOverrideService:
@@ -68,6 +77,7 @@ class EntitlementOverrideService:
         if await self._subscriptions.get_by_id(subscription_id) is None:
             raise NotFoundException("Subscription not found")
         _validate_limits_override_keys(limits_override)
+        _validate_features_override_keys(features_override)
 
         override = await self._overrides.upsert(
             subscription_id=subscription_id,

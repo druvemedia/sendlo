@@ -309,6 +309,35 @@ async def test_shape_errors_still_reported_even_while_unentitled(redis_client):
     assert "prompt_message_template" in fields
 
 
+# Reported production bug: a plan's `features` had `follow_gate: true`
+# nested under `instagram` (never read by any consumer) instead of under
+# `workflow` (the actual entitlement path this check reads) - the missing
+# `workflow.follow_gate` correctly still blocks publish; this pins that the
+# stray `instagram.follow_gate` key has no effect, confirming it's not a
+# legacy/alternate path this check ever needs to fall back to.
+@pytest.mark.asyncio
+async def test_publish_rejected_when_only_instagram_follow_gate_is_set_without_workflow_follow_gate(redis_client):
+    user_id = uuid.uuid4()
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(
+            subscription_active=True,
+            features={
+                "instagram": {
+                    "enabled": True, "follow_gate": True, "hide_comment": True, "public_reply": True,
+                    "require_follow": True, "follow_verification": True, "interactive_buttons": True,
+                },
+                "workflow": {"builder": True, "wait_step": True, "media_specific_automation": True},
+            },
+        ).model_dump(mode="json"),
+    )
+    steps = [_step(0, "FOLLOW_GATE", _VALID_FOLLOW_GATE_CONFIG)]
+
+    errors = await validate_workflow(steps, user_id=user_id, redis_client=redis_client)
+
+    assert any(e["field"] == "follow_gate" and "isn't available" in e["message"] for e in errors)
+
+
 # Scenario G: a direct API-level publish call while unentitled is rejected -
 # same mechanism as the tests above, this just spells out the "API bypass"
 # framing explicitly.

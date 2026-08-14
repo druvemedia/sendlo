@@ -34,6 +34,7 @@ from app.models.plan import Plan
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.plan_repository import PlanRepository
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
+from sendlo_shared.feature_registry import find_unknown_feature_paths
 from sendlo_shared.usage import is_known_metric
 
 _MUTABLE_FIELDS = {
@@ -54,6 +55,17 @@ def _validate_limits_keys(limits: dict) -> None:
         raise ValidationException(f"Unknown usage metric key(s) in limits: {sorted(unknown)}")
 
 
+def _validate_features_keys(features: dict) -> None:
+    """Same registry check `_validate_limits_keys` applies to `Plan.limits`,
+    one level down: a `features` leaf path nothing downstream reads (e.g. a
+    plan-gated feature nested under the wrong domain) is exactly as
+    unenforceable as an unknown `limits` key — reject it here rather than
+    letting it reach the database looking valid."""
+    unknown = find_unknown_feature_paths(features)
+    if unknown:
+        raise ValidationException(f"Unknown feature key(s) in features: {sorted(unknown)}")
+
+
 class AdminPlanService:
     def __init__(self, *, plan_repo: PlanRepository, audit_log_repo: AuditLogRepository) -> None:
         self._plan_repo = plan_repo
@@ -72,6 +84,7 @@ class AdminPlanService:
             raise ValidationException(f"Invalid billing_interval '{data['billing_interval']}'") from exc
 
         _validate_limits_keys(data.get("limits", {}))
+        _validate_features_keys(data.get("features", {}))
 
         plan = Plan(
             slug=data["slug"],
@@ -108,6 +121,8 @@ class AdminPlanService:
             raise ValidationException(f"Fields not editable via this endpoint: {sorted(unknown)}")
         if "limits" in changes:
             _validate_limits_keys(changes["limits"])
+        if "features" in changes:
+            _validate_features_keys(changes["features"])
 
         before = {field: getattr(plan, field) for field in changes}
         reprice = bool(_REPRICE_FIELDS & set(changes))
