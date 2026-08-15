@@ -160,6 +160,7 @@ async def _handle_interaction(signal: InteractionSignal) -> None:
             "interaction_type": signal.interaction_type.value,
             "payload": signal.payload,
             "title": signal.title,
+            "interaction_id": signal.interaction_id,
         }
 
         engine = _make_engine(session, settings)

@@ -120,9 +120,20 @@ def _validate_follow_gate(step_order: int, config: dict) -> list[dict]:
     source of truth (see this module's own docstring). Whether the feature
     is *allowed to be published at all* is a separate, workflow-level
     check — see `_validate_follow_gate_availability`.
+
+    `confirm_message_template` (required, same as the other three): the
+    initial "click to confirm" access message a FOLLOW_GATE step now sends
+    first, before ever checking follow status — see
+    `WorkflowEngine._start_follow_gate`'s docstring for the full two-phase
+    flow this enables (a creator no longer chains a separate SEND_DM step
+    before FOLLOW_GATE to get an initial message, which was the exact
+    cause of the reported "two messages sent back-to-back" bug: that
+    SEND_DM step completed unconditionally with no real pause before it).
     """
     errors: list[dict] = []
-    for field in ("prompt_message_template", "retry_message_template", "unavailable_message_template"):
+    for field in (
+        "confirm_message_template", "prompt_message_template", "retry_message_template", "unavailable_message_template",
+    ):
         if not config.get(field):
             errors.append(_error(step_order, field, f"{field} is required"))
 

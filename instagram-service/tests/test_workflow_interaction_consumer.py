@@ -190,6 +190,7 @@ async def test_resumes_on_postback_when_accepted():
         "interaction_type": "POSTBACK",
         "payload": "confirm_follow",
         "title": "I've Followed You",
+        "interaction_id": event.event_id,
     }
 
 
@@ -235,7 +236,9 @@ async def test_message_resolved_by_records_text():
 
     async with database.session_scope() as session:
         steps = await WorkflowExecutionRepository(session).list_steps_for_execution(execution_id)
-    assert steps[0].resolved_by == {"interaction_type": "MESSAGE", "payload": "READY", "title": None}
+    assert steps[0].resolved_by == {
+        "interaction_type": "MESSAGE", "payload": "READY", "title": None, "interaction_id": event.event_id,
+    }
 
 
 @pytest.mark.asyncio
@@ -329,6 +332,7 @@ async def fake_graph_client():
 
 
 _FOLLOW_GATE_CONFIG = {
+    "confirm_message_template": "Click below to get access!",
     "prompt_message_template": "Please follow!",
     "retry_message_template": "Still not following.",
     "unavailable_message_template": "Can't verify right now.",
@@ -419,3 +423,101 @@ async def test_typed_message_is_ignored_by_a_waiting_follow_gate_step(fake_graph
     async with database.session_scope() as session:
         execution = await WorkflowExecutionRepository(session).get_by_id(execution_id)
     assert execution.status == WorkflowExecutionStatus.WAITING
+
+
+@pytest.mark.asyncio
+async def test_im_following_tap_after_a_not_following_confirm_tap_verifies_and_delivers(fake_graph_client):
+    """Two real, sequential postback deliveries through the actual
+    consumer path - a Confirm tap (not following, real gate prompt shown)
+    followed by an "I'm Following" tap (now following) - both resume the
+    SAME execution/step (no second execution is ever created), and the
+    step only completes on the second, real, awaited FOLLOWING result."""
+    account_id = await _make_account()
+    execution_id = await _make_waiting_follow_gate_execution(instagram_account_id=account_id, sender_id="fan-1")
+
+    fake_graph_client.next_is_user_follow_business = False
+    confirm_event = _make_postback_event(
+        instagram_account_id=str(account_id), sender_id="fan-1", payload="follow_gate_confirm", title="Confirm"
+    )
+    await workflow_interaction_consumer.handle_instagram_postback_received(confirm_event)
+
+    async with database.session_scope() as session:
+        repo = WorkflowExecutionRepository(session)
+        execution = await repo.get_by_id(execution_id)
+        steps = await repo.list_steps_for_execution(execution_id)
+    assert execution.status == WorkflowExecutionStatus.WAITING  # still gating, not delivered
+    assert steps[0].status == WorkflowExecutionStatus.WAITING
+
+    fake_graph_client.next_is_user_follow_business = True
+    im_following_event = _make_postback_event(
+        instagram_account_id=str(account_id), sender_id="fan-1", payload="follow_gate_verify", title="I'm Following"
+    )
+    await workflow_interaction_consumer.handle_instagram_postback_received(im_following_event)
+
+    assert len(fake_graph_client.get_user_follow_status_calls) == 2  # one real check per tap
+    async with database.session_scope() as session:
+        repo = WorkflowExecutionRepository(session)
+        execution = await repo.get_by_id(execution_id)
+        steps = await repo.list_steps_for_execution(execution_id)
+    assert execution.status == WorkflowExecutionStatus.IN_PROGRESS
+    assert steps[0].status == WorkflowExecutionStatus.COMPLETED
+    assert steps[0].resolved_by["interaction_id"] == im_following_event.event_id
+
+
+@pytest.mark.asyncio
+async def test_im_following_tap_verification_still_failing_keeps_execution_waiting(fake_graph_client):
+    """Verification failing on the "I'm Following" tap must NOT deliver
+    the actual protected message - the execution stays in the Follow Gate
+    waiting state so the fan can retry."""
+    account_id = await _make_account()
+    execution_id = await _make_waiting_follow_gate_execution(instagram_account_id=account_id, sender_id="fan-1")
+    fake_graph_client.next_is_user_follow_business = False
+
+    confirm_event = _make_postback_event(
+        instagram_account_id=str(account_id), sender_id="fan-1", payload="follow_gate_confirm", title="Confirm"
+    )
+    await workflow_interaction_consumer.handle_instagram_postback_received(confirm_event)
+
+    im_following_event = _make_postback_event(
+        instagram_account_id=str(account_id), sender_id="fan-1", payload="follow_gate_verify", title="I'm Following"
+    )
+    await workflow_interaction_consumer.handle_instagram_postback_received(im_following_event)
+
+    assert len(fake_graph_client.get_user_follow_status_calls) == 2
+    async with database.session_scope() as session:
+        repo = WorkflowExecutionRepository(session)
+        execution = await repo.get_by_id(execution_id)
+        steps = await repo.list_steps_for_execution(execution_id)
+    assert steps[0].status == WorkflowExecutionStatus.WAITING  # protected message NOT sent
+    assert execution.status == WorkflowExecutionStatus.WAITING
+
+
+@pytest.mark.asyncio
+async def test_worker_restart_can_still_resume_a_waiting_follow_gate_execution(fake_graph_client):
+    """Execution/step state is Postgres-persisted, not held in any
+    in-process object - a fresh `WorkflowExecutionRepository`/consumer
+    call (standing in for a restarted worker process) reads the SAME
+    WAITING row and resumes it correctly, proving restart-safety."""
+    account_id = await _make_account()
+    execution_id = await _make_waiting_follow_gate_execution(instagram_account_id=account_id, sender_id="fan-1")
+    fake_graph_client.next_is_user_follow_business = True
+
+    # A brand-new session/repo lookup, exactly what a freshly restarted
+    # worker process would do on its first poll - no shared in-memory
+    # state with whatever created the WAITING row above.
+    async with database.session_scope() as session:
+        repo = WorkflowExecutionRepository(session)
+        execution_before = await repo.get_by_id(execution_id)
+        step_before = await repo.get_waiting_step(execution_id)
+    assert execution_before.status == WorkflowExecutionStatus.WAITING
+    assert step_before.status == WorkflowExecutionStatus.WAITING
+
+    event = _make_postback_event(instagram_account_id=str(account_id), sender_id="fan-1", payload="follow_gate_verify")
+    await workflow_interaction_consumer.handle_instagram_postback_received(event)
+
+    async with database.session_scope() as session:
+        repo = WorkflowExecutionRepository(session)
+        execution_after = await repo.get_by_id(execution_id)
+        steps = await repo.list_steps_for_execution(execution_id)
+    assert execution_after.status == WorkflowExecutionStatus.IN_PROGRESS
+    assert steps[0].status == WorkflowExecutionStatus.COMPLETED

@@ -65,15 +65,21 @@ _FOLLOW_CHECK_LOG_EVENTS = {
 }
 
 
-def _follow_gate_log_context(execution: WorkflowExecution, step: WorkflowExecutionStep) -> dict:
-    return {
+def _follow_gate_log_context(
+    execution: WorkflowExecution, step: WorkflowExecutionStep, *, resolved_by: dict | None = None
+) -> dict:
+    context = {
+        "workflow_execution_id": str(execution.id),
         "automation_id": str(execution.automation_id),
+        "user_id": str(execution.user_id),
         "instagram_account_id": str(execution.instagram_account_id),
         "instagram_user_id": execution.recipient_id,
-        "workflow_execution_id": str(execution.id),
         "step_order": step.step_order,
         "attempt": step.attempts,
     }
+    if resolved_by is not None and resolved_by.get("interaction_id") is not None:
+        context["interaction_id"] = resolved_by["interaction_id"]
+    return context
 
 
 class WorkflowEngine:
@@ -263,10 +269,25 @@ class WorkflowEngine:
     async def _start_follow_gate(self, execution: WorkflowExecution, step: WorkflowExecutionStep) -> None:
         """`FOLLOW_GATE` performs a real Meta call (unlike `WAIT_FOR_MESSAGE`)
         but shares the same "pause an execution until an external event or
-        timeout" shape — see `StepType.FOLLOW_GATE`'s docstring. Sends the
-        "please follow" prompt (a real DM send, unlike `_start_waiting`'s
-        silent pause) then marks the step/execution WAITING for the
-        "I'm Following" tap, handled by `resume_follow_gate`.
+        timeout" shape — see `StepType.FOLLOW_GATE`'s docstring.
+
+        Two-phase gate, entirely self-contained in this one step (a
+        creator no longer chains a separate SEND_DM before it — that was
+        the exact bug: an unrelated SEND_DM step completes unconditionally
+        and instantly, so nothing ever paused between "click to confirm"
+        and the real follow-gate prompt landing right after it):
+
+          1. This method sends the creator-configured "click to confirm"
+             access message (`send_confirm`, one Confirm button) and
+             pauses (WAITING) — the actual "please follow" prompt is
+             NEVER sent from here.
+          2. The Confirm tap resumes via `resume_follow_gate` (same
+             mechanism as the "I'm Following" tap — see that method): it
+             performs a real, live follow check. Already following ->
+             the gate is skipped entirely, the next step (the protected
+             message) runs next. Not following -> *now*, and only now,
+             the real follow-gate prompt (Visit Profile / I'm Following)
+             is sent for the first time.
 
         Follow Gate / Phase 2: entitlement is re-checked live here, every
         time — not just once at workflow-publish time. A creator's plan can
@@ -291,12 +312,14 @@ class WorkflowEngine:
             )
             return
 
+        logger.info("follow_gate.started", extra=_follow_gate_log_context(execution, step))
+
         timeout_hours = step.config.get("timeout_hours", self._follow_gate_default_timeout_hours)
         if not await self._try_start_waiting(execution, step, timeout_hours=timeout_hours):
             return
 
         try:
-            await self._follow_gate_prompter.send_prompt(execution, step)
+            await self._follow_gate_prompter.send_confirm(execution, step)
         except Exception as exc:  # noqa: BLE001 - any send failure fails the step, same as every executor
             await self._fail_step(execution, step, error=str(exc))
             return
@@ -312,7 +335,7 @@ class WorkflowEngine:
                 step_type=step.step_type.value,
             )
         )
-        logger.info("follow_gate.prompt_sent", extra=_follow_gate_log_context(execution, step))
+        logger.info("follow_gate.confirm_sent", extra=_follow_gate_log_context(execution, step))
 
     async def resume_from_message(
         self, execution: WorkflowExecution, step: WorkflowExecutionStep, *, resolved_by: dict
@@ -360,17 +383,32 @@ class WorkflowEngine:
         self, execution: WorkflowExecution, step: WorkflowExecutionStep, *, resolved_by: dict
     ) -> None:
         """Called by `workflow_interaction_consumer` when a postback tap
-        resumes a WAITING `FOLLOW_GATE` step. Unlike `resume_from_message`,
-        this does NOT unconditionally complete the step — only a real,
-        awaited `FollowCheckStatus.FOLLOWING` result ever does. See
-        `FollowVerificationService`'s module docstring for why every other
-        status takes a "can't proceed yet" branch instead (retry-prompt if
-        attempts remain, terminal fail otherwise) — this is the entire
-        security property Follow to Get Link depends on (the product
-        rule "never assume following", enforced structurally here, not by
-        policy: there is no code path from a forged/replayed postback
-        payload straight to content delivery, only from a `FOLLOWING`
-        result this method itself awaited).
+        resumes a WAITING `FOLLOW_GATE` step — for BOTH the Confirm tap
+        (the very first tap, right after `_start_follow_gate`'s confirm
+        message) and the later "I'm Following" tap. Both trigger the exact
+        same thing: a real, live follow check. There is no code-level
+        distinction between the two taps beyond `step.attempts` (`== 1`
+        only on the very first WAITING transition — see
+        `WorkflowExecutionRepository.try_mark_waiting`/`mark_step_waiting`
+        — vs. `> 1` after `extend_waiting_step`'s own retry increment),
+        used purely to decide WHICH message to send on a non-FOLLOWING
+        result: the real follow-gate prompt (first time only) vs. a retry
+        (every time after).
+
+        Unlike `resume_from_message`, this does NOT unconditionally
+        complete the step — only a real, awaited `FollowCheckStatus.
+        FOLLOWING` result ever does, whether that happens on the Confirm
+        tap (already following — the gate is skipped entirely) or a later
+        "I'm Following" tap. See `FollowVerificationService`'s module
+        docstring for why every other status takes a "can't proceed yet"
+        branch instead (gate-prompt/retry if attempts remain, terminal
+        fail otherwise) — this is the entire security property Follow to
+        Get Link depends on (the product rule "never assume following",
+        enforced structurally here, not by policy: there is no code path
+        from a forged/replayed postback payload straight to content
+        delivery, only from a `FOLLOWING` result this method itself
+        awaited — the "I'm Following" button is a *request* to verify, not
+        proof of anything).
         """
         if self._follow_verification is None or self._follow_gate_prompter is None:
             await self._fail_step(
@@ -384,10 +422,25 @@ class WorkflowEngine:
         # ever trigger one verification call and one send — see the gate
         # module's own "don't double-charge attempts/retries" reasoning,
         # applied here to Meta API calls/sends rather than plan quota.
+        # Covers a duplicate Confirm tap and a duplicate I'm Following tap
+        # identically - the claim is scoped to the step, not to which tap.
         claim_key = f"follow_gate_claim:{step.id}"
         if self._redis is not None and not await self._redis.acquire_idempotency_lock(claim_key, ttl_seconds=15):
-            logger.info("follow_gate.duplicate_interaction_dropped", extra=_follow_gate_log_context(execution, step))
+            logger.info(
+                "follow_gate.duplicate_interaction_dropped",
+                extra=_follow_gate_log_context(execution, step, resolved_by=resolved_by),
+            )
             return
+
+        # attempts == 1 only on the very first WAITING transition (the
+        # confirm message just sent by _start_follow_gate) - this IS the
+        # Confirm tap being resolved. Captured before extend_waiting_step
+        # (below) can bump it, and before this check ever runs.
+        is_confirm_tap = step.attempts == 1
+        if is_confirm_tap:
+            logger.info(
+                "follow_gate.confirmed", extra=_follow_gate_log_context(execution, step, resolved_by=resolved_by)
+            )
 
         if self._follow_gate_rate_limiter is not None and await self._follow_gate_rate_limiter.is_rate_limited(
             instagram_account_id=execution.instagram_account_id, recipient_id=execution.recipient_id
@@ -397,7 +450,10 @@ class WorkflowEngine:
                 await self._redis.release_idempotency_lock(claim_key)
             return  # no send - avoid amplifying a hammering scenario; step stays WAITING
 
-        logger.info("follow_verification_requested", extra=_follow_gate_log_context(execution, step))
+        logger.info(
+            "follow_gate.check" if is_confirm_tap else "follow_gate.verification_started",
+            extra=_follow_gate_log_context(execution, step, resolved_by=resolved_by),
+        )
         result = await self._follow_verification.check(
             instagram_account_id=execution.instagram_account_id, recipient_id=execution.recipient_id
         )
@@ -415,7 +471,10 @@ class WorkflowEngine:
         )
 
         if result.status == FollowCheckStatus.FOLLOWING:
-            logger.info("follow_verification_success", extra=_follow_gate_log_context(execution, step))
+            logger.info(
+                "follow_gate.already_following" if is_confirm_tap else "follow_gate.verification_succeeded",
+                extra=_follow_gate_log_context(execution, step),
+            )
             # "gate passed" -> the very next step (the link-delivery
             # SEND_DM, by authoring convention) will deliver; logged here
             # rather than correlated with that step's own later completion,
@@ -436,11 +495,15 @@ class WorkflowEngine:
                     duration_ms=step.duration_ms,
                 )
             )
+            logger.info("follow_gate.execution_resumed", extra=_follow_gate_log_context(execution, step))
+            logger.info("follow_gate.execution_completed", extra=_follow_gate_log_context(execution, step))
             # Claim left to expire (TTL 15s) rather than released — the
             # step is now terminal-complete, nothing left to retry.
             return
 
         logger.info(_FOLLOW_CHECK_LOG_EVENTS[result.status], extra=_follow_gate_log_context(execution, step))
+        if not is_confirm_tap:
+            logger.info("follow_gate.verification_failed", extra=_follow_gate_log_context(execution, step))
         if self._redis is not None:
             await self._redis.release_idempotency_lock(claim_key)
 
@@ -453,7 +516,15 @@ class WorkflowEngine:
         await self._executions.extend_waiting_step(step, expires_at=utcnow() + timedelta(hours=timeout_hours))
         try:
             if result.status == FollowCheckStatus.NOT_FOLLOWING:
-                await self._follow_gate_prompter.send_retry(execution, step)
+                if is_confirm_tap:
+                    # Not following, discovered on the Confirm-triggered
+                    # check - the real follow-gate prompt (Visit Profile /
+                    # I'm Following) is sent for the very first time here,
+                    # never before now.
+                    logger.info("follow_gate.required", extra=_follow_gate_log_context(execution, step))
+                    await self._follow_gate_prompter.send_prompt(execution, step)
+                else:
+                    await self._follow_gate_prompter.send_retry(execution, step)
             else:
                 await self._follow_gate_prompter.send_unavailable(execution, step)
         except Exception as exc:  # noqa: BLE001 - any send failure fails the step, same as every executor

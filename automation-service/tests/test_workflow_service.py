@@ -464,6 +464,7 @@ _FOLLOW_GATE_STEP = {
     "step_order": 0,
     "step_type": "FOLLOW_GATE",
     "config": {
+        "confirm_message_template": "Click below to get access!",
         "prompt_message_template": "Please follow!",
         "retry_message_template": "Still not following.",
         "unavailable_message_template": "Can't verify right now.",

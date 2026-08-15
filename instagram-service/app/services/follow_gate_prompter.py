@@ -1,8 +1,9 @@
-"""Sends the three messages a `FOLLOW_GATE` step can send (Follow to Get
-Link) — the initial "please follow" prompt, the "still not following, try
-again" retry, and the "can't verify right now" message — and builds the
-fixed two-button pair (Visit Profile / I'm Following) every prompt/retry
-send carries.
+"""Sends the four messages a `FOLLOW_GATE` step can send (Follow to Get
+Link) — the initial "click to confirm" access message (one Confirm
+button), the "please follow" prompt (once confirmed and not yet following),
+the "still not following, try again" retry, and the "can't verify right
+now" message — and builds the fixed two-button pair (Visit Profile / I'm
+Following) every prompt/retry send carries.
 
 Mirrors `SendDMExecutor`'s established patterns exactly rather than
 inventing new ones: the same `monthly_dm`/`monthly_messages` quota gate
@@ -37,8 +38,15 @@ from sendlo_shared.usage import check_and_consume, release, resolve_usage_period
 # `resolved_by` audit snapshot and Meta's own webhook payload.
 FOLLOW_GATE_VERIFY_PAYLOAD = "follow_gate_verify"
 
+# Same "not a security boundary" reasoning as FOLLOW_GATE_VERIFY_PAYLOAD -
+# any postback while the step is WAITING triggers a real follow check
+# (see WorkflowEngine.resume_follow_gate); this payload is never compared
+# against, only recorded.
+FOLLOW_GATE_CONFIRM_PAYLOAD = "follow_gate_confirm"
+
 DEFAULT_VISIT_PROFILE_BUTTON_TEXT = "Visit Profile"
 DEFAULT_IM_FOLLOWING_BUTTON_TEXT = "I'm Following"
+DEFAULT_CONFIRM_BUTTON_TEXT = "Confirm"
 
 
 class FollowGatePrompter:
@@ -129,6 +137,19 @@ class FollowGatePrompter:
             if self._redis is not None and period_id is not None:
                 await release(self._redis, user_id=str(execution.user_id), metric_key="monthly_dm", period_id=period_id)
             raise
+
+    async def send_confirm(self, execution: WorkflowExecution, step: WorkflowExecutionStep) -> None:
+        """The initial access/access-confirmation message — creator-
+        configured (`confirm_message_template`), one Confirm button. Sent
+        the moment a FOLLOW_GATE step is reached; the actual "please
+        follow" prompt is only sent later, from `resume_follow_gate`,
+        and only if the Confirm tap's own live follow-check comes back
+        NOT_FOLLOWING (see that method's docstring for the full flow)."""
+        message = await self._render(execution, step, step.config["confirm_message_template"])
+        buttons = [
+            {"type": "postback", "title": DEFAULT_CONFIRM_BUTTON_TEXT, "payload": FOLLOW_GATE_CONFIRM_PAYLOAD}
+        ]
+        await self._send(execution, message=message, buttons=buttons)
 
     async def send_prompt(self, execution: WorkflowExecution, step: WorkflowExecutionStep) -> None:
         message = await self._render(execution, step, step.config["prompt_message_template"])

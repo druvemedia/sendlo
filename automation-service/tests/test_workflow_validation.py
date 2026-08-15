@@ -191,6 +191,7 @@ from sendlo_shared.cache import EntitlementCacheEntry, entitlement_cache_key
 from sendlo_shared.redis import RedisClient
 
 _VALID_FOLLOW_GATE_CONFIG = {
+    "confirm_message_template": "Click below to get access!",
     "prompt_message_template": "Please follow!",
     "retry_message_template": "Still not following.",
     "unavailable_message_template": "Can't verify right now.",
@@ -220,7 +221,9 @@ async def _seed_entitlement(redis_client, user_id, *, follow_gate: bool | None) 
 def test_follow_gate_missing_message_templates():
     errors = validate_step_configs([_step(0, "FOLLOW_GATE", {})])
     fields = {e["field"] for e in errors}
-    assert fields == {"prompt_message_template", "retry_message_template", "unavailable_message_template"}
+    assert fields == {
+        "confirm_message_template", "prompt_message_template", "retry_message_template", "unavailable_message_template",
+    }
 
 
 def test_follow_gate_valid_config_produces_no_shape_errors():

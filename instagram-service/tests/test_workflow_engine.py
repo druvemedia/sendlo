@@ -379,9 +379,13 @@ class _FakeFollowVerificationService:
 
 class _FakeFollowGatePrompter:
     def __init__(self) -> None:
+        self.confirms_sent: list = []
         self.prompts_sent: list = []
         self.retries_sent: list = []
         self.unavailable_sent: list = []
+
+    async def send_confirm(self, execution, step) -> None:
+        self.confirms_sent.append((execution, step))
 
     async def send_prompt(self, execution, step) -> None:
         self.prompts_sent.append((execution, step))
@@ -404,6 +408,7 @@ class _FakeFollowGateRateLimiter:
 
 
 _FOLLOW_GATE_CONFIG = {
+    "confirm_message_template": "Click below to get access!",
     "prompt_message_template": "Please follow!",
     "retry_message_template": "Still not following, try again.",
     "unavailable_message_template": "Can't verify right now.",
@@ -456,7 +461,12 @@ def _follow_gate_engine(
     )
 
 
-async def test_advance_on_follow_gate_sends_prompt_and_marks_waiting(db_session):
+async def test_advance_on_follow_gate_sends_confirm_and_marks_waiting(db_session):
+    """`_start_follow_gate` sends the initial "click to confirm" access
+    message ONLY - the real follow-gate prompt (Visit Profile/I'm
+    Following) is never sent at this point, only later from
+    `resume_follow_gate`, and only if the Confirm tap's own follow check
+    comes back NOT_FOLLOWING."""
     execution, repo = await _make_follow_gate_execution(db_session)
     prompter = _FakeFollowGatePrompter()
     publisher = FakeEventPublisher()
@@ -464,7 +474,8 @@ async def test_advance_on_follow_gate_sends_prompt_and_marks_waiting(db_session)
 
     await engine.advance(execution)
 
-    assert len(prompter.prompts_sent) == 1
+    assert len(prompter.confirms_sent) == 1
+    assert prompter.prompts_sent == []
     steps = await repo.list_steps_for_execution(execution.id)
     assert steps[0].status == WorkflowExecutionStatus.WAITING
     assert steps[0].interaction_expires_at is not None
@@ -506,7 +517,8 @@ async def test_start_follow_gate_blocked_when_plan_does_not_entitle_follow_gate(
         steps = await repo.list_steps_for_execution(execution.id)
         assert steps[0].status == WorkflowExecutionStatus.FAILED
         assert "no longer available" in steps[0].last_error
-        assert prompter.prompts_sent == []  # never sent - nothing was ever offered to the fan
+        assert prompter.confirms_sent == []  # never sent - nothing was ever offered to the fan
+        assert prompter.prompts_sent == []
     finally:
         await redis.close()
 
@@ -569,7 +581,12 @@ async def test_resume_follow_gate_following_delivers_and_completes_step(db_sessi
     assert checked_events[0].status == "FOLLOWING"
 
 
-async def test_resume_follow_gate_not_following_sends_retry_and_stays_waiting(db_session):
+async def test_resume_follow_gate_confirm_tap_not_following_sends_real_gate_prompt_for_the_first_time(db_session):
+    """The Confirm tap (the very first `resume_follow_gate` call,
+    `step.attempts == 1`) triggers the first live follow check. Not
+    following -> the REAL follow-gate prompt (Visit Profile/I'm Following)
+    is sent for the first time here - never a "retry" message, since the
+    fan has never yet seen the actual gate."""
     execution, repo = await _make_follow_gate_execution(db_session)
     verification = _FakeFollowVerificationService(default_status=FollowCheckStatus.NOT_FOLLOWING)
     prompter = _FakeFollowGatePrompter()
@@ -577,17 +594,69 @@ async def test_resume_follow_gate_not_following_sends_retry_and_stays_waiting(db
     await engine.advance(execution)
     step = await repo.get_waiting_step(execution.id)
     attempts_before = step.attempts
+    assert attempts_before == 1  # the Confirm-triggered call
 
     await engine.resume_follow_gate(
         execution, step, resolved_by={"interaction_type": "POSTBACK", "payload": "x", "title": None}
     )
 
+    assert len(prompter.prompts_sent) == 1  # the real gate message, shown for the first time
+    assert prompter.retries_sent == []
+    assert prompter.unavailable_sent == []
+    steps = await repo.list_steps_for_execution(execution.id)
+    assert steps[0].status == WorkflowExecutionStatus.WAITING  # never delivered
+    assert steps[0].attempts == attempts_before + 1
+    assert execution.status == WorkflowExecutionStatus.WAITING
+
+
+async def test_resume_follow_gate_im_following_tap_not_following_sends_retry(db_session):
+    """A SECOND `resume_follow_gate` call (the "I'm Following" tap, after
+    the fan already saw the real gate prompt once) that still isn't
+    following sends the retry message, not the initial prompt again."""
+    execution, repo = await _make_follow_gate_execution(db_session)
+    verification = _FakeFollowVerificationService(default_status=FollowCheckStatus.NOT_FOLLOWING)
+    prompter = _FakeFollowGatePrompter()
+    engine = _follow_gate_engine(repo, verification=verification, prompter=prompter)
+    await engine.advance(execution)
+    step = await repo.get_waiting_step(execution.id)
+    resolved_by = {"interaction_type": "POSTBACK", "payload": "x", "title": None}
+    await engine.resume_follow_gate(execution, step, resolved_by=resolved_by)  # Confirm tap -> prompt sent
+    attempts_before = step.attempts
+
+    await engine.resume_follow_gate(execution, step, resolved_by=resolved_by)  # I'm Following tap
+
+    assert len(prompter.prompts_sent) == 1  # unchanged - still only the one from the Confirm tap
     assert len(prompter.retries_sent) == 1
     assert prompter.unavailable_sent == []
     steps = await repo.list_steps_for_execution(execution.id)
     assert steps[0].status == WorkflowExecutionStatus.WAITING  # never delivered
     assert steps[0].attempts == attempts_before + 1
     assert execution.status == WorkflowExecutionStatus.WAITING
+
+
+async def test_resume_follow_gate_already_following_on_confirm_tap_skips_gate_message_entirely(db_session):
+    """The required "already following" shortcut: FOLLOWING on the very
+    first (Confirm-triggered) check completes the step immediately - the
+    real follow-gate prompt is never sent at all, only the confirm
+    message from `_start_follow_gate`."""
+    execution, repo = await _make_follow_gate_execution(db_session)
+    verification = _FakeFollowVerificationService(default_status=FollowCheckStatus.FOLLOWING)
+    prompter = _FakeFollowGatePrompter()
+    publisher = FakeEventPublisher()
+    engine = _follow_gate_engine(repo, publisher=publisher, verification=verification, prompter=prompter)
+    await engine.advance(execution)  # sends confirm, marks WAITING, attempts=1
+    step = await repo.get_waiting_step(execution.id)
+
+    await engine.resume_follow_gate(
+        execution, step, resolved_by={"interaction_type": "POSTBACK", "payload": "x", "title": None}
+    )
+
+    assert len(prompter.confirms_sent) == 1  # only the initial confirm message
+    assert prompter.prompts_sent == []  # the follow-gate prompt was never shown
+    assert prompter.retries_sent == []
+    steps = await repo.list_steps_for_execution(execution.id)
+    assert steps[0].status == WorkflowExecutionStatus.COMPLETED
+    assert execution.status == WorkflowExecutionStatus.IN_PROGRESS
 
 
 @pytest.mark.parametrize(

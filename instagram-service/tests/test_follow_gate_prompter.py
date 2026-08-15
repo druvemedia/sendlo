@@ -18,8 +18,10 @@ from app.repositories.workflow_execution_repository import WorkflowExecutionRepo
 from app.services.delivery_manager import DeliveryManager
 from app.services.eligibility_checker import EligibilityChecker
 from app.services.follow_gate_prompter import (
+    DEFAULT_CONFIRM_BUTTON_TEXT,
     DEFAULT_IM_FOLLOWING_BUTTON_TEXT,
     DEFAULT_VISIT_PROFILE_BUTTON_TEXT,
+    FOLLOW_GATE_CONFIRM_PAYLOAD,
     FOLLOW_GATE_VERIFY_PAYLOAD,
     FollowGatePrompter,
 )
@@ -97,10 +99,25 @@ def _prompter(db_session, *, graph_client, redis_client=None) -> FollowGatePromp
 
 
 _CONFIG = {
+    "confirm_message_template": "Click below to get access!",
     "prompt_message_template": "Please follow @{{creator_username}} then tap the button!",
     "retry_message_template": "Still not following @{{creator_username}} - please follow and try again.",
     "unavailable_message_template": "We couldn't verify your follow right now. Please try again in a moment.",
 }
+
+
+async def test_send_confirm_sends_the_confirm_message_with_a_single_confirm_button(db_session):
+    account = await _make_account(db_session, username="a_creator")
+    execution, step = await _make_execution_with_step(db_session, account=account, config=_CONFIG)
+    graph_client = FakeInstagramGraphClient()
+
+    await _prompter(db_session, graph_client=graph_client).send_confirm(execution, step)
+
+    assert len(graph_client.sent_dms) == 1
+    assert graph_client.sent_dms[0]["message"] == "Click below to get access!"
+    assert graph_client.sent_dms[0]["buttons"] == [
+        {"type": "postback", "title": DEFAULT_CONFIRM_BUTTON_TEXT, "payload": FOLLOW_GATE_CONFIRM_PAYLOAD}
+    ]
 
 
 async def test_send_prompt_renders_creator_username_and_includes_both_buttons(db_session):
