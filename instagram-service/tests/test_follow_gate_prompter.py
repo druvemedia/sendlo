@@ -28,9 +28,12 @@ from app.services.follow_gate_prompter import (
     FOLLOW_GATE_VERIFY_PAYLOAD,
     FollowGatePrompter,
 )
+from app.services.follow_verification import FollowCheckResult
 from app.services.graph_client import InstagramGraphClient
+from app.services.workflow_engine import WorkflowEngine
 
 from sendlo_shared.cache import WatermarkCacheEntry, WatermarkConfig
+from sendlo_shared.enums import FollowCheckStatus
 from tests.fake_event_publisher import FakeEventPublisher
 from tests.fake_graph_client import FakeInstagramGraphClient
 
@@ -254,3 +257,61 @@ async def test_send_prompt_uses_send_api_when_conversation_is_open(db_session):
 
     assert graph_client.sent_dms == []
     assert len(graph_client.sent_messages) == 1
+
+
+class _FakeFollowVerificationService:
+    def __init__(self, *, results: list | None = None, default_status=FollowCheckStatus.FOLLOWING) -> None:
+        self.calls: list = []
+        self._results = list(results) if results is not None else None
+        self._default_status = default_status
+
+    async def check(self, *, instagram_account_id, recipient_id):
+        self.calls.append((instagram_account_id, recipient_id))
+        status = self._results.pop(0) if self._results else self._default_status
+        return FollowCheckResult(status=status, checked_at=datetime.now(timezone.utc))
+
+
+def _engine(db_session, *, prompter: FollowGatePrompter, verification) -> WorkflowEngine:
+    return WorkflowEngine(
+        execution_repo=WorkflowExecutionRepository(db_session),
+        registry={},
+        event_publisher=FakeEventPublisher(),
+        follow_verification=verification,
+        follow_gate_prompter=prompter,
+        follow_gate_rate_limiter=None,
+        follow_gate_default_max_retries=5,
+        follow_gate_default_timeout_hours=24,
+    )
+
+
+async def test_engine_plus_real_prompter_never_sends_a_second_private_reply_to_the_same_comment(db_session):
+    """The regression this whole file exists to prove end-to-end: the
+    Confirm tap resuming a not-yet-following FOLLOW_GATE step must NOT
+    result in a second Private Reply against the same `comment_id`
+    `send_confirm` already used - `WorkflowEngine.resume_follow_gate` must
+    open the conversation BEFORE calling `FollowGatePrompter.send_prompt`,
+    so the real `FollowGatePrompter._send()` routes through the Send API
+    (`sent_messages`), never Private Reply (`sent_dms`), for that second
+    message. Uses the REAL `FollowGatePrompter`/`DeliveryManager` (not a
+    fake), so this actually exercises the `conversation_open` branch that
+    caused the real production `OAuthException code 1` failure.
+    """
+    account = await _make_account(db_session, username="a_creator")
+    execution, step = await _make_execution_with_step(db_session, account=account, config=_CONFIG)
+    graph_client = FakeInstagramGraphClient()
+    prompter = _prompter(db_session, graph_client=graph_client)
+    verification = _FakeFollowVerificationService(default_status=FollowCheckStatus.NOT_FOLLOWING)
+    engine = _engine(db_session, prompter=prompter, verification=verification)
+
+    await engine.advance(execution)  # FOLLOW_GATE reached -> send_confirm -> Private Reply #1
+
+    assert len(graph_client.sent_dms) == 1  # the one legitimate Private Reply
+    assert execution.conversation_open is False  # not yet - no real interaction has happened
+
+    await engine.resume_follow_gate(
+        execution, step, resolved_by={"interaction_type": "POSTBACK", "payload": "follow_gate_confirm", "title": "Confirm"}
+    )  # Confirm tap, not following -> send_prompt
+
+    assert execution.conversation_open is True  # opened by the tap itself, before send_prompt ran
+    assert len(graph_client.sent_dms) == 1  # UNCHANGED - no second Private Reply against the same comment_id
+    assert len(graph_client.sent_messages) == 1  # the follow-gate prompt went through the Send API instead

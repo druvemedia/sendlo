@@ -417,6 +417,21 @@ class WorkflowEngine:
             )
             return
 
+        # A tap (Confirm or "I'm Following") is itself a real, user-
+        # initiated interaction — exactly the same "a button tap counts
+        # the same as a typed reply" reasoning `resume_from_message`
+        # already applies unconditionally. Marked here, once, before any
+        # send this method might make below: `send_prompt`/`send_retry`
+        # (the NOT_FOLLOWING branch) must use the Send API
+        # (`send_message_now`), never a second Private Reply against the
+        # same `comment_id` that `send_confirm` already used — Meta
+        # permits only one Private Reply per comment. `mark_conversation_
+        # opened` is idempotent (unconditional flag set + flush), so
+        # calling it here unconditionally - even ahead of the idempotency-
+        # claim/rate-limit checks below, which may still end this call
+        # early without a send - is harmless and correct either way.
+        await self._executions.mark_conversation_opened(execution)
+
         # Idempotency: two distinct rapid taps (different event_ids, e.g. a
         # flaky client double-firing) on the same WAITING step must only
         # ever trigger one verification call and one send — see the gate
@@ -480,7 +495,8 @@ class WorkflowEngine:
             # rather than correlated with that step's own later completion,
             # which would need extra plumbing this simplification avoids.
             logger.info("follow_gate.content_delivered", extra=_follow_gate_log_context(execution, step))
-            await self._executions.mark_conversation_opened(execution)
+            # conversation_open already set unconditionally at the top of
+            # this method - no need to set it again here.
             await self._executions.mark_step_completed_with_resolution(step, resolved_by=resolved_by)
             await self._executions.mark_execution_resumed(execution)
             await self._events.publish(

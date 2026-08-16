@@ -607,6 +607,11 @@ async def test_resume_follow_gate_confirm_tap_not_following_sends_real_gate_prom
     assert steps[0].status == WorkflowExecutionStatus.WAITING  # never delivered
     assert steps[0].attempts == attempts_before + 1
     assert execution.status == WorkflowExecutionStatus.WAITING
+    # The Confirm tap is itself a real interaction - conversation_open must
+    # be true BEFORE send_prompt is called, so FollowGatePrompter._send()
+    # routes through the Send API, never a second Private Reply against
+    # the same comment_id send_confirm already used.
+    assert execution.conversation_open is True
 
 
 async def test_resume_follow_gate_im_following_tap_not_following_sends_retry(db_session):
@@ -632,6 +637,38 @@ async def test_resume_follow_gate_im_following_tap_not_following_sends_retry(db_
     assert steps[0].status == WorkflowExecutionStatus.WAITING  # never delivered
     assert steps[0].attempts == attempts_before + 1
     assert execution.status == WorkflowExecutionStatus.WAITING
+    assert execution.conversation_open is True  # already opened by the earlier Confirm tap
+
+
+async def test_resume_follow_gate_im_following_tap_verified_completes_after_confirm_not_following(db_session):
+    """The full chain: Confirm tap (not following, real gate prompt shown)
+    -> "I'm Following" tap (now following) -> step completes and the
+    protected next step becomes reachable. Two `resume_follow_gate` calls,
+    not one - proving completion works correctly on the SECOND tap, not
+    just the first."""
+    execution, repo = await _make_follow_gate_execution(db_session)
+    verification = _FakeFollowVerificationService(
+        results=[FollowCheckStatus.NOT_FOLLOWING], default_status=FollowCheckStatus.FOLLOWING
+    )
+    prompter = _FakeFollowGatePrompter()
+    publisher = FakeEventPublisher()
+    engine = _follow_gate_engine(repo, publisher=publisher, verification=verification, prompter=prompter)
+    await engine.advance(execution)
+    step = await repo.get_waiting_step(execution.id)
+    resolved_by = {"interaction_type": "POSTBACK", "payload": "x", "title": None}
+
+    await engine.resume_follow_gate(execution, step, resolved_by=resolved_by)  # Confirm tap, not following
+    assert len(prompter.prompts_sent) == 1
+    steps = await repo.list_steps_for_execution(execution.id)
+    assert steps[0].status == WorkflowExecutionStatus.WAITING
+
+    await engine.resume_follow_gate(execution, step, resolved_by=resolved_by)  # I'm Following tap, following
+
+    assert len(verification.calls) == 2
+    steps = await repo.list_steps_for_execution(execution.id)
+    assert steps[0].status == WorkflowExecutionStatus.COMPLETED
+    assert execution.status == WorkflowExecutionStatus.IN_PROGRESS  # next advance() picks up the protected step
+    assert execution.conversation_open is True
 
 
 async def test_resume_follow_gate_already_following_on_confirm_tap_skips_gate_message_entirely(db_session):
@@ -657,6 +694,7 @@ async def test_resume_follow_gate_already_following_on_confirm_tap_skips_gate_me
     steps = await repo.list_steps_for_execution(execution.id)
     assert steps[0].status == WorkflowExecutionStatus.COMPLETED
     assert execution.status == WorkflowExecutionStatus.IN_PROGRESS
+    assert execution.conversation_open is True  # the Confirm tap opened it
 
 
 @pytest.mark.parametrize(
