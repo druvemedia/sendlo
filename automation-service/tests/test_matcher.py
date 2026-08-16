@@ -6,6 +6,7 @@ not hand-built in-memory objects, so the priority ordering (delegated to
 
 import time
 import uuid
+from datetime import datetime, timezone
 
 import pytest
 
@@ -356,3 +357,135 @@ async def test_any_comment_does_not_affect_existing_five_match_types(db_session)
     fallback = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="link please")
     assert fallback is not None
     assert fallback.match_type == MatchType.ANY_COMMENT
+
+
+# ----------------------------------------------------------------------
+# Deterministic tie-break at equal priority (production incident:
+# instagram_account_id=4253f925-e157-4608-aaee-178683d31fb8 — an
+# ANY_COMMENT automation created 2026-08-14 was shadowing a CONTAINS
+# "Test" Follow Gate automation created 2026-08-16, both left at the
+# default priority=0). Priority itself stays fully authoritative — see
+# `test_any_comment_respects_priority_ordering_any_comment_wins` above,
+# unchanged by this fix — this only removes the unspecified ordering
+# among rows that tie on priority.
+# ----------------------------------------------------------------------
+
+
+async def test_equal_priority_tiebreak_is_deterministic_newest_wins(db_session):
+    """Two automations tied on priority=0 (the default nearly every
+    creator leaves it at) must resolve to the same winner on every call,
+    not whatever order Postgres happens to hand back an unordered tie in.
+    """
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    older_any_comment = await _create(
+        repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT
+    )
+    older_any_comment.created_at = datetime(2026, 8, 14, 18, 50, 44, tzinfo=timezone.utc)
+    newer_contains = await _create(repo, instagram_account_id=account_id, keyword="Test", match_type=MatchType.CONTAINS)
+    newer_contains.created_at = datetime(2026, 8, 16, 10, 22, 59, tzinfo=timezone.utc)
+    await db_session.flush()
+    matcher = AutomationMatcher(repo)
+
+    for _ in range(5):
+        result = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="Test")
+        assert result.id == newer_contains.id
+
+
+async def test_equal_priority_tiebreak_falls_through_to_older_when_newer_does_not_match(db_session):
+    """The tie-break only decides ordering, not matching — a comment that
+    doesn't match the newer, more-recently-created automation still falls
+    through to the older ANY_COMMENT one, same as before this fix."""
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    older_any_comment = await _create(
+        repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT
+    )
+    older_any_comment.created_at = datetime(2026, 8, 14, 18, 50, 44, tzinfo=timezone.utc)
+    newer_contains = await _create(repo, instagram_account_id=account_id, keyword="Test", match_type=MatchType.CONTAINS)
+    newer_contains.created_at = datetime(2026, 8, 16, 10, 22, 59, tzinfo=timezone.utc)
+    await db_session.flush()
+    matcher = AutomationMatcher(repo)
+
+    result = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="Hello")
+    assert result.id == older_any_comment.id
+
+
+async def test_equal_priority_equal_created_at_tiebreak_uses_id(db_session):
+    """The final fallback: even two rows sharing an identical `created_at`
+    (both ANY_COMMENT, so either could "win" the match check itself)
+    resolve deterministically via `id DESC`, not arbitrarily."""
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    same_instant = datetime(2026, 8, 16, 10, 0, 0, tzinfo=timezone.utc)
+    first = await _create(repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT)
+    first.created_at = same_instant
+    second = await _create(repo, instagram_account_id=account_id, keyword="Any comment 2", match_type=MatchType.ANY_COMMENT)
+    second.created_at = same_instant
+    await db_session.flush()
+    matcher = AutomationMatcher(repo)
+
+    expected = max(first, second, key=lambda a: a.id)
+    for _ in range(5):
+        result = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="hi")
+        assert result.id == expected.id
+
+
+async def test_priority_still_overrides_tiebreak(db_session):
+    """Explicit priority must remain the primary axis — a lower-priority
+    but newer automation still loses to a higher-priority older one. This
+    fix only touches what happens when priority ties."""
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+    higher_priority_older = await _create(
+        repo, instagram_account_id=account_id, keyword="Test", match_type=MatchType.CONTAINS, priority=10
+    )
+    higher_priority_older.created_at = datetime(2026, 8, 14, 0, 0, 0, tzinfo=timezone.utc)
+    lower_priority_newer = await _create(
+        repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT, priority=0
+    )
+    lower_priority_newer.created_at = datetime(2026, 8, 16, 0, 0, 0, tzinfo=timezone.utc)
+    await db_session.flush()
+    matcher = AutomationMatcher(repo)
+
+    result = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="Test")
+    assert result.id == higher_priority_older.id
+
+
+async def test_production_incident_scenario_follow_gate_automation_wins(db_session):
+    """Reproduces the exact production incident on
+    instagram_account_id=4253f925-e157-4608-aaee-178683d31fb8: an old
+    ANY_COMMENT test automation (b6d1bcba, no Follow Gate, no workflow,
+    created 2026-08-14) was shadowing a newer CONTAINS "Test" Follow Gate
+    automation (911c1b20, created 2026-08-16) for the comment "Test",
+    because both sat at the default priority=0 with no deterministic
+    tie-break. After the fix, the Follow Gate automation must win and its
+    follow_gate_enabled/workflow_id must be intact and reachable.
+    """
+    repo = AutomationRepository(db_session)
+    account_id = uuid.uuid4()
+
+    any_comment_catch_all = await _create(
+        repo, instagram_account_id=account_id, keyword="Any comment", match_type=MatchType.ANY_COMMENT
+    )
+    any_comment_catch_all.created_at = datetime(2026, 8, 14, 18, 50, 44, tzinfo=timezone.utc)
+
+    follow_gate_automation = await _create(
+        repo, instagram_account_id=account_id, keyword="Test", match_type=MatchType.CONTAINS
+    )
+    follow_gate_automation.created_at = datetime(2026, 8, 16, 10, 22, 59, tzinfo=timezone.utc)
+    # follow_gate_enabled is normally derived by WorkflowService.publish_workflow
+    # from a published FOLLOW_GATE step (see Automation.follow_gate_enabled's
+    # docstring) — set directly here since this test only exercises matching,
+    # not publishing. workflow_id is left NULL to avoid needing a real `workflows`
+    # row (FK-enforced); the matcher never reads it, only which automation wins.
+    follow_gate_automation.follow_gate_enabled = True
+    await db_session.flush()
+
+    matcher = AutomationMatcher(repo)
+    result = await matcher.find_match(instagram_account_id=account_id, media_id=_ANY_MEDIA_ID, comment_text="Test")
+
+    assert result is not None
+    assert result.id == follow_gate_automation.id
+    assert result.id != any_comment_catch_all.id
+    assert result.follow_gate_enabled is True

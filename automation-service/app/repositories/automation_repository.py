@@ -89,6 +89,25 @@ class AutomationRepository:
         """Used by `AutomationMatcher`: this account's active rules that apply
         to this comment's media (ALL_MEDIA rows, plus any SPECIFIC_MEDIA row
         scoped to exactly this `media_id`), priority-ordered.
+
+        `priority` alone is not a total order — most accounts leave every
+        automation at the default 0 (see `Automation.priority`'s docstring:
+        it's an opt-in tie-breaker, not something every creator sets), and
+        plain `ORDER BY priority DESC` leaves ties in Postgres's unspecified
+        row order, which in practice tracks physical/insertion order and can
+        silently change across a VACUUM or replan. `AutomationMatcher.
+        find_match` takes the first match in this list, so a tied ordering
+        that isn't deterministic means the "same" comment can resolve to a
+        different automation than last time with no data change at all.
+        `created_at DESC, id DESC` breaks ties deterministically (most
+        recently created automation wins) without touching how `priority`
+        itself is compared — the one documented, tested precedence
+        mechanism (see `docs/frontend-integration/03-data-models-and-types.md`
+        and `test_any_comment_respects_priority_ordering_any_comment_wins`:
+        `ANY_COMMENT` is allowed to beat a more specific keyword rule when
+        given a higher priority, on purpose). `id DESC` is the final,
+        always-unique fallback for the vanishingly unlikely case of two
+        rows sharing a `created_at` timestamp too.
         """
         stmt = (
             select(Automation)
@@ -102,7 +121,7 @@ class AutomationRepository:
                     & (Automation.instagram_media_id == media_id)
                 ),
             )
-            .order_by(Automation.priority.desc())
+            .order_by(Automation.priority.desc(), Automation.created_at.desc(), Automation.id.desc())
         )
         return list(await self._session.scalars(stmt))
 
