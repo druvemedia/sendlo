@@ -22,7 +22,7 @@ that should shape how you build the auth layer and the Audit Logs screen.
 
 1. [Overview & Authentication](01-overview-and-auth.md) — what the Admin Panel is, base URLs, the admin
    JWT trust domain, the access+refresh token model, login/refresh/logout/password-reset/bootstrap/`me`.
-2. [RBAC & Permissions](02-rbac-and-permissions.md) — the 6 roles, 11 permission codes, how to gate routes
+2. [RBAC & Permissions](02-rbac-and-permissions.md) — the 6 roles, 18 permission codes, how to gate routes
    and UI, and the create-admin-then-assign-role flow.
 3. [API Reference](03-api-reference.md) — every endpoint, request/response shape, query params, and
    permission required.
@@ -41,7 +41,9 @@ that should shape how you build the auth layer and the Audit Logs screen.
    envelope.
 3. **The response envelope is universal**: every endpoint returns
    `{success, message, data, errors, metadata}`. Unwrap it in exactly one place — see Chapter 5.
-4. **Do not build UI for anything listed as out-of-scope** in the audit report's §7 (no user
-   suspend/ban, no subscription cancel/refund, no refund-issuing, no cross-service audit view, no custom
-   role creation). There is no backend surface for any of it.
+4. **Do not build UI for anything still listed as out-of-scope** in the audit report's §7 (no permanent
+   user ban, no standalone refund-any-payment action, no cross-service audit view, no custom role
+   creation) — there is no backend surface for any of it. **User suspend/edit/delete and subscription
+   cancel/refund used to be on this list and no longer are** — check §7's own inline corrections before
+   assuming anything here is still absent.
 5. **If something isn't covered here, stop and ask** — don't guess a contract and move on.

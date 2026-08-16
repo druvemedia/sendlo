@@ -187,10 +187,12 @@ export interface Automation {
   workflow_id: string | null;          // NEW — read-only; set once a workflow has been published for this automation
   workflow_version: number | null;     // NEW — read-only, denormalized Workflow.version
   follow_gate_enabled: boolean;        // NEW — read-only, derived; true iff the published workflow has an
-                                        // active FOLLOW_GATE step. Not settable directly — see
-                                        // WORKFLOW_ENGINE_INTEGRATION.md's FOLLOW_GATE section (staged
-                                        // rollout, feature-flagged off by default — don't build UI around
-                                        // this without confirming the flag's on for your environment).
+                                        // active FOLLOW_GATE step. Not settable directly. Correction: no
+                                        // longer an env-var flag — publishing requires the creator's plan to
+                                        // have `features.workflow.follow_gate: true` (PaymentPlan.features,
+                                        // see ../frontend-integration/08-payment-service.md), enforced at
+                                        // both publish time and every execution — see
+                                        // WORKFLOW_ENGINE_INTEGRATION.md's FOLLOW_GATE section.
   enabled: boolean;
   priority: number;
   cooldown_seconds: number;
@@ -301,7 +303,7 @@ export interface WatermarkConfig {
 }
 export interface PlanFeatures {
   instagram?: { enabled: boolean; interactive_buttons: boolean; public_reply: boolean; hide_comment: boolean };
-  workflow?: { builder: boolean; wait_step: boolean; media_specific_automation: boolean };
+  workflow?: { builder: boolean; wait_step: boolean; media_specific_automation: boolean; follow_gate: boolean }; // follow_gate corrected — was an env-var flag, now a real per-plan entitlement, see WORKFLOW_ENGINE_INTEGRATION.md
   branding?: { watermark: WatermarkConfig };
   support?: { priority: boolean };
 }

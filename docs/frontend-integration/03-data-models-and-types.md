@@ -290,7 +290,7 @@ Backed by `automation.automations`.
 | `message_template` | `string` | no | yes | Raw template, **not** rendered — placeholders like `{{username}}` are substituted only at send time |
 | `link` | `string \| null` | yes | yes (send `null` explicitly to clear) | |
 | `enabled` | `boolean` | no | yes | |
-| `priority` | `number` | no | yes | Higher runs first when multiple automations on the same account could match the same comment. **Only the single highest-priority matching automation ever fires** — this is not additive. Since `ANY_COMMENT` matches every comment, if you also have keyword automations on the same account, give them a higher `priority` than any `ANY_COMMENT` automation, or the catch-all will win every time and the keyword rules will never fire. |
+| `priority` | `number` | no | yes | Higher runs first when multiple automations on the same account could match the same comment. **Only the single highest-priority matching automation ever fires** — this is not additive. Since `ANY_COMMENT` matches every comment, if you also have keyword automations on the same account, give them a higher `priority` than any `ANY_COMMENT` automation, or the catch-all will win every time and the keyword rules will never fire. **Tie-break, fixed by a recent bug fix**: two matching automations with the *same* `priority` used to resolve in Postgres's unspecified row order — the same comment could silently match a different automation across requests with no data change. It's now deterministic: `priority DESC, created_at DESC, id DESC` — among ties, the **most recently created** automation wins. Don't rely on tie-breaking as a design choice (give automations genuinely distinct priorities if order matters to the creator), but do know it's now stable if a UI needs to explain "why did this one fire." |
 | `cooldown_seconds` | `number` | no | yes | `0` = no cooldown; enforced per (automation, commenter) pair in Redis |
 | `max_triggers_per_user` | `number \| null` | yes | yes (send `null` explicitly to clear) | Lifetime cap per commenter, enforced in Redis with no TTL |
 | `dry_run` | `boolean` | no | yes | When true, a match is logged but **no DM is ever sent** — useful for testing a rule |
@@ -322,8 +322,10 @@ interface Automation {
   workflow_id: string | null;          // read-only; set once a workflow has been published for this automation
   workflow_version: number | null;     // read-only, denormalized Workflow.version
   follow_gate_enabled: boolean;        // read-only, derived — true iff the published workflow has an active
-                                        // FOLLOW_GATE step; feature-flagged off by default, staged rollout —
-                                        // see WORKFLOW_ENGINE_INTEGRATION.md before building UI around this
+                                        // FOLLOW_GATE step. Correction: no longer an env-var flag — publishing
+                                        // requires the creator's plan to have `features.workflow.follow_gate: true`
+                                        // (see PlanFeatures below), checked at both publish AND every execution —
+                                        // see WORKFLOW_ENGINE_INTEGRATION.md's FOLLOW_GATE section
   enabled: boolean;
   priority: number;
   cooldown_seconds: number;

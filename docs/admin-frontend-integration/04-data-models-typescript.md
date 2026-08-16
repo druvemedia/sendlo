@@ -69,7 +69,23 @@ interface UserResponse {
 ```
 Note what's **not** here: no `updated_at`, no soft-delete flag, no last-login timestamp, no subscription/
 plan info (join to `/subscriptions` client-side by `user_id` if you need to show a user's plan on their
-detail page — there is no single endpoint that returns both).
+detail page — there is no single endpoint that returns both). **This is still true even after the Admin
+Control Plane project's lifecycle mutations below** — a deleted/suspended user's `UserResponse` looks
+identical in shape to an active one; the only signal is `is_active: false`, which is ambiguous between
+"suspended" and "was never active" — if your UI needs to distinguish DELETED from SUSPENDED, you have to
+track the outcome of your own last mutation call client-side (the response `message` — `"User
+activated"`/`"User suspended"`/`"User deleted"`/`"User restored"` — or watch for a `409` on the wrong
+action), the response body alone won't tell you.
+
+### User lifecycle mutation payloads — new, not previously documented
+
+```ts
+interface UserUpdateRequest { name?: string; phone?: string; } // PATCH /users/{id} — no email/password/google_id/avatar_url field exists
+interface UserSetStatusRequest { is_active: boolean; reason?: string; } // PATCH /users/{id}/status
+interface UserDeleteRequest { reason: string; } // DELETE /users/{id} — reason is REQUIRED here, optional above
+```
+All three mutation endpoints return the updated `UserResponse` in `data` — same shape as `GET
+/users/{id}`, no separate "mutation result" shape.
 
 ## 4.3 Plans — `payment-service/app/schemas/internal_admin.py::InternalPlanResponse`
 
@@ -91,6 +107,9 @@ interface InternalPlanResponse {
   allow_manual_payment: boolean;
   customizable: boolean;
   display: Record<string, unknown>;
+  archived_at: string | null;       // NEW, not previously documented — see Chapter 3.3's archive/restore.
+                                     // Independent of `active` — archiving does NOT hide a plan from the
+                                     // creator-facing catalog or block new checkouts by itself.
   created_at: string;               // ISO 8601 datetime
   updated_at: string;
 }
@@ -109,11 +128,15 @@ interface PlanUpdateRequest {
   active?: boolean; allow_auto_subscription?: boolean; allow_manual_payment?: boolean; customizable?: boolean;
   limits?: Record<string, unknown>; features?: Record<string, unknown>; display?: Record<string, unknown>;
 }
+interface PlanDuplicateRequest { new_slug: string; new_name: string; } // POST /plans/{id}/duplicate — new
 ```
-`limits`/`features`/`display` are free-form JSON objects on the backend (no fixed schema enforced by
-Pydantic beyond "is a dict") — treat them as opaque key/value data in generic UI (a JSON editor, or a
-frontend-maintained allowlist of known keys you choose to render specially), not as a fixed set of typed
-fields, since the backend itself doesn't constrain their shape.
+`limits`/`display` are free-form JSON objects on the backend (no fixed schema enforced by Pydantic beyond
+"is a dict") — treat as opaque key/value data in generic UI. **`features` is different**: every leaf path
+you set is now validated against a fixed registry (`sendlo_shared.feature_registry.FEATURE_PATHS`,
+surfaced to you via `GET /features` — Chapter 3.10) — an unrecognized dotted path (e.g. a typo'd
+`workflow.followgate` instead of `workflow.follow_gate`) is rejected, not silently stored-and-ignored.
+Build the plan/override `features` editor off the live `GET /features` catalog rather than a free-text
+JSON blob, so a typo surfaces at edit time, not as a silently-broken entitlement discovered later.
 
 ## 4.4 Subscriptions — `payment-service/app/schemas/internal_admin.py::InternalSubscriptionResponse`
 
@@ -145,9 +168,12 @@ fetch the page of subscriptions, then batch-resolve the distinct `user_id`s via 
 
 ```ts
 interface EntitlementOverrideResponse {
-  subscription_id: string;             // UUID
+  user_id: string;                     // UUID — CORRECTED: the model is now user-keyed, not subscription-keyed
+  subscription_id: string | null;      // UUID — CORRECTED: now nullable. A free-tier user with an override
+                                        // but no subscription at all (or no *current* one) has this null;
+                                        // don't assume it's always present.
   limits_override: Record<string, number>;    // only overridden keys present; -1 = unlimited, 0 = disabled
-  features_override: Record<string, unknown>; // only overridden keys present, same shape as Plan.features
+  features_override: Record<string, unknown>; // only overridden keys present, validated against GET /features
   note: string | null;                 // free-text reason an admin set this — always show it in the UI
   created_by_admin_id: string | null;  // the admin who last set it — a plain string, not a joinable FK
                                         // (admin.admin_users lives in a different service's schema)
@@ -212,6 +238,40 @@ interface PlatformMetricSummary {
 Only these 4 of the platform's 9 plan-limit metrics are ever queryable — see
 [Chapter 3.9](03-api-reference.md#39-usage--usage) for which 5 have no summary endpoint at all, admin or
 creator-facing.
+
+## 4.5a Features — `payment-service/app/schemas/internal_admin.py::InternalFeatureResponse` — new, not previously documented
+
+```ts
+type FeatureType = "BOOLEAN" | "NUMERIC" | "CONFIG"; // display/input-rendering hint only — storage is
+                                                       // identical JSONB regardless of type
+type FeatureStatus = "ACTIVE" | "DEPRECATED";
+
+interface InternalFeatureResponse {
+  id: string;                    // UUID
+  key: string;                   // dotted leaf path, e.g. "workflow.follow_gate" — matches a
+                                  // Plan.features / entitlement-override leaf exactly
+  name: string;
+  description: string | null;
+  type: FeatureType;
+  default_value: unknown;        // shape depends on `type` — boolean for BOOLEAN, number for NUMERIC, etc.
+  status: FeatureStatus;
+  is_configurable: boolean;
+  created_at: string; updated_at: string;
+}
+
+interface FeatureCreateRequest {
+  key: string; name: string; description?: string | null;
+  type: FeatureType; default_value?: unknown; is_configurable?: boolean;
+}
+interface FeatureUpdateRequest {
+  // key is NOT editable — creation-only, same convention as Plan.slug
+  name?: string; description?: string | null; default_value?: unknown; is_configurable?: boolean;
+}
+interface FeatureStatusRequest { status: FeatureStatus; }
+```
+`GET /features` → `InternalFeatureResponse[]`, unpaginated. This is the catalog to build the Plan/
+entitlement-override `features` editor against — see [Chapter 4.3](#43-plans--payment-serviceappschemasinternal_adminpyinternalplanresponse)'s
+note on why a free-text JSON blob for `features` is the wrong UI now that a validated registry exists.
 
 ## 4.6 Roles & permissions catalog — `admin-service/app/api/v1/roles.py`
 

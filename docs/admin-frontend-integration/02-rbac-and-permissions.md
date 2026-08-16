@@ -2,29 +2,33 @@
 
 ## 2.1 The model
 
-Six fixed roles, **eleven** fixed permission codes (corrected — an earlier revision of this chapter said
-nine; two were added by later migrations, `c3d8f2a591b7`/`d4e9f7a2b5c1`, after this doc set was first
-written: `subscriptions.write` and `usage.read` — see below), seeded once by `admin-service`'s Alembic
-migrations — **not editable via any API**. An admin can hold multiple roles; their effective permission
-set is the union of every role's permissions, with one special case (`SUPER_ADMIN` — see §2.3). There is
-no "create a role" or "edit what a role can do" endpoint anywhere. Build the role-assignment UI as a fixed
-multi-select against these six names, not a dynamic permission editor.
+Six fixed roles, **eighteen** fixed permission codes (corrected again — this chapter has now said 9, then
+11, and is currently 18; the Admin Control Plane project added 7 more via migration `e6a2c9f3d817`:
+`users.update`, `users.suspend`, `users.delete`, `users.restore`, `features.read`, `features.write`,
+`plans.delete`), seeded once by `admin-service`'s Alembic migrations — **not editable via any API**. An
+admin can hold multiple roles; their effective permission set is the union of every role's permissions,
+with one special case (`SUPER_ADMIN` — see §2.3). There is no "create a role" or "edit what a role can do"
+endpoint anywhere. Build the role-assignment UI as a fixed multi-select against these six names, not a
+dynamic permission editor.
 
 ### Roles → permissions (as seeded)
 
 | Role | Permissions |
 |---|---|
-| `SUPER_ADMIN` | All 11 (see §2.3 — implicit, not row-based) |
-| `ADMIN` | `dashboard.read`, `users.read`, `plans.read`, `plans.write`, `subscriptions.read`, `payments.read`, `usage.read`, `audit_logs.read` |
-| `SUPPORT` | `dashboard.read`, `users.read`, `subscriptions.read`, `usage.read` |
-| `ANALYST` | `dashboard.read`, `users.read` |
-| `FINANCE` | `dashboard.read`, `plans.read`, `subscriptions.read`, `payments.read`, `usage.read` |
-| `OPERATIONS` | `dashboard.read`, `users.read`, `subscriptions.read`, `usage.read` |
+| `SUPER_ADMIN` | All 18 (see §2.3 — implicit, not row-based) |
+| `ADMIN` | `dashboard.read`, `users.read`, `users.update`, `users.suspend`, `users.delete`, `users.restore`, `plans.read`, `plans.write`, `plans.delete`, `subscriptions.read`, `payments.read`, `usage.read`, `features.read`, `features.write`, `audit_logs.read` |
+| `SUPPORT` | `dashboard.read`, `users.read`, `users.update`, `users.suspend`, `users.restore`, `subscriptions.read`, `usage.read`, `features.read` |
+| `ANALYST` | `dashboard.read`, `users.read`, `features.read` |
+| `FINANCE` | `dashboard.read`, `plans.read`, `subscriptions.read`, `payments.read`, `usage.read`, `features.read` |
+| `OPERATIONS` | `dashboard.read`, `users.read`, `users.update`, `users.suspend`, `users.restore`, `subscriptions.read`, `usage.read`, `features.read` |
 
 Notice **`ADMIN` does not include `admins.manage`, `roles.manage`, or `subscriptions.write`** — creating/
 disabling admin accounts, assigning roles, and setting entitlement overrides/manually assigning a plan are
 all deliberately restricted to `SUPER_ADMIN` only, in the seed data as shipped. Don't assume "Admin" role
-name implies admin-management or entitlement-override rights.
+name implies admin-management or entitlement-override rights. Notice also that **`users.delete` is
+`ADMIN`-only** — `SUPPORT`/`OPERATIONS` get `users.update`/`.suspend`/`.restore` (all reversible) but not
+`.delete` (soft-delete, but the one genuinely hard-to-reverse user action) — build the "Delete Account"
+button's visibility off `users.delete` specifically, not off `users.update`/`.suspend` being present.
 
 ### Permission codes → what they gate
 
@@ -32,12 +36,19 @@ name implies admin-management or entitlement-override rights.
 |---|---|
 | `dashboard.read` | All six `GET /dashboard/*` routes |
 | `users.read` | `GET /users`, `GET /users/{id}` |
+| `users.update` | `PATCH /users/{id}` — new, see [Chapter 3.2a](03-api-reference.md#32a-user-lifecycle-mutations--usersid-new-not-previously-documented) |
+| `users.suspend` | `PATCH /users/{id}/status` — new, gates **both** suspend and reactivate (one permission, one route, two directions) |
+| `users.delete` | `DELETE /users/{id}` — new, **`ADMIN` only**, not granted to `SUPPORT`/`OPERATIONS` |
+| `users.restore` | `POST /users/{id}/restore` — new |
 | `plans.read` | `GET /plans` |
-| `plans.write` | `POST /plans`, `PATCH /plans/{id}` |
-| `subscriptions.read` | `GET /subscriptions`, `GET /subscriptions/{id}/entitlement-overrides` |
-| `subscriptions.write` | `PUT`/`DELETE /subscriptions/{id}/entitlement-overrides`, `POST /subscriptions/admin-assign` — new, see [Chapter 3.4](03-api-reference.md#34-subscriptions--subscriptions), granted **only to `SUPER_ADMIN`** by default |
+| `plans.write` | `POST /plans`, `PATCH /plans/{id}`, `POST /plans/{id}/duplicate` — the duplicate route is new but gated by the existing `plans.write`, not a new code |
+| `plans.delete` | `PATCH /plans/{id}/archive`, `PATCH /plans/{id}/restore`, `DELETE /plans/{id}` — new; one code covers all three (archive/restore/delete), each judged to have platform-wide blast radius beyond a single plan's own fields |
+| `subscriptions.read` | `GET /subscriptions`, `GET /subscriptions/{id}/entitlement-overrides`, `GET /users/{id}/entitlement-overrides` |
+| `subscriptions.write` | `PUT`/`DELETE /subscriptions/{id}/entitlement-overrides` (deprecated alias), `PUT`/`DELETE /users/{id}/entitlement-overrides`, `POST /subscriptions/admin-assign`, `POST /subscriptions/{id}/cancel` — see [Chapter 3.4](03-api-reference.md#34-subscriptions--subscriptions), granted **only to `SUPER_ADMIN`** by default |
 | `payments.read` | `GET /payments` |
-| `usage.read` | `GET /usage/platform`, `GET /usage/{user_id}` — new, see [Chapter 3.9](03-api-reference.md#39-usage--usage) |
+| `usage.read` | `GET /usage/platform`, `GET /usage/{user_id}` — see [Chapter 3.9](03-api-reference.md#39-usage--usage) |
+| `features.read` | `GET /features` — new, see [Chapter 3.10](03-api-reference.md#310-features--features-new-not-previously-documented) |
+| `features.write` | `POST /features`, `PATCH /features/{id}`, `PATCH /features/{id}/status` — new, **`ADMIN` only** among non-`SUPER_ADMIN` roles |
 | `audit_logs.read` | `GET /audit-logs` |
 | `admins.manage` | `GET /admins`, `POST /admins`, `PATCH /admins/{id}/active`, `POST /admins/{id}/force-password-reset` |
 | `roles.manage` | `GET /roles`, `POST /admins/{id}/roles`, `DELETE /admins/{id}/roles/{name}` |
@@ -63,18 +74,18 @@ do." Two layers to build:
 Every list/detail route in Chapter 3 states its required permission — build one small
 `hasPermission(code)` helper reading from the `/me` response, and use it for both layers above.
 
-## 2.3 `SUPER_ADMIN` is computed, not stored — don't hardcode "all 9 codes" anywhere
+## 2.3 `SUPER_ADMIN` is computed, not stored — don't hardcode "all N codes" anywhere
 
 `RbacService.get_effective_permissions` special-cases the role name `SUPER_ADMIN`: if an admin holds it,
 they get **every permission code that currently exists in the `permissions` table**, computed fresh on
-every `/me` call — not by checking `role_permissions` rows for that role. If a 10th permission code is ever
-added on the backend, every `SUPER_ADMIN`'s effective set grows automatically on their next `/me` call,
-with no code change needed on either side. Consequence for the frontend: **never hardcode "SUPER_ADMIN has
-these 11 permissions"** (the count itself has already changed once, silently, from 9 — see the correction
-note at the top of this chapter) — always trust the live `permissions` array from `/me`, even for a known
-`SUPER_ADMIN` account. Same applies if you ever cache `/me`'s result client-side — invalidate it after any
-role-assignment action against any admin (including possibly the currently-logged-in one, if a
-`SUPER_ADMIN` revokes their own role, which the backend does not prevent).
+every `/me` call — not by checking `role_permissions` rows for that role. If a 19th permission code is
+ever added on the backend, every `SUPER_ADMIN`'s effective set grows automatically on their next `/me`
+call, with no code change needed on either side. Consequence for the frontend: **never hardcode
+"SUPER_ADMIN has these 18 permissions"** (the count has now changed twice, silently — 9, then 11, then 18
+— see the correction note at the top of this chapter) — always trust the live `permissions` array from
+`/me`, even for a known `SUPER_ADMIN` account. Same applies if you ever cache `/me`'s result client-side —
+invalidate it after any role-assignment action against any admin (including possibly the currently-logged-in
+one, if a `SUPER_ADMIN` revokes their own role, which the backend does not prevent).
 
 ## 2.4 The create-admin-then-assign-role flow is two calls, not one
 

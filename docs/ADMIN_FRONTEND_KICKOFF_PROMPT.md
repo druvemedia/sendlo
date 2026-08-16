@@ -12,23 +12,28 @@
 ## 1. What you're building
 
 You are building the **Admin Panel** — an internal, browser-only web dashboard for Sendlo platform
-operators (not creators) to: view platform-wide analytics, look up creator accounts, author and edit
-pricing plans, view subscriptions and payments across every user, manage other admin accounts and their
-roles, and review the admin action log. This is a separate application from the creator-facing Sendlo app —
-separate login, separate JWT trust domain, separate backend service (`admin-service`), no shared codebase,
-no shared token storage.
+operators (not creators) to: view platform-wide analytics, look up and manage creator accounts (profile
+edits, suspend/reactivate, soft-delete/restore), author and edit pricing plans (including duplicate/
+archive/restore/delete), view and manage subscriptions and payments across every user (including manual
+plan assignment, entitlement overrides, and cancel+refund), maintain the feature catalog, manage other
+admin accounts and their roles, and review the admin action log. This is a separate application from the
+creator-facing Sendlo app — separate login, separate JWT trust domain, separate backend service
+(`admin-service`), no shared codebase, no shared token storage.
 
-**The backend already exists and is fully built.** `admin-service` (a FastAPI service) plus the
-admin-scoped `/api/v1/internal/*` routes it calls in `auth-service`/`payment-service`, and
-`analytics-service`'s `/platform-analytics/*`, are all live, tested, and documented. **Your job is the
-client only** — do not modify backend code, and do not design around features the backend doesn't have.
-This is a genuinely small backend surface: 11 permission codes (corrected from an earlier "9" — two,
-`subscriptions.write` and `usage.read`, were added by later migrations), 6 fixed roles, roughly 34
-endpoints total across auth/dashboard/users/plans/subscriptions (including entitlement overrides and
-manual plan assignment)/payments/admins/roles/audit-logs/usage.
-Read the docs below before assuming anything is missing — most "obvious admin panel features" (user
-suspend/ban, subscription cancel, refund issuing, custom roles) are **deliberately not built** in this MVP;
-see §2's non-negotiable rule 2.
+**The backend already exists and is fully built — and has grown substantially since this prompt was first
+written.** `admin-service` (a FastAPI service) plus the admin-scoped `/api/v1/internal/*` routes it calls
+in `auth-service`/`payment-service`/`usage-service`, and `analytics-service`'s `/platform-analytics/*`,
+are all live, tested, and documented. **Your job is the client only** — do not modify backend code, and do
+not design around features the backend doesn't have. Current surface: **18 permission codes**, 6 fixed
+roles, roughly 45 endpoints across auth/dashboard/users (including lifecycle mutations and entitlement
+overrides)/plans (including lifecycle mutations)/subscriptions (including cancel+refund)/payments/
+features/admins/roles/audit-logs/usage. **Do not trust an "roughly N permission codes/endpoints" figure
+you find elsewhere in this repo without checking the date/revision-notice on it — this count has already
+been revised twice; always defer to [`02-rbac-and-permissions.md`](admin-frontend-integration/02-rbac-and-permissions.md)'s
+live table over any prose summary, including this one.**
+Read the docs below before assuming anything is missing — a few "obvious admin panel features" (permanent
+user ban, custom roles, a standalone refund-any-payment action) are still **deliberately not built**; see
+§2's non-negotiable rule 2 for the current list.
 
 There is no mobile counterpart to build — web only.
 
@@ -38,9 +43,10 @@ All backend facts you need are already documented, generated directly from readi
 from a spec sheet, not from assumptions):
 
 - **[`docs/admin-frontend-integration/`](admin-frontend-integration/README.md)** — **the primary
-  reference.** 5 chapters plus a README index: overview/auth, RBAC/permissions, the full API reference,
-  TypeScript data models, and a screens/errors/checklist chapter. Read this front to back before starting,
-  then keep it open as you build each screen.
+  reference.** 5 chapters plus a README index: overview/auth, RBAC/permissions, the full API reference
+  (now including user lifecycle, plan lifecycle, the feature catalog, and subscription cancel+refund —
+  all added after this prompt's first version), TypeScript data models, and a screens/errors/checklist
+  chapter. Read this front to back before starting, then keep it open as you build each screen.
 - **[`docs/ADMIN_BACKEND_AUDIT_REPORT.md`](ADMIN_BACKEND_AUDIT_REPORT.md)** — a code-grounded audit of real
   gaps and non-obvious behaviors. Read its revision notice first: an earlier pass flagged "no refresh
   flow" and "no plan-audit trail" as the two headline gaps — both are now fixed by a backend hardening
@@ -56,10 +62,14 @@ from a spec sheet, not from assumptions):
 1. **Never invent an endpoint, field, status code, or behavior.** Every real endpoint is documented in
    [`03-api-reference.md`](admin-frontend-integration/03-api-reference.md). If it's not there, it doesn't
    exist. This backend is small enough that "probably also has X" is almost always wrong — check first.
-2. **Do not build screens/actions for anything confirmed out of scope**: user suspend/ban/edit,
-   subscription cancel/refund, payment refund-issuing, custom role creation or permission editing, any
-   cross-service audit view beyond admin-service's own identity actions. See the audit report §7 for the
-   confirmed list, cited directly from backend docstrings, not inferred.
+2. **Do not build screens/actions for anything confirmed out of scope**: a permanent/irreversible user
+   "ban" (only suspend and soft-delete-with-restore exist), a standalone "refund any payment" action
+   independent of subscription cancellation (refund only exists bundled into `POST
+   /subscriptions/{id}/cancel`), custom role creation or permission editing, any cross-service audit view
+   beyond admin-service's own identity actions. **User suspend/edit and subscription cancel/refund are
+   now real — do not skip building them** on the assumption they're still out of scope; an earlier
+   version of this list was wrong about both. See the audit report §7 for the current confirmed list,
+   cited directly from backend docstrings, not inferred.
 3. **Auth is a real short-lived-access + rotating-refresh-token model with reuse detection** — build a
    proper single-flight refresh mutex, tested under actual concurrency (two tabs, or two parallel requests
    racing an expiry), not a naive "retry once" that can double-fire and force a spurious logout. See

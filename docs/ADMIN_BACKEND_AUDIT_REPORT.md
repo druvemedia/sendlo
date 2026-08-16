@@ -17,26 +17,38 @@
 >
 > **Second revision notice**: "Usage & Limits Tracking" landed after the pass above and was never folded
 > into this report — the executive summary's counts below (9 permission codes, 9 route groups, "one
-> mutation surface") were accurate at the time and are **not current**. The real, current numbers: **11**
-> permission codes (`subscriptions.write` and `usage.read` added), **10** route groups (a new `/usage`
-> group), a **fourth** thin HTTP client (`UsageServiceClient`), and a **second** mutation surface that
-> touches another service's business data — subscription entitlement overrides and manual plan assignment,
-> gated by the new `subscriptions.write` (granted only to `SUPER_ADMIN` by default). Full detail:
-> [`admin-frontend-integration/03-api-reference.md` §3.4/§3.9](admin-frontend-integration/03-api-reference.md).
+> mutation surface") were accurate at the time and are **not current**. The real, current numbers at that
+> point: 11 permission codes (`subscriptions.write` and `usage.read` added), 10 route groups (a new
+> `/usage` group), a fourth thin HTTP client (`UsageServiceClient`), and a second mutation surface —
+> subscription entitlement overrides and manual plan assignment, gated by `subscriptions.write` (granted
+> only to `SUPER_ADMIN` by default).
+>
+> **Third revision notice**: the "Admin Control Plane project" landed after the second revision above and
+> is a bigger jump than either prior pass — it directly reverses two items §7 previously listed as
+> confirmed out of scope. Current, as of this notice: **18** permission codes (7 more:
+> `users.update`/`.suspend`/`.delete`/`.restore`, `features.read`/`.write`, `plans.delete`), **11** route
+> groups (`/features` is new), **real user lifecycle mutations** (profile edit, suspend/reactivate,
+> soft-delete/restore — proxying a *new* set of `auth-service` internal routes, not just the pre-existing
+> read-only ones), **real plan lifecycle mutations** (duplicate/archive/restore/hard-delete, not just
+> create/update), a **new feature catalog** (the registry `Plan.features`/entitlement-override keys are
+> now validated against), and — reversing §7's own first bullet — **real subscription cancel+refund**.
+> Full detail: [`admin-frontend-integration/`](admin-frontend-integration/README.md) chapters 2–4, all
+> updated; §7 below has its own inline corrections rather than a third full rewrite.
 
 ---
 
 ## Executive summary
 
-`admin-service` is a small, cleanly-scoped backend: its own Postgres schema (`admin`) holds only
-`admin_users`/`admin_roles`/`permissions`/`role_permissions`/`admin_user_roles`/`admin_sessions`/
-`admin_audit_log` — no shadow copy of any creator, plan, subscription, or payment data. Everything else is
-read (and, for plans and subscription entitlement overrides, written) through four thin HTTP clients
-(`AuthServiceClient`, `PaymentServiceClient`, `AnalyticsServiceClient`, `UsageServiceClient`) that call the
-owning service's own `/api/v1/internal/*` routes over the Docker network, authenticated by a shared
-`ADMIN_SERVICE_CREDENTIAL` bearer token. This is a deliberately narrow MVP: **11 permission codes, 6 fixed
-roles, 10 route groups, two mutation surfaces that touch another service's business data (plan pricing;
-subscription entitlement overrides/manual plan assignment)** — see the second revision notice above.
+`admin-service` is a small backend, though "narrow MVP" no longer describes its mutation surface the way
+it once did: its own Postgres schema (`admin`) still holds only `admin_users`/`admin_roles`/
+`permissions`/`role_permissions`/`admin_user_roles`/`admin_sessions`/`admin_audit_log` — no shadow copy of
+any creator, plan, subscription, or payment data. Everything else is read (and, for plans, users,
+subscriptions/entitlements, and features, written) through four thin HTTP clients (`AuthServiceClient`,
+`PaymentServiceClient`, `AnalyticsServiceClient`, `UsageServiceClient`) that call the owning service's own
+`/api/v1/internal/*` routes over the Docker network, authenticated by a shared `ADMIN_SERVICE_CREDENTIAL`
+bearer token. Current shape: **18 permission codes, 6 fixed roles, 11 route groups, four business-data
+mutation surfaces** (plan pricing/lifecycle; subscription entitlement overrides/manual assignment/cancel;
+user profile/suspend/delete lifecycle; feature-catalog authoring) — see the third revision notice above.
 Nothing here is speculative — every endpoint below is live,
 tested (`admin-service/tests/`, `auth-service/tests/test_internal_users_api.py`,
 `auth-service/tests/test_internal_otp_api.py`, `payment-service/tests/test_internal_*_api.py`), and
@@ -254,22 +266,33 @@ component across all six list screens without accounting for this — Plans is s
 
 ## 7. What's explicitly out of scope for this MVP (confirmed by docstrings, not inferred)
 
-Every one of these is called out directly in the source, not guessed:
+> **Third revision notice**: the "Admin Control Plane project" (migration `e6a2c9f3d817` and the commits
+> around it) shipped **two of the four items below** that were accurate when this section was written.
+> **Subscription cancel/refund and user mutation are now real** — see the corrections inline. Read this
+> section's remaining items as still-current; don't assume the whole list is stale.
 
-- **No subscription cancel/refund from the Admin Panel** — `subscriptions.py`'s docstring: "No mutation
-  routes in the Admin MVP (cancelling/refunding a subscription is explicitly deferred — Admin Panel Phase 0
-  audit, Section Q)."
-- **No refund-issuing from the Admin Panel** — `payments.py`'s docstring: refund handling in
-  payment-service is "recording-only today (webhook-driven), not admin-initiated."
-- **No creator mutation** (suspend/ban/edit a user account) — `users.py` is read-only; there is no
-  `PATCH /admin/users/{id}` anywhere.
-- **No cross-service audit view** — confirmed in §2 above.
-- **Admin panel never queries any service's database directly** — every read/write goes through an
-  explicit `/api/v1/internal/*` HTTP call (`service_client.py`'s own docstring states this is "the ONLY
-  way admin-service reads or writes another service's data").
+- ~~No subscription cancel/refund from the Admin Panel~~ — **corrected: now real.**
+  `POST /api/v1/admin/subscriptions/{id}/cancel` (🔒 `subscriptions.write`) cancels immediately (no
+  `cancel_at_period_end` option) and can optionally attempt a Razorpay refund of the subscription's last
+  captured payment, best-effort — see
+  [`admin-frontend-integration/03-api-reference.md` §3.4](admin-frontend-integration/03-api-reference.md#post-subscriptionssubscription_idcancel--new-not-previously-documented-corrects-an-earlier-out-of-scope-claim).
+- **No standalone refund-issuing for an arbitrary payment, independent of subscription cancellation** —
+  still accurate. `payments.py` remains read-only (`GET /payments` only); the only refund path in this
+  backend is the one bundled into the cancel route above, scoped to "the subscription's own last captured
+  payment," not any payment by ID.
+- ~~No creator mutation (suspend/ban/edit a user account)~~ — **corrected: now real, except ban.**
+  `PATCH /admin/users/{id}` (profile), `PATCH .../status` (suspend/reactivate), `DELETE`/`POST
+  .../restore` (soft-delete lifecycle) all exist — see
+  [`admin-frontend-integration/03-api-reference.md` §3.2a](admin-frontend-integration/03-api-reference.md#32a-user-lifecycle-mutations--usersid-new-not-previously-documented).
+  There is still no permanent, irreversible "ban" state distinct from suspend/delete.
+- **No cross-service audit view** — still accurate, confirmed in §2 above.
+- **Admin panel never queries any service's database directly** — still accurate; every read/write goes
+  through an explicit `/api/v1/internal/*` HTTP call (`service_client.py`'s own docstring states this is
+  "the ONLY way admin-service reads or writes another service's data").
 
-**Do not build UI affordances (buttons, menu items, forms) for any of the above** — there is no backend to
-wire them to. If product wants any of these for a later phase, that's a backend scope discussion first.
+**Do not build UI affordances (buttons, menu items, forms) for anything still struck through as
+unavailable above** — there is no backend to wire them to. For everything else in this section, the
+backend now exists; build the real thing per the linked chapters.
 
 ## 8. Priority recommendations, ranked
 

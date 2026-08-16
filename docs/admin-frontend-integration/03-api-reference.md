@@ -107,7 +107,10 @@ carry any field not already available from `overview`/`users`/`revenue`/`messagi
 
 ## 3.2 Users — `/users/*`
 
-🔒 + `users.read`. Read-only. See Chapter 4.2 for the full `UserResponse` shape.
+🔒 + `users.read` for the two read routes below. **Correction — this section previously said "Read-only,"
+that's no longer true.** The Admin Control Plane project added four real lifecycle mutations (§3.2a) plus
+user-keyed entitlement overrides (§3.2b), gated by four new permission codes (Chapter 2). See Chapter 4.2
+for the full `UserResponse` shape.
 
 ### `GET /users`
 Query: `page` (int, default `1`), `page_size` (int, default `25`, max `100`), `search` (string, optional —
@@ -123,6 +126,75 @@ Response `data`: `UserResponse[]`. `metadata`: `{page, page_size, total}`.
 here with whatever their `is_active` value was; there is no separate "deleted" flag exposed in
 `UserResponse` itself (see Chapter 4.2), so don't assume every returned user is currently a live account.
 `404 NOT_FOUND` if the UUID doesn't exist at all.
+
+### 3.2a User lifecycle mutations — `PATCH`/`DELETE .../users/{id}` — new, not previously documented
+
+Every route below proxies to `auth-service`'s own `/api/v1/internal/users/*` and — unlike the two `GET`
+routes above — is recorded in admin-service's own `admin_audit_log` on both success **and** failure (same
+audited-mutation pattern as Plans). auth-service itself does not maintain a competing admin audit trail
+for these; the response you get back **is** the "after" state the audit entry stores.
+
+**The state model** (two independent-but-ordered axes on the existing `User.is_active`/`deleted_at`
+columns — no new schema on the auth-service side):
+```
+ACTIVE  --suspend-->  SUSPENDED  --activate-->  ACTIVE
+ACTIVE  --delete -->  DELETED
+SUSPENDED --delete--> DELETED
+DELETED --restore-->  ACTIVE   (is_active AND deleted_at both reset together)
+```
+**A deleted account cannot be suspended or reactivated directly — it must be restored first.** Build the
+Users detail screen's action set off the user's *current* state, not a flat button row: a `DELETED` user
+should show only "Restore," never "Suspend"/"Activate," which will `409` if attempted directly.
+
+#### `PATCH /users/{user_id}`
+🔒 + `users.update`. Body: `{ name?: string, phone?: string }` — **narrow allow-list, deliberately**. There
+is no way to edit `email`, `password`, `google_id`, or `avatar_url` through this route or any other admin
+route; don't build form fields for them. `422` if both fields are omitted ("No editable fields provided")
+or `name` is blank after trimming. `409 CONFLICT` if `phone` collides with a different (including
+soft-deleted) account. Editing `phone` resets `phone_verified` to `false` server-side (same as the
+creator's own self-service phone-change flow) — show this as a side effect in the confirmation, not a
+surprise. Response `data`: the updated `UserResponse`.
+
+#### `PATCH /users/{user_id}/status`
+🔒 + `users.suspend` — **one permission, one route, gates both directions of the toggle.** Body:
+`{ is_active: boolean, reason?: string }`. `409 CONFLICT` ("Cannot change status of a deleted user;
+restore the account first") if the target is currently `DELETED`. `409 CONFLICT` also if the user is
+already in the requested state (suspending an already-suspended user, or vice versa) — this is not
+idempotent like Plans' archive/restore; check current state client-side before offering the action to
+avoid a needless round trip. **Suspending revokes every one of the user's live sessions immediately** (no
+already-issued refresh token can extend access, and the next refresh attempt fails); an already-issued
+*access* token keeps validating for its own short remaining lifetime (≤15 min by default) — the same
+bounded window every other suspension/logout mechanism in this backend accepts. **Reactivating does
+NOT restore old sessions** — the user must log in fresh. `message` in the response is `"User activated"`
+or `"User suspended"` depending on `is_active` — safe to toast verbatim.
+
+#### `DELETE /users/{user_id}`
+🔒 + `users.delete` — **the one lifecycle action `SUPPORT`/`OPERATIONS` do not hold**, only `ADMIN` and
+`SUPER_ADMIN`. Body: `{ reason: string }` — **required, non-empty** (`422` otherwise, unlike the optional
+`reason` on suspend). Soft-delete: `409 CONFLICT` if already deleted. Also revokes every live session
+immediately, same as suspend. Build a real confirmation step requiring the reason before submitting —
+this is explicitly the "hard to reverse" action in this permission set (see Chapter 2.1).
+
+#### `POST /users/{user_id}/restore`
+🔒 + `users.restore`. No body. `409 CONFLICT` ("User is not deleted") if the target isn't currently
+deleted. **Sessions stay revoked** — restoring an account undoes the delete flag, not the session
+revocation; the user logs in fresh, exactly like reactivating from suspension.
+
+### 3.2b User-keyed entitlement overrides — `.../users/{id}/entitlement-overrides` — new, not previously documented
+
+> **This is now the PRIMARY entitlement-override contract** — per `EntitlementOverrideAdminService`'s own
+> docstring, prefer these over the subscription-keyed routes in §3.4 for new work. The two are equivalent
+> underneath (same `SubscriptionEntitlementOverride` row, resolved via the user's current subscription),
+> but this path works for a **free-tier user with zero subscriptions** — there is no subscription
+> prerequisite here, unlike reaching the same row through a `subscription_id`.
+
+🔒 `GET` needs `subscriptions.read`; `PUT`/`DELETE` need `subscriptions.write` (**`SUPER_ADMIN` only** by
+default seed data — see Chapter 2.1). Identical request/response shapes and the exact same "PUT replaces
+both objects wholesale, not a merge-patch" behavior as §3.4's subscription-keyed versions — see
+[`EntitlementOverrideResponse`](04-data-models-typescript.md#44a-entitlement-overrides--payment-serviceappschemasinternal_adminpyentitlementoverrideresponse)
+for the shape. Build the override editor on the User detail screen against **this** path, not the
+Subscription detail screen's path, unless you specifically need to key off a particular historical
+subscription.
 
 ## 3.3 Plans — `/plans/*`
 
@@ -177,12 +249,51 @@ in the pricing-edit UI** ("this only affects new subscribers — existing subscr
 price") rather than letting an admin assume a price change is retroactive. `404 NOT_FOUND` for an unknown
 `plan_id`. Response `data`: the updated `InternalPlanResponse`.
 
+### `POST /plans/{plan_id}/duplicate` — new, not previously documented
+🔒 + `plans.write` (same code as create/update — duplicating isn't gated by `plans.delete`). Body:
+`{ new_slug: string, new_name: string }`. Clones every configuration field (`limits`, `features`,
+`display`, `amount`, `trial_days`, etc.) from the source plan — **never** clones the source's cached
+Razorpay `provider_plan_id`; a fresh one is created lazily on the clone's first real checkout, same as any
+newly-created plan. `409 CONFLICT` if `new_slug` collides with an existing plan. `404 NOT_FOUND` if the
+source `plan_id` doesn't exist. Response `data`: the new `InternalPlanResponse`. Use this to seed a
+pricing experiment or a negotiated variant off an existing plan without retyping every `limits`/`features`
+key by hand.
+
+### `PATCH /plans/{plan_id}/archive` / `PATCH /plans/{plan_id}/restore` — new, not previously documented
+🔒 + `plans.delete` (both directions, one permission code — same "archive/restore/delete all share one
+code" reasoning as the Chapter 2 migration note). No body on either. **Idempotent** — archiving an
+already-archived plan (or restoring an already-active one) is a silent no-op, `200` either way, not a
+`409`. `404 NOT_FOUND` for an unknown `plan_id`. Response `data`: the updated `InternalPlanResponse`
+(check the new `archived_at` field — see Chapter 4.3).
+
+> **Read this before wiring "Archive" to hide a plan from checkout — it does not, by itself.**
+> `archived_at` and the pre-existing `active` boolean are two **independent** fields. The creator-facing
+> `GET /plans` catalog filters only on `active: true` — archiving a plan does not remove it from that
+> catalog, does not stop new checkouts against it, and does not affect existing subscribers at all. If the
+> intent is "stop anyone from subscribing to this plan," you also need `PATCH /plans/{id}` with
+> `{ active: false }`, as a **separate** call. Treat `archived_at` as an Admin Panel–only lifecycle/
+> display tag (e.g. "hide from the default plans list in this UI") until/unless product decides it should
+> also drive creator-facing catalog visibility — that would be a backend behavior change, not something
+> to fake client-side by filtering `archived_at` out of a creator-facing view yourself.
+
+### `DELETE /plans/{plan_id}` — new, not previously documented
+🔒 + `plans.delete`. No body. **Hard delete** — the row is actually removed, not soft-deleted like a user.
+**`409 CONFLICT`** if any subscription, at any status (including long-terminated `CANCELLED`/`EXPIRED`
+ones), has ever referenced this plan as its `plan_id` **or** a scheduled `pending_plan_id` — the response
+message includes the reference count and suggests archiving instead
+(`"Cannot delete plan '<slug>': referenced by N subscription(s). Archive it instead."`). In practice this
+means: **delete only works for a plan that was created and never actually used.** Design the Plans list
+screen to offer "Delete" prominently only for brand-new/unused plans, and treat the `409` as an expected,
+recoverable outcome (route the admin to "Archive instead," don't just surface a raw error). `404
+NOT_FOUND` for an unknown `plan_id`. Response `data`: `{ deleted: true }`.
+
 ## 3.4 Subscriptions — `/subscriptions`
 
-🔒 + `subscriptions.read` for the two read routes below. **Correction — this section previously said
-"no cancel/refund route exists" and stopped there; that's still true for cancel/refund specifically, but
-two other real mutation routes exist**, gated by a separate `subscriptions.write` permission (granted
-only to `SUPER_ADMIN` by default — see [Chapter 2.1](02-rbac-and-permissions.md#roles--permissions-as-seeded)).
+🔒 + `subscriptions.read` for the read routes below. **Correction — this section previously said "no
+cancel/refund route exists"; that is no longer true**, see `POST /subscriptions/{id}/cancel` at the
+bottom of this section. Every mutation here (entitlement overrides, manual plan assignment, admin
+cancel+refund) is gated by `subscriptions.write` (**`SUPER_ADMIN` only** by default seed data — see
+[Chapter 2.1](02-rbac-and-permissions.md#roles--permissions-as-seeded)).
 
 ### `GET /subscriptions`
 Query: `page`, `page_size` (same defaults as Users), `status` (optional — must be one of `PENDING`,
@@ -193,15 +304,27 @@ conflate the two into one filter/badge).
 
 Response `data`: `InternalSubscriptionResponse[]` (Chapter 4.4). `metadata`: `{page, page_size, total}`.
 
-### `GET /subscriptions/{subscription_id}/entitlement-overrides` — new, not previously documented
-🔒 + `subscriptions.read`. `subscription_id` is a UUID path param. Returns the subscription's current
-override, or `null` in `data` if none has ever been set (not a `404`) — a subscription with no override
-simply uses its plan's own `limits`/`features` untouched. Response `data`:
+### Entitlement overrides — prefer `.../users/{id}/entitlement-overrides` (§3.2b) for new work
+
+> **Correction — the underlying model is now user-keyed, not subscription-keyed.** `GET`/`PUT`/`DELETE
+> /subscriptions/{subscription_id}/entitlement-overrides` still work exactly as before and remain
+> documented below, but backend now treats them as a **deprecated compatibility alias**
+> (`payment-service/app/api/v1/internal_subscription_overrides.py`'s own module docstring: "kept... for
+> admin-service's transition window... do not build new callers against the subscription-keyed form").
+> Each call resolves `subscription_id → user_id` server-side, then delegates to the exact same code path
+> [§3.2b's user-keyed routes](#32b-user-keyed-entitlement-overrides--usersidentitlement-overrides--new-not-previously-documented)
+> use — the two paths always agree, but only the user-keyed one is guaranteed to still exist next time
+> this doc is audited. **Build new screens against `.../users/{id}/entitlement-overrides`.**
+
+### `GET /subscriptions/{subscription_id}/entitlement-overrides`
+🔒 + `subscriptions.read`. `subscription_id` is a UUID path param. Returns the current override for
+whichever user owns this subscription, or `null` in `data` if none has ever been set (not a `404`) — no
+override simply means the plan's own `limits`/`features` apply untouched. Response `data`:
 `EntitlementOverrideResponse | null` (Chapter 4.4a).
 
-### `PUT /subscriptions/{subscription_id}/entitlement-overrides` — new, not previously documented
-🔒 + `subscriptions.write` (**SUPER_ADMIN only** by default seed data). Sets (creating or replacing
-wholesale) a per-subscription override — this is **not** a merge-patch of an existing override; sending
+### `PUT /subscriptions/{subscription_id}/entitlement-overrides`
+🔒 + `subscriptions.write`. Sets (creating or replacing wholesale) the override for whichever user owns
+this subscription — this is **not** a merge-patch of an existing override; sending
 `{ limits_override: { accounts: 10 } }` when a prior override also had `features_override` set will
 **wipe** the `features_override` half unless you resend it too. Build the edit form to always submit both
 halves together, pre-filled from the current `GET`.
@@ -211,26 +334,26 @@ halves together, pre-filled from the current `GET`.
 {
   "limits_override": { "accounts": 10, "monthly_messages": -1 },  // -1 = unlimited, 0 = disabled — same
                                                                      // convention as Plan.limits itself
-  "features_override": { "branding": { "watermark": { "enabled": false } } },
-  "note": "Negotiated deal, Aug 2026 — 10 accounts, unlimited messages, no watermark"
+  "features_override": { "workflow": { "follow_gate": true } },   // validated against GET /features (Ch. 3.10)
+  "note": "Negotiated deal, Aug 2026 — 10 accounts, unlimited messages, Follow Gate enabled"
 }
 ```
 Only the keys present here are overridden — any key **absent** from `limits_override`/`features_override`
-falls back to the subscription's plan's own value untouched (override wins per-key, not per-object).
-`note` is free-text, never interpreted server-side, purely for the Admin Panel's own display/audit
-context — always show it prominently on the Subscriptions detail screen so a future admin understands
-*why* a deal-specific override exists. Response `data`: the updated `EntitlementOverrideResponse`
-(Chapter 4.4a), `message: "Entitlement override set"`.
+falls back to the plan's own value untouched (override wins per-key, not per-object). `note` is free-text,
+never interpreted server-side, purely for the Admin Panel's own display/audit context — always show it
+prominently on the Subscriptions/User detail screen so a future admin understands *why* a deal-specific
+override exists. `features_override` leaf paths are validated against the same registry `GET /features`
+(§3.10) exposes — an unrecognized path is rejected, not silently accepted. Response `data`: the updated
+`EntitlementOverrideResponse` (Chapter 4.4a), `message: "Entitlement override set"`.
 
-### `DELETE /subscriptions/{subscription_id}/entitlement-overrides` — new, not previously documented
-🔒 + `subscriptions.write`. Removes the override entirely (deletes the row, doesn't zero it) — the
-subscription's plan defaults apply again with nothing left behind. **Not an error if no override
-existed** — response `data: { deleted: false }`, `message: "No entitlement override existed"` in that
-case, vs. `data: { deleted: true }`, `message: "Entitlement override removed"` when one actually was
-removed. Branch your success toast on `data.deleted`, not just the `200` status, if you want to tell an
-admin the delete was a genuine no-op.
+### `DELETE /subscriptions/{subscription_id}/entitlement-overrides`
+🔒 + `subscriptions.write`. Removes the override entirely (deletes the row, doesn't zero it) — the plan's
+own defaults apply again with nothing left behind. **Not an error if no override existed** — response
+`data: { deleted: false }`, `message: "No entitlement override existed"` in that case, vs.
+`data: { deleted: true }`, `message: "Entitlement override removed"` when one actually was removed.
+Branch your success toast on `data.deleted`, not just the `200` status.
 
-### `POST /subscriptions/admin-assign` — new, not previously documented
+### `POST /subscriptions/admin-assign`
 🔒 + `subscriptions.write`. Directly assigns a plan to a user **with no Razorpay checkout involved at
 all** — the manual-Enterprise-deal path.
 ```jsonc
@@ -241,15 +364,37 @@ all** — the manual-Enterprise-deal path.
 (`SubscriptionAlreadyExists`) if the user already has a non-terminal subscription** — this route only
 creates a brand-new one, it never replaces/upgrades an existing active/trial/past-due subscription; the
 target user must have none (i.e. be on the implicit Free tier, or have only `CANCELLED`/`EXPIRED`
-subscriptions) before this succeeds. The created subscription is always `status: "ACTIVE"`,
-`renewal_mode: "MANUAL"`, one full billing period starting immediately — there is no trial period on
-this path regardless of the plan's own `trial_days`. Response `data`: `InternalSubscriptionResponse`
-(Chapter 4.4) for the newly-assigned subscription, `message: "Plan assigned"`. **There is no "unassign,"
-"revert," or "change the plan on an existing manually-assigned subscription" endpoint** — the
-entitlement-override endpoints above only layer limit/feature *deltas* on top of whatever plan the
-subscription already has, they don't change `plan_id` itself. If a manually-assigned subscriber needs a
-genuinely different plan later, that's a backend/data change today, not something this API surface
-supports — don't build a "change plan" action against this endpoint expecting it to update an existing row.
+subscriptions) before this succeeds — **cancel the existing one first with the route below if you need to
+switch a subscriber's plan manually.** The created subscription is always `status: "ACTIVE"`,
+`renewal_mode: "MANUAL"`, one full billing period starting immediately — there is no trial period on this
+path regardless of the plan's own `trial_days`. Response `data`: `InternalSubscriptionResponse`
+(Chapter 4.4) for the newly-assigned subscription, `message: "Plan assigned"`.
+
+### `POST /subscriptions/{subscription_id}/cancel` — new, not previously documented, corrects an earlier "out of scope" claim
+
+🔒 + `subscriptions.write`. **This is the Admin Cancel + Refund capability an earlier revision of this
+doc set, and the companion audit report, both said didn't exist.** It does now.
+```jsonc
+// Request — both fields optional
+{ "refund": false, "reason": "Customer requested cancellation via support ticket #4021" }
+```
+Cancellation is **always immediate** — there is no `cancel_at_period_end` option here, unlike the
+creator-facing `POST /subscription/cancel` (payment-service). `404 NOT_FOUND` (`SubscriptionNotFound`) for
+an unknown id. **`409 CONFLICT`** (`SubscriptionAlreadyTerminal`) if the subscription is already
+`CANCELLED`/`EXPIRED`.
+
+**`refund: true` is a best-effort request, not a guarantee** — it only actually initiates a Razorpay
+refund if the subscription has a captured payment to refund at all; if there's none (e.g. an
+admin-assigned subscription that was never actually charged), cancellation still succeeds silently with
+no refund attempted, not an error. The refund's own completion is confirmed later, asynchronously, by the
+same `refund.processed` webhook every other refund in this backend goes through — this call only
+*initiates* it. Don't show "Refunded" in the UI immediately on a `200` here; show "Cancelled, refund
+initiated" and let the Payments screen's own status (Chapter 4.5) reflect actual completion.
+
+Only calls Razorpay's own cancel API for an `AUTO`-renewal subscription (one with a real Razorpay
+subscription object) — a `MANUAL` subscription (including every admin-assigned one, which is always
+`MANUAL`) is cancelled purely in Sendlo's own database, no Razorpay call made. Response `data`: the
+updated `InternalSubscriptionResponse`, `message: "Subscription cancelled"`.
 
 ## 3.5 Payments — `/payments`
 
@@ -371,18 +516,70 @@ account existing. The complete set of `action` values you'll ever see, as of thi
 | `admin.force_password_reset` | `admin_user` | `{}` |
 | `plan.create` | `plan` | `{action_id, service: "payment-service", requested?, after?, success, error?}` |
 | `plan.update` | `plan` | `{action_id, service: "payment-service", requested_changes, after?, success, error?}` |
-| `subscription.entitlement_override.set` | `subscription` | `{action_id, service: "payment-service", requested?, after?, success, error?}` — new, not previously documented |
-| `subscription.entitlement_override.delete` | `subscription` | `{action_id, service: "payment-service", success, error?}` — new, not previously documented |
-| `subscription.admin_assign` | `subscription` | `{action_id, service: "payment-service", user_id, plan_id, after?, success, error?}` — new, not previously documented |
+| `subscription.entitlement_override.set` | `subscription` | `{action_id, service: "payment-service", requested?, after?, success, error?}` |
+| `subscription.entitlement_override.delete` | `subscription` | `{action_id, service: "payment-service", success, error?}` |
+| `subscription.admin_assign` | `subscription` | `{action_id, service: "payment-service", user_id, plan_id, after?, success, error?}` |
+| `subscription.admin_cancelled` | `subscription` | `{action_id, service: "payment-service", requested: {refund, reason}, after?, success, error?}` — new, `POST /subscriptions/{id}/cancel` |
+| `plan.created` | `plan` | `{action_id, service: "payment-service", requested: {new_slug, new_name}, duplicated_from, detail: "duplicate", after?, success, error?}` — new; **note the past tense** — this is `POST /plans/{id}/duplicate`'s action name, deliberately distinct from `plan.create` (present tense) above, which is `POST /plans` |
+| `plan.updated` | `plan` | `{action_id, service: "payment-service", detail: "archived" \| "restored", after?, success, error?}` — new; `PATCH .../archive` and `.../restore` share this one action name, distinguished only by `payload.detail` |
+| `plan.deleted` | `plan` | `{action_id, service: "payment-service", detail: "deleted", after?, success, error?}` — new, for `DELETE /plans/{id}` |
+| `user.updated` | `user` | `{action_id, service: "auth-service", requested: {name, phone}, after?, success, error?}` — new, `PATCH /users/{id}` |
+| `user.activated` / `user.suspended` | `user` | `{action_id, service: "auth-service", requested: {is_active, reason}, after?, success, error?}` — new; one action name per direction, both from `PATCH /users/{id}/status` |
+| `user.deleted` | `user` | `{action_id, service: "auth-service", requested: {reason}, after?, success, error?}` — new, `DELETE /users/{id}` |
+| `user.restored` | `user` | `{action_id, service: "auth-service", requested: {}, after?, success, error?}` — new, `POST /users/{id}/restore` |
+| `entitlement_override.created` / `entitlement_override.updated` | `user` | `{action_id, service: "payment-service", after?, success, error?}` — new; the **user-keyed** override's own action names, deliberately distinct from `subscription.entitlement_override.set` above (no `subscription.` prefix, `target_type: "user"` not `"subscription"`) — created vs. updated is decided by whether an override already existed for that user before this call |
+| `entitlement_override.deleted` | `user` | `{action_id, service: "payment-service", success, error?}` — new, user-keyed counterpart to `subscription.entitlement_override.delete` |
+| `feature.created` | `feature` | `{action_id, service: "payment-service", requested, after?, success, error?}` — new, `POST /features` |
+| `feature.updated` | `feature` | `{action_id, service: "payment-service", requested_changes, after?, success, error?}` — new, `PATCH /features/{id}` |
+| `feature.status_changed` | `feature` | `{action_id, service: "payment-service", requested: {status}, after?, success, error?}` — new, `PATCH /features/{id}/status` |
 
-For `plan.create`/`plan.update` and all three new `subscription.*` rows above: `success: false` entries
-have `error` (the downstream failure message) and no `after`; `success: true` entries have `after` (the
-resulting object) and no `error` — same shared pattern `EntitlementOverrideAdminService` deliberately
-copied from `PlanAdminService`. `target_id` is `null` for a *failed* `plan.create` (no plan was ever
-created to attach an ID to) but populated for every other row. Render `payload` as a generic
-key/value/JSON viewer rather than a rigid per-action layout — there's no schema contract across actions
-beyond "it's a JSON object," and the table above only
+For every audited-mutation row above: `success: false` entries have `error` (the downstream failure
+message) and no `after`; `success: true` entries have `after` (the resulting object) and no `error` — one
+shared pattern every `*AdminService` in this codebase now uses identically. `target_id` is `null` for a
+*failed* create-type action (nothing was ever created to attach an ID to) but populated for every other
+row. Render `payload` as a generic key/value/JSON viewer rather than a rigid per-action layout — there's
+no schema contract across actions beyond "it's a JSON object," several actions share one name
+distinguished only by `payload.detail`/`payload.requested`, and the table above only
 describes current, not guaranteed-future, shapes.
+
+## 3.10 Features — `/features` — new, not previously documented
+
+Proxies `payment-service`'s `/api/v1/internal/features` — the feature catalog `Plan.features`/
+entitlement-override `features_override` keys are validated against (`sendlo_shared.feature_registry`,
+`FEATURE_PATHS`). This is metadata **about** what feature keys mean, for the Admin Panel's own plan/
+override-editing forms — it is not itself a per-user entitlement check.
+
+### `GET /features`
+🔒 + `features.read` (broadly granted — every role that holds any other read permission also holds this
+one; see Chapter 2.1). No params, not paginated. Response `data`: `InternalFeatureResponse[]`
+(Chapter 4.5a).
+
+### `POST /features`
+🔒 + `features.write` (**`ADMIN`-only** among non-`SUPER_ADMIN` roles). Body:
+```jsonc
+{ "key": "workflow.follow_gate", "name": "Follow Gate", "description": "Require a follow before sending the gated message",
+  "type": "BOOLEAN", "default_value": false, "is_configurable": false }
+```
+`key` is free-text here — admin-service does not re-validate it, payment-service does (`409 CONFLICT` on a
+duplicate `key`, `422` on an invalid `type`). `type` is one of `BOOLEAN`, `NUMERIC`, `CONFIG` — a
+display/input-rendering hint only for how the Admin Panel should render this feature's editor control;
+storage/merge behavior on `Plan.features` is identical regardless of `type`. Response `data`: the created
+`InternalFeatureResponse`, `message: "Feature created"`.
+
+### `PATCH /features/{feature_id}`
+🔒 + `features.write`. Body: every field optional except none required — `{ name?, description?,
+default_value?, is_configurable? }`. **`key` is not editable** — creation-only, same convention as
+`Plan.slug`. `404 NOT_FOUND` for an unknown `feature_id`. Response `data`: the updated
+`InternalFeatureResponse`, `message: "Feature updated"`.
+
+### `PATCH /features/{feature_id}/status`
+🔒 + `features.write`. Body: `{ status: "ACTIVE" | "DEPRECATED" }`. **There is deliberately no `DELETE`
+for a feature** — a key that has ever appeared in a `Plan.features`/entitlement-override JSON blob can't
+be safely removed without risking orphaned references; `DEPRECATED` is the permanent, safe substitute.
+`DEPRECATED` rejects the key on *new* writes (a plan/override create or update that tries to set it) but
+an existing plan already referencing it keeps resolving exactly as before — deprecating a feature does not
+retroactively change any plan's behavior. Response `data`: the updated `InternalFeatureResponse`,
+`message: "Feature status updated"`.
 
 ## 3.9 Usage — `/usage` — new, not previously documented
 
