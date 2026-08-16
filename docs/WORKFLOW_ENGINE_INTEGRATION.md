@@ -285,7 +285,8 @@ frontend to configure about this; it's automatic conflict prevention.
 
 ```ts
 interface FollowGateStepConfig {
-  confirm_message_template: string;      // required — the initial "click below to get access" DM, one Confirm button
+  confirm_message_template: string;      // required — the initial "click below to get access" DM body
+  confirm_button_text?: string;          // optional, max 20 chars, default "Confirm" — the Confirm button's LABEL only
   prompt_message_template: string;       // required — the real "please follow to continue" DM (Visit Profile/I'm Following)
   retry_message_template: string;        // required — sent if a later verification attempt finds the user still not following
   unavailable_message_template: string;  // required — sent if verification can't be confirmed at all (see caveat)
@@ -293,6 +294,13 @@ interface FollowGateStepConfig {
   timeout_hours?: number;                // must be > 0, default 24
 }
 ```
+`confirm_message_template` (the DM body) and `confirm_button_text` (the button's visible label) are
+deliberately separate fields — never encode the label inside the message text. `confirm_button_text` is
+purely cosmetic: the button's actual identity at runtime is a fixed, backend-generated postback payload
+the frontend never sets and never needs to know — relabelling the button (e.g. "Get Access", "Continue")
+cannot change what tapping it does. Same length/non-blank validation as every other button title in this
+document (`MAX_BUTTON_TITLE_LENGTH` = 20).
+
 All four message templates support the same placeholder tokens as `SEND_DM`, **plus one additional
 token specific to this step**: `{{creator_username}}` (the connected account's own username, for
 "follow @creator_username to continue" copy) — not part of the shared `WORKFLOW_SUPPORTED_VARIABLES`

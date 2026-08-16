@@ -144,11 +144,21 @@ class FollowGatePrompter:
         the moment a FOLLOW_GATE step is reached; the actual "please
         follow" prompt is only sent later, from `resume_follow_gate`,
         and only if the Confirm tap's own live follow-check comes back
-        NOT_FOLLOWING (see that method's docstring for the full flow)."""
+        NOT_FOLLOWING (see that method's docstring for the full flow).
+
+        Button *label* (`confirm_button_text`, creator-configurable,
+        defaults to "Confirm") and button *identity* (`payload`, always
+        the fixed `FOLLOW_GATE_CONFIRM_PAYLOAD`) are deliberately separate
+        concepts — `workflow_interaction_consumer` never inspects the
+        label to decide what a tap means (see `WorkflowEngine.
+        resume_follow_gate`'s module docstring: "which step type is
+        WAITING" is what authorizes/routes a check, not any button text or
+        payload string), so relabelling this button can never change what
+        tapping it does.
+        """
         message = await self._render(execution, step, step.config["confirm_message_template"])
-        buttons = [
-            {"type": "postback", "title": DEFAULT_CONFIRM_BUTTON_TEXT, "payload": FOLLOW_GATE_CONFIRM_PAYLOAD}
-        ]
+        button_text = step.config.get("confirm_button_text") or DEFAULT_CONFIRM_BUTTON_TEXT
+        buttons = [{"type": "postback", "title": button_text, "payload": FOLLOW_GATE_CONFIRM_PAYLOAD}]
         await self._send(execution, message=message, buttons=buttons)
 
     async def send_prompt(self, execution: WorkflowExecution, step: WorkflowExecutionStep) -> None:

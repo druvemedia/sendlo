@@ -6,10 +6,13 @@ gating, run against a real `DeliveryManager`/`FakeInstagramGraphClient`
 `test_send_dm_executor.py`.
 """
 
+import json
 import uuid
 from datetime import datetime, timezone
 
+import httpx
 import pytest
+import respx
 
 from app.core.config import Settings
 from app.repositories.instagram_account_repository import InstagramAccountRepository
@@ -25,6 +28,7 @@ from app.services.follow_gate_prompter import (
     FOLLOW_GATE_VERIFY_PAYLOAD,
     FollowGatePrompter,
 )
+from app.services.graph_client import InstagramGraphClient
 
 from sendlo_shared.cache import WatermarkCacheEntry, WatermarkConfig
 from tests.fake_event_publisher import FakeEventPublisher
@@ -118,6 +122,76 @@ async def test_send_confirm_sends_the_confirm_message_with_a_single_confirm_butt
     assert graph_client.sent_dms[0]["buttons"] == [
         {"type": "postback", "title": DEFAULT_CONFIRM_BUTTON_TEXT, "payload": FOLLOW_GATE_CONFIRM_PAYLOAD}
     ]
+
+
+async def test_send_confirm_uses_default_button_text_when_not_configured(db_session):
+    """`confirm_button_text` absent from config -> falls back to the fixed
+    default, same as the assertion above but pinned explicitly against the
+    "Confirm" literal rather than just the imported constant, so a future
+    accidental default change is caught here too."""
+    account = await _make_account(db_session)
+    execution, step = await _make_execution_with_step(db_session, account=account, config=_CONFIG)
+    graph_client = FakeInstagramGraphClient()
+
+    await _prompter(db_session, graph_client=graph_client).send_confirm(execution, step)
+
+    assert graph_client.sent_dms[0]["buttons"][0]["title"] == "Confirm"
+
+
+async def test_send_confirm_uses_a_creator_configured_custom_button_text(db_session):
+    """The button label is fully creator-customizable — the message body
+    (`confirm_message_template`) and the button label (`confirm_button_text`)
+    are separate fields, never one encoded inside the other."""
+    account = await _make_account(db_session)
+    config = {**_CONFIG, "confirm_button_text": "Get Access"}
+    execution, step = await _make_execution_with_step(db_session, account=account, config=config)
+    graph_client = FakeInstagramGraphClient()
+
+    await _prompter(db_session, graph_client=graph_client).send_confirm(execution, step)
+
+    assert graph_client.sent_dms[0]["message"] == "Click below to get access!"  # message unaffected
+    assert graph_client.sent_dms[0]["buttons"] == [
+        {"type": "postback", "title": "Get Access", "payload": FOLLOW_GATE_CONFIRM_PAYLOAD}
+    ]  # payload (the execution identity) is unaffected by the custom label
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_send_confirm_end_to_end_sends_a_real_interactive_button_template_not_plain_text(db_session):
+    """Full chain, no test double above the real payload-construction code:
+    `FollowGatePrompter.send_confirm` -> `DeliveryManager` -> the REAL
+    `InstagramGraphClient` (mocked only at the HTTP transport, via `respx`,
+    not swapped for `FakeInstagramGraphClient`) -> the actual JSON body
+    Meta's `/messages` endpoint receives. Proves, at the wire level, that
+    the Confirm message is a genuine Button Template attachment, never
+    `{"text": ...}` plain text - the exact thing a test built only against
+    `FakeInstagramGraphClient` (which stands in ABOVE `_build_message_body`)
+    could never actually prove."""
+    account = await _make_account(db_session, username="a_creator")
+    execution, step = await _make_execution_with_step(db_session, account=account, config=_CONFIG)
+    real_graph_client = InstagramGraphClient(Settings())
+    respx.post(f"https://graph.instagram.com/v21.0/{account.instagram_user_id}/messages").mock(
+        return_value=httpx.Response(200, json={"message_id": "mid.real-confirm"})
+    )
+
+    await _prompter(db_session, graph_client=real_graph_client).send_confirm(execution, step)
+    await real_graph_client.close()
+
+    request = respx.calls.last.request
+    body = json.loads(request.content)
+    assert "text" not in body["message"]  # never plain text
+    assert body["message"] == {
+        "attachment": {
+            "type": "template",
+            "payload": {
+                "template_type": "button",
+                "text": "Click below to get access!",
+                "buttons": [
+                    {"type": "postback", "title": DEFAULT_CONFIRM_BUTTON_TEXT, "payload": FOLLOW_GATE_CONFIRM_PAYLOAD}
+                ],
+            },
+        }
+    }
 
 
 async def test_send_prompt_renders_creator_username_and_includes_both_buttons(db_session):

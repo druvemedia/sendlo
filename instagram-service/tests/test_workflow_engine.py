@@ -802,3 +802,64 @@ async def test_resume_follow_gate_duplicate_im_following_taps_only_verify_once(d
         assert steps[0].status == WorkflowExecutionStatus.COMPLETED
     finally:
         await redis.close()
+
+
+async def test_successful_verification_lets_the_protected_next_step_actually_run(db_session):
+    """End-to-end proof that FOLLOW_GATE passing isn't just "the step
+    completes" in isolation — a real SEND_DM step placed right after it in
+    the workflow actually executes on the next `advance()` pass, dispatched
+    through the same executor registry every other step type uses. Never
+    runs before that (see `protected_executor.calls == []` after Confirm,
+    before the next `advance()` call)."""
+    repo = WorkflowExecutionRepository(db_session)
+    execution = await repo.create_if_not_duplicate(
+        event_id=f"evt-{uuid.uuid4().hex[:12]}",
+        automation_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        instagram_account_id=uuid.uuid4(),
+        workflow_id=uuid.uuid4(),
+        workflow_version=1,
+        recipient_id="fan-1",
+        comment_id=f"comment-{uuid.uuid4().hex[:8]}",
+        comment_created_at=_NOW,
+        matched_keyword="guide",
+    )
+    await repo.create_steps(
+        workflow_execution_id=execution.id,
+        steps=[
+            {"step_order": 0, "step_type": "FOLLOW_GATE", "config": _FOLLOW_GATE_CONFIG},
+            {"step_order": 1, "step_type": "SEND_DM", "config": {"message_template": "Here's your guide!"}},
+        ],
+    )
+    protected_executor = _FakeExecutor()
+    verification = _FakeFollowVerificationService(default_status=FollowCheckStatus.FOLLOWING)
+    engine = WorkflowEngine(
+        execution_repo=repo,
+        registry={StepType.SEND_DM: protected_executor},
+        event_publisher=FakeEventPublisher(),
+        follow_verification=verification,
+        follow_gate_prompter=_FakeFollowGatePrompter(),
+        follow_gate_rate_limiter=_FakeFollowGateRateLimiter(),
+        follow_gate_default_max_retries=5,
+        follow_gate_default_timeout_hours=24,
+    )
+
+    await engine.advance(execution)  # FOLLOW_GATE: sends confirm, WAITING
+    assert protected_executor.calls == []  # still gated
+
+    step = await repo.get_waiting_step(execution.id)
+    await engine.resume_follow_gate(  # Confirm tap, already following
+        execution, step, resolved_by={"interaction_type": "POSTBACK", "payload": "x", "title": None}
+    )
+    assert protected_executor.calls == []  # FOLLOW_GATE step COMPLETED, but next advance() hasn't run yet
+
+    await engine.advance(execution)  # picks up the SEND_DM step next
+
+    assert len(protected_executor.calls) == 1  # the protected message actually ran
+    steps = await repo.list_steps_for_execution(execution.id)
+    assert steps[1].status == WorkflowExecutionStatus.COMPLETED
+    assert execution.status == WorkflowExecutionStatus.IN_PROGRESS  # advance() is one step per call
+
+    await engine.advance(execution)  # next pass: no pending steps left -> execution itself completes
+
+    assert execution.status == WorkflowExecutionStatus.COMPLETED

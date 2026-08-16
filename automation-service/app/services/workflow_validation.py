@@ -129,6 +129,18 @@ def _validate_follow_gate(step_order: int, config: dict) -> list[dict]:
     before FOLLOW_GATE to get an initial message, which was the exact
     cause of the reported "two messages sent back-to-back" bug: that
     SEND_DM step completed unconditionally with no real pause before it).
+
+    `confirm_button_text` (optional, defaults to "Confirm" at send time —
+    see `FollowGatePrompter.send_confirm`): the message body
+    (`confirm_message_template`) and the button label are deliberately
+    separate fields, not one encoded inside the other — same reasoning
+    `_validate_buttons` already applies to every SEND_DM button title,
+    reused here (non-empty after stripping surrounding whitespace, at most
+    `MAX_BUTTON_TITLE_LENGTH` characters). Never used to identify the
+    Confirm action at runtime — only the fixed `FOLLOW_GATE_CONFIRM_PAYLOAD`
+    postback and "which step is WAITING" do that (see
+    `WorkflowEngine.resume_follow_gate`'s docstring) — so relabelling this
+    button can never break interaction handling.
     """
     errors: list[dict] = []
     for field in (
@@ -136,6 +148,19 @@ def _validate_follow_gate(step_order: int, config: dict) -> list[dict]:
     ):
         if not config.get(field):
             errors.append(_error(step_order, field, f"{field} is required"))
+
+    confirm_button_text = config.get("confirm_button_text")
+    if confirm_button_text is not None:
+        stripped = confirm_button_text.strip()
+        if not stripped:
+            errors.append(_error(step_order, "confirm_button_text", "confirm_button_text must not be blank"))
+        elif len(stripped) > MAX_BUTTON_TITLE_LENGTH:
+            errors.append(
+                _error(
+                    step_order, "confirm_button_text",
+                    f"confirm_button_text must be at most {MAX_BUTTON_TITLE_LENGTH} characters",
+                )
+            )
 
     max_retries = config.get("max_retries")
     if max_retries is not None and not (MIN_FOLLOW_GATE_RETRIES <= max_retries <= MAX_FOLLOW_GATE_RETRIES):

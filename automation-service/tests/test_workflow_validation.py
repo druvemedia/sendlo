@@ -249,6 +249,29 @@ def test_follow_gate_zero_timeout():
     assert any("greater than 0" in e["message"] for e in errors)
 
 
+def test_follow_gate_confirm_button_text_is_optional():
+    """No `confirm_button_text` at all is valid - the default ("Confirm")
+    is applied at send time, not required at publish time."""
+    assert validate_step_configs([_step(0, "FOLLOW_GATE", _VALID_FOLLOW_GATE_CONFIG)]) == []
+
+
+def test_follow_gate_custom_confirm_button_text_is_accepted():
+    config = {**_VALID_FOLLOW_GATE_CONFIG, "confirm_button_text": "Get Access"}
+    assert validate_step_configs([_step(0, "FOLLOW_GATE", config)]) == []
+
+
+def test_follow_gate_blank_confirm_button_text_is_rejected():
+    config = {**_VALID_FOLLOW_GATE_CONFIG, "confirm_button_text": "   "}
+    errors = validate_step_configs([_step(0, "FOLLOW_GATE", config)])
+    assert any(e["field"] == "confirm_button_text" for e in errors)
+
+
+def test_follow_gate_confirm_button_text_too_long_is_rejected():
+    config = {**_VALID_FOLLOW_GATE_CONFIG, "confirm_button_text": "x" * 21}
+    errors = validate_step_configs([_step(0, "FOLLOW_GATE", config)])
+    assert any(e["field"] == "confirm_button_text" and "20 characters" in e["message"] for e in errors)
+
+
 # Scenario A: Free plan (no entitlement cache entry at all) cannot enable.
 @pytest.mark.asyncio
 async def test_publish_with_follow_gate_step_rejected_on_free_plan(redis_client):

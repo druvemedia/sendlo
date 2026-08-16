@@ -393,6 +393,33 @@ async def test_postback_on_follow_gate_step_resumes_via_real_verification_when_f
 
 
 @pytest.mark.asyncio
+async def test_postback_with_a_custom_button_label_still_resumes_follow_gate(fake_graph_client):
+    """The visible button label is presentation only, never the execution
+    identifier - a postback whose `title` is a creator-customized string
+    (e.g. "Get Access", not the literal "Confirm"/"I'm Following" this
+    service itself generates) still correctly resumes the waiting
+    FOLLOW_GATE step, because routing is keyed on interaction_type +
+    "which step is WAITING", never on the button's title text."""
+    account_id = await _make_account()
+    fake_graph_client.next_is_user_follow_business = True
+    execution_id = await _make_waiting_follow_gate_execution(instagram_account_id=account_id, sender_id="fan-1")
+    event = _make_postback_event(
+        instagram_account_id=str(account_id), sender_id="fan-1", payload="follow_gate_confirm", title="Get Access"
+    )
+
+    await workflow_interaction_consumer.handle_instagram_postback_received(event)
+
+    assert len(fake_graph_client.get_user_follow_status_calls) == 1
+    async with database.session_scope() as session:
+        repo = WorkflowExecutionRepository(session)
+        execution = await repo.get_by_id(execution_id)
+        steps = await repo.list_steps_for_execution(execution_id)
+    assert execution.status == WorkflowExecutionStatus.IN_PROGRESS
+    assert steps[0].status == WorkflowExecutionStatus.COMPLETED
+    assert steps[0].resolved_by["title"] == "Get Access"  # recorded verbatim, never interpreted
+
+
+@pytest.mark.asyncio
 async def test_postback_on_follow_gate_step_does_not_deliver_when_not_following(fake_graph_client):
     account_id = await _make_account()
     fake_graph_client.next_is_user_follow_business = False

@@ -12,6 +12,7 @@ import pytest
 import respx
 
 from app.core.config import Settings
+from app.services.follow_gate_prompter import DEFAULT_CONFIRM_BUTTON_TEXT, FOLLOW_GATE_CONFIRM_PAYLOAD
 from app.services.graph_client import (
     InstagramGraphClient,
     MetaConsentRequiredError,
@@ -342,6 +343,41 @@ async def test_send_message_with_buttons_sends_button_template():
                 "payload": {"template_type": "button", "text": "Check this out!", "buttons": buttons},
             }
         },
+    }
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_send_dm_with_a_single_button_still_sends_button_template_not_plain_text():
+    """Pins the exact real-world FOLLOW_GATE Confirm shape (one button,
+    not two) at the actual HTTP-payload level - a Button Template is valid
+    with as few as one button per Meta's own docs, and `_build_message_body`
+    branches on "any buttons at all" (`if not buttons`), not on a minimum
+    count, so this must render as a real interactive attachment, never as
+    `{"text": ...}` plain text."""
+    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+        return_value=httpx.Response(200, json={"message_id": "mid.confirm"})
+    )
+    client = _make_client()
+    buttons = [{"type": "postback", "title": DEFAULT_CONFIRM_BUTTON_TEXT, "payload": FOLLOW_GATE_CONFIRM_PAYLOAD}]
+
+    await client.send_dm(
+        instagram_user_id="ig-user-1",
+        comment_id="comment-abc",
+        message="Click below to get access!",
+        access_token="ig-user-token",
+        buttons=buttons,
+    )
+
+    request = respx.calls.last.request
+    body = json.loads(request.content)
+    assert "text" not in body["message"]  # never plain text once buttons are given
+    assert body["message"] == {
+        "attachment": {
+            "type": "template",
+            "payload": {"template_type": "button", "text": "Click below to get access!", "buttons": buttons},
+        }
     }
     await client.close()
 
