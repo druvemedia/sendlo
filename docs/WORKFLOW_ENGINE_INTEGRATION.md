@@ -285,29 +285,42 @@ frontend to configure about this; it's automatic conflict prevention.
 
 ```ts
 interface FollowGateStepConfig {
-  prompt_message_template: string;       // required — the initial "please follow to continue" DM
-  retry_message_template: string;        // required — sent if a verification attempt finds the user still not following
+  confirm_message_template: string;      // required — the initial "click below to get access" DM, one Confirm button
+  prompt_message_template: string;       // required — the real "please follow to continue" DM (Visit Profile/I'm Following)
+  retry_message_template: string;        // required — sent if a later verification attempt finds the user still not following
   unavailable_message_template: string;  // required — sent if verification can't be confirmed at all (see caveat)
   max_retries?: number;                  // 1-10, default 5 (instagram-service's FOLLOW_GATE_DEFAULT_MAX_RETRIES)
   timeout_hours?: number;                // must be > 0, default 24
 }
 ```
-All three message templates support the same placeholder tokens as `SEND_DM`, **plus one additional
+All four message templates support the same placeholder tokens as `SEND_DM`, **plus one additional
 token specific to this step**: `{{creator_username}}` (the connected account's own username, for
 "follow @creator_username to continue" copy) — not part of the shared `WORKFLOW_SUPPORTED_VARIABLES`
 list used elsewhere, so don't offer it in the placeholder helper for any other step type.
 
-**Runtime behavior**: sends `prompt_message_template` with a fixed two-button pair ("Visit Profile" /
-"I'm Following," both backend-generated — nothing to configure), then pauses. A tap on "I'm Following"
-triggers a real check against Meta's Instagram User Profile API (`is_user_follow_business`). If
-confirmed following, the workflow proceeds past this step; if confirmed not following,
-`retry_message_template` is sent (up to `max_retries` times) with the same two buttons; if the check
-result is ambiguous/unrecognized, `unavailable_message_template` is sent instead — **an ambiguous
-result is never treated as "following."** `timeout_hours` with no resolution fails the step. Every
-prompt/retry send is itself a real DM — it consumes `monthly_dm`/`monthly_messages` plan-usage quota
-exactly like a `SEND_DM` step (see [Chapter 10](frontend-integration/10-usage-service.md)), and is
-separately rate-limited (10 verification attempts/hour per recipient, 500/hour per connected account —
-distinct from Meta's own send rate limits).
+**Runtime behavior — two phases, both owned entirely by this one step** (a creator does NOT chain a
+separate `SEND_DM` step in front of `FOLLOW_GATE` to get an initial CTA message — a step completes
+unconditionally and instantly, so nothing would pause between it and the gate; this exact mistake was
+the root cause of an earlier "two messages sent back-to-back" bug):
+
+1. Reaching the step sends `confirm_message_template` with a single "Confirm" button (backend-generated
+   payload, not creator-configurable), then pauses.
+2. Tapping Confirm triggers a real, live check against Meta's Instagram User Profile API
+   (`is_user_follow_business`). **Already following** → the gate is skipped entirely; the workflow
+   proceeds straight to the next step. **Not following** → *now, and only now*, `prompt_message_template`
+   is sent with the fixed two-button pair ("Visit Profile" / "I'm Following," both backend-generated),
+   and the step stays paused.
+3. Tapping "I'm Following" triggers another real, live check the same way. Confirmed following → the
+   workflow proceeds. Still not following → `retry_message_template` is sent (up to `max_retries` total
+   verification attempts, counted across both phases) with the same two buttons; if any check's result is
+   ambiguous/unrecognized, `unavailable_message_template` is sent instead — **an ambiguous result is
+   never treated as "following," on either phase.** `timeout_hours` with no resolution fails the step.
+
+Every confirm/prompt/retry send is itself a real DM — it consumes `monthly_dm`/`monthly_messages`
+plan-usage quota exactly like a `SEND_DM` step (see [Chapter 10](frontend-integration/10-usage-service.md)),
+and every verification check (Confirm-triggered or "I'm Following"-triggered) is separately rate-limited
+(10 verification attempts/hour per recipient, 500/hour per connected account — distinct from Meta's own
+send rate limits).
 
 **The unconfirmed reliability caveat** (`instagram-service/app/services/follow_verification.py`'s own
 module docstring, quoted near-verbatim because it matters): Meta's follow-status field is real and

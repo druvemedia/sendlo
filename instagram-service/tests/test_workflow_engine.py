@@ -768,3 +768,37 @@ async def test_resume_follow_gate_duplicate_taps_only_verify_once(db_session):
         assert len(verification.calls) == 1
     finally:
         await redis.close()
+
+
+async def test_resume_follow_gate_duplicate_im_following_taps_only_verify_once(db_session):
+    """Same idempotency property as
+    `test_resume_follow_gate_duplicate_taps_only_verify_once`, but for a
+    duplicate "I'm Following" tap specifically (attempts > 1, after the
+    fan already saw the real gate prompt from a first, not-following
+    Confirm-tap check) — proving the claim lock protects every tap, not
+    just the first one."""
+    redis = RedisClient(isolated_redis_url())
+    try:
+        execution, repo = await _make_follow_gate_execution(db_session)
+        await _seed_follow_gate_entitlement(redis, execution.user_id, follow_gate=True)
+        verification = _FakeFollowVerificationService(
+            results=[FollowCheckStatus.NOT_FOLLOWING], default_status=FollowCheckStatus.FOLLOWING
+        )
+        prompter = _FakeFollowGatePrompter()
+        engine = _follow_gate_engine(repo, verification=verification, prompter=prompter, redis_client=redis)
+        await engine.advance(execution)
+        step = await repo.get_waiting_step(execution.id)
+        resolved_by = {"interaction_type": "POSTBACK", "payload": "x", "title": None}
+        await engine.resume_follow_gate(execution, step, resolved_by=resolved_by)  # Confirm tap, not following
+        assert len(prompter.prompts_sent) == 1
+        assert len(verification.calls) == 1
+
+        # Two duplicate "I'm Following" taps, back-to-back.
+        await engine.resume_follow_gate(execution, step, resolved_by=resolved_by)
+        await engine.resume_follow_gate(execution, step, resolved_by=resolved_by)
+
+        assert len(verification.calls) == 2  # only ONE of the two duplicate taps actually verified
+        steps = await repo.list_steps_for_execution(execution.id)
+        assert steps[0].status == WorkflowExecutionStatus.COMPLETED
+    finally:
+        await redis.close()
