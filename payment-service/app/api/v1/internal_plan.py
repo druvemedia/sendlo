@@ -18,7 +18,12 @@ import uuid
 from fastapi import APIRouter, Depends
 
 from app.api.deps import get_admin_plan_service, get_admin_service_caller
-from app.schemas.internal_admin import InternalPlanCreateRequest, InternalPlanResponse, InternalPlanUpdateRequest
+from app.schemas.internal_admin import (
+    InternalPlanCreateRequest,
+    InternalPlanDuplicateRequest,
+    InternalPlanResponse,
+    InternalPlanUpdateRequest,
+)
 from app.services.admin_plan_service import AdminPlanService
 from sendlo_shared.responses import success_response
 from sendlo_shared.security import AdminServiceCaller
@@ -63,3 +68,52 @@ async def update_plan(
     return success_response(
         data=InternalPlanResponse.model_validate(plan).model_dump(mode="json"), message="Plan updated"
     )
+
+
+@router.post("/plans/{plan_id}/duplicate")
+async def duplicate_plan(
+    plan_id: uuid.UUID,
+    payload: InternalPlanDuplicateRequest,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminPlanService = Depends(get_admin_plan_service),
+) -> dict:
+    plan = await service.duplicate_plan(
+        admin_user_id=caller.admin_user_id,
+        action_id=caller.action_id,
+        plan_id=plan_id,
+        new_slug=payload.new_slug,
+        new_name=payload.new_name,
+    )
+    return success_response(
+        data=InternalPlanResponse.model_validate(plan).model_dump(mode="json"), message="Plan duplicated"
+    )
+
+
+@router.patch("/plans/{plan_id}/archive")
+async def archive_plan(
+    plan_id: uuid.UUID,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminPlanService = Depends(get_admin_plan_service),
+) -> dict:
+    plan = await service.archive_plan(admin_user_id=caller.admin_user_id, action_id=caller.action_id, plan_id=plan_id)
+    return success_response(data=InternalPlanResponse.model_validate(plan).model_dump(mode="json"), message="Plan archived")
+
+
+@router.patch("/plans/{plan_id}/restore")
+async def restore_plan(
+    plan_id: uuid.UUID,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminPlanService = Depends(get_admin_plan_service),
+) -> dict:
+    plan = await service.restore_plan(admin_user_id=caller.admin_user_id, action_id=caller.action_id, plan_id=plan_id)
+    return success_response(data=InternalPlanResponse.model_validate(plan).model_dump(mode="json"), message="Plan restored")
+
+
+@router.delete("/plans/{plan_id}")
+async def delete_plan(
+    plan_id: uuid.UUID,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminPlanService = Depends(get_admin_plan_service),
+) -> dict:
+    await service.delete_plan(admin_user_id=caller.admin_user_id, action_id=caller.action_id, plan_id=plan_id)
+    return success_response(data={"deleted": True}, message="Plan deleted")

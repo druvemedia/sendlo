@@ -1,7 +1,8 @@
-"""`/api/v1/internal/users` — admin-scoped, read-only user listing.
+"""`/api/v1/internal/users` — admin-scoped user read/lifecycle management.
 
 Consumed exclusively by admin-service (Admin Panel Phase 0 audit, Section
-Q's MVP). Authenticated with `get_admin_service_caller` (the shared
+Q's MVP; lifecycle routes added by the Admin Control Plane project).
+Authenticated with `get_admin_service_caller` (the shared
 `ADMIN_SERVICE_CREDENTIAL`), NOT the creator JWT dependency every other
 route in this service uses — a creator's access token is not accepted
 here, and this service credential is not accepted on any creator-facing
@@ -11,6 +12,12 @@ boundary as `analytics-service`'s `/platform-analytics/*`, with this
 service-credential check as the second, independent layer (see
 `sendlo_shared.security.service_credential`'s docstring for why network
 position alone was rejected for this).
+
+Lifecycle routes (`PATCH .../status`, `DELETE`, `POST .../restore`,
+`PATCH` profile) return the mutated user; per the approved plan, auth-service
+does not maintain its own administrative audit trail for these — admin-service
+records the action in its own `admin_audit_log`, using the response returned
+here as the "after" state.
 """
 
 import uuid
@@ -18,10 +25,16 @@ import uuid
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_admin_service_caller
+from app.api.deps import get_admin_service_caller, get_admin_user_service
 from app.db.session import get_db
 from app.repositories.user_repository import UserRepository
-from app.schemas.auth import UserResponse
+from app.schemas.auth import (
+    AdminDeleteUserRequest,
+    AdminSetUserStatusRequest,
+    AdminUpdateUserRequest,
+    UserResponse,
+)
+from app.services.admin_user_service import AdminUserService
 from sendlo_shared.exceptions import NotFoundException
 from sendlo_shared.responses import ResponseMetadata, success_response
 from sendlo_shared.security import AdminServiceCaller
@@ -54,3 +67,47 @@ async def get_user(
     if user is None:
         raise NotFoundException("User not found")
     return success_response(data=UserResponse.from_user(user).model_dump(mode="json"))
+
+
+@router.patch("/users/{user_id}")
+async def admin_update_user(
+    user_id: uuid.UUID,
+    payload: AdminUpdateUserRequest,
+    _caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminUserService = Depends(get_admin_user_service),
+) -> dict:
+    user = await service.update_profile(user_id=user_id, name=payload.name, phone=payload.phone)
+    return success_response(data=UserResponse.from_user(user).model_dump(mode="json"), message="User updated")
+
+
+@router.patch("/users/{user_id}/status")
+async def admin_set_user_status(
+    user_id: uuid.UUID,
+    payload: AdminSetUserStatusRequest,
+    _caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminUserService = Depends(get_admin_user_service),
+) -> dict:
+    user = await service.set_active(user_id=user_id, is_active=payload.is_active, reason=payload.reason)
+    message = "User activated" if payload.is_active else "User suspended"
+    return success_response(data=UserResponse.from_user(user).model_dump(mode="json"), message=message)
+
+
+@router.delete("/users/{user_id}")
+async def admin_delete_user(
+    user_id: uuid.UUID,
+    payload: AdminDeleteUserRequest,
+    _caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminUserService = Depends(get_admin_user_service),
+) -> dict:
+    user = await service.soft_delete(user_id=user_id, reason=payload.reason)
+    return success_response(data=UserResponse.from_user(user).model_dump(mode="json"), message="User deleted")
+
+
+@router.post("/users/{user_id}/restore")
+async def admin_restore_user(
+    user_id: uuid.UUID,
+    _caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminUserService = Depends(get_admin_user_service),
+) -> dict:
+    user = await service.restore(user_id=user_id)
+    return success_response(data=UserResponse.from_user(user).model_dump(mode="json"), message="User restored")

@@ -18,6 +18,7 @@ from app.db.session import get_db
 from app.repositories.login_attempt_repository import LoginAttemptRepository
 from app.repositories.session_repository import SessionRepository
 from app.repositories.user_repository import UserRepository
+from app.services.admin_user_service import AdminUserService
 from app.services.auth_service import AuthService
 from app.services.otp_service import OtpService
 from app.services.registration_session import RegistrationSessionStore
@@ -71,3 +72,11 @@ async def get_current_session_id(token: TokenPayload = Depends(get_current_token
 get_admin_service_caller = build_admin_service_auth_dependency(
     expected_credential=settings.admin_service_credential
 )
+
+
+def get_admin_user_service(db: AsyncSession = Depends(get_db)) -> AdminUserService:
+    return AdminUserService(
+        user_repo=UserRepository(db),
+        session_repo=SessionRepository(db),
+        event_publisher=event_publisher,
+    )

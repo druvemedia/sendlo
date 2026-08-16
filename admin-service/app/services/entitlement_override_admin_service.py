@@ -18,6 +18,92 @@ class EntitlementOverrideAdminService:
         self._client = client
         self._audit_log_repo = audit_log_repo
 
+    # ------------------------------------------------------------------
+    # User-keyed overrides (Admin Control Plane project) — the PRIMARY
+    # contract. Works identically for a subscribed or free-tier (zero
+    # subscriptions) user — payment-service is authoritative for that;
+    # no subscription-existence check is added here. See
+    # `docs/ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md` §8a/§10.
+    # ------------------------------------------------------------------
+    async def get_override_for_user(self, *, admin_id: uuid.UUID, user_id: str) -> dict:
+        # Read-only — no audit entry, matching every other read-only
+        # admin-scoped route in this service.
+        return await self._client.get_user_entitlement_override(
+            admin_user_id=str(admin_id), action_id=str(uuid.uuid4()), user_id=user_id
+        )
+
+    async def set_override_for_user(self, *, admin_id: uuid.UUID, user_id: str, override: dict) -> dict:
+        """The downstream `PUT` is an upsert (payment-service's own
+        `EntitlementOverrideRepository.upsert`); distinguishing `created`
+        vs. `updated` for the audit trail requires knowing beforehand
+        whether a row already existed — one cheap extra read, since the
+        two are meaningfully different admin actions worth telling apart
+        in the audit log even though the API call itself is unified."""
+        action_id = str(uuid.uuid4())
+        existing = await self._client.get_user_entitlement_override(
+            admin_user_id=str(admin_id), action_id=action_id, user_id=user_id
+        )
+        action = "entitlement_override.updated" if existing.get("data") else "entitlement_override.created"
+
+        try:
+            result = await self._client.set_user_entitlement_override(
+                admin_user_id=str(admin_id), action_id=action_id, user_id=user_id, override=override
+            )
+        except AppException as exc:
+            await self._audit_log_repo.record(
+                admin_user_id=admin_id,
+                action=action,
+                target_type="user",
+                target_id=user_id,
+                payload={
+                    "action_id": action_id, "service": "payment-service", "requested": override,
+                    "success": False, "error": exc.message,
+                },
+            )
+            raise
+
+        await self._audit_log_repo.record(
+            admin_user_id=admin_id,
+            action=action,
+            target_type="user",
+            target_id=user_id,
+            payload={
+                "action_id": action_id, "service": "payment-service", "requested": override,
+                "before": existing.get("data"), "after": result.get("data"), "success": True,
+            },
+        )
+        return result
+
+    async def delete_override_for_user(self, *, admin_id: uuid.UUID, user_id: str) -> dict:
+        action_id = str(uuid.uuid4())
+        try:
+            result = await self._client.delete_user_entitlement_override(
+                admin_user_id=str(admin_id), action_id=action_id, user_id=user_id
+            )
+        except AppException as exc:
+            await self._audit_log_repo.record(
+                admin_user_id=admin_id,
+                action="entitlement_override.deleted",
+                target_type="user",
+                target_id=user_id,
+                payload={"action_id": action_id, "service": "payment-service", "success": False, "error": exc.message},
+            )
+            raise
+
+        await self._audit_log_repo.record(
+            admin_user_id=admin_id,
+            action="entitlement_override.deleted",
+            target_type="user",
+            target_id=user_id,
+            payload={"action_id": action_id, "service": "payment-service", "after": result.get("data"), "success": True},
+        )
+        return result
+
+    # ------------------------------------------------------------------
+    # Deprecated subscription-keyed overrides — kept unmodified for
+    # whatever still calls them; no new route in this project targets
+    # these.
+    # ------------------------------------------------------------------
     async def get_override(self, *, admin_id: uuid.UUID, subscription_id: str) -> dict:
         # Read-only - no audit entry, matching every other read-only
         # admin-scoped route in this service.

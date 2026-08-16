@@ -180,6 +180,18 @@ class SubscriptionRepository:
         )
         return list(await self._session.scalars(stmt))
 
+    async def count_referencing_plan(self, plan_id: uuid.UUID) -> int:
+        """Admin Control Plane project: has ANY subscription, at ANY status
+        (including cancelled/expired — historical integrity), ever pointed
+        at this plan, either as `plan_id` or a scheduled `pending_plan_id`?
+        Used by `AdminPlanService.delete_plan` to block a hard delete that
+        would orphan historical subscription data — archive is the safe
+        alternative for a plan with any references."""
+        stmt = select(func.count()).select_from(Subscription).where(
+            (Subscription.plan_id == plan_id) | (Subscription.pending_plan_id == plan_id)
+        )
+        return int(await self._session.scalar(stmt) or 0)
+
     async def list_pending_cancellation_due(self, *, now: datetime) -> list[Subscription]:
         """`subscription_worker`'s period-end cancellation enforcement sweep
         (see the plan's corrected cancel/resume design): rows flagged

@@ -158,6 +158,133 @@ async def test_admin_updating_plan_features_is_audited(client):
     assert match.payload["requested_changes"] == {"features": {"workflow": {"follow_gate": True}}}
 
 
+def _create_plan(client, token, **overrides) -> dict:
+    payload = {"slug": f"lc-{uuid.uuid4().hex[:8]}", "name": "Lifecycle Plan", "amount": 100, "billing_interval": "MONTHLY"}
+    payload.update(overrides)
+    response = client.post("/api/v1/admin/plans", headers=auth_header(token), json=payload)
+    assert response.status_code == 200, response.text
+    return response.json()["data"]
+
+
+# ---------------------------------------------------------------------
+# Plan lifecycle (Admin Control Plane project): duplicate, archive,
+# restore, delete. Reference-protection for delete is payment-service's
+# own — no second check exists here to potentially diverge from it.
+# ---------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_duplicate_plan_copies_configuration_and_is_audited(client):
+    admin_user, token = await create_real_admin(roles=["ADMIN"])
+    source = _create_plan(client, token, features={"workflow": {"follow_gate": True}})
+    new_slug = f"dup-{uuid.uuid4().hex[:8]}"
+
+    response = client.post(
+        f"/api/v1/admin/plans/{source['id']}/duplicate",
+        headers=auth_header(token),
+        json={"new_slug": new_slug, "new_name": "Duplicated Plan"},
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["id"] != source["id"]
+    assert data["features"] == {"workflow": {"follow_gate": True}}
+
+    entries = await _admin_audit_entries_for(admin_user.id)
+    assert any(e.action == "plan.created" and e.target_id == data["id"] and e.payload["success"] for e in entries)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_plan_requires_plans_write_permission(client):
+    _, token = await create_real_admin(roles=["ANALYST"])
+
+    response = client.post(
+        f"/api/v1/admin/plans/{uuid.uuid4()}/duplicate",
+        headers=auth_header(token),
+        json={"new_slug": "x", "new_name": "X"},
+    )
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_archive_restore_and_delete_a_plan(client):
+    admin_user, token = await create_real_admin(roles=["ADMIN"])
+    plan = _create_plan(client, token)
+
+    archived = client.patch(f"/api/v1/admin/plans/{plan['id']}/archive", headers=auth_header(token))
+    assert archived.status_code == 200
+    assert archived.json()["data"]["archived_at"] is not None
+
+    restored = client.patch(f"/api/v1/admin/plans/{plan['id']}/restore", headers=auth_header(token))
+    assert restored.status_code == 200
+    assert restored.json()["data"]["archived_at"] is None
+
+    deleted = client.delete(f"/api/v1/admin/plans/{plan['id']}", headers=auth_header(token))
+    assert deleted.status_code == 200
+
+    entries = await _admin_audit_entries_for(admin_user.id)
+    actions = {(e.action, e.payload.get("detail")) for e in entries if e.target_id == plan["id"]}
+    assert ("plan.updated", "archived") in actions
+    assert ("plan.updated", "restored") in actions
+    assert ("plan.deleted", "deleted") in actions
+
+
+@pytest.mark.asyncio
+async def test_archive_plan_requires_plans_delete_permission(client):
+    """`plans.write` alone (e.g. a hypothetical role with write but not
+    delete) must not be sufficient — archive/restore/delete are gated by
+    the separate `plans.delete` permission. Every seeded role that holds
+    `plans.write` (ADMIN, SUPER_ADMIN) also holds `plans.delete` per the
+    migrated grant table, so this asserts against a role with neither."""
+    _, token = await create_real_admin(roles=["FINANCE"])  # plans.read only
+
+    response = client.patch(f"/api/v1/admin/plans/{uuid.uuid4()}/archive", headers=auth_header(token))
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_delete_plan_blocked_when_referenced_returns_409(client):
+    """`ServiceClient`'s 409 mapping (Admin Control Plane project fix) —
+    payment-service's reference-protection `ConflictException` must reach
+    the admin API caller as a real 409, not a 502."""
+    admin_user, token = await create_real_admin(roles=["ADMIN"])
+    plans_response = client.get("/api/v1/admin/plans", headers=auth_header(token))
+    enterprise_plan = next(p for p in plans_response.json()["data"] if p["slug"] == "enterprise")
+
+    response = client.delete(f"/api/v1/admin/plans/{enterprise_plan['id']}", headers=auth_header(token))
+
+    assert response.status_code == 409
+    entries = await _admin_audit_entries_for(admin_user.id)
+    matches = [e for e in entries if e.action == "plan.deleted" and e.target_id == enterprise_plan["id"]]
+    assert matches
+    assert matches[-1].payload["success"] is False  # failure recorded, not a false success
+
+
+@pytest.mark.asyncio
+async def test_follow_gate_toggle_through_admin_proxy_is_the_single_source_of_truth(client):
+    """`Plan.features.workflow.follow_gate` remains the only place this
+    lives — admin-service creates no second field/table for it. Toggling
+    true->false->true through the admin API and reading it straight back
+    from `GET /admin/plans` (payment-service's own response, unmodified)
+    proves the proxy forwards the value without transformation."""
+    _, token = await create_real_admin(roles=["ADMIN"])
+    plan = _create_plan(client, token, features={"workflow": {"follow_gate": True}})
+
+    listing = client.get("/api/v1/admin/plans", headers=auth_header(token))
+    fetched = next(p for p in listing.json()["data"] if p["id"] == plan["id"])
+    assert fetched["features"]["workflow"]["follow_gate"] is True
+
+    off = client.patch(
+        f"/api/v1/admin/plans/{plan['id']}", headers=auth_header(token), json={"features": {"workflow": {"follow_gate": False}}}
+    )
+    assert off.status_code == 200
+    assert off.json()["data"]["features"]["workflow"]["follow_gate"] is False
+
+    on = client.patch(
+        f"/api/v1/admin/plans/{plan['id']}", headers=auth_header(token), json={"features": {"workflow": {"follow_gate": True}}}
+    )
+    assert on.status_code == 200
+    assert on.json()["data"]["features"]["workflow"]["follow_gate"] is True
+
+
 async def _admin_audit_entries_for(admin_user_id: uuid.UUID) -> list:
     """Own throwaway engine, not the app's shared `database` singleton —
     same reasoning as `_helpers.py`'s `create_real_admin`: `TestClient`

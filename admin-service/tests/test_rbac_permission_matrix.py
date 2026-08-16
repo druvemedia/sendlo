@@ -1,0 +1,137 @@
+"""Admin Control Plane project: a single, explicit permission matrix test
+covering every role × every permission code seeded so far, run against the
+real RBAC reference data (not faked) — same convention as
+`test_rbac_service.py`. This is the authoritative pin for "who can do
+what"; a change to any role's grants should be a deliberate edit to
+`EXPECTED_MATRIX` below, not a surprise.
+
+`SUPER_ADMIN` is verified separately (it's special-cased in `RbacService`
+to implicitly hold every permission regardless of `role_permissions` rows —
+already covered by `test_rbac_service.py`'s own dedicated test) rather than
+listed row-by-row here.
+"""
+
+import uuid
+
+import pytest
+
+from app.models.admin_user import AdminUser
+from app.repositories.admin_user_repository import AdminUserRepository
+from app.repositories.rbac_repository import RbacRepository
+from app.services.rbac_service import RbacService
+from sendlo_shared.security import hash_password
+
+# The complete, current permission catalog as of the Admin Control Plane
+# project (18 codes: 11 pre-existing + 7 added by the
+# e6a2c9f3d817 migration). Exact set, not a subset — a new permission code
+# added later without updating this list will fail
+# `test_matrix_covers_every_seeded_permission_code` below, forcing a
+# deliberate decision about every role's grant rather than a silent gap.
+ALL_PERMISSION_CODES = {
+    "dashboard.read", "users.read", "users.update", "users.suspend", "users.delete", "users.restore",
+    "plans.read", "plans.write", "plans.delete",
+    "subscriptions.read", "subscriptions.write",
+    "payments.read", "audit_logs.read", "admins.manage", "roles.manage", "usage.read",
+    "features.read", "features.write",
+}
+
+# role -> exact set of permission codes it should hold (SUPER_ADMIN excluded — see module docstring).
+EXPECTED_MATRIX: dict[str, set[str]] = {
+    "ADMIN": {
+        "dashboard.read", "users.read", "users.update", "users.suspend", "users.delete", "users.restore",
+        "plans.read", "plans.write", "plans.delete",
+        "subscriptions.read", "subscriptions.write",
+        "payments.read", "audit_logs.read", "usage.read",
+        "features.read", "features.write",
+    },
+    "SUPPORT": {
+        "dashboard.read", "users.read", "users.update", "users.suspend", "users.restore",
+        "subscriptions.read", "usage.read", "features.read",
+    },
+    "OPERATIONS": {
+        "dashboard.read", "users.read", "users.update", "users.suspend", "users.restore",
+        "subscriptions.read", "usage.read", "features.read",
+    },
+    "ANALYST": {"dashboard.read", "users.read", "features.read"},
+    "FINANCE": {"dashboard.read", "plans.read", "subscriptions.read", "payments.read", "usage.read", "features.read"},
+}
+
+
+async def _create_admin_with_role(db_session, role_name: str) -> uuid.UUID:
+    admin_user = AdminUser(
+        email=f"{uuid.uuid4().hex[:8]}@example.com", name="Matrix Test Admin", password_hash=hash_password("password123")
+    )
+    await AdminUserRepository(db_session).save(admin_user)
+    rbac_repo = RbacRepository(db_session)
+    role = await rbac_repo.get_role_by_name(role_name)
+    await rbac_repo.assign_role(admin_user_id=admin_user.id, role_id=role.id)
+    return admin_user.id
+
+
+@pytest.mark.asyncio
+async def test_matrix_covers_every_seeded_permission_code(db_session):
+    """Guards the matrix itself against drift — if a new permission code
+    is ever seeded without a corresponding decision in `ALL_PERMISSION_CODES`/
+    `EXPECTED_MATRIX`, this fails loudly instead of the gap going unnoticed."""
+    rbac_repo = RbacRepository(db_session)
+    seeded_codes = {p.code for p in await rbac_repo.list_permissions()}
+    assert seeded_codes == ALL_PERMISSION_CODES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role_name", sorted(EXPECTED_MATRIX.keys()))
+async def test_role_has_exactly_the_expected_permissions(db_session, role_name):
+    admin_id = await _create_admin_with_role(db_session, role_name)
+    service = RbacService(RbacRepository(db_session))
+
+    effective = await service.get_effective_permissions(admin_id)
+
+    expected = EXPECTED_MATRIX[role_name]
+    missing = expected - effective
+    extra = effective - expected
+    assert not missing, f"{role_name} is missing expected permissions: {missing}"
+    assert not extra, f"{role_name} has unexpected extra permissions: {extra}"
+
+
+# ---------------------------------------------------------------------
+# The specific assertions called out explicitly in the approved plan —
+# kept as their own named tests (redundant with the parametrized sweep
+# above, deliberately) since these are the exact security properties the
+# gate was scoped around and deserve an unambiguous, individually-named
+# failure if they ever regress.
+# ---------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_support_can_suspend_but_not_delete_users(db_session):
+    admin_id = await _create_admin_with_role(db_session, "SUPPORT")
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, "users.suspend") is True
+    assert await service.has_permission(admin_id, "users.delete") is False
+
+
+@pytest.mark.asyncio
+async def test_operations_can_suspend_but_not_delete_users(db_session):
+    admin_id = await _create_admin_with_role(db_session, "OPERATIONS")
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, "users.suspend") is True
+    assert await service.has_permission(admin_id, "users.delete") is False
+
+
+@pytest.mark.asyncio
+async def test_admin_can_delete_users(db_session):
+    admin_id = await _create_admin_with_role(db_session, "ADMIN")
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, "users.delete") is True
+
+
+@pytest.mark.asyncio
+async def test_super_admin_can_delete_users(db_session):
+    """SUPER_ADMIN's grant is implicit (special-cased in `RbacService`, not
+    a `role_permissions` row) — verified directly here rather than via
+    `EXPECTED_MATRIX`, which deliberately excludes SUPER_ADMIN."""
+    admin_id = await _create_admin_with_role(db_session, "SUPER_ADMIN")
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, "users.delete") is True

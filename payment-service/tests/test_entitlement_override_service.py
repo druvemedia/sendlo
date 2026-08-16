@@ -17,13 +17,14 @@ from app.models.enums import BillingInterval
 from app.models.plan import Plan
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.entitlement_override_repository import EntitlementOverrideRepository
+from app.repositories.feature_repository import FeatureRepository
 from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
 from app.services.entitlement_override_service import EntitlementOverrideService
 from app.services.razorpay_provider import RazorpayProvider
 from app.services.subscription_service import SubscriptionService
 from app.services.exceptions import SubscriptionAlreadyExists
-from sendlo_shared.exceptions import NotFoundException, ValidationException
+from sendlo_shared.exceptions import ValidationException
 from tests.fake_event_publisher import FakeEventPublisher
 
 pytestmark = pytest.mark.asyncio
@@ -53,6 +54,7 @@ def _override_service(db_session, *, publisher: FakeEventPublisher) -> Entitleme
         override_repo=EntitlementOverrideRepository(db_session),
         subscription_repo=SubscriptionRepository(db_session),
         subscription_service=_subscription_service(db_session, publisher=publisher),
+        feature_repo=FeatureRepository(db_session),
     )
 
 
@@ -123,7 +125,7 @@ async def test_setting_an_override_does_not_modify_the_underlying_plan(db_sessio
     service = _override_service(db_session, publisher=publisher)
 
     await service.set_override(
-        subscription_id=subscription.id,
+        user_id=subscription.user_id,
         admin_user_id="admin-1",
         limits_override={"accounts": 500},
         features_override={},
@@ -142,7 +144,7 @@ async def test_setting_an_override_publishes_effective_not_raw_plan_limits(db_se
     publisher.published.clear()
 
     await service.set_override(
-        subscription_id=subscription.id,
+        user_id=subscription.user_id,
         admin_user_id="admin-1",
         limits_override={"accounts": 500},
         features_override={},
@@ -170,7 +172,7 @@ async def test_setting_a_features_override_publishes_effective_deep_merged_featu
     publisher.published.clear()
 
     await service.set_override(
-        subscription_id=subscription.id,
+        user_id=subscription.user_id,
         admin_user_id="admin-1",
         limits_override={},
         features_override={"workflow": {"follow_gate": True}},
@@ -194,12 +196,12 @@ async def test_removing_a_features_override_falls_back_to_plan_defaults(db_sessi
     subscription = await _assign(db_session, publisher=publisher, plan=plan)
     service = _override_service(db_session, publisher=publisher)
     await service.set_override(
-        subscription_id=subscription.id, admin_user_id="admin-1",
+        user_id=subscription.user_id, admin_user_id="admin-1",
         limits_override={}, features_override={"workflow": {"follow_gate": True}}, note=None,
     )
     publisher.published.clear()
 
-    deleted = await service.delete_override(subscription_id=subscription.id)
+    deleted = await service.delete_override(user_id=subscription.user_id)
 
     assert deleted is True
     assert len(publisher.published) == 1
@@ -212,15 +214,15 @@ async def test_removing_an_override_falls_back_to_plan_defaults(db_session):
     subscription = await _assign(db_session, publisher=publisher, plan=plan)
     service = _override_service(db_session, publisher=publisher)
     await service.set_override(
-        subscription_id=subscription.id, admin_user_id="admin-1",
+        user_id=subscription.user_id, admin_user_id="admin-1",
         limits_override={"accounts": 500}, features_override={}, note=None,
     )
     publisher.published.clear()
 
-    deleted = await service.delete_override(subscription_id=subscription.id)
+    deleted = await service.delete_override(user_id=subscription.user_id)
 
     assert deleted is True
-    assert await service.get_override(subscription_id=subscription.id) is None
+    assert await service.get_override(user_id=subscription.user_id) is None
     assert len(publisher.published) == 1
     assert publisher.published[0].limits == {"accounts": 10, "monthly_dm": 100000}  # back to plan defaults
 
@@ -232,7 +234,7 @@ async def test_removing_a_nonexistent_override_is_a_safe_no_op(db_session):
     service = _override_service(db_session, publisher=publisher)
     publisher.published.clear()
 
-    deleted = await service.delete_override(subscription_id=subscription.id)
+    deleted = await service.delete_override(user_id=subscription.user_id)
 
     assert deleted is False
     assert publisher.published == []  # no spurious republish when nothing changed
@@ -246,7 +248,7 @@ async def test_set_override_rejects_unknown_metric_key(db_session):
 
     with pytest.raises(ValidationException):
         await service.set_override(
-            subscription_id=subscription.id, admin_user_id="admin-1",
+            user_id=subscription.user_id, admin_user_id="admin-1",
             limits_override={"abc123": 50}, features_override={}, note=None,
         )
 
@@ -263,20 +265,40 @@ async def test_set_override_rejects_follow_gate_nested_under_instagram_instead_o
 
     with pytest.raises(ValidationException):
         await service.set_override(
-            subscription_id=subscription.id, admin_user_id="admin-1",
+            user_id=subscription.user_id, admin_user_id="admin-1",
             limits_override={}, features_override={"instagram": {"follow_gate": True}}, note=None,
         )
 
 
-async def test_set_override_raises_not_found_for_unknown_subscription(db_session):
+async def test_set_override_succeeds_for_a_user_with_no_subscription_at_all(db_session):
+    """The L4 fix (docs/ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md §8a):
+    overrides are user-keyed and plan-independent — a true free-tier user
+    (never had a `Subscription` row) must be a valid override target, and
+    the republish must still reach a consumer (proven here via the
+    `FakeEventPublisher`, standing in for the free-tier propagation gap
+    fix in `SubscriptionService.republish_entitlement_for_user`)."""
     publisher = FakeEventPublisher()
     service = _override_service(db_session, publisher=publisher)
+    user_id = uuid.uuid4()
 
-    with pytest.raises(NotFoundException):
-        await service.set_override(
-            subscription_id=uuid.uuid4(), admin_user_id="admin-1",
-            limits_override={"accounts": 5}, features_override={}, note=None,
-        )
+    override = await service.set_override(
+        user_id=user_id, admin_user_id="admin-1",
+        limits_override={"accounts": 5}, features_override={"workflow": {"follow_gate": True}}, note="Free-tier grant",
+    )
+
+    assert override["user_id"] == str(user_id)
+    assert override["subscription_id"] is None  # no subscription existed to denormalize
+
+    assert len(publisher.published) == 1
+    event = publisher.published[0]
+    assert event.event_name == "entitlement.changed"
+    assert event.subscription_id is None
+    assert event.subscription_active is False
+    assert event.limits["accounts"] == 5  # free-tier default overridden
+    assert event.features["workflow"]["follow_gate"] is True  # free-tier default overridden
+
+    fetched = await service.get_override(user_id=user_id)
+    assert fetched["features_override"] == {"workflow": {"follow_gate": True}}
 
 
 async def test_minus_one_and_zero_pass_through_the_override_unchanged(db_session):
@@ -290,7 +312,7 @@ async def test_minus_one_and_zero_pass_through_the_override_unchanged(db_session
     publisher.published.clear()
 
     await service.set_override(
-        subscription_id=subscription.id, admin_user_id="admin-1",
+        user_id=subscription.user_id, admin_user_id="admin-1",
         limits_override={"automation_runs": 0, "monthly_dm": -1}, features_override={}, note=None,
     )
 

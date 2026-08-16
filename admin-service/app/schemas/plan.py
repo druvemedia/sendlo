@@ -49,3 +49,10 @@ class PlanCreateRequest(BaseModel):
     limits: dict = Field(default_factory=dict)
     features: dict = Field(default_factory=dict)
     display: dict = Field(default_factory=dict)
+
+
+class PlanDuplicateRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    new_slug: str
+    new_name: str

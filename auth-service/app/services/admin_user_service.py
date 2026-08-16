@@ -1,0 +1,164 @@
+"""Admin-driven user lifecycle mutations — Admin Control Plane project.
+Deliberately separate from `AuthService` (self-service: register/login/
+change-password/etc.): these are admin-initiated actions reached only via
+`app/api/v1/internal_users.py`, gated by the shared `ADMIN_SERVICE_CREDENTIAL`,
+never by a creator JWT. Mirrors payment-service's `AdminPlanService` being
+separate from `PlanService`, and admin-service's own `AdminManagementService`
+for its own admin users.
+
+State model (two independent-but-ordered axes on the existing `User` columns
+— no new schema, per the audit finding that `is_active`/`deleted_at` already
+exist and were simply never wired to an admin-facing mutation):
+
+    ACTIVE  --suspend-->  SUSPENDED  --activate-->  ACTIVE
+    ACTIVE  --delete -->  DELETED
+    SUSPENDED --delete--> DELETED
+    DELETED --restore-->  ACTIVE   (is_active AND deleted_at both reset)
+
+A deleted account cannot be suspended/activated directly — it must be
+restored first (`set_active` raises `ConflictException` on a deleted user).
+This keeps the state machine total and unambiguous rather than allowing a
+`deleted_at IS NOT NULL AND is_active = True` (or False) intermediate state
+whose meaning would be a judgment call for every future reader.
+
+Auditing: per the approved plan, admin-service owns the administrative audit
+trail (its own `admin_audit_log`, recorded synchronously per request). This
+service does not publish a competing audit event — it returns the mutated
+`User` (before/after state is diffable by the caller) and, where a change is
+also a genuine capability change (phone edited -> `phone_verified` flips),
+reuses the existing `CapabilityChangedEvent` mechanism `AuthService` already
+publishes for the equivalent self-service action, so consumers of that event
+don't need a second signal for the same underlying fact.
+"""
+
+import uuid
+
+from app.models.user import User
+from app.repositories.session_repository import SessionRepository
+from app.repositories.user_repository import UserRepository
+from sendlo_shared.event_bus import CapabilityChangedEvent, EventPublisher
+from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
+from sendlo_shared.validators import normalize_phone, sanitize_text
+
+
+class AdminUserService:
+    def __init__(
+        self,
+        *,
+        user_repo: UserRepository,
+        session_repo: SessionRepository,
+        event_publisher: EventPublisher | None = None,
+    ) -> None:
+        self._users = user_repo
+        self._sessions = session_repo
+        self._events = event_publisher
+
+    async def _publish(self, event) -> None:
+        if self._events is not None:
+            await self._events.publish(event)
+
+    async def _publish_capability_changed(self, user: User) -> None:
+        await self._publish(
+            CapabilityChangedEvent(
+                user_id=str(user.id),
+                email_verified=user.email_verified_at is not None,
+                phone_verified=user.phone_verified_at is not None,
+                has_credential=user.password_hash is not None or user.google_id is not None,
+            )
+        )
+
+    async def get_user(self, user_id: uuid.UUID) -> User:
+        user = await self._users.get_by_id(user_id, include_deleted=True)
+        if user is None:
+            raise NotFoundException("User not found")
+        return user
+
+    # ------------------------------------------------------------------
+    # Profile edit — narrow allow-list (name, phone). Never email/password/
+    # google_id/avatar via this path (see module docstring and
+    # docs/ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md §5.2 for why email is
+    # deliberately excluded for now).
+    # ------------------------------------------------------------------
+    async def update_profile(
+        self, *, user_id: uuid.UUID, name: str | None = None, phone: str | None = None
+    ) -> User:
+        user = await self.get_user(user_id)
+
+        cleaned_name: str | None = None
+        if name is not None:
+            cleaned_name = sanitize_text(name)
+            if not cleaned_name:
+                raise ValidationException("Name must not be empty", errors=[{"field": "name", "message": "required"}])
+
+        normalized_phone: str | None = None
+        if phone is not None:
+            normalized_phone = normalize_phone(phone)
+            existing = await self._users.get_by_phone(normalized_phone, include_deleted=True)
+            if existing is not None and existing.id != user.id:
+                raise ConflictException("An account with this phone number already exists")
+
+        if cleaned_name is None and normalized_phone is None:
+            raise ValidationException("No editable fields provided")
+
+        await self._users.admin_update_profile(user, name=cleaned_name, phone=normalized_phone)
+        if normalized_phone is not None:
+            # A real capability change (phone_verified flips to False) —
+            # same event the self-service `change_phone_verify` flow
+            # publishes for the equivalent underlying fact.
+            await self._publish_capability_changed(user)
+        return user
+
+    # ------------------------------------------------------------------
+    # Suspend / activate
+    # ------------------------------------------------------------------
+    async def set_active(self, *, user_id: uuid.UUID, is_active: bool, reason: str | None = None) -> User:
+        user = await self.get_user(user_id)
+        if user.deleted_at is not None:
+            raise ConflictException("Cannot change status of a deleted user; restore the account first")
+        if user.is_active == is_active:
+            raise ConflictException(f"User is already {'active' if is_active else 'suspended'}")
+
+        await self._users.set_active(user, is_active=is_active)
+        if not is_active:
+            # Suspension must have a real, immediate effect on auth, not
+            # just a flag: revoke every live session so no already-issued
+            # refresh token can extend access, and no future refresh
+            # succeeds (`AuthService.refresh` already checks `is_active`).
+            # The one bounded exception — same accepted tradeoff
+            # admin-service's own logout documents — is an already-issued
+            # ACCESS token, which keeps validating until its own short
+            # expiry (`ACCESS_TOKEN_EXPIRE_MINUTES`, 15 min by default);
+            # there is no per-request DB lookup on the hot path to close
+            # that window instantly, matching this codebase's existing
+            # session-revocation philosophy exactly.
+            await self._sessions.revoke_all_for_user(user.id)
+        # Activating (un-suspending) deliberately does NOT touch sessions —
+        # they were already revoked at suspend time and stay revoked; the
+        # user must authenticate fresh, per the approved plan ("do not
+        # automatically recreate/revive old sessions").
+        return user
+
+    # ------------------------------------------------------------------
+    # Soft delete / restore
+    # ------------------------------------------------------------------
+    async def soft_delete(self, *, user_id: uuid.UUID, reason: str) -> User:
+        if not reason or not reason.strip():
+            raise ValidationException("A reason is required to delete a user", errors=[{"field": "reason", "message": "required"}])
+        user = await self.get_user(user_id)
+        if user.deleted_at is not None:
+            raise ConflictException("User is already deleted")
+
+        await self._users.soft_delete(user)
+        await self._sessions.revoke_all_for_user(user.id)
+        return user
+
+    async def restore(self, *, user_id: uuid.UUID) -> User:
+        user = await self.get_user(user_id)
+        if user.deleted_at is None:
+            raise ConflictException("User is not deleted")
+
+        await self._users.restore(user)
+        # Sessions stay revoked (see `set_active`'s docstring on the same
+        # principle) — restoring an account is not the same as reviving
+        # whatever device sessions existed before it was deleted.
+        return user

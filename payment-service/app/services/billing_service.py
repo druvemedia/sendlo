@@ -16,7 +16,7 @@ from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
 from app.schemas.billing import BillingStatusResponse
 from app.schemas.plan import CurrentPlanResponse, PlanResponse
-from app.services.effective_limits import compute_effective_limits
+from app.services.effective_limits import compute_effective_features, compute_effective_limits
 
 _FREE_PLAN_NAME = "Free"
 
@@ -56,23 +56,41 @@ class BillingService:
         )
 
     async def get_current_plan(self, *, user_id: uuid.UUID, settings: Settings) -> CurrentPlanResponse:
-        subscription = await self._subscriptions.get_active_for_user(user_id)
-        if subscription is None:
-            return CurrentPlanResponse(
-                plan=_FREE_PLAN_NAME, limits=settings.free_tier_limits, features=settings.free_tier_features
-            )
-
-        plan = await self._plans.get_by_id(subscription.plan_id)
-        # Usage & Limits Tracking, Phase 2/3: same effective-limits merge
-        # the entitlement event uses (`SubscriptionService._entitlement_event`),
-        # so the billing portal never shows a different number than what's
-        # actually enforced.
+        # Admin Control Plane project (L6 fix): the override lookup and
+        # both merges (limits AND features — features previously fell
+        # through unmerged here, see
+        # docs/ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md §3/§8a) now run
+        # for BOTH branches, subscribed or free-tier, since an admin
+        # override is user-keyed and applies regardless of subscription
+        # state (`SubscriptionEntitlementOverride.user_id`, generalized
+        # from the previous subscription-keyed design).
         override_row = (
-            await self._entitlement_overrides.get_by_subscription_id(subscription.id)
+            await self._entitlement_overrides.get_by_user_id(user_id)
             if self._entitlement_overrides is not None
             else None
         )
+
+        subscription = await self._subscriptions.get_active_for_user(user_id)
+        if subscription is None:
+            limits = compute_effective_limits(
+                plan_limits=settings.free_tier_limits,
+                override=override_row.limits_override if override_row else None,
+            )
+            features = compute_effective_features(
+                plan_features=settings.free_tier_features,
+                override=override_row.features_override if override_row else None,
+            )
+            return CurrentPlanResponse(plan=_FREE_PLAN_NAME, limits=limits, features=features)
+
+        plan = await self._plans.get_by_id(subscription.plan_id)
+        # Usage & Limits Tracking, Phase 2/3: same effective-limits/features
+        # merge the entitlement event uses (`SubscriptionService._entitlement_event`),
+        # so the billing portal never shows a different number than what's
+        # actually enforced.
         limits = compute_effective_limits(
             plan_limits=plan.limits, override=override_row.limits_override if override_row else None
         )
-        return CurrentPlanResponse(plan=plan.name, limits=limits, features=plan.features)
+        features = compute_effective_features(
+            plan_features=plan.features, override=override_row.features_override if override_row else None
+        )
+        return CurrentPlanResponse(plan=plan.name, limits=limits, features=features)

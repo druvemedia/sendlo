@@ -57,6 +57,28 @@ class BillingInterval(StrEnum):
     ONE_TIME = "ONE_TIME"
 
 
+class FeatureType(StrEnum):
+    """Display/input-rendering hint for the Admin Panel — storage and merge
+    mechanics on `Plan.features`/`*_override` are identical regardless of
+    type (always a JSONB leaf, deep-merged); this only tells the admin UI
+    which control to render for a given feature key."""
+
+    BOOLEAN = "BOOLEAN"
+    NUMERIC = "NUMERIC"
+    CONFIG = "CONFIG"
+
+
+class FeatureStatus(StrEnum):
+    """`DEPRECATED` rejects the key on *new* writes (plan/override create or
+    update) but is still tolerated on read — an existing plan referencing a
+    deprecated key keeps resolving exactly as before. There is no `DELETE`
+    for a feature (see `Feature` model docstring); deprecation is the safe
+    substitute."""
+
+    ACTIVE = "ACTIVE"
+    DEPRECATED = "DEPRECATED"
+
+
 class ProcessingStatus(StrEnum):
     """Transactional outbox state for a received Razorpay webhook event.
 

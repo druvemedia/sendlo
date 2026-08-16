@@ -11,6 +11,7 @@ from fastapi import APIRouter
 
 from app.api.v1.billing import router as billing_router
 from app.api.v1.checkout import router as checkout_router
+from app.api.v1.internal_feature import router as internal_feature_router
 from app.api.v1.internal_payment import router as internal_payment_router
 from app.api.v1.internal_plan import router as internal_plan_router
 from app.api.v1.internal_subscription import router as internal_subscription_router
@@ -30,6 +31,7 @@ api_router.include_router(invoice_router, prefix="/invoices", tags=["invoices"])
 api_router.include_router(webhook_router, prefix="/webhook", tags=["webhook"])
 api_router.include_router(billing_router, prefix="/billing", tags=["billing"])
 api_router.include_router(internal_plan_router, prefix="/internal", tags=["internal-admin"])
+api_router.include_router(internal_feature_router, prefix="/internal", tags=["internal-admin"])
 api_router.include_router(internal_subscription_router, prefix="/internal", tags=["internal-admin"])
 api_router.include_router(internal_subscription_overrides_router, prefix="/internal", tags=["internal-admin"])
 api_router.include_router(internal_payment_router, prefix="/internal", tags=["internal-admin"])

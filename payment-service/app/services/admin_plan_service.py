@@ -32,10 +32,13 @@ import uuid
 from app.models.enums import BillingInterval
 from app.models.plan import Plan
 from app.repositories.audit_log_repository import AuditLogRepository
+from app.repositories.feature_repository import FeatureRepository
 from app.repositories.plan_repository import PlanRepository
+from app.repositories.subscription_repository import SubscriptionRepository
+from app.services.feature_validation import find_unknown_feature_paths
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
-from sendlo_shared.feature_registry import find_unknown_feature_paths
 from sendlo_shared.usage import is_known_metric
+from sendlo_shared.utils import utcnow
 
 _MUTABLE_FIELDS = {
     "name", "description", "trial_days", "active",
@@ -55,21 +58,33 @@ def _validate_limits_keys(limits: dict) -> None:
         raise ValidationException(f"Unknown usage metric key(s) in limits: {sorted(unknown)}")
 
 
-def _validate_features_keys(features: dict) -> None:
-    """Same registry check `_validate_limits_keys` applies to `Plan.limits`,
-    one level down: a `features` leaf path nothing downstream reads (e.g. a
-    plan-gated feature nested under the wrong domain) is exactly as
-    unenforceable as an unknown `limits` key — reject it here rather than
-    letting it reach the database looking valid."""
-    unknown = find_unknown_feature_paths(features)
-    if unknown:
-        raise ValidationException(f"Unknown feature key(s) in features: {sorted(unknown)}")
-
-
 class AdminPlanService:
-    def __init__(self, *, plan_repo: PlanRepository, audit_log_repo: AuditLogRepository) -> None:
+    def __init__(
+        self,
+        *,
+        plan_repo: PlanRepository,
+        audit_log_repo: AuditLogRepository,
+        feature_repo: FeatureRepository,
+        subscription_repo: SubscriptionRepository,
+    ) -> None:
         self._plan_repo = plan_repo
         self._audit_log_repo = audit_log_repo
+        self._features = feature_repo
+        self._subscriptions = subscription_repo
+
+    async def _validate_features_keys(self, features: dict) -> None:
+        """Admin Control Plane project: validates against the DB-backed
+        `payment.features` catalog instead of the previous hardcoded
+        frozenset (`sendlo_shared.feature_registry.FEATURE_PATHS`) — same
+        "don't let Super Admin type an arbitrary JSON key" principle,
+        dynamic source. A `features` leaf path nothing downstream reads
+        (e.g. a plan-gated feature nested under the wrong domain, or a
+        key no `Feature` catalog row was ever created for) is exactly as
+        unenforceable as an unknown `limits` key."""
+        known_keys = await self._features.list_active_keys()
+        unknown = find_unknown_feature_paths(features, known_keys=known_keys)
+        if unknown:
+            raise ValidationException(f"Unknown feature key(s) in features: {sorted(unknown)}")
 
     async def list_plans(self) -> list[Plan]:
         return await self._plan_repo.list_all()
@@ -84,7 +99,7 @@ class AdminPlanService:
             raise ValidationException(f"Invalid billing_interval '{data['billing_interval']}'") from exc
 
         _validate_limits_keys(data.get("limits", {}))
-        _validate_features_keys(data.get("features", {}))
+        await self._validate_features_keys(data.get("features", {}))
 
         plan = Plan(
             slug=data["slug"],
@@ -122,7 +137,7 @@ class AdminPlanService:
         if "limits" in changes:
             _validate_limits_keys(changes["limits"])
         if "features" in changes:
-            _validate_features_keys(changes["features"])
+            await self._validate_features_keys(changes["features"])
 
         before = {field: getattr(plan, field) for field in changes}
         reprice = bool(_REPRICE_FIELDS & set(changes))
@@ -146,3 +161,111 @@ class AdminPlanService:
             },
         )
         return plan
+
+    # ------------------------------------------------------------------
+    # Plan lifecycle (Admin Control Plane project): duplicate, archive,
+    # restore, delete. See docs/ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md
+    # §6.3 for the API contract these back.
+    # ------------------------------------------------------------------
+    async def duplicate_plan(
+        self, *, admin_user_id: str, action_id: str | None = None, plan_id: uuid.UUID, new_slug: str, new_name: str
+    ) -> Plan:
+        """Clones every configuration field. Deliberately never copies
+        `provider_plan_id` (the source's cached Razorpay Plan object would
+        charge the WRONG price/id for the clone's own checkout — a fresh
+        one is lazily created on the clone's first checkout, same as any
+        newly created plan) or anything subscription-related (there is
+        none to copy — a `Plan` row carries no subscriber linkage)."""
+        source = await self._plan_repo.get_by_id(plan_id)
+        if source is None:
+            raise NotFoundException("Plan not found")
+        if await self._plan_repo.get_by_slug(new_slug) is not None:
+            raise ConflictException(f"A plan with slug '{new_slug}' already exists")
+
+        clone = Plan(
+            slug=new_slug,
+            name=new_name,
+            description=source.description,
+            amount=source.amount,
+            currency=source.currency,
+            billing_interval=source.billing_interval,
+            trial_days=source.trial_days,
+            active=source.active,
+            provider_plan_id=None,
+            allow_auto_subscription=source.allow_auto_subscription,
+            allow_manual_payment=source.allow_manual_payment,
+            customizable=source.customizable,
+            limits=dict(source.limits),
+            features=dict(source.features),
+            display=dict(source.display),
+        )
+        await self._plan_repo.create(clone)
+        await self._audit_log_repo.record(
+            entity_type="plan",
+            entity_id=clone.id,
+            action="plan.created",
+            payload={"admin_user_id": admin_user_id, "action_id": action_id, "duplicated_from": str(plan_id)},
+        )
+        return clone
+
+    async def archive_plan(self, *, admin_user_id: str, action_id: str | None = None, plan_id: uuid.UUID) -> Plan:
+        """Idempotent — archiving an already-archived plan is a no-op, not
+        an error, matching `AdminManagementService.set_active`'s convention
+        elsewhere in this codebase. Never touches any existing `Subscription`
+        row: archiving only blocks *new* assignment (checkout, admin-assign)
+        at the point those flows check `archived_at`, which this project
+        adds — this migration alone changes no runtime behavior."""
+        plan = await self._plan_repo.get_by_id(plan_id)
+        if plan is None:
+            raise NotFoundException("Plan not found")
+        if plan.archived_at is None:
+            plan.archived_at = utcnow()
+            await self._plan_repo.save(plan)
+            await self._audit_log_repo.record(
+                entity_type="plan",
+                entity_id=plan.id,
+                action="plan.updated",
+                payload={"admin_user_id": admin_user_id, "action_id": action_id, "detail": "archived"},
+            )
+        return plan
+
+    async def restore_plan(self, *, admin_user_id: str, action_id: str | None = None, plan_id: uuid.UUID) -> Plan:
+        """Idempotent counterpart to `archive_plan`."""
+        plan = await self._plan_repo.get_by_id(plan_id)
+        if plan is None:
+            raise NotFoundException("Plan not found")
+        if plan.archived_at is not None:
+            plan.archived_at = None
+            await self._plan_repo.save(plan)
+            await self._audit_log_repo.record(
+                entity_type="plan",
+                entity_id=plan.id,
+                action="plan.updated",
+                payload={"admin_user_id": admin_user_id, "action_id": action_id, "detail": "restored"},
+            )
+        return plan
+
+    async def delete_plan(self, *, admin_user_id: str, action_id: str | None = None, plan_id: uuid.UUID) -> None:
+        """Hard delete — blocked (`409`) if any subscription, at any
+        status (including cancelled/expired), has ever referenced this
+        plan as `plan_id` or a scheduled `pending_plan_id`. Archive is the
+        safe alternative for a plan with any history; delete exists only
+        for a plan that was created and never actually used."""
+        plan = await self._plan_repo.get_by_id(plan_id)
+        if plan is None:
+            raise NotFoundException("Plan not found")
+
+        reference_count = await self._subscriptions.count_referencing_plan(plan_id)
+        if reference_count > 0:
+            raise ConflictException(
+                f"Cannot delete plan '{plan.slug}': referenced by {reference_count} subscription(s). "
+                "Archive it instead."
+            )
+
+        await self._audit_log_repo.record(
+            entity_type="plan",
+            entity_id=plan.id,
+            action="plan.deleted",
+            payload={"admin_user_id": admin_user_id, "action_id": action_id, "slug": plan.slug, "name": plan.name},
+        )
+        await self._plan_repo.delete(plan)

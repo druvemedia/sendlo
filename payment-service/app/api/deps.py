@@ -11,6 +11,7 @@ from app.core.redis import redis_client
 from app.db.session import get_db
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.entitlement_override_repository import EntitlementOverrideRepository
+from app.repositories.feature_repository import FeatureRepository
 from app.repositories.invoice_repository import InvoiceRepository
 from app.repositories.payment_repository import PaymentRepository
 from app.repositories.plan_repository import PlanRepository
@@ -29,6 +30,7 @@ from app.services.subscription_service import SubscriptionService
 from app.services.webhook_service import RazorpayWebhookService
 from app.services.admin_plan_service import AdminPlanService
 from app.services.entitlement_override_service import EntitlementOverrideService
+from app.services.feature_admin_service import FeatureAdminService
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
 
@@ -140,7 +142,12 @@ get_admin_service_caller = build_admin_service_auth_dependency(
 
 
 def get_admin_plan_service(db: AsyncSession = Depends(get_db)) -> AdminPlanService:
-    return AdminPlanService(plan_repo=PlanRepository(db), audit_log_repo=AuditLogRepository(db))
+    return AdminPlanService(
+        plan_repo=PlanRepository(db),
+        audit_log_repo=AuditLogRepository(db),
+        feature_repo=FeatureRepository(db),
+        subscription_repo=SubscriptionRepository(db),
+    )
 
 
 def get_entitlement_override_service(db: AsyncSession = Depends(get_db)) -> EntitlementOverrideService:
@@ -148,4 +155,9 @@ def get_entitlement_override_service(db: AsyncSession = Depends(get_db)) -> Enti
         override_repo=EntitlementOverrideRepository(db),
         subscription_repo=SubscriptionRepository(db),
         subscription_service=get_subscription_service(db),
+        feature_repo=FeatureRepository(db),
     )
+
+
+def get_feature_admin_service(db: AsyncSession = Depends(get_db)) -> FeatureAdminService:
+    return FeatureAdminService(feature_repo=FeatureRepository(db), audit_log_repo=AuditLogRepository(db))

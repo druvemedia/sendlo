@@ -156,5 +156,47 @@ class UserRepository:
         await self._session.flush()
 
     async def soft_delete(self, user: User) -> None:
+        """Admin Control Plane project: also clears `is_active` — a deleted
+        account must never be representable as `deleted_at IS NOT NULL AND
+        is_active = True` (the exact contradictory-state risk the platform's
+        admin-control-plane work is built to avoid elsewhere too). Login
+        already excludes soft-deleted rows entirely via `get_by_email`/
+        `get_by_phone`/`get_by_google_id`'s default `include_deleted=False`,
+        so this is defense in depth for any future code path that looks up
+        a user with `include_deleted=True` and checks `is_active` alone.
+        """
         user.deleted_at = datetime.now(timezone.utc)
+        user.is_active = False
+        await self._session.flush()
+
+    async def restore(self, user: User) -> None:
+        """Admin Control Plane project: reverses `soft_delete` — clears
+        `deleted_at` and reactivates the account (`is_active = True`).
+        Restoring a merely-suspended (never deleted) user is `set_active`,
+        not this — this method is specifically the soft-delete reversal."""
+        user.deleted_at = None
+        user.is_active = True
+        await self._session.flush()
+
+    async def set_active(self, user: User, *, is_active: bool) -> None:
+        """Admin Control Plane project: the suspend/activate toggle —
+        mirrors `AdminManagementService.set_active`'s convention for admin
+        users in admin-service. Deliberately does not touch `deleted_at`;
+        callers must not invoke this on a deleted user (see
+        `AdminUserService.set_active`'s own guard)."""
+        user.is_active = is_active
+        await self._session.flush()
+
+    async def admin_update_profile(self, user: User, *, name: str | None = None, phone: str | None = None) -> None:
+        """Admin-driven profile edit — unlike `update_name`/`update_phone`
+        (used by the self-service, OTP-verified flows), this never sets
+        `phone_verified_at`: an admin typing in a new phone number has not
+        OTP-verified it, so the stored value must not silently claim a
+        verification that never happened. `phone_verified_at` is cleared
+        instead when `phone` changes."""
+        if name is not None:
+            user.name = name
+        if phone is not None:
+            user.phone = phone
+            user.phone_verified_at = None
         await self._session.flush()

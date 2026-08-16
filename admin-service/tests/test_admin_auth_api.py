@@ -51,7 +51,10 @@ async def test_me_returns_own_identity_and_permissions(client):
     body = response.json()["data"]
     assert body["admin"]["id"] == str(admin_user.id)
     assert body["admin"]["roles"] == ["ANALYST"]
-    assert set(body["permissions"]) == {"dashboard.read", "users.read"}
+    # Admin Control Plane project: `features.read` was added to ANALYST's
+    # grants (see `test_rbac_permission_matrix.py`'s `EXPECTED_MATRIX` for
+    # the authoritative, per-role pin).
+    assert set(body["permissions"]) == {"dashboard.read", "users.read", "features.read"}
 
 
 def test_creator_jwt_is_rejected_by_admin_auth(client):

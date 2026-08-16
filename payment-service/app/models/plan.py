@@ -4,7 +4,9 @@ a client-supplied amount, it always reads this row. No plan-authoring API
 exists (see the 10 API routes); rows are seeded via `app/scripts/seed_plans.py`.
 """
 
-from sqlalchemy import Boolean, Enum, Integer, String, Text, UniqueConstraint
+from datetime import datetime
+
+from sqlalchemy import Boolean, DateTime, Enum, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -81,5 +83,16 @@ class Plan(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # unlike name/description, this is admin-panel-styling metadata
     # expected to keep growing, same as limits/features already do.
     display: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
+
+    # Admin Control Plane project: soft "retired" marker, same convention
+    # as `auth.users.deleted_at` — NULL means not archived. Distinct from
+    # `active` (which already meant "visible/subscribable" and keeps that
+    # meaning unchanged): `archived_at IS NOT NULL` additionally means
+    # "hidden from the admin's default plan list, can never be assigned to
+    # a new subscription regardless of `active`, and can only be reversed
+    # by an explicit, audited restore." Purely additive column — every
+    # existing query/route is unaffected until new code starts filtering
+    # on it.
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (UniqueConstraint("slug", name="uq_plans_slug"),)

@@ -334,6 +334,21 @@ class AuthService:
         logger.info("user.logged_in", extra={"user_id": str(user.id)})
         return new_session.tokens
 
+    def _reject_if_inactive(self, user: User) -> None:
+        """Admin Control Plane project: the one shared check every
+        authentication path must apply before issuing a session — a
+        suspended (`is_active=False`) or soft-deleted (`deleted_at` set)
+        account must never authenticate through ANY path, not just the
+        email/phone+password one (`login()` already checked `is_active`
+        inline; this is the same rule, factored out so `login_with_google`
+        can apply it identically rather than silently missing it, which it
+        previously did — see docs/ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md
+        §7's scenario #7/#9). Same generic message as every other credential
+        failure — no account-enumeration signal distinguishing "suspended"
+        from "wrong password" from "doesn't exist"."""
+        if user.deleted_at is not None or not user.is_active:
+            raise UnauthorizedException(INVALID_CREDENTIALS_MESSAGE)
+
     async def _record_failed_login(
         self, user: User, normalized: str, channel: str, ip_address: str | None, reason: str
     ) -> None:
@@ -360,11 +375,22 @@ class AuthService:
             code=code, redirect_uri=redirect_uri, code_verifier=code_verifier
         )
 
-        user = await self._users.get_by_google_id(profile.sub)
+        # Admin Control Plane project: `include_deleted=True` on both
+        # lookups below is deliberate — unlike every self-service lookup
+        # elsewhere in this file, Google sign-in must be able to tell "this
+        # account exists but is suspended/deleted" apart from "this account
+        # doesn't exist," specifically so it never falls through to the
+        # `else` branch and tries to `create_verified_user` with an email
+        # that's still consuming the unique index (soft-delete keeps the
+        # row, and thus the email, around). See `_reject_if_inactive`.
+        user = await self._users.get_by_google_id(profile.sub, include_deleted=True)
+        if user is not None:
+            self._reject_if_inactive(user)
         if user is None:
             normalized_email = normalize_email(profile.email)
-            existing = await self._users.get_by_email(normalized_email)
+            existing = await self._users.get_by_email(normalized_email, include_deleted=True)
             if existing is not None:
+                self._reject_if_inactive(existing)
                 if existing.email_verified_at is None:
                     raise ConflictException(
                         "An account with this email already exists but is not yet verified"

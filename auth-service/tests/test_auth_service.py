@@ -752,3 +752,150 @@ async def test_google_login_avatar_sync_failure_does_not_fail_login(db_session, 
     user_id = _user_id(tokens)
     fetched = await service.get_current_user(user_id=user_id)
     assert fetched.avatar_url is None
+
+
+# ------------------------------------------------------------------
+# Admin Control Plane project: lifecycle-state regression coverage across
+# every authentication path (§7 of the approved plan). `AdminUserService`
+# itself is covered in `test_admin_user_service.py`; these tests verify
+# that `AuthService`'s own entry points respect the state it sets.
+# ------------------------------------------------------------------
+async def _suspend(db_session, user_id) -> None:
+    from app.services.admin_user_service import AdminUserService
+
+    admin_service = AdminUserService(
+        user_repo=UserRepository(db_session), session_repo=SessionRepository(db_session), event_publisher=None
+    )
+    await admin_service.set_active(user_id=user_id, is_active=False, reason="test")
+
+
+async def _delete(db_session, user_id) -> None:
+    from app.services.admin_user_service import AdminUserService
+
+    admin_service = AdminUserService(
+        user_repo=UserRepository(db_session), session_repo=SessionRepository(db_session), event_publisher=None
+    )
+    await admin_service.soft_delete(user_id=user_id, reason="test")
+
+
+async def test_password_login_rejected_after_suspension(db_session, redis_client):
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    _, email, _ = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
+    user = await UserRepository(db_session).get_by_email(email)
+
+    await _suspend(db_session, user.id)
+
+    with pytest.raises(UnauthorizedException):
+        await service.login(identifier=email, password="correcthorse123")
+
+
+async def test_password_login_rejected_after_soft_delete(db_session, redis_client):
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    _, email, _ = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
+    user = await UserRepository(db_session).get_by_email(email)
+
+    await _delete(db_session, user.id)
+
+    with pytest.raises(UnauthorizedException):
+        await service.login(identifier=email, password="correcthorse123")
+
+
+async def test_refresh_rejected_after_suspension_even_with_a_still_valid_token(db_session, redis_client):
+    """The refresh token itself is cryptographically valid and unexpired —
+    only the account's `is_active` flag changed. `AuthService.refresh`
+    must still reject it (it already checked this before the Admin Control
+    Plane project; this pins that suspending doesn't silently bypass it)."""
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    tokens, email, _ = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
+    user = await UserRepository(db_session).get_by_email(email)
+
+    await _suspend(db_session, user.id)
+
+    with pytest.raises(UnauthorizedException):
+        await service.refresh(raw_refresh_token=tokens.refresh_token)
+
+
+async def test_refresh_rejected_after_soft_delete_even_with_a_still_valid_token(db_session, redis_client):
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    tokens, email, _ = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
+    user = await UserRepository(db_session).get_by_email(email)
+
+    await _delete(db_session, user.id)
+
+    with pytest.raises(UnauthorizedException):
+        await service.refresh(raw_refresh_token=tokens.refresh_token)
+
+
+async def test_suspending_a_user_revokes_the_refresh_token_directly_too(db_session, redis_client):
+    """Belt-and-suspenders on top of the `is_active` check above: the
+    session itself is revoked at suspend time, so even a bug in the
+    `is_active` check would still be caught by `revoked_at`."""
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    tokens, email, _ = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
+    user = await UserRepository(db_session).get_by_email(email)
+
+    await _suspend(db_session, user.id)
+
+    active_sessions = await SessionRepository(db_session).list_active_for_user(user.id)
+    assert active_sessions == []
+
+
+async def test_google_login_rejected_for_suspended_linked_account(db_session, redis_client):
+    profile = GoogleProfile(sub=f"g-susp-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=True, name="Ada")
+    service, _, _ = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=profile))
+    await service.login_with_google(code="first-code")
+    user = await UserRepository(db_session).get_by_google_id(profile.sub)
+
+    await _suspend(db_session, user.id)
+
+    with pytest.raises(UnauthorizedException):
+        await service.login_with_google(code="second-code")
+
+
+async def test_google_login_rejected_for_deleted_linked_account(db_session, redis_client):
+    profile = GoogleProfile(sub=f"g-del-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=True, name="Ada")
+    service, _, _ = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=profile))
+    await service.login_with_google(code="first-code")
+    user = await UserRepository(db_session).get_by_google_id(profile.sub)
+
+    await _delete(db_session, user.id)
+
+    with pytest.raises(UnauthorizedException):
+        await service.login_with_google(code="second-code")
+
+
+async def test_google_login_rejected_when_the_matching_email_belongs_to_a_deleted_account(db_session, redis_client):
+    """The bug this fix closes: without the `include_deleted=True` +
+    status check, this would previously have fallen through to `else` and
+    attempted `create_verified_user` with an email still held by the
+    deleted row's unique index — an unhandled `IntegrityError`, not a
+    clean 401. A brand-new Google identity (`profile.sub` never seen
+    before) whose email matches a deleted account must be rejected, not
+    silently create a duplicate or crash."""
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    _, email, _ = await _register_full(service, email_sender, sms_sender)
+    user = await UserRepository(db_session).get_by_email(email)
+    await _delete(db_session, user.id)
+
+    profile = GoogleProfile(sub=f"g-newsub-{uuid.uuid4().hex[:8]}", email=email, email_verified=True, name="Ada")
+    service_g, _, _ = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=profile))
+
+    with pytest.raises(UnauthorizedException):
+        await service_g.login_with_google(code="auth-code")
+
+
+async def test_login_succeeds_again_after_restore(db_session, redis_client):
+    from app.services.admin_user_service import AdminUserService
+
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    _, email, _ = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
+    user = await UserRepository(db_session).get_by_email(email)
+    await _suspend(db_session, user.id)
+
+    admin_service = AdminUserService(
+        user_repo=UserRepository(db_session), session_repo=SessionRepository(db_session), event_publisher=None
+    )
+    await admin_service.set_active(user_id=user.id, is_active=True)
+
+    tokens = await service.login(identifier=email, password="correcthorse123")
+    assert tokens.access_token

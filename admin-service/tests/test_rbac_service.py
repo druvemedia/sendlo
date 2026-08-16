@@ -43,12 +43,17 @@ async def test_super_admin_has_every_permission_regardless_of_role_permissions_r
 
 @pytest.mark.asyncio
 async def test_analyst_has_only_its_mapped_permissions(db_session):
+    """Admin Control Plane project: `features.read` was added to ANALYST's
+    grants (broad-read posture — feature metadata is low-risk to read
+    widely, see the migration's own docstring) alongside the original
+    `dashboard.read`/`users.read` — this pins the current full set rather
+    than re-deriving it, so a future accidental grant/revoke is caught."""
     admin_id = await _create_admin_with_role(db_session, "ANALYST")
     service = RbacService(RbacRepository(db_session))
 
     effective = await service.get_effective_permissions(admin_id)
 
-    assert effective == {"dashboard.read", "users.read"}
+    assert effective == {"dashboard.read", "users.read", "features.read"}
     assert "plans.write" not in effective
     assert "admins.manage" not in effective
 

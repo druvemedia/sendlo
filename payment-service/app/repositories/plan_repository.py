@@ -36,6 +36,12 @@ class PlanRepository:
         await self._session.flush()
         return plan
 
+    async def delete(self, plan: Plan) -> None:
+        """Hard delete — only ever called after `AdminPlanService.delete_plan`
+        has confirmed zero subscriptions (any status) reference this plan."""
+        await self._session.delete(plan)
+        await self._session.flush()
+
     async def save(self, plan: Plan) -> None:
         """Persists in-place mutations (e.g. a lazily-cached `provider_plan_id`,
         or an admin edit via `AdminPlanService`)."""

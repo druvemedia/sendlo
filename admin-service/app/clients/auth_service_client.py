@@ -25,6 +25,47 @@ class AuthServiceClient:
             "GET", f"/api/v1/internal/users/{user_id}", admin_user_id=admin_user_id, action_id=action_id
         )
 
+    # ------------------------------------------------------------------
+    # User lifecycle (Admin Control Plane project) — proxies
+    # auth-service's `app/api/v1/internal_users.py` lifecycle routes.
+    # ------------------------------------------------------------------
+    async def update_user(
+        self, *, admin_user_id: str, action_id: str, user_id: str, name: str | None, phone: str | None
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
+        if phone is not None:
+            body["phone"] = phone
+        return await self._client.request(
+            "PATCH", f"/api/v1/internal/users/{user_id}", admin_user_id=admin_user_id, action_id=action_id, json=body
+        )
+
+    async def set_user_status(
+        self, *, admin_user_id: str, action_id: str, user_id: str, is_active: bool, reason: str | None
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "PATCH",
+            f"/api/v1/internal/users/{user_id}/status",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            json={"is_active": is_active, "reason": reason},
+        )
+
+    async def delete_user(self, *, admin_user_id: str, action_id: str, user_id: str, reason: str) -> dict[str, Any]:
+        return await self._client.request(
+            "DELETE",
+            f"/api/v1/internal/users/{user_id}",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            json={"reason": reason},
+        )
+
+    async def restore_user(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", f"/api/v1/internal/users/{user_id}/restore", admin_user_id=admin_user_id, action_id=action_id
+        )
+
     async def request_password_reset_otp(self, *, admin_user_id: str, action_id: str, email: str) -> dict[str, Any]:
         """`admin_user_id` here is the TARGET admin the reset concerns, not
         necessarily an authenticated caller — the self-service "forgot

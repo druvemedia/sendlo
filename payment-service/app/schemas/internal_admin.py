@@ -22,6 +22,7 @@ class InternalPlanResponse(BaseModel):
     billing_interval: str
     trial_days: int
     active: bool
+    archived_at: datetime | None
     provider_plan_id: str | None
     limits: dict
     features: dict
@@ -33,6 +34,13 @@ class InternalPlanResponse(BaseModel):
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class InternalPlanDuplicateRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    new_slug: str
+    new_name: str
 
 
 class InternalPlanCreateRequest(BaseModel):
@@ -114,7 +122,8 @@ class EntitlementOverrideRequest(BaseModel):
 
 
 class EntitlementOverrideResponse(BaseModel):
-    subscription_id: UUID
+    user_id: UUID
+    subscription_id: UUID | None
     limits_override: dict
     features_override: dict
     note: str | None
@@ -153,3 +162,49 @@ class InternalPaymentResponse(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class InternalFeatureResponse(BaseModel):
+    id: UUID
+    key: str
+    name: str
+    description: str | None
+    type: str
+    default_value: object
+    status: str
+    is_configurable: bool
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class InternalFeatureCreateRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    key: str
+    name: str
+    description: str | None = None
+    type: str
+    default_value: object = False
+    is_configurable: bool = False
+
+
+class InternalFeatureUpdateRequest(BaseModel):
+    # `key` is deliberately not a field here — creation-only, same
+    # reasoning as `Plan.slug`/`InternalPlanUpdateRequest`.
+    model_config = {"extra": "forbid"}
+
+    name: str | None = None
+    description: str | None = None
+    default_value: object | None = None
+    is_configurable: bool | None = None
+
+    def to_changes(self) -> dict:
+        return self.model_dump(exclude_none=True)
+
+
+class InternalFeatureStatusRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    status: str

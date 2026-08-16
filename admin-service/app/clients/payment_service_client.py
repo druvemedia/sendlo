@@ -31,6 +31,74 @@ class PaymentServiceClient:
             "POST", "/api/v1/internal/plans", admin_user_id=admin_user_id, action_id=action_id, json=plan
         )
 
+    # ------------------------------------------------------------------
+    # Plan lifecycle (Admin Control Plane project) — proxies
+    # payment-service's `app/api/v1/internal_plan.py` lifecycle routes.
+    # ------------------------------------------------------------------
+    async def duplicate_plan(
+        self, *, admin_user_id: str, action_id: str, plan_id: str, new_slug: str, new_name: str
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "POST",
+            f"/api/v1/internal/plans/{plan_id}/duplicate",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            json={"new_slug": new_slug, "new_name": new_name},
+        )
+
+    async def archive_plan(self, *, admin_user_id: str, action_id: str, plan_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "PATCH", f"/api/v1/internal/plans/{plan_id}/archive", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    async def restore_plan(self, *, admin_user_id: str, action_id: str, plan_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "PATCH", f"/api/v1/internal/plans/{plan_id}/restore", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    async def delete_plan(self, *, admin_user_id: str, action_id: str, plan_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "DELETE", f"/api/v1/internal/plans/{plan_id}", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    # ------------------------------------------------------------------
+    # Feature catalog (Admin Control Plane project) — proxies
+    # payment-service's `app/api/v1/internal_feature.py`. The DB-backed
+    # catalog there is authoritative; admin-service never hardcodes a
+    # feature list.
+    # ------------------------------------------------------------------
+    async def list_features(self, *, admin_user_id: str, action_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", "/api/v1/internal/features", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    async def create_feature(self, *, admin_user_id: str, action_id: str, feature: dict[str, Any]) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", "/api/v1/internal/features", admin_user_id=admin_user_id, action_id=action_id, json=feature
+        )
+
+    async def update_feature(
+        self, *, admin_user_id: str, action_id: str, feature_id: str, changes: dict[str, Any]
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "PATCH",
+            f"/api/v1/internal/features/{feature_id}",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            json=changes,
+        )
+
+    async def set_feature_status(
+        self, *, admin_user_id: str, action_id: str, feature_id: str, status: str
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "PATCH",
+            f"/api/v1/internal/features/{feature_id}/status",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            json={"status": status},
+        )
+
     async def list_subscriptions(
         self, *, admin_user_id: str, action_id: str, page: int, page_size: int, status: str | None = None
     ) -> dict[str, Any]:
@@ -41,6 +109,50 @@ class PaymentServiceClient:
             "GET", "/api/v1/internal/subscriptions", admin_user_id=admin_user_id, action_id=action_id, params=params
         )
 
+    # ------------------------------------------------------------------
+    # User-keyed entitlement overrides (Admin Control Plane project) — the
+    # PRIMARY contract, replacing subscription-keyed overrides as the
+    # surface admin-service builds against. Works for a user with no
+    # subscription at all (free tier) — payment-service is authoritative
+    # for that; admin-service adds no subscription prerequisite here.
+    # The subscription-keyed methods below (`get_entitlement_override`
+    # etc.) are kept, unmodified, only for whatever still calls them
+    # today — no new code should call them.
+    # ------------------------------------------------------------------
+    async def get_user_entitlement_override(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET",
+            f"/api/v1/internal/users/{user_id}/entitlement-overrides",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+        )
+
+    async def set_user_entitlement_override(
+        self, *, admin_user_id: str, action_id: str, user_id: str, override: dict[str, Any]
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "PUT",
+            f"/api/v1/internal/users/{user_id}/entitlement-overrides",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            json=override,
+        )
+
+    async def delete_user_entitlement_override(
+        self, *, admin_user_id: str, action_id: str, user_id: str
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "DELETE",
+            f"/api/v1/internal/users/{user_id}/entitlement-overrides",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+        )
+
+    # ------------------------------------------------------------------
+    # Deprecated subscription-keyed overrides — kept only for whatever
+    # existing admin-service code already depends on them (see module
+    # docstring on `internal_subscription_overrides.py` in payment-service).
+    # ------------------------------------------------------------------
     async def get_entitlement_override(self, *, admin_user_id: str, action_id: str, subscription_id: str) -> dict[str, Any]:
         return await self._client.request(
             "GET",

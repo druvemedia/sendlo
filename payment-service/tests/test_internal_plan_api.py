@@ -109,3 +109,96 @@ def test_update_plan_amount(client):
     response = client.patch(f"/api/v1/internal/plans/{plan_id}", headers=_admin_headers(), json={"amount": 500})
     assert response.status_code == 200
     assert response.json()["data"]["amount"] == 500
+
+
+# ---------------------------------------------------------------------
+# Plan lifecycle (Admin Control Plane project): duplicate, archive,
+# restore, delete.
+# ---------------------------------------------------------------------
+
+
+def _create(client, **overrides) -> dict:
+    payload = {"slug": f"lc-{uuid.uuid4().hex[:8]}", "name": "Lifecycle Plan", "amount": 100, "billing_interval": "MONTHLY"}
+    payload.update(overrides)
+    response = client.post("/api/v1/internal/plans", headers=_admin_headers(), json=payload)
+    assert response.status_code == 200
+    return response.json()["data"]
+
+
+def test_duplicate_plan_requires_service_credential(client):
+    response = client.post(f"/api/v1/internal/plans/{uuid.uuid4()}/duplicate", json={"new_slug": "x", "new_name": "X"})
+    assert response.status_code == 401
+
+
+def test_duplicate_plan(client):
+    source = _create(client, features={"workflow": {"follow_gate": True}})
+    new_slug = f"dup-{uuid.uuid4().hex[:8]}"
+
+    response = client.post(
+        f"/api/v1/internal/plans/{source['id']}/duplicate",
+        headers=_admin_headers(),
+        json={"new_slug": new_slug, "new_name": "Duplicated"},
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["id"] != source["id"]
+    assert data["slug"] == new_slug
+    assert data["features"] == {"workflow": {"follow_gate": True}}
+
+
+def test_archive_then_restore_plan(client):
+    plan = _create(client)
+
+    archived = client.patch(f"/api/v1/internal/plans/{plan['id']}/archive", headers=_admin_headers())
+    assert archived.status_code == 200
+    assert archived.json()["data"]["archived_at"] is not None
+
+    restored = client.patch(f"/api/v1/internal/plans/{plan['id']}/restore", headers=_admin_headers())
+    assert restored.status_code == 200
+    assert restored.json()["data"]["archived_at"] is None
+
+
+def test_delete_plan_succeeds_when_unreferenced(client):
+    plan = _create(client)
+
+    response = client.delete(f"/api/v1/internal/plans/{plan['id']}", headers=_admin_headers())
+
+    assert response.status_code == 200
+    assert response.json()["data"]["deleted"] is True
+
+    # Gone from the admin listing.
+    listing = client.get("/api/v1/internal/plans", headers=_admin_headers())
+    assert plan["id"] not in {p["id"] for p in listing.json()["data"]}
+
+
+@pytest.mark.asyncio
+async def test_delete_plan_blocked_when_referenced_returns_409(client):
+    from app.models.enums import RenewalMode, SubscriptionStatus
+    from app.models.subscription import Subscription
+    from app.repositories.subscription_repository import SubscriptionRepository
+
+    # All async direct-DB setup happens first (and only then `dispose()`,
+    # before the single sync TestClient call below) — mirrors
+    # `test_list_plans_includes_inactive_plans`'s established ordering:
+    # mixing a sync TestClient call BEFORE direct async db access on the
+    # same `database` singleton binds its connection pool to TestClient's
+    # own event loop, which then conflicts with the pytest-asyncio loop.
+    async with database.session_scope() as session:
+        plan = await PlanRepository(session).create(
+            Plan(
+                slug=f"refd-{uuid.uuid4().hex[:8]}", name="Referenced", amount=100, currency="INR",
+                billing_interval=BillingInterval.MONTHLY,
+            )
+        )
+        await SubscriptionRepository(session).create(
+            Subscription(
+                user_id=uuid.uuid4(), plan_id=plan.id,
+                status=SubscriptionStatus.CANCELLED, renewal_mode=RenewalMode.MANUAL,
+            )
+        )
+    await database.dispose()
+
+    response = client.delete(f"/api/v1/internal/plans/{plan.id}", headers=_admin_headers())
+
+    assert response.status_code == 409

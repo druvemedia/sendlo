@@ -36,9 +36,11 @@ from app.repositories.rbac_repository import RbacRepository
 from app.services.admin_auth_service import AdminAuthService
 from app.services.admin_management_service import AdminManagementService
 from app.services.entitlement_override_admin_service import EntitlementOverrideAdminService
+from app.services.feature_catalog_admin_service import FeatureCatalogAdminService
 from app.services.password_reset_service import PasswordResetService
 from app.services.plan_admin_service import PlanAdminService
 from app.services.rbac_service import RbacService
+from app.services.user_admin_service import UserAdminService
 from sendlo_shared.exceptions import ForbiddenException, UnauthorizedException
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.security import TokenPayload
@@ -173,3 +175,17 @@ def get_entitlement_override_admin_service(
     client: PaymentServiceClient = Depends(get_payment_service_client),
 ) -> EntitlementOverrideAdminService:
     return EntitlementOverrideAdminService(client=client, audit_log_repo=AuditLogRepository(db))
+
+
+def get_user_admin_service(
+    db: AsyncSession = Depends(get_db),
+    client: AuthServiceClient = Depends(get_auth_service_client),
+) -> UserAdminService:
+    return UserAdminService(client=client, audit_log_repo=AuditLogRepository(db))
+
+
+def get_feature_catalog_admin_service(
+    db: AsyncSession = Depends(get_db),
+    client: PaymentServiceClient = Depends(get_payment_service_client),
+) -> FeatureCatalogAdminService:
+    return FeatureCatalogAdminService(client=client, audit_log_repo=AuditLogRepository(db))

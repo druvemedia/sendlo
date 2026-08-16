@@ -130,6 +130,12 @@ class UserResponse(BaseModel):
     phone: str | None
     avatar_url: str | None
     is_active: bool
+    # Admin Control Plane project: surfaced so admin-service can render
+    # deleted vs. suspended vs. active distinctly — previously omitted
+    # entirely, even though `GET /internal/users/{id}` already passed
+    # `include_deleted=True` and could return a deleted user with no way
+    # for the caller to tell.
+    deleted_at: datetime | None = None
     email_verified: bool
     phone_verified: bool
     google_linked: bool
@@ -146,6 +152,7 @@ class UserResponse(BaseModel):
             phone=user.phone,
             avatar_url=user.avatar_url,
             is_active=user.is_active,
+            deleted_at=user.deleted_at,
             email_verified=user.email_verified_at is not None,
             phone_verified=user.phone_verified_at is not None,
             google_linked=user.google_id is not None,
@@ -171,3 +178,27 @@ class LoginHistoryEntryResponse(BaseModel):
     created_at: datetime
     last_seen_at: datetime | None
     active: bool
+
+
+# ------------------------------------------------------------------
+# Admin lifecycle (Admin Control Plane project) — consumed only by
+# `app/api/v1/internal_users.py`, admin-service-credential-gated.
+# ------------------------------------------------------------------
+class AdminUpdateUserRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    phone: str | None = Field(default=None, max_length=32)
+
+
+class AdminSetUserStatusRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    is_active: bool
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class AdminDeleteUserRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    reason: str = Field(min_length=1, max_length=1000)

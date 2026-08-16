@@ -13,13 +13,20 @@ import pytest
 from app.models.enums import BillingInterval
 from app.models.plan import Plan
 from app.repositories.audit_log_repository import AuditLogRepository
+from app.repositories.feature_repository import FeatureRepository
 from app.repositories.plan_repository import PlanRepository
+from app.repositories.subscription_repository import SubscriptionRepository
 from app.services.admin_plan_service import AdminPlanService
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
 
 
 def _service(db_session) -> AdminPlanService:
-    return AdminPlanService(plan_repo=PlanRepository(db_session), audit_log_repo=AuditLogRepository(db_session))
+    return AdminPlanService(
+        plan_repo=PlanRepository(db_session),
+        audit_log_repo=AuditLogRepository(db_session),
+        feature_repo=FeatureRepository(db_session),
+        subscription_repo=SubscriptionRepository(db_session),
+    )
 
 
 @pytest.mark.asyncio
@@ -217,3 +224,113 @@ async def test_update_plan_non_reprice_field_does_not_clear_provider_plan_id(db_
 
     assert updated.active is False
     assert updated.provider_plan_id == "plan_still_valid"
+
+
+# ---------------------------------------------------------------------
+# Plan lifecycle (Admin Control Plane project): duplicate, archive,
+# restore, delete.
+# ---------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_duplicate_plan_copies_configuration_but_not_provider_plan_id(db_session):
+    plan_repo = PlanRepository(db_session)
+    source = await plan_repo.create(
+        Plan(
+            slug=f"src-{uuid.uuid4().hex[:8]}", name="Source", amount=999, currency="INR",
+            billing_interval=BillingInterval.MONTHLY, provider_plan_id="plan_cached",
+            limits={"accounts": 5}, features={"workflow": {"follow_gate": True}},
+        )
+    )
+    service = _service(db_session)
+    new_slug = f"clone-{uuid.uuid4().hex[:8]}"
+
+    clone = await service.duplicate_plan(
+        admin_user_id="admin-1", plan_id=source.id, new_slug=new_slug, new_name="Clone"
+    )
+
+    assert clone.id != source.id
+    assert clone.slug == new_slug
+    assert clone.name == "Clone"
+    assert clone.amount == 999
+    assert clone.limits == {"accounts": 5}
+    assert clone.features == {"workflow": {"follow_gate": True}}
+    assert clone.provider_plan_id is None
+
+
+@pytest.mark.asyncio
+async def test_duplicate_plan_rejects_colliding_slug(db_session):
+    plan_repo = PlanRepository(db_session)
+    source = await plan_repo.create(
+        Plan(slug=f"src2-{uuid.uuid4().hex[:8]}", name="Source", amount=100, currency="INR", billing_interval=BillingInterval.MONTHLY)
+    )
+    existing_slug = f"taken-{uuid.uuid4().hex[:8]}"
+    await plan_repo.create(
+        Plan(slug=existing_slug, name="Taken", amount=100, currency="INR", billing_interval=BillingInterval.MONTHLY)
+    )
+    service = _service(db_session)
+
+    with pytest.raises(ConflictException):
+        await service.duplicate_plan(admin_user_id="admin-1", plan_id=source.id, new_slug=existing_slug, new_name="Clone")
+
+
+@pytest.mark.asyncio
+async def test_archive_and_restore_plan_round_trip_and_are_idempotent(db_session):
+    plan_repo = PlanRepository(db_session)
+    plan = await plan_repo.create(
+        Plan(slug=f"arch-{uuid.uuid4().hex[:8]}", name="Archivable", amount=100, currency="INR", billing_interval=BillingInterval.MONTHLY)
+    )
+    service = _service(db_session)
+    assert plan.archived_at is None
+
+    archived = await service.archive_plan(admin_user_id="admin-1", plan_id=plan.id)
+    assert archived.archived_at is not None
+    first_archived_at = archived.archived_at
+
+    # Idempotent: archiving an already-archived plan doesn't move the timestamp.
+    archived_again = await service.archive_plan(admin_user_id="admin-1", plan_id=plan.id)
+    assert archived_again.archived_at == first_archived_at
+
+    restored = await service.restore_plan(admin_user_id="admin-1", plan_id=plan.id)
+    assert restored.archived_at is None
+
+    # Idempotent: restoring an already-unarchived plan is a safe no-op.
+    restored_again = await service.restore_plan(admin_user_id="admin-1", plan_id=plan.id)
+    assert restored_again.archived_at is None
+
+
+@pytest.mark.asyncio
+async def test_delete_plan_succeeds_when_never_referenced(db_session):
+    plan_repo = PlanRepository(db_session)
+    plan = await plan_repo.create(
+        Plan(slug=f"del-{uuid.uuid4().hex[:8]}", name="Deletable", amount=100, currency="INR", billing_interval=BillingInterval.MONTHLY)
+    )
+    service = _service(db_session)
+
+    await service.delete_plan(admin_user_id="admin-1", plan_id=plan.id)
+
+    assert await plan_repo.get_by_id(plan.id) is None
+
+
+@pytest.mark.asyncio
+async def test_delete_plan_blocked_when_referenced_by_a_subscription(db_session):
+    from app.models.subscription import Subscription
+    from app.models.enums import RenewalMode, SubscriptionStatus
+
+    plan_repo = PlanRepository(db_session)
+    plan = await plan_repo.create(
+        Plan(slug=f"refd-{uuid.uuid4().hex[:8]}", name="Referenced", amount=100, currency="INR", billing_interval=BillingInterval.MONTHLY)
+    )
+    subscription_repo = SubscriptionRepository(db_session)
+    await subscription_repo.create(
+        Subscription(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.CANCELLED, renewal_mode=RenewalMode.MANUAL
+        )
+    )
+    service = _service(db_session)
+
+    with pytest.raises(ConflictException):
+        await service.delete_plan(admin_user_id="admin-1", plan_id=plan.id)
+
+    # Still there — the failed delete must not have partially applied.
+    assert await plan_repo.get_by_id(plan.id) is not None

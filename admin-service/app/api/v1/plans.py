@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends
 
 from app.api.deps import get_payment_service_client, get_plan_admin_service, require_permission
 from app.clients.payment_service_client import PaymentServiceClient
-from app.schemas.plan import PlanCreateRequest, PlanUpdateRequest
+from app.schemas.plan import PlanCreateRequest, PlanDuplicateRequest, PlanUpdateRequest
 from app.services.plan_admin_service import PlanAdminService
 from sendlo_shared.responses import success_response
 
@@ -53,3 +53,53 @@ async def update_plan(
 ) -> dict:
     result = await service.update_plan(admin_id=admin_id, plan_id=plan_id, changes=payload.to_changes())
     return success_response(data=result.get("data"), message="Plan updated")
+
+
+@router.post("/{plan_id}/duplicate")
+async def duplicate_plan(
+    plan_id: str,
+    payload: PlanDuplicateRequest,
+    admin_id=Depends(require_permission("plans.write")),
+    service: PlanAdminService = Depends(get_plan_admin_service),
+) -> dict:
+    result = await service.duplicate_plan(
+        admin_id=admin_id, plan_id=plan_id, new_slug=payload.new_slug, new_name=payload.new_name
+    )
+    return success_response(data=result.get("data"), message="Plan duplicated")
+
+
+@router.patch("/{plan_id}/archive")
+async def archive_plan(
+    plan_id: str,
+    # `plans.delete` — deliberately the same permission that gates
+    # restore/delete below (see the Gate 4 migration's docstring: "Archive,
+    # restore, or delete a plan" was seeded as one code covering all three,
+    # each having platform-wide blast radius beyond a single plan's fields).
+    admin_id=Depends(require_permission("plans.delete")),
+    service: PlanAdminService = Depends(get_plan_admin_service),
+) -> dict:
+    result = await service.archive_plan(admin_id=admin_id, plan_id=plan_id)
+    return success_response(data=result.get("data"), message="Plan archived")
+
+
+@router.patch("/{plan_id}/restore")
+async def restore_plan(
+    plan_id: str,
+    admin_id=Depends(require_permission("plans.delete")),
+    service: PlanAdminService = Depends(get_plan_admin_service),
+) -> dict:
+    result = await service.restore_plan(admin_id=admin_id, plan_id=plan_id)
+    return success_response(data=result.get("data"), message="Plan restored")
+
+
+@router.delete("/{plan_id}")
+async def delete_plan(
+    plan_id: str,
+    # Reference protection (can't delete a plan any subscription has ever
+    # used) lives entirely in payment-service — see `PlanAdminService`'s
+    # own docstring. A `409` from there passes straight through, unchanged.
+    admin_id=Depends(require_permission("plans.delete")),
+    service: PlanAdminService = Depends(get_plan_admin_service),
+) -> dict:
+    result = await service.delete_plan(admin_id=admin_id, plan_id=plan_id)
+    return success_response(data=result.get("data"), message="Plan deleted")

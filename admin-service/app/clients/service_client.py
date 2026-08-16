@@ -15,6 +15,7 @@ import httpx
 
 from app.core.config import Settings
 from sendlo_shared.exceptions import (
+    ConflictException,
     ExternalServiceException,
     NotFoundException,
     RateLimitException,
@@ -63,6 +64,16 @@ class ServiceClient:
             raise NotFoundException("Resource not found upstream")
         if response.status_code in (401, 403):
             raise UnauthorizedException("admin-service was rejected by the downstream service")
+        if response.status_code == 409:
+            # Admin Control Plane project: previously fell through to the
+            # generic >=400 branch below and surfaced as a 502
+            # (ExternalServiceException) — losing the real "invalid
+            # lifecycle transition" / "referenced, cannot delete" semantic
+            # a downstream `ConflictException` carries. The user lifecycle
+            # (suspend/restore/delete state machine) and plan-delete
+            # reference-protection both depend on this distinction reaching
+            # the admin API caller as a real 409, not a generic failure.
+            raise ConflictException(_safe_message(response) or "Downstream service reported a conflict")
         if response.status_code == 422:
             raise ValidationException("Downstream service rejected the request", errors=_safe_errors(response))
         if response.status_code == 429:
@@ -78,3 +89,10 @@ def _safe_errors(response: httpx.Response) -> list[dict[str, Any]]:
         return response.json().get("errors", [])
     except ValueError:
         return []
+
+
+def _safe_message(response: httpx.Response) -> str | None:
+    try:
+        return response.json().get("message")
+    except ValueError:
+        return None

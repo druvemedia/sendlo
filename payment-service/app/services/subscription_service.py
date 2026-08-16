@@ -800,15 +800,16 @@ class SubscriptionService:
         )
         trial = sub.status == SubscriptionStatus.TRIAL
         effective_until = sub.trial_end if trial else (sub.grace_until or sub.current_period_end)
-        # Usage & Limits Tracking, Phase 3: the override, if any, is what
-        # makes this an *effective* limits snapshot rather than a raw copy
-        # of Plan.limits - this is the one place a subscription-level
-        # entitlement override actually takes effect. `override=None` (no
-        # repo wired, or no row exists for this subscription) means
-        # "effective == plan defaults," never "unlimited" or "no limits
-        # published."
+        # Usage & Limits Tracking, Phase 3 / Admin Control Plane project:
+        # the override, if any, is what makes this an *effective* limits
+        # snapshot rather than a raw copy of Plan.limits - this is one of
+        # the two places a user-level entitlement override actually takes
+        # effect (the other being `republish_entitlement_for_user`'s
+        # free-tier branch, below). `override=None` (no repo wired, or no
+        # row exists for this user) means "effective == plan defaults,"
+        # never "unlimited" or "no limits published."
         override_row = (
-            await self._entitlement_overrides.get_by_subscription_id(sub.id)
+            await self._entitlement_overrides.get_by_user_id(sub.user_id)
             if self._entitlement_overrides is not None
             else None
         )
@@ -853,6 +854,71 @@ class SubscriptionService:
         if sub is None:
             raise SubscriptionNotFound()
         await self._event_publisher.publish(await self._entitlement_event(sub))
+
+    async def republish_entitlement_for_user(self, user_id: uuid.UUID) -> None:
+        """Admin Control Plane project — the user-keyed counterpart to
+        `republish_entitlement`, and the fix for the free-tier propagation
+        gap documented in `docs/ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md`
+        §8a: `EntitlementOverrideService` calls this, unconditionally, on
+        every override set/delete, REGARDLESS of whether `user_id` has a
+        `Subscription` row. Without this, an override written for a
+        never-subscribed (true free-tier) user would sit in the database
+        correctly but no consumer would ever see it — `entitlement.changed`
+        today only fires on a subscription lifecycle transition, and a
+        user with no subscription never has one.
+
+        If the user has a non-terminal subscription, this is exactly
+        `republish_entitlement` (delegates to the same `_entitlement_event`
+        construction). If not, synthesizes an `EntitlementChangedEvent`
+        from the free-tier defaults (`Settings.free_tier_limits`/
+        `free_tier_features` — the same fallback `BillingService.get_current_plan`
+        uses) merged with the override, publishing with
+        `subscription_id=None`/`plan_id=None`/`subscription_active=False` —
+        fields the event schema already supports (`EntitlementChangedEvent`
+        was deliberately designed to allow "entitlements from a source
+        other than a subscription"). Consumers need no changes: they
+        already treat `subscription_active=False` as their free-tier
+        signal for a cancelled/expired subscription, and don't read
+        `subscription_id` at all (`capability_cache_consumer.py`'s
+        `handle_entitlement_changed` only reads `plan_id`/`limits`/
+        `features`/`period_start`/`period_end`/`subscription_active`).
+        """
+        sub = await self._subscriptions.get_active_for_user(user_id)
+        if sub is not None:
+            await self._event_publisher.publish(await self._entitlement_event(sub))
+            return
+
+        override_row = (
+            await self._entitlement_overrides.get_by_user_id(user_id)
+            if self._entitlement_overrides is not None
+            else None
+        )
+        limits = compute_effective_limits(
+            plan_limits=self._settings.free_tier_limits,
+            override=override_row.limits_override if override_row else None,
+        )
+        features = compute_effective_features(
+            plan_features=self._settings.free_tier_features,
+            override=override_row.features_override if override_row else None,
+        )
+        watermark_data = self._settings.free_tier_features.get("branding", {}).get("watermark")
+        watermark = WatermarkConfig.model_validate(watermark_data) if watermark_data else None
+
+        await self._event_publisher.publish(
+            EntitlementChangedEvent(
+                user_id=str(user_id),
+                subscription_id=None,
+                plan_id=None,
+                subscription_active=False,
+                trial=False,
+                effective_until=None,
+                watermark=watermark,
+                limits=limits,
+                features=features,
+                period_start=None,
+                period_end=None,
+            )
+        )
 
     # ------------------------------------------------------------------
     # Admin-initiated assignment (Usage & Limits Tracking, Phase 3) — the

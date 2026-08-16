@@ -1,13 +1,23 @@
-"""`/api/v1/internal/subscriptions/{id}/entitlement-overrides` and
-`/api/v1/internal/subscriptions/admin-assign` — Usage & Limits Tracking,
-Phase 3. Admin-scoped, credential-gated exactly like `internal_plan.py`
-(not registered in nginx's public ingress — internal-network-only).
+"""`/api/v1/internal/users/{id}/entitlement-overrides`,
+`/api/v1/internal/subscriptions/{id}/entitlement-overrides` (deprecated
+compatibility alias), and `/api/v1/internal/subscriptions/admin-assign` —
+Usage & Limits Tracking, Phase 3 / Admin Control Plane project. Admin-scoped,
+credential-gated exactly like `internal_plan.py` (not registered in nginx's
+public ingress — internal-network-only).
 
-Two separate concerns living in one file because they're both
-"admin-initiated subscription-level entitlement actions" with no
-Razorpay/checkout involvement: setting/removing a per-subscription
-override, and assigning a subscription directly to a plan (the Enterprise
-manual-assignment path) with no self-serve checkout at all.
+Overrides are user-keyed (see `SubscriptionEntitlementOverride`'s own
+docstring and docs/ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md §8a) — the
+`/users/{user_id}/entitlement-overrides` routes are the primary surface.
+The `/subscriptions/{subscription_id}/entitlement-overrides` routes are kept
+as a deprecated, backward-compatible alias for admin-service's transition
+window (§11 of the plan): they resolve `subscription_id` -> `user_id` then
+delegate to the exact same service methods, so both paths always agree.
+Planned for removal once admin-service has migrated to the user-keyed
+routes — do not build new callers against the subscription-keyed form.
+
+The admin-assign/admin-cancel routes are a separate concern living in this
+same file because they're both "admin-initiated subscription-level actions"
+with no Razorpay/checkout involvement.
 """
 
 import uuid
@@ -16,6 +26,7 @@ from fastapi import APIRouter, Depends
 
 from app.api.deps import get_admin_service_caller, get_db, get_entitlement_override_service, get_subscription_service
 from app.repositories.plan_repository import PlanRepository
+from app.repositories.subscription_repository import SubscriptionRepository
 from app.schemas.internal_admin import (
     AdminAssignPlanRequest,
     AdminCancelSubscriptionRequest,
@@ -33,13 +44,65 @@ from sqlalchemy.ext.asyncio import AsyncSession
 router = APIRouter()
 
 
+@router.get("/users/{user_id}/entitlement-overrides")
+async def get_user_entitlement_override(
+    user_id: uuid.UUID,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: EntitlementOverrideService = Depends(get_entitlement_override_service),
+) -> dict:
+    override = await service.get_override(user_id=user_id)
+    return success_response(data=EntitlementOverrideResponse(**override).model_dump(mode="json") if override else None)
+
+
+@router.put("/users/{user_id}/entitlement-overrides")
+async def set_user_entitlement_override(
+    user_id: uuid.UUID,
+    payload: EntitlementOverrideRequest,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: EntitlementOverrideService = Depends(get_entitlement_override_service),
+) -> dict:
+    override = await service.set_override(
+        user_id=user_id,
+        admin_user_id=caller.admin_user_id,
+        limits_override=payload.limits_override,
+        features_override=payload.features_override,
+        note=payload.note,
+    )
+    return success_response(
+        data=EntitlementOverrideResponse(**override).model_dump(mode="json"), message="Entitlement override set"
+    )
+
+
+@router.delete("/users/{user_id}/entitlement-overrides")
+async def delete_user_entitlement_override(
+    user_id: uuid.UUID,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: EntitlementOverrideService = Depends(get_entitlement_override_service),
+) -> dict:
+    deleted = await service.delete_override(user_id=user_id)
+    return success_response(
+        data={"deleted": deleted},
+        message="Entitlement override removed" if deleted else "No entitlement override existed",
+    )
+
+
+async def _resolve_user_id_for_subscription(subscription_id: uuid.UUID, db: AsyncSession) -> uuid.UUID:
+    subscription = await SubscriptionRepository(db).get_by_id(subscription_id)
+    if subscription is None:
+        raise NotFoundException("Subscription not found")
+    return subscription.user_id
+
+
 @router.get("/subscriptions/{subscription_id}/entitlement-overrides")
 async def get_entitlement_override(
     subscription_id: uuid.UUID,
     caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    db: AsyncSession = Depends(get_db),
     service: EntitlementOverrideService = Depends(get_entitlement_override_service),
 ) -> dict:
-    override = await service.get_override(subscription_id=subscription_id)
+    """Deprecated — see module docstring. Delegates to the user-keyed path."""
+    user_id = await _resolve_user_id_for_subscription(subscription_id, db)
+    override = await service.get_override(user_id=user_id)
     return success_response(data=EntitlementOverrideResponse(**override).model_dump(mode="json") if override else None)
 
 
@@ -48,10 +111,13 @@ async def set_entitlement_override(
     subscription_id: uuid.UUID,
     payload: EntitlementOverrideRequest,
     caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    db: AsyncSession = Depends(get_db),
     service: EntitlementOverrideService = Depends(get_entitlement_override_service),
 ) -> dict:
+    """Deprecated — see module docstring. Delegates to the user-keyed path."""
+    user_id = await _resolve_user_id_for_subscription(subscription_id, db)
     override = await service.set_override(
-        subscription_id=subscription_id,
+        user_id=user_id,
         admin_user_id=caller.admin_user_id,
         limits_override=payload.limits_override,
         features_override=payload.features_override,
@@ -66,9 +132,12 @@ async def set_entitlement_override(
 async def delete_entitlement_override(
     subscription_id: uuid.UUID,
     caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    db: AsyncSession = Depends(get_db),
     service: EntitlementOverrideService = Depends(get_entitlement_override_service),
 ) -> dict:
-    deleted = await service.delete_override(subscription_id=subscription_id)
+    """Deprecated — see module docstring. Delegates to the user-keyed path."""
+    user_id = await _resolve_user_id_for_subscription(subscription_id, db)
+    deleted = await service.delete_override(user_id=user_id)
     return success_response(
         data={"deleted": deleted},
         message="Entitlement override removed" if deleted else "No entitlement override existed",
