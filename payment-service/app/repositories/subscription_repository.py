@@ -224,6 +224,24 @@ class SubscriptionRepository:
         await self._session.flush()
         return result.rowcount or 0
 
+    async def count_by_status(self) -> dict[str, int]:
+        """Super Admin Control Plane project, Part J3: a live point-in-time
+        snapshot of how many subscriptions sit in each status right now —
+        `PENDING`/`TRIAL`/`ACTIVE`/`PAST_DUE`/`CANCELLED`/`EXPIRED`. Not a
+        range query (there is no `date_from`/`date_to`): "how many are in
+        each state right now" is inherently a current-moment question.
+        Historical transition trends already exist via analytics-service's
+        daily `new_subscriptions`/`cancelled_subscriptions`/
+        `expired_subscriptions` counts and are untouched by this. Every
+        enum value is present in the result even if its count is zero, so
+        callers never need to special-case a missing key."""
+        stmt = select(Subscription.status, func.count()).group_by(Subscription.status)
+        rows = await self._session.execute(stmt)
+        counts = {status.value: 0 for status in SubscriptionStatus}
+        for status, count in rows.all():
+            counts[status.value] = int(count)
+        return counts
+
     async def list_pending_cancellation_due(self, *, now: datetime) -> list[Subscription]:
         """`subscription_worker`'s period-end cancellation enforcement sweep
         (see the plan's corrected cancel/resume design): rows flagged

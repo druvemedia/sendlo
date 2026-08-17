@@ -159,6 +159,12 @@ class InternalPaymentResponse(BaseModel):
     error_code: str | None
     error_description: str | None
     captured_at: datetime | None
+    # Super Admin Control Plane project, Part J2 — NULL means either "never
+    # refunded" or "refunded before these columns existed"; the admin UI
+    # must consult `status == REFUNDED` to tell those apart, not treat
+    # NULL as "not refunded" on its own.
+    refunded_amount: int | None
+    refunded_at: datetime | None
     created_at: datetime
 
     model_config = {"from_attributes": True}

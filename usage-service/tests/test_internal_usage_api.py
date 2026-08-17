@@ -44,6 +44,55 @@ def test_get_platform_usage_requires_service_credential(client):
     assert response.status_code == 401
 
 
+def test_get_platform_usage_history_requires_service_credential(client):
+    response = client.get("/api/v1/internal/usage/platform/history")
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_get_platform_usage_history_returns_the_recorded_day():
+    """This route commits real rows to the shared dev DB via
+    `database.session_scope()` — repeated test runs against the same fixed
+    day would accumulate under an exact-value assertion, so this asserts by
+    delta (before/after), same convention as payment-service's summary API
+    tests. A fresh `TestClient` is opened separately before/after the async
+    DB work (mixing one `TestClient` instance across an async gap hits an
+    asyncpg/event-loop conflict)."""
+    day = "2020-05-25"
+    at = datetime(2020, 5, 25, 8, 0, 0, tzinfo=timezone.utc)
+    user_id = uuid.uuid4()
+    params = {"period": "custom", "date_from": day, "date_to": day}
+
+    with TestClient(app) as client:
+        before_points = client.get(
+            "/api/v1/internal/usage/platform/history", headers=_admin_headers(), params=params
+        ).json()["data"]
+    used_before = next((p["used"] for p in before_points if p["metric"] == "monthly_comments"), 0)
+
+    async with database.session_scope() as session:
+        period = await UsagePeriodRepository(session).create(
+            UsagePeriod(user_id=user_id, period_start=at, period_end=at, is_current=False)
+        )
+        session.add(
+            UsageLedger(
+                event_id=str(uuid.uuid4()), user_id=user_id, usage_period_id=period.id, metric="monthly_comments",
+                quantity=6, occurred_at=at, source_event_name="public_reply.sent",
+            )
+        )
+    await database.dispose()
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/v1/internal/usage/platform/history", headers=_admin_headers(), params=params
+        )
+
+    assert response.status_code == 200
+    points = response.json()["data"]
+    match = next(p for p in points if p["metric"] == "monthly_comments")
+    assert match["day"] == day
+    assert match["used"] - used_before == 6
+
+
 def test_get_user_usage_returns_the_same_shape_as_the_creator_route(client):
     user_id = uuid.uuid4()
 

@@ -1,7 +1,12 @@
 """`/api/v1/internal/subscriptions` — admin-scoped, read-only, all-users
 subscription listing. Consumed exclusively by admin-service. No mutation
 routes — cancelling/refunding via the Admin Panel is explicitly deferred
-past the MVP (Admin Panel Phase 0 audit, Section Q)."""
+past the MVP (Admin Panel Phase 0 audit, Section Q).
+
+`/subscriptions/summary` (Super Admin Control Plane project, Part J3) is a
+live, current-moment count of subscriptions per status — not a range query;
+"how many are ACTIVE/TRIAL/PAST_DUE/... right now" is inherently a
+point-in-time question, unlike the revenue summary above it."""
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,3 +42,12 @@ async def list_subscriptions(
     )
     data = [InternalSubscriptionResponse.model_validate(item).model_dump(mode="json") for item in items]
     return success_response(data=data, metadata=ResponseMetadata(page=page, page_size=page_size, total=total))
+
+
+@router.get("/subscriptions/summary")
+async def get_subscriptions_summary(
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    counts = await SubscriptionRepository(db).count_by_status()
+    return success_response(data={"by_status": counts, "total": sum(counts.values())})

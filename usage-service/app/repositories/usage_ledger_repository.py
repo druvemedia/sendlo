@@ -3,7 +3,7 @@ business logic (which domain events map to which metric rows) is Phase
 6/7's job, not this scaffold's."""
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime, time, timezone
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -86,3 +86,29 @@ class UsageLedgerRepository:
         )
         rows = await self._session.execute(stmt)
         return {metric: int(total) for metric, total in rows.all()}
+
+    async def sum_by_day_in_range(
+        self, *, date_from: date, date_to: date
+    ) -> list[tuple[date, str, int]]:
+        """Super Admin Control Plane project, Part J3: platform-wide daily
+        usage trend, queried directly against this durable ledger at
+        request time — no new rollup table, matching this service's
+        existing "query-time aggregation, no cron" design (`sum_for_period`/
+        `sum_for_current_periods` above are the same pattern). Every
+        consumed metric across every user is included (not scoped to
+        `is_current` periods) since a historical trend must show what was
+        consumed on a given day regardless of any one user's present
+        billing-period boundary. Returns `(day, metric, total_quantity)`
+        rows; `day` is a UTC calendar date (`date_trunc('day', occurred_at
+        AT TIME ZONE 'UTC')`)."""
+        start = datetime.combine(date_from, time.min, tzinfo=timezone.utc)
+        end = datetime.combine(date_to, time.max, tzinfo=timezone.utc)
+        day = func.date_trunc("day", UsageLedger.occurred_at.op("AT TIME ZONE")("UTC")).label("day")
+        stmt = (
+            select(day, UsageLedger.metric, func.coalesce(func.sum(UsageLedger.quantity), 0))
+            .where(UsageLedger.occurred_at >= start, UsageLedger.occurred_at <= end)
+            .group_by(day, UsageLedger.metric)
+            .order_by(day)
+        )
+        rows = await self._session.execute(stmt)
+        return [(bucket.date(), metric, int(total)) for bucket, metric, total in rows.all()]

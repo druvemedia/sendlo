@@ -60,3 +60,40 @@ async def test_list_subscriptions_includes_user_id_and_supports_status_filter(cl
     match = next(item for item in items if item["id"] == str(subscription.id))
     assert match["user_id"] == str(user_id)
     assert match["status"] == "ACTIVE"
+
+
+def test_subscriptions_summary_requires_service_credential(client):
+    response = client.get("/api/v1/internal/subscriptions/summary")
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_subscriptions_summary_counts_by_status():
+    """Table-wide, no date scope possible — asserts by delta against the
+    shared dev DB, same convention as the repository-level test. A fresh
+    `TestClient` is opened separately before and after the async DB work
+    (rather than reusing one `client` fixture across the async gap, which
+    hits an asyncpg/event-loop conflict — see
+    `test_get_platform_usage_aggregates_across_users` in usage-service for
+    the same established pattern)."""
+    with TestClient(app) as c:
+        before = c.get("/api/v1/internal/subscriptions/summary", headers=_admin_headers()).json()["data"]
+
+    async with database.session_scope() as session:
+        plan = await PlanRepository(session).create(
+            Plan(
+                slug=f"sum-sub-plan-{uuid.uuid4().hex[:8]}", name="Summary Sub Plan", amount=100, currency="INR",
+                billing_interval=BillingInterval.MONTHLY,
+            )
+        )
+        repo = SubscriptionRepository(session)
+        await repo.create(Subscription(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE))
+        await repo.create(Subscription(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.PAST_DUE))
+    await database.dispose()
+
+    with TestClient(app) as c:
+        after = c.get("/api/v1/internal/subscriptions/summary", headers=_admin_headers()).json()["data"]
+    assert after["by_status"]["ACTIVE"] - before["by_status"]["ACTIVE"] == 1
+    assert after["by_status"]["PAST_DUE"] - before["by_status"]["PAST_DUE"] == 1
+    assert set(after["by_status"].keys()) == {"PENDING", "TRIAL", "ACTIVE", "PAST_DUE", "CANCELLED", "EXPIRED"}
+    assert after["total"] == sum(after["by_status"].values())

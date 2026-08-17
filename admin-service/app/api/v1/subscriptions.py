@@ -49,6 +49,18 @@ async def list_subscriptions(
     )
 
 
+@router.get("/summary")
+async def get_subscriptions_summary(
+    admin_id=Depends(require_permission("subscriptions.read")),
+    client: PaymentServiceClient = Depends(get_payment_service_client),
+) -> dict:
+    """Super Admin Control Plane project, Part J — live count of
+    subscriptions per status (ACTIVE/TRIAL/PAST_DUE/CANCELLED/EXPIRED/
+    PENDING), straight passthrough from payment-service."""
+    result = await client.get_subscriptions_summary(admin_user_id=str(admin_id), action_id=str(uuid.uuid4()))
+    return success_response(data=result.get("data"))
+
+
 @router.get("/{subscription_id}/entitlement-overrides")
 async def get_entitlement_override(
     subscription_id: str,

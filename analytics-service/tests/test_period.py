@@ -1,11 +1,14 @@
 """Unit tests for `resolve_period` — every named period plus the custom/
-invalid paths."""
+invalid paths. Proves analytics-service's use of the shared-lib
+implementation (promoted in Super Admin Control Plane project, Part J5)
+behaves identically to the pre-promotion local copy this test suite
+originally covered."""
 
 from datetime import date, timedelta
 
 import pytest
 
-from app.services.period import InvalidPeriodError, resolve_period
+from sendlo_shared.period import InvalidPeriodError, resolve_period
 
 _TODAY = date(2026, 8, 11)  # a Tuesday
 

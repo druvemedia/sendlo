@@ -1,13 +1,14 @@
-"""Resolves the `period`/`date_from`/`date_to` query params shared by every
-analytics endpoint into a concrete inclusive date range, plus the
-equal-length immediately-preceding period for `compare=true`.
+"""Resolves a `period`/`date_from`/`date_to` query-param shape into a
+concrete inclusive `DateRange`, plus the equal-length immediately-preceding
+period for growth-percentage comparisons.
 
-Aggregates only exist for days the aggregation worker has already
-processed — it never aggregates "today" (see
-`app/workers/aggregation_worker.py`'s docstring: today isn't over yet).
-Requesting `period=today` is valid but will read back empty/zero until
-tomorrow's first aggregation pass runs; this is the deliberate real-time-
-vs-aggregated boundary from the approved plan, not a bug.
+Originally analytics-service-only (`app/services/period.py`); promoted here
+once payment-service and usage-service needed the exact same date-range
+resolution for their own admin-facing summary endpoints (Super Admin
+Control Plane project, Part J5) — three-plus independent copies of the same
+~20 lines was the point at which "reuse, don't duplicate" stopped being
+optional. Behavior is unchanged from the original; only the import path
+moved.
 """
 
 from dataclasses import dataclass

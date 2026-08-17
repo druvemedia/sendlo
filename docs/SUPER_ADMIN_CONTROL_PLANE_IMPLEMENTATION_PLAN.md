@@ -723,8 +723,48 @@ tests added, zero regressions), and live-verified against real rows: a terminal,
 was successfully hard-deleted (confirmed gone via SQL); a CANCELLED subscription with a real `Payment` row
 was correctly refused with `409` and left untouched, then test data cleaned up.
 
-Remaining in this phase: **Revenue + expanded Usage rollups** (§8/§9 — not yet started). That's the last
-item before Priority 1 is fully closed.
+**Revenue + expanded Usage rollups (§8/§9) — DONE.** Implemented exactly per Part J's approved design:
+`sendlo_shared.period` (promoted from analytics-service, J5 option (b) — analytics-service's own 4 import
+sites repointed, its `test_period.py` re-verified passing unchanged, its full 66-test suite re-run with
+zero regressions); additive `Payment.refunded_amount`/`refunded_at` columns (migration `a4c8e1f9d372`,
+J2) populated by `record_refunded`; new LIVE-tier `GET /internal/payments/summary` and
+`GET /internal/subscriptions/summary` in payment-service; new LIVE-tier `GET /internal/usage/platform/
+history` in usage-service (ledger-sourced, no new rollup table); thin admin-service proxies
+(`GET /admin/payments/summary`, `GET /admin/subscriptions/summary`, `GET /admin/usage/platform/history`)
+reusing the existing `payments.read`/`subscriptions.read`/`usage.read` permissions — zero new RBAC
+migrations. `docs/SUPER_ADMIN_ANALYTICS.md` now documents every metric's source/calculation/freshness/
+currency/timezone/completeness semantics, both the new LIVE-tier ones and the pre-existing AGGREGATED-tier
+ones. Verified against the real dev stack: all four affected images (payment-service, usage-service,
+analytics-service, admin-service) rebuilt and redeployed (including force-recreating the
+payment/analytics/usage worker siblings sharing those images); the new migration applied; full suites
+re-run (payment-service 303 passed, usage-service 41 passed, analytics-service 66 passed, admin-service
+148 passed, shared-lib's new `test_period.py` 13 passed — all up from baseline by exactly the new tests
+added, zero regressions in anything this phase touched). Live-verified against real inserted/updated rows
+via direct SQL + curl with the dev `ADMIN_SERVICE_CREDENTIAL`: (1) a known Gross Revenue figure
+(₹5,000.00 captured + a ₹3,000.00 attempted-and-failed payment) reconciled exactly against a direct
+`SUM(amount) ... GROUP BY status` query; (2) a payment captured in one period and refunded in a later
+period left the first period's Gross Revenue figure byte-for-byte unchanged after the refund landed,
+proving no retroactive rewrite of closed-period history; (3) a pre-migration-shaped REFUNDED row
+(`refunded_amount`/`refunded_at` both NULL) correctly contributed `0` to Refund Amount for every period
+(never a false zero-but-tracked value) while still correctly counting toward Gross Revenue for its capture
+period; (4) subscription status distribution and usage history endpoints both verified against real
+inserted rows and cleaned up afterward.
+
+**Pre-existing failures found during this phase's full-suite runs, NOT caused by this work** (confirmed via
+`git status --porcelain` showing these files untouched): the previously-documented `localhost`-hardcoded
+RabbitMQ/Redis test files in payment-service (`test_checkout_service.py`, `test_payment_outbox_worker.py`,
+`test_subscription_worker.py`, `test_webhook_service.py`, plus `test_e2e_checkout_to_activation.py`/
+`test_e2e_manual_checkout_to_activation.py`, newly observed as sharing the same root cause — 34 failures
+total, unchanged count before/after this phase's changes); and, newly observed in shared-lib's own suite
+(not run in earlier phases of this project), the same `localhost`-hardcoded pattern in
+`test_usage_gate.py`, `test_capabilities.py`, `test_entitlement.py`, and `test_event_bus_idempotency.py`,
+plus the already-known-stale `test_payment_events_registry.py` (collection error, pydantic schema drift)
+and `test_resolve_usage_period.py::test_inactive_subscription_falls_back_to_free_tier_limits`. None of
+these are fixed here, per instruction — recorded for whoever picks up test-infrastructure cleanup next.
+
+This closes **Priority 1 — Finish the core control plane** in full: Free Plan, User hard delete,
+Subscription hard delete, Automation + Instagram admin integration, and Revenue + Usage rollups are all
+implemented, tested, and live-verified.
 
 **Priority 2 — Notification Platform** (own phase, after P1): the largest genuinely new subsystem in this
 project (D6). Sequenced second, not last, because every other phase's "send an email/push about X" need
@@ -1041,6 +1081,161 @@ command execution, unrestricted workflow mutation from the admin panel, Instagra
 (non-Free) plan-edit subscriber propagation (L7), platform-wide link-click tracking, `Plan` optimistic
 locking, and a complex alert-rule builder beyond spec §26's fixed set. Consistent with Part E/G/H —
 recorded again here as the final scope boundary before implementation begins.
+
+---
+
+## PART J — REVENUE + USAGE ROLLUPS: GATE 4 AUDIT & METRIC DESIGN
+
+**Status: APPROVED 2026-08-18, IMPLEMENTED AND LIVE-VERIFIED.** J1–J4 below record the audit and design as
+originally proposed and approved; J5 was resolved as option (b) per explicit approval. See Part G1's
+status tracker above for the implementation/verification record (rebuild, migration, full test suites,
+live SQL+curl reconciliation).
+
+### J1. Audit findings — what already exists (do not rebuild)
+
+A full-codebase audit of payment-service, usage-service, analytics-service, and admin-service found that
+a Revenue dashboard and a Usage dashboard **already exist and are backed by real data**, not
+scaffolding/mocks:
+
+- **`GET /admin/dashboard/revenue`** (admin-service, `dashboard.read`) → proxies analytics-service's
+  `GET /platform-analytics/revenue`. Backed by `analytics.daily_platform_metrics`, populated hourly by
+  `aggregation_worker.py` (3-day trailing lookback, never aggregates "today") from `analytics.raw_events`,
+  which is itself fed by payment/subscription domain events off `sendlo.events`. Already computes: `mrr`,
+  `arr`, `arpu`, `paid_subscribers`, `new_mrr`, `churned_mrr`, `net_new_mrr`, `payment_success_rate_pct`.
+  This is the **AGGREGATED tier** (per Part G2's three-tier freshness model) and is left entirely unchanged
+  by this design — it is the correct home for trend/growth data.
+- **`GET /admin/usage/platform`** and **`GET /admin/usage/{user_id}`** (admin-service, `usage.read`) →
+  proxy usage-service's `internal/usage/platform` / `internal/usage/{user_id}`. Backed by `SUM(quantity)`
+  queried live against `usage.usage_ledger` (a durable, append-only, event-sourced ledger — not an
+  approximation), scoped to each user's **current billing period only**. Covers `monthly_dm`,
+  `monthly_comments`, `monthly_messages`, `automation_runs`. Left unchanged; extended (J3) rather than
+  replaced.
+- Neither payment-service nor usage-service currently exposes a **date-range aggregate/SUM query surface**
+  — `PaymentRepository`/`SubscriptionRepository`/`UsageLedgerRepository` only support single-row lookup,
+  pagination, or "current period" queries. This is the actual gap this phase closes — not a missing
+  dashboard, but missing exact-figure and historical query methods underneath one.
+
+**Full audit detail** (models, enums, exact fields, event registry) is preserved in this session's audit
+agent report and is not reproduced verbatim here; the load-bearing facts are captured in J2 below wherever
+they justify a design decision.
+
+### J2. Critical finding that shapes the design: refunds overwrite `Payment.status` in place
+
+`SubscriptionService`/`PaymentService.record_refunded` (payment-service) flips `Payment.status` from
+`CAPTURED` straight to `REFUNDED` **on the same row** — there is no separate `Refund` model, and no
+`refunded_amount`/`refunded_at` column exists today. Two consequences:
+
+1. A payment captured in month X and refunded in month Y would, if gross revenue were computed as
+   `SUM(amount) WHERE status = CAPTURED`, silently vanish from month X's already-closed books the moment
+   the refund lands — a retroactive rewrite of historical revenue, which is the opposite of what "gross
+   revenue must reconcile against payment-service financial records" requires.
+2. The refunded amount and refund timestamp are only ever visible transiently in the webhook payload / the
+   `PaymentRefundedEvent` — never persisted in payment-service's own table. This makes "distinguish
+   refunds" impossible to answer accurately from the `payments` table as it stands today.
+
+**Proposed fix (additive, non-breaking)**: add two nullable columns to `Payment` —
+`refunded_amount: int | None` (paise) and `refunded_at: DateTime(timezone=True) | None` — populated by
+`record_refunded` alongside the existing `status = REFUNDED` write. This is the only schema change
+proposed in this phase; both columns are nullable and additive, no backfill required (historical refunds
+predating this migration simply have `refunded_amount IS NULL`, which the summary query below treats as
+"unknown," not zero — see J3).
+
+### J3. New metrics — exact source, calculation, freshness, currency, timezone
+
+All new metrics in this phase are **LIVE tier** (direct SQL against the owning service's own database at
+request time) — deliberately, because "reconcile against payment-service financial records" and "usage
+ledger rather than approximations" both call for point-in-time accuracy over pre-aggregation, and query
+volume here is bounded to admin-dashboard load, not public traffic. This is consistent with, not a
+departure from, Part G2's three-tier model: LIVE and AGGREGATED are meant to coexist and answer different
+questions (exact reconciliation figures vs. trend charts), not be merged into one blended number.
+
+All `date_from`/`date_to` range parameters are interpreted as **UTC day boundaries**, matching the existing
+convention already established by analytics-service's `resolve_period()`. All monetary values remain in
+**paise (integer, `Payment.amount`'s existing unit)** with an explicit `currency: "INR"` field echoed on
+every response — the codebase is single-currency INR throughout with no FX handling anywhere, and this
+phase does not introduce currency conversion; it makes the existing implicit assumption explicit at every
+new response boundary instead of silently inheriting it.
+
+**1. Gross Revenue** (payment-service, new)
+- Source: `payment.payments`.
+- Calculation: `SUM(amount) WHERE captured_at BETWEEN :date_from AND :date_to AND status IN (CAPTURED, REFUNDED)`.
+  `REFUNDED` is included deliberately per J2 — the money genuinely arrived in this period; a later refund
+  is reported separately (below), not by erasing the original capture from history.
+- Freshness: LIVE. Definition: total money actually captured (Razorpay `payment.captured`/
+  `subscription.charged`) in the window, before any refunds.
+
+**2. Refund Amount** (payment-service, new — depends on J2's new columns)
+- Source: `payment.payments.refunded_amount`/`refunded_at`.
+- Calculation: `SUM(refunded_amount) WHERE refunded_at BETWEEN :date_from AND :date_to`. Rows with
+  `refunded_amount IS NULL` (refunds recorded before this migration shipped) are excluded and the response
+  carries a `refund_data_complete_since` timestamp (the migration's deploy time) so the dashboard can show
+  "refunds tracked from this date" rather than implying a false zero for the period before it.
+- Freshness: LIVE.
+
+**3. Failed Payment Amount / Count** (payment-service, new)
+- Source: `payment.payments`, `status = FAILED`.
+- Calculation: `SUM(amount), COUNT(*) WHERE status = FAILED AND created_at BETWEEN :date_from AND :date_to`.
+- Definition: attempted, not lost, revenue — no money ever moved. Field name in the response is
+  `failed_attempted_amount`, deliberately not `failed_revenue`, so it can't be misread as a loss.
+- Freshness: LIVE.
+
+**4. Net Revenue** (derived, not stored)
+- Calculation: `gross_revenue - refund_amount` for the same window, computed in the response payload only.
+
+**5. Subscription status distribution** (payment-service, new)
+- Source: `payment.subscriptions.status`.
+- Calculation: `SELECT status, COUNT(*) FROM subscriptions GROUP BY status` — a live snapshot, not a
+  range query (there is no `date_from`/`date_to`; "how many are in each state right now" is inherently a
+  point-in-time question). Reports all six enum values explicitly: `PENDING`, `TRIAL`, `ACTIVE`,
+  `PAST_DUE`, `CANCELLED`, `EXPIRED` — satisfying "must distinguish active, trial, cancelled, expired, and
+  past-due" (plus `PENDING`, the not-yet-authenticated state, included for completeness rather than
+  silently dropped).
+- Freshness: LIVE. Historical trend of these transitions already exists (analytics-service's daily
+  `new_subscriptions`/`cancelled_subscriptions`/`expired_subscriptions` counts) and is untouched.
+
+**6. Usage history (ledger-sourced trend)** (usage-service, new)
+- Source: `usage.usage_ledger` (already durable, already indexed on `occurred_at`).
+- Calculation: `SELECT date_trunc('day', occurred_at) AS day, metric, SUM(quantity) FROM usage_ledger
+  WHERE occurred_at BETWEEN :date_from AND :date_to GROUP BY day, metric`, for the same four metrics
+  already exposed today (`monthly_dm`, `monthly_comments`, `monthly_messages`, `automation_runs`).
+- Freshness: LIVE/on-demand — queried directly against the ledger at request time, no new rollup table.
+  This is a deliberate choice to avoid introducing aggregation infrastructure that duplicates
+  usage-service's existing "query-time aggregation, no cron" design (J1) — if admin-dashboard load ever
+  makes this expensive, a precomputed daily-summary table is the documented future escalation, not
+  something to build preemptively now.
+- MRR/ARR/ARPU/new-MRR/churned-MRR/net-new-MRR/payment-success-rate/DAU/WAU/MAU/messages-sent/
+  automation-executions/channel-breakdown: **unchanged**, already live via analytics-service.
+
+### J4. New surface area (proposed, not yet built)
+
+- **payment-service**: two new nullable columns on `Payment` (J2); `PaymentRepository` gains
+  `sum_captured_in_range`, `sum_refunded_in_range`, `sum_failed_in_range`; `SubscriptionRepository` gains
+  `count_by_status`; new route `GET /internal/payments/summary?date_from&date_to` (gross/refund/failed/net);
+  new route `GET /internal/subscriptions/summary` (status distribution). `record_refunded` updated to
+  populate the two new columns.
+- **usage-service**: `UsageLedgerRepository` gains a range-grouped sum method; new route
+  `GET /internal/usage/platform/history?date_from&date_to`.
+- **admin-service**: `PaymentServiceClient` gains `get_payments_summary`, `get_subscriptions_summary`;
+  `UsageServiceClient` gains `get_usage_history`; new routes `GET /admin/payments/summary`
+  (`payments.read`), `GET /admin/subscriptions/summary` (`subscriptions.read`),
+  `GET /admin/usage/platform/history` (`usage.read`) — all reuse existing permissions, no new RBAC
+  migration needed for this phase.
+- No new tables, no new worker, no new consumer, no new permission codes.
+
+### J5. Period-resolution reuse — RESOLVED: option (b), approved 2026-08-18
+
+`analytics-service/app/services/period.py`'s `resolve_period()` (accepts `period=today/yesterday/
+last_7_days/.../custom` or explicit `date_from`/`date_to`, plus `previous()` for growth-pct comparison) was
+the existing, working period-resolution convention, needed unchanged by the two new range-query endpoints
+in J4. Two options were presented — (a) duplicate the ~20-line logic into payment-service and usage-service
+independently, or (b) promote it into `shared-lib` and re-point analytics-service's import at it. **(b) was
+approved and implemented**: the module now lives at `shared-lib/sendlo_shared/period.py`; all four import
+sites in analytics-service (`app/api/v1/analytics.py`, `app/api/v1/platform_analytics.py`,
+`app/services/creator_analytics_service.py`, `app/services/platform_analytics_service.py`) were repointed;
+`app/services/period.py` was deleted; `tests/test_period.py` (analytics-service) now imports from
+`sendlo_shared.period` and still passes unchanged, and the full analytics-service suite (66 tests) was
+re-run with zero regressions, proving the move changed nothing behaviorally. `shared-lib/tests/
+test_period.py` is the new canonical coverage for the shared implementation (13 tests, also passing).
 
 ---
 

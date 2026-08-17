@@ -266,6 +266,35 @@ async def test_list_auto_plan_change_due(db_session):
     assert manual_due.id not in due_ids  # MANUAL applies its pending change at renewal-capture time, not this sweep
 
 
+async def test_count_by_status_includes_every_enum_value_and_reflects_created_rows(db_session):
+    """Super Admin Control Plane project, Part J3. Table-wide, no date
+    scope possible — asserts by delta (before/after), same convention as
+    `test_list_manual_pending_abandoned`'s handling of the shared dev DB,
+    rather than exact platform-wide totals which other test runs could
+    also be contributing to."""
+    plan = await _make_plan(db_session)
+    repo = SubscriptionRepository(db_session)
+
+    before = await repo.count_by_status()
+    # Every enum value must be present even before any row of that status
+    # exists in this test run.
+    assert set(before.keys()) == {s.value for s in SubscriptionStatus}
+
+    await repo.create(_sub(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE))
+    await repo.create(_sub(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE))
+    await repo.create(_sub(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.TRIAL))
+    await repo.create(_sub(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.PAST_DUE))
+    await repo.create(_sub(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.CANCELLED))
+    await repo.create(_sub(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.EXPIRED))
+
+    after = await repo.count_by_status()
+    assert after["ACTIVE"] - before["ACTIVE"] == 2
+    assert after["TRIAL"] - before["TRIAL"] == 1
+    assert after["PAST_DUE"] - before["PAST_DUE"] == 1
+    assert after["CANCELLED"] - before["CANCELLED"] == 1
+    assert after["EXPIRED"] - before["EXPIRED"] == 1
+
+
 async def test_list_pending_cancellation_due(db_session):
     plan = await _make_plan(db_session)
     repo = SubscriptionRepository(db_session)

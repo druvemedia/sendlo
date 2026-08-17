@@ -191,3 +191,25 @@ async def test_set_entitlement_override_rejects_unknown_metric_key(client):
         json={"limits_override": {"abc123": 1}, "features_override": {}, "note": None},
     )
     assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_subscriptions_summary_requires_subscriptions_read_permission(client):
+    """Super Admin Control Plane project, Part J."""
+    _, token = await create_real_admin(roles=["ANALYST"])  # no subscriptions.read
+
+    response = client.get("/api/v1/admin/subscriptions/summary", headers=auth_header(token))
+
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_subscriptions_summary_proxies_the_real_payment_service_response(client):
+    _, token = await create_real_admin(roles=["SUPPORT"])  # has subscriptions.read
+
+    response = client.get("/api/v1/admin/subscriptions/summary", headers=auth_header(token))
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert set(data["by_status"].keys()) == {"PENDING", "TRIAL", "ACTIVE", "PAST_DUE", "CANCELLED", "EXPIRED"}
+    assert data["total"] == sum(data["by_status"].values())

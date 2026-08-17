@@ -25,3 +25,29 @@ class UsageServiceClient:
         return await self._client.request(
             "GET", "/api/v1/internal/usage/platform", admin_user_id=admin_user_id, action_id=action_id
         )
+
+    async def get_platform_usage_history(
+        self,
+        *,
+        admin_user_id: str,
+        action_id: str,
+        period: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+    ) -> dict[str, Any]:
+        """Super Admin Control Plane project, Part J — ledger-sourced daily
+        trend, proxied straight through with no recomputation here."""
+        params: dict[str, Any] = {}
+        if period:
+            params["period"] = period
+        if date_from:
+            params["date_from"] = date_from
+        if date_to:
+            params["date_to"] = date_to
+        return await self._client.request(
+            "GET",
+            "/api/v1/internal/usage/platform/history",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            params=params,
+        )

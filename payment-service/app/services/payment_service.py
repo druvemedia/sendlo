@@ -181,6 +181,8 @@ class PaymentService:
         refund_amount = refund_entity.get("amount", payment.amount)
         is_partial = refund_amount < payment.amount
         payment.status = PaymentStatus.REFUNDED
+        payment.refunded_amount = refund_amount
+        payment.refunded_at = datetime.now(timezone.utc)
         await self._audit.record(
             entity_type="payment",
             entity_id=payment.id,

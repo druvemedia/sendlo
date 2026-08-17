@@ -6,7 +6,7 @@ being read, and the platform route aggregates `used` across every user
 instead of reading one user's limit at all.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 
 from pydantic import BaseModel
 
@@ -46,3 +46,19 @@ class PlatformMetricSummary(BaseModel):
 
 class PlatformUsageResponse(BaseModel):
     metrics: list[PlatformMetricSummary]
+
+
+class PlatformMetricHistoryPoint(BaseModel):
+    """Super Admin Control Plane project, Part J3: one metric's total
+    consumption on one UTC calendar day, across every user — sourced
+    directly from `usage.usage_ledger` at request time (LIVE tier), not a
+    precomputed rollup. A day with zero consumption for a metric that has
+    activity on other days is simply absent, not a zero-valued row —
+    callers building a trend chart should treat a missing (day, metric)
+    pair as zero."""
+
+    day: date
+    metric: str
+    label: str
+    unit: str
+    used: int

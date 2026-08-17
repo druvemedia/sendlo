@@ -253,3 +253,38 @@ class PaymentServiceClient:
         return await self._client.request(
             "GET", "/api/v1/internal/payments", admin_user_id=admin_user_id, action_id=action_id, params=params
         )
+
+    # ------------------------------------------------------------------
+    # Revenue/subscription-status summaries (Super Admin Control Plane
+    # project, Part J) — LIVE tier, proxied straight through with no
+    # recomputation here; payment-service's own `payments`/`subscriptions`
+    # tables are the reconciliation source of truth, not admin-service.
+    # ------------------------------------------------------------------
+    async def get_payments_summary(
+        self,
+        *,
+        admin_user_id: str,
+        action_id: str,
+        period: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if period:
+            params["period"] = period
+        if date_from:
+            params["date_from"] = date_from
+        if date_to:
+            params["date_to"] = date_to
+        return await self._client.request(
+            "GET",
+            "/api/v1/internal/payments/summary",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            params=params,
+        )
+
+    async def get_subscriptions_summary(self, *, admin_user_id: str, action_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", "/api/v1/internal/subscriptions/summary", admin_user_id=admin_user_id, action_id=action_id
+        )

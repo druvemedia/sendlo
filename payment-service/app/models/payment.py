@@ -59,6 +59,16 @@ class Payment(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # "widget closed" and "webhook processed".
     client_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # Super Admin Control Plane project, Part J2 — additive, nullable.
+    # `status` flips CAPTURED -> REFUNDED in place on refund (no separate
+    # `Refund` row exists), which loses both the refunded amount and the
+    # fact of *when* the refund happened unless captured here. NULL means
+    # "this payment was refunded before these columns existed" (or was
+    # never refunded) — revenue-summary queries treat NULL as unknown, not
+    # zero. See `PaymentService.record_refunded`.
+    refunded_amount: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    refunded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     __table_args__ = (
         UniqueConstraint("provider_payment_id", name="uq_payments_provider_payment_id"),
         Index("ix_payments_provider_order_id", "provider_order_id"),

@@ -57,3 +57,27 @@ async def test_get_platform_usage_proxies_the_real_usage_service_response(client
     assert response.status_code == 200
     metrics = {m["metric"] for m in response.json()["data"]}
     assert metrics == {"monthly_messages", "monthly_dm", "monthly_comments", "automation_runs"}
+
+
+@pytest.mark.asyncio
+async def test_get_platform_usage_history_requires_usage_read_permission(client):
+    """Super Admin Control Plane project, Part J."""
+    _, token = await create_real_admin(roles=["ANALYST"])  # no usage.read
+
+    response = client.get("/api/v1/admin/usage/platform/history", headers=auth_header(token))
+
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_get_platform_usage_history_proxies_the_real_usage_service_response(client):
+    _, token = await create_real_admin(roles=["OPERATIONS"])  # has usage.read
+
+    response = client.get(
+        "/api/v1/admin/usage/platform/history",
+        headers=auth_header(token),
+        params={"period": "last_7_days"},
+    )
+
+    assert response.status_code == 200
+    assert isinstance(response.json()["data"], list)

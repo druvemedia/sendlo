@@ -2,12 +2,22 @@
 webhook payload is `PaymentService`'s job."""
 
 import uuid
+from datetime import date, datetime, time, timezone
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import PaymentStatus
 from app.models.payment import Payment
+
+
+def _day_bounds_utc(date_from: date, date_to: date) -> tuple[datetime, datetime]:
+    """Inclusive UTC-day range `[date_from 00:00:00, date_to 23:59:59.999999]`
+    — matches the UTC-day-boundary convention `sendlo_shared.period` already
+    established for analytics-service."""
+    start = datetime.combine(date_from, time.min, tzinfo=timezone.utc)
+    end = datetime.combine(date_to, time.max, tzinfo=timezone.utc)
+    return start, end
 
 
 class PaymentRepository:
@@ -74,3 +84,60 @@ class PaymentRepository:
         stmt = select(Payment).where(*filters).order_by(Payment.created_at.desc()).offset(offset).limit(limit)
         items = list(await self._session.scalars(stmt))
         return items, total
+
+    # ------------------------------------------------------------------
+    # Revenue summary (Super Admin Control Plane project, Part J3) — LIVE
+    # tier: direct SQL against this service's own table at request time,
+    # deliberately not pre-aggregated (see the plan doc for why LIVE and
+    # AGGREGATED coexist rather than merge). Every method here is a plain
+    # `SUM`/`COUNT`, used only by `app/api/v1/internal_payment.py`'s
+    # `/payments/summary` route.
+    # ------------------------------------------------------------------
+    async def sum_captured_in_range(self, *, date_from: date, date_to: date) -> tuple[int, int]:
+        """Gross revenue: money actually captured in the window, keyed by
+        `captured_at` (when it happened), regardless of whether it was
+        later refunded — `REFUNDED` is included on purpose (J2/J3): a
+        refund in a later period must not retroactively erase this
+        period's already-closed gross figure. Returns `(sum_amount, count)`.
+        """
+        start, end = _day_bounds_utc(date_from, date_to)
+        stmt = select(func.coalesce(func.sum(Payment.amount), 0), func.count()).where(
+            Payment.status.in_((PaymentStatus.CAPTURED, PaymentStatus.REFUNDED)),
+            Payment.captured_at >= start,
+            Payment.captured_at <= end,
+        )
+        row = (await self._session.execute(stmt)).one()
+        return int(row[0] or 0), int(row[1] or 0)
+
+    async def sum_refunded_in_range(self, *, date_from: date, date_to: date) -> tuple[int, int]:
+        """Refund amount actually issued in the window, keyed by
+        `refunded_at`. Rows with `refunded_amount IS NULL` (refunded before
+        the J2 migration added these columns) are excluded by the `SUM`
+        automatically — callers must consult `refund_data_complete_since`
+        (see the route) to know whether a period predates complete refund
+        tracking, since this method alone can't distinguish "zero refunds"
+        from "refunds happened but weren't recorded." Returns
+        `(sum_refunded_amount, count)`."""
+        start, end = _day_bounds_utc(date_from, date_to)
+        stmt = select(func.coalesce(func.sum(Payment.refunded_amount), 0), func.count()).where(
+            Payment.refunded_at.is_not(None),
+            Payment.refunded_at >= start,
+            Payment.refunded_at <= end,
+        )
+        row = (await self._session.execute(stmt)).one()
+        return int(row[0] or 0), int(row[1] or 0)
+
+    async def sum_failed_in_range(self, *, date_from: date, date_to: date) -> tuple[int, int]:
+        """Attempted (never captured) amount for FAILED payments in the
+        window, keyed by `created_at` (a FAILED row never has
+        `captured_at` set). No money moved — this is exposed as
+        `failed_attempted_amount`, never as lost revenue. Returns
+        `(sum_amount, count)`."""
+        start, end = _day_bounds_utc(date_from, date_to)
+        stmt = select(func.coalesce(func.sum(Payment.amount), 0), func.count()).where(
+            Payment.status == PaymentStatus.FAILED,
+            Payment.created_at >= start,
+            Payment.created_at <= end,
+        )
+        row = (await self._session.execute(stmt)).one()
+        return int(row[0] or 0), int(row[1] or 0)

@@ -17,7 +17,7 @@ from datetime import timedelta
 from app.models.daily_workspace_metric import DailyWorkspaceMetric
 from app.repositories.daily_metrics_repository import DailyMetricsRepository
 from app.services.growth import growth_pct
-from app.services.period import DateRange
+from sendlo_shared.period import DateRange
 
 _COUNT_METRICS = ["messages_sent", "automation_executions", "workflow_completions", "workflow_failures"]
 _GAUGE_METRICS = ["followers_count", "media_count"]

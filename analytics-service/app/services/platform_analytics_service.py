@@ -11,7 +11,7 @@ from datetime import timedelta
 from app.models.daily_platform_metric import DailyPlatformMetric
 from app.repositories.daily_metrics_repository import DailyMetricsRepository
 from app.services.growth import growth_pct
-from app.services.period import DateRange
+from sendlo_shared.period import DateRange
 
 _SUM_METRICS = [
     "new_users", "messages_sent", "automation_executions", "workflow_completions", "workflow_failures",

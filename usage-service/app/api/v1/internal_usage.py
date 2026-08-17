@@ -9,18 +9,37 @@ same per-metric shape a creator's own `GET /usage` returns, just for a
 user_id an admin supplies instead of one resolved from a JWT. `/usage/platform`
 is the one query this service has that no creator-facing route exposes -
 aggregate consumption across every user, not any one user's limit.
+
+`/usage/platform/history` (Super Admin Control Plane project, Part J3/J4)
+extends this with a date-range daily trend, sourced directly from the
+durable `usage_ledger` at request time — see
+`UsageQueryService.get_platform_history`.
 """
 
 import uuid
+from datetime import date as date_type
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import get_admin_service_caller, get_usage_query_service
 from app.services.usage_query_service import UsageQueryService
+from sendlo_shared.exceptions import ValidationException
+from sendlo_shared.period import DateRange, InvalidPeriodError, resolve_period
 from sendlo_shared.responses import success_response
 from sendlo_shared.security import AdminServiceCaller
 
 router = APIRouter()
+
+
+async def get_date_range(
+    period: str = Query("last_30_days"),
+    date_from: date_type | None = Query(None),
+    date_to: date_type | None = Query(None),
+) -> DateRange:
+    try:
+        return resolve_period(period=period, date_from=date_from, date_to=date_to)
+    except InvalidPeriodError as exc:
+        raise ValidationException(str(exc)) from exc
 
 
 @router.get("/usage/platform")
@@ -30,6 +49,16 @@ async def get_platform_usage(
 ) -> dict:
     metrics = await service.get_platform_summary()
     return success_response(data=[m.model_dump(mode="json") for m in metrics])
+
+
+@router.get("/usage/platform/history")
+async def get_platform_usage_history(
+    date_range: DateRange = Depends(get_date_range),
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: UsageQueryService = Depends(get_usage_query_service),
+) -> dict:
+    points = await service.get_platform_history(date_from=date_range.date_from, date_to=date_range.date_to)
+    return success_response(data=[p.model_dump(mode="json") for p in points])
 
 
 @router.get("/usage/{user_id}")

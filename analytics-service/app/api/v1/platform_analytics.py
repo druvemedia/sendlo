@@ -23,7 +23,7 @@ from app.api.deps import get_metrics_repo
 from app.repositories.daily_metrics_repository import DailyMetricsRepository
 from app.services import platform_analytics_service
 from app.services.metric_definitions import METRIC_DEFINITIONS
-from app.services.period import DateRange
+from sendlo_shared.period import DateRange
 from sendlo_shared.responses import success_response
 
 from app.api.v1.analytics import get_date_range

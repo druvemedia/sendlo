@@ -4,7 +4,7 @@ both sit on top of.
 """
 
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pytest
 import pytest_asyncio
@@ -155,3 +155,42 @@ async def test_platform_summary_only_counts_current_periods(db_session, redis_cl
 
     dm = next(m for m in platform if m.metric == "monthly_dm")
     assert dm.used == used_before + 3  # the stale (superseded) period's 100 is excluded
+
+
+async def test_platform_history_returns_registry_labeled_points(db_session, redis_client):
+    """Super Admin Control Plane project, Part J3. Uses a fixed past date
+    (see `test_usage_ledger_repository.py`'s convention) so this doesn't
+    need delta arithmetic against the shared dev DB."""
+    service = _service(db_session, redis_client)
+    day = date(2020, 5, 20)
+    at = datetime(2020, 5, 20, 10, 0, 0, tzinfo=timezone.utc)
+    user_id = uuid.uuid4()
+    period = await UsagePeriodRepository(db_session).create(
+        UsagePeriod(user_id=user_id, period_start=at, period_end=at, is_current=False)
+    )
+    db_session.add(
+        UsageLedger(
+            event_id=str(uuid.uuid4()), user_id=user_id, usage_period_id=period.id, metric="monthly_dm",
+            quantity=4, occurred_at=at, source_event_name="dm.sent",
+        )
+    )
+    await db_session.flush()
+
+    points = await service.get_platform_history(date_from=day, date_to=day)
+
+    assert len(points) == 1
+    point = points[0]
+    assert point.day == day
+    assert point.metric == "monthly_dm"
+    assert point.used == 4
+    assert point.label  # labeled from METRIC_REGISTRY, not a bare key
+    assert point.unit
+
+
+async def test_platform_history_is_empty_outside_the_window(db_session, redis_client):
+    service = _service(db_session, redis_client)
+    empty_day = date(1999, 1, 1)
+
+    points = await service.get_platform_history(date_from=empty_day, date_to=empty_day)
+
+    assert points == []

@@ -14,7 +14,7 @@ from app.api.deps import get_current_user_id, get_metrics_repo
 from app.repositories.daily_metrics_repository import DailyMetricsRepository
 from app.services import creator_analytics_service
 from app.services.metric_definitions import METRIC_DEFINITIONS
-from app.services.period import DateRange, InvalidPeriodError, resolve_period
+from sendlo_shared.period import DateRange, InvalidPeriodError, resolve_period
 from sendlo_shared.exceptions import ValidationException
 from sendlo_shared.responses import success_response
 

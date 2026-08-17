@@ -146,6 +146,11 @@ async def test_record_refunded_full_amount_matches_by_provider_payment_id(db_ses
     assert event is not None
     assert event.is_partial is False
     assert payment.status == PaymentStatus.REFUNDED
+    # Super Admin Control Plane project, Part J2 — the refund's amount and
+    # timestamp must now be persisted on the row itself, not only visible
+    # transiently via the event.
+    assert payment.refunded_amount == 100
+    assert payment.refunded_at is not None
 
 
 async def test_record_refunded_partial_amount_flags_is_partial(db_session):
@@ -165,6 +170,10 @@ async def test_record_refunded_partial_amount_flags_is_partial(db_session):
     # Full Payment.status still flips to REFUNDED — this service does not
     # model "partially refunded" as a distinct status, only as an event flag.
     assert payment.status == PaymentStatus.REFUNDED
+    # The persisted amount is the actual partial refund amount (400), not
+    # the original payment's full amount (1000).
+    assert payment.refunded_amount == 400
+    assert payment.refunded_at is not None
 
 
 async def test_record_refunded_with_no_matching_payment_is_safe_no_op(db_session):

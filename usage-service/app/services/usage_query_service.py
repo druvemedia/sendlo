@@ -18,11 +18,12 @@ side effects).
 """
 
 import uuid
+from datetime import date
 
 from app.core.free_tier import FREE_TIER_LIMITS
 from app.repositories.usage_ledger_repository import UsageLedgerRepository
 from app.repositories.usage_period_repository import UsagePeriodRepository
-from app.schemas.usage import PlatformMetricSummary, UsageMetricSummary
+from app.schemas.usage import PlatformMetricHistoryPoint, PlatformMetricSummary, UsageMetricSummary
 from sendlo_shared.entitlement import get_effective_limits
 from sendlo_shared.exceptions import NotFoundException
 from sendlo_shared.redis import RedisClient
@@ -72,6 +73,26 @@ class UsageQueryService:
                 )
             )
         return summaries
+
+    async def get_platform_history(
+        self, *, date_from: date, date_to: date
+    ) -> list[PlatformMetricHistoryPoint]:
+        """Super Admin Control Plane project, Part J3: daily platform-wide
+        usage trend for the window, sourced directly from the ledger (see
+        `UsageLedgerRepository.sum_by_day_in_range`'s docstring for why this
+        is a live query rather than a new rollup table)."""
+        rows = await self._ledger.sum_by_day_in_range(date_from=date_from, date_to=date_to)
+        points = []
+        for day, metric_key, used in rows:
+            definition = get_metric(metric_key)
+            if definition is None or definition.type != "usage":
+                continue
+            points.append(
+                PlatformMetricHistoryPoint(
+                    day=day, metric=definition.key, label=definition.label, unit=definition.unit, used=used
+                )
+            )
+        return points
 
     async def get_metric(self, user_id: uuid.UUID, metric: str) -> UsageMetricSummary:
         definition = get_metric(metric)
