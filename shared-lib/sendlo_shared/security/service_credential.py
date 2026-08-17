@@ -77,3 +77,36 @@ def build_admin_service_auth_dependency(*, expected_credential: str):
         return AdminServiceCaller(admin_user_id=x_admin_user_id, action_id=x_admin_action_id)
 
     return verify_admin_service_caller
+
+
+def build_service_auth_dependency(*, expected_credential: str):
+    """Return a FastAPI dependency gating plain internal peer-service
+    data-lookup routes — e.g. notification-service resolving a user's
+    contact info to dispatch an event-triggered email, with no human admin
+    involved anywhere in that call. Deliberately distinct from
+    `build_admin_service_auth_dependency` above: that dependency
+    additionally hardcodes the caller identity to `"admin-service"` and
+    requires an acting-admin header, both of which are meaningless (and
+    would have to be faked) for an unattended service-to-service lookup
+    that isn't an admin action at all. Same shared-credential-as-bearer-
+    token authentication, no admin-specific requirements — the target
+    service still decides route-by-route which peers are allowed to call
+    it, this dependency only authenticates that the caller holds the
+    platform's shared internal-service credential.
+
+    `expected_credential` is the target service's own
+    `ADMIN_SERVICE_CREDENTIAL` setting, reused as-is rather than
+    introducing a second shared secret — every service already has it
+    configured, and it already functions as this platform's one
+    "internal caller, not the public internet" credential.
+    """
+
+    async def verify_service_caller(authorization: str | None = Header(default=None)) -> None:
+        if authorization is None or not authorization.startswith("Bearer "):
+            raise UnauthorizedException("Missing service credential")
+
+        presented = authorization.removeprefix("Bearer ").strip()
+        if not presented or not secrets.compare_digest(presented, expected_credential):
+            raise UnauthorizedException("Invalid service credential")
+
+    return verify_service_caller

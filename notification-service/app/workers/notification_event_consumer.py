@@ -1,0 +1,91 @@
+"""Binds `notification_events` to `sendlo.events` on the fixed routing-key
+allowlist from plan §7 — zero changes to any publisher, per the proven
+fan-out precedent (`automation.matched` already has three independent
+consumer queues on the same exchange/routing key with no coordination;
+proven again live for this exact queue in Gate 1 with a real
+`WorkflowStepFailedEvent`).
+
+Gate 2: the handler now does real work — `RulesEngineService.handle_event`
+matches the event against `notification_rules` and creates `PENDING`/
+`SUPPRESSED` `notification_deliveries` rows. Gate 1's version only logged
+receipt.
+"""
+
+import asyncio
+import contextlib
+
+from app.api.deps import get_rules_engine_service
+from app.core.config import get_settings
+from app.core.rabbitmq import event_consumer, rabbitmq_client
+from app.db.session import database
+from sendlo_shared.event_bus import BaseEvent
+from sendlo_shared.health import run_heartbeat
+from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.rabbitmq import dead_letter_queue_arguments, declare_dead_letter_queue
+
+logger = get_logger("notification-service.notification_event_consumer")
+
+DEAD_LETTER_ROUTING_KEY = "notification_events.dead"
+
+# Plan §7's fixed allowlist — every event a notification rule could
+# plausibly trigger on. Static at startup (RabbitMQ topic bindings aren't
+# dynamically re-bound per `notification_rules` row) — a rule's own
+# `enabled` flag is the actual per-rule on/off switch, checked after the
+# event is received (inside `RulesEngineService`), not at the binding
+# level.
+ROUTING_KEYS = [
+    "user.registered",
+    "auth.security_event",
+    "instagram_account.connected",
+    "instagram_status.changed",
+    "workflow_step.failed",
+    "workflow.completed",
+    "payment.succeeded",
+    "payment.failed",
+    "payment.refunded",
+    "payment.dispute_created",
+    "subscription.created",
+    "subscription.activated",
+    "subscription.renewed",
+    "subscription.cancelled",
+    "subscription.expired",
+    "trial.started",
+    "trial.ended",
+]
+
+
+async def handle_event(event: BaseEvent) -> None:
+    async with database.session_scope() as session:
+        rules_engine = get_rules_engine_service(session)
+        await rules_engine.handle_event(event)
+
+
+async def run_forever() -> None:
+    settings = get_settings()
+    configure_logging(f"{settings.service_name}.notification_event_consumer", settings.log_level)
+
+    await rabbitmq_client.connect()
+    await declare_dead_letter_queue(
+        rabbitmq_client, queue_name=settings.notification_events_queue, routing_key=DEAD_LETTER_ROUTING_KEY
+    )
+
+    logger.info("notification_event_consumer.started", extra={"queue": settings.notification_events_queue})
+    heartbeat_task = asyncio.create_task(run_heartbeat())
+    try:
+        await event_consumer.consume(
+            queue_name=settings.notification_events_queue,
+            routing_keys=ROUTING_KEYS,
+            handler=handle_event,
+            queue_arguments=dead_letter_queue_arguments(dead_letter_routing_key=DEAD_LETTER_ROUTING_KEY),
+        )
+        await asyncio.Event().wait()
+    finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
+        await rabbitmq_client.close()
+        await database.dispose()
+
+
+if __name__ == "__main__":
+    asyncio.run(run_forever())

@@ -25,7 +25,7 @@ import uuid
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_admin_service_caller, get_admin_user_service
+from app.api.deps import get_admin_service_caller, get_admin_user_service, get_service_caller
 from app.db.session import get_db
 from app.repositories.user_repository import UserRepository
 from app.schemas.auth import (
@@ -40,6 +40,25 @@ from sendlo_shared.responses import ResponseMetadata, success_response
 from sendlo_shared.security import AdminServiceCaller
 
 router = APIRouter()
+
+
+@router.get("/users/{user_id}/contact-info")
+async def get_user_contact_info(
+    user_id: uuid.UUID,
+    _caller: None = Depends(get_service_caller),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Notification Platform project, Gate 2: the minimal peer-service
+    lookup notification-service needs to actually dispatch an email/SMS —
+    email + phone only, never name/password/verification state/anything
+    else `UserResponse` exposes. Gated by `get_service_caller` (plain
+    internal-credential check, no acting-admin concept), NOT
+    `get_admin_service_caller` — this isn't an admin action, see that
+    dependency's docstring."""
+    user = await UserRepository(db).get_by_id(user_id, include_deleted=True)
+    if user is None:
+        raise NotFoundException("User not found")
+    return success_response(data={"email": user.email, "phone": user.phone})
 
 
 @router.get("/users")

@@ -1,0 +1,221 @@
+"""`/api/v1/admin/notifications/*` — proxies to notification-service's
+`/api/v1/internal/{templates,rules,deliveries}` (Notification Platform
+project, Gate 2). Reads gated by `notifications.read`; every mutation
+(template/version authoring, publish/rollback, test-send, rule authoring,
+delivery retry) gated by `notifications.write` — actually dispatching a
+manual broadcast to real recipients is `notifications.send`, a
+SUPER_ADMIN-only permission not yet exercised by any route in this gate
+(campaigns are a later gate).
+"""
+
+import uuid
+
+from fastapi import APIRouter, Depends, Query
+
+from app.api.deps import get_notification_admin_service, require_permission
+from app.services.notification_admin_service import NotificationAdminService
+from sendlo_shared.responses import ResponseMetadata, success_response
+
+router = APIRouter(prefix="/notifications")
+
+
+def _passthrough(result: dict, message: str | None = None) -> dict:
+    metadata = result.get("metadata")
+    return success_response(
+        data=result.get("data"), message=message or result.get("message", "Success"),
+        metadata=ResponseMetadata(**metadata) if metadata else None,
+    )
+
+
+# ----------------------------------------------------------------------
+# Templates / versions
+# ----------------------------------------------------------------------
+@router.get("/templates")
+async def list_templates(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    category: str | None = Query(default=None),
+    channel: str | None = Query(default=None),
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.list_templates(
+        admin_id=admin_id, page=page, page_size=page_size, category=category, channel=channel
+    )
+    return _passthrough(result)
+
+
+@router.post("/templates")
+async def create_template(
+    payload: dict,
+    admin_id=Depends(require_permission("notifications.write")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.create_template(admin_id=admin_id, template=payload)
+    return _passthrough(result, message="Template created")
+
+
+@router.get("/templates/{template_id}")
+async def get_template(
+    template_id: str,
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.get_template(admin_id=admin_id, template_id=template_id)
+    return _passthrough(result)
+
+
+@router.get("/templates/{template_id}/versions")
+async def list_versions(
+    template_id: str,
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.list_versions(admin_id=admin_id, template_id=template_id)
+    return _passthrough(result)
+
+
+@router.post("/templates/{template_id}/versions")
+async def create_version(
+    template_id: str,
+    payload: dict,
+    admin_id=Depends(require_permission("notifications.write")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.create_version(admin_id=admin_id, template_id=template_id, content=payload.get("content", {}))
+    return _passthrough(result, message="Draft version created")
+
+
+@router.post("/templates/{template_id}/versions/{version_id}/publish")
+async def publish_version(
+    template_id: str,
+    version_id: str,
+    admin_id=Depends(require_permission("notifications.write")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.publish_version(admin_id=admin_id, template_id=template_id, version_id=version_id)
+    return _passthrough(result, message="Version published")
+
+
+@router.post("/templates/{template_id}/versions/{version_id}/rollback")
+async def rollback_version(
+    template_id: str,
+    version_id: str,
+    admin_id=Depends(require_permission("notifications.write")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.rollback_version(admin_id=admin_id, template_id=template_id, version_id=version_id)
+    return _passthrough(result, message="Rolled back (published as a new version)")
+
+
+@router.post("/templates/{template_id}/preview")
+async def preview_template(
+    template_id: str,
+    payload: dict,
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.preview_template(
+        admin_id=admin_id, template_id=template_id, version_id=payload.get("version_id"),
+        variables=payload.get("variables", {}),
+    )
+    return _passthrough(result)
+
+
+@router.post("/templates/{template_id}/test-send")
+async def test_send_template(
+    template_id: str,
+    payload: dict,
+    admin_id=Depends(require_permission("notifications.write")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.test_send_template(
+        admin_id=admin_id, template_id=template_id, to_email=payload["to_email"], variables=payload.get("variables", {})
+    )
+    return _passthrough(result, message="Test send attempted")
+
+
+# ----------------------------------------------------------------------
+# Rules
+# ----------------------------------------------------------------------
+@router.get("/rules")
+async def list_rules(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.list_rules(admin_id=admin_id, page=page, page_size=page_size)
+    return _passthrough(result)
+
+
+@router.post("/rules")
+async def create_rule(
+    payload: dict,
+    admin_id=Depends(require_permission("notifications.write")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.create_rule(admin_id=admin_id, rule=payload)
+    return _passthrough(result, message="Rule created")
+
+
+@router.get("/rules/{rule_id}")
+async def get_rule(
+    rule_id: str,
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.get_rule(admin_id=admin_id, rule_id=rule_id)
+    return _passthrough(result)
+
+
+@router.patch("/rules/{rule_id}")
+async def update_rule(
+    rule_id: str,
+    payload: dict,
+    admin_id=Depends(require_permission("notifications.write")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.update_rule(admin_id=admin_id, rule_id=rule_id, changes=payload)
+    return _passthrough(result, message="Rule updated")
+
+
+# ----------------------------------------------------------------------
+# Deliveries
+# ----------------------------------------------------------------------
+@router.get("/deliveries")
+async def list_deliveries(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    status: str | None = Query(default=None),
+    channel: str | None = Query(default=None),
+    notification_key: str | None = Query(default=None),
+    recipient_user_id: uuid.UUID | None = Query(default=None),
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.list_deliveries(
+        admin_id=admin_id, page=page, page_size=page_size, status=status, channel=channel,
+        notification_key=notification_key, recipient_user_id=str(recipient_user_id) if recipient_user_id else None,
+    )
+    return _passthrough(result)
+
+
+@router.get("/deliveries/{delivery_id}")
+async def get_delivery(
+    delivery_id: str,
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.get_delivery(admin_id=admin_id, delivery_id=delivery_id)
+    return _passthrough(result)
+
+
+@router.post("/deliveries/{delivery_id}/retry")
+async def retry_delivery(
+    delivery_id: str,
+    admin_id=Depends(require_permission("notifications.write")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.retry_delivery(admin_id=admin_id, delivery_id=delivery_id)
+    return _passthrough(result, message="Delivery re-queued")

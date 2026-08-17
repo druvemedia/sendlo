@@ -27,6 +27,7 @@ from app.clients.auth_service_client import AuthServiceClient
 from app.clients.payment_service_client import PaymentServiceClient
 from app.clients.automation_service_client import AutomationServiceClient
 from app.clients.instagram_service_client import InstagramServiceClient
+from app.clients.notification_service_client import NotificationServiceClient
 from app.clients.usage_service_client import UsageServiceClient
 from app.core.config import get_settings
 from app.core.redis import redis_client
@@ -40,6 +41,7 @@ from app.services.admin_auth_service import AdminAuthService
 from app.services.admin_management_service import AdminManagementService
 from app.services.entitlement_override_admin_service import EntitlementOverrideAdminService
 from app.services.feature_catalog_admin_service import FeatureCatalogAdminService
+from app.services.notification_admin_service import NotificationAdminService
 from app.services.password_reset_service import PasswordResetService
 from app.services.plan_admin_service import PlanAdminService
 from app.services.rbac_service import RbacService
@@ -180,6 +182,17 @@ def get_automation_service_client() -> AutomationServiceClient:
 
 def get_instagram_service_client() -> InstagramServiceClient:
     return InstagramServiceClient(settings)
+
+
+def get_notification_service_client() -> NotificationServiceClient:
+    return NotificationServiceClient(settings)
+
+
+def get_notification_admin_service(
+    db: AsyncSession = Depends(get_db),
+    client: NotificationServiceClient = Depends(get_notification_service_client),
+) -> NotificationAdminService:
+    return NotificationAdminService(client=client, audit_log_repo=AuditLogRepository(db))
 
 
 def get_entitlement_override_admin_service(

@@ -26,6 +26,7 @@ from sendlo_shared.security import (
     TokenPayload,
     build_admin_service_auth_dependency,
     build_current_token_dependency,
+    build_service_auth_dependency,
 )
 
 settings = get_settings()
@@ -72,6 +73,14 @@ async def get_current_session_id(token: TokenPayload = Depends(get_current_token
 get_admin_service_caller = build_admin_service_auth_dependency(
     expected_credential=settings.admin_service_credential
 )
+
+# Notification Platform project, Gate 2: gates `GET /internal/users/{id}/
+# contact-info` — a plain internal peer-service lookup (notification-service
+# resolving a recipient's email/phone to dispatch a notification), not an
+# admin-initiated action, so the admin-identity/acting-admin requirements
+# `get_admin_service_caller` enforces don't apply here. See
+# `build_service_auth_dependency`'s docstring.
+get_service_caller = build_service_auth_dependency(expected_credential=settings.admin_service_credential)
 
 
 def get_admin_user_service(db: AsyncSession = Depends(get_db)) -> AdminUserService:

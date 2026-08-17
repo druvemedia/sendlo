@@ -13,6 +13,7 @@ from sendlo_shared.security.password import hash_password, verify_password
 from sendlo_shared.security.service_credential import (
     AdminServiceCaller,
     build_admin_service_auth_dependency,
+    build_service_auth_dependency,
 )
 
 __all__ = [
@@ -22,6 +23,7 @@ __all__ = [
     "build_admin_service_auth_dependency",
     "build_current_token_dependency",
     "build_current_user_id_dependency",
+    "build_service_auth_dependency",
     "create_access_token",
     "create_refresh_token",
     "decode_token",

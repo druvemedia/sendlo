@@ -264,6 +264,23 @@ services:
       - ./usage-service/.env
     healthcheck: *worker-healthcheck
 
+  # Notification Platform project, Gate 1 (scaffold — no traffic yet): owns
+  # the `notification` schema (templates/versions, rules, deliveries,
+  # campaigns, preferences, device tokens, in-app notifications). Creator-
+  # facing `/api/v1/notifications/*` gets a real nginx location (see below);
+  # `/api/v1/internal/*` does not, same as every other service's internal
+  # routes.
+  notification-service:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: notification-service/Dockerfile
+    container_name: sendlo-notification-service
+    env_file:
+      - ./notification-service/.env
+    expose:
+      - "8000"
+
   # --- Nginx reverse proxy — the only service exposing host ports in a
   # production deployment. Everything else in this file is reachable only
   # inside `sendlo-network` (see infra/nginx/README.md). Deliberately does
@@ -286,6 +303,7 @@ services:
       - payment-service
       - analytics-service
       - admin-service
+      - notification-service
     ports:
       - "${NGINX_HTTP_PORT:-80}:80"
       - "${NGINX_HTTPS_PORT:-443}:443"
@@ -519,4 +537,50 @@ services:
     command: ["python", "-m", "app.workers.aggregation_worker"]
     env_file:
       - ./analytics-service/.env
+    healthcheck: *worker-healthcheck
+
+  # Notification Platform project, Gate 1 (scaffold): binds `sendlo.events`
+  # on the fixed routing-key allowlist (plan §7) — logs receipt only until
+  # Gate 3 adds real rule-matching. See
+  # app/workers/notification_event_consumer.py's module docstring.
+  notification-event-consumer:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: notification-service/Dockerfile
+    container_name: sendlo-notification-event-consumer
+    command: ["python", "-m", "app.workers.notification_event_consumer"]
+    env_file:
+      - ./notification-service/.env
+    healthcheck: *worker-healthcheck
+
+  # Notification Platform project, Gate 1 (scaffold): DB-polling worker for
+  # the three "-soon" warning checks with no real domain event to consume
+  # (subscription expiring, Instagram token expiring, usage threshold) —
+  # real check handlers land in Gate 6. See
+  # app/workers/notification_scheduled_poller.py's module docstring.
+  notification-scheduled-poller:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: notification-service/Dockerfile
+    container_name: sendlo-notification-scheduled-poller
+    command: ["python", "-m", "app.workers.notification_scheduled_poller"]
+    env_file:
+      - ./notification-service/.env
+    healthcheck: *worker-healthcheck
+
+  # Notification Platform project, Gate 1 (scaffold): DB-polling outbox
+  # drain — will render + call the channel provider for every
+  # PENDING/retryable-FAILED `notification_deliveries` row starting Gate 2.
+  # See app/workers/notification_dispatch_worker.py's module docstring.
+  notification-dispatch-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: notification-service/Dockerfile
+    container_name: sendlo-notification-dispatch-worker
+    command: ["python", "-m", "app.workers.notification_dispatch_worker"]
+    env_file:
+      - ./notification-service/.env
     healthcheck: *worker-healthcheck

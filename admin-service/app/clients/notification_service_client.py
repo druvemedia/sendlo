@@ -1,0 +1,147 @@
+"""admin-service's client for notification-service's `/api/v1/internal/*`
+(Notification Platform project, Gate 2) — templates/versions, rules,
+deliveries. Same `ADMIN_SERVICE_CREDENTIAL`-gated shape as every other
+`*ServiceClient` in this file's package.
+"""
+
+from typing import Any
+
+from app.clients.service_client import ServiceClient
+from app.core.config import Settings
+
+
+class NotificationServiceClient:
+    def __init__(self, settings: Settings) -> None:
+        self._client = ServiceClient(base_url=settings.notification_service_url, settings=settings)
+
+    # ------------------------------------------------------------------
+    # Templates / versions
+    # ------------------------------------------------------------------
+    async def list_templates(
+        self, *, admin_user_id: str, action_id: str, page: int, page_size: int,
+        category: str | None = None, channel: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"page": page, "page_size": page_size}
+        if category:
+            params["category"] = category
+        if channel:
+            params["channel"] = channel
+        return await self._client.request(
+            "GET", "/api/v1/internal/templates", admin_user_id=admin_user_id, action_id=action_id, params=params
+        )
+
+    async def get_template(self, *, admin_user_id: str, action_id: str, template_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", f"/api/v1/internal/templates/{template_id}", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    async def create_template(self, *, admin_user_id: str, action_id: str, template: dict[str, Any]) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", "/api/v1/internal/templates", admin_user_id=admin_user_id, action_id=action_id, json=template
+        )
+
+    async def list_versions(self, *, admin_user_id: str, action_id: str, template_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", f"/api/v1/internal/templates/{template_id}/versions",
+            admin_user_id=admin_user_id, action_id=action_id,
+        )
+
+    async def create_version(
+        self, *, admin_user_id: str, action_id: str, template_id: str, content: dict[str, Any]
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", f"/api/v1/internal/templates/{template_id}/versions",
+            admin_user_id=admin_user_id, action_id=action_id, json={"content": content},
+        )
+
+    async def publish_version(
+        self, *, admin_user_id: str, action_id: str, template_id: str, version_id: str
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", f"/api/v1/internal/templates/{template_id}/versions/{version_id}/publish",
+            admin_user_id=admin_user_id, action_id=action_id,
+        )
+
+    async def rollback_version(
+        self, *, admin_user_id: str, action_id: str, template_id: str, version_id: str
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", f"/api/v1/internal/templates/{template_id}/versions/{version_id}/rollback",
+            admin_user_id=admin_user_id, action_id=action_id,
+        )
+
+    async def preview_template(
+        self, *, admin_user_id: str, action_id: str, template_id: str, version_id: str | None, variables: dict[str, Any]
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", f"/api/v1/internal/templates/{template_id}/preview",
+            admin_user_id=admin_user_id, action_id=action_id,
+            json={"version_id": version_id, "variables": variables},
+        )
+
+    async def test_send_template(
+        self, *, admin_user_id: str, action_id: str, template_id: str, to_email: str, variables: dict[str, Any]
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", f"/api/v1/internal/templates/{template_id}/test-send",
+            admin_user_id=admin_user_id, action_id=action_id,
+            json={"to_email": to_email, "variables": variables},
+        )
+
+    # ------------------------------------------------------------------
+    # Rules
+    # ------------------------------------------------------------------
+    async def list_rules(self, *, admin_user_id: str, action_id: str, page: int, page_size: int) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", "/api/v1/internal/rules", admin_user_id=admin_user_id, action_id=action_id,
+            params={"page": page, "page_size": page_size},
+        )
+
+    async def get_rule(self, *, admin_user_id: str, action_id: str, rule_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", f"/api/v1/internal/rules/{rule_id}", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    async def create_rule(self, *, admin_user_id: str, action_id: str, rule: dict[str, Any]) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", "/api/v1/internal/rules", admin_user_id=admin_user_id, action_id=action_id, json=rule
+        )
+
+    async def update_rule(
+        self, *, admin_user_id: str, action_id: str, rule_id: str, changes: dict[str, Any]
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "PATCH", f"/api/v1/internal/rules/{rule_id}", admin_user_id=admin_user_id, action_id=action_id, json=changes
+        )
+
+    # ------------------------------------------------------------------
+    # Deliveries
+    # ------------------------------------------------------------------
+    async def list_deliveries(
+        self, *, admin_user_id: str, action_id: str, page: int, page_size: int,
+        status: str | None = None, channel: str | None = None, notification_key: str | None = None,
+        recipient_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"page": page, "page_size": page_size}
+        if status:
+            params["status"] = status
+        if channel:
+            params["channel"] = channel
+        if notification_key:
+            params["notification_key"] = notification_key
+        if recipient_user_id:
+            params["recipient_user_id"] = recipient_user_id
+        return await self._client.request(
+            "GET", "/api/v1/internal/deliveries", admin_user_id=admin_user_id, action_id=action_id, params=params
+        )
+
+    async def get_delivery(self, *, admin_user_id: str, action_id: str, delivery_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", f"/api/v1/internal/deliveries/{delivery_id}", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    async def retry_delivery(self, *, admin_user_id: str, action_id: str, delivery_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", f"/api/v1/internal/deliveries/{delivery_id}/retry",
+            admin_user_id=admin_user_id, action_id=action_id,
+        )
