@@ -41,6 +41,45 @@ async def list_plans(
     return success_response(data=data)
 
 
+# --------------------------------------------------------------------
+# `/plans/free` convenience alias (Super Admin Control Plane project,
+# Free Plan §6g/D2 — approved): resolves `slug="free"` to its id and
+# delegates to the exact same `get_plan_by_slug`/`update_plan` service
+# methods every other plan route uses — no parallel Free-Plan-only
+# service/schema. Deliberately registered BEFORE `PATCH /plans/{plan_id}`
+# below: Starlette matches routes in registration order, and `{plan_id}`
+# is typed `uuid.UUID` — if `/plans/{plan_id}` were registered first, a
+# `PATCH /plans/free` request would match that route's path pattern
+# first (any non-slash segment matches `{plan_id}`) and then fail UUID
+# coercion with a 422, never reaching this alias. The only thing
+# admin-service does differently for these two routes is the permission
+# it requires (`plans.free.write` instead of `plans.write`) before ever
+# reaching here.
+# --------------------------------------------------------------------
+@router.get("/plans/free")
+async def get_free_plan(
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminPlanService = Depends(get_admin_plan_service),
+) -> dict:
+    plan = await service.get_plan_by_slug("free")
+    return success_response(data=InternalPlanResponse.model_validate(plan).model_dump(mode="json"))
+
+
+@router.patch("/plans/free")
+async def update_free_plan(
+    payload: InternalPlanUpdateRequest,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminPlanService = Depends(get_admin_plan_service),
+) -> dict:
+    plan = await service.get_plan_by_slug("free")
+    updated = await service.update_plan(
+        admin_user_id=caller.admin_user_id, action_id=caller.action_id, plan_id=plan.id, changes=payload.to_changes()
+    )
+    return success_response(
+        data=InternalPlanResponse.model_validate(updated).model_dump(mode="json"), message="Free plan updated"
+    )
+
+
 @router.post("/plans")
 async def create_plan(
     payload: InternalPlanCreateRequest,

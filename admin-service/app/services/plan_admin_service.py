@@ -176,6 +176,54 @@ class PlanAdminService:
         )
         return result
 
+    # ------------------------------------------------------------------
+    # Free Plan (Super Admin Control Plane project, §6g/D2) — reuses this
+    # same service, not a parallel one; the only differences are the route
+    # takes no `plan_id` (resolved server-side by payment-service) and the
+    # permission the route requires is `plans.free.write`, not
+    # `plans.write` (enforced at the route layer, see `app/api/v1/plans.py`).
+    # ------------------------------------------------------------------
+    async def get_free_plan(self, *, admin_id: uuid.UUID) -> dict:
+        # Read-only — no audit entry, matching every other read-only
+        # admin-scoped route in this service.
+        return await self._client.get_free_plan(admin_user_id=str(admin_id), action_id=str(uuid.uuid4()))
+
+    async def update_free_plan(self, *, admin_id: uuid.UUID, changes: dict) -> dict:
+        action_id = str(uuid.uuid4())
+        try:
+            result = await self._client.update_free_plan(admin_user_id=str(admin_id), action_id=action_id, changes=changes)
+        except AppException as exc:
+            await self._audit_log_repo.record(
+                admin_user_id=admin_id,
+                action="plan.free_updated",
+                target_type="plan",
+                target_id=None,
+                payload={
+                    "action_id": action_id,
+                    "service": "payment-service",
+                    "requested_changes": changes,
+                    "success": False,
+                    "error": exc.message,
+                },
+            )
+            raise
+
+        plan_data = result.get("data") or {}
+        await self._audit_log_repo.record(
+            admin_user_id=admin_id,
+            action="plan.free_updated",
+            target_type="plan",
+            target_id=plan_data.get("id"),
+            payload={
+                "action_id": action_id,
+                "service": "payment-service",
+                "requested_changes": changes,
+                "after": plan_data,
+                "success": True,
+            },
+        )
+        return result
+
     async def archive_plan(self, *, admin_id: uuid.UUID, plan_id: str) -> dict:
         return await self._lifecycle_action(
             admin_id=admin_id, plan_id=plan_id, action="plan.updated", detail="archived",

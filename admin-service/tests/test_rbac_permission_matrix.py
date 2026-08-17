@@ -21,15 +21,16 @@ from app.repositories.rbac_repository import RbacRepository
 from app.services.rbac_service import RbacService
 from sendlo_shared.security import hash_password
 
-# The complete, current permission catalog as of the Admin Control Plane
-# project (18 codes: 11 pre-existing + 7 added by the
-# e6a2c9f3d817 migration). Exact set, not a subset — a new permission code
-# added later without updating this list will fail
-# `test_matrix_covers_every_seeded_permission_code` below, forcing a
-# deliberate decision about every role's grant rather than a silent gap.
+# The complete, current permission catalog (19 codes: 11 pre-existing +
+# 7 added by the e6a2c9f3d817 migration + 1 added by the Super Admin
+# Control Plane project's a9c2e5f708b4 migration, `plans.free.write`).
+# Exact set, not a subset — a new permission code added later without
+# updating this list will fail `test_matrix_covers_every_seeded_permission_code`
+# below, forcing a deliberate decision about every role's grant rather
+# than a silent gap.
 ALL_PERMISSION_CODES = {
     "dashboard.read", "users.read", "users.update", "users.suspend", "users.delete", "users.restore",
-    "plans.read", "plans.write", "plans.delete",
+    "plans.read", "plans.write", "plans.delete", "plans.free.write",
     "subscriptions.read", "subscriptions.write",
     "payments.read", "audit_logs.read", "admins.manage", "roles.manage", "usage.read",
     "features.read", "features.write",
@@ -135,3 +136,24 @@ async def test_super_admin_can_delete_users(db_session):
     service = RbacService(RbacRepository(db_session))
 
     assert await service.has_permission(admin_id, "users.delete") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role_name", ["ADMIN", "SUPPORT", "OPERATIONS", "ANALYST", "FINANCE"])
+async def test_only_super_admin_can_write_the_free_plan(db_session, role_name):
+    """Super Admin Control Plane project (Free Plan §6f/D2): `plans.free.write`
+    is granted to zero roles explicitly (see a9c2e5f708b4's migration) —
+    every non-SUPER_ADMIN role, including ADMIN (which already holds the
+    broader `plans.write`), must be denied this specific permission."""
+    admin_id = await _create_admin_with_role(db_session, role_name)
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, "plans.free.write") is False
+
+
+@pytest.mark.asyncio
+async def test_super_admin_can_write_the_free_plan(db_session):
+    admin_id = await _create_admin_with_role(db_session, "SUPER_ADMIN")
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, "plans.free.write") is True

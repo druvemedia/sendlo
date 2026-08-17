@@ -30,12 +30,15 @@ shared `action_id` just lets a human correlate them if ever needed.
 import uuid
 
 from app.models.enums import BillingInterval
-from app.models.plan import Plan
+from app.models.plan import FREE_PLAN_SLUG, Plan
 from app.repositories.audit_log_repository import AuditLogRepository
+from app.repositories.entitlement_override_repository import EntitlementOverrideRepository
 from app.repositories.feature_repository import FeatureRepository
 from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
 from app.services.feature_validation import find_unknown_feature_paths
+from app.services.subscription_service import SubscriptionService
+from sendlo_shared.event_bus import EventPublisher, FreePlanChangedEvent
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
 from sendlo_shared.usage import is_known_metric
 from sendlo_shared.utils import utcnow
@@ -66,11 +69,23 @@ class AdminPlanService:
         audit_log_repo: AuditLogRepository,
         feature_repo: FeatureRepository,
         subscription_repo: SubscriptionRepository,
+        entitlement_override_repo: EntitlementOverrideRepository | None = None,
+        event_publisher: EventPublisher | None = None,
+        subscription_service: SubscriptionService | None = None,
     ) -> None:
         self._plan_repo = plan_repo
         self._audit_log_repo = audit_log_repo
         self._features = feature_repo
         self._subscriptions = subscription_repo
+        # Optional purely so any existing caller/test that builds an
+        # AdminPlanService without knowing about Free Plan propagation
+        # keeps working unchanged - `None` here just means "update_plan on
+        # the Free plan skips propagation," same optional-dependency
+        # convention `SubscriptionService`/`EntitlementOverrideService`
+        # already use elsewhere in this service. See `_propagate_free_plan_change`.
+        self._entitlement_overrides = entitlement_override_repo
+        self._event_publisher = event_publisher
+        self._subscription_service = subscription_service
 
     async def _validate_features_keys(self, features: dict) -> None:
         """Admin Control Plane project: validates against the DB-backed
@@ -89,7 +104,22 @@ class AdminPlanService:
     async def list_plans(self) -> list[Plan]:
         return await self._plan_repo.list_all()
 
+    async def get_plan_by_slug(self, slug: str) -> Plan:
+        """Backs the `/internal/plans/free` convenience alias
+        (§6g/D2 — approved) — a thin resolution step, not a parallel
+        Free-Plan-only subsystem. Any slug works generically; the caller
+        (currently only the `free` alias route) decides which slug to
+        resolve."""
+        plan = await self._plan_repo.get_by_slug(slug)
+        if plan is None:
+            raise NotFoundException(f"Plan with slug '{slug}' not found")
+        return plan
+
     async def create_plan(self, *, admin_user_id: str, action_id: str | None = None, data: dict) -> Plan:
+        if data["slug"] == FREE_PLAN_SLUG:
+            raise ConflictException(
+                f"slug '{FREE_PLAN_SLUG}' is reserved for the canonical Free plan and cannot be used to create a new plan"
+            )
         if await self._plan_repo.get_by_slug(data["slug"]) is not None:
             raise ConflictException(f"A plan with slug '{data['slug']}' already exists")
 
@@ -160,7 +190,49 @@ class AdminPlanService:
                 "provider_plan_id_cleared": reprice,
             },
         )
+
+        if plan.slug == FREE_PLAN_SLUG:
+            await self._propagate_free_plan_change(plan)
+
         return plan
+
+    async def _propagate_free_plan_change(self, plan: Plan) -> None:
+        """Super Admin Control Plane project (§A8/§6e) — fires whenever the
+        canonical Free plan row itself is updated. Two populations, two
+        mechanisms, deliberately not conflated (see the plan doc for the
+        full "enormous uncontrolled event storm" risk this avoids):
+
+        Population A (free-tier users with no override — the overwhelming
+        majority, unbounded): never touched per-user here. Publishing
+        `FreePlanChangedEvent` is O(1) regardless of population size; each
+        consuming service's own cache consumer writes the single shared
+        `entitlement:free_plan` Redis key, and every Population-A user's
+        very next request sees the new value with zero per-user work.
+
+        Population B (free-tier users who already have an admin
+        entitlement override — small, bounded, directly queryable): their
+        Redis entry is a fully-merged, per-user snapshot that goes stale
+        unless recomputed, so each is individually republished via the
+        *existing* `SubscriptionService.republish_entitlement_for_user` —
+        reuses 100% existing machinery, no new event type needed for this
+        part.
+
+        Both steps are best-effort/optional by construction (`None`
+        collaborators are skipped, not errors) so that a deployment/test
+        that doesn't wire propagation collaborators still gets a working
+        plan edit — only the propagation step is skipped, matching the
+        optional-dependency convention already used everywhere else in
+        this service.
+        """
+        if self._event_publisher is not None:
+            await self._event_publisher.publish(
+                FreePlanChangedEvent(plan_id=str(plan.id), limits=dict(plan.limits), features=dict(plan.features))
+            )
+
+        if self._entitlement_overrides is not None and self._subscription_service is not None:
+            user_ids = await self._entitlement_overrides.list_user_ids_without_active_subscription()
+            for user_id in user_ids:
+                await self._subscription_service.republish_entitlement_for_user(user_id)
 
     # ------------------------------------------------------------------
     # Plan lifecycle (Admin Control Plane project): duplicate, archive,
@@ -176,6 +248,10 @@ class AdminPlanService:
         one is lazily created on the clone's first checkout, same as any
         newly created plan) or anything subscription-related (there is
         none to copy — a `Plan` row carries no subscriber linkage)."""
+        if new_slug == FREE_PLAN_SLUG:
+            raise ConflictException(
+                f"slug '{FREE_PLAN_SLUG}' is reserved for the canonical Free plan and cannot be used for a duplicate"
+            )
         source = await self._plan_repo.get_by_id(plan_id)
         if source is None:
             raise NotFoundException("Plan not found")
@@ -218,6 +294,8 @@ class AdminPlanService:
         plan = await self._plan_repo.get_by_id(plan_id)
         if plan is None:
             raise NotFoundException("Plan not found")
+        if plan.slug == FREE_PLAN_SLUG:
+            raise ConflictException("The canonical Free plan cannot be archived")
         if plan.archived_at is None:
             plan.archived_at = utcnow()
             await self._plan_repo.save(plan)
@@ -254,6 +332,8 @@ class AdminPlanService:
         plan = await self._plan_repo.get_by_id(plan_id)
         if plan is None:
             raise NotFoundException("Plan not found")
+        if plan.slug == FREE_PLAN_SLUG:
+            raise ConflictException("The canonical Free plan cannot be deleted")
 
         reference_count = await self._subscriptions.count_referencing_plan(plan_id)
         if reference_count > 0:

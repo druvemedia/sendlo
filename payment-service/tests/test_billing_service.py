@@ -55,9 +55,19 @@ async def test_get_current_plan_free_tier_uses_settings_defaults(db_session):
 
     result = await service.get_current_plan(user_id=uuid.uuid4(), settings=settings)
 
-    assert result.plan == "Free"
+    # Super Admin Control Plane project (Free Plan §6c): `plan` is now the
+    # canonical Free `Plan` row (seeded verbatim from these same settings
+    # constants — see alembic/versions/f1a9d3c7e264_free_plan_row.py), not
+    # a bare "Free" string. `limits` is unchanged; `features` carries one
+    # deliberate delta — see test_billing_api.py's identical case for why.
+    assert result.plan.slug == "free"
+    assert result.plan.name == "Free"
     assert result.limits == settings.free_tier_limits
-    assert result.features == settings.free_tier_features
+    expected_features = {
+        **settings.free_tier_features,
+        "workflow": {**settings.free_tier_features["workflow"], "follow_gate": False},
+    }
+    assert result.features == expected_features
 
 
 async def test_get_current_plan_for_subscribed_user(db_session):
@@ -74,6 +84,6 @@ async def test_get_current_plan_for_subscribed_user(db_session):
 
     result = await service.get_current_plan(user_id=subscription.user_id, settings=Settings(RAZORPAY_KEY_ID="k", RAZORPAY_KEY_SECRET="s"))
 
-    assert result.plan == "Pro"
+    assert result.plan.name == "Pro"
     assert result.limits == {"automations": 50}
     assert result.features == {"priority_support": True}

@@ -36,9 +36,16 @@ from sendlo_shared.cache import (
     InstagramStatusCacheEntry,
     capability_cache_key,
     entitlement_cache_key,
+    free_plan_cache_key,
     instagram_status_cache_key,
 )
-from sendlo_shared.event_bus import BaseEvent, CapabilityChangedEvent, EntitlementChangedEvent, InstagramStatusChangedEvent
+from sendlo_shared.event_bus import (
+    BaseEvent,
+    CapabilityChangedEvent,
+    EntitlementChangedEvent,
+    FreePlanChangedEvent,
+    InstagramStatusChangedEvent,
+)
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.rabbitmq import dead_letter_queue_arguments, declare_dead_letter_queue
@@ -86,6 +93,30 @@ async def handle_entitlement_changed(event: BaseEvent) -> None:
     logger.info("entitlement_cache.updated", extra={"user_id": event.user_id})
 
 
+async def handle_free_plan_changed(event: BaseEvent) -> None:
+    """Super Admin Control Plane project (Free Plan §6e) — writes the
+    single, well-known (not per-user) `entitlement:free_plan` key so every
+    free-tier user with no per-user cache entry (the overwhelming
+    majority — "Population A") sees the new Free plan values on their very
+    next request, with zero per-user event/write. Same
+    `EntitlementCacheEntry` shape as `handle_entitlement_changed`,
+    `subscription_active=False`, no `user_id` (this key isn't scoped to
+    one)."""
+    assert isinstance(event, FreePlanChangedEvent)
+    await redis_client.set_json(
+        free_plan_cache_key(),
+        EntitlementCacheEntry(
+            subscription_active=False,
+            plan_id=event.plan_id,
+            limits=event.limits,
+            features=event.features,
+            period_start=None,
+            period_end=None,
+        ).model_dump(mode="json"),
+    )
+    logger.info("free_plan_cache.updated", extra={"plan_id": event.plan_id})
+
+
 async def _dispatch(event: BaseEvent) -> None:
     if isinstance(event, CapabilityChangedEvent):
         await handle_capability_changed(event)
@@ -93,6 +124,8 @@ async def _dispatch(event: BaseEvent) -> None:
         await handle_instagram_status_changed(event)
     elif isinstance(event, EntitlementChangedEvent):
         await handle_entitlement_changed(event)
+    elif isinstance(event, FreePlanChangedEvent):
+        await handle_free_plan_changed(event)
 
 
 async def run_forever() -> None:
@@ -109,7 +142,12 @@ async def run_forever() -> None:
     try:
         await event_consumer.consume(
             queue_name=settings.capability_events_queue,
-            routing_keys=["capability.changed", "instagram_status.changed", "entitlement.changed"],
+            routing_keys=[
+                "capability.changed",
+                "instagram_status.changed",
+                "entitlement.changed",
+                "plan.free_changed",
+            ],
             handler=_dispatch,
             queue_arguments=dead_letter_queue_arguments(dead_letter_routing_key=DEAD_LETTER_ROUTING_KEY),
         )

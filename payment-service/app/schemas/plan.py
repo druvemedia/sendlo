@@ -25,13 +25,19 @@ class PlanResponse(BaseModel):
 
 
 class CurrentPlanResponse(BaseModel):
-    """`GET /plans/current` — deliberately a thinner shape than `PlanResponse`:
-    a Free-tier caller has no real `Plan` row at all (see the confirmed
-    decision that "Free" is represented as "no non-terminal Subscription
-    exists", not a fake `amount=0` Plan row), so this can't reuse the same
-    schema without every other field going fake/null for that case."""
+    """`GET /plans/current`. Super Admin Control Plane project (Free Plan
+    §6c): `plan` changed from a bare display-name `str` to a real
+    `PlanResponse` object — Free is now backed by a real, canonical `Plan`
+    row (`slug="free"`, see `app.models.plan.FREE_PLAN_SLUG`), not "no
+    Plan row at all," so every caller (subscribed or free-tier) now gets
+    the same shape. `None` only in the extreme bootstrap edge case where
+    the Free plan row's own migration hasn't run yet — a disaster-recovery
+    fallback, not a normal runtime state. This is a breaking response-shape
+    change for any pre-existing consumer reading `response.plan` as a
+    string; there is no live frontend in this repository to coordinate
+    with, so no transition/dual-field period was kept."""
 
-    plan: str
+    plan: PlanResponse | None
     limits: dict
     features: dict
 

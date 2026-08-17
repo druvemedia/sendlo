@@ -11,13 +11,15 @@ import uuid
 import pytest
 
 from app.models.enums import BillingInterval
-from app.models.plan import Plan
+from app.models.plan import FREE_PLAN_SLUG, Plan
 from app.repositories.audit_log_repository import AuditLogRepository
+from app.repositories.entitlement_override_repository import EntitlementOverrideRepository
 from app.repositories.feature_repository import FeatureRepository
 from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
 from app.services.admin_plan_service import AdminPlanService
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
+from tests.fake_event_publisher import FakeEventPublisher
 
 
 def _service(db_session) -> AdminPlanService:
@@ -334,3 +336,164 @@ async def test_delete_plan_blocked_when_referenced_by_a_subscription(db_session)
 
     # Still there — the failed delete must not have partially applied.
     assert await plan_repo.get_by_id(plan.id) is not None
+
+
+# ----------------------------------------------------------------------
+# Free Plan (Super Admin Control Plane project, §A8/§6a-§6h) — reserved
+# slug protection, archive/delete protection, and propagation on update.
+# The canonical Free plan row itself is seeded by
+# alembic/versions/f1a9d3c7e264_free_plan_row.py and assumed present in
+# the migrated test database (same assumption every Enterprise-row test
+# elsewhere in this suite already makes).
+# ----------------------------------------------------------------------
+
+
+class _FakeSubscriptionService:
+    """Stands in for `SubscriptionService` in `AdminPlanService` unit
+    tests — records which users' entitlements were republished without
+    needing the full `SubscriptionService` dependency graph (Razorpay
+    provider, settings, etc.) that isn't relevant to what this file is
+    testing."""
+
+    def __init__(self) -> None:
+        self.republished_user_ids: list[uuid.UUID] = []
+
+    async def republish_entitlement_for_user(self, user_id: uuid.UUID) -> None:
+        self.republished_user_ids.append(user_id)
+
+
+@pytest.mark.asyncio
+async def test_create_plan_rejects_reserved_free_slug(db_session):
+    service = _service(db_session)
+    with pytest.raises(ConflictException):
+        await service.create_plan(
+            admin_user_id="admin-1",
+            data={"slug": FREE_PLAN_SLUG, "name": "Impostor Free", "amount": 0, "billing_interval": "MONTHLY"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_duplicate_plan_rejects_reserved_free_slug(db_session):
+    plan_repo = PlanRepository(db_session)
+    source = await plan_repo.create(
+        Plan(slug=f"src-{uuid.uuid4().hex[:8]}", name="Source", amount=100, currency="INR", billing_interval=BillingInterval.MONTHLY)
+    )
+    service = _service(db_session)
+
+    with pytest.raises(ConflictException):
+        await service.duplicate_plan(
+            admin_user_id="admin-1", plan_id=source.id, new_slug=FREE_PLAN_SLUG, new_name="Impostor Free"
+        )
+
+
+@pytest.mark.asyncio
+async def test_archive_plan_blocked_on_the_free_plan(db_session):
+    plan_repo = PlanRepository(db_session)
+    free_plan = await plan_repo.get_by_slug(FREE_PLAN_SLUG)
+    assert free_plan is not None, "Free plan row must be seeded — see f1a9d3c7e264_free_plan_row.py"
+    service = _service(db_session)
+
+    with pytest.raises(ConflictException):
+        await service.archive_plan(admin_user_id="admin-1", plan_id=free_plan.id)
+
+    assert (await plan_repo.get_by_id(free_plan.id)).archived_at is None
+
+
+@pytest.mark.asyncio
+async def test_delete_plan_blocked_on_the_free_plan(db_session):
+    plan_repo = PlanRepository(db_session)
+    free_plan = await plan_repo.get_by_slug(FREE_PLAN_SLUG)
+    assert free_plan is not None
+    service = _service(db_session)
+
+    with pytest.raises(ConflictException):
+        await service.delete_plan(admin_user_id="admin-1", plan_id=free_plan.id)
+
+    assert await plan_repo.get_by_id(free_plan.id) is not None
+
+
+@pytest.mark.asyncio
+async def test_update_free_plan_publishes_free_plan_changed_event(db_session):
+    plan_repo = PlanRepository(db_session)
+    free_plan = await plan_repo.get_by_slug(FREE_PLAN_SLUG)
+    assert free_plan is not None
+    publisher = FakeEventPublisher()
+    subscription_service = _FakeSubscriptionService()
+    service = AdminPlanService(
+        plan_repo=plan_repo,
+        audit_log_repo=AuditLogRepository(db_session),
+        feature_repo=FeatureRepository(db_session),
+        subscription_repo=SubscriptionRepository(db_session),
+        entitlement_override_repo=EntitlementOverrideRepository(db_session),
+        event_publisher=publisher,
+        subscription_service=subscription_service,
+    )
+
+    new_limits = dict(free_plan.limits, accounts=2)
+    await service.update_plan(admin_user_id="admin-1", plan_id=free_plan.id, changes={"limits": new_limits})
+
+    free_plan_events = [e for e in publisher.published if e.event_name == "plan.free_changed"]
+    assert len(free_plan_events) == 1
+    assert free_plan_events[0].plan_id == str(free_plan.id)
+    assert free_plan_events[0].limits["accounts"] == 2
+
+
+@pytest.mark.asyncio
+async def test_update_free_plan_republishes_only_users_without_active_subscription(db_session):
+    from app.models.enums import RenewalMode, SubscriptionStatus
+    from app.models.subscription import Subscription
+    from app.models.subscription_entitlement_override import SubscriptionEntitlementOverride
+
+    plan_repo = PlanRepository(db_session)
+    free_plan = await plan_repo.get_by_slug(FREE_PLAN_SLUG)
+    assert free_plan is not None
+
+    # Population B: a free-tier user (no subscription at all) with an
+    # override — must be republished.
+    free_tier_override_user_id = uuid.uuid4()
+    db_session.add(
+        SubscriptionEntitlementOverride(
+            user_id=free_tier_override_user_id, subscription_id=None, limits_override={}, features_override={}
+        )
+    )
+
+    # A subscribed user who also happens to have an override — must NOT be
+    # republished here (their base layer is a real Plan, not Free; a
+    # subscription-lifecycle transition handles their propagation, not
+    # this path).
+    other_plan = await plan_repo.create(
+        Plan(slug=f"paid-{uuid.uuid4().hex[:8]}", name="Paid", amount=100, currency="INR", billing_interval=BillingInterval.MONTHLY)
+    )
+    subscribed_override_user_id = uuid.uuid4()
+    subscription_repo = SubscriptionRepository(db_session)
+    await subscription_repo.create(
+        Subscription(
+            user_id=subscribed_override_user_id, plan_id=other_plan.id,
+            status=SubscriptionStatus.ACTIVE, renewal_mode=RenewalMode.MANUAL,
+        )
+    )
+    db_session.add(
+        SubscriptionEntitlementOverride(
+            user_id=subscribed_override_user_id, subscription_id=None, limits_override={}, features_override={}
+        )
+    )
+    await db_session.flush()
+
+    publisher = FakeEventPublisher()
+    subscription_service = _FakeSubscriptionService()
+    service = AdminPlanService(
+        plan_repo=plan_repo,
+        audit_log_repo=AuditLogRepository(db_session),
+        feature_repo=FeatureRepository(db_session),
+        subscription_repo=subscription_repo,
+        entitlement_override_repo=EntitlementOverrideRepository(db_session),
+        event_publisher=publisher,
+        subscription_service=subscription_service,
+    )
+
+    await service.update_plan(
+        admin_user_id="admin-1", plan_id=free_plan.id, changes={"limits": dict(free_plan.limits, accounts=3)}
+    )
+
+    assert free_tier_override_user_id in subscription_service.republished_user_ids
+    assert subscribed_override_user_id not in subscription_service.republished_user_ids

@@ -24,8 +24,14 @@ import contextlib
 from app.core.config import get_settings
 from app.core.rabbitmq import event_consumer, rabbitmq_client
 from app.core.redis import redis_client
-from sendlo_shared.cache import EntitlementCacheEntry, WatermarkCacheEntry, entitlement_cache_key, watermark_cache_key
-from sendlo_shared.event_bus import BaseEvent, EntitlementChangedEvent
+from sendlo_shared.cache import (
+    EntitlementCacheEntry,
+    WatermarkCacheEntry,
+    entitlement_cache_key,
+    free_plan_cache_key,
+    watermark_cache_key,
+)
+from sendlo_shared.event_bus import BaseEvent, EntitlementChangedEvent, FreePlanChangedEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.rabbitmq import dead_letter_queue_arguments, declare_dead_letter_queue
@@ -55,6 +61,39 @@ async def handle_entitlement_changed(event: BaseEvent) -> None:
     logger.info("watermark_cache.updated", extra={"user_id": event.user_id})
 
 
+async def handle_free_plan_changed(event: BaseEvent) -> None:
+    """Super Admin Control Plane project (Free Plan §6e) — same shared,
+    not-per-user `entitlement:free_plan` key `automation-service`'s
+    `capability_cache_consumer` writes; instagram-service's resource-count/
+    entitlement checks (`workflow_engine.py`'s follow-gate check,
+    `oauth_service.py`'s accounts limit) read it via the same
+    `get_effective_limits`/`get_effective_features` three-tier fallback,
+    unchanged here. Deliberately does NOT touch `watermark:{user_id}` —
+    that key stays purely per-user; Free-tier watermark behavior is
+    unchanged by this project (still instagram-service's own local
+    `free_tier_default`, per `get_watermark_config`)."""
+    assert isinstance(event, FreePlanChangedEvent)
+    await redis_client.set_json(
+        free_plan_cache_key(),
+        EntitlementCacheEntry(
+            subscription_active=False,
+            plan_id=event.plan_id,
+            limits=event.limits,
+            features=event.features,
+            period_start=None,
+            period_end=None,
+        ).model_dump(mode="json"),
+    )
+    logger.info("free_plan_cache.updated", extra={"plan_id": event.plan_id})
+
+
+async def _dispatch(event: BaseEvent) -> None:
+    if isinstance(event, EntitlementChangedEvent):
+        await handle_entitlement_changed(event)
+    elif isinstance(event, FreePlanChangedEvent):
+        await handle_free_plan_changed(event)
+
+
 async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.watermark-cache-consumer", settings.log_level)
@@ -69,8 +108,8 @@ async def run_forever() -> None:
     try:
         await event_consumer.consume(
             queue_name=settings.watermark_events_queue,
-            routing_keys=["entitlement.changed"],
-            handler=handle_entitlement_changed,
+            routing_keys=["entitlement.changed", "plan.free_changed"],
+            handler=_dispatch,
             queue_arguments=dead_letter_queue_arguments(dead_letter_routing_key=DEAD_LETTER_ROUTING_KEY),
         )
         await asyncio.Event().wait()

@@ -26,9 +26,18 @@ is used only when there is no cache entry at all - which, now, is exactly
 user was never populated to begin with; a subscribed-and-then-cancelled or
 overridden-and-never-subscribed user always has an entry, populated
 correctly for either case by `republish_entitlement_for_user`).
+
+Free Plan project (docs/SUPER_ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md §A8/§6e): a missing per-user
+cache entry no longer falls straight through to the caller's hardcoded `free_tier_default`. It first
+tries the single, well-known `entitlement:free_plan` key (`sendlo_shared.cache.entitlement.free_plan_cache_key`)
+- the canonical Free `Plan` row's current `limits`/`features`, kept live by every consuming service's own
+cache consumer reacting to `FreePlanChangedEvent`. Only if *that* is also missing (cold boot, before first
+population - a real but rare bootstrap case) does `free_tier_default` apply, and at that point it is a
+pure disaster-recovery default, not a live-configuration source. This is additive: every existing caller
+keeps passing its own `free_tier_default` exactly as before, unchanged.
 """
 
-from sendlo_shared.cache import EntitlementCacheEntry, entitlement_cache_key
+from sendlo_shared.cache import EntitlementCacheEntry, entitlement_cache_key, free_plan_cache_key
 from sendlo_shared.redis import RedisClient
 
 
@@ -37,33 +46,40 @@ async def get_effective_limits(
 ) -> dict[str, int]:
     """`free_tier_default` is the caller's own product decision (each
     consuming service already has one - e.g. payment-service's
-    `DEFAULT_FREE_TIER_LIMITS`) for what a user with no cache entry at all
-    (never subscribed, never overridden) is entitled to, mirroring
-    `get_watermark_config`'s `free_tier_default` parameter.
+    `DEFAULT_FREE_TIER_LIMITS`) for what a user with no per-user cache entry
+    AND no `entitlement:free_plan` key at all is entitled to - now a pure
+    disaster-recovery fallback, mirroring `get_watermark_config`'s
+    `free_tier_default` parameter.
     """
     cached = await redis_client.get_json(entitlement_cache_key(user_id))
-    if cached is None:
-        return free_tier_default
+    if cached is not None:
+        return EntitlementCacheEntry.model_validate(cached).limits
 
-    entry = EntitlementCacheEntry.model_validate(cached)
-    return entry.limits
+    free_plan_cached = await redis_client.get_json(free_plan_cache_key())
+    if free_plan_cached is not None:
+        return EntitlementCacheEntry.model_validate(free_plan_cached).limits
+
+    return free_tier_default
 
 
 async def get_effective_features(
     redis_client: RedisClient, user_id: str, *, free_tier_default: dict
 ) -> dict:
-    """`features` counterpart to `get_effective_limits` - same fail-open-to-
-    free-tier reasoning (no cache entry at all means Free tier, not an
-    error), same shape of contract. `free_tier_default` is the caller's own
-    product decision (e.g. `{}` - Free tier has no plan-gated features) for
-    a user with no cache entry at all.
+    """`features` counterpart to `get_effective_limits` - same three-tier
+    fallback (per-user cache -> shared `entitlement:free_plan` key ->
+    caller's hardcoded constant). `free_tier_default` is the caller's own
+    product decision (e.g. `{}`) for a user with neither cache entry at
+    all - now a pure disaster-recovery default.
     """
     cached = await redis_client.get_json(entitlement_cache_key(user_id))
-    if cached is None:
-        return free_tier_default
+    if cached is not None:
+        return EntitlementCacheEntry.model_validate(cached).features
 
-    entry = EntitlementCacheEntry.model_validate(cached)
-    return entry.features
+    free_plan_cached = await redis_client.get_json(free_plan_cache_key())
+    if free_plan_cached is not None:
+        return EntitlementCacheEntry.model_validate(free_plan_cached).features
+
+    return free_tier_default
 
 
 async def get_entitlement(redis_client: RedisClient, user_id: str) -> EntitlementCacheEntry | None:

@@ -147,6 +147,9 @@ def get_admin_plan_service(db: AsyncSession = Depends(get_db)) -> AdminPlanServi
         audit_log_repo=AuditLogRepository(db),
         feature_repo=FeatureRepository(db),
         subscription_repo=SubscriptionRepository(db),
+        entitlement_override_repo=EntitlementOverrideRepository(db),
+        event_publisher=event_publisher,
+        subscription_service=get_subscription_service(db),
     )
 
 

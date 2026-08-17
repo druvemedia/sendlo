@@ -44,6 +44,39 @@ async def create_plan(
     return success_response(data=result.get("data"), message="Plan created")
 
 
+# --------------------------------------------------------------------
+# Free Plan (Super Admin Control Plane project, §6f/§6g/D2 — approved):
+# reuses `PlanAdminService`, not a parallel service. Registered BEFORE
+# `PATCH /{plan_id}` below — same routing-order reasoning as
+# payment-service's own `/internal/plans/free` alias (see that module's
+# comment): `{plan_id}` matches any non-slash segment, so `/plans/free`
+# must be tried first or a request would 404/422 against the wrong route.
+# The ONE deliberate difference from every other plan route: the PATCH
+# permission is `plans.free.write`, not `plans.write` — `plans.write` is
+# granted to ADMIN+SUPER_ADMIN today, but the Free plan affects every
+# free-tier user platform-wide, so editing it is SUPER_ADMIN-only (see the
+# RBAC migration seeding this permission with zero explicit role grants —
+# SUPER_ADMIN holds it implicitly).
+# --------------------------------------------------------------------
+@router.get("/free")
+async def get_free_plan(
+    admin_id=Depends(require_permission("plans.read")),
+    service: PlanAdminService = Depends(get_plan_admin_service),
+) -> dict:
+    result = await service.get_free_plan(admin_id=admin_id)
+    return success_response(data=result.get("data"))
+
+
+@router.patch("/free")
+async def update_free_plan(
+    payload: PlanUpdateRequest,
+    admin_id=Depends(require_permission("plans.free.write")),
+    service: PlanAdminService = Depends(get_plan_admin_service),
+) -> dict:
+    result = await service.update_free_plan(admin_id=admin_id, changes=payload.to_changes())
+    return success_response(data=result.get("data"), message="Free plan updated")
+
+
 @router.patch("/{plan_id}")
 async def update_plan(
     plan_id: str,

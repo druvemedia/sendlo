@@ -25,6 +25,19 @@ def entitlement_cache_key(user_id: str) -> str:
     return f"entitlement:{user_id}"
 
 
+def free_plan_cache_key() -> str:
+    """The single, well-known (not per-user) key holding the canonical Free
+    `Plan` row's current `limits`/`features`, written by every consuming
+    service's own cache consumer on `FreePlanChangedEvent`
+    (`sendlo_shared.event_bus.events.FreePlanChangedEvent`) and read by
+    `get_effective_limits`/`get_effective_features` as the fallback tier
+    between "this user has a per-user cache entry" and "caller's own
+    hardcoded free-tier constant". O(1) to write and read regardless of
+    free-tier population size - see
+    docs/SUPER_ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md §A8/§6e."""
+    return "entitlement:free_plan"
+
+
 class EntitlementCacheEntry(BaseModel):
     """The value stored at `entitlement_cache_key(user_id)`. `limits` is
     already the *effective* limits (plan defaults merged with any

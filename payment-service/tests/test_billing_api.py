@@ -121,9 +121,24 @@ def test_plans_current_for_free_user_returns_free_tier_defaults(client):
 
     assert response.status_code == 200
     data = response.json()["data"]
-    assert data["plan"] == "Free"
+    # Super Admin Control Plane project (Free Plan §6c): `plan` is now the
+    # canonical Free `Plan` row (a real object), not a bare "Free" string —
+    # seeded verbatim from these same settings constants (see
+    # alembic/versions/f1a9d3c7e264_free_plan_row.py), so limits/features
+    # still match exactly; only the `plan` field's shape changed. One
+    # deliberate delta: the seeded row also carries an explicit
+    # `workflow.follow_gate: false` (absent from this hardcoded settings
+    # constant, where it was always an implicit `.get(..., False)`
+    # default) — made visible/editable via the Admin Panel, same
+    # enforced value either way.
+    assert data["plan"]["slug"] == "free"
+    assert data["plan"]["name"] == "Free"
     assert data["limits"] == settings.free_tier_limits
-    assert data["features"] == settings.free_tier_features
+    expected_features = {
+        **settings.free_tier_features,
+        "workflow": {**settings.free_tier_features["workflow"], "follow_gate": False},
+    }
+    assert data["features"] == expected_features
 
 
 @pytest.mark.asyncio
@@ -136,7 +151,7 @@ async def test_plans_current_for_subscribed_user_returns_real_plan_limits(client
     response = client.get("/api/v1/plans/current", headers=_auth_header(user_id))
 
     data = response.json()["data"]
-    assert data["plan"] == "Gold"
+    assert data["plan"]["name"] == "Gold"
     assert data["limits"] == {"connected_accounts": 3, "automations": 50}
     assert data["features"] == {"interactive_buttons": True}
 

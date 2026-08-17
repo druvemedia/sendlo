@@ -62,6 +62,27 @@ class PaymentServiceClient:
         )
 
     # ------------------------------------------------------------------
+    # Free Plan convenience alias (Super Admin Control Plane project,
+    # §6g/D2) — proxies payment-service's `/internal/plans/free` alias
+    # routes, which themselves resolve `slug="free"` and delegate to the
+    # exact same `get_plan_by_slug`/`update_plan` service methods every
+    # other plan uses. No parallel Free-Plan-only surface.
+    # ------------------------------------------------------------------
+    async def get_free_plan(self, *, admin_user_id: str, action_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", "/api/v1/internal/plans/free", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    async def update_free_plan(self, *, admin_user_id: str, action_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        return await self._client.request(
+            "PATCH",
+            "/api/v1/internal/plans/free",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            json=changes,
+        )
+
+    # ------------------------------------------------------------------
     # Feature catalog (Admin Control Plane project) — proxies
     # payment-service's `app/api/v1/internal_feature.py`. The DB-backed
     # catalog there is authoritative; admin-service never hardcodes a

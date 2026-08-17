@@ -742,6 +742,30 @@ class EntitlementChangedEvent(BaseEvent):
     period_end: datetime | None = None
 
 
+class FreePlanChangedEvent(BaseEvent):
+    """Published once by payment-service (via admin-service's
+    `PATCH /admin/plans/free`) whenever the canonical Free `Plan` row
+    (`slug="free"`) is updated. Deliberately NOT `EntitlementChangedEvent`
+    reused with a sentinel `user_id` - that field is required/non-nullable
+    by design for every other consumer, and loosening it would weaken a
+    guarantee every other event consumer currently relies on. This event
+    carries no `user_id` at all: it is period-agnostic and applies to the
+    entire free-tier population, not one user. Consumers (each service's
+    own `*_cache_consumer` worker) write this snapshot verbatim to the
+    single well-known `entitlement:free_plan` Redis key (see
+    `sendlo_shared.cache.entitlement.free_plan_cache_key`) - O(1) regardless
+    of free-tier population size, never a per-user fan-out. See
+    `docs/SUPER_ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md` §A8/§6e for the
+    full design.
+    """
+
+    event_name: Literal["plan.free_changed"] = "plan.free_changed"
+
+    plan_id: str
+    limits: dict[str, int] = Field(default_factory=dict)
+    features: dict = Field(default_factory=dict)
+
+
 EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     InstagramAccountConnectedEvent.model_fields["event_name"].default: InstagramAccountConnectedEvent,
     InstagramAccountProfileSnapshotEvent.model_fields["event_name"].default: InstagramAccountProfileSnapshotEvent,
@@ -775,4 +799,5 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     TrialStartedEvent.model_fields["event_name"].default: TrialStartedEvent,
     TrialEndedEvent.model_fields["event_name"].default: TrialEndedEvent,
     EntitlementChangedEvent.model_fields["event_name"].default: EntitlementChangedEvent,
+    FreePlanChangedEvent.model_fields["event_name"].default: FreePlanChangedEvent,
 }

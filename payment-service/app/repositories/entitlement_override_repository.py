@@ -10,7 +10,19 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.enums import SubscriptionStatus
+from app.models.subscription import Subscription
 from app.models.subscription_entitlement_override import SubscriptionEntitlementOverride
+
+# Mirrors `subscription_repository.py`'s own `_NON_TERMINAL` — duplicated
+# locally rather than imported (that one is module-private by convention)
+# since this file needs only the status list, not the repository itself.
+_NON_TERMINAL = (
+    SubscriptionStatus.PENDING,
+    SubscriptionStatus.TRIAL,
+    SubscriptionStatus.ACTIVE,
+    SubscriptionStatus.PAST_DUE,
+)
 
 
 class EntitlementOverrideRepository:
@@ -20,6 +32,24 @@ class EntitlementOverrideRepository:
     async def get_by_user_id(self, user_id: uuid.UUID) -> SubscriptionEntitlementOverride | None:
         stmt = select(SubscriptionEntitlementOverride).where(SubscriptionEntitlementOverride.user_id == user_id)
         return await self._session.scalar(stmt)
+
+    async def list_user_ids_without_active_subscription(self) -> list[uuid.UUID]:
+        """Free Plan propagation "Population B" (Super Admin Control Plane
+        project, §A8/§6e) — every user with an entitlement override AND no
+        current non-terminal subscription, i.e. every override-holding
+        user whose effective entitlement's base layer is the Free plan,
+        not a real subscribed `Plan`. Bounded by definition — an
+        admin-authored override is a rare, deliberate action, never the
+        majority of the user base — so it's safe to enumerate and
+        republish one-by-one here, unlike the unbounded free-tier
+        population at large (Population A), which is handled by the
+        shared `entitlement:free_plan` Redis key instead, not a per-user
+        query."""
+        non_terminal_user_ids = select(Subscription.user_id).where(Subscription.status.in_(_NON_TERMINAL))
+        stmt = select(SubscriptionEntitlementOverride.user_id).where(
+            SubscriptionEntitlementOverride.user_id.not_in(non_terminal_user_ids)
+        )
+        return list(await self._session.scalars(stmt))
 
     async def get_by_subscription_id(self, subscription_id: uuid.UUID) -> SubscriptionEntitlementOverride | None:
         """Deprecation-window compatibility only — `subscription_id` is no

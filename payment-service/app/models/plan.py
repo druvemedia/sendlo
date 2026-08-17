@@ -1,7 +1,9 @@
 """The `payment.plans` table: purchasable plans. `amount`/`currency` are the
 single source of truth for checkout pricing — `CheckoutService` never trusts
-a client-supplied amount, it always reads this row. No plan-authoring API
-exists (see the 10 API routes); rows are seeded via `app/scripts/seed_plans.py`.
+a client-supplied amount, it always reads this row. Initial rows are seeded
+via `app/scripts/seed_plans.py`; `app/api/v1/internal_plan.py`
+(`AdminPlanService`) is the live plan-authoring API used for every edit
+after that.
 """
 
 from datetime import datetime
@@ -13,6 +15,18 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.models.base import Base
 from app.models.enums import BillingInterval
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
+
+# Reserved, immutable identity for the one canonical Free plan row (Super
+# Admin Control Plane project — see
+# docs/SUPER_ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md §A8/§6a). Seeded by
+# `alembic/versions/f1a9d3c7e264_free_plan_row.py`. `AdminPlanService`
+# rejects `create_plan`/`duplicate_plan` targeting this slug and refuses
+# `archive_plan`/`delete_plan` on the row that has it — a second plan can
+# never claim this identity, and this one can never be removed. Same
+# pattern as `e5b9c3a17d84_enterprise_plan_row.py`'s `ENTERPRISE_PLAN_ID`,
+# but keyed by slug (looked up, not hardcoded as a UUID) since application
+# code needs to *recognize* this row generically, not just seed it once.
+FREE_PLAN_SLUG = "free"
 
 
 class Plan(Base, UUIDPrimaryKeyMixin, TimestampMixin):

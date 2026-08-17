@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 
 from app.core.config import Settings
 from app.models.enums import BillingInterval, RenewalMode, SubscriptionStatus
-from app.models.plan import Plan
+from app.models.plan import FREE_PLAN_SLUG, Plan
 from app.models.subscription import Subscription
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.entitlement_override_repository import EntitlementOverrideRepository
@@ -893,22 +893,32 @@ class SubscriptionService:
             if self._entitlement_overrides is not None
             else None
         )
+        # Super Admin Control Plane project (Free Plan §6c): the base
+        # layer is now the canonical Free `Plan` row (`slug="free"`), not
+        # `self._settings.free_tier_limits`/`features` directly -
+        # `settings.free_tier_*` remains only as a disaster-recovery
+        # fallback for the extreme bootstrap case where the seeding
+        # migration hasn't run yet. Mirrors `BillingService.get_current_plan`'s
+        # identical change so the two never disagree.
+        free_plan = await self._plans.get_by_slug(FREE_PLAN_SLUG)
+        base_limits = free_plan.limits if free_plan is not None else self._settings.free_tier_limits
+        base_features = free_plan.features if free_plan is not None else self._settings.free_tier_features
         limits = compute_effective_limits(
-            plan_limits=self._settings.free_tier_limits,
+            plan_limits=base_limits,
             override=override_row.limits_override if override_row else None,
         )
         features = compute_effective_features(
-            plan_features=self._settings.free_tier_features,
+            plan_features=base_features,
             override=override_row.features_override if override_row else None,
         )
-        watermark_data = self._settings.free_tier_features.get("branding", {}).get("watermark")
+        watermark_data = base_features.get("branding", {}).get("watermark")
         watermark = WatermarkConfig.model_validate(watermark_data) if watermark_data else None
 
         await self._event_publisher.publish(
             EntitlementChangedEvent(
                 user_id=str(user_id),
                 subscription_id=None,
-                plan_id=None,
+                plan_id=str(free_plan.id) if free_plan is not None else None,
                 subscription_active=False,
                 trial=False,
                 effective_until=None,
