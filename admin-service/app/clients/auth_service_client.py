@@ -66,6 +66,15 @@ class AuthServiceClient:
             "POST", f"/api/v1/internal/users/{user_id}/restore", admin_user_id=admin_user_id, action_id=action_id
         )
 
+    async def purge_user(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        """Super Admin Control Plane project — one step of the cross-service
+        user hard-delete saga (see `app/services/user_deletion_service.py`).
+        Physically removes the row; distinct from `delete_user` above
+        (soft-delete)."""
+        return await self._client.request(
+            "DELETE", f"/api/v1/internal/users/{user_id}/purge", admin_user_id=admin_user_id, action_id=action_id
+        )
+
     async def request_password_reset_otp(self, *, admin_user_id: str, action_id: str, email: str) -> dict[str, Any]:
         """`admin_user_id` here is the TARGET admin the reset concerns, not
         necessarily an authenticated caller — the self-service "forgot

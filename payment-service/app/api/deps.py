@@ -29,6 +29,7 @@ from app.services.razorpay_provider import RazorpayProvider
 from app.services.subscription_service import SubscriptionService
 from app.services.webhook_service import RazorpayWebhookService
 from app.services.admin_plan_service import AdminPlanService
+from app.services.admin_purge_service import AdminPurgeService
 from app.services.entitlement_override_service import EntitlementOverrideService
 from app.services.feature_admin_service import FeatureAdminService
 from sendlo_shared.redis import build_rate_limit_dependency
@@ -150,6 +151,12 @@ def get_admin_plan_service(db: AsyncSession = Depends(get_db)) -> AdminPlanServi
         entitlement_override_repo=EntitlementOverrideRepository(db),
         event_publisher=event_publisher,
         subscription_service=get_subscription_service(db),
+    )
+
+
+def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeService:
+    return AdminPurgeService(
+        subscription_repo=SubscriptionRepository(db), entitlement_override_repo=EntitlementOverrideRepository(db)
     )
 
 

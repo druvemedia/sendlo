@@ -21,19 +21,24 @@ from app.repositories.rbac_repository import RbacRepository
 from app.services.rbac_service import RbacService
 from sendlo_shared.security import hash_password
 
-# The complete, current permission catalog (19 codes: 11 pre-existing +
+# The complete, current permission catalog (23 codes: 11 pre-existing +
 # 7 added by the e6a2c9f3d817 migration + 1 added by the Super Admin
-# Control Plane project's a9c2e5f708b4 migration, `plans.free.write`).
-# Exact set, not a subset — a new permission code added later without
-# updating this list will fail `test_matrix_covers_every_seeded_permission_code`
+# Control Plane project's a9c2e5f708b4 migration (`plans.free.write`) + 2
+# added by that same project's c7d4b91a2e63 migration
+# (`automations.read`/`instagram.read`) + 1 added by that same project's
+# d3b7f92c460a migration (`users.hard_delete`) + 1 added by that same
+# project's f6a1c9d3e872 migration (`subscriptions.hard_delete`). Exact
+# set, not a subset — a new permission code added later without updating
+# this list will fail `test_matrix_covers_every_seeded_permission_code`
 # below, forcing a deliberate decision about every role's grant rather
 # than a silent gap.
 ALL_PERMISSION_CODES = {
     "dashboard.read", "users.read", "users.update", "users.suspend", "users.delete", "users.restore",
+    "users.hard_delete",
     "plans.read", "plans.write", "plans.delete", "plans.free.write",
-    "subscriptions.read", "subscriptions.write",
+    "subscriptions.read", "subscriptions.write", "subscriptions.hard_delete",
     "payments.read", "audit_logs.read", "admins.manage", "roles.manage", "usage.read",
-    "features.read", "features.write",
+    "features.read", "features.write", "automations.read", "instagram.read",
 }
 
 # role -> exact set of permission codes it should hold (SUPER_ADMIN excluded — see module docstring).
@@ -43,18 +48,21 @@ EXPECTED_MATRIX: dict[str, set[str]] = {
         "plans.read", "plans.write", "plans.delete",
         "subscriptions.read", "subscriptions.write",
         "payments.read", "audit_logs.read", "usage.read",
-        "features.read", "features.write",
+        "features.read", "features.write", "automations.read", "instagram.read",
     },
     "SUPPORT": {
         "dashboard.read", "users.read", "users.update", "users.suspend", "users.restore",
-        "subscriptions.read", "usage.read", "features.read",
+        "subscriptions.read", "usage.read", "features.read", "automations.read", "instagram.read",
     },
     "OPERATIONS": {
         "dashboard.read", "users.read", "users.update", "users.suspend", "users.restore",
-        "subscriptions.read", "usage.read", "features.read",
+        "subscriptions.read", "usage.read", "features.read", "automations.read", "instagram.read",
     },
     "ANALYST": {"dashboard.read", "users.read", "features.read"},
-    "FINANCE": {"dashboard.read", "plans.read", "subscriptions.read", "payments.read", "usage.read", "features.read"},
+    "FINANCE": {
+        "dashboard.read", "plans.read", "subscriptions.read", "payments.read", "usage.read", "features.read",
+        "automations.read", "instagram.read",
+    },
 }
 
 
@@ -157,3 +165,46 @@ async def test_super_admin_can_write_the_free_plan(db_session):
     service = RbacService(RbacRepository(db_session))
 
     assert await service.has_permission(admin_id, "plans.free.write") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role_name", ["ADMIN", "SUPPORT", "OPERATIONS", "ANALYST", "FINANCE"])
+async def test_only_super_admin_can_hard_delete_users(db_session, role_name):
+    """Super Admin Control Plane project (Part C1/H5): `users.hard_delete`
+    is granted to zero roles explicitly (see d3b7f92c460a's migration) —
+    every non-SUPER_ADMIN role, including ADMIN (which already holds the
+    narrower `users.delete` soft-delete permission), must be denied this
+    irreversible, cross-service action."""
+    admin_id = await _create_admin_with_role(db_session, role_name)
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, "users.hard_delete") is False
+
+
+@pytest.mark.asyncio
+async def test_super_admin_can_hard_delete_users(db_session):
+    admin_id = await _create_admin_with_role(db_session, "SUPER_ADMIN")
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, "users.hard_delete") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role_name", ["ADMIN", "SUPPORT", "OPERATIONS", "ANALYST", "FINANCE"])
+async def test_only_super_admin_can_hard_delete_subscriptions(db_session, role_name):
+    """Super Admin Control Plane project (Part C2): `subscriptions.hard_delete`
+    is granted to zero roles explicitly (see f6a1c9d3e872's migration) —
+    every non-SUPER_ADMIN role, including ADMIN (which already holds the
+    broader `subscriptions.write`), must be denied this irreversible action."""
+    admin_id = await _create_admin_with_role(db_session, role_name)
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, "subscriptions.hard_delete") is False
+
+
+@pytest.mark.asyncio
+async def test_super_admin_can_hard_delete_subscriptions(db_session):
+    admin_id = await _create_admin_with_role(db_session, "SUPER_ADMIN")
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, "subscriptions.hard_delete") is True

@@ -103,3 +103,22 @@ async def admin_cancel_subscription(
         admin_id=admin_id, subscription_id=subscription_id, refund=payload.refund, reason=payload.reason
     )
     return success_response(data=result.get("data"), message="Subscription cancelled")
+
+
+@router.delete("/{subscription_id}")
+async def hard_delete_subscription(
+    subscription_id: str,
+    # `subscriptions.hard_delete` — SUPER_ADMIN only (zero explicit role
+    # grants, see the `f6a1c9d3e872` migration). Deliberately separate
+    # from `subscriptions.write` (cancel/admin-assign, ADMIN-held) — this
+    # is irreversible.
+    admin_id=Depends(require_permission("subscriptions.hard_delete")),
+    service: EntitlementOverrideAdminService = Depends(get_entitlement_override_admin_service),
+) -> dict:
+    """Cancel and Delete are NOT the same operation (spec §7). Cancel
+    (above) leaves the subscription historically available; this
+    physically removes the row — blocked (409) unless the subscription is
+    already CANCELLED/EXPIRED and has zero payment history, enforced in
+    payment-service's `SubscriptionService.hard_delete_subscription`."""
+    result = await service.hard_delete_subscription(admin_id=admin_id, subscription_id=subscription_id)
+    return success_response(data=result.get("data"), message="Subscription deleted")

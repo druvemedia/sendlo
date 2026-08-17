@@ -210,6 +210,37 @@ class EntitlementOverrideAdminService:
         )
         return result
 
+    async def hard_delete_subscription(self, *, admin_id: uuid.UUID, subscription_id: str) -> dict:
+        """Super Admin Control Plane project (Part C2) — physical row
+        removal, distinct from `admin_cancel_subscription` below (a state
+        transition; the row remains). Reference-protection (payment
+        history) and status-eligibility (must already be CANCELLED/EXPIRED)
+        live entirely in payment-service's `SubscriptionService`; a `409`
+        from there passes straight through, unchanged."""
+        action_id = str(uuid.uuid4())
+        try:
+            result = await self._client.hard_delete_subscription(
+                admin_user_id=str(admin_id), action_id=action_id, subscription_id=subscription_id
+            )
+        except AppException as exc:
+            await self._audit_log_repo.record(
+                admin_user_id=admin_id,
+                action="subscription.hard_deleted",
+                target_type="subscription",
+                target_id=subscription_id,
+                payload={"action_id": action_id, "service": "payment-service", "success": False, "error": exc.message},
+            )
+            raise
+
+        await self._audit_log_repo.record(
+            admin_user_id=admin_id,
+            action="subscription.hard_deleted",
+            target_type="subscription",
+            target_id=subscription_id,
+            payload={"action_id": action_id, "service": "payment-service", "success": True},
+        )
+        return result
+
     async def admin_cancel_subscription(
         self, *, admin_id: uuid.UUID, subscription_id: str, refund: bool, reason: str | None
     ) -> dict:

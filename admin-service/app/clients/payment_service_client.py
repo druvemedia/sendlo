@@ -83,6 +83,15 @@ class PaymentServiceClient:
         )
 
     # ------------------------------------------------------------------
+    # User hard-delete saga (Super Admin Control Plane project) — see
+    # `app/services/user_deletion_service.py`.
+    # ------------------------------------------------------------------
+    async def purge_user(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "DELETE", f"/api/v1/internal/users/{user_id}/purge", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    # ------------------------------------------------------------------
     # Feature catalog (Admin Control Plane project) — proxies
     # payment-service's `app/api/v1/internal_feature.py`. The DB-backed
     # catalog there is authoritative; admin-service never hardcodes a
@@ -223,6 +232,16 @@ class PaymentServiceClient:
             admin_user_id=admin_user_id,
             action_id=action_id,
             json={"refund": refund, "reason": reason},
+        )
+
+    async def hard_delete_subscription(self, *, admin_user_id: str, action_id: str, subscription_id: str) -> dict[str, Any]:
+        """Super Admin Control Plane project (Part C2) — physical row
+        removal, distinct from `admin_cancel_subscription` above."""
+        return await self._client.request(
+            "DELETE",
+            f"/api/v1/internal/subscriptions/{subscription_id}",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
         )
 
     async def list_payments(

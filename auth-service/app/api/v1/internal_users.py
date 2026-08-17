@@ -111,3 +111,20 @@ async def admin_restore_user(
 ) -> dict:
     user = await service.restore(user_id=user_id)
     return success_response(data=UserResponse.from_user(user).model_dump(mode="json"), message="User restored")
+
+
+@router.delete("/users/{user_id}/purge")
+async def admin_purge_user(
+    user_id: uuid.UUID,
+    _caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminUserService = Depends(get_admin_user_service),
+) -> dict:
+    """Super Admin Control Plane project — physical row deletion, distinct
+    from `DELETE /users/{user_id}` above (soft-delete). One step of
+    admin-service's cross-service deletion saga
+    (Part C1/H5 of the plan) — never called directly by a human, only by
+    admin-service's saga orchestrator, which is why this has no
+    reason/confirmation parameter of its own: that confirmation already
+    happened once, at the saga's entry point in admin-service."""
+    await service.hard_delete(user_id=user_id)
+    return success_response(data={"purged": True}, message="User permanently deleted")

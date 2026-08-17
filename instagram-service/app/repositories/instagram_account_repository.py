@@ -5,7 +5,7 @@ those are service-layer concerns (see Milestone 4).
 import uuid
 from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -165,6 +165,19 @@ class InstagramAccountRepository:
         stmt = select(InstagramAccount).where(InstagramAccount.user_id == user_id)
         return list(await self._session.scalars(stmt))
 
+    # ------------------------------------------------------------------
+    # User hard-delete saga (Super Admin Control Plane project, Part
+    # C1/H5) — used only by `AdminPurgeService.purge_user`, AFTER that
+    # service has already made a best-effort attempt to revoke each
+    # account's Meta-side webhook subscription (see that module — a real
+    # external side effect, not just a DB row, per the plan's own explicit
+    # requirement).
+    # ------------------------------------------------------------------
+    async def delete_for_user(self, user_id: uuid.UUID) -> int:
+        result = await self._session.execute(delete(InstagramAccount).where(InstagramAccount.user_id == user_id))
+        await self._session.flush()
+        return result.rowcount or 0
+
     async def get_connected_for_user(self, user_id: uuid.UUID) -> InstagramAccount | None:
         """Unlike `list_for_user` (returns both connected and disconnected
         rows), this is "the account satisfying Milestone 10's capability
@@ -202,3 +215,49 @@ class InstagramAccountRepository:
         `access_token`/`token_expires_at`/`last_refreshed_at` directly.
         """
         await self._session.flush()
+
+    # ------------------------------------------------------------------
+    # Admin-scoped (Super Admin Control Plane project) — used only by
+    # `app/api/v1/internal_instagram_account.py`. Every other method above
+    # is scoped to one `user_id`; these deliberately are not. Unlike
+    # `list_all()` above (a full unpaginated dump for a one-off replay
+    # script), these are request-path-safe.
+    # ------------------------------------------------------------------
+    async def list_page(self, *, offset: int, limit: int, connected: bool | None = None) -> tuple[list[InstagramAccount], int]:
+        """All-users, paginated listing for the Admin Panel's Instagram
+        screen — mirrors `payment-service`'s `SubscriptionRepository.list_page`
+        shape exactly."""
+        filters = [InstagramAccount.connected == connected] if connected is not None else []
+        total = int(
+            await self._session.scalar(select(func.count()).select_from(InstagramAccount).where(*filters)) or 0
+        )
+        stmt = (
+            select(InstagramAccount).where(*filters).order_by(InstagramAccount.created_at.desc())
+            .offset(offset).limit(limit)
+        )
+        items = list(await self._session.scalars(stmt))
+        return items, total
+
+    async def count_summary(self) -> dict[str, int]:
+        """Total/connected/disconnected/token-expired counts for the Admin
+        Panel's Instagram overview tile, one query. "Token expired" is
+        computed the same way `oauth_service.py`'s own status derivation
+        does — `token_expires_at <= now()` — not a stored status column
+        (see `InstagramAccount`'s own docstring: state is derived, not
+        stored, by design)."""
+        now = func.now()
+        stmt = select(
+            func.count().label("total"),
+            func.count().filter(InstagramAccount.connected.is_(True)).label("connected"),
+            func.count().filter(InstagramAccount.connected.is_(False)).label("disconnected"),
+            func.count().filter(InstagramAccount.token_expires_at.isnot(None), InstagramAccount.token_expires_at <= now).label(
+                "token_expired"
+            ),
+        )
+        row = (await self._session.execute(stmt)).one()
+        return {
+            "total": row.total,
+            "connected": row.connected,
+            "disconnected": row.disconnected,
+            "token_expired": row.token_expired,
+        }

@@ -15,7 +15,7 @@ catch that and translate it to `sendlo_shared.exceptions.ConflictException`.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.automation import Automation
@@ -175,3 +175,63 @@ class AutomationRepository:
     async def soft_delete(self, automation: Automation) -> None:
         automation.deleted_at = datetime.now(timezone.utc)
         await self._session.flush()
+
+    # ------------------------------------------------------------------
+    # Admin-scoped (Super Admin Control Plane project) — used only by
+    # `app/api/v1/internal_automation.py`. Every other method above is
+    # scoped to one `user_id`; these deliberately are not.
+    # ------------------------------------------------------------------
+    async def list_page(
+        self, *, offset: int, limit: int, enabled: bool | None = None, include_deleted: bool = False
+    ) -> tuple[list[Automation], int]:
+        """All-users, paginated listing for the Admin Panel's Automations
+        screen — mirrors `payment-service`'s `SubscriptionRepository.list_page`
+        shape exactly (same count-then-page pattern, same admin-only scope)."""
+        filters = []
+        if not include_deleted:
+            filters.append(Automation.deleted_at.is_(None))
+        if enabled is not None:
+            filters.append(Automation.enabled == enabled)
+
+        total = int(
+            await self._session.scalar(select(func.count()).select_from(Automation).where(*filters)) or 0
+        )
+        stmt = select(Automation).where(*filters).order_by(Automation.created_at.desc()).offset(offset).limit(limit)
+        items = list(await self._session.scalars(stmt))
+        return items, total
+
+    # ------------------------------------------------------------------
+    # User hard-delete saga (Super Admin Control Plane project, Part
+    # C1/H5) — used only by `AdminPurgeService.purge_user`. Automation
+    # rows are creator-owned, non-financial content: SERVICE DELETE, not
+    # RETENTION.
+    # ------------------------------------------------------------------
+    async def clear_workflow_links_for_user(self, user_id: uuid.UUID) -> None:
+        """Breaks `Automation.workflow_id`'s reference before workflows are
+        deleted — `Workflow.automation_id` also FKs back to `Automation`,
+        so this two-table cycle must be broken in this direction first or
+        deleting `workflows` would violate the FK constraint."""
+        await self._session.execute(
+            update(Automation).where(Automation.user_id == user_id).values(workflow_id=None, workflow_version=None)
+        )
+        await self._session.flush()
+
+    async def delete_for_user(self, user_id: uuid.UUID) -> int:
+        """Hard-delete every automation this user owns. Call
+        `clear_workflow_links_for_user` and the workflow-side deletes
+        first — see `AdminPurgeService.purge_user`'s ordering."""
+        result = await self._session.execute(delete(Automation).where(Automation.user_id == user_id))
+        await self._session.flush()
+        return result.rowcount or 0
+
+    async def count_summary(self) -> dict[str, int]:
+        """Total/active/paused/soft-deleted counts for the Admin Panel's
+        Automations overview tile — one query, not four round-trips."""
+        stmt = select(
+            func.count().label("total"),
+            func.count().filter(Automation.deleted_at.is_(None), Automation.enabled.is_(True)).label("active"),
+            func.count().filter(Automation.deleted_at.is_(None), Automation.enabled.is_(False)).label("paused"),
+            func.count().filter(Automation.deleted_at.isnot(None)).label("deleted"),
+        )
+        row = (await self._session.execute(stmt)).one()
+        return {"total": row.total, "active": row.active, "paused": row.paused, "deleted": row.deleted}

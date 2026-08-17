@@ -24,7 +24,13 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_admin_service_caller, get_db, get_entitlement_override_service, get_subscription_service
+from app.api.deps import (
+    get_admin_purge_service,
+    get_admin_service_caller,
+    get_db,
+    get_entitlement_override_service,
+    get_subscription_service,
+)
 from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
 from app.schemas.internal_admin import (
@@ -34,6 +40,7 @@ from app.schemas.internal_admin import (
     EntitlementOverrideResponse,
     InternalSubscriptionResponse,
 )
+from app.services.admin_purge_service import AdminPurgeService
 from app.services.entitlement_override_service import EntitlementOverrideService
 from app.services.subscription_service import SubscriptionService
 from sendlo_shared.exceptions import NotFoundException
@@ -144,6 +151,23 @@ async def delete_entitlement_override(
     )
 
 
+@router.delete("/users/{user_id}/purge")
+async def purge_user(
+    user_id: uuid.UUID,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminPurgeService = Depends(get_admin_purge_service),
+) -> dict:
+    """One step of admin-service's cross-service user hard-delete saga —
+    see `app/services/admin_purge_service.py` for the retention policy
+    (entitlement overrides hard-deleted; payments never touched;
+    subscriptions hard-deleted only if they have zero payment history).
+    Never called directly by a human; no reason/confirmation parameter of
+    its own, since that confirmation already happened once at the saga's
+    entry point in admin-service."""
+    result = await service.purge_user(user_id)
+    return success_response(data=result, message="Payment-service data purged")
+
+
 @router.post("/subscriptions/admin-assign")
 async def admin_assign_plan(
     payload: AdminAssignPlanRequest,
@@ -181,3 +205,19 @@ async def admin_cancel_subscription(
         data=InternalSubscriptionResponse.model_validate(subscription).model_dump(mode="json"),
         message="Subscription cancelled",
     )
+
+
+@router.delete("/subscriptions/{subscription_id}")
+async def hard_delete_subscription(
+    subscription_id: uuid.UUID,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    subscription_service: SubscriptionService = Depends(get_subscription_service),
+) -> dict:
+    """Super Admin Control Plane project (Part C2) — physical row removal,
+    distinct from `admin-cancel` above (a state transition; the row and
+    payment history remain). See `SubscriptionService.hard_delete_subscription`
+    for the CANCELLED/EXPIRED-only + zero-payment-history guard."""
+    await subscription_service.hard_delete_subscription(
+        subscription_id=subscription_id, admin_user_id=caller.admin_user_id
+    )
+    return success_response(data={"deleted": True}, message="Subscription deleted")

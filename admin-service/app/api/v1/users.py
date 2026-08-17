@@ -12,20 +12,27 @@ entry on both success and failure — see those services' own docstrings.
 
 import uuid
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 
 from app.api.deps import (
     get_auth_service_client,
     get_entitlement_override_admin_service,
     get_user_admin_service,
+    get_user_deletion_service,
     require_permission,
 )
 from app.clients.auth_service_client import AuthServiceClient
 from app.core.config import get_settings
+from app.schemas.deletion_operation import (
+    DeletionOperationResponse,
+    DeletionOperationStepResponse,
+    HardDeleteUserRequest,
+)
 from app.schemas.entitlement_override import EntitlementOverrideRequest
 from app.schemas.user_admin import UserDeleteRequest, UserSetStatusRequest, UserUpdateRequest
 from app.services.entitlement_override_admin_service import EntitlementOverrideAdminService
 from app.services.user_admin_service import UserAdminService
+from app.services.user_deletion_service import UserDeletionService
 from sendlo_shared.responses import ResponseMetadata, success_response
 
 router = APIRouter(prefix="/users")
@@ -112,6 +119,43 @@ async def restore_user(
 ) -> dict:
     result = await service.restore_user(admin_id=admin_id, user_id=user_id)
     return success_response(data=result.get("data"), message="User restored")
+
+
+@router.post("/{user_id}/hard-delete", status_code=202)
+async def hard_delete_user(
+    user_id: str,
+    payload: HardDeleteUserRequest,
+    response: Response,
+    # `users.hard_delete` — SUPER_ADMIN only (zero explicit role grants,
+    # see the `d3b7f92c460a` migration). Deliberately separate from
+    # `users.delete` (soft-delete, ADMIN-held) — this is irreversible and
+    # cross-service.
+    admin_id=Depends(require_permission("users.hard_delete")),
+    service: UserDeletionService = Depends(get_user_deletion_service),
+) -> dict:
+    """Kicks off the cross-service hard-delete saga (Part C1/H5 of the
+    plan) and returns immediately once every step has been attempted —
+    `202 Accepted`, never a bare `200`, because this is NOT a single
+    atomic operation: `status` may be `PARTIALLY_FAILED` if any owning
+    service's purge step failed, in which case `POST
+    /admin/operations/{operation_id}/retry` retries just that step.
+    Records are retained/anonymized per service according to the approved
+    plan (financial records in payment-service are never deleted) — this
+    is a real, audited, irreversible action, gated accordingly."""
+    operation = await service.start(user_id=uuid.UUID(user_id), admin_id=admin_id, reason=payload.reason)
+    _, steps = await service.get_operation(operation.id)
+    response.headers["Location"] = f"/api/v1/admin/operations/{operation.id}"
+    data = DeletionOperationResponse(
+        id=operation.id,
+        type=operation.type,
+        target_id=operation.target_id,
+        status=operation.status,
+        reason=operation.reason,
+        started_at=operation.started_at,
+        completed_at=operation.completed_at,
+        steps=[DeletionOperationStepResponse.model_validate(s) for s in steps],
+    ).model_dump(mode="json")
+    return success_response(data=data, message="User hard-delete operation started")
 
 
 # ------------------------------------------------------------------

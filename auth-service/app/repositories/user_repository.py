@@ -187,6 +187,23 @@ class UserRepository:
         user.is_active = is_active
         await self._session.flush()
 
+    async def hard_delete(self, user: User) -> None:
+        """Super Admin Control Plane project — physically removes the row.
+        `Session.user_id` has a real, same-schema FK with
+        `ondelete="CASCADE"` (see `app/models/session.py`), so this also
+        removes every session for this user at the database level, no
+        separate call needed. `LoginAttempt` has no FK to `users` by
+        design (an anti-fraud log keyed by identifier strings, meant to
+        survive even an unknown/deleted identifier) — it is deliberately
+        left untouched, matching the approved retention design (Super
+        Admin Control Plane plan, Part C1). Only ever called after
+        `AdminUserService.hard_delete` has already required the caller's
+        confirmation/reason — this repository method itself has no
+        additional guard, mirroring `PlanRepository.delete`'s own
+        "the service layer is where the checks live" convention."""
+        await self._session.delete(user)
+        await self._session.flush()
+
     async def admin_update_profile(self, user: User, *, name: str | None = None, phone: str | None = None) -> None:
         """Admin-driven profile edit — unlike `update_name`/`update_phone`
         (used by the self-service, OTP-verified flows), this never sets

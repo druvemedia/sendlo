@@ -5,10 +5,16 @@ from fastapi import APIRouter, Depends
 from app.api.deps import require_capability
 from app.api.v1.automation import router as automation_router
 from app.api.v1.builder import router as builder_router
+from app.api.v1.internal_automation import router as internal_automation_router
 from app.api.v1.message_template import router as message_template_router
 from app.api.v1.workflow import router as workflow_router
 
 api_router = APIRouter()
+# Admin-scoped, read-only, gated by the shared ADMIN_SERVICE_CREDENTIAL
+# instead of a creator JWT (Super Admin Control Plane project). Not
+# registered in `infra/nginx/conf.d/sendlo.conf`'s public ingress —
+# internal-network-only, same as every other service's `/internal/*`.
+api_router.include_router(internal_automation_router, prefix="/internal", tags=["internal-admin"])
 # Milestone 10: gated once, here, rather than duplicated across each of the
 # five Automation CRUD endpoints.
 api_router.include_router(

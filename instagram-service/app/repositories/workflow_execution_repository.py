@@ -9,7 +9,7 @@ live in one file, since both sides operate on the same two tables.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -335,3 +335,22 @@ class WorkflowExecutionRepository:
         if step.started_at is not None:
             step.duration_ms = int((step.finished_at - step.started_at).total_seconds() * 1000)
         await self._session.flush()
+
+    # ------------------------------------------------------------------
+    # User hard-delete saga (Super Admin Control Plane project, Part
+    # C1/H5) — used only by `AdminPurgeService.purge_user`. Steps must be
+    # deleted before executions (`WorkflowExecutionStep.workflow_execution_id`
+    # FKs to `WorkflowExecution`, no `ondelete=CASCADE`).
+    # ------------------------------------------------------------------
+    async def delete_steps_for_user(self, user_id: uuid.UUID) -> int:
+        execution_ids = select(WorkflowExecution.id).where(WorkflowExecution.user_id == user_id)
+        result = await self._session.execute(
+            delete(WorkflowExecutionStep).where(WorkflowExecutionStep.workflow_execution_id.in_(execution_ids))
+        )
+        await self._session.flush()
+        return result.rowcount or 0
+
+    async def delete_for_user(self, user_id: uuid.UUID) -> int:
+        result = await self._session.execute(delete(WorkflowExecution).where(WorkflowExecution.user_id == user_id))
+        await self._session.flush()
+        return result.rowcount or 0

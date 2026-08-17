@@ -4,10 +4,11 @@ Razorpay calls live in `SubscriptionService`, not here."""
 import uuid
 from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import RenewalMode, SubscriptionStatus
+from app.models.payment import Payment
 from app.models.subscription import Subscription
 
 _NON_TERMINAL = (
@@ -191,6 +192,37 @@ class SubscriptionRepository:
             (Subscription.plan_id == plan_id) | (Subscription.pending_plan_id == plan_id)
         )
         return int(await self._session.scalar(stmt) or 0)
+
+    async def list_ids_for_user(self, user_id: uuid.UUID) -> list[uuid.UUID]:
+        """Every subscription id this user has ever had, any status —
+        used by `AdminPurgeService` to determine the purge candidate set."""
+        stmt = select(Subscription.id).where(Subscription.user_id == user_id)
+        return list(await self._session.scalars(stmt))
+
+    async def list_ids_referenced_by_payments(self, subscription_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+        """Which of `subscription_ids` have at least one `Payment` row
+        pointing at them — used by `AdminPurgeService` (Super Admin
+        Control Plane project, Part C1) to decide which subscriptions may
+        be hard-deleted for a user being purged: `payments.subscription_id`
+        FKs to this table with no `ondelete` clause (RESTRICT by default),
+        and `Payment` rows are a financial record that must never be
+        deleted, so a subscription with payment history is retained
+        (orphaned reference, no FK to break since `subscriptions.user_id`
+        has no FK to `auth.users` either) rather than force-deleted."""
+        if not subscription_ids:
+            return set()
+        stmt = select(Payment.subscription_id).where(Payment.subscription_id.in_(subscription_ids)).distinct()
+        return {row for row in await self._session.scalars(stmt) if row is not None}
+
+    async def delete_by_ids(self, subscription_ids: list[uuid.UUID]) -> int:
+        """Hard-delete exactly these rows — callers (`AdminPurgeService`)
+        are responsible for having already excluded anything
+        payment-referenced via `list_ids_referenced_by_payments`."""
+        if not subscription_ids:
+            return 0
+        result = await self._session.execute(delete(Subscription).where(Subscription.id.in_(subscription_ids)))
+        await self._session.flush()
+        return result.rowcount or 0
 
     async def list_pending_cancellation_due(self, *, now: datetime) -> list[Subscription]:
         """`subscription_worker`'s period-end cancellation enforcement sweep

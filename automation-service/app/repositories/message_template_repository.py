@@ -6,7 +6,7 @@ persists whatever it's given (same split as `AutomationRepository`).
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import MessageTemplateType
@@ -69,3 +69,15 @@ class MessageTemplateRepository:
     async def soft_delete(self, template: MessageTemplate) -> None:
         template.deleted_at = datetime.now(timezone.utc)
         await self._session.flush()
+
+    # ------------------------------------------------------------------
+    # User hard-delete saga (Super Admin Control Plane project, Part
+    # C1/H5) — used only by `AdminPurgeService.purge_user`. Message
+    # templates are standalone (not FK-linked to `Automation`/`Workflow`,
+    # per this table's own docstring), so no ordering dependency on the
+    # automation/workflow purge steps.
+    # ------------------------------------------------------------------
+    async def delete_for_user(self, user_id: uuid.UUID) -> int:
+        result = await self._session.execute(delete(MessageTemplate).where(MessageTemplate.user_id == user_id))
+        await self._session.flush()
+        return result.rowcount or 0

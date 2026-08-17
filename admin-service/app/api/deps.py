@@ -25,6 +25,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.clients.analytics_service_client import AnalyticsServiceClient
 from app.clients.auth_service_client import AuthServiceClient
 from app.clients.payment_service_client import PaymentServiceClient
+from app.clients.automation_service_client import AutomationServiceClient
+from app.clients.instagram_service_client import InstagramServiceClient
 from app.clients.usage_service_client import UsageServiceClient
 from app.core.config import get_settings
 from app.core.redis import redis_client
@@ -32,6 +34,7 @@ from app.db.session import get_db
 from app.repositories.admin_session_repository import AdminSessionRepository
 from app.repositories.admin_user_repository import AdminUserRepository
 from app.repositories.audit_log_repository import AuditLogRepository
+from app.repositories.deletion_operation_repository import DeletionOperationRepository
 from app.repositories.rbac_repository import RbacRepository
 from app.services.admin_auth_service import AdminAuthService
 from app.services.admin_management_service import AdminManagementService
@@ -41,6 +44,7 @@ from app.services.password_reset_service import PasswordResetService
 from app.services.plan_admin_service import PlanAdminService
 from app.services.rbac_service import RbacService
 from app.services.user_admin_service import UserAdminService
+from app.services.user_deletion_service import UserDeletionService
 from sendlo_shared.exceptions import ForbiddenException, UnauthorizedException
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.security import TokenPayload
@@ -170,6 +174,14 @@ def get_usage_service_client() -> UsageServiceClient:
     return UsageServiceClient(settings)
 
 
+def get_automation_service_client() -> AutomationServiceClient:
+    return AutomationServiceClient(settings)
+
+
+def get_instagram_service_client() -> InstagramServiceClient:
+    return InstagramServiceClient(settings)
+
+
 def get_entitlement_override_admin_service(
     db: AsyncSession = Depends(get_db),
     client: PaymentServiceClient = Depends(get_payment_service_client),
@@ -182,6 +194,23 @@ def get_user_admin_service(
     client: AuthServiceClient = Depends(get_auth_service_client),
 ) -> UserAdminService:
     return UserAdminService(client=client, audit_log_repo=AuditLogRepository(db))
+
+
+def get_user_deletion_service(
+    db: AsyncSession = Depends(get_db),
+    auth_client: AuthServiceClient = Depends(get_auth_service_client),
+    payment_client: PaymentServiceClient = Depends(get_payment_service_client),
+    automation_client: AutomationServiceClient = Depends(get_automation_service_client),
+    instagram_client: InstagramServiceClient = Depends(get_instagram_service_client),
+) -> UserDeletionService:
+    return UserDeletionService(
+        operation_repo=DeletionOperationRepository(db),
+        audit_log_repo=AuditLogRepository(db),
+        auth_client=auth_client,
+        payment_client=payment_client,
+        automation_client=automation_client,
+        instagram_client=instagram_client,
+    )
 
 
 def get_feature_catalog_admin_service(

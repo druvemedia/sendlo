@@ -10,8 +10,11 @@ from fastapi import APIRouter
 from app.api.v1.admins import router as admins_router
 from app.api.v1.audit_logs import router as audit_logs_router
 from app.api.v1.auth import router as auth_router
+from app.api.v1.automations import router as automations_router
 from app.api.v1.dashboard import router as dashboard_router
 from app.api.v1.features import router as features_router
+from app.api.v1.instagram_accounts import router as instagram_accounts_router
+from app.api.v1.operations import router as operations_router
 from app.api.v1.payments import router as payments_router
 from app.api.v1.plans import router as plans_router
 from app.api.v1.roles import router as roles_router
@@ -28,6 +31,10 @@ _admin_router.include_router(features_router, tags=["admin-features"])
 _admin_router.include_router(subscriptions_router, tags=["admin-subscriptions"])
 _admin_router.include_router(usage_router, tags=["admin-usage"])
 _admin_router.include_router(payments_router, tags=["admin-payments"])
+# Super Admin Control Plane project — previously MISSING.
+_admin_router.include_router(automations_router, tags=["admin-automations"])
+_admin_router.include_router(instagram_accounts_router, tags=["admin-instagram"])
+_admin_router.include_router(operations_router, tags=["admin-operations"])
 _admin_router.include_router(admins_router, tags=["admin-admins"])
 _admin_router.include_router(roles_router, tags=["admin-roles"])
 _admin_router.include_router(audit_logs_router, tags=["admin-audit-logs"])

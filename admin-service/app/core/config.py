@@ -31,6 +31,10 @@ class Settings(BaseServiceSettings):
     payment_service_url: str = Field(default="http://payment-service:8000", alias="PAYMENT_SERVICE_URL")
     analytics_service_url: str = Field(default="http://analytics-service:8000", alias="ANALYTICS_SERVICE_URL")
     usage_service_url: str = Field(default="http://usage-service:8000", alias="USAGE_SERVICE_URL")
+    # Super Admin Control Plane project — previously zero admin-service
+    # integration existed in either service.
+    automation_service_url: str = Field(default="http://automation-service:8000", alias="AUTOMATION_SERVICE_URL")
+    instagram_service_url: str = Field(default="http://instagram-service:8000", alias="INSTAGRAM_SERVICE_URL")
     service_call_timeout_seconds: float = Field(default=10.0, alias="SERVICE_CALL_TIMEOUT_SECONDS")
 
     # --- Super Admin bootstrap (see app/services/bootstrap_service.py) ---

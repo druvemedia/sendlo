@@ -7,7 +7,7 @@ same proven shape (PENDING -> terminal, backoff via `next_retry_at`).
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -98,3 +98,13 @@ class MessageDeliveryRepository:
         delivery.last_error = error
         delivery.next_retry_at = next_retry_at
         await self._session.flush()
+
+    # ------------------------------------------------------------------
+    # User hard-delete saga (Super Admin Control Plane project, Part
+    # C1/H5) — used only by `AdminPurgeService.purge_user`. No ordering
+    # dependency on the workflow-execution purge steps (independent table).
+    # ------------------------------------------------------------------
+    async def delete_for_user(self, user_id: uuid.UUID) -> int:
+        result = await self._session.execute(delete(MessageDelivery).where(MessageDelivery.user_id == user_id))
+        await self._session.flush()
+        return result.rowcount or 0

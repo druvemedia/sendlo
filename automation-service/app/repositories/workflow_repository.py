@@ -7,7 +7,7 @@ persists whatever it's given.
 
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.automation import Automation
@@ -90,3 +90,26 @@ class WorkflowRepository:
     async def archive(self, workflow: Workflow) -> None:
         workflow.status = WorkflowStatus.ARCHIVED
         await self._session.flush()
+
+    # ------------------------------------------------------------------
+    # User hard-delete saga (Super Admin Control Plane project, Part
+    # C1/H5) — used only by `AdminPurgeService.purge_user`. Must run in
+    # this order relative to `AutomationRepository`'s own purge methods:
+    # (1) `AutomationRepository.clear_workflow_links_for_user`, (2) this
+    # class's `delete_steps_for_user`, (3) this class's `delete_for_user`,
+    # (4) `AutomationRepository.delete_for_user` — see
+    # `AdminPurgeService.purge_user` for why.
+    # ------------------------------------------------------------------
+    async def delete_steps_for_user(self, user_id: uuid.UUID) -> int:
+        workflow_ids = select(Workflow.id).join(Automation, Automation.id == Workflow.automation_id).where(
+            Automation.user_id == user_id
+        )
+        result = await self._session.execute(delete(WorkflowStep).where(WorkflowStep.workflow_id.in_(workflow_ids)))
+        await self._session.flush()
+        return result.rowcount or 0
+
+    async def delete_for_user(self, user_id: uuid.UUID) -> int:
+        automation_ids = select(Automation.id).where(Automation.user_id == user_id)
+        result = await self._session.execute(delete(Workflow).where(Workflow.automation_id.in_(automation_ids)))
+        await self._session.flush()
+        return result.rowcount or 0

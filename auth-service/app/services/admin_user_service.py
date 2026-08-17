@@ -162,3 +162,19 @@ class AdminUserService:
         # principle) — restoring an account is not the same as reviving
         # whatever device sessions existed before it was deleted.
         return user
+
+    # ------------------------------------------------------------------
+    # Hard delete (Super Admin Control Plane project) — one step of
+    # admin-service's cross-service deletion saga
+    # (`docs/SUPER_ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md` Part C1/H5).
+    # Physically removes the row. Idempotent: a repeated call for an
+    # already-gone user is a safe no-op (returns cleanly), not an error —
+    # required so a saga step can be safely retried after a partial
+    # failure without needing to first check whether it already succeeded.
+    # ------------------------------------------------------------------
+    async def hard_delete(self, *, user_id: uuid.UUID) -> None:
+        user = await self._users.get_by_id(user_id, include_deleted=True)
+        if user is None:
+            return
+        await self._sessions.revoke_all_for_user(user.id)
+        await self._users.hard_delete(user)

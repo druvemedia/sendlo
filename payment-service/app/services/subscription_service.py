@@ -1125,3 +1125,49 @@ class SubscriptionService:
             ),
             await self._entitlement_event(subscription),
         ]
+
+    # ------------------------------------------------------------------
+    # Hard delete (Super Admin Control Plane project, Part C2) — distinct
+    # from `admin_cancel_and_refund` (a state transition; the row and its
+    # payment history remain). This physically removes the row, and is
+    # deliberately narrow:
+    #
+    #   1. Must already be CANCELLED/EXPIRED — a live/PAST_DUE subscription
+    #      must be cancelled first, same "don't hard-delete something still
+    #      in use" principle as `AdminPlanService.delete_plan`.
+    #   2. Blocked (409) if ANY `Payment` row references it — mirrors that
+    #      same plan-delete precedent exactly (reference-protection, not a
+    #      cascade). Local DB deletion never implies deleting the
+    #      Razorpay-side object; by the time a subscription reaches
+    #      CANCELLED/EXPIRED, Razorpay's own webhook has already confirmed
+    #      the provider-side state independently of this action.
+    # ------------------------------------------------------------------
+    async def hard_delete_subscription(self, *, subscription_id: uuid.UUID, admin_user_id: str) -> None:
+        subscription = await self._subscriptions.get_by_id(subscription_id)
+        if subscription is None:
+            raise SubscriptionNotFound()
+        if subscription.status not in _TERMINAL:
+            raise ConflictException(
+                f"Cannot hard-delete a subscription with status '{subscription.status.value}'. "
+                "Cancel it first — only CANCELLED/EXPIRED subscriptions can be hard-deleted."
+            )
+
+        referenced = await self._subscriptions.list_ids_referenced_by_payments([subscription_id])
+        if subscription_id in referenced:
+            raise ConflictException(
+                "Cannot hard-delete this subscription: referenced by payment history. "
+                "Financial records must be retained — the subscription row stays as their billing context."
+            )
+
+        await self._audit.record(
+            entity_type="subscription",
+            entity_id=subscription.id,
+            action="subscription.hard_deleted",
+            payload={
+                "admin_user_id": admin_user_id,
+                "plan_id": str(subscription.plan_id),
+                "status": subscription.status.value,
+                "provider_subscription_id": subscription.provider_subscription_id,
+            },
+        )
+        await self._subscriptions.delete_by_ids([subscription_id])

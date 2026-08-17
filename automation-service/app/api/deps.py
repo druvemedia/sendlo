@@ -13,6 +13,7 @@ from app.repositories.automation_repository import AutomationRepository
 from app.repositories.message_template_repository import MessageTemplateRepository
 from app.repositories.workflow_repository import WorkflowRepository
 from app.services.action_executor import ActionExecutor
+from app.services.admin_purge_service import AdminPurgeService
 from app.services.automation_service import AutomationService
 from app.services.cooldown_manager import CooldownManager
 from app.services.matcher import AutomationMatcher
@@ -21,7 +22,7 @@ from app.services.trigger_counter import TriggerCounter
 from app.services.workflow_service import WorkflowService
 from app.services.workflow_test_service import WorkflowTestService
 from sendlo_shared.capabilities import build_capability_dependency
-from sendlo_shared.security import build_current_user_id_dependency
+from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
 from sendlo_shared.templates import TemplateRenderer
 
 settings = get_settings()
@@ -54,6 +55,14 @@ def get_workflow_service(db: AsyncSession = Depends(get_db)) -> WorkflowService:
     )
 
 
+def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeService:
+    return AdminPurgeService(
+        automation_repo=AutomationRepository(db),
+        workflow_repo=WorkflowRepository(db),
+        message_template_repo=MessageTemplateRepository(db),
+    )
+
+
 def get_workflow_test_service(db: AsyncSession = Depends(get_db)) -> WorkflowTestService:
     repo = AutomationRepository(db)
     return WorkflowTestService(
@@ -79,4 +88,14 @@ require_capability = build_capability_dependency(
     get_current_user_id=get_current_user_id,
     redis_client=redis_client,
     require_instagram=settings.require_instagram_connection,
+)
+
+
+# Gates `app/api/v1/internal_automation.py` — the admin-scoped routes
+# consumed only by admin-service (Super Admin Control Plane project).
+# Same shared-secret `ADMIN_SERVICE_CREDENTIAL` pattern already used by
+# payment-service/usage-service's `/internal/*` routers; automation-service
+# had zero admin-service integration before this project.
+get_admin_service_caller = build_admin_service_auth_dependency(
+    expected_credential=settings.admin_service_credential
 )

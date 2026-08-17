@@ -1,0 +1,41 @@
+"""Admin-facing payloads for the cross-service hard-delete saga (Super
+Admin Control Plane project, Part C1/H5)."""
+
+from datetime import datetime
+from uuid import UUID
+
+from pydantic import BaseModel, Field
+
+
+class HardDeleteUserRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    reason: str = Field(min_length=1)
+
+
+class RetryStepRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    service: str
+
+
+class DeletionOperationStepResponse(BaseModel):
+    service: str
+    status: str
+    attempted_at: datetime | None
+    completed_at: datetime | None
+    error: str | None
+    result: dict | None
+
+    model_config = {"from_attributes": True}
+
+
+class DeletionOperationResponse(BaseModel):
+    id: UUID
+    type: str
+    target_id: str
+    status: str
+    reason: str
+    started_at: datetime
+    completed_at: datetime | None
+    steps: list[DeletionOperationStepResponse]

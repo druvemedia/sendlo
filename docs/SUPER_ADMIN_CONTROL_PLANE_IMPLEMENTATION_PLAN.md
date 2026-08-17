@@ -692,6 +692,40 @@ rollups (§8/§9). This is the highest-leverage work: it closes every gap in a d
 of its infrastructure live, and unblocks the User Detail page's Automations/Instagram/Usage/Revenue
 sections in one pass.
 
+**Status 2026-08-17**: Free Plan — DONE (see above). Automation + Instagram admin integration — DONE:
+both services now have `/internal/automations|instagram-accounts` (list/detail/summary, read-only,
+`ADMIN_SERVICE_CREDENTIAL`-gated, replicating usage-service's exact pattern per D7) and admin-service
+proxies (`automations.read`/`instagram.read`, granted ADMIN/SUPPORT/FINANCE/OPERATIONS — same set as
+`usage.read`). User hard delete — DONE: a full cross-service saga (`DeletionOperation`/
+`DeletionOperationStep` in admin-service, `POST /admin/users/{id}/hard-delete` → `202` + `operation_id`,
+`GET /admin/operations/{id}`, `POST /admin/operations/{id}/retry`) calls each owning service's new
+`DELETE /internal/users/{id}/purge` in order (automation-service → instagram-service → payment-service →
+auth-service). Retention implemented exactly per C1/H5: auth-service hard-deletes the user row (Session
+cascades via FK, LoginAttempt untouched by design); automation-service hard-deletes
+automations/workflows/workflow_steps/message_templates (FK-cycle-safe order); instagram-service makes a
+best-effort Meta webhook-unsubscribe call per account before hard-deleting
+accounts/workflow_executions/workflow_execution_steps/message_deliveries; payment-service hard-deletes
+entitlement overrides and only those subscriptions with zero payment history, leaving payment-referenced
+subscriptions and all `payments` rows untouched (retained). New `users.hard_delete` permission,
+SUPER_ADMIN-only. Verified against the real dev stack: all five services rebuilt, three new/changed
+migrations applied, full test suites re-run (auth 170+53, payment 263, automation 288, instagram 343+67,
+admin 135 — all passing, zero regressions), and a live end-to-end purge proven against a real inserted
+row (existed → purged → confirmed gone via both the API and direct SQL).
+
+**Subscription hard delete (C2) — DONE.** `SubscriptionService.hard_delete_subscription` (payment-service)
+blocks (409) unless the subscription is already CANCELLED/EXPIRED, and blocks (409) if any `Payment` row
+references it — mirrors `AdminPlanService.delete_plan`'s exact reference-protection pattern. New
+`DELETE /internal/subscriptions/{id}` route, new admin-service proxy `DELETE /admin/subscriptions/{id}`
+gated by a new `subscriptions.hard_delete` permission (SUPER_ADMIN-only, zero explicit grants — same
+pattern as `users.hard_delete`). Verified against the real dev stack: both services rebuilt, the new RBAC
+migration applied, full suites re-run (payment 267, admin 141 — both up from before by exactly the new
+tests added, zero regressions), and live-verified against real rows: a terminal, unreferenced subscription
+was successfully hard-deleted (confirmed gone via SQL); a CANCELLED subscription with a real `Payment` row
+was correctly refused with `409` and left untouched, then test data cleaned up.
+
+Remaining in this phase: **Revenue + expanded Usage rollups** (§8/§9 — not yet started). That's the last
+item before Priority 1 is fully closed.
+
 **Priority 2 — Notification Platform** (own phase, after P1): the largest genuinely new subsystem in this
 project (D6). Sequenced second, not last, because every other phase's "send an email/push about X" need
 (subscription expiring, payment failed, workflow failed, IG token expired) depends on it existing —

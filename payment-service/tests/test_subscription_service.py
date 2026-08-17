@@ -996,3 +996,63 @@ async def test_manual_payment_captured_immediate_upgrade_resets_period_from_now(
     # the confirmed "immediate upgrade forfeits remaining time" decision.
     assert subscription.current_period_start >= before
     assert subscription.current_period_end < old_end
+
+
+# ----------------------------------------------------------------------
+# hard_delete_subscription (Super Admin Control Plane project, Part C2)
+# ----------------------------------------------------------------------
+
+
+async def test_hard_delete_rejects_a_non_terminal_subscription(db_session):
+    plan = await _make_plan(db_session)
+    service = _make_service(db_session)
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE, renewal_mode=RenewalMode.MANUAL)
+    )
+
+    with pytest.raises(ConflictException):
+        await service.hard_delete_subscription(subscription_id=subscription.id, admin_user_id="admin-1")
+
+    assert await SubscriptionRepository(db_session).get_by_id(subscription.id) is not None
+
+
+async def test_hard_delete_rejects_a_subscription_referenced_by_a_payment(db_session):
+    plan = await _make_plan(db_session)
+    service = _make_service(db_session)
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.CANCELLED, renewal_mode=RenewalMode.MANUAL
+        )
+    )
+    await PaymentRepository(db_session).create(
+        Payment(
+            user_id=subscription.user_id, plan_id=plan.id, subscription_id=subscription.id,
+            amount=plan.amount, currency="INR", status=PaymentStatus.CAPTURED,
+        )
+    )
+
+    with pytest.raises(ConflictException):
+        await service.hard_delete_subscription(subscription_id=subscription.id, admin_user_id="admin-1")
+
+    # Not deleted — the payment record (and its billing context) survives.
+    assert await SubscriptionRepository(db_session).get_by_id(subscription.id) is not None
+
+
+async def test_hard_delete_succeeds_for_a_terminal_subscription_with_no_payment_history(db_session):
+    plan = await _make_plan(db_session)
+    service = _make_service(db_session)
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.EXPIRED, renewal_mode=RenewalMode.MANUAL)
+    )
+
+    await service.hard_delete_subscription(subscription_id=subscription.id, admin_user_id="admin-1")
+
+    assert await SubscriptionRepository(db_session).get_by_id(subscription.id) is None
+    entries = await AuditLogRepository(db_session).list_for_entity(entity_type="subscription", entity_id=subscription.id)
+    assert any(e.action == "subscription.hard_deleted" for e in entries)
+
+
+async def test_hard_delete_raises_not_found_for_an_unknown_subscription(db_session):
+    service = _make_service(db_session)
+    with pytest.raises(SubscriptionNotFound):
+        await service.hard_delete_subscription(subscription_id=uuid.uuid4(), admin_user_id="admin-1")

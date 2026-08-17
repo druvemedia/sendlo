@@ -1,0 +1,187 @@
+"""Orchestrates the cross-service user hard-delete saga (Super Admin
+Control Plane project, Part C1/H5 of
+`docs/SUPER_ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md`).
+
+This is deliberately NOT a distributed transaction — no such thing exists
+across independently-owned services with no shared database. It is a saga:
+each owning service's `/internal/users/{id}/purge` route is called in
+turn, its outcome recorded as a `DeletionOperationStep`, and a failure in
+one step does not abort the remaining steps (a step failing to reach
+automation-service should not prevent purging instagram-service data too).
+The operation's final `status` is `COMPLETED` only if every step succeeded;
+otherwise `PARTIALLY_FAILED`, and any `FAILED` step can be retried
+individually via `retry_step` without re-running steps that already
+succeeded (every purge endpoint is itself idempotent — a repeat call for a
+user with nothing left to delete is a safe no-op).
+
+Service order is deliberate: automation-service and instagram-service
+(pure content, no financial data) first, payment-service (which decides
+per-subscription whether to retain or delete based on payment history)
+next, and auth-service (the identity record itself) LAST — a failure in
+any earlier step still leaves the user's identity resolvable and the
+operation retryable; the auth-service step is the actual point of no
+return.
+
+`action_id` is generated once per operation and threaded through every
+downstream call (`X-Admin-Action-ID`) AND every step retry, so the full
+saga — across four services' own logs — is one grep away from full
+correlation (Part H6 of the plan).
+"""
+
+import uuid
+from typing import Awaitable, Callable
+
+from app.clients.auth_service_client import AuthServiceClient
+from app.clients.automation_service_client import AutomationServiceClient
+from app.clients.instagram_service_client import InstagramServiceClient
+from app.clients.payment_service_client import PaymentServiceClient
+from app.models.deletion_operation import (
+    OPERATION_COMPLETED,
+    OPERATION_IN_PROGRESS,
+    OPERATION_PARTIALLY_FAILED,
+    STEP_COMPLETED,
+    STEP_FAILED,
+    STEP_IN_PROGRESS,
+    DeletionOperation,
+    DeletionOperationStep,
+)
+from app.repositories.audit_log_repository import AuditLogRepository
+from app.repositories.deletion_operation_repository import DeletionOperationRepository
+from sendlo_shared.exceptions import AppException, NotFoundException, ValidationException
+from sendlo_shared.utils import utcnow
+
+_OPERATION_TYPE = "USER_HARD_DELETE"
+# Order matters — see module docstring.
+_SERVICE_ORDER = ["automation-service", "instagram-service", "payment-service", "auth-service"]
+
+
+class UserDeletionService:
+    def __init__(
+        self,
+        *,
+        operation_repo: DeletionOperationRepository,
+        audit_log_repo: AuditLogRepository,
+        auth_client: AuthServiceClient,
+        payment_client: PaymentServiceClient,
+        automation_client: AutomationServiceClient,
+        instagram_client: InstagramServiceClient,
+    ) -> None:
+        self._operations = operation_repo
+        self._audit_log = audit_log_repo
+        self._clients: dict[str, Callable[..., Awaitable[dict]]] = {
+            "auth-service": auth_client.purge_user,
+            "payment-service": payment_client.purge_user,
+            "automation-service": automation_client.purge_user,
+            "instagram-service": instagram_client.purge_user,
+        }
+
+    async def start(self, *, user_id: uuid.UUID, admin_id: uuid.UUID, reason: str) -> DeletionOperation:
+        if not reason or not reason.strip():
+            raise ValidationException(
+                "A reason is required to hard-delete a user", errors=[{"field": "reason", "message": "required"}]
+            )
+
+        action_id = str(uuid.uuid4())
+        operation = await self._operations.create_operation(
+            type=_OPERATION_TYPE,
+            target_id=str(user_id),
+            initiated_by_admin_id=admin_id,
+            reason=reason,
+            action_id=action_id,
+            started_at=utcnow(),
+        )
+        await self._audit_log.record(
+            admin_user_id=admin_id,
+            action="user.hard_delete_started",
+            target_type="user",
+            target_id=str(user_id),
+            payload={"operation_id": str(operation.id), "action_id": action_id, "reason": reason},
+        )
+
+        for service in _SERVICE_ORDER:
+            step = await self._operations.create_step(operation_id=operation.id, service=service)
+            await self._run_step(operation=operation, step=step, user_id=user_id, admin_id=admin_id)
+
+        await self._finalize(operation)
+        return operation
+
+    async def _run_step(
+        self, *, operation: DeletionOperation, step: DeletionOperationStep, user_id: uuid.UUID, admin_id: uuid.UUID
+    ) -> None:
+        step.status = STEP_IN_PROGRESS
+        step.attempted_at = utcnow()
+        await self._operations.save(step)
+
+        try:
+            call = self._clients[step.service]
+            result = await call(admin_user_id=str(admin_id), action_id=operation.action_id, user_id=str(user_id))
+            step.status = STEP_COMPLETED
+            step.completed_at = utcnow()
+            step.result = result.get("data")
+            await self._operations.save(step)
+            await self._audit_log.record(
+                admin_user_id=admin_id,
+                action="user.hard_delete_step_completed",
+                target_type="user",
+                target_id=str(user_id),
+                payload={
+                    "operation_id": str(operation.id), "action_id": operation.action_id,
+                    "service": step.service, "success": True,
+                },
+            )
+        except AppException as exc:
+            step.status = STEP_FAILED
+            step.error = exc.message
+            step.completed_at = utcnow()
+            await self._operations.save(step)
+            await self._audit_log.record(
+                admin_user_id=admin_id,
+                action="user.hard_delete_step_failed",
+                target_type="user",
+                target_id=str(user_id),
+                payload={
+                    "operation_id": str(operation.id), "action_id": operation.action_id,
+                    "service": step.service, "success": False, "error": exc.message,
+                },
+            )
+
+    async def _finalize(self, operation: DeletionOperation) -> None:
+        steps = await self._operations.list_steps(operation.id)
+        all_completed = all(s.status == STEP_COMPLETED for s in steps)
+        operation.status = OPERATION_COMPLETED if all_completed else OPERATION_PARTIALLY_FAILED
+        operation.completed_at = utcnow()
+        await self._operations.save(operation)
+        await self._audit_log.record(
+            admin_user_id=operation.initiated_by_admin_id,
+            action="user.hard_delete_completed",
+            target_type="user",
+            target_id=operation.target_id,
+            payload={"operation_id": str(operation.id), "action_id": operation.action_id, "status": operation.status},
+        )
+
+    async def get_operation(self, operation_id: uuid.UUID) -> tuple[DeletionOperation, list[DeletionOperationStep]]:
+        operation = await self._operations.get_operation(operation_id)
+        if operation is None:
+            raise NotFoundException("Deletion operation not found")
+        steps = await self._operations.list_steps(operation_id)
+        return operation, steps
+
+    async def retry_step(self, *, operation_id: uuid.UUID, service: str, admin_id: uuid.UUID) -> DeletionOperationStep:
+        operation = await self._operations.get_operation(operation_id)
+        if operation is None:
+            raise NotFoundException("Deletion operation not found")
+        if service not in self._clients:
+            raise ValidationException(f"Unknown service '{service}'")
+        step = await self._operations.get_step(operation_id, service)
+        if step is None:
+            raise NotFoundException(f"No '{service}' step exists for this operation")
+        if step.status == STEP_COMPLETED:
+            return step  # Idempotent — already succeeded, nothing to retry.
+
+        operation.status = OPERATION_IN_PROGRESS
+        await self._operations.save(operation)
+        await self._run_step(
+            operation=operation, step=step, user_id=uuid.UUID(operation.target_id), admin_id=admin_id
+        )
+        await self._finalize(operation)
+        return step
