@@ -194,3 +194,95 @@ async def test_platform_history_is_empty_outside_the_window(db_session, redis_cl
     points = await service.get_platform_history(date_from=empty_day, date_to=empty_day)
 
     assert points == []
+
+
+# ----------------------------------------------------------------------
+# `list_users_over_threshold` (Notification Platform project, Gate 6) —
+# the usage-threshold scheduled check's batched source query.
+# ----------------------------------------------------------------------
+async def _add_usage(db_session, *, user_id: uuid.UUID, metric: str, quantity: int) -> datetime:
+    period_start, period_end = current_usage_period()
+    period = await UsagePeriodRepository(db_session).create(
+        UsagePeriod(user_id=user_id, period_start=period_start, period_end=period_end, is_current=True)
+    )
+    db_session.add(
+        UsageLedger(
+            event_id=str(uuid.uuid4()), user_id=user_id, usage_period_id=period.id, metric=metric,
+            quantity=quantity, occurred_at=datetime.now(timezone.utc), source_event_name="dm.sent",
+        )
+    )
+    await db_session.flush()
+    return period_start
+
+
+async def test_list_users_over_threshold_finds_a_user_past_the_percentage(db_session, redis_client):
+    service = _service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(subscription_active=True, limits={"monthly_dm": 100}).model_dump(mode="json"),
+    )
+    period_start = await _add_usage(db_session, user_id=user_id, metric="monthly_dm", quantity=85)
+
+    hits = await service.list_users_over_threshold(threshold_percent=80.0)
+
+    hit = next(h for h in hits if h.user_id == user_id and h.metric == "monthly_dm")
+    assert hit.used == 85
+    assert hit.limit == 100
+    assert hit.percent == pytest.approx(85.0)
+    assert hit.period_start == period_start
+
+    await redis_client.delete(entitlement_cache_key(str(user_id)))
+
+
+async def test_list_users_over_threshold_excludes_a_user_below_the_percentage(db_session, redis_client):
+    service = _service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(subscription_active=True, limits={"monthly_dm": 100}).model_dump(mode="json"),
+    )
+    await _add_usage(db_session, user_id=user_id, metric="monthly_dm", quantity=10)
+
+    hits = await service.list_users_over_threshold(threshold_percent=80.0)
+
+    assert not any(h.user_id == user_id for h in hits)
+
+    await redis_client.delete(entitlement_cache_key(str(user_id)))
+
+
+async def test_list_users_over_threshold_skips_unlimited_plans(db_session, redis_client):
+    service = _service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    await redis_client.set_json(
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(subscription_active=True, limits={"monthly_dm": -1}).model_dump(mode="json"),
+    )
+    await _add_usage(db_session, user_id=user_id, metric="monthly_dm", quantity=999999)
+
+    hits = await service.list_users_over_threshold(threshold_percent=80.0)
+
+    assert not any(h.user_id == user_id for h in hits)  # -1 (unlimited) can never "reach" a threshold
+
+    await redis_client.delete(entitlement_cache_key(str(user_id)))
+
+
+async def test_list_users_over_threshold_falls_back_when_no_cache_entry_exists(db_session, redis_client):
+    """No per-user cache entry — `_batch_get_limits` must still resolve
+    SOME positive limit (via `entitlement:free_plan` if present in this
+    shared dev Redis, else the hardcoded `FREE_TIER_LIMITS` disaster-
+    recovery constant) rather than silently treating the user as having no
+    limit at all. Not pinned to a specific fallback tier's exact value —
+    this is a shared dev Redis instance, and either real tier is a correct
+    outcome; what matters is that the batched path doesn't diverge from
+    `get_effective_limits`'s own single-user fallback behavior."""
+    service = _service(db_session, redis_client)
+    user_id = uuid.uuid4()
+    # Comfortably exceeds any plausible real or default limit for this metric.
+    await _add_usage(db_session, user_id=user_id, metric="monthly_dm", quantity=FREE_TIER_LIMITS["monthly_dm"] * 10)
+
+    hits = await service.list_users_over_threshold(threshold_percent=80.0)
+
+    hit = next(h for h in hits if h.user_id == user_id and h.metric == "monthly_dm")
+    assert hit.limit > 0
+    assert hit.percent >= 80.0

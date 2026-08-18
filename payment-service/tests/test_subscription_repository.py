@@ -321,3 +321,85 @@ async def test_list_pending_cancellation_due(db_session):
     due_ids = {s.id for s in await repo.list_pending_cancellation_due(now=now)}
     assert due.id in due_ids
     assert not_yet_due.id not in due_ids
+
+
+async def test_list_expiring_within_matches_the_window(db_session):
+    """Notification Platform project, Gate 6 — the one query this method
+    exists for: subscriptions whose `current_period_end` falls strictly
+    inside `[start, end)`, unlike every other repository method here which
+    matches an already-passed cutoff."""
+    plan = await _make_plan(db_session)
+    repo = SubscriptionRepository(db_session)
+    now = utcnow()
+
+    inside_window = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE,
+            current_period_end=now + timedelta(days=2),
+        )
+    )
+    too_far_out = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE,
+            current_period_end=now + timedelta(days=30),
+        )
+    )
+    already_past = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE,
+            current_period_end=now - timedelta(days=1),
+        )
+    )
+
+    hits = await repo.list_expiring_within(
+        start=now, end=now + timedelta(days=3), statuses=(SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL)
+    )
+    hit_ids = {s.id for s in hits}
+
+    assert inside_window.id in hit_ids
+    assert too_far_out.id not in hit_ids
+    assert already_past.id not in hit_ids
+
+
+async def test_list_expiring_within_excludes_other_statuses(db_session):
+    plan = await _make_plan(db_session)
+    repo = SubscriptionRepository(db_session)
+    now = utcnow()
+
+    past_due = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.PAST_DUE,
+            current_period_end=now + timedelta(days=1),
+        )
+    )
+    trial_ending = await repo.create(
+        _sub(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.TRIAL,
+            current_period_end=now + timedelta(days=1),
+        )
+    )
+
+    hits = await repo.list_expiring_within(
+        start=now, end=now + timedelta(days=3), statuses=(SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL)
+    )
+    hit_ids = {s.id for s in hits}
+
+    assert past_due.id not in hit_ids
+    assert trial_ending.id in hit_ids
+
+
+async def test_list_page_filters_by_plan_id(db_session):
+    """Notification Platform project, Gate 7: the manual-campaign audience
+    resolver's own "everyone on plan X" filter — additive, server-side,
+    so admin-service never has to page through the entire subscriptions
+    table client-side to answer it."""
+    plan_a = await _make_plan(db_session)
+    plan_b = await _make_plan(db_session)
+    repo = SubscriptionRepository(db_session)
+    on_a = await repo.create(_sub(user_id=uuid.uuid4(), plan_id=plan_a.id, status=SubscriptionStatus.ACTIVE))
+    await repo.create(_sub(user_id=uuid.uuid4(), plan_id=plan_b.id, status=SubscriptionStatus.ACTIVE))
+
+    items, total = await repo.list_page(offset=0, limit=100, plan_id=plan_a.id)
+
+    assert all(s.plan_id == plan_a.id for s in items)
+    assert on_a.id in {s.id for s in items}

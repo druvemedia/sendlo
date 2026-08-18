@@ -18,7 +18,7 @@ log's H6 hardening).
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, Text, and_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -66,6 +66,16 @@ class NotificationDelivery(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # DB-level idempotency guard below.
     triggering_event_id: Mapped[str | None] = mapped_column(String(150), nullable=True)
     correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Gate 5: set only for `channel=PUSH` — the rules engine fans out one
+    # row PER VALID DEVICE for push (plan §12), unlike every other channel's
+    # one-row-per-recipient shape, so partial failure on one of a user's N
+    # devices is tracked and retried independently. `NULL` for every
+    # non-PUSH row.
+    device_token_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey(f"{Base.metadata.schema}.device_tokens.id", name="fk_notification_deliveries_device_token_id"),
+        nullable=True,
+    )
     # Gate 2: recipient-relevant fields snapshotted off the triggering
     # event at creation time, so the dispatch worker can render the fixed
     # `template_version_id`'s content later without needing the original
@@ -94,19 +104,55 @@ class NotificationDelivery(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         # DB-level idempotency for event/scheduled-check-triggered sends,
         # defense-in-depth beyond the RabbitMQ consumer's own Redis lock
         # (plan §13) — a duplicate rule-match is a safe no-op insert
-        # conflict, not a duplicate send.
+        # conflict, not a duplicate send. Excludes PUSH (Gate 5) — PUSH's
+        # dedup key is per-DEVICE, not per-recipient, see the partial index
+        # below; a `recipient_user_id`-keyed constraint here would wrongly
+        # collapse a user's second/third device's row into "duplicate."
         Index(
             "ux_notification_deliveries_event_dedup",
             "triggering_event_id", "notification_key", "channel", "recipient_user_id",
             unique=True,
-            postgresql_where=triggering_event_id.is_not(None),
+            postgresql_where=and_(triggering_event_id.is_not(None), channel != Channel.PUSH),
         ),
-        # One delivery per recipient per channel per campaign.
+        # PUSH-only equivalent of the index above (Gate 5, plan §12): one
+        # delivery per (event, notification_key, device) — a redelivered
+        # event or a retried rules-engine pass fans out to the same set of
+        # devices without creating a second row per device. Deliberately
+        # NOT merged into the index above: doing so would let a user's
+        # multiple devices collide on a NULL-vs-NULL `device_token_id`
+        # comparison for non-PUSH rows (Postgres never treats two NULLs as
+        # equal for uniqueness), silently breaking non-PUSH dedup.
+        Index(
+            "ux_notification_deliveries_push_device_dedup",
+            "triggering_event_id", "notification_key", "device_token_id",
+            unique=True,
+            postgresql_where=and_(
+                triggering_event_id.is_not(None), device_token_id.is_not(None), channel == Channel.PUSH
+            ),
+        ),
+        # One delivery per recipient per channel per campaign (Gate 7).
+        # Excludes PUSH for the exact same reason the event-dedup index
+        # above does — a campaign fans out to ALL of a recipient's valid
+        # devices, so a `recipient_user_id`-only key here would wrongly
+        # collapse a second/third device's row into "duplicate." See the
+        # PUSH-only index right below.
         Index(
             "ux_notification_deliveries_campaign_dedup",
             "campaign_id", "channel", "recipient_user_id",
             unique=True,
-            postgresql_where=campaign_id.is_not(None),
+            postgresql_where=and_(campaign_id.is_not(None), channel != Channel.PUSH),
+        ),
+        # PUSH-only equivalent of the campaign dedup index above (Gate 7):
+        # one delivery per (campaign, notification_key, device) — mirrors
+        # `ux_notification_deliveries_push_device_dedup`'s exact reasoning,
+        # just keyed on `campaign_id` instead of `triggering_event_id`.
+        Index(
+            "ux_notification_deliveries_campaign_push_device_dedup",
+            "campaign_id", "notification_key", "device_token_id",
+            unique=True,
+            postgresql_where=and_(
+                campaign_id.is_not(None), device_token_id.is_not(None), channel == Channel.PUSH
+            ),
         ),
         # The dispatch worker's sweep query.
         Index("ix_notification_deliveries_status_retry", "status", "next_retry_at"),

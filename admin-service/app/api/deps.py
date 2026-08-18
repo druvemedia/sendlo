@@ -41,6 +41,7 @@ from app.services.admin_auth_service import AdminAuthService
 from app.services.admin_management_service import AdminManagementService
 from app.services.entitlement_override_admin_service import EntitlementOverrideAdminService
 from app.services.feature_catalog_admin_service import FeatureCatalogAdminService
+from app.services.audience_resolver_service import AudienceResolverService
 from app.services.notification_admin_service import NotificationAdminService
 from app.services.password_reset_service import PasswordResetService
 from app.services.plan_admin_service import PlanAdminService
@@ -188,11 +189,27 @@ def get_notification_service_client() -> NotificationServiceClient:
     return NotificationServiceClient(settings)
 
 
+def get_audience_resolver_service(
+    auth_client: AuthServiceClient = Depends(get_auth_service_client),
+    payment_client: PaymentServiceClient = Depends(get_payment_service_client),
+    instagram_client: InstagramServiceClient = Depends(get_instagram_service_client),
+    usage_client: UsageServiceClient = Depends(get_usage_service_client),
+) -> AudienceResolverService:
+    return AudienceResolverService(
+        auth_client=auth_client, payment_client=payment_client, instagram_client=instagram_client,
+        usage_client=usage_client,
+    )
+
+
 def get_notification_admin_service(
     db: AsyncSession = Depends(get_db),
     client: NotificationServiceClient = Depends(get_notification_service_client),
+    audience_resolver: AudienceResolverService = Depends(get_audience_resolver_service),
 ) -> NotificationAdminService:
-    return NotificationAdminService(client=client, audit_log_repo=AuditLogRepository(db))
+    return NotificationAdminService(
+        client=client, audit_log_repo=AuditLogRepository(db), audience_resolver=audience_resolver,
+        campaign_confirmation_threshold=settings.campaign_confirmation_threshold,
+    )
 
 
 def get_entitlement_override_admin_service(

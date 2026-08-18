@@ -11,12 +11,12 @@ Deliberately read-only, and deliberately never returns `access_token` — see
 """
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_admin_purge_service, get_admin_service_caller, get_db
+from app.api.deps import get_admin_purge_service, get_admin_service_caller, get_db, get_service_caller
 from app.models.instagram_account import InstagramAccount
 from app.repositories.instagram_account_repository import InstagramAccountRepository
 from app.schemas.internal_admin import InternalInstagramAccountResponse, InternalInstagramSummaryResponse
@@ -56,6 +56,30 @@ async def get_instagram_accounts_summary(
 ) -> dict:
     summary = await InstagramAccountRepository(db).count_summary()
     return success_response(data=InternalInstagramSummaryResponse(**summary).model_dump(mode="json"))
+
+
+@router.get("/instagram-accounts/token-expiring-soon")
+async def list_instagram_accounts_token_expiring_soon(
+    within_days: int = Query(default=3, ge=1, le=90),
+    caller=Depends(get_service_caller),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Notification Platform project, Gate 6 — called directly by
+    notification-service's scheduled poller (`get_service_caller`, NOT
+    `get_admin_service_caller`: an unattended peer-service read, not an
+    admin action). Reuses `get_by_token_expiring_before` EXACTLY as
+    `token_refresh_worker.py` already does (same query, same semantics) —
+    just with notification-service's OWN, smaller `within_days` window
+    rather than that worker's `TOKEN_REFRESH_BEFORE_EXPIRY_DAYS` (that
+    worker already tries to silently refresh well before this notification
+    would ever fire; this check is a heads-up for the smaller set of
+    accounts still connected but genuinely close to expiry despite that).
+    Registered before `/instagram-accounts/{account_id}` so it is never
+    shadowed by that path-parameter route."""
+    cutoff = datetime.now(timezone.utc) + timedelta(days=within_days)
+    accounts = await InstagramAccountRepository(db).get_by_token_expiring_before(cutoff)
+    data = [_to_response(account).model_dump(mode="json") for account in accounts]
+    return success_response(data=data)
 
 
 @router.get("/instagram-accounts")

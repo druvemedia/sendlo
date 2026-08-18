@@ -87,6 +87,26 @@ class UsageLedgerRepository:
         rows = await self._session.execute(stmt)
         return {metric: int(total) for metric, total in rows.all()}
 
+    async def sum_current_period_by_user(self, *, metric: str) -> list[tuple[uuid.UUID, int, datetime]]:
+        """Notification Platform project, Gate 6: every user's CURRENT-
+        period consumption of one metric in a SINGLE query — the batched
+        (not per-user) counterpart `sum_for_current_periods` already
+        established the join shape for, just not collapsed across users
+        here. This is what makes the usage-threshold scheduled check
+        avoid an N+1 (one query per metric — 4 total — never one per
+        user). Returns `(user_id, total_quantity, period_start)` rows;
+        `period_start` is the dedup key ingredient that makes the
+        resulting notification fire once per usage period, not once per
+        poll tick."""
+        stmt = (
+            select(UsagePeriod.user_id, func.coalesce(func.sum(UsageLedger.quantity), 0), UsagePeriod.period_start)
+            .join(UsagePeriod, UsagePeriod.id == UsageLedger.usage_period_id)
+            .where(UsagePeriod.is_current.is_(True), UsageLedger.metric == metric)
+            .group_by(UsagePeriod.user_id, UsagePeriod.period_start)
+        )
+        rows = await self._session.execute(stmt)
+        return [(user_id, int(total), period_start) for user_id, total, period_start in rows.all()]
+
     async def sum_by_day_in_range(
         self, *, date_from: date, date_to: date
     ) -> list[tuple[date, str, int]]:

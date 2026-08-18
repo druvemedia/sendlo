@@ -6,7 +6,8 @@ tokens, in-app notifications (see `app/models/`). Consumes existing domain
 events off `sendlo.events` and existing internal read APIs from other
 services; publishes no new domain events of its own (see
 `docs/NOTIFICATION_PLATFORM_IMPLEMENTATION_PLAN.md` §4). Push provider
-config (APNs/FCM/VAPID) is added in Gate 5 — not present yet.
+config (APNs/FCM/VAPID, Gate 5) defaults to empty/unset — genuinely not
+available in this dev environment yet (plan §17 item 5).
 """
 
 from functools import lru_cache
@@ -75,6 +76,68 @@ class Settings(BaseServiceSettings):
     # through admin-service.
     auth_service_url: str = Field(default="http://auth-service:8000", alias="AUTH_SERVICE_URL")
     service_call_timeout_seconds: float = Field(default=10.0, alias="SERVICE_CALL_TIMEOUT_SECONDS")
+
+    # Gate 5: push credentials, all environment-only, never in the database
+    # or source (plan §8/§14). Every field defaults to unset — genuinely
+    # not available in this dev environment (plan §17 item 5); each
+    # concrete provider treats its own unset config as a retryable
+    # "not configured" failure rather than crashing at startup, so the
+    # service runs correctly with push simply inert until credentials are
+    # supplied.
+    apns_key_id: str = Field(default="", alias="APNS_KEY_ID")
+    apns_team_id: str = Field(default="", alias="APNS_TEAM_ID")
+    # PEM contents of the .p8 auth key, not a file path — matches this
+    # repo's existing convention of secret *content* in env vars, never a
+    # path into a mounted volume.
+    apns_auth_key_content: str = Field(default="", alias="APNS_AUTH_KEY_CONTENT")
+    apns_bundle_id: str = Field(default="", alias="APNS_BUNDLE_ID")
+    apns_use_sandbox: bool = Field(default=True, alias="APNS_USE_SANDBOX")
+
+    fcm_project_id: str = Field(default="", alias="FCM_PROJECT_ID")
+    # Raw service-account JSON content (the file Firebase console
+    # generates), not a path — same content-not-path convention as APNs
+    # above.
+    fcm_service_account_json: str = Field(default="", alias="FCM_SERVICE_ACCOUNT_JSON")
+
+    vapid_public_key: str = Field(default="", alias="VAPID_PUBLIC_KEY")
+    vapid_private_key: str = Field(default="", alias="VAPID_PRIVATE_KEY")
+    # A contact `mailto:` URL, required by the Web Push VAPID spec.
+    vapid_subject: str = Field(default="", alias="VAPID_SUBJECT")
+
+    # Gate 6: peer-service URLs for the three real scheduled checks — same
+    # plain `get_service_caller` peer-read pattern as `auth_service_url`
+    # (Gate 2), presenting the shared `admin_service_credential` as a
+    # bearer token, never routed through admin-service.
+    payment_service_url: str = Field(default="http://payment-service:8000", alias="PAYMENT_SERVICE_URL")
+    usage_service_url: str = Field(default="http://usage-service:8000", alias="USAGE_SERVICE_URL")
+    instagram_service_url: str = Field(default="http://instagram-service:8000", alias="INSTAGRAM_SERVICE_URL")
+
+    # Gate 6: each scheduled check's own business-policy knob — "how many
+    # days counts as soon" / "what percent counts as reached" — kept here
+    # (not in the source service) so tuning any of them is a notification-
+    # service config change, never a cross-service one. Values are the
+    # implementer's own reasonable defaults, not confirmed product
+    # decisions — see the plan's §17 open-decision entry for this gate.
+    subscription_expiring_soon_window_days: int = Field(
+        default=3, alias="SUBSCRIPTION_EXPIRING_SOON_WINDOW_DAYS"
+    )
+    instagram_token_expiring_soon_window_days: int = Field(
+        default=3, alias="INSTAGRAM_TOKEN_EXPIRING_SOON_WINDOW_DAYS"
+    )
+    usage_threshold_percent: float = Field(default=80.0, alias="USAGE_THRESHOLD_PERCENT")
+
+    # Gate 7: the campaign fan-out loop's own cadence/batch size — kept
+    # separate from `notification_scheduled_poll_interval_seconds` (the
+    # much slower "-soon" checks) since a campaign's audience is already
+    # resolved/frozen by SENDING time, so there's no reason to wait
+    # `notification_scheduled_poll_interval_seconds` between batches.
+    # Matches the dispatch worker's own cadence by default. `notification_
+    # campaign_batch_size` mirrors the plan's own "e.g. 500 recipients per
+    # batch" proposal (§13/H2).
+    notification_campaign_poll_interval_seconds: int = Field(
+        default=15, alias="NOTIFICATION_CAMPAIGN_POLL_INTERVAL_SECONDS"
+    )
+    notification_campaign_batch_size: int = Field(default=500, alias="NOTIFICATION_CAMPAIGN_BATCH_SIZE")
 
 
 @lru_cache

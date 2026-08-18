@@ -1,8 +1,13 @@
-"""The rules engine (plan §4/§7) — turns a matched domain event into
-`PENDING` (or `SUPPRESSED`) `notification_deliveries` rows, one per
-recipient x channel. Used by `notification-event-consumer`'s handler; the
-`SCHEDULED_CHECK` half of the rules engine (plan §7's three "-soon"
-pollers) is Gate 6, not built here.
+"""The rules engine (plan §4/§7) — turns a matched domain event, a
+scheduled-check hit, OR a campaign recipient into `PENDING` (or
+`SUPPRESSED`) `notification_deliveries` rows, one per recipient x channel
+(one per recipient x device for PUSH). Used by `notification-event-
+consumer`'s handler (`handle_event`), `notification-scheduled-poller`'s
+tick (`handle_scheduled_check`, Gate 6, and `dispatch_campaign_batch`,
+Gate 7) — all three funnel into the same private `_dispatch_channel_for_
+recipient`, so channel/preference/PUSH-fan-out/idempotency behavior is
+identical regardless of which trigger matched it, per plan §7's "one
+unified pipeline, multiple entry points" design.
 
 Idempotency is `NotificationDeliveryRepository.create_if_not_duplicate`'s
 job (a DB-level partial unique index, defense-in-depth beyond the RabbitMQ
@@ -18,11 +23,13 @@ from collections.abc import Callable
 from app.core.config import Settings
 from app.models.enums import Channel, DeliveryStatus, PreferenceTier, TriggerType
 from app.models.notification_delivery import NotificationDelivery
+from app.repositories.device_token_repository import DeviceTokenRepository
 from app.repositories.notification_delivery_repository import NotificationDeliveryRepository
 from app.repositories.notification_preference_repository import NotificationPreferenceRepository
 from app.repositories.notification_rule_repository import NotificationRuleRepository
 from app.repositories.notification_template_repository import NotificationTemplateRepository
 from app.repositories.notification_template_version_repository import NotificationTemplateVersionRepository
+from app.services.scheduled_checks import ScheduledCheckHit
 from sendlo_shared.event_bus import BaseEvent, WorkflowStepFailedEvent
 from sendlo_shared.logging import get_logger
 
@@ -85,6 +92,7 @@ class RulesEngineService:
         template_version_repo: NotificationTemplateVersionRepository,
         delivery_repo: NotificationDeliveryRepository,
         preference_repo: NotificationPreferenceRepository,
+        device_token_repo: DeviceTokenRepository,
     ) -> None:
         self._settings = settings
         self._rules = rule_repo
@@ -92,6 +100,7 @@ class RulesEngineService:
         self._versions = template_version_repo
         self._deliveries = delivery_repo
         self._preferences = preference_repo
+        self._device_tokens = device_token_repo
 
     async def handle_event(self, event: BaseEvent) -> None:
         extractor = _VARIABLE_EXTRACTORS.get(event.event_name)
@@ -124,45 +133,172 @@ class RulesEngineService:
                 continue
 
             for channel_value in rule.channels:
-                channel = Channel(channel_value)
-                template = await self._templates.get_by_key_channel(
-                    notification_key=rule.notification_key, channel=channel
-                )
-                if template is None:
-                    logger.warning(
-                        "rules_engine_service.no_template",
-                        extra={"notification_key": rule.notification_key, "channel": channel.value},
-                    )
-                    continue
-                version = await self._versions.get_published_for_template(template.id)
-                if version is None:
-                    logger.warning(
-                        "rules_engine_service.no_published_version",
-                        extra={"notification_key": rule.notification_key, "channel": channel.value},
-                    )
-                    continue
-
-                suppressed = await self._is_suppressed(
-                    user_id=recipient_user_id, preference_tier=template.preference_tier, channel=channel
-                )
-                delivery = NotificationDelivery(
-                    notification_key=rule.notification_key,
-                    channel=channel,
+                await self._dispatch_channel_for_recipient(
+                    rule_notification_key=rule.notification_key,
+                    channel=Channel(channel_value),
                     recipient_user_id=recipient_user_id,
-                    template_version_id=version.id,
                     triggering_event_id=event.event_id,
                     correlation_id=event.correlation_id,
                     variables=variables,
+                )
+
+    async def handle_scheduled_check(self, *, check_name: str, hits: list[ScheduledCheckHit]) -> int:
+        """Gate 6 — the `SCHEDULED_CHECK` counterpart to `handle_event`.
+        `hits` (already resolved by `ScheduledCheckService`'s own peer-
+        service call) stand in for "the event," one per eligible
+        (user, condition-instance) pair; `hit.dedup_key` takes `event.
+        event_id`'s place as the idempotency-index key. Returns the number
+        of hits processed (not deliveries created — a hit can fan out to
+        zero, one, or several rows depending on channels/devices/dupes),
+        for the poller's own tick log."""
+        rules = await self._rules.list_enabled_for_trigger(
+            trigger_type=TriggerType.SCHEDULED_CHECK, trigger_source=check_name
+        )
+        if not rules:
+            return 0
+
+        for hit in hits:
+            for rule in rules:
+                for channel_value in rule.channels:
+                    await self._dispatch_channel_for_recipient(
+                        rule_notification_key=rule.notification_key,
+                        channel=Channel(channel_value),
+                        recipient_user_id=hit.user_id,
+                        triggering_event_id=hit.dedup_key,
+                        correlation_id=None,
+                        variables=hit.variables,
+                    )
+        return len(hits)
+
+    async def dispatch_campaign_batch(
+        self, *, campaign_id: uuid.UUID, notification_key: str, channels: list[str], recipient_user_ids: list[uuid.UUID]
+    ) -> None:
+        """Gate 7 — a manual campaign's fan-out for one batch of
+        recipients. Deliberately skips `NotificationRule` entirely: a
+        campaign carries its own `notification_key`/`channels` directly
+        (no rule row, no `trigger_type` match), but every other step —
+        template/version lookup, MANDATORY/OPTIONAL/MARKETING preference
+        suppression (`marketing_opt_in` exclusion included, for free, via
+        the SAME `_is_suppressed` an event/scheduled-check delivery
+        already uses), PUSH per-device fan-out, and idempotent creation
+        against `notification_deliveries`' `campaign_id`-keyed dedup index
+        — is identical to `handle_event`/`handle_scheduled_check`, via the
+        same shared `_dispatch_channel_for_recipient`. `ad_hoc_content`
+        campaigns never reach this method directly with raw content: they
+        are converted into a real, synthetic, published template+version
+        at campaign-creation time (see `NotificationCampaignService`), so
+        `notification_key` here always resolves through the normal
+        template lookup — no second content path.
+        """
+        for channel_value in channels:
+            channel = Channel(channel_value)
+            for recipient_user_id in recipient_user_ids:
+                await self._dispatch_channel_for_recipient(
+                    rule_notification_key=notification_key,
+                    channel=channel,
+                    recipient_user_id=recipient_user_id,
+                    campaign_id=campaign_id,
+                    correlation_id=None,
+                    variables={},
+                )
+
+    async def _dispatch_channel_for_recipient(
+        self,
+        *,
+        rule_notification_key: str,
+        channel: Channel,
+        recipient_user_id: uuid.UUID,
+        triggering_event_id: str | None = None,
+        campaign_id: uuid.UUID | None = None,
+        correlation_id: str | None,
+        variables: dict,
+    ) -> None:
+        """The one place a `notification_deliveries` row is actually
+        created, shared by `handle_event`, `handle_scheduled_check`, and
+        (Gate 7) `dispatch_campaign_batch` — channel/preference/PUSH-fan-
+        out/idempotency behavior can never drift between an event-
+        triggered, a scheduled-check-triggered, or a campaign-triggered
+        notification, because all three call this. Exactly one of
+        `triggering_event_id`/`campaign_id` is set per call — which one
+        determines which of `notification_deliveries`' two partial unique
+        dedup indexes actually applies to the row (see that model's own
+        docstring); passing neither is a caller bug, not something this
+        method defends against, since every real caller always sets one."""
+        template = await self._templates.get_by_key_channel(notification_key=rule_notification_key, channel=channel)
+        if template is None:
+            logger.warning(
+                "rules_engine_service.no_template",
+                extra={"notification_key": rule_notification_key, "channel": channel.value},
+            )
+            return
+        version = await self._versions.get_published_for_template(template.id)
+        if version is None:
+            logger.warning(
+                "rules_engine_service.no_published_version",
+                extra={"notification_key": rule_notification_key, "channel": channel.value},
+            )
+            return
+
+        suppressed = await self._is_suppressed(
+            user_id=recipient_user_id, preference_tier=template.preference_tier, channel=channel
+        )
+
+        if channel == Channel.PUSH:
+            # Plan §12: PUSH fans out to ONE ROW PER VALID DEVICE, unlike
+            # every other channel's one-row-per-recipient shape — a stale
+            # token on one of a user's N devices is tracked and retried
+            # independently of the others.
+            device_tokens = await self._device_tokens.list_valid_for_user(recipient_user_id)
+            if not device_tokens:
+                logger.info(
+                    "rules_engine_service.no_valid_device_tokens",
+                    extra={"notification_key": rule_notification_key, "user_id": str(recipient_user_id)},
+                )
+                return
+            for device_token in device_tokens:
+                delivery = NotificationDelivery(
+                    notification_key=rule_notification_key,
+                    channel=channel,
+                    recipient_user_id=recipient_user_id,
+                    template_version_id=version.id,
+                    triggering_event_id=triggering_event_id,
+                    campaign_id=campaign_id,
+                    correlation_id=correlation_id,
+                    variables=variables,
+                    device_token_id=device_token.id,
                     status=DeliveryStatus.SUPPRESSED if suppressed else DeliveryStatus.PENDING,
                 )
                 created = await self._deliveries.create_if_not_duplicate(delivery)
                 logger.info(
                     "rules_engine_service.delivery_created" if created is not None else "rules_engine_service.duplicate_skipped",
                     extra={
-                        "notification_key": rule.notification_key, "channel": channel.value,
-                        "event_id": event.event_id, "suppressed": suppressed,
+                        "notification_key": rule_notification_key, "channel": channel.value,
+                        "triggering_event_id": triggering_event_id, "campaign_id": str(campaign_id) if campaign_id else None,
+                        "suppressed": suppressed, "device_token_id": str(device_token.id),
                     },
                 )
+            return
+
+        delivery = NotificationDelivery(
+            notification_key=rule_notification_key,
+            channel=channel,
+            recipient_user_id=recipient_user_id,
+            template_version_id=version.id,
+            triggering_event_id=triggering_event_id,
+            campaign_id=campaign_id,
+            correlation_id=correlation_id,
+            variables=variables,
+            status=DeliveryStatus.SUPPRESSED if suppressed else DeliveryStatus.PENDING,
+        )
+        created = await self._deliveries.create_if_not_duplicate(delivery)
+        logger.info(
+            "rules_engine_service.delivery_created" if created is not None else "rules_engine_service.duplicate_skipped",
+            extra={
+                "notification_key": rule_notification_key, "channel": channel.value,
+                "triggering_event_id": triggering_event_id, "campaign_id": str(campaign_id) if campaign_id else None,
+                "suppressed": suppressed,
+            },
+        )
 
     async def _is_suppressed(self, *, user_id: uuid.UUID, preference_tier: PreferenceTier, channel: Channel) -> bool:
         if preference_tier == PreferenceTier.MANDATORY:

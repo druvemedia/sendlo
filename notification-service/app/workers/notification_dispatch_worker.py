@@ -3,12 +3,15 @@
 (plan §7/§13) — the actual outbox drain, same DB-polling shape as
 `subscription_worker`.
 
-Gate 2: dispatches the EMAIL channel for real, via `DeliveryDispatchService`
-(SMTP provider, retry/backoff on transient failure, permanent failure on a
-bad recipient/credentials or exhausted retries). Gate 1's version only
-logged the pending count. PUSH/IN_APP/SMS channels are not polled yet
-(Gate 3/5) — nothing creates deliveries for those channels today anyway
-(the one seeded rule is EMAIL-only).
+Gate 2 dispatches EMAIL (SMTP provider, retry/backoff on transient
+failure, permanent failure on a bad recipient/credentials or exhausted
+retries). Gate 3 adds IN_APP (a direct, idempotent DB write via
+`DatabaseInAppProvider` — no external network call, so failures here are
+genuinely rare and always transient). Gate 5 adds PUSH (APNs/FCM/WebPush,
+selected per-device off `device_token.platform` — real network calls, so
+transient/permanent/not-configured failures are all in play the same way
+EMAIL's are). SMS is not polled yet — no rule targets it (plan §17 item
+9).
 """
 
 import asyncio
@@ -23,11 +26,19 @@ from sendlo_shared.logging import configure_logging, get_logger
 
 logger = get_logger("notification-service.notification_dispatch_worker")
 
+# Every channel with a real provider wired into `DeliveryDispatchService`.
+# Extend this tuple, not the dispatch logic itself, when a new channel's
+# provider lands.
+_DISPATCHABLE_CHANNELS = (Channel.EMAIL, Channel.IN_APP, Channel.PUSH)
+
 
 async def _dispatch_tick(*, batch_size: int) -> int:
+    dispatched_total = 0
     async with database.session_scope() as session:
         dispatch_service = get_delivery_dispatch_service(session)
-        return await dispatch_service.dispatch_batch(channel=Channel.EMAIL, limit=batch_size)
+        for channel in _DISPATCHABLE_CHANNELS:
+            dispatched_total += await dispatch_service.dispatch_batch(channel=channel, limit=batch_size)
+    return dispatched_total
 
 
 async def run_forever() -> None:

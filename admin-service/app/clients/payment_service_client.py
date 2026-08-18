@@ -130,11 +130,16 @@ class PaymentServiceClient:
         )
 
     async def list_subscriptions(
-        self, *, admin_user_id: str, action_id: str, page: int, page_size: int, status: str | None = None
+        self, *, admin_user_id: str, action_id: str, page: int, page_size: int, status: str | None = None,
+        plan_id: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"page": page, "page_size": page_size}
         if status:
             params["status"] = status
+        if plan_id:
+            # Notification Platform project, Gate 7: manual-campaign
+            # audience resolution's "everyone on plan X" filter.
+            params["plan_id"] = plan_id
         return await self._client.request(
             "GET", "/api/v1/internal/subscriptions", admin_user_id=admin_user_id, action_id=action_id, params=params
         )

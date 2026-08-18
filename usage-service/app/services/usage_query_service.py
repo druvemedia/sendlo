@@ -17,13 +17,15 @@ bounds rather than 404ing or lazily creating a row (a GET must not have
 side effects).
 """
 
+import json
 import uuid
 from datetime import date
 
 from app.core.free_tier import FREE_TIER_LIMITS
 from app.repositories.usage_ledger_repository import UsageLedgerRepository
 from app.repositories.usage_period_repository import UsagePeriodRepository
-from app.schemas.usage import PlatformMetricHistoryPoint, PlatformMetricSummary, UsageMetricSummary
+from app.schemas.usage import PlatformMetricHistoryPoint, PlatformMetricSummary, UsageMetricSummary, UsageThresholdHit
+from sendlo_shared.cache import EntitlementCacheEntry, entitlement_cache_key, free_plan_cache_key
 from sendlo_shared.entitlement import get_effective_limits
 from sendlo_shared.exceptions import NotFoundException
 from sendlo_shared.redis import RedisClient
@@ -114,6 +116,71 @@ class UsageQueryService:
             period_start=period_start,
             period_end=period_end,
         )
+
+    async def _batch_get_limits(self, user_ids: list[uuid.UUID]) -> dict[uuid.UUID, dict[str, int]]:
+        """Notification Platform project, Gate 6: the batched counterpart
+        to `get_effective_limits` — that function is correct but strictly
+        single-user (one Redis GET), and the usage-threshold scheduled
+        check may need limits for many users in one poll tick. Two Redis
+        round trips total, regardless of how many users are passed in: one
+        `GET` for the single well-known `entitlement:free_plan` key (the
+        fallback tier most users — anyone without a per-user cache entry —
+        actually resolve to), and one `MGET` for every user's own
+        `entitlement:{user_id}` key at once. This mirrors `get_effective_
+        limits`'s exact three-tier fallback (per-user cache -> free-plan
+        cache -> hardcoded default); it does not change or duplicate that
+        logic, just batches its Redis access pattern."""
+        free_plan_raw = await self._redis.get_json(free_plan_cache_key())
+        free_plan_limits = (
+            EntitlementCacheEntry.model_validate(free_plan_raw).limits if free_plan_raw is not None
+            else FREE_TIER_LIMITS
+        )
+
+        keys = [entitlement_cache_key(str(user_id)) for user_id in user_ids]
+        raw_values = await self._redis.client.mget(keys) if keys else []
+
+        limits_by_user: dict[uuid.UUID, dict[str, int]] = {}
+        for user_id, raw in zip(user_ids, raw_values):
+            if raw is not None:
+                limits_by_user[user_id] = EntitlementCacheEntry.model_validate(json.loads(raw)).limits
+            else:
+                limits_by_user[user_id] = free_plan_limits
+        return limits_by_user
+
+    async def list_users_over_threshold(self, *, threshold_percent: float) -> list[UsageThresholdHit]:
+        """Notification Platform project, Gate 6: every user who has
+        consumed at least `threshold_percent` of their effective limit for
+        ANY usage-type metric, in the current usage period. One query per
+        metric against the ledger (`sum_current_period_by_user`, O(metrics)
+        not O(users)) plus two Redis round trips total for limits
+        (`_batch_get_limits`) — never one query/call per user. A metric
+        with an unlimited (`&lt;= 0`) effective limit can never "reach" a
+        threshold and is skipped, same convention `_remaining` already
+        uses for the `-1` unlimited sentinel."""
+        hits: list[UsageThresholdHit] = []
+        for definition in METRIC_REGISTRY.values():
+            if definition.type != "usage":
+                continue
+            rows = await self._ledger.sum_current_period_by_user(metric=definition.key)
+            if not rows:
+                continue
+
+            user_ids = [user_id for user_id, _, _ in rows]
+            limits_by_user = await self._batch_get_limits(user_ids)
+
+            for user_id, used, period_start in rows:
+                limit = limits_by_user.get(user_id, {}).get(definition.key, 0)
+                if limit <= 0:
+                    continue
+                percent = (used / limit) * 100
+                if percent >= threshold_percent:
+                    hits.append(
+                        UsageThresholdHit(
+                            user_id=user_id, metric=definition.key, used=used, limit=limit, percent=percent,
+                            period_start=period_start,
+                        )
+                    )
+        return hits
 
     async def get_platform_summary(self) -> list[PlatformMetricSummary]:
         period_start, period_end = current_usage_period()

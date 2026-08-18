@@ -7,11 +7,19 @@ here, at implementation time): a row stays `PENDING` through every retry
 attempt; `FAILED` is only ever reached once (permanent-provider-failure,
 or the backoff schedule exhausted) and is always terminal until a human
 retry (`POST /deliveries/{id}/retry`) resets it back to `PENDING` with
-`attempts=0`. `SENDING`/`DELIVERED` are not used by Gate 2's EMAIL-only
-path — SMTP gives no delivery confirmation, and there is exactly one
-dispatch-worker replica in this deployment, so an intermediate `SENDING`
-marker (crash-safety for concurrent workers) isn't needed yet; both enum
-values stay defined for channels/providers that do need them later.
+`attempts=0`. `SENDING`/`DELIVERED` are not used by Gate 2/3's EMAIL/IN_APP
+paths — SMTP gives no delivery confirmation and an in-app DB write is
+synchronous/immediate, and there is exactly one dispatch-worker replica in
+this deployment, so an intermediate `SENDING` marker (crash-safety for
+concurrent workers) isn't needed yet; both enum values stay defined for
+channels/providers that do need them later (push, Gate 5).
+
+Gate 3: adds the IN_APP channel via the SAME dispatch pipeline built in
+Gate 2 — `_dispatch_one` gains one more `elif`, not a parallel code path.
+Gate 5: PUSH the same way — one more `elif`, plus `device_tokens.is_valid`
+maintenance (plan §12) that lives here because it's a dispatch-time
+concern (a provider only tells you a token is dead when you actually try
+to send to it), not a rules-engine concern.
 """
 
 import uuid
@@ -19,15 +27,21 @@ from datetime import datetime, timedelta, timezone
 
 from app.clients.auth_service_client import AuthServiceClient
 from app.core.config import Settings
-from app.models.enums import Channel, DeliveryStatus
+from app.models.enums import Channel, DeliveryStatus, Platform
 from app.models.notification_delivery import NotificationDelivery
-from app.providers.base import EmailProvider, ProviderResult
+from app.providers.base import EmailProvider, ProviderResult, PushProvider
+from app.providers.in_app import InAppProvider
+from app.repositories.device_token_repository import DeviceTokenRepository
 from app.repositories.notification_delivery_repository import NotificationDeliveryRepository
 from app.repositories.notification_template_version_repository import NotificationTemplateVersionRepository
 from app.services.email_renderer import render_email
+from app.services.in_app_renderer import render_in_app
+from app.services.push_renderer import render_push
 from sendlo_shared.logging import get_logger
 
 logger = get_logger("notification-service.delivery_dispatch_service")
+
+_PUSH_PROVIDER_NAMES = {Platform.IOS: "apns", Platform.ANDROID: "fcm", Platform.WEB: "webpush"}
 
 
 class DeliveryDispatchService:
@@ -39,12 +53,18 @@ class DeliveryDispatchService:
         version_repo: NotificationTemplateVersionRepository,
         auth_client: AuthServiceClient,
         email_provider: EmailProvider,
+        in_app_provider: InAppProvider,
+        device_token_repo: DeviceTokenRepository,
+        push_providers: dict[Platform, PushProvider],
     ) -> None:
         self._settings = settings
         self._deliveries = delivery_repo
         self._versions = version_repo
         self._auth_client = auth_client
         self._email_provider = email_provider
+        self._in_app_provider = in_app_provider
+        self._device_tokens = device_token_repo
+        self._push_providers = push_providers
 
     async def dispatch_batch(self, *, channel: Channel, limit: int) -> int:
         deliveries = await self._deliveries.list_dispatchable(channel=channel, limit=limit)
@@ -63,6 +83,10 @@ class DeliveryDispatchService:
 
         if delivery.channel == Channel.EMAIL:
             result = await self._dispatch_email(delivery=delivery, content=version.content)
+        elif delivery.channel == Channel.IN_APP:
+            result = await self._dispatch_in_app(delivery=delivery, content=version.content)
+        elif delivery.channel == Channel.PUSH:
+            result = await self._dispatch_push(delivery=delivery, content=version.content)
         else:
             self._mark_permanent_failure(delivery, f"no provider wired for channel {delivery.channel.value} yet")
             await self._deliveries.save(delivery)
@@ -104,6 +128,61 @@ class DeliveryDispatchService:
         return await self._email_provider.send(
             to=contact["email"], subject=subject, html_body=html_body, text_body=text_body
         )
+
+    async def _dispatch_in_app(self, *, delivery: NotificationDelivery, content: dict) -> ProviderResult:
+        if delivery.recipient_user_id is None:
+            # Only a test-send (recipient_admin_user_id set instead) could
+            # ever reach here with no recipient_user_id — not a real
+            # dispatch-worker scenario today (no in-app test-send path
+            # exists, per Gate 3's explicit scope), but fail permanently
+            # rather than crash if it ever does.
+            return ProviderResult(success=False, error="delivery has no recipient_user_id", retryable=False)
+
+        title, body, icon_url, action_url = render_in_app(content=content, variables=delivery.variables)
+        delivery.provider = "database"
+        return await self._in_app_provider.send(
+            user_id=delivery.recipient_user_id, notification_key=delivery.notification_key, delivery_id=delivery.id,
+            title=title, body=body, icon_url=icon_url, action_url=action_url,
+        )
+
+    async def _dispatch_push(self, *, delivery: NotificationDelivery, content: dict) -> ProviderResult:
+        if delivery.device_token_id is None:
+            # Only the rules engine's PUSH fan-out ever sets this; a PUSH
+            # row without it is unreachable in practice, but fail
+            # permanently rather than crash if it ever happens.
+            return ProviderResult(success=False, error="delivery has no device_token_id", retryable=False)
+
+        device_token = await self._device_tokens.get_by_id(delivery.device_token_id)
+        if device_token is None or not device_token.is_valid:
+            # The token was valid when the rules engine fanned out to it
+            # but went invalid (or was deleted) before dispatch caught up —
+            # a real race, handled the same way as any other permanent
+            # per-device failure: no provider call, no retry.
+            return ProviderResult(success=False, error="device token no longer valid", retryable=False)
+
+        provider = self._push_providers.get(device_token.platform)
+        if provider is None:
+            return ProviderResult(
+                success=False, error=f"no push provider wired for platform {device_token.platform.value}",
+                retryable=True,
+            )
+
+        title, body, deep_link, image_url = render_push(content=content, variables=delivery.variables)
+        delivery.provider = _PUSH_PROVIDER_NAMES[device_token.platform]
+        result = await provider.send(
+            credential=device_token.credential, title=title, body=body,
+            data={"deep_link": deep_link, "image_url": image_url, "notification_key": delivery.notification_key},
+        )
+
+        if not result.success and not result.retryable:
+            # Plan §12: a provider-confirmed invalid/unregistered/expired
+            # token flips `is_valid=False` here — retained for audit, never
+            # deleted (same "flag, don't erase" convention as the model's
+            # own docstring documents).
+            device_token.is_valid = False
+            await self._device_tokens.save(device_token)
+
+        return result
 
     def _mark_permanent_failure(self, delivery: NotificationDelivery, error: str | None) -> None:
         delivery.status = DeliveryStatus.FAILED

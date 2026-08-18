@@ -28,6 +28,18 @@ NOTIFICATION_VARIABLE_ALLOWLIST: dict[str, frozenset[str]] = {
     # carried on that event and resolving them would require a new
     # cross-service enrichment call out of scope for this gate.
     "workflow_failed": frozenset({"automation_id", "workflow_id", "error_message", "step_type", "attempts", "dashboard_url"}),
+    # Gate 6 — sourced entirely from payment-service's `GET /internal/
+    # subscriptions/expiring-soon` response fields, see
+    # `ScheduledCheckService.check_subscription_expiring_soon`.
+    "subscription_expiring_soon": frozenset({"status", "current_period_end", "plan_id"}),
+    # Gate 6 — sourced entirely from usage-service's `GET /internal/usage/
+    # threshold-check` response fields, see `ScheduledCheckService.
+    # check_usage_threshold_reached`.
+    "usage_threshold_reached": frozenset({"metric", "used", "limit", "percent"}),
+    # Gate 6 — sourced entirely from instagram-service's `GET /internal/
+    # instagram-accounts/token-expiring-soon` response fields, see
+    # `ScheduledCheckService.check_instagram_token_expiring_soon`.
+    "instagram_token_expiring_soon": frozenset({"username", "token_expires_at"}),
 }
 
 

@@ -18,6 +18,8 @@ from app.repositories.notification_delivery_repository import NotificationDelive
 from app.repositories.notification_template_repository import NotificationTemplateRepository
 from app.repositories.notification_template_version_repository import NotificationTemplateVersionRepository
 from app.services.email_renderer import render_email
+from app.services.in_app_renderer import render_in_app
+from app.services.push_renderer import render_push
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
 
 
@@ -86,6 +88,14 @@ class NotificationTemplateService:
     def _validate_content(self, *, notification_key: str, channel: Channel, content: dict) -> list[str]:
         if channel == Channel.EMAIL and not isinstance(content.get("subject"), str):
             raise ValidationException("EMAIL template content requires a string 'subject'")
+        if channel == Channel.IN_APP and not (
+            isinstance(content.get("title"), str) and isinstance(content.get("body"), str)
+        ):
+            raise ValidationException("IN_APP template content requires string 'title' and 'body'")
+        if channel == Channel.PUSH and not (
+            isinstance(content.get("title"), str) and isinstance(content.get("body"), str)
+        ):
+            raise ValidationException("PUSH template content requires string 'title' and 'body'")
         text_blob = "\n".join(_collect_all_strings(content))
         return extract_and_validate_variables(notification_key=notification_key, text=text_blob)
 
@@ -144,6 +154,16 @@ class NotificationTemplateService:
         if template.channel == Channel.EMAIL:
             subject, html_body, text_body = render_email(content=version.content, variables=variables)
             return {"channel": "EMAIL", "subject": subject, "html_body": html_body, "text_body": text_body}
+        if template.channel == Channel.IN_APP:
+            title, body, icon_url, action_url = render_in_app(content=version.content, variables=variables)
+            return {
+                "channel": "IN_APP", "title": title, "body": body, "icon_url": icon_url, "action_url": action_url,
+            }
+        if template.channel == Channel.PUSH:
+            title, body, deep_link, image_url = render_push(content=version.content, variables=variables)
+            return {
+                "channel": "PUSH", "title": title, "body": body, "deep_link": deep_link, "image_url": image_url,
+            }
         raise ValidationException(f"Preview not yet implemented for channel {template.channel.value!r}")
 
     async def test_send(

@@ -6,6 +6,7 @@ being read, and the platform route aggregates `used` across every user
 instead of reading one user's limit at all.
 """
 
+import uuid
 from datetime import date, datetime
 
 from pydantic import BaseModel
@@ -62,3 +63,21 @@ class PlatformMetricHistoryPoint(BaseModel):
     label: str
     unit: str
     used: int
+
+
+class UsageThresholdHit(BaseModel):
+    """Notification Platform project, Gate 6: one user's one metric having
+    crossed the caller-supplied threshold percentage of their effective
+    limit for the CURRENT usage period. `period_start` is included because
+    it is the scheduled check's dedup-key ingredient (see `notification-
+    service/app/services/scheduled_checks.py`) — the same user crossing
+    the same metric's threshold again within the SAME period must not
+    re-notify; a new period (new `period_start`) is a fresh opportunity
+    to notify."""
+
+    user_id: uuid.UUID
+    metric: str
+    used: int
+    limit: int
+    percent: float
+    period_start: datetime

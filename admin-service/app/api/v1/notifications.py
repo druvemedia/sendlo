@@ -1,11 +1,12 @@
 """`/api/v1/admin/notifications/*` — proxies to notification-service's
-`/api/v1/internal/{templates,rules,deliveries}` (Notification Platform
-project, Gate 2). Reads gated by `notifications.read`; every mutation
-(template/version authoring, publish/rollback, test-send, rule authoring,
-delivery retry) gated by `notifications.write` — actually dispatching a
-manual broadcast to real recipients is `notifications.send`, a
-SUPER_ADMIN-only permission not yet exercised by any route in this gate
-(campaigns are a later gate).
+`/api/v1/internal/{templates,rules,deliveries,campaigns}` (Notification
+Platform project, Gates 2 and 7). Reads gated by `notifications.read`;
+template/rule/delivery-retry mutations gated by `notifications.write`;
+actually committing a manual campaign to send (immediate or scheduled) or
+cancelling one is `notifications.send`, SUPER_ADMIN-only — building/
+previewing a DRAFT campaign and estimating its audience stays
+`notifications.write`, per H3's "an ADMIN can build without being trusted
+to blast the user base" split already applied to templates/rules.
 """
 
 import uuid
@@ -219,3 +220,81 @@ async def retry_delivery(
 ) -> dict:
     result = await service.retry_delivery(admin_id=admin_id, delivery_id=delivery_id)
     return _passthrough(result, message="Delivery re-queued")
+
+
+# ----------------------------------------------------------------------
+# Campaigns (Gate 7)
+# ----------------------------------------------------------------------
+@router.post("/campaigns/estimate")
+async def estimate_campaign_audience(
+    payload: dict,
+    admin_id=Depends(require_permission("notifications.write")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    """A pure preview — resolves the audience (individual/multiple users,
+    or a segment: plan, subscription status, Instagram connection, usage
+    threshold) and returns only its size. Creates nothing, in either
+    service."""
+    result = await service.estimate_audience(admin_id=admin_id, segment_filter=payload.get("segment_filter") or {})
+    return success_response(data=result)
+
+
+@router.get("/campaigns")
+async def list_campaigns(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    status: str | None = Query(default=None),
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.list_campaigns(admin_id=admin_id, page=page, page_size=page_size, status=status)
+    return _passthrough(result)
+
+
+@router.post("/campaigns")
+async def create_campaign(
+    payload: dict,
+    admin_id=Depends(require_permission("notifications.write")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    """Resolves the audience and creates a DRAFT campaign — does NOT send
+    or schedule anything (that's `POST /campaigns/{id}/send`, gated by
+    `notifications.send`)."""
+    result = await service.create_campaign(admin_id=admin_id, campaign=payload)
+    return _passthrough(result, message="Campaign created")
+
+
+@router.get("/campaigns/{campaign_id}")
+async def get_campaign(
+    campaign_id: str,
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.get_campaign(admin_id=admin_id, campaign_id=campaign_id)
+    return _passthrough(result)
+
+
+@router.post("/campaigns/{campaign_id}/send")
+async def send_campaign(
+    campaign_id: str,
+    payload: dict | None = None,
+    admin_id=Depends(require_permission("notifications.send")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    """Commits a DRAFT campaign to SCHEDULED or SENDING. A resolved
+    audience larger than `campaign_confirmation_threshold` requires an
+    explicit `{"confirmed": true}` body — returns 409 without it (plan
+    §17 item 3/H2)."""
+    confirmed = bool((payload or {}).get("confirmed"))
+    result = await service.send_campaign(admin_id=admin_id, campaign_id=campaign_id, confirmed=confirmed)
+    return _passthrough(result, message="Campaign committed to send")
+
+
+@router.post("/campaigns/{campaign_id}/cancel")
+async def cancel_campaign(
+    campaign_id: str,
+    admin_id=Depends(require_permission("notifications.send")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.cancel_campaign(admin_id=admin_id, campaign_id=campaign_id)
+    return _passthrough(result, message="Campaign cancelled")

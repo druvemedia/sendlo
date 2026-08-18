@@ -51,6 +51,14 @@ class Settings(BaseServiceSettings):
     default_page_size: int = Field(default=25, alias="DEFAULT_PAGE_SIZE")
     max_page_size: int = Field(default=100, alias="MAX_PAGE_SIZE")
 
+    # Notification Platform project, Gate 7: a manual campaign whose
+    # resolved audience exceeds this size requires an explicit
+    # `confirmed: true` on `POST /campaigns/{id}/send` (409 without it) —
+    # the plan's own H2-proposed default (plan §17 item 3), adopted as
+    # this gate's implementation, not a separately confirmed product
+    # decision; tunable here without a code change.
+    campaign_confirmation_threshold: int = Field(default=100, alias="CAMPAIGN_CONFIRMATION_THRESHOLD")
+
 
 @lru_cache
 def get_settings() -> Settings:

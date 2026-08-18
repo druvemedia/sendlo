@@ -58,11 +58,19 @@ class SubscriptionRepository:
         return subscription
 
     async def list_page(
-        self, *, offset: int, limit: int, status: SubscriptionStatus | None = None
+        self, *, offset: int, limit: int, status: SubscriptionStatus | None = None, plan_id: uuid.UUID | None = None
     ) -> tuple[list[Subscription], int]:
-        """Admin-scoped, paginated, all-users listing — used only by
-        `app/api/v1/internal_subscription.py`."""
-        filters = [Subscription.status == status] if status is not None else []
+        """Admin-scoped, paginated, all-users listing — used by
+        `app/api/v1/internal_subscription.py`. `plan_id` (Notification
+        Platform project, Gate 7) is additive — admin-service's manual-
+        campaign audience resolution needs "everyone on plan X," and
+        server-side filtering here avoids paging through the entire
+        subscriptions table client-side to get it."""
+        filters = []
+        if status is not None:
+            filters.append(Subscription.status == status)
+        if plan_id is not None:
+            filters.append(Subscription.plan_id == plan_id)
         total = int(
             await self._session.scalar(select(func.count()).select_from(Subscription).where(*filters)) or 0
         )
@@ -71,6 +79,31 @@ class SubscriptionRepository:
         )
         items = list(await self._session.scalars(stmt))
         return items, total
+
+    async def list_expiring_within(
+        self, *, start: datetime, end: datetime, statuses: tuple[SubscriptionStatus, ...], limit: int = 1000
+    ) -> list[Subscription]:
+        """Notification Platform project, Gate 6: subscriptions whose
+        `current_period_end` falls in `[start, end)` — the "expiring soon"
+        scheduled-check's source query, one indexed range scan, no N+1
+        (there is no existing method for this: every other query here
+        matches an already-PASSED cutoff, e.g. `list_manual_active_period_
+        ended`, never a future window). `limit` bounds a single poll tick's
+        work the same way `notification_dispatch_batch_size` bounds the
+        dispatch worker's — a defensive cap, not expected to bind in
+        practice at this product's current scale."""
+        stmt = (
+            select(Subscription)
+            .where(
+                Subscription.status.in_(statuses),
+                Subscription.current_period_end.is_not(None),
+                Subscription.current_period_end >= start,
+                Subscription.current_period_end < end,
+            )
+            .order_by(Subscription.current_period_end)
+            .limit(limit)
+        )
+        return list(await self._session.scalars(stmt))
 
     async def save(self, subscription: Subscription) -> None:
         await self._session.flush()

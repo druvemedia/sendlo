@@ -151,3 +151,64 @@ async def test_sum_by_day_in_range_excludes_outside_window(db_session):
 
     rows = await repo.sum_by_day_in_range(date_from=_SUMMARY_DAY, date_to=_SUMMARY_DAY)
     assert rows == []
+
+
+async def test_sum_current_period_by_user_groups_per_user(db_session):
+    """Notification Platform project, Gate 6: the batched query the
+    usage-threshold scheduled check relies on to avoid an N+1 — ONE query
+    returns every user's current-period total for one metric."""
+    user_a, user_b = uuid.uuid4(), uuid.uuid4()
+    period_a = await _make_period(db_session, user_id=user_a)
+    period_b = await _make_period(db_session, user_id=user_b)
+    repo = UsageLedgerRepository(db_session)
+
+    await repo.record_if_not_duplicate(
+        event_id="evt-a1", user_id=user_a, usage_period_id=period_a.id, metric="monthly_dm",
+        quantity=5, occurred_at=datetime.now(timezone.utc), source_event_name="dm.sent",
+    )
+    await repo.record_if_not_duplicate(
+        event_id="evt-a2", user_id=user_a, usage_period_id=period_a.id, metric="monthly_dm",
+        quantity=3, occurred_at=datetime.now(timezone.utc), source_event_name="dm.sent",
+    )
+    await repo.record_if_not_duplicate(
+        event_id="evt-b1", user_id=user_b, usage_period_id=period_b.id, metric="monthly_dm",
+        quantity=2, occurred_at=datetime.now(timezone.utc), source_event_name="dm.sent",
+    )
+
+    rows = await repo.sum_current_period_by_user(metric="monthly_dm")
+    by_user = {user_id: total for user_id, total, _ in rows}
+
+    assert by_user[user_a] == 8
+    assert by_user[user_b] == 2
+
+
+async def test_sum_current_period_by_user_excludes_stale_periods(db_session):
+    user_id = uuid.uuid4()
+    stale_period = UsagePeriod(
+        user_id=user_id, period_start=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        period_end=datetime(2020, 2, 1, tzinfo=timezone.utc), is_current=False,
+    )
+    stale_period = await UsagePeriodRepository(db_session).create(stale_period)
+    repo = UsageLedgerRepository(db_session)
+
+    await repo.record_if_not_duplicate(
+        event_id="evt-stale", user_id=user_id, usage_period_id=stale_period.id, metric="monthly_dm",
+        quantity=999, occurred_at=datetime.now(timezone.utc), source_event_name="dm.sent",
+    )
+
+    rows = await repo.sum_current_period_by_user(metric="monthly_dm")
+    assert user_id not in {row_user_id for row_user_id, _, _ in rows}
+
+
+async def test_sum_current_period_by_user_excludes_other_metrics(db_session):
+    user_id = uuid.uuid4()
+    period = await _make_period(db_session, user_id=user_id)
+    repo = UsageLedgerRepository(db_session)
+
+    await repo.record_if_not_duplicate(
+        event_id="evt-other-metric", user_id=user_id, usage_period_id=period.id, metric="automation_runs",
+        quantity=50, occurred_at=datetime.now(timezone.utc), source_event_name="automation.matched",
+    )
+
+    rows = await repo.sum_current_period_by_user(metric="monthly_dm")
+    assert user_id not in {row_user_id for row_user_id, _, _ in rows}

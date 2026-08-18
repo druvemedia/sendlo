@@ -76,6 +76,7 @@ class NotificationDeliveryRepository:
         channel: Channel | None = None,
         notification_key: str | None = None,
         recipient_user_id: uuid.UUID | None = None,
+        campaign_id: uuid.UUID | None = None,
     ) -> tuple[list[NotificationDelivery], int]:
         filters = []
         if status is not None:
@@ -86,6 +87,8 @@ class NotificationDeliveryRepository:
             filters.append(NotificationDelivery.notification_key == notification_key)
         if recipient_user_id is not None:
             filters.append(NotificationDelivery.recipient_user_id == recipient_user_id)
+        if campaign_id is not None:
+            filters.append(NotificationDelivery.campaign_id == campaign_id)
 
         total = int(
             await self._session.scalar(select(func.count()).select_from(NotificationDelivery).where(*filters)) or 0
@@ -96,3 +99,32 @@ class NotificationDeliveryRepository:
         )
         items = list(await self._session.scalars(stmt))
         return items, total
+
+    async def count_by_status_for_campaign(self, campaign_id: uuid.UUID) -> dict[str, int]:
+        """Gate 7 — the campaign detail view's "sent/failed/suppressed/
+        pending counts" data source, one grouped query (never a per-
+        recipient count), matching `SubscriptionRepository.count_by_
+        status`'s exact shape. Deliberately live-computed, never a stored
+        counter column — the model's own docstring already establishes
+        `notification_deliveries` as the single source of truth for a
+        campaign's outcome."""
+        stmt = (
+            select(NotificationDelivery.status, func.count())
+            .where(NotificationDelivery.campaign_id == campaign_id)
+            .group_by(NotificationDelivery.status)
+        )
+        rows = await self._session.execute(stmt)
+        return {status.value: count for status, count in rows.all()}
+
+    async def list_recipient_ids_for_campaign(self, campaign_id: uuid.UUID) -> set[uuid.UUID]:
+        """Every `recipient_user_id` already covered by at least one
+        delivery row for this campaign — used only for test/diagnostic
+        assertions and the campaign detail view, never for the worker's
+        own progress tracking (that's `NotificationCampaign.next_batch_
+        offset`, an O(1) cursor rather than a set-difference query)."""
+        stmt = (
+            select(NotificationDelivery.recipient_user_id)
+            .where(NotificationDelivery.campaign_id == campaign_id, NotificationDelivery.recipient_user_id.is_not(None))
+            .distinct()
+        )
+        return set(await self._session.scalars(stmt))

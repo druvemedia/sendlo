@@ -241,6 +241,157 @@ async def test_delivery_campaign_dedup_unique(db_session):
             await db_session.flush()
 
 
+async def test_delivery_campaign_push_device_dedup_unique_when_device_token_id_set(db_session):
+    """Gate 7 audit finding (test-driven): a campaign's PUSH fan-out needs
+    its OWN device-keyed dedup index, same reasoning as the event-dedup
+    index's own PUSH carve-out (Gate 5) — the plain `(campaign_id, channel,
+    recipient_user_id)` index can't distinguish a user's multiple devices."""
+    campaign = NotificationCampaign(
+        name="Push Blast", created_by=uuid.uuid4(), segment_filter={}, channels=["PUSH"],
+        idempotency_key=f"campaign-{uuid.uuid4()}",
+    )
+    db_session.add(campaign)
+    token = DeviceToken(
+        user_id=uuid.uuid4(), platform=Platform.IOS, device_id="d1", credential={"device_token": "x"}
+    )
+    db_session.add(token)
+    await db_session.flush()
+
+    db_session.add(
+        NotificationDelivery(
+            notification_key="manual_push_blast", channel=Channel.PUSH, recipient_user_id=token.user_id,
+            campaign_id=campaign.id, device_token_id=token.id, status=DeliveryStatus.PENDING,
+        )
+    )
+    await db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                NotificationDelivery(
+                    notification_key="manual_push_blast", channel=Channel.PUSH, recipient_user_id=token.user_id,
+                    campaign_id=campaign.id, device_token_id=token.id, status=DeliveryStatus.PENDING,
+                )
+            )
+            await db_session.flush()
+
+
+async def test_delivery_campaign_push_multi_device_same_campaign_is_allowed(db_session):
+    """The exact scenario the audit finding above was caught by: two
+    DIFFERENT devices for the same user/campaign must both get a row."""
+    campaign = NotificationCampaign(
+        name="Push Blast 2", created_by=uuid.uuid4(), segment_filter={}, channels=["PUSH"],
+        idempotency_key=f"campaign-{uuid.uuid4()}",
+    )
+    db_session.add(campaign)
+    user_id = uuid.uuid4()
+    token_a = DeviceToken(user_id=user_id, platform=Platform.IOS, device_id="dev-a", credential={"device_token": "a"})
+    token_b = DeviceToken(
+        user_id=user_id, platform=Platform.ANDROID, device_id="dev-b", credential={"registration_token": "b"}
+    )
+    db_session.add_all([token_a, token_b])
+    await db_session.flush()
+
+    db_session.add(
+        NotificationDelivery(
+            notification_key="manual_push_blast_2", channel=Channel.PUSH, recipient_user_id=user_id,
+            campaign_id=campaign.id, device_token_id=token_a.id, status=DeliveryStatus.PENDING,
+        )
+    )
+    db_session.add(
+        NotificationDelivery(
+            notification_key="manual_push_blast_2", channel=Channel.PUSH, recipient_user_id=user_id,
+            campaign_id=campaign.id, device_token_id=token_b.id, status=DeliveryStatus.PENDING,
+        )
+    )
+    await db_session.flush()  # no IntegrityError — different devices, same campaign
+
+
+async def test_delivery_push_device_dedup_unique_when_device_token_id_set(db_session):
+    token = DeviceToken(
+        user_id=uuid.uuid4(), platform=Platform.IOS, device_id="d1", credential={"device_token": "x"}
+    )
+    db_session.add(token)
+    await db_session.flush()
+
+    db_session.add(
+        NotificationDelivery(
+            notification_key="workflow_failed", channel=Channel.PUSH, recipient_user_id=token.user_id,
+            device_token_id=token.id, triggering_event_id="evt-push-1", status=DeliveryStatus.PENDING,
+        )
+    )
+    await db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                NotificationDelivery(
+                    notification_key="workflow_failed", channel=Channel.PUSH, recipient_user_id=token.user_id,
+                    device_token_id=token.id, triggering_event_id="evt-push-1", status=DeliveryStatus.PENDING,
+                )
+            )
+            await db_session.flush()
+
+
+async def test_delivery_push_multi_device_same_event_is_allowed(db_session):
+    """Plan §12: PUSH fans out one row per device — two DIFFERENT devices
+    for the same user/event must not collide with each other."""
+    user_id = uuid.uuid4()
+    token_a = DeviceToken(
+        user_id=user_id, platform=Platform.IOS, device_id="dev-a", credential={"device_token": "a"}
+    )
+    token_b = DeviceToken(
+        user_id=user_id, platform=Platform.ANDROID, device_id="dev-b", credential={"registration_token": "b"}
+    )
+    db_session.add_all([token_a, token_b])
+    await db_session.flush()
+
+    db_session.add(
+        NotificationDelivery(
+            notification_key="workflow_failed", channel=Channel.PUSH, recipient_user_id=user_id,
+            device_token_id=token_a.id, triggering_event_id="evt-push-2", status=DeliveryStatus.PENDING,
+        )
+    )
+    db_session.add(
+        NotificationDelivery(
+            notification_key="workflow_failed", channel=Channel.PUSH, recipient_user_id=user_id,
+            device_token_id=token_b.id, triggering_event_id="evt-push-2", status=DeliveryStatus.PENDING,
+        )
+    )
+    await db_session.flush()  # no IntegrityError — different devices, same event
+
+
+async def test_delivery_event_dedup_excludes_push_channel(db_session):
+    """The original per-recipient dedup index (Gate 2) is narrowed (Gate 5)
+    to `channel != 'PUSH'` — pins that a user's two devices for one PUSH
+    event don't collide on THIS index (they're kept apart by the PUSH-only
+    index instead, tested above). Would have raised `IntegrityError`
+    against the pre-Gate-5 index shape."""
+    user_id = uuid.uuid4()
+    token_a = DeviceToken(
+        user_id=user_id, platform=Platform.IOS, device_id="dev-c", credential={"device_token": "c"}
+    )
+    token_b = DeviceToken(
+        user_id=user_id, platform=Platform.IOS, device_id="dev-d", credential={"device_token": "d"}
+    )
+    db_session.add_all([token_a, token_b])
+    await db_session.flush()
+
+    db_session.add(
+        NotificationDelivery(
+            notification_key="workflow_failed", channel=Channel.PUSH, recipient_user_id=user_id,
+            device_token_id=token_a.id, triggering_event_id="evt-push-3", status=DeliveryStatus.PENDING,
+        )
+    )
+    db_session.add(
+        NotificationDelivery(
+            notification_key="workflow_failed", channel=Channel.PUSH, recipient_user_id=user_id,
+            device_token_id=token_b.id, triggering_event_id="evt-push-3", status=DeliveryStatus.PENDING,
+        )
+    )
+    await db_session.flush()
+
+
 async def test_preference_unique_user_id(db_session):
     user_id = uuid.uuid4()
     db_session.add(NotificationPreference(user_id=user_id))
@@ -300,6 +451,41 @@ async def test_in_app_notification_basic_insert(db_session):
     db_session.add(notif)
     await db_session.flush()
     assert notif.is_read is False
+
+
+async def test_in_app_notification_delivery_id_unique_enforced(db_session):
+    """Gate 3 audit finding — see the model's own docstring: a duplicate
+    `delivery_id` must be rejected at the DB level, the same idempotency
+    guarantee every other dispatch-adjacent table in this schema has."""
+    delivery = NotificationDelivery(
+        notification_key="k", channel=Channel.IN_APP, recipient_user_id=uuid.uuid4(),
+        triggering_event_id=str(uuid.uuid4()), status=DeliveryStatus.PENDING,
+    )
+    db_session.add(delivery)
+    await db_session.flush()
+
+    db_session.add(
+        InAppNotification(user_id=uuid.uuid4(), notification_key="k", delivery_id=delivery.id, title="t", body="b")
+    )
+    await db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                InAppNotification(
+                    user_id=uuid.uuid4(), notification_key="k", delivery_id=delivery.id, title="t2", body="b2"
+                )
+            )
+            await db_session.flush()
+
+
+async def test_in_app_notification_null_delivery_id_has_no_uniqueness_conflict(db_session):
+    """Two ad-hoc/no-delivery in-app rows (neither Gate 3's dispatch path
+    produces these today, but the partial index must not accidentally
+    block a future one) never collide just because both are NULL."""
+    db_session.add(InAppNotification(user_id=uuid.uuid4(), notification_key="k", title="t", body="b"))
+    db_session.add(InAppNotification(user_id=uuid.uuid4(), notification_key="k", title="t2", body="b2"))
+    await db_session.flush()
 
 
 async def test_campaign_status_default_is_draft(db_session):

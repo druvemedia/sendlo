@@ -60,15 +60,53 @@ async def test_create_template_duplicate_key_channel_conflicts(db_session):
 
 
 async def test_create_version_rejects_unknown_variable(db_session):
+    # NOT `notification_key="workflow_failed"` — Gate 5's migration seeds a
+    # real `workflow_failed`/PUSH row, and this test's whole point is
+    # exercising `create_version`'s variable-allowlist check on a fresh
+    # key, not colliding with real seed data (same class of fix
+    # `test_models.py`'s `_template()` helper already documents).
     service = _service(db_session)
     template = await service.create_template(
-        notification_key="workflow_failed", channel=Channel.PUSH, name="Test", category=TemplateCategory.AUTOMATION,
-        preference_tier=PreferenceTier.OPTIONAL,
+        notification_key="test_unknown_variable_key", channel=Channel.PUSH, name="Test",
+        category=TemplateCategory.AUTOMATION, preference_tier=PreferenceTier.OPTIONAL,
     )
     with pytest.raises(ValidationException):
         await service.create_version(
-            template_id=template.id, content={"title": "Hi {{user_name}}"}, created_by=uuid.uuid4()
+            # `body` present (so this fails on the UNKNOWN VARIABLE this
+            # test is actually about, not Gate 5's new PUSH content-shape
+            # check for a missing 'body') — see `test_push_content_requires_
+            # title_and_body` below for that separate concern.
+            template_id=template.id, content={"title": "Hi {{user_name}}", "body": "b"}, created_by=uuid.uuid4()
         )
+
+
+async def test_push_content_requires_title_and_body(db_session):
+    service = _service(db_session)
+    template = await service.create_template(
+        notification_key="test_push_shape", channel=Channel.PUSH, name="Test", category=TemplateCategory.AUTOMATION,
+        preference_tier=PreferenceTier.OPTIONAL,
+    )
+    with pytest.raises(ValidationException):
+        await service.create_version(template_id=template.id, content={"title": "t"}, created_by=uuid.uuid4())
+
+
+async def test_push_preview_renders_title_body_deep_link(db_session):
+    service = _service(db_session)
+    template = await service.create_template(
+        notification_key="test_push_preview", channel=Channel.PUSH, name="Test",
+        category=TemplateCategory.AUTOMATION, preference_tier=PreferenceTier.OPTIONAL,
+    )
+    v1 = await service.create_version(
+        template_id=template.id, content={"title": "Hi there", "body": "b", "deep_link": None, "image_url": None},
+        created_by=uuid.uuid4(),
+    )
+    await service.publish_version(template_id=template.id, version_id=v1.id)
+
+    result = await service.preview(template_id=template.id, version_id=None, variables={})
+
+    assert result["channel"] == "PUSH"
+    assert result["title"] == "Hi there"
+    assert result["body"] == "b"
 
 
 async def test_publish_then_republish_archives_the_old_version(db_session):

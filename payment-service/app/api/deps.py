@@ -33,7 +33,11 @@ from app.services.admin_purge_service import AdminPurgeService
 from app.services.entitlement_override_service import EntitlementOverrideService
 from app.services.feature_admin_service import FeatureAdminService
 from sendlo_shared.redis import build_rate_limit_dependency
-from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
+from sendlo_shared.security import (
+    build_admin_service_auth_dependency,
+    build_current_user_id_dependency,
+    build_service_auth_dependency,
+)
 
 settings = get_settings()
 
@@ -140,6 +144,14 @@ checkout_rate_limiter = build_rate_limit_dependency(
 get_admin_service_caller = build_admin_service_auth_dependency(
     expected_credential=settings.admin_service_credential
 )
+
+# Notification Platform project, Gate 6: gates `GET /internal/subscriptions/
+# expiring-soon` — notification-service calling payment-service DIRECTLY
+# (bypassing admin-service as broker) for its scheduled "subscription
+# expiring soon" check, a plain unattended peer-service data read with no
+# acting-admin concept, same reasoning `build_service_auth_dependency`'s
+# own docstring gives for auth-service's `contact-info` route (Gate 2).
+get_service_caller = build_service_auth_dependency(expected_credential=settings.admin_service_credential)
 
 
 def get_admin_plan_service(db: AsyncSession = Depends(get_db)) -> AdminPlanService:

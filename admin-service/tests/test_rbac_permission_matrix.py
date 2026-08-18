@@ -21,7 +21,7 @@ from app.repositories.rbac_repository import RbacRepository
 from app.services.rbac_service import RbacService
 from sendlo_shared.security import hash_password
 
-# The complete, current permission catalog (25 codes: 11 pre-existing +
+# The complete, current permission catalog (26 codes: 11 pre-existing +
 # 7 added by the e6a2c9f3d817 migration + 1 added by the Super Admin
 # Control Plane project's a9c2e5f708b4 migration (`plans.free.write`) + 2
 # added by that same project's c7d4b91a2e63 migration
@@ -29,10 +29,13 @@ from sendlo_shared.security import hash_password
 # d3b7f92c460a migration (`users.hard_delete`) + 1 added by that same
 # project's f6a1c9d3e872 migration (`subscriptions.hard_delete`) + 2 added
 # by the Notification Platform project's a2d6f9c1e835 migration
-# (`notifications.read`/`notifications.write`). Exact set, not a subset —
-# a new permission code added later without updating this list will fail
-# `test_matrix_covers_every_seeded_permission_code` below, forcing a
-# deliberate decision about every role's grant rather than a silent gap.
+# (`notifications.read`/`notifications.write`) + 1 added by that same
+# project's Gate 7 migration `b7e4f2a9c153` (`notifications.send`, zero
+# explicit grants — SUPER_ADMIN implicit, same as `users.hard_delete`).
+# Exact set, not a subset — a new permission code added later without
+# updating this list will fail `test_matrix_covers_every_seeded_permission_
+# code` below, forcing a deliberate decision about every role's grant
+# rather than a silent gap.
 ALL_PERMISSION_CODES = {
     "dashboard.read", "users.read", "users.update", "users.suspend", "users.delete", "users.restore",
     "users.hard_delete",
@@ -40,7 +43,7 @@ ALL_PERMISSION_CODES = {
     "subscriptions.read", "subscriptions.write", "subscriptions.hard_delete",
     "payments.read", "audit_logs.read", "admins.manage", "roles.manage", "usage.read",
     "features.read", "features.write", "automations.read", "instagram.read",
-    "notifications.read", "notifications.write",
+    "notifications.read", "notifications.write", "notifications.send",
 }
 
 # role -> exact set of permission codes it should hold (SUPER_ADMIN excluded — see module docstring).

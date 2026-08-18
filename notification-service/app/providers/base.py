@@ -22,3 +22,14 @@ class ProviderResult(BaseModel):
 
 class EmailProvider(Protocol):
     async def send(self, *, to: str, subject: str, html_body: str, text_body: str) -> ProviderResult: ...
+
+
+class PushProvider(Protocol):
+    """One instance per `Platform` (IOS/ANDROID/WEB) — the dispatch service
+    picks the right one off `device_token.platform`, never branches on
+    platform itself (plan §8). `credential` is the device's own
+    `DeviceToken.credential` JSONB blob, shape depends on platform (a bare
+    token for iOS/Android, a Web Push subscription object for Web) — each
+    concrete implementation knows its own shape, this Protocol doesn't."""
+
+    async def send(self, *, credential: dict, title: str, body: str, data: dict) -> ProviderResult: ...

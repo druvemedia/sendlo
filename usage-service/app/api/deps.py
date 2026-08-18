@@ -11,7 +11,11 @@ from app.db.session import get_db
 from app.repositories.usage_ledger_repository import UsageLedgerRepository
 from app.repositories.usage_period_repository import UsagePeriodRepository
 from app.services.usage_query_service import UsageQueryService
-from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
+from sendlo_shared.security import (
+    build_admin_service_auth_dependency,
+    build_current_user_id_dependency,
+    build_service_auth_dependency,
+)
 
 settings = get_settings()
 
@@ -40,3 +44,10 @@ async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) 
 get_admin_service_caller = build_admin_service_auth_dependency(
     expected_credential=settings.admin_service_credential
 )
+
+# Notification Platform project, Gate 6: gates `GET /internal/usage/
+# threshold-check` — notification-service calling usage-service DIRECTLY
+# for its scheduled "usage threshold reached" check, a plain unattended
+# peer-service data read with no acting-admin concept (same reasoning as
+# payment-service's `get_service_caller`, Gate 6).
+get_service_caller = build_service_auth_dependency(expected_credential=settings.admin_service_credential)

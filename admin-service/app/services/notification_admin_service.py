@@ -11,13 +11,23 @@ import uuid
 
 from app.clients.notification_service_client import NotificationServiceClient
 from app.repositories.audit_log_repository import AuditLogRepository
-from sendlo_shared.exceptions import AppException
+from app.services.audience_resolver_service import AudienceResolverService
+from sendlo_shared.exceptions import AppException, ConflictException
 
 
 class NotificationAdminService:
-    def __init__(self, *, client: NotificationServiceClient, audit_log_repo: AuditLogRepository) -> None:
+    def __init__(
+        self,
+        *,
+        client: NotificationServiceClient,
+        audit_log_repo: AuditLogRepository,
+        audience_resolver: AudienceResolverService,
+        campaign_confirmation_threshold: int,
+    ) -> None:
         self._client = client
         self._audit_log_repo = audit_log_repo
+        self._audience_resolver = audience_resolver
+        self._campaign_confirmation_threshold = campaign_confirmation_threshold
 
     async def _audited_call(self, *, admin_id: uuid.UUID, action: str, target_type: str, target_id: str | None, call):
         action_id = str(uuid.uuid4())
@@ -135,5 +145,80 @@ class NotificationAdminService:
             target_id=delivery_id,
             call=lambda action_id: self._client.retry_delivery(
                 admin_user_id=str(admin_id), action_id=action_id, delivery_id=delivery_id
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Campaigns (Gate 7)
+    # ------------------------------------------------------------------
+    async def estimate_audience(self, *, admin_id: uuid.UUID, segment_filter: dict) -> dict:
+        """Pure preview — resolves the audience but creates nothing,
+        neither here nor in notification-service. No audit entry (same
+        "reads don't audit" convention as every other read in this
+        service) since nothing is committed."""
+        recipient_ids = await self._audience_resolver.resolve(admin_id=admin_id, segment_filter=segment_filter)
+        return {"audience_estimate": len(recipient_ids)}
+
+    async def list_campaigns(self, *, admin_id: uuid.UUID, page: int, page_size: int, status: str | None = None) -> dict:
+        return await self._client.list_campaigns(
+            admin_user_id=str(admin_id), action_id=str(uuid.uuid4()), page=page, page_size=page_size, status=status
+        )
+
+    async def get_campaign(self, *, admin_id: uuid.UUID, campaign_id: str) -> dict:
+        return await self._client.get_campaign(
+            admin_user_id=str(admin_id), action_id=str(uuid.uuid4()), campaign_id=campaign_id
+        )
+
+    async def create_campaign(self, *, admin_id: uuid.UUID, campaign: dict) -> dict:
+        """Resolves the audience HERE (admin-service, the only service
+        with the credentials to) and hands notification-service the
+        already-resolved `resolved_recipient_ids`/`audience_estimate` —
+        see `NotificationCampaignService`'s own module docstring in
+        notification-service for the full reasoning. Always creates a
+        DRAFT; committing to an actual send is a separate, `notifications.
+        send`-gated step (`send_campaign` below)."""
+        recipient_ids = await self._audience_resolver.resolve(
+            admin_id=admin_id, segment_filter=campaign.get("segment_filter") or {}
+        )
+        payload = dict(campaign)
+        payload["created_by"] = str(admin_id)
+        payload["resolved_recipient_ids"] = sorted(recipient_ids)
+        payload["audience_estimate"] = len(recipient_ids)
+        return await self._audited_call(
+            admin_id=admin_id, action="notification_campaign.created", target_type="notification_campaign",
+            target_id=payload.get("name"),
+            call=lambda action_id: self._client.create_campaign(
+                admin_user_id=str(admin_id), action_id=action_id, campaign=payload
+            ),
+        )
+
+    async def send_campaign(self, *, admin_id: uuid.UUID, campaign_id: str, confirmed: bool) -> dict:
+        """The actual commit-to-send action — `notifications.send`-gated
+        at the route level. Enforces the confirmation-threshold gate
+        server-side (plan §17 item 3/H2): a large audience requires
+        `confirmed=true` explicitly in the request, a scripted caller
+        can't silently skip the same confirmation a human would see in a
+        UI dialog."""
+        current = await self.get_campaign(admin_id=admin_id, campaign_id=campaign_id)
+        audience_estimate = (current.get("data") or {}).get("campaign", {}).get("audience_estimate") or 0
+        if audience_estimate > self._campaign_confirmation_threshold and not confirmed:
+            raise ConflictException(
+                f"Campaign audience ({audience_estimate}) exceeds the confirmation threshold "
+                f"({self._campaign_confirmation_threshold}) — resend with confirmed=true to proceed"
+            )
+        return await self._audited_call(
+            admin_id=admin_id, action="notification_campaign.sent", target_type="notification_campaign",
+            target_id=campaign_id,
+            call=lambda action_id: self._client.send_campaign(
+                admin_user_id=str(admin_id), action_id=action_id, campaign_id=campaign_id
+            ),
+        )
+
+    async def cancel_campaign(self, *, admin_id: uuid.UUID, campaign_id: str) -> dict:
+        return await self._audited_call(
+            admin_id=admin_id, action="notification_campaign.cancelled", target_type="notification_campaign",
+            target_id=campaign_id,
+            call=lambda action_id: self._client.cancel_campaign(
+                admin_user_id=str(admin_id), action_id=action_id, campaign_id=campaign_id
             ),
         )

@@ -21,7 +21,7 @@ from datetime import date as date_type
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import get_admin_service_caller, get_usage_query_service
+from app.api.deps import get_admin_service_caller, get_service_caller, get_usage_query_service
 from app.services.usage_query_service import UsageQueryService
 from sendlo_shared.exceptions import ValidationException
 from sendlo_shared.period import DateRange, InvalidPeriodError, resolve_period
@@ -59,6 +59,23 @@ async def get_platform_usage_history(
 ) -> dict:
     points = await service.get_platform_history(date_from=date_range.date_from, date_to=date_range.date_to)
     return success_response(data=[p.model_dump(mode="json") for p in points])
+
+
+@router.get("/usage/threshold-check")
+async def get_usage_threshold_hits(
+    threshold_percent: float = Query(default=80.0, ge=1.0, le=1000.0),
+    caller=Depends(get_service_caller),
+    service: UsageQueryService = Depends(get_usage_query_service),
+) -> dict:
+    """Notification Platform project, Gate 6 — called directly by
+    notification-service's scheduled poller (`get_service_caller`, NOT
+    `get_admin_service_caller`: an unattended peer-service read, not an
+    admin action). `threshold_percent` is the CALLER's own business
+    policy, matching `expiring-soon`'s `within_days` shape in
+    payment-service. Registered before `/usage/{user_id}` so it is never
+    shadowed by that path-parameter route."""
+    hits = await service.list_users_over_threshold(threshold_percent=threshold_percent)
+    return success_response(data=[h.model_dump(mode="json") for h in hits])
 
 
 @router.get("/usage/{user_id}")

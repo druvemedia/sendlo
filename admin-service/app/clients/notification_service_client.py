@@ -145,3 +145,41 @@ class NotificationServiceClient:
             "POST", f"/api/v1/internal/deliveries/{delivery_id}/retry",
             admin_user_id=admin_user_id, action_id=action_id,
         )
+
+    # ------------------------------------------------------------------
+    # Campaigns (Gate 7) — admin-service has already resolved the
+    # audience by the time `create_campaign` is called; see
+    # `NotificationCampaignService`'s own module docstring in
+    # notification-service for why audience resolution isn't done there.
+    # ------------------------------------------------------------------
+    async def list_campaigns(
+        self, *, admin_user_id: str, action_id: str, page: int, page_size: int, status: str | None = None
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"page": page, "page_size": page_size}
+        if status:
+            params["status"] = status
+        return await self._client.request(
+            "GET", "/api/v1/internal/campaigns", admin_user_id=admin_user_id, action_id=action_id, params=params
+        )
+
+    async def get_campaign(self, *, admin_user_id: str, action_id: str, campaign_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", f"/api/v1/internal/campaigns/{campaign_id}", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    async def create_campaign(self, *, admin_user_id: str, action_id: str, campaign: dict[str, Any]) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", "/api/v1/internal/campaigns", admin_user_id=admin_user_id, action_id=action_id, json=campaign
+        )
+
+    async def send_campaign(self, *, admin_user_id: str, action_id: str, campaign_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", f"/api/v1/internal/campaigns/{campaign_id}/send",
+            admin_user_id=admin_user_id, action_id=action_id,
+        )
+
+    async def cancel_campaign(self, *, admin_user_id: str, action_id: str, campaign_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", f"/api/v1/internal/campaigns/{campaign_id}/cancel",
+            admin_user_id=admin_user_id, action_id=action_id,
+        )

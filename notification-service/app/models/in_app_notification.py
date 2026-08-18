@@ -36,4 +36,17 @@ class InAppNotification(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     __table_args__ = (
         Index("ix_in_app_notifications_user_unread", "user_id", "is_read", "created_at"),
+        # Gate 3 audit finding: Gate 1's schema had no idempotency guard at
+        # the dispatch-write level — if the dispatch worker crashed after
+        # inserting this row but before marking the `notification_deliveries`
+        # row SENT, the next poll tick would re-dispatch the same still-
+        # PENDING delivery and create a second in-app row for it. A DB write
+        # is fully within our control (unlike an external email send, which
+        # can't be retroactively de-duplicated once actually sent) — so this
+        # partial unique index closes the gap directly, same idiom as
+        # `notification_deliveries`'s own event/campaign dedup indexes.
+        Index(
+            "ux_in_app_notifications_delivery_id", "delivery_id", unique=True,
+            postgresql_where=delivery_id.is_not(None),
+        ),
     )

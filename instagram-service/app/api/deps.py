@@ -18,7 +18,11 @@ from app.repositories.workflow_execution_repository import WorkflowExecutionRepo
 from app.services.admin_purge_service import AdminPurgeService
 from app.services.media_sync_service import MediaSyncService
 from app.services.oauth_service import InstagramOAuthService
-from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
+from sendlo_shared.security import (
+    build_admin_service_auth_dependency,
+    build_current_user_id_dependency,
+    build_service_auth_dependency,
+)
 
 settings = get_settings()
 
@@ -71,3 +75,11 @@ async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) 
 get_admin_service_caller = build_admin_service_auth_dependency(
     expected_credential=settings.admin_service_credential
 )
+
+# Notification Platform project, Gate 6: gates `GET /internal/instagram-
+# accounts/token-expiring-soon` — notification-service calling instagram-
+# service DIRECTLY for its scheduled "IG token expiring soon" check, a
+# plain unattended peer-service data read with no acting-admin concept
+# (same reasoning as payment-service/usage-service's `get_service_caller`,
+# Gate 6).
+get_service_caller = build_service_auth_dependency(expected_credential=settings.admin_service_credential)

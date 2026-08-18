@@ -26,6 +26,22 @@ class UsageServiceClient:
             "GET", "/api/v1/internal/usage/platform", admin_user_id=admin_user_id, action_id=action_id
         )
 
+    async def list_usage_threshold_hits(
+        self, *, admin_user_id: str, action_id: str, threshold_percent: float = 80.0
+    ) -> dict[str, Any]:
+        """Notification Platform project, Gate 7: manual-campaign audience
+        resolution's "usage/eligibility" filter — reuses the exact
+        `GET /internal/usage/threshold-check` endpoint the notification-
+        service scheduled poller already calls (Gate 6), unmodified.
+        `metric` (if the admin wants one specific metric rather than any
+        usage-type metric crossing the threshold) is filtered client-side
+        against the response's own `metric` field — no new server-side
+        query param was needed for that."""
+        return await self._client.request(
+            "GET", "/api/v1/internal/usage/threshold-check", admin_user_id=admin_user_id, action_id=action_id,
+            params={"threshold_percent": threshold_percent},
+        )
+
     async def get_platform_usage_history(
         self,
         *,

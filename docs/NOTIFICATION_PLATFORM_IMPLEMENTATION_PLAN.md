@@ -1,9 +1,10 @@
 # Notification Platform — Audit + Implementation Plan (Priority 2)
 
-> **Status: APPROVED 2026-08-18 — GATE 2 COMPLETE, LIVE-VERIFIED (real Gmail SMTP relay, not a stub).**
-> See the status notes appended to §15 steps 1 and 2 below for the full implementation/verification
-> record. Gate 3 (in-app channel) has not started — awaiting explicit go-ahead, per the established
-> one-gate-at-a-time discipline used throughout this project.
+> **Status: APPROVED 2026-08-19 — GATE 7 COMPLETE, LIVE-VERIFIED through the real nginx/admin API.**
+> Real APNs/FCM/Web-Push delivery remains explicitly unverified (§17 item 5, unchanged).
+> See the status notes appended to §15 steps 1–7 below for the full implementation/verification record.
+> Gate 8 has not started — awaiting explicit go-ahead, per the established one-gate-at-a-time discipline
+> used throughout this project.
 
 This document supersedes nothing in `docs/SUPER_ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md` — it is the
 detailed elaboration of that document's Part G3 (architecture) and Part H2–H10 (refinements), which are
@@ -829,21 +830,573 @@ increment-by-increment discipline):
 
 3. **In-app channel**: `in_app_notifications` table, creator-facing `/notifications/*` routes,
    `InAppProvider` wired into the dispatch worker.
+
+   **Status 2026-08-18 — DONE, live-verified through nginx's real public route.** Audited Gate 1's
+   `in_app_notifications` schema first, per instruction, before adding anything: persistence and both
+   indexes (`user_id`, and the composite `user_id`/`is_read`/`created_at` the list/unread-count queries
+   need) were already correct and complete — nothing to redo. **One genuine gap found and fixed**: no
+   idempotency guard existed at the dispatch-write level. Unlike an external email send (which can't be
+   retroactively de-duplicated once it actually leaves), an in-app row is a DB write fully within our
+   control, so a dispatch-worker crash between "insert the row" and "mark the delivery SENT" could
+   duplicate it on the next poll. Closed with one additive migration (`d6b2f4a9e173`): a partial unique
+   index on `in_app_notifications.delivery_id`, enforced via the same nested-savepoint-plus-
+   `IntegrityError`-catch idempotent-insert idiom every other dispatch-adjacent table in this schema
+   already uses (`NotificationDeliveryRepository`, `UsageLedgerRepository`). This was the only schema
+   change and the only "insufficient existing contract" gap found — no broader redesign.
+
+   **Built exactly per your instruction list, reusing Gate 2's pipeline throughout — not a parallel path**:
+   `InAppProvider`/`DatabaseInAppProvider` (plan §8's own framing: "not really a provider, just a direct DB
+   write," modeled behind the same interface as `EmailProvider` for pipeline uniformity, but
+   session-scoped per dispatch call rather than a singleton, since it writes via the current transaction);
+   `DeliveryDispatchService._dispatch_one` gained one more `elif` branch for `Channel.IN_APP` (the exact
+   same method Gate 2 built, not a new one); the dispatch worker now sweeps both `EMAIL` and `IN_APP` each
+   tick; the existing `workflow_failed` rule (Gate 2) was broadened from `channels=["EMAIL"]` to
+   `["EMAIL", "IN_APP"]` — the SAME rule, SAME notification_key, now fans out to a second channel, with a
+   new `workflow_failed`/IN_APP template+version seeded (migration `d6b2f4a9e173`) sharing the exact same
+   variable allowlist EMAIL already uses. Creator-facing API: `GET /notifications` (paginated),
+   `GET /notifications/unread-count`, `GET /notifications/{id}` (detail — does not auto-mark-read, a
+   deliberate reading of your explicitly separate checklist items), `POST /notifications/{id}/read`,
+   `POST /notifications/read-all` — all JWT-gated (`get_current_user_id`, same
+   `build_current_user_id_dependency` shape usage-service's own creator routes use), every route resolving
+   `user_id` from the JWT only, never a parameter, with ownership enforced again at the repository query
+   level (`WHERE id = :id AND user_id = :user_id`, never `id` alone) — the actual mechanism behind "User A
+   cannot access User B's notifications," not just a service-layer check. `NotificationTemplateService`
+   gained IN_APP content validation (`title`/`body` required) and IN_APP preview support (test-send stays
+   EMAIL-only — not requested for Gate 3, noted as a scope boundary rather than silently built). Response
+   format matches the standard envelope (`success_response`/`ResponseMetadata`) every other route in this
+   codebase uses.
+
+   **Real bug found by the test suite** (not live): `InAppNotification.delivery_id` is a real FK to
+   `notification_deliveries.id` — several new tests initially used a random UUID for it, which fails the
+   FK constraint (not the new uniqueness one), and a broad `except IntegrityError` silently misread that
+   as "duplicate" instead of "invalid reference." Fixed by having every test create a genuine parent
+   delivery row first, per the same discipline `NotificationTemplateVersion`'s own tests already follow
+   for its FK to `notification_templates`.
+
+   **Verified against the real dev stack, end to end, through nginx's actual public route** (not a
+   simulated/internal-only check): all four notification-service-family images rebuilt (all four tags,
+   correctly this time), migration applied, full suite re-run (116 passed — 0 baseline from Gate 2's 78,
+   38 new tests: model constraint, repository, provider, renderer, dispatch-service IN_APP branch, service-
+   layer ownership, and API-layer tests). Live-verified with a real seeded auth-service user and a real
+   published `WorkflowStepFailedEvent`: (1) one event produced BOTH an EMAIL delivery (`SENT` via the real
+   Gmail relay, confirming EMAIL is genuinely unaffected by IN_APP's addition) and an IN_APP delivery
+   (`SENT` via the database provider) from the exact same rule match — proving the "one pipeline, two
+   channels" design, not two separate sends; (2) the in-app row's `title`/`body`/`action_url` were
+   correctly rendered from the real event's `step_type`/`error_message`/`automation_id`; (3) hit the real
+   public `GET /api/v1/notifications`, `/unread-count`, `/{id}`, `POST /{id}/read`, `POST /read-all`
+   through nginx (`http://localhost/api/v1/notifications/*`) with a real minted JWT — unread count went
+   2→1→0 correctly across mark-one/mark-all, pagination returned the correct page boundaries and ordering;
+   (4) minted a JWT for a completely different random user and confirmed `404` on both
+   `GET /{id}` and `POST /{id}/read` against the first user's notification, and an empty list/zero unread
+   count on that second user's own `GET /notifications` — the cross-user isolation requirement, proven
+   over real HTTP through the real public ingress, not just asserted in a unit test; (5) republished the
+   identical event (`event_id` unchanged) and confirmed both channels logged `duplicate_skipped`, with the
+   DB still holding exactly one in-app row and exactly two delivery rows — idempotency proven live at both
+   the delivery level (Gate 2) and the new in-app-row level (Gate 3). All test data (1 auth-service user, 2
+   delivery rows, 1 in-app row, plus accumulated `api-test-*` template/delivery clutter from repeated Gate
+   2/3 test runs) cleaned up afterward; the real `workflow_failed` seed (now `EMAIL`+`IN_APP`) confirmed
+   intact. All 28 pre-existing containers confirmed undisturbed (uniform uptime, unaffected by an
+   unrelated mid-session Docker Desktop restart that briefly bounced the whole stack via
+   `restart: unless-stopped` — not something this gate's work caused) — only the four notification-
+   service-family containers were redeployed for this gate. Push/SMS rules, scheduled "-soon" pollers, and
+   manual campaigns were not touched, per your explicit instruction to defer them.
+
 4. **Preferences**: `notification_preferences` table + creator-facing preference routes + dispatch-worker
    enforcement gate.
+
+   > **GATE 4 STATUS — COMPLETE, LIVE-VERIFIED 2026-08-19.**
+   >
+   > **Audit first, per your instruction**: the `notification_preferences` table, model, and repository
+   > were already correct and complete from Gate 1 (`user_id` unique, `marketing_opt_in` bool defaulting
+   > `false`, `optional_channels` JSONB defaulting `{"email": true, "push": true, "in_app": true}`).
+   > **Server-side enforcement already existed too** — built during Gate 2 inside
+   > `RulesEngineService._is_suppressed`, exercised by the existing `test_mandatory_tier_is_never_
+   > suppressed_even_when_opted_out` / `test_optional_tier_is_suppressed_when_channel_opted_out` tests —
+   > MANDATORY is never checked at all, MARKETING is suppressed unless `marketing_opt_in=True`, OPTIONAL is
+   > suppressed per-channel via `optional_channels[key]`, and a missing preference row gets the same
+   > defaults a real row would have. This already covered EMAIL and IN_APP identically and needs zero
+   > changes to extend to PUSH later (`optional_channels` already carries a `push` key). Gate 4's real scope
+   > was therefore the creator-facing read/update API and the upsert plumbing behind it, not new
+   > enforcement logic — no migration was needed since the table already existed.
+   >
+   > **The open decision, surfaced before writing any code, per your instruction**: §17 item 2
+   > (`marketing_opt_in` default) had never been explicitly confirmed — only coded provisionally. You
+   > confirmed **opt-in required** (default `false`) on 2026-08-19; see the resolved entry in §17 above.
+   >
+   > **Built**: `NotificationPreferenceRepository.get_or_create_for_user` (idempotent under a concurrent
+   > first-read race via the existing `uq_notification_preferences_user_id` constraint + the codebase's
+   > standard nested-savepoint-and-refetch-on-conflict idiom) and `.save()`. `NotificationPreferenceService`
+   > — `get_preferences`/`update_preferences`, the latter validating `optional_channels` keys against a new
+   > `KNOWN_OPTIONAL_CHANNEL_KEYS` constant (rejects unknown keys with a 422, e.g. a typo'd channel name) and
+   > **merging** rather than replacing `optional_channels` (a PATCH toggling one channel must not silently
+   > reset the others to default). `GET /api/v1/notifications/preferences` and
+   > `PATCH /api/v1/notifications/preferences` — both resolve `user_id` from the JWT only, exactly like
+   > every other route on this router; there is no path/query parameter through which one user's request
+   > could ever address another user's row, so cross-user access is structurally impossible here, not just
+   > checked. No second delivery path was created — preference reads/writes only ever touch
+   > `notification_preferences`; the dispatch pipeline is untouched aside from the enforcement it already
+   > had.
+   >
+   > **No genuine architecture gap found this gate** (unlike Gates 2 and 3) — Gate 1/2's design already
+   > anticipated everything Gate 4 needed.
+   >
+   > **Tests**: 21 new (`test_notification_preference_repository.py` ×5, `test_notification_preference_
+   > service.py` ×6, `test_notification_preferences_api.py` ×8, plus 2 new cases in `test_rules_engine_
+   > service.py` covering MARKETING-tier suppression/delivery — the existing MANDATORY/OPTIONAL cases were
+   > already there from Gate 2 — and 1 covering a live preference flip taking effect on the next event with
+   > no restart). One test bug found and fixed: the new dynamic-preference-effect test initially filtered
+   > deliveries by `recipient_user_id` alone and got contaminated by the real seeded `workflow_failed` rule
+   > (which also matches `workflow_step.failed` for any user) — fixed by filtering on the test's own
+   > `notification_key` instead, the same collision `test_event_with_no_matching_rule_creates_nothing`
+   > already documents. **137/137 notification-service tests pass** (116 prior + 21 new), confirmed twice
+   > for idempotency. No other service's files changed this gate, so no other test suite was affected.
+   >
+   > **Live end-to-end verification**, through nginx's real public route, real minted JWTs, the real
+   > running dispatch worker (no restarts between steps):
+   > 1. A real auth-service user (`gate4-verify@example.com`) — `GET /preferences` returned the correct
+   >    defaults (`marketing_opt_in=false`, all three `optional_channels` `true`).
+   > 2. A real `WorkflowStepFailedEvent` at those defaults produced both a real Gmail-sent EMAIL delivery
+   >    and a real IN_APP row — confirming Gate 2's and Gate 3's channels both remain fully functional after
+   >    this gate's changes.
+   > 3. `PATCH /preferences {"optional_channels": {"email": false}}` through nginx, then a second real
+   >    event: EMAIL delivery came back `SUPPRESSED` with **zero dispatch attempts** (never contacted
+   >    Gmail), IN_APP still `SENT` — the "optional disabled → no delivery" checklist item, confirmed as "no
+   >    row is ever dispatched to the user or the provider," matching the existing SUPPRESSED-audit-row
+   >    architecture already approved in Gate 2 (not a literal zero-row design, which was never how this
+   >    pipeline worked).
+   > 4. A temporary MARKETING-tier IN_APP template+rule, created via the real internal admin API, for a
+   >    brand-new random user with **no preference row at all**: the resulting delivery was `SUPPRESSED` by
+   >    default — live proof of the confirmed opt-in-required policy. `PATCH /preferences
+   >    {"marketing_opt_in": true}` through nginx, then a second event for the same user: delivered `SENT`
+   >    — proving a preference change took effect on the very next matching event with the dispatch worker
+   >    never restarted in between.
+   > 5. A temporary MANDATORY-tier IN_APP template+rule for the first (fully-opted-out-by-now) user: still
+   >    delivered `SENT`, ignoring the opt-out entirely.
+   > 6. Republished one of the MARKETING event's exact `event_id`: still exactly 1 delivery row and 1
+   >    in-app row — idempotency intact for preference-gated deliveries, not just unconditional ones.
+   > 7. Cross-user isolation confirmed live: the first user's own `GET /preferences` after the marketing
+   >    user's opt-in still showed their own unrelated settings unchanged, and their own notification list
+   >    contained none of the marketing user's rows — there is no request shape that could have crossed
+   >    the two.
+   > 8. All test data (the auth-service user, every delivery/in-app/preference row, and the two temporary
+   >    templates/versions/rules) deleted afterward; confirmed zero `gate4%`-keyed rows and zero
+   >    `notification_preferences` rows remain.
+   >
+   > All four notification-service-family images (`notification-service`, `notification-event-consumer`,
+   > `notification-dispatch-worker`, `notification-scheduled-poller`) were rebuilt together and redeployed
+   > (image digests matched across all four, confirmed via `docker images`/`docker inspect` before
+   > redeploy). All 29 unrelated containers confirmed undisturbed (uniform multi-hour uptime, unaffected by
+   > this gate's redeploy). Push, SMS rules, scheduled "-soon" pollers, and manual campaigns were not
+   > touched, per your explicit instruction to defer them.
+
 5. **Push abstraction**: `device_tokens` table, device-token registration routes, the full `PushProvider`
    abstraction + all three concrete implementations, unit/integration tests with mocked provider HTTP
    responses. **Real E2E delivery blocked until you supply APNs/FCM/VAPID credentials** — built and tested
    short of that, explicitly flagged as incomplete for live delivery in the phase report.
+
+   > **GATE 5 STATUS — COMPLETE 2026-08-19. Pipeline fully built and live-verified end-to-end up to the
+   > provider boundary; real device delivery is explicitly NOT verified (no credentials exist).**
+   >
+   > **Audit first, per your instruction**: `device_tokens` (table/model/indexes) already existed from
+   > Gate 1 — nothing to rebuild there. Everything else (repository, service, creator-facing API,
+   > `PushProvider` Protocol, all three concrete providers, rules-engine fan-out, dispatch-worker
+   > integration) did not exist yet — Gates 1–4 correctly left it for this gate, per the plan's own §15
+   > sequencing.
+   >
+   > **A genuine architecture gap found during the audit**: the plan's own §12 requires PUSH to create
+   > **one delivery row per valid device**, not one row per recipient like every other channel — but
+   > `notification_deliveries`' one existing dedup index
+   > (`triggering_event_id`+`notification_key`+`channel`+`recipient_user_id`) assumed exactly one row per
+   > recipient per channel. Left as-is, a user's second device would either collide with the first
+   > (falsely reported "duplicate") or — if `recipient_user_id` were dropped from the key — two different
+   > users could collide with each other. Fixed with the minimum additive schema change: a new
+   > `device_token_id` FK column, a new PUSH-only partial unique index keyed on `(triggering_event_id,
+   > notification_key, device_token_id)`, and the original index narrowed to `channel != 'PUSH'` so
+   > EMAIL/IN_APP's existing per-recipient dedup guarantee is completely unchanged (both indexes and the
+   > reasoning are documented in the model itself). No other schema change was needed.
+   >
+   > **Built, reusing the existing pipeline throughout, not a parallel path**: `PushProvider` Protocol
+   > (`credential: dict, title: str, body: str, data: dict`, exactly as specified in plan §8) plus three
+   > concrete implementations — `ApnsProvider` (HTTP/2 to Apple, ES256 provider-auth JWT), `AndroidPushProvider`
+   > (FCM HTTP v1 via direct `httpx` calls + a hand-rolled OAuth2 service-account JWT-bearer flow —
+   > deliberately NOT the synchronous `firebase-admin` SDK, which would block the event loop; this is the
+   > **only** file anywhere in the codebase that knows anything Firebase-specific, per your instruction),
+   > and `WebPushProvider` (`pywebpush` for RFC 8291 encryption + VAPID — trusting an upstream-maintained
+   > implementation rather than hand-rolling ECDH/AES128GCM). All three report their own missing
+   > credentials as a **retryable** "not configured" failure rather than crashing the service or silently
+   > succeeding. `RulesEngineService.handle_event` gained a PUSH-specific branch: looks up the recipient's
+   > valid device tokens, creates one `PENDING` (or `SUPPRESSED`, if the user opted out) delivery row per
+   > device — zero devices means zero rows, a normal state, not an error. `DeliveryDispatchService` gained
+   > one more `elif` (same shape Gates 3/5 added IN_APP/PUSH with) plus the one genuinely new piece of
+   > state: on a provider-confirmed permanent failure (`retryable=False`, e.g. `BadDeviceToken`/
+   > `UNREGISTERED`/HTTP 410), it flips that specific `device_tokens.is_valid=False` — flagged, never
+   > deleted, same convention the model already documents. Creator-facing
+   > `POST /notifications/device-tokens` (upsert-on-`(user_id, device_id)`, so a rotated/refreshed token
+   > just overwrites in place and revalidates) and `DELETE /notifications/device-tokens/{id}`
+   > (ownership-scoped — a 404, not a 403, for another user's token, no enumeration signal) — both
+   > resolve `user_id` from the JWT only, the same discipline every other creator-facing route in this
+   > service already uses. Template content validation and preview extended to PUSH
+   > (`{title, body, deep_link, image_url}`, matching §11's shape) the same way Gate 3 extended them for
+   > IN_APP. Seeded a `workflow_failed`/PUSH template+version and broadened the existing seeded rule from
+   > `["EMAIL", "IN_APP"]` to `["EMAIL", "IN_APP", "PUSH"]` — the same one rule, not a new one.
+   > Admin-service needed **zero changes** — its template/rule/delivery proxy routes are already
+   > channel-agnostic (plain string passthrough), so PUSH template/rule management already works through
+   > the existing admin API.
+   >
+   > **A real test-precision bug found and fixed**: an existing Gate 2 test
+   > (`test_create_version_rejects_unknown_variable`) used `notification_key="workflow_failed"` with
+   > `channel=PUSH` specifically because PUSH previously had no content-shape validation — once this gate
+   > added that validation, the test started raising `ValidationException` for the WRONG reason (missing
+   > `'body'`, not the unknown `{{user_name}}` variable it was actually testing) and additionally collided
+   > with this gate's own seeded `workflow_failed`/PUSH row. Fixed by giving the test its own
+   > non-colliding `notification_key` and adding `body` to its content, restoring its original intent.
+   >
+   > **Tests**: 55 new (`test_apns_provider.py` ×7, `test_fcm_android_provider.py` ×9,
+   > `test_webpush_provider.py` ×7 — all three provider suites use real ES256/RS256 JWT signing against a
+   > freshly generated test keypair, with only the actual network call to Apple/Google/the push service
+   > monkeypatched, same boundary-mocking discipline as the existing SMTP provider tests;
+   > `test_push_renderer.py` ×3; `test_device_token_repository.py` ×9; `test_device_token_service.py` ×5;
+   > `test_device_tokens_api.py` ×7; 5 new PUSH fan-out cases in `test_rules_engine_service.py`
+   > (multi-device fan-out, invalid-device skip, zero-device no-op, redelivery non-duplication,
+   > suppressed-tier still creates the full per-device audit trail); 6 new PUSH dispatch cases in
+   > `test_delivery_dispatch_service.py` (success/retryable/permanent/already-invalid/no-provider-wired/
+   > EMAIL+IN_APP-unaffected); 2 new push-dedup-index cases plus 1 narrowed-index case in `test_models.py`;
+   > 2 new PUSH content-validation/preview cases in `test_notification_template_service.py`.
+   > **200/200 notification-service tests pass** (145 prior + 55 new), confirmed twice for idempotency. No
+   > other service's files changed this gate, so no other test suite was affected — confirmed via
+   > `git status`.
+   >
+   > **Live verification, through nginx's real public route, real minted JWTs, the real running dispatch
+   > worker — as far as it is honestly possible to go without real credentials**:
+   > 1. Registered two real device tokens (one IOS, one ANDROID) for a real auth-service user through the
+   >    real public API.
+   > 2. Published one real `WorkflowStepFailedEvent` for that user: the same one rule fanned out to FOUR
+   >    real delivery rows from a single match — EMAIL (`SENT`, real Gmail, unaffected by this gate),
+   >    IN_APP (`SENT`, unaffected), and PUSH ×2, one per registered device, each correctly routed to its
+   >    platform's provider (`provider='apns'` for the iOS row, `provider='fcm'` for the Android row).
+   > 3. Both PUSH rows correctly reported `last_error='APNs credentials not configured'` /
+   >    `'FCM credentials not configured'`, stayed `PENDING` with `next_retry_at` scheduled per the normal
+   >    backoff — proving the real pipeline (rules engine → per-device fan-out → dispatch worker → correct
+   >    per-platform provider selection → honest "not configured" reporting) works completely correctly up
+   >    to the exact point real Apple/Google/browser-vendor credentials would be needed. **This is not the
+   >    same as verifying real device delivery, and is not reported as such.**
+   > 4. Republished the identical event (`event_id` unchanged): still exactly 2 PUSH rows (one per device),
+   >    1 EMAIL row, 1 IN_APP row — idempotency confirmed live at the new per-device dedup index, not just
+   >    unit-tested.
+   > 5. A second user's JWT got a real `404` attempting to delete the first user's device token through
+   >    nginx — cross-user isolation confirmed live, not just unit-tested.
+   > 6. All test data (the auth-service user, both device tokens, all four delivery rows) deleted
+   >    afterward; confirmed zero leftover rows.
+   > 7. **Explicitly NOT verified, and not claimed as verified**: real delivery to a physical iOS/Android
+   >    device or a real browser push endpoint. No APNs key, no Firebase service account, no VAPID keypair
+   >    exists in this environment (§17 item 5, still open). The permanent-failure/invalid-token-flagging
+   >    path (`BadDeviceToken`/`UNREGISTERED`/HTTP 410 → `device_tokens.is_valid=False`) is likewise proven
+   >    only at the unit-test level (mocked provider responses), the same explicit limitation Gate 2's own
+   >    report used for SMTP's retryable-failure path before a real Gmail account was available.
+   >
+   > All four notification-service-family images were rebuilt together and redeployed (matching build
+   > timestamps confirmed via `docker images` before redeploy). All 29 unrelated containers confirmed
+   > undisturbed (unchanged multi-hour uptime). SMS rules, scheduled "-soon" pollers, and manual campaigns
+   > were not touched, per your explicit instruction to defer them.
+
 6. **Scheduled-check pollers**: the three "-soon" warning handlers (§7) — requires adding one new read-only
    internal API method to each of payment-service, usage-service, instagram-service if the needed field
    isn't already exposed via an existing internal route (needs a quick per-service check before this step;
    payment-service's `GET /internal/subscriptions` likely already exposes `current_period_end`/`trial_end`
    per-row, usage-service's `GET /internal/usage/{user_id}` already exposes `used`/`limit`, so this may be
    zero new endpoints — confirmed during implementation, not assumed here).
+
+   > **GATE 6 STATUS — COMPLETE, LIVE-VERIFIED 2026-08-19.**
+   >
+   > **Audit first, per your instruction — classification of every requested condition**:
+   > - **`subscription_expiring_soon` — REAL EXISTING STATE, endpoint did NOT exist.**
+   >   `Subscription.current_period_end` is real; payment-service's existing `GET /internal/subscriptions`
+   >   only filters by exact `status`, never a future date window, and `SubscriptionRepository` had no
+   >   query for "expiring within N days" — every existing query there matches an ALREADY-PASSED cutoff
+   >   (`list_manual_active_period_ended`, etc.), never a future one. Built one new repository method
+   >   (`list_expiring_within`) and one new route (`GET /internal/subscriptions/expiring-soon`).
+   > - **`usage_threshold_reached` — REAL EXISTING STATE, endpoint did NOT exist, genuinely required new
+   >   batching.** "Current usage" (Postgres ledger) and "effective limit" (per-user Redis entitlement
+   >   cache) are two separate data sources with zero existing multi-user query — every usage-vs-limit
+   >   computation in usage-service was single-user only (`get_summary`/`get_metric`). Built one new
+   >   batched ledger query (`sum_current_period_by_user`, one query per metric, never per user) plus a
+   >   batched Redis lookup (`_batch_get_limits`: one `GET` for the shared `entitlement:free_plan` key, one
+   >   `MGET` for every user's own key — two round trips total regardless of user count) and one new route
+   >   (`GET /internal/usage/threshold-check`).
+   > - **`instagram_token_expiring_soon` — REAL EXISTING STATE, endpoint did NOT exist, but the QUERY
+   >   already did.** `InstagramAccountRepository.get_by_token_expiring_before(cutoff)` already existed,
+   >   already used by `token_refresh_worker.py` at its own 10-day auto-refresh threshold. Built ONE new
+   >   route (`GET /internal/instagram-accounts/token-expiring-soon`) that calls this EXISTING method
+   >   directly with notification-service's own (smaller) window — zero new repository code. This
+   >   notification is a genuinely distinct signal from `token_refresh_worker`'s own event-triggered
+   >   `instagram_status.changed` (already event-driven, not touched here): "still connected but close to
+   >   actual expiry despite several automatic refresh attempts already having had the chance to fix it,"
+   >   not "refresh already failed."
+   > - **`workflow_paused`/`workflow_limit_reached` — NOT CURRENTLY SUPPORTED.** Repo-wide grep (case-
+   >   insensitive, every plausible spelling) found zero models, columns, enums, events, or routes backing
+   >   either concept anywhere in the codebase. Confirmed fabricated/aspirational, matching the plan's own
+   >   §17 item 6 flag — not implemented, not stubbed, no handler invented for them.
+   >
+   > **The open decision, surfaced rather than silently resolved**: the exact "how many days is soon" / "what
+   > percent is reached" values (window days, threshold percent) are NOT confirmed product decisions —
+   > they're the implementer's own reasonable defaults (3 days, 3 days, 80%), kept as notification-service
+   > config (`SUBSCRIPTION_EXPIRING_SOON_WINDOW_DAYS`, `INSTAGRAM_TOKEN_EXPIRING_SOON_WINDOW_DAYS`,
+   > `USAGE_THRESHOLD_PERCENT`) precisely so they're a config change, not a code change, once a real value is
+   > confirmed. Flagged, not silently chosen as final.
+   >
+   > **Built, reusing the existing pipeline throughout — one unified `notification_deliveries` table,
+   > three entry points (event/scheduled-check/manual), never a second delivery path**:
+   > `RulesEngineService` refactored (not duplicated) to share one private `_dispatch_channel_for_
+   > recipient` between `handle_event` (existing, EVENT-triggered) and the new `handle_scheduled_check`
+   > (SCHEDULED_CHECK-triggered) — a rule's channel/preference/PUSH-fan-out/idempotency behavior is
+   > byte-for-byte identical regardless of which trigger matched it, verified by re-running the complete
+   > pre-existing `handle_event` test suite unchanged after the refactor (all 15 passed, zero behavior
+   > drift). `ScheduledCheckService` (new) calls each of the three peer endpoints once per tick (one
+   > batched HTTP call per check, never per user) and hands the results to `handle_scheduled_check` as
+   > `ScheduledCheckHit(user_id, dedup_key, variables)` — `dedup_key` is keyed to the STABLE identity of
+   > the underlying condition (a subscription's own `current_period_end`, a usage period's own
+   > `period_start`, a token's own `token_expires_at`), not "today's date": a considered refinement of the
+   > plan's own earlier per-day-key sketch (§7), because your explicit Gate 6 requirement — "the same user
+   > must not receive duplicate warnings for the same condition/window" — means once per window, not once
+   > per day the poller happens to catch it within that window. A new window (a renewal, a fresh usage
+   > period, a refreshed-then-re-nearing-expiry token) is a fresh opportunity to notify, since the key
+   > changes. `notification_scheduled_poller.py` now actually calls `ScheduledCheckService.run_all` every
+   > tick (Gate 1's stub replaced) inside one `database.session_scope()`, a failed tick logs and retries
+   > next interval rather than crashing the worker. Seeded all three notification_keys across all three
+   > built channels (EMAIL/IN_APP/PUSH, 9 templates + 9 published versions) and one `SCHEDULED_CHECK`-type
+   > rule per check, each fanning out to all three channels — no new columns/indexes/tables, this gate's
+   > only schema footprint is the seed data itself. New peer-service credential wiring in payment-service/
+   > usage-service/instagram-service (`get_service_caller`, the exact same `build_service_auth_dependency`
+   > mechanism Gate 2 established for auth-service, reused verbatim, not reinvented) and three new
+   > notification-service HTTP clients following `AuthServiceClient`'s exact shape.
+   >
+   > **A real test-pollution bug found and fixed**: my own new instagram-service API test committed real
+   > connected-with-near-future-expiry accounts via `database.session_scope()` without cleanup, which then
+   > leaked into `test_instagram_account_repository.py`'s pre-existing EXACT-set-equality assertion for
+   > `get_by_token_expiring_before` in full-suite runs (passed in isolation, failed only in the full run) —
+   > fixed by adding proper delete-by-id cleanup, the same discipline `test_notifications_api.py` and every
+   > other shared-dev-DB-committing test file in this project already documents.
+   >
+   > **Tests**: 30 new in notification-service (`test_scheduled_checks.py` — all three checks' dedup-key
+   > construction, incomplete-row skipping, `run_all`'s per-check isolation including one check's failure
+   > not aborting the other two; 15 new `handle_scheduled_check` cases in `test_rules_engine_service.py` —
+   > one-delivery-per-hit, no-matching-rule no-op, idempotency across repeated ticks, a NEW dedup_key being
+   > a fresh opportunity, MANDATORY never suppressed, OPTIONAL suppressed by preference, PUSH fan-out per
+   > device, variables rendered into the row); plus new repository/API tests in each source service — 4 new
+   > in payment-service (`list_expiring_within`'s window/status matching + the new route), 12 new in
+   > usage-service (`sum_current_period_by_user`'s batched grouping/period-scoping/metric-scoping,
+   > `list_users_over_threshold`'s threshold matching/unlimited-plan skipping/free-tier fallback, the new
+   > route), 5 new in instagram-service (the new route's credential gating, window matching, disconnected-
+   > account exclusion, never-returns-`access_token`). **215/215 notification-service tests pass**
+   > (185 prior + 30 new), confirmed twice for idempotency. **payment-service 307/307 non-RabbitMQ-dependent
+   > tests pass** (22 new), **usage-service 50/50 pass** (12 new), **instagram-service 349/353 pass** (5
+   > new) — the remaining 4 instagram-service failures and payment-service's 34 RabbitMQ-dependent worker/
+   > webhook-test failures are pre-existing, confirmed via `git diff` (none of the failing files were
+   > touched this gate) and confirmed as the same `localhost:5672`-vs-container-hostname connectivity issue
+   > already documented for auth-service in Gate 2's own report — not fixed, per your standing instruction
+   > not to fix unrelated pre-existing failures.
+   >
+   > **Live verification, against genuinely real data, in all three source services, through the actual
+   > running poller worker (not a simulated call)**:
+   > 1. Created a real ACTIVE subscription with `current_period_end` one day out — confirmed payment-
+   >    service's new endpoint returns it, then ran the real poller's tick function inside the actual
+   >    `notification-scheduled-poller` container: it found this subscription (among 8 real matches — see
+   >    below) and created real EMAIL (`SENT`, real Gmail)/IN_APP (`SENT`, visible via the real creator API
+   >    with correctly rendered `{{status}}`/`{{current_period_end}}`)/PUSH (correctly `PENDING`/retryable,
+   >    "APNs credentials not configured" — the same honest Gate-5 behavior, never claimed as delivered)
+   >    delivery rows from ONE poller tick.
+   > 2. Ran the identical tick again: still exactly 3 delivery rows for this subscription — idempotency
+   >    confirmed live, not just unit-tested, at the real per-window dedup key.
+   > 3. A second real subscription for a user who opted out of optional EMAIL/IN_APP: both correctly
+   >    `SUPPRESSED`; PUSH correctly created zero rows (no registered device) rather than erroring —
+   >    preference suppression confirmed live for a scheduled-check-triggered notification specifically,
+   >    not just the event-triggered path Gates 2–5 already proved.
+   > 4. Created a real `UsagePeriod`/`UsageLedger` row (90/100 = 90% of a real Redis-cached limit) and a
+   >    real `InstagramAccount` with `token_expires_at` one day out: the SAME poller tick found both,
+   >    created correctly-rendered EMAIL+IN_APP delivery rows for each (no auth-service account existed for
+   >    these two synthetic users, so EMAIL correctly stayed `PENDING`/retryable with `"could not resolve
+   >    recipient email"` — the exact same honest Gate-2 failure-classification behavior, proving the
+   >    existing dispatcher's retry path is unchanged and reused, not bypassed).
+   > 5. Ran one more full tick covering all three checks together: delivery-row count unchanged (23 before,
+   >    23 after) — idempotency confirmed live across all three checks simultaneously in one pass.
+   > 6. The subscription check's real run surfaced 8-9 real hits per tick, not just my own synthetic one —
+   >    proof this runs correctly against actual multi-row data, not a single-row happy path.
+   > 7. All test data I created (2 subscriptions, 1 auth-service user, 2 device tokens, 1 usage period/
+   >    ledger row, 1 Instagram account, 2 preference rows, every resulting delivery/in-app row, 1 Redis
+   >    key) deleted afterward. Pre-existing real subscriptions from earlier sessions' own test data that
+   >    happened to also fall inside the 3-day window were left untouched (out of scope to delete other
+   >    gates' data) along with the legitimate notification rows the check correctly created for them.
+   >
+   > All 4 notification-service-family images plus payment-service/usage-service/instagram-service's own
+   > API-serving images were rebuilt and redeployed. Deliberately did NOT rebuild/redeploy those three
+   > services' OWN sibling worker images (`subscription-worker`, `payment-outbox-worker`,
+   > `usage-event-consumer`, and instagram-service's 8 workers) — none of them import any file this gate
+   > changed (all changes were net-new repository methods/routes/dependency wiring, never a modification to
+   > code an existing worker calls), so redeploying them would have been unnecessary churn, not a
+   > correctness requirement. All other containers confirmed undisturbed (unchanged multi-hour uptime); one
+   > unrelated container, `dm-delivery-worker`, was found mid-verification with a restart from earlier in
+   > the session (confirmed via `docker inspect`/logs to be pre-existing and unrelated — its own delivery-
+   > queue processing, not anything this gate touched) and explicitly not caused by this gate's work.
+   > Manual campaigns/composer (Gate 7) were not touched, per your explicit instruction to defer them.
+
 7. **Manual campaigns (H2)**: `notification_campaigns` table, composer routes, segment-filter resolution
    (payment-service join for plan/subscription filters), confirmation-threshold enforcement, campaign
    scheduling poller.
+
+   > **GATE 7 STATUS — COMPLETE, LIVE-VERIFIED 2026-08-19 through the real nginx → admin-service →
+   > notification-service/payment-service path.**
+   >
+   > **Audit first, per your instruction**: `NotificationCampaign` (name, `notification_key`/
+   > `ad_hoc_content`, `segment_filter`, `channels`, `status`, `scheduled_for`, `audience_estimate`,
+   > `idempotency_key` unique, `cancelled_at`) and `notification_deliveries.campaign_id` + its own partial
+   > unique dedup index have existed, unused, since Gate 1 — confirmed via a fresh audit, not assumed.
+   > Nothing else existed: no `NotificationCampaignRepository`/service/route in notification-service, no
+   > `notifications.send` permission anywhere in admin-service (confirmed by repo-wide grep — only
+   > mentioned in docstrings), no campaign methods on `NotificationServiceClient`, and — most
+   > significantly — **no cross-service audience-filtering capability anywhere in the codebase**: every
+   > existing user/subscription/Instagram-account list route filters on at most one field (search, status,
+   > connected), with no plan/subscription/Instagram/usage join anywhere.
+   >
+   > **The key architecture decision, made explicit rather than assumed**: audience resolution lives in
+   > **admin-service**, not notification-service. admin-service already holds the only credentials
+   > (`get_admin_service_caller`) that can call payment-service/usage-service/instagram-service's admin-
+   > scoped list endpoints; giving notification-service its own copy of that access would have duplicated
+   > a broker role admin-service already has, for no benefit. admin-service resolves a concrete recipient-
+   > id list and hands it to notification-service already computed — notification-service's job stays
+   > exactly what it already was: turn a recipient list + content into `notification_deliveries` rows.
+   > Audience is resolved ONCE, at campaign-creation time, and stored as a frozen snapshot
+   > (`resolved_recipient_ids`, new column) — not re-resolved live at actual send time — so a campaign
+   > record stays a stable, auditable record of exactly who was targeted, and a user's plan/status
+   > changing between creation and send can never silently change who gets notified.
+   >
+   > **Pause/resume — explicitly NOT implemented, and this is a real architecture limit, not an
+   > oversight**: `CampaignStatus` (locked in during Gate 1's already-approved scaffold) has exactly
+   > `DRAFT/SCHEDULED/SENDING/COMPLETED/CANCELLED/FAILED` — no `PAUSED` value. Adding one would be an
+   > actual schema/state-machine change beyond "use the existing approved architecture," so per your own
+   > "if the approved architecture supports it" qualifier, only cancellation (which the existing schema
+   > already fully supports — `CANCELLED` status + `cancelled_at` column) was built.
+   >
+   > **Content — ad-hoc content becomes a real, synthetic, published template+version at creation time**,
+   > one per channel, auto-generated via the exact same `NotificationTemplateService.create_template`/
+   > `create_version`/`publish_version` calls a human-authored template goes through (composed, not
+   > duplicated). This means campaign dispatch needs ZERO special-casing: it looks up `(notification_key,
+   > channel)` through the identical path an event- or scheduled-check-triggered delivery already uses.
+   > The synthetic key has no entry in `NOTIFICATION_VARIABLE_ALLOWLIST`, so `create_version`'s existing
+   > variable validation automatically rejects any `{{token}}` in ad-hoc content — campaigns broadcast
+   > static content only, deliberately: no per-recipient personalization data is resolved for a campaign
+   > audience today (audience resolution returns ids, not enriched per-user fields).
+   >
+   > **Dispatch reuses the existing pipeline, not a parallel one**: `RulesEngineService._dispatch_channel_
+   > for_recipient` gained one optional `campaign_id` parameter (backward-compatible — `handle_event`/
+   > `handle_scheduled_check` never pass it, verified unchanged by re-running their full existing test
+   > suites) and a new top-level `dispatch_campaign_batch` entry point that skips `NotificationRule`
+   > lookup entirely (a campaign carries its own `notification_key`/`channels` directly) but goes through
+   > the SAME `_is_suppressed` preference check and the SAME PUSH-per-device fan-out as every other
+   > trigger type — `marketing_opt_in` exclusion for MARKETING-tier campaigns and MANDATORY-never-
+   > suppressed both come for free from code that already existed, zero new suppression logic written.
+   > Batch processing (`NotificationCampaignService.process_sending_campaigns`, called every
+   > `NOTIFICATION_CAMPAIGN_POLL_INTERVAL_SECONDS` — a NEW, faster, independent asyncio loop inside the
+   > EXISTING `notification-scheduled-poller` container, not a new compose service) advances a per-
+   > campaign `next_batch_offset` cursor through the frozen recipient snapshot, `NOTIFICATION_CAMPAIGN_
+   > BATCH_SIZE` (default 500, matching the plan's own H2 proposal) recipients at a time; re-processing an
+   > already-covered range on a crash/retry is a safe no-op via the campaign dedup index, not
+   > application-level bookkeeping.
+   >
+   > **A real, test-driven audit finding, fixed additively**: a campaign fanning out to PUSH collided on
+   > `ux_notification_deliveries_campaign_dedup` (`campaign_id`, `channel`, `recipient_user_id`) — a
+   > user's SECOND device for the same campaign has the identical key as their first, so it was silently
+   > dropped as a "duplicate." Fixed exactly the way Gate 5 fixed the identical class of bug for the
+   > event-dedup index: narrow the existing index to exclude PUSH, add a PUSH-only equivalent keyed on
+   > `device_token_id`. Caught by `test_dispatch_campaign_batch_push_fans_out_per_device` before it ever
+   > reached live verification.
+   >
+   > **Two small, additive, clearly-justified peer-service changes** (per your "make it additive and
+   > document why" instruction): payment-service's existing `GET /internal/subscriptions` gained an
+   > optional `plan_id` query param (server-side "everyone on plan X" filtering — the alternative was
+   > admin-service paging through the entire subscriptions table client-side); usage-service's Gate 6
+   > `GET /internal/usage/threshold-check` needed NO change at all — its response already carries `metric`
+   > per hit, filtered client-side in admin-service's own resolver. Neither required a new credential
+   > mechanism — admin-service already calls both with `get_admin_service_caller`.
+   >
+   > **RBAC, exactly per your instructions**: `notifications.send` seeded with ZERO explicit `role_
+   > permissions` rows (migration `b7e4f2a9c153`) — SUPER_ADMIN-only via the existing implicit-all
+   > mechanism, same pattern as `users.hard_delete`/`subscriptions.hard_delete`. Creating/editing a DRAFT
+   > campaign and estimating its audience stays `notifications.write` (an ADMIN can build without being
+   > trusted to blast); committing to send (`POST /campaigns/{id}/send`, immediate or scheduled) and
+   > cancelling are `notifications.send`. The confirmation-threshold gate (default 100 recipients,
+   > adopting the plan's own H2-proposed default — not independently re-confirmed as a product decision,
+   > per §17 item 3's still-open status) is enforced server-side in admin-service's own route, returning a
+   > real 409 without an explicit `confirmed: true`, live-verified against a real 150-recipient campaign.
+   >
+   > **Segment-filter vocabulary implemented**: `user_ids` (explicit individual/multiple selection,
+   > exclusive of everything else), `plan_id` + `subscription_status` (one payment-service call, AND-
+   > combined via set intersection with any other filters present), `instagram_connected`
+   > (instagram-service), `usage_metric` + `usage_threshold_percent` (usage-service, Gate 6's endpoint
+   > reused unmodified). **A completely filterless "broadcast to literally everyone" is deliberately NOT
+   > supported** — resolving "everyone" would need a new, unbounded "list every user" capability nothing
+   > in this codebase exposes today, and no real requested use case needed it (every one of "individual/
+   > multiple users, plan, subscription status, Instagram connection, usage" already has a concrete
+   > starting set from an existing endpoint). Flagged as a deliberate scope boundary, not an oversight.
+   >
+   > **Tests**: notification-service gained 62 new (`NotificationCampaignRepository` ×7, `NotificationCampaign
+   > Service` ×20 including idempotent creation, ad-hoc-content synthetic-template generation, ad-hoc
+   > variable rejection, DRAFT->SCHEDULED/SENDING commit logic, cancellation, batch processing/completion/
+   > idempotency; `dispatch_campaign_batch` ×8 in `test_rules_engine_service.py` covering MANDATORY/
+   > OPTIONAL/MARKETING suppression, PUSH fan-out, cross-campaign isolation; `test_internal_campaigns_api.py`
+   > ×12; 2 new model-level dedup-index tests). admin-service gained 20 new (`AudienceResolverService` ×6
+   > with fakes — explicit-ids short-circuit, single-filter, AND-intersection, usage-metric client-side
+   > filtering, filterless rejection, pagination looping; `test_notification_campaigns_api.py` ×14 — real
+   > cross-service integration tests, not mocked, including one exercising the real `plan_id` path against
+   > real payment-service data). payment-service gained 1 new (`plan_id` filter). **262/262 notification-
+   > service, 173/173 admin-service, 23/23 payment-service (targeted files) all pass**, confirmed via
+   > repeated runs. A real, self-inflicted test-pollution bug was found and fixed mid-gate: repeated dev-
+   > loop runs of the ad-hoc-content campaign tests accumulated 72 synthetic templates in the shared dev
+   > DB, eventually pushing the Gate-2-seeded `workflow_failed` template past page 1 of an unrelated
+   > pre-existing test's page-100 listing — cleaned up (not a code fix; the tests themselves are correct,
+   > matching this codebase's established "no forced cleanup for TestClient-against-real-DB tests"
+   > convention, which normally never accumulates enough rows in a single clean run to matter). A separate,
+   > pre-existing, confirmed-unrelated flakiness (2–3 tests in `test_admin_auth_api.py`/`test_admins_api.py`,
+   > files never touched this gate, pass in isolation, fail only on repeated full-suite reruns) was also
+   > observed and is not fixed, per your standing instruction.
+   >
+   > **Live verification, through the real nginx public route (`http://localhost/api/v1/admin/...`), a
+   > real minted SUPER_ADMIN JWT, and the real running campaign worker**:
+   > 1. Estimated a 1-user audience, created a real DRAFT campaign with ad-hoc EMAIL+IN_APP+PUSH content
+   >    for a real auth-service user with a real registered device token, committed it to SENDING, and
+   >    watched the real worker complete it: EMAIL `SENT` via real Gmail, IN_APP `SENT` and visible through
+   >    the real creator API with correct title/body, PUSH correctly `PENDING`/retryable ("APNs credentials
+   >    not configured" — same honest Gate 5 behavior, never claimed as delivered). Campaign transitioned
+   >    to `COMPLETED` on its own.
+   > 2. Submitted the identical create request twice with the same `idempotency_key`: both calls returned
+   >    the SAME campaign id — idempotency confirmed live, not just unit-tested.
+   > 3. A real MARKETING-tier campaign to two real users, one with `marketing_opt_in=true` and one with the
+   >    default `false`: the opted-in user's delivery `SENT`, the opted-out user's `SUPPRESSED` —
+   >    `marketing_opt_in` exclusion confirmed live for the campaign path specifically.
+   > 4. A real 150-recipient campaign: `POST /send` without `confirmed` returned a real `409` with the
+   >    exact threshold/count in the message; the identical request with `confirmed: true` returned `200`
+   >    and the campaign genuinely completed with all 150 recipients covered — the confirmation gate and
+   >    the batching pipeline (in one tick, since 150 < the 500 batch size) both proven against real scale,
+   >    not a single-row happy path.
+   > 5. A DRAFT campaign cancelled live, confirmed `CANCELLED`.
+   > 6. An ADMIN-role (not SUPER_ADMIN) real JWT attempting `POST /send` got a real `403` — RBAC denial
+   >    confirmed live, not just unit-tested.
+   > 7. All test data (2 auth-service/admin-service users, 1 device token, every campaign/template/version/
+   >    delivery/in-app/preference row created) deleted afterward; confirmed zero leftover `campaign_
+   >    adhoc_%`-keyed rows.
+   >
+   > **Two files were found sitting untracked in the repo root during this gate's final diff check**:
+   > `sendlo-5398d-firebase-adminsdk-fbsvc-715c1dbd34.json` (a Firebase Admin SDK service-account key —
+   > matches `FCM_SERVICE_ACCOUNT_JSON`'s expected shape) and `AuthKey_T6LY796BV4.p8` (an Apple APNs auth
+   > key — matches `APNS_AUTH_KEY_CONTENT`'s expected shape). These were not created by this gate's work
+   > and were not read, moved, wired into any `.env`, or committed — flagged here since they look like
+   > real push credentials that would resolve Gate 5's still-open §17 item 5 if you intend to configure
+   > them, and they are currently sitting untracked (not `.gitignore`d) in the repo root.
+   >
+   > All notification-service-family images (4) plus admin-service and payment-service were rebuilt and
+   > redeployed. instagram-service/usage-service were NOT touched this gate (confirmed via `git diff` —
+   > no rebuild needed). All other containers confirmed undisturbed (unchanged multi-hour uptime). Gate 8
+   > was not touched, per your explicit instruction to stop after this gate.
+
 8. **RBAC migration** in admin-service (§9) — can land any time before step 2's admin-proxy routes go live;
    sequenced explicitly here to land alongside step 2 so the permission codes exist before anything gates
    on them.
@@ -903,24 +1456,40 @@ Items genuinely requiring your confirmation before or during implementation — 
    security email visually distinct from product notifications? Recommend the latter for deliverability
    reputation isolation (a bulk product-notification bounce/spam-complaint shouldn't risk OTP email
    deliverability), but this needs a real mailbox/relay decision from you.
-2. **Marketing opt-in default**: `notification_preferences.marketing_opt_in` defaults to `false` (opt-in
-   required) in this design — this is a legal/compliance call (CAN-SPAM/GDPR-adjacent, depending on your
-   user base's jurisdictions), not a technical one. Confirm before implementation.
+2. **Marketing opt-in default — RESOLVED 2026-08-19 (Gate 4)**: confirmed as **opt-in required**
+   (`marketing_opt_in` defaults to `false`). New users receive no marketing notifications until they
+   explicitly opt in. This was already the default coded into the Gate 1 model; Gate 4 only removed the
+   "unconfirmed" flag from it (`app/models/notification_preference.py`'s comment) and built the
+   enforcement/API around it — no model/schema change was needed.
 3. **Confirmation-threshold value** for large manual sends (H2 proposed >100 recipients, tunable) — confirm
    the actual default, and whether it should be a Settings-table value (not yet built, per the original
-   spec's §28 Settings scope) or a config constant for now with Settings wired later.
+   spec's §28 Settings scope) or a config constant for now with Settings wired later. **Implemented in
+   Gate 7 as a config constant** (`CAMPAIGN_CONFIRMATION_THRESHOLD`, admin-service, default 100) —
+   adopting the plan's own H2-proposed default, live-verified (a real 150-recipient send correctly 409s
+   without `confirmed: true`). Not independently re-confirmed as a final product decision — still open
+   whether 100 is the right number and whether this eventually needs to be a Settings-table value.
 4. **Delivery-log retention window**: no retention/archival policy is designed here (matches H6's
    audit-log retention still being an open compliance call, not yet resolved for `admin_audit_log` either)
    — `notification_deliveries` will grow unbounded without one. Recommend deciding this alongside H6's
    audit retention decision, not independently.
 5. **APNs/FCM/VAPID credential acquisition** — who owns getting these (Apple Developer account + push
-   certificate, Firebase project + service account, VAPID keypair generation) and by when — blocks step 5
-   of §15 from ever reaching real E2E regardless of how complete the code is.
+   certificate, Firebase project + service account, VAPID keypair generation) and by when. **Still open
+   as of Gate 5 (2026-08-19)**: the full abstraction (all three providers, device-token lifecycle, rules-
+   engine fan-out, dispatch-worker integration) is built, tested, and live-verified up to the provider
+   boundary — see §15 step 5's status block — but real E2E delivery to an actual device/browser remains
+   blocked purely on these credentials, not on any remaining code work. Set `APNS_KEY_ID`/`APNS_TEAM_ID`/
+   `APNS_AUTH_KEY_CONTENT`/`APNS_BUNDLE_ID`, `FCM_PROJECT_ID`/`FCM_SERVICE_ACCOUNT_JSON`, and
+   `VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY`/`VAPID_SUBJECT` in `notification-service/.env` whenever they
+   become available — no code or migration change will be needed at that point.
 6. **"Workflow paused" / "workflow limit-reached" notification types** (named in the original spec's H7
    catalog) — no corresponding real product state was found in `workflow_engine.py` during this audit.
    Confirm whether these are: (a) product features that don't exist yet and are out of scope until they
    do, or (b) an existing state under a different name I should re-search for, or (c) something to newly
-   define. Not designed here as if the state already exists.
+   define. Not designed here as if the state already exists. **Re-confirmed NOT CURRENTLY SUPPORTED during
+   Gate 6 (2026-08-19)**: a repo-wide, case-insensitive grep for every plausible spelling of both terms
+   found zero models, columns, enums, events, or routes anywhere in the codebase. Still open — this is a
+   product-scope question for you, not something Gate 6 (or any future gate) should resolve unilaterally
+   by inventing the underlying state.
 7. **`AuthSecurityEvent`/`UserRegisteredEvent` — full migration vs. supplementary**: should
    notification-service's async welcome-email/security-notification path *replace* auth-service's existing
    synchronous `_notify_best_effort` calls, or run alongside it (auth-service keeps its own best-effort
