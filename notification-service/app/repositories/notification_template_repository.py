@@ -45,3 +45,14 @@ class NotificationTemplateRepository:
         )
         items = list(await self._session.scalars(stmt))
         return items, total
+
+    async def count_by_channel(self) -> dict[str, int]:
+        """Gate 8 dashboard: how many templates exist per channel, live
+        point-in-time — same "every enum value present, even at zero"
+        convention as `SubscriptionRepository.count_by_status`."""
+        stmt = select(NotificationTemplate.channel, func.count()).group_by(NotificationTemplate.channel)
+        rows = await self._session.execute(stmt)
+        counts = {channel.value: 0 for channel in Channel}
+        for channel, count in rows.all():
+            counts[channel.value] = int(count)
+        return counts

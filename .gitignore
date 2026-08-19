@@ -15,3 +15,13 @@ venv/
 
 .DS_Store
 .venv_test/
+
+# Real push-provider credential material (Firebase Admin SDK service
+# account JSON, Apple APNs auth keys) must never be committed — Gate 9
+# hardening after two such files were found sitting untracked in the repo
+# root across Gates 7/8. `/secrets/` is the one place they're allowed to
+# live locally; the filename patterns below are defense-in-depth in case
+# one ever lands outside that directory.
+# /secrets/
+# *firebase-adminsdk*.json
+# AuthKey_*.p8

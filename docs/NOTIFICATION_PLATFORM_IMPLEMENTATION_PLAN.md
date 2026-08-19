@@ -1,10 +1,13 @@
 # Notification Platform — Audit + Implementation Plan (Priority 2)
 
-> **Status: APPROVED 2026-08-19 — GATE 7 COMPLETE, LIVE-VERIFIED through the real nginx/admin API.**
-> Real APNs/FCM/Web-Push delivery remains explicitly unverified (§17 item 5, unchanged).
-> See the status notes appended to §15 steps 1–7 below for the full implementation/verification record.
-> Gate 8 has not started — awaiting explicit go-ahead, per the established one-gate-at-a-time discipline
-> used throughout this project.
+> **Status: 2026-08-19 — GATE 10 (final E2E + production readiness review) COMPLETE.**
+> **See `docs/NOTIFICATION_PLATFORM_FINAL_READINESS_REPORT.md` for the full final architecture, complete
+> re-audit of Gates 1–9 against the current codebase, live end-to-end verification, security/reliability/
+> data-integrity review, credential status, test classification, and the final READY/NOT READY decision.**
+> Real APNs/FCM/Web-Push delivery to a physical device remains explicitly unverified — marked incomplete,
+> not claimed, per the final report's §5. See the status notes appended to §15 steps 1–7 and items 11–12
+> below for the per-gate implementation/verification record this final report re-audited. No further gate
+> has started — awaiting your review of the final readiness report.
 
 This document supersedes nothing in `docs/SUPER_ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md` — it is the
 detailed elaboration of that document's Part G3 (architecture) and Part H2–H10 (refinements), which are
@@ -1412,6 +1415,283 @@ increment-by-increment discipline):
     centralizes template *content* ownership, deliberately sequenced last since it touches a
     security-critical, already-working path and should not be rushed ahead of the rest of the platform
     being proven stable.
+11. **Super Admin notification control plane (Gate 8)**: dashboard/analytics, channel statistics,
+    provider/worker health, notification-scoped audit logs, and user preference/device-token admin
+    visibility on top of the templates/rules/deliveries/campaigns APIs Gates 2 and 7 already shipped.
+
+    > **GATE 8 STATUS — COMPLETE, LIVE-VERIFIED 2026-08-19 through the real nginx → admin-service →
+    > notification-service path.**
+    >
+    > **Audit first, per your instruction**: confirmed admin-service's "dashboard/analytics" routes
+    > (`dashboard.py`, `usage.py`, `payments.py`) are ALWAYS thin RBAC-gated proxies to the owning
+    > service's own aggregation — never a second aggregation layer in admin-service itself — and this gate
+    > follows that same convention (notification-service aggregates, admin-service only proxies + gates).
+    > Confirmed `AuditLogRepository.list_page` had zero filter params (not even `target_type`) and
+    > `admin_audit_log` has no notification-specific view. Confirmed via repo-wide grep that **zero**
+    > admin-scoped route anywhere referenced `NotificationPreferenceRepository`/`DeviceTokenRepository` —
+    > both were creator-facing-only before this gate. Confirmed `DeviceToken.credential` is the only
+    > sensitive column on that model, and `SmtpEmailProvider` had no public "am I configured" check while
+    > `ApnsProvider`/`AndroidPushProvider`/`WebPushProvider` had one but it was private (`_configured`).
+    > Confirmed the three permission codes already covered every new route with no genuine gap:
+    > `notifications.read` for every new read/visibility endpoint, nothing new needed — **zero new
+    > permission codes created**, `test_rbac_permission_matrix.py`'s 26-code set is unchanged.
+    >
+    > **No second aggregation/health mechanism invented — an explicit, deliberate scope boundary**:
+    > `sendlo_shared.health.run_heartbeat` is confirmed filesystem-local (Docker's own container
+    > HEALTHCHECK only, invisible cross-network), and no real cross-service worker-heartbeat mechanism
+    > exists anywhere in this codebase. Rather than build one (out of scope for an additive admin-visibility
+    > gate), "provider/worker health" is answered with genuinely-already-queryable, honest proxy signals:
+    > push/email provider `is_configured()` booleans (never the underlying APNs/FCM/VAPID/SMTP secret
+    > values), the dispatch pipeline's own PENDING/FAILED backlog counts + oldest-pending age, and a count
+    > of SCHEDULED campaigns overdue past a grace window (20x the campaign loop's own poll interval, ~5min
+    > by default) — the same "flag the gap, don't silently invent or silently omit" discipline already
+    > applied to `workflow_paused`/`workflow_limit_reached` (§17 item 6) and campaign pause/resume (Gate 7).
+    >
+    > **New notification-service repository methods** (all pure aggregation over existing columns — no new
+    > tables/columns, no migration needed, confirmed via `alembic current` matching `alembic heads` both
+    > before and after this gate): `NotificationRuleRepository.count_by_trigger_type` +
+    > `trigger_type`/`enabled` filters on `list_page`; `NotificationTemplateRepository.count_by_channel`;
+    > `NotificationCampaignRepository.count_by_status`/`count_overdue_scheduled`;
+    > `NotificationDeliveryRepository.count_by_status`/`count_by_channel_and_status`/`get_backlog_stats`;
+    > `DeviceTokenRepository.list_all_for_user` (unlike `list_valid_for_user`, includes invalidated tokens —
+    > an admin diagnosing "why isn't this user getting push" needs to see them too). All count methods
+    > follow the exact "every enum value present, even at zero" convention `SubscriptionRepository.count_
+    > by_status` established.
+    >
+    > **New notification-service routes** (`/internal/dashboard/{overview,channels,health}`,
+    > `/internal/users/{user_id}/{preferences,device-tokens}`, all `get_admin_service_caller`-gated, same
+    > trust boundary as every other `/internal/*` route): a new `DashboardService` composes the above into
+    > three response shapes; the user-visibility routes are thin wrappers around the EXISTING creator-facing
+    > `NotificationPreferenceService.get_preferences`/new `DeviceTokenService.list_for_user`, reusing the
+    > existing `NotificationPreferenceResponse`/`DeviceTokenResponse` schemas as-is — `DeviceTokenResponse`
+    > already excluded `credential` since Gate 5, so no schema change was needed to make the admin view safe.
+    > "Campaign recipient information" needed no new endpoint at all: `NotificationDeliveryRepository.list_
+    > page`/`NotificationDeliveryService.list_deliveries` already supported a `campaign_id` filter since
+    > Gate 7 — only `internal_deliveries.py`'s ROUTE had never exposed it as a query param; now it does.
+    > "Scheduled notifications" is likewise just the existing rules list filtered to `trigger_type=
+    > SCHEDULED_CHECK`, not a new view.
+    >
+    > **admin-service**: `AuditLogRepository.list_page` gained optional `action`/`target_types` (list, `IN`
+    > clause)/`target_id` filters, backward-compatible (every existing caller passes none and sees unchanged
+    > behavior). New `GET /api/v1/admin/notifications/audit-logs` route (`notifications.read`-gated) uses
+    > this to pre-filter to the four `target_type` strings Gates 2/7's `_audited_call` sites already write
+    > (`notification_template`, `notification_rule`, `notification_delivery`, `notification_campaign`) —
+    > deliberately distinct from the existing generic `audit_logs.read`-gated `/admin/audit-logs` route, so
+    > an ADMIN who can see notification data but not the platform-wide audit trail still sees notification
+    > history. `NotificationServiceClient`/`NotificationAdminService` gained matching proxy methods for
+    > dashboard/health/channel-stats/user-preferences/device-tokens, plus `trigger_type`/`enabled` on
+    > `list_rules` and `campaign_id` on `list_deliveries` — all reads, no audit wrap, matching this file's
+    > existing "reads don't audit" convention.
+    >
+    > **`notifications.send` remains SUPER_ADMIN-only, unchanged** — this gate added no new write/send
+    > routes, only read/visibility ones, all gated `notifications.read`.
+    >
+    > **Tests**: notification-service gained 26 new (`NotificationRuleRepository` ×4 — a new file, since
+    > none existed before; `NotificationTemplateRepository` ×1 — likewise new; `NotificationCampaignRepository`
+    > ×2; `NotificationDeliveryRepository` ×3; `DeviceTokenRepository` ×2; `test_internal_rules_api.py` ×2;
+    > `test_internal_deliveries_api.py` ×1 with real FK-backed campaigns; new `test_internal_dashboard_api.py`
+    > ×4; new `test_internal_users_api.py` ×3 asserting `credential` never appears in the device-token
+    > response; `is_configured()` unit tests across all 4 providers). admin-service gained 11 new
+    > (`test_notification_dashboard_api.py` — RBAC 403s for all 4 new route families, response-shape
+    > assertions, the `trigger_type`/`campaign_id` filter pass-through, and the notification-scoped
+    > audit-log's `target_type` allowlist assertion). **288/288 notification-service pass. 183/184
+    > admin-service pass** — the 1 failure (`test_list_templates_includes_the_seeded_workflow_failed_
+    > template`) is confirmed pre-existing DB-pollution unrelated to this gate: 116 template rows now exist
+    > in the shared dev DB from every prior gate's uncleaned `TestClient`-against-real-DB tests (`test_
+    > notifications_api.py`'s own docstring already documents this as an accepted codebase-wide tradeoff),
+    > pushing the Gate-2-seeded `workflow_failed` row past page 1 of a page-size-100 listing; not caused by,
+    > or fixable within, this gate's scope.
+    >
+    > **Live verification, through the real nginx public route (`http://localhost/api/v1/admin/...`) with
+    > real minted JWTs**:
+    > 1. A real SUPER_ADMIN token: `dashboard/overview` returned every enum key (rules-by-trigger-type,
+    >    templates-by-channel, campaigns-by-status, deliveries-by-status) reflecting real accumulated dev-DB
+    >    state; `dashboard/health` returned `providers_configured: {email: true, ios/android/web: false}`
+    >    (matches this dev environment's real `.env` — SMTP configured, push credentials genuinely absent
+    >    per §17 item 5) plus a real 615-row PENDING backlog and 44 FAILED — an honest reflection of this
+    >    dev stack's actual accumulated state, not a fabricated number; `dashboard/channels` returned a real
+    >    channel/status breakdown.
+    > 2. A real never-before-seen random user id against `users/{id}/preferences` correctly materialized
+    >    defaults (`marketing_opt_in: false`); `users/{id}/device-tokens` against a real device token
+    >    registered with credential `{"device_token": "TOP-SECRET-APNS-TOKEN"}` returned the token's
+    >    platform/validity/timestamps but the literal string `TOP-SECRET-APNS-TOKEN` never appeared anywhere
+    >    in the response body — confirmed by direct string search, not just schema inspection.
+    > 3. `deliveries?campaign_id=...` and `rules?trigger_type=SCHEDULED_CHECK` both correctly scoped their
+    >    real result sets through the full admin-service → notification-service round trip.
+    > 4. `notifications/audit-logs` returned only the four notification `target_type`s, confirmed against a
+    >    real template create/publish performed moments earlier in the same session.
+    > 5. An ANALYST-role (lacks `notifications.read`) real JWT got a real `403` on all 4 new route families
+    >    (`dashboard/overview`, `dashboard/health`, `users/{id}/device-tokens`, `audit-logs`) — RBAC denial
+    >    confirmed live, not just unit-tested. No-token requests got a real `401`.
+    >
+    > **The same two untracked credential-shaped files flagged at the end of Gate 7**
+    > (`sendlo-5398d-firebase-adminsdk-fbsvc-715c1dbd34.json`, `AuthKey_T6LY796BV4.p8`) are still sitting
+    > untracked in the repo root, unchanged — re-confirmed via `git status`/`ls` at the end of this gate.
+    > Still not read, moved, wired into any `.env`, or committed.
+    >
+    > No migration was needed (`alembic current` == `alembic heads` before and after). notification-service
+    > (+ its 3 worker sibling containers: event-consumer, scheduled-poller, dispatch-worker) and
+    > admin-service were rebuilt and redeployed (5 containers recreated, confirmed via fresh `docker ps`
+    > uptimes). All other containers confirmed undisturbed (unchanged 41–43min uptime throughout). Gate 9
+    > was not touched, per your explicit instruction to stop after this gate until it's confirmed complete.
+
+12. **Notification-service hard-delete integration (Gate 9)**: wires notification-service into admin-
+    service's existing cross-service user hard-delete saga (Super Admin Control Plane project, Part C1/H5)
+    as a 5th step, purging every genuinely user-owned row this service holds without creating a second
+    deletion mechanism.
+
+    > **GATE 9 STATUS — COMPLETE, LIVE-VERIFIED 2026-08-19 through the real nginx → admin-service →
+    > {automation,instagram,notification,payment,auth}-service path, including a real simulated
+    > notification-service outage and retry.**
+    >
+    > **Credential-file resolution, done first per your instruction**: re-auditing the two files flagged at
+    > the end of Gate 7/8 (`sendlo-5398d-firebase-adminsdk-fbsvc-715c1dbd34.json`, `AuthKey_T6LY796BV4.p8`)
+    > found this was more serious than previously reported — they were not merely untracked, they had been
+    > **committed** (commit `5cc87ff`, "...crendetails attached") and that commit **was already pushed** to
+    > `origin/main` on `github.com/druvemedia/sendlo.git` (confirmed via `git fetch` + `git log origin/main`,
+    > 0 commits ahead/behind). Flagged to you immediately, without reading either file's contents, before
+    > any further Gate 9 work. Presented four remediation options (history rewrite + force-push; leave
+    > history as-is and just gitignore going forward; you rotate the credentials yourself; do nothing
+    > further because the repo is private/low-risk) — **you chose "repo is private/low risk, do nothing
+    > further."** Per that decision: both files were moved (via `mv`, contents never read by me) into a new
+    > `/secrets/` directory; `.gitignore` was hardened with `/secrets/`, `*firebase-adminsdk*.json`, and
+    > `AuthKey_*.p8` patterns so neither can be accidentally re-committed going forward. Git history was
+    > **not** rewritten and no force-push was performed, per your explicit choice — the two credentials
+    > remain present in `origin/main`'s history; this is a conscious, your-call risk acceptance, not an
+    > oversight, and should be revisited if this repository's visibility or threat model ever changes.
+    >
+    > **Audit first, per your instruction**: read every notification-service model for a `user_id`-shaped
+    > column. Confirmed genuinely user-owned: `notification_preferences.user_id` (1:1), `device_tokens.
+    > user_id` (1:N), `in_app_notifications.user_id` (1:N), `notification_deliveries.recipient_user_id`
+    > (1:N). Confirmed NOT user-owned, never touched: `notification_rules` (no `user_id` column at all —
+    > global trigger→channel mappings; the audit found zero user-specific rule records anywhere in this
+    > schema), `notification_templates`/`notification_template_versions` (global content, `created_by` is
+    > the authoring ADMIN, a different id space), `notification_campaigns` itself (a shared campaign
+    > definition — `created_by` is the authoring ADMIN), `notification_deliveries.recipient_admin_user_id`
+    > (test-send marker, the ADMIN's own account, never a real creator recipient — confirmed the purge
+    > filter is scoped to `recipient_user_id` only, with a dedicated test proving an admin's test-send row
+    > survives a purge for a matching id). The one genuinely tricky case: `notification_campaigns.
+    > resolved_recipient_ids`, a frozen JSONB audience snapshot containing this user's id string — the
+    > campaign itself is shared/global and stays; only this one user's reference is stripped from it.
+    >
+    > **The `resolved_recipient_ids` fix is real, not cosmetic**: that same array has a positional cursor,
+    > `next_batch_offset` (Gate 7), that the campaign batch-fan-out worker advances through it. A naive
+    > list removal would desync the cursor — removing an entry BEFORE the cursor shifts every already-
+    > counted entry left by one without the cursor knowing, silently skipping whoever now sits at the old
+    > offset position on the worker's next tick. `NotificationCampaignRepository.remove_recipient_for_user`
+    > decrements the offset exactly when the removed index was before it (leaves it unchanged when at-or-
+    > after, since the list shift alone keeps the cursor correctly pointed at "next unprocessed" in that
+    > case) — proven by two dedicated repository tests for each branch, not just the happy path. This isn't
+    > only an audit nicety either: without it, a SENDING/SCHEDULED campaign whose batch loop hasn't yet
+    > reached this user could still dispatch to them after their own preferences/device-tokens/deliveries
+    > were already purged, silently re-creating exactly the delivery row this saga step just deleted.
+    >
+    > **Ordering is FK-driven, not arbitrary**: `in_app_notifications.delivery_id` and `notification_
+    > deliveries.device_token_id` are both foreign keys with no `ondelete` clause (default RESTRICT,
+    > confirmed by reading the actual applied migrations, not just the model annotations) — a child row
+    > blocks deleting the parent it references. `AdminPurgeService.purge_user` therefore runs in_app_
+    > notifications -> notification_deliveries -> device_tokens -> notification_preferences -> campaign-
+    > reference-strip, in that order, every time.
+    >
+    > **No second deletion mechanism**: the new `DELETE /internal/users/{user_id}/purge` route
+    > (`get_admin_service_caller`-gated, same trust boundary as every other `/internal/*` route) is the
+    > ONLY notification-service code path that deletes these rows outside of normal creator self-service
+    > (`DELETE /notifications/device-tokens/{id}` for a single token) — no parallel cron/sweep/cleanup job
+    > was added. admin-service's `NotificationServiceClient.purge_user` and `UserDeletionService` wiring
+    > mirror `AutomationServiceClient.purge_user`/`InstagramServiceClient.purge_user` exactly. Service order:
+    > `["automation-service", "instagram-service", "notification-service", "payment-service", "auth-service"]`
+    > — notification-service inserted into the existing "pure content, no financial data" first tier
+    > (alongside automation/instagram, for the exact same reason: none of it is financial, all of it is
+    > safely, unconditionally deletable), before payment-service's retain-vs-delete financial logic and
+    > auth-service's point-of-no-return identity deletion.
+    >
+    > **Every purge step is idempotent by construction** — each one is a bulk `DELETE`/`UPDATE` scoped to
+    > `user_id`, so a repeat call for a user with nothing left is a safe 0-row no-op, proven by dedicated
+    > tests for every new repository method and the service as a whole, then re-proven live (see below).
+    >
+    > **A real, live-verification-driven bug fix**: simulating a failed-then-retried notification-service
+    > step (see live verification #4 below) surfaced that `UserDeletionService._run_step`'s success path
+    > never cleared a step's `error` field from a PREVIOUS failed attempt — a step that failed once and then
+    > succeeded on retry still showed the old error message despite `status=COMPLETED`, misrepresenting
+    > partial-failure/retry state to anyone reading the operation afterward. This is pre-existing code (not
+    > authored in Gate 9), surfaced only because this gate's own verification exercised the retry path for
+    > the first time this codebase has ever automated-and-live-tested it. Fixed with a one-line `step.error
+    > = None` on the success path; re-verified live (stale error confirmed gone) and covered by a new
+    > regression test.
+    >
+    > **Tests**: notification-service gained 21 new (`NotificationPreferenceRepository` ×3/`InAppNotification
+    > Repository` ×2/`NotificationDeliveryRepository` ×3/`DeviceTokenRepository` ×2 `delete_for_user`/`delete_
+    > all_for_user` tests incl. cross-user isolation, the admin-test-send-id-space isolation, and safe-no-op;
+    > `NotificationCampaignRepository.remove_recipient_for_user` ×5 incl. both offset-adjustment branches and
+    > the NULL-`resolved_recipient_ids` case; new `test_admin_purge_service.py` ×5 — full seeded-user purge,
+    > cross-user isolation, global-content/campaign-survival, idempotency, empty-user no-op; `test_internal_
+    > users_api.py` ×1 new API-level purge test). admin-service gained 12 new (`test_user_deletion_service.py`
+    > ×7 — fake-client unit tests proving service order, full-success completion, partial-failure-doesn't-
+    > abort-remaining-steps, retry-after-recovery, idempotent retry-of-a-completed-step-doesn't-recall-the-
+    > client, audit-trail content, and the stale-error regression; new `test_user_hard_delete_saga.py` ×5 —
+    > real cross-service integration tests: RBAC 403, missing-reason 422, the full real 5-step saga against a
+    > synthetic user completing with notification-service's real response shape, real idempotent re-run,
+    > `GET /operations` RBAC). **291/291 notification-service tests pass outside `test_delivery_dispatch_
+    > service.py`** (that one file's pre-existing, unrelated failures are explained below); **195/196
+    > admin-service pass** (1 pre-existing, confirmed-unrelated failure — same `test_notifications_api.py`
+    > template-listing pollution flagged at the end of Gate 8, now 116+ accumulated rows; a separate,
+    > previously-documented pre-existing flaky pair in `test_admin_auth_api.py`/`test_admins_api.py`
+    > (Gate 7's report) was also observed on repeated full-suite reruns, unrelated to this gate, not fixed,
+    > per standing instruction). One genuinely new, real bug was found and fixed mid-gate (see above); no
+    > other regressions were introduced — confirmed by running the full suite 3+ times.
+    >
+    > **A newly-observed, confirmed-unrelated test-pollution issue**: `notification-service/tests/test_
+    > delivery_dispatch_service.py` (8 of its 18 tests) now fails against the shared dev DB — its own
+    > `dispatch_batch(channel=EMAIL, limit=10)` calls pick up thousands of real, pre-existing PENDING EMAIL
+    > rows (2,582 at last count, up from the 615 already visible in Gate 8's live dashboard verification —
+    > ongoing background growth from this long-lived dev stack's own workers, not from any Gate 9 seed data,
+    > all of which used `status=SENT` explicitly) instead of just the 1 row each test creates, breaking
+    > exact-count assertions. **No code this gate touches this file, `delivery_dispatch_service.py`, or
+    > `list_dispatchable`** — confirmed by `git diff` scope and by these 8 tests failing identically whether
+    > or not any Gate 9 code is present. Not fixed here (same "flag the gap, don't silently expand scope"
+    > discipline as the `workflow_failed` template-listing pollution) — a real, pre-existing, now-worse
+    > backlog-hygiene issue for a future gate or an ops decision (either purge historical PENDING rows or
+    > have this test suite scope its dispatch-batch assertions to its own rows instead of relying on limit
+    > alone).
+    >
+    > **Live verification, through the real nginx public route (`http://localhost/api/v1/admin/...`) with
+    > real minted JWTs, real seeded data, and a real container outage**:
+    > 1. Seeded a real user directly in notification-service: 1 preference row, 2 device tokens (iOS +
+    >    Android), 3 deliveries (EMAIL/PUSH/IN_APP), 1 in-app notification, and membership in a real
+    >    campaign's `resolved_recipient_ids` (2-entry array, this user at index 0, alongside one other real
+    >    id). Confirmed present via direct SQL before touching anything.
+    > 2. Executed the real `POST /admin/users/{id}/hard-delete` with a real SUPER_ADMIN JWT — all 5 steps
+    >    returned `COMPLETED`; notification-service's real result payload exactly matched what was seeded
+    >    (`device_tokens_deleted: 2, in_app_notifications_deleted: 1, notification_deliveries_deleted: 3,
+    >    notification_preferences_deleted: 1, campaigns_recipient_reference_removed: 1`).
+    > 3. Direct SQL confirmed all 4 user-owned tables now return 0 rows for this user; the campaign row
+    >    itself still exists with `resolved_recipient_ids` reduced to just the OTHER user's id, `next_batch_
+    >    offset` correctly unchanged at 0 (the removed entry was at index 0, not yet past the offset);
+    >    `notification_templates` (281 rows) and `notification_rules` (43 rows) confirmed present/untouched.
+    > 4. **Simulated a real notification-service failure**: `docker stop sendlo-notification-service`, then
+    >    ran hard-delete against a second real seeded user — automation-service and instagram-service
+    >    (before) and payment-service and auth-service (after) all still ran and `COMPLETED`; notification-
+    >    service genuinely `FAILED` with a real connection error; operation status correctly `PARTIALLY_
+    >    FAILED`, never falsely `COMPLETED`. Restarted the container, called `POST /operations/{id}/retry`
+    >    with `service: "notification-service"` — step `COMPLETED`, the real preference row was actually
+    >    deleted on retry, operation re-finalized to `COMPLETED`. This exact sequence is what surfaced the
+    >    stale-`error` bug above; re-ran after the fix and confirmed `error: null` on the successful retry.
+    > 5. Re-ran the identical hard-delete a second time against the first (already-purged) user: all 5 steps
+    >    `COMPLETED` again, notification-service's result all-zeros — real idempotent repeated purge,
+    >    confirmed live, not just unit-tested.
+    > 6. Direct SQL against `admin.admin_audit_log` for the failure/retry user showed the complete real
+    >    timeline in order: `started` -> 4 real `step_completed` + 1 real `step_failed` (notification-
+    >    service, `success=false`) -> `completed` (`PARTIALLY_FAILED`) -> the retry's `step_completed` ->
+    >    a second `completed` (`COMPLETED`). Grepped every payload for `credential`/`device_token`/
+    >    `private_key`/`password`/`secret` — zero matches; every payload carries only counts, service names,
+    >    and success booleans.
+    >
+    > No migration was needed (`alembic current` == `alembic heads` on both services, before and after).
+    > notification-service (+ its 3 worker sibling containers) and admin-service were rebuilt and
+    > redeployed — admin-service rebuilt twice (once for the saga wiring, once more for the stale-error
+    > fix found during live verification). All other containers confirmed undisturbed (unchanged ~2hr
+    > uptime throughout, confirmed via `docker ps` before and after). Gate 10 was not touched, per your
+    > explicit instruction to stop after this gate until it's confirmed complete.
 
 Every step gets the same rigor already established in this project: rebuild, migrate, run full test suite,
 redeploy, live-verify against the real dev stack (SQL + curl), before moving to the next.

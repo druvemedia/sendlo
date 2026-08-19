@@ -14,7 +14,7 @@ query level, not just in the service layer above it).
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -90,5 +90,14 @@ class InAppNotificationRepository:
             .values(is_read=True, read_at=datetime.now(timezone.utc))
         )
         result = await self._session.execute(stmt)
+        await self._session.flush()
+        return result.rowcount or 0
+
+    async def delete_for_user(self, user_id: uuid.UUID) -> int:
+        """Gate 9 hard-delete saga step. Must run BEFORE `NotificationDelivery
+        Repository.delete_for_user` in the same purge — `delivery_id` is a
+        FK with no `ondelete`, so a still-referencing in-app row would block
+        deleting the delivery row it points to."""
+        result = await self._session.execute(delete(InAppNotification).where(InAppNotification.user_id == user_id))
         await self._session.flush()
         return result.rowcount or 0

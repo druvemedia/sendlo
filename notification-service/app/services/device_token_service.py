@@ -29,3 +29,9 @@ class DeviceTokenService:
         deleted = await self._device_tokens.delete_for_user(device_token_id=device_token_id, user_id=user_id)
         if not deleted:
             raise NotFoundException("Device token not found")
+
+    async def list_for_user(self, user_id: uuid.UUID) -> list[DeviceToken]:
+        """Gate 8 admin support view — every token (valid or not), unlike
+        the dispatch pipeline's own `list_valid_for_user` fan-out query.
+        See `DeviceTokenRepository.list_all_for_user`'s docstring."""
+        return await self._device_tokens.list_all_for_user(user_id)

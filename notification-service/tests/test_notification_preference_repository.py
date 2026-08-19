@@ -63,3 +63,32 @@ async def test_save_persists_updated_at_refresh(db_session):
     assert saved.marketing_opt_in is True
     assert saved.updated_at is not None
     assert original_updated_at is not None
+
+
+async def test_delete_for_user_removes_the_row(db_session):
+    """Gate 9 hard-delete saga step."""
+    repo = NotificationPreferenceRepository(db_session)
+    user_id = uuid.uuid4()
+    await repo.get_or_create_for_user(user_id)
+
+    deleted = await repo.delete_for_user(user_id)
+
+    assert deleted == 1
+    assert await repo.get_for_user(user_id) is None
+
+
+async def test_delete_for_user_only_affects_that_user(db_session):
+    repo = NotificationPreferenceRepository(db_session)
+    user_a, user_b = uuid.uuid4(), uuid.uuid4()
+    await repo.get_or_create_for_user(user_a)
+    await repo.get_or_create_for_user(user_b)
+
+    await repo.delete_for_user(user_a)
+
+    assert await repo.get_for_user(user_a) is None
+    assert await repo.get_for_user(user_b) is not None
+
+
+async def test_delete_for_user_is_a_safe_no_op_when_no_row_exists(db_session):
+    repo = NotificationPreferenceRepository(db_session)
+    assert await repo.delete_for_user(uuid.uuid4()) == 0

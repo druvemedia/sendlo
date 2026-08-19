@@ -24,6 +24,7 @@ async def list_deliveries(
     channel: str | None = None,
     notification_key: str | None = None,
     recipient_user_id: uuid.UUID | None = None,
+    campaign_id: uuid.UUID | None = None,
     caller: AdminServiceCaller = Depends(get_admin_service_caller),
     service: NotificationDeliveryService = Depends(get_notification_delivery_service),
 ) -> dict:
@@ -42,7 +43,7 @@ async def list_deliveries(
 
     items, total = await service.list_deliveries(
         offset=(page - 1) * page_size, limit=page_size, status=status_filter, channel=channel_filter,
-        notification_key=notification_key, recipient_user_id=recipient_user_id,
+        notification_key=notification_key, recipient_user_id=recipient_user_id, campaign_id=campaign_id,
     )
     data = [NotificationDeliveryResponse.model_validate(item).model_dump(mode="json") for item in items]
     return success_response(data=data, metadata=ResponseMetadata(page=page, page_size=page_size, total=total))

@@ -11,7 +11,7 @@ the same shape).
 
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -66,6 +66,15 @@ class DeviceTokenRepository:
         stmt = select(DeviceToken).where(DeviceToken.user_id == user_id, DeviceToken.is_valid.is_(True))
         return list(await self._session.scalars(stmt))
 
+    async def list_all_for_user(self, user_id: uuid.UUID) -> list[DeviceToken]:
+        """Gate 8 admin support view: EVERY device token for a user,
+        valid or not — unlike `list_valid_for_user` (the dispatch
+        pipeline's own fan-out query), an admin diagnosing "why isn't
+        this user getting push" needs to see invalidated tokens too, not
+        just currently-usable ones."""
+        stmt = select(DeviceToken).where(DeviceToken.user_id == user_id).order_by(DeviceToken.created_at.desc())
+        return list(await self._session.scalars(stmt))
+
     async def delete_for_user(self, *, device_token_id: uuid.UUID, user_id: uuid.UUID) -> bool:
         token = await self.get_by_id_for_user(device_token_id=device_token_id, user_id=user_id)
         if token is None:
@@ -73,6 +82,16 @@ class DeviceTokenRepository:
         await self._session.delete(token)
         await self._session.flush()
         return True
+
+    async def delete_all_for_user(self, user_id: uuid.UUID) -> int:
+        """Gate 9 hard-delete saga step — EVERY token for a user, unlike
+        `delete_for_user` above (a single, creator-selected token via the
+        creator-facing unregister endpoint). Must run AFTER `Notification
+        DeliveryRepository.delete_for_user` clears any `device_token_id`
+        FK references into this table."""
+        result = await self._session.execute(delete(DeviceToken).where(DeviceToken.user_id == user_id))
+        await self._session.flush()
+        return result.rowcount or 0
 
     async def save(self, token: DeviceToken) -> DeviceToken:
         await self._session.flush()

@@ -40,7 +40,10 @@ class ApnsProvider:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
-    def _configured(self) -> bool:
+    def is_configured(self) -> bool:
+        """Gate 8 provider-health signal — public so a health-check route
+        outside this class can call it (see `SmtpEmailProvider.is_
+        configured`'s identical shape)."""
         s = self._settings
         return bool(s.apns_key_id and s.apns_team_id and s.apns_auth_key_content and s.apns_bundle_id)
 
@@ -57,7 +60,7 @@ class ApnsProvider:
         )
 
     async def send(self, *, credential: dict, title: str, body: str, data: dict) -> ProviderResult:
-        if not self._configured():
+        if not self.is_configured():
             return ProviderResult(success=False, error="APNs credentials not configured", retryable=True)
 
         device_token = credential.get("device_token")

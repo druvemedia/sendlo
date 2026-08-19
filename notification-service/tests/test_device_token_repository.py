@@ -136,3 +136,56 @@ async def test_delete_for_user_rejects_another_users_token(db_session):
 
     assert deleted is False
     assert await repo.get_by_id(token.id) is not None  # untouched
+
+
+async def test_list_all_for_user_includes_invalidated_tokens(db_session):
+    """Gate 8 admin support view — unlike `list_valid_for_user`, this must
+    surface invalidated tokens too (an admin diagnosing "why isn't this
+    user getting push" needs to see them)."""
+    repo = DeviceTokenRepository(db_session)
+    user_id = uuid.uuid4()
+    valid_token = await repo.upsert(
+        user_id=user_id, platform=Platform.IOS, device_id="device-valid", credential={"device_token": "v"}
+    )
+    invalid_token = await repo.upsert(
+        user_id=user_id, platform=Platform.IOS, device_id="device-invalid", credential={"device_token": "i"}
+    )
+    invalid_token.is_valid = False
+    await repo.save(invalid_token)
+
+    all_tokens = await repo.list_all_for_user(user_id)
+
+    assert {t.id for t in all_tokens} == {valid_token.id, invalid_token.id}
+
+
+async def test_list_all_for_user_only_returns_own_tokens(db_session):
+    repo = DeviceTokenRepository(db_session)
+    user_a, user_b = uuid.uuid4(), uuid.uuid4()
+    await repo.upsert(user_id=user_a, platform=Platform.IOS, device_id="d1", credential={"device_token": "a"})
+    await repo.upsert(user_id=user_b, platform=Platform.IOS, device_id="d1", credential={"device_token": "b"})
+
+    all_for_a = await repo.list_all_for_user(user_a)
+
+    assert len(all_for_a) == 1
+    assert all_for_a[0].user_id == user_a
+
+
+async def test_delete_all_for_user_removes_every_token_and_only_that_users(db_session):
+    """Gate 9 hard-delete saga step — unlike `delete_for_user` (a single,
+    creator-selected token), this removes EVERY token for the user."""
+    repo = DeviceTokenRepository(db_session)
+    user_a, user_b = uuid.uuid4(), uuid.uuid4()
+    await repo.upsert(user_id=user_a, platform=Platform.IOS, device_id="d1", credential={"device_token": "a1"})
+    await repo.upsert(user_id=user_a, platform=Platform.ANDROID, device_id="d2", credential={"registration_token": "a2"})
+    await repo.upsert(user_id=user_b, platform=Platform.IOS, device_id="d1", credential={"device_token": "b"})
+
+    deleted = await repo.delete_all_for_user(user_a)
+
+    assert deleted == 2
+    assert await repo.list_all_for_user(user_a) == []
+    assert len(await repo.list_all_for_user(user_b)) == 1
+
+
+async def test_delete_all_for_user_is_a_safe_no_op_when_nothing_to_delete(db_session):
+    repo = DeviceTokenRepository(db_session)
+    assert await repo.delete_all_for_user(uuid.uuid4()) == 0

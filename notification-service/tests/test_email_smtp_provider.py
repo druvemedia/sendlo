@@ -18,6 +18,15 @@ def _make_provider() -> SmtpEmailProvider:
     return SmtpEmailProvider(settings)
 
 
+def test_is_configured_reflects_settings():
+    """Explicit empty `SMTP_HOST`/`SMTP_FROM_EMAIL` (not a bare `Settings()`
+    — this service's real `.env` already sets both for dev SMTP use, so a
+    bare `Settings()` would read those and is_configured() would be True)."""
+    unconfigured = Settings(SMTP_HOST="", SMTP_FROM_EMAIL="")
+    assert SmtpEmailProvider(unconfigured).is_configured() is False
+    assert _make_provider().is_configured() is True
+
+
 @pytest.mark.asyncio
 async def test_send_success_returns_provider_result(monkeypatch):
     provider = _make_provider()

@@ -51,7 +51,10 @@ class AndroidPushProvider:
         self._cached_access_token: str | None = None
         self._cached_token_expiry: float = 0.0
 
-    def _configured(self) -> bool:
+    def is_configured(self) -> bool:
+        """Gate 8 provider-health signal — public so a health-check route
+        outside this class can call it (see `SmtpEmailProvider.is_
+        configured`'s identical shape)."""
         return bool(self._settings.fcm_project_id and self._settings.fcm_service_account_json)
 
     def _service_account(self) -> dict:
@@ -86,7 +89,7 @@ class AndroidPushProvider:
         return self._cached_access_token
 
     async def send(self, *, credential: dict, title: str, body: str, data: dict) -> ProviderResult:
-        if not self._configured():
+        if not self.is_configured():
             return ProviderResult(success=False, error="FCM credentials not configured", retryable=True)
 
         registration_token = credential.get("registration_token")

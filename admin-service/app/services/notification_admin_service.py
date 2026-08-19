@@ -14,6 +14,14 @@ from app.repositories.audit_log_repository import AuditLogRepository
 from app.services.audience_resolver_service import AudienceResolverService
 from sendlo_shared.exceptions import AppException, ConflictException
 
+# Every `target_type` an `_audited_call` in this file ever records (Gates
+# 2/7) — the fixed set the new notification-scoped audit-logs view filters
+# to, distinct from the generic `/admin/audit-logs` route which shows
+# every admin action across every domain.
+NOTIFICATION_AUDIT_TARGET_TYPES = [
+    "notification_template", "notification_rule", "notification_delivery", "notification_campaign",
+]
+
 
 class NotificationAdminService:
     def __init__(
@@ -63,8 +71,10 @@ class NotificationAdminService:
             version_id=version_id, variables=variables,
         )
 
-    async def list_rules(self, *, admin_id: uuid.UUID, page: int, page_size: int) -> dict:
-        return await self._client.list_rules(admin_user_id=str(admin_id), action_id=str(uuid.uuid4()), page=page, page_size=page_size)
+    async def list_rules(self, *, admin_id: uuid.UUID, page: int, page_size: int, **kwargs) -> dict:
+        return await self._client.list_rules(
+            admin_user_id=str(admin_id), action_id=str(uuid.uuid4()), page=page, page_size=page_size, **kwargs
+        )
 
     async def get_rule(self, *, admin_id: uuid.UUID, rule_id: str) -> dict:
         return await self._client.get_rule(admin_user_id=str(admin_id), action_id=str(uuid.uuid4()), rule_id=rule_id)
@@ -74,6 +84,49 @@ class NotificationAdminService:
 
     async def get_delivery(self, *, admin_id: uuid.UUID, delivery_id: str) -> dict:
         return await self._client.get_delivery(admin_user_id=str(admin_id), action_id=str(uuid.uuid4()), delivery_id=delivery_id)
+
+    # ------------------------------------------------------------------
+    # Dashboard / analytics / health (Gate 8) — thin proxies to
+    # notification-service's own aggregation, same "owning service
+    # aggregates, admin-service only adds RBAC" convention as
+    # `DashboardService`'s existing proxies in this module's sibling files.
+    # ------------------------------------------------------------------
+    async def get_dashboard_overview(self, *, admin_id: uuid.UUID) -> dict:
+        return await self._client.get_dashboard_overview(admin_user_id=str(admin_id), action_id=str(uuid.uuid4()))
+
+    async def get_channel_stats(self, *, admin_id: uuid.UUID, **kwargs) -> dict:
+        return await self._client.get_channel_stats(admin_user_id=str(admin_id), action_id=str(uuid.uuid4()), **kwargs)
+
+    async def get_health(self, *, admin_id: uuid.UUID) -> dict:
+        return await self._client.get_health(admin_user_id=str(admin_id), action_id=str(uuid.uuid4()))
+
+    # ------------------------------------------------------------------
+    # User notification-preference / device-token visibility (Gate 8)
+    # ------------------------------------------------------------------
+    async def get_user_preferences(self, *, admin_id: uuid.UUID, user_id: str) -> dict:
+        return await self._client.get_user_preferences(
+            admin_user_id=str(admin_id), action_id=str(uuid.uuid4()), user_id=user_id
+        )
+
+    async def list_user_device_tokens(self, *, admin_id: uuid.UUID, user_id: str) -> dict:
+        return await self._client.list_user_device_tokens(
+            admin_user_id=str(admin_id), action_id=str(uuid.uuid4()), user_id=user_id
+        )
+
+    # ------------------------------------------------------------------
+    # Notification-scoped audit logs (Gate 8) — admin-service's OWN audit
+    # trail (`admin.admin_audit_log`), pre-filtered to the four
+    # notification target_types, never notification-service's data. No
+    # client call — same DB this service already has `self._audit_log_repo`
+    # for.
+    # ------------------------------------------------------------------
+    async def list_notification_audit_logs(
+        self, *, offset: int, limit: int, action: str | None = None, target_id: str | None = None
+    ) -> tuple[list, int]:
+        return await self._audit_log_repo.list_page(
+            offset=offset, limit=limit, action=action, target_types=NOTIFICATION_AUDIT_TARGET_TYPES,
+            target_id=target_id,
+        )
 
     # ------------------------------------------------------------------
     # Writes — audited.

@@ -158,3 +158,28 @@ async def test_mark_all_read_is_a_safe_no_op_when_nothing_unread(db_session):
     repo = InAppNotificationRepository(db_session)
     user_id = uuid.uuid4()
     assert await repo.mark_all_read_for_user(user_id) == 0
+
+
+async def test_delete_for_user_removes_rows_and_only_that_users(db_session):
+    """Gate 9 hard-delete saga step."""
+    repo = InAppNotificationRepository(db_session)
+    user_a, user_b = uuid.uuid4(), uuid.uuid4()
+    await repo.create_if_not_duplicate(_notif(user_id=user_a, delivery_id=(await _make_delivery(db_session)).id))
+    await repo.create_if_not_duplicate(_notif(user_id=user_a, delivery_id=(await _make_delivery(db_session)).id))
+    b_notif = await repo.create_if_not_duplicate(
+        _notif(user_id=user_b, delivery_id=(await _make_delivery(db_session)).id)
+    )
+
+    deleted = await repo.delete_for_user(user_a)
+
+    assert deleted == 2
+    items, total = await repo.list_page_for_user(user_id=user_a, offset=0, limit=100)
+    assert total == 0
+    assert items == []
+    still_there, _ = await repo.list_page_for_user(user_id=user_b, offset=0, limit=100)
+    assert b_notif.id in {n.id for n in still_there}
+
+
+async def test_delete_for_user_is_a_safe_no_op_when_nothing_to_delete(db_session):
+    repo = InAppNotificationRepository(db_session)
+    assert await repo.delete_for_user(uuid.uuid4()) == 0

@@ -16,7 +16,9 @@ from app.core.config import get_settings
 from app.db.session import database
 from app.main import app
 from app.models.enums import Channel, DeliveryStatus
+from app.models.notification_campaign import NotificationCampaign
 from app.models.notification_delivery import NotificationDelivery
+from app.repositories.notification_campaign_repository import NotificationCampaignRepository
 from app.repositories.notification_delivery_repository import NotificationDeliveryRepository
 
 settings = get_settings()
@@ -76,6 +78,66 @@ async def test_get_and_retry_a_failed_delivery():
         assert retry_resp.json()["data"]["attempts"] == 0
 
     await _delete_delivery(delivery_id)
+
+
+async def _delete_campaign(campaign_id) -> None:
+    async with database.session_scope() as session:
+        await session.execute(delete(NotificationCampaign).where(NotificationCampaign.id == campaign_id))
+    await database.dispose()
+
+
+@pytest.mark.asyncio
+async def test_list_deliveries_filters_by_campaign_id():
+    """Gate 8 — "campaign recipient information" is this same delivery-
+    history list scoped to one campaign, no separate endpoint. `campaign_id`
+    is a real FK, so both campaigns must actually exist."""
+    async with database.session_scope() as session:
+        campaign_repo = NotificationCampaignRepository(session)
+        campaign = await campaign_repo.create(
+            NotificationCampaign(
+                name="Gate 8 delivery-filter test", created_by=uuid.uuid4(), channels=["EMAIL"],
+                segment_filter={}, idempotency_key=f"gate8-idem-{uuid.uuid4()}",
+            )
+        )
+        other_campaign = await campaign_repo.create(
+            NotificationCampaign(
+                name="Gate 8 delivery-filter test (other)", created_by=uuid.uuid4(), channels=["EMAIL"],
+                segment_filter={}, idempotency_key=f"gate8-idem-{uuid.uuid4()}",
+            )
+        )
+        campaign_id, other_campaign_id = campaign.id, other_campaign.id
+
+        repo = NotificationDeliveryRepository(session)
+        in_campaign = await repo.create_if_not_duplicate(
+            NotificationDelivery(
+                notification_key="api-test-campaign-scoped", channel=Channel.EMAIL, recipient_user_id=uuid.uuid4(),
+                campaign_id=campaign_id, status=DeliveryStatus.SENT,
+            )
+        )
+        other = await repo.create_if_not_duplicate(
+            NotificationDelivery(
+                notification_key="api-test-campaign-scoped", channel=Channel.EMAIL, recipient_user_id=uuid.uuid4(),
+                campaign_id=other_campaign_id, status=DeliveryStatus.SENT,
+            )
+        )
+        in_campaign_id, other_id = str(in_campaign.id), str(other.id)
+    await database.dispose()
+
+    with TestClient(app) as c:
+        response = c.get(
+            "/api/v1/internal/deliveries", headers=_admin_headers(),
+            params={"campaign_id": str(campaign_id), "page_size": 100},
+        )
+
+    assert response.status_code == 200
+    ids = {item["id"] for item in response.json()["data"]}
+    assert in_campaign_id in ids
+    assert other_id not in ids
+
+    await _delete_delivery(in_campaign_id)
+    await _delete_delivery(other_id)
+    await _delete_campaign(campaign_id)
+    await _delete_campaign(other_campaign_id)
 
 
 @pytest.mark.asyncio

@@ -14,12 +14,15 @@ individually via `retry_step` without re-running steps that already
 succeeded (every purge endpoint is itself idempotent — a repeat call for a
 user with nothing left to delete is a safe no-op).
 
-Service order is deliberate: automation-service and instagram-service
-(pure content, no financial data) first, payment-service (which decides
-per-subscription whether to retain or delete based on payment history)
-next, and auth-service (the identity record itself) LAST — a failure in
-any earlier step still leaves the user's identity resolvable and the
-operation retryable; the auth-service step is the actual point of no
+Service order is deliberate: automation-service, instagram-service, and
+notification-service (pure content, no financial data — Gate 9 added
+notification-service to this same tier: preferences/device-tokens/in-app
+notifications/deliveries are all creator-owned, non-financial data, exactly
+like Instagram accounts or automations) first, payment-service (which
+decides per-subscription whether to retain or delete based on payment
+history) next, and auth-service (the identity record itself) LAST — a
+failure in any earlier step still leaves the user's identity resolvable and
+the operation retryable; the auth-service step is the actual point of no
 return.
 
 `action_id` is generated once per operation and threaded through every
@@ -34,6 +37,7 @@ from typing import Awaitable, Callable
 from app.clients.auth_service_client import AuthServiceClient
 from app.clients.automation_service_client import AutomationServiceClient
 from app.clients.instagram_service_client import InstagramServiceClient
+from app.clients.notification_service_client import NotificationServiceClient
 from app.clients.payment_service_client import PaymentServiceClient
 from app.models.deletion_operation import (
     OPERATION_COMPLETED,
@@ -52,7 +56,7 @@ from sendlo_shared.utils import utcnow
 
 _OPERATION_TYPE = "USER_HARD_DELETE"
 # Order matters — see module docstring.
-_SERVICE_ORDER = ["automation-service", "instagram-service", "payment-service", "auth-service"]
+_SERVICE_ORDER = ["automation-service", "instagram-service", "notification-service", "payment-service", "auth-service"]
 
 
 class UserDeletionService:
@@ -65,6 +69,7 @@ class UserDeletionService:
         payment_client: PaymentServiceClient,
         automation_client: AutomationServiceClient,
         instagram_client: InstagramServiceClient,
+        notification_client: NotificationServiceClient,
     ) -> None:
         self._operations = operation_repo
         self._audit_log = audit_log_repo
@@ -73,6 +78,7 @@ class UserDeletionService:
             "payment-service": payment_client.purge_user,
             "automation-service": automation_client.purge_user,
             "instagram-service": instagram_client.purge_user,
+            "notification-service": notification_client.purge_user,
         }
 
     async def start(self, *, user_id: uuid.UUID, admin_id: uuid.UUID, reason: str) -> DeletionOperation:
@@ -118,6 +124,12 @@ class UserDeletionService:
             step.status = STEP_COMPLETED
             step.completed_at = utcnow()
             step.result = result.get("data")
+            # Gate 9 live-verification finding: a retry that now succeeds
+            # must clear the PREVIOUS attempt's `error` — otherwise a
+            # COMPLETED step still shows a stale failure message, which
+            # falsely represents partial-failure/retry state to whoever
+            # reads the operation afterward.
+            step.error = None
             await self._operations.save(step)
             await self._audit_log.record(
                 admin_user_id=admin_id,

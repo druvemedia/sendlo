@@ -20,10 +20,21 @@ router = APIRouter()
 async def list_rules(
     page: int = 1,
     page_size: int = 25,
+    trigger_type: str | None = None,
+    enabled: bool | None = None,
     caller: AdminServiceCaller = Depends(get_admin_service_caller),
     service: NotificationRuleService = Depends(get_notification_rule_service),
 ) -> dict:
-    items, total = await service.list_rules(offset=(page - 1) * page_size, limit=page_size)
+    trigger_type_filter = None
+    if trigger_type:
+        try:
+            trigger_type_filter = TriggerType(trigger_type)
+        except ValueError as exc:
+            raise ValidationException(f"Invalid trigger_type {trigger_type!r}") from exc
+
+    items, total = await service.list_rules(
+        offset=(page - 1) * page_size, limit=page_size, trigger_type=trigger_type_filter, enabled=enabled
+    )
     data = [NotificationRuleResponse.model_validate(item).model_dump(mode="json") for item in items]
     return success_response(data=data, metadata=ResponseMetadata(page=page, page_size=page_size, total=total))
 

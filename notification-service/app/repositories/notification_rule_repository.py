@@ -33,11 +33,38 @@ class NotificationRuleRepository:
         # same way.
         await self._session.refresh(rule)
 
-    async def list_page(self, *, offset: int, limit: int) -> tuple[list[NotificationRule], int]:
-        total = int(await self._session.scalar(select(func.count()).select_from(NotificationRule)) or 0)
-        stmt = select(NotificationRule).order_by(NotificationRule.created_at.desc()).offset(offset).limit(limit)
+    async def list_page(
+        self, *, offset: int, limit: int, trigger_type: TriggerType | None = None, enabled: bool | None = None
+    ) -> tuple[list[NotificationRule], int]:
+        """`trigger_type`/`enabled` (Gate 8) are additive — `trigger_type=
+        SCHEDULED_CHECK` is what the admin "Scheduled notifications" view
+        filters on; every existing caller passes neither and sees
+        unchanged behavior."""
+        filters = []
+        if trigger_type is not None:
+            filters.append(NotificationRule.trigger_type == trigger_type)
+        if enabled is not None:
+            filters.append(NotificationRule.enabled.is_(enabled))
+        total = int(
+            await self._session.scalar(select(func.count()).select_from(NotificationRule).where(*filters)) or 0
+        )
+        stmt = (
+            select(NotificationRule).where(*filters).order_by(NotificationRule.created_at.desc())
+            .offset(offset).limit(limit)
+        )
         items = list(await self._session.scalars(stmt))
         return items, total
+
+    async def count_by_trigger_type(self) -> dict[str, int]:
+        """Gate 8 dashboard: how many rules of each trigger type exist,
+        live point-in-time — mirrors `SubscriptionRepository.count_by_
+        status`'s "every enum value present, even at zero" convention."""
+        stmt = select(NotificationRule.trigger_type, func.count()).group_by(NotificationRule.trigger_type)
+        rows = await self._session.execute(stmt)
+        counts = {trigger.value: 0 for trigger in TriggerType}
+        for trigger, count in rows.all():
+            counts[trigger.value] = int(count)
+        return counts
 
     async def list_enabled_for_trigger(
         self, *, trigger_type: TriggerType, trigger_source: str

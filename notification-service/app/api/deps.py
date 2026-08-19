@@ -41,6 +41,8 @@ from app.repositories.notification_preference_repository import NotificationPref
 from app.repositories.notification_rule_repository import NotificationRuleRepository
 from app.repositories.notification_template_repository import NotificationTemplateRepository
 from app.repositories.notification_template_version_repository import NotificationTemplateVersionRepository
+from app.services.admin_purge_service import AdminPurgeService
+from app.services.dashboard_service import DashboardService
 from app.services.delivery_dispatch_service import DeliveryDispatchService
 from app.services.device_token_service import DeviceTokenService
 from app.services.in_app_notification_service import InAppNotificationService
@@ -155,6 +157,35 @@ def get_notification_campaign_service(db: AsyncSession = Depends(get_db)) -> Not
         template_service=get_notification_template_service(db),
         template_repo=NotificationTemplateRepository(db),
         template_version_repo=NotificationTemplateVersionRepository(db),
+    )
+
+
+def get_dashboard_service(db: AsyncSession = Depends(get_db)) -> DashboardService:
+    """Gate 8 — composes the read-only aggregation queries backing
+    `/internal/dashboard/*`. Reuses the same `email_provider`/`push_
+    providers` singletons every other request-scoped service is built
+    from, not a second set of provider instances."""
+    return DashboardService(
+        settings=settings,
+        rule_repo=NotificationRuleRepository(db),
+        template_repo=NotificationTemplateRepository(db),
+        campaign_repo=NotificationCampaignRepository(db),
+        delivery_repo=NotificationDeliveryRepository(db),
+        email_provider=email_provider,
+        push_providers=push_providers,
+    )
+
+
+def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeService:
+    """Gate 9 — one step of admin-service's cross-service user hard-delete
+    saga. See `app/services/admin_purge_service.py`'s module docstring for
+    the full ordering/retention rationale."""
+    return AdminPurgeService(
+        preference_repo=NotificationPreferenceRepository(db),
+        device_token_repo=DeviceTokenRepository(db),
+        in_app_repo=InAppNotificationRepository(db),
+        delivery_repo=NotificationDeliveryRepository(db),
+        campaign_repo=NotificationCampaignRepository(db),
     )
 
 

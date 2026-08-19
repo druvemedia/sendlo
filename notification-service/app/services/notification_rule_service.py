@@ -37,8 +37,10 @@ class NotificationRuleService:
             raise NotFoundException("Rule not found")
         return rule
 
-    async def list_rules(self, *, offset: int, limit: int) -> tuple[list[NotificationRule], int]:
-        return await self._rules.list_page(offset=offset, limit=limit)
+    async def list_rules(
+        self, *, offset: int, limit: int, trigger_type: TriggerType | None = None, enabled: bool | None = None
+    ) -> tuple[list[NotificationRule], int]:
+        return await self._rules.list_page(offset=offset, limit=limit, trigger_type=trigger_type, enabled=enabled)
 
     async def update_rule(
         self,

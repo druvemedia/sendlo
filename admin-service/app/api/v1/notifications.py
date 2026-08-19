@@ -10,6 +10,7 @@ to blast the user base" split already applied to templates/rules.
 """
 
 import uuid
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, Query
 
@@ -143,10 +144,16 @@ async def test_send_template(
 async def list_rules(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
+    trigger_type: str | None = Query(default=None),
+    enabled: bool | None = Query(default=None),
     admin_id=Depends(require_permission("notifications.read")),
     service: NotificationAdminService = Depends(get_notification_admin_service),
 ) -> dict:
-    result = await service.list_rules(admin_id=admin_id, page=page, page_size=page_size)
+    """`trigger_type=scheduled_check` is the "Scheduled notifications" admin
+    view — the same rules list, filtered."""
+    result = await service.list_rules(
+        admin_id=admin_id, page=page, page_size=page_size, trigger_type=trigger_type, enabled=enabled
+    )
     return _passthrough(result)
 
 
@@ -192,12 +199,17 @@ async def list_deliveries(
     channel: str | None = Query(default=None),
     notification_key: str | None = Query(default=None),
     recipient_user_id: uuid.UUID | None = Query(default=None),
+    campaign_id: uuid.UUID | None = Query(default=None),
     admin_id=Depends(require_permission("notifications.read")),
     service: NotificationAdminService = Depends(get_notification_admin_service),
 ) -> dict:
+    """`campaign_id` scopes this same delivery-history view to one
+    campaign's recipients — the "campaign recipient information"
+    requirement, no separate endpoint needed."""
     result = await service.list_deliveries(
         admin_id=admin_id, page=page, page_size=page_size, status=status, channel=channel,
         notification_key=notification_key, recipient_user_id=str(recipient_user_id) if recipient_user_id else None,
+        campaign_id=str(campaign_id) if campaign_id else None,
     )
     return _passthrough(result)
 
@@ -298,3 +310,107 @@ async def cancel_campaign(
 ) -> dict:
     result = await service.cancel_campaign(admin_id=admin_id, campaign_id=campaign_id)
     return _passthrough(result, message="Campaign cancelled")
+
+
+# ----------------------------------------------------------------------
+# Dashboard / analytics / channel stats / health (Gate 8) — thin proxies,
+# `notifications.read`-gated, matching the "owning service aggregates,
+# admin-service only adds RBAC" convention `admin-service/app/api/v1/
+# dashboard.py`'s messaging/revenue/growth routes already established.
+# ----------------------------------------------------------------------
+@router.get("/dashboard/overview")
+async def get_dashboard_overview(
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.get_dashboard_overview(admin_id=admin_id)
+    return _passthrough(result)
+
+
+@router.get("/dashboard/channels")
+async def get_channel_stats(
+    date_from: datetime | None = Query(default=None),
+    date_to: datetime | None = Query(default=None),
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.get_channel_stats(
+        admin_id=admin_id, date_from=date_from.isoformat() if date_from else None,
+        date_to=date_to.isoformat() if date_to else None,
+    )
+    return _passthrough(result)
+
+
+@router.get("/dashboard/health")
+async def get_health(
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    """Provider-configured booleans + dispatch-backlog/overdue-campaign
+    counts — a data-driven proxy for provider/worker health, never raw
+    credentials (see `notification-service`'s `NotificationHealthResponse`
+    docstring for why there's no real cross-service heartbeat to report on
+    directly)."""
+    result = await service.get_health(admin_id=admin_id)
+    return _passthrough(result)
+
+
+# ----------------------------------------------------------------------
+# User notification-preference / device-token visibility (Gate 8) —
+# device-token STATUS only, never the underlying push `credential`
+# (excluded at the notification-service schema level; see `DeviceToken
+# Response`'s own docstring).
+# ----------------------------------------------------------------------
+@router.get("/users/{user_id}/preferences")
+async def get_user_preferences(
+    user_id: uuid.UUID,
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.get_user_preferences(admin_id=admin_id, user_id=str(user_id))
+    return _passthrough(result)
+
+
+@router.get("/users/{user_id}/device-tokens")
+async def list_user_device_tokens(
+    user_id: uuid.UUID,
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    result = await service.list_user_device_tokens(admin_id=admin_id, user_id=str(user_id))
+    return _passthrough(result)
+
+
+# ----------------------------------------------------------------------
+# Notification-scoped audit logs (Gate 8) — admin-service's own audit
+# trail, pre-filtered to notification-domain target_types. Distinct from
+# the generic `audit_logs.read`-gated `/admin/audit-logs` route: this one
+# is `notifications.read`-gated, so an ADMIN who can see notification data
+# but not the platform-wide audit trail still sees notification-specific
+# history.
+# ----------------------------------------------------------------------
+@router.get("/audit-logs")
+async def list_notification_audit_logs(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    action: str | None = Query(default=None),
+    target_id: str | None = Query(default=None),
+    admin_id=Depends(require_permission("notifications.read")),
+    service: NotificationAdminService = Depends(get_notification_admin_service),
+) -> dict:
+    items, total = await service.list_notification_audit_logs(
+        offset=(page - 1) * page_size, limit=page_size, action=action, target_id=target_id
+    )
+    data = [
+        {
+            "id": str(item.id),
+            "admin_user_id": str(item.admin_user_id) if item.admin_user_id else None,
+            "action": item.action,
+            "target_type": item.target_type,
+            "target_id": item.target_id,
+            "payload": item.payload,
+            "created_at": item.created_at.isoformat(),
+        }
+        for item in items
+    ]
+    return success_response(data=data, metadata=ResponseMetadata(page=page, page_size=page_size, total=total))

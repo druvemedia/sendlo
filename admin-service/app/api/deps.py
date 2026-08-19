@@ -232,6 +232,7 @@ def get_user_deletion_service(
     payment_client: PaymentServiceClient = Depends(get_payment_service_client),
     automation_client: AutomationServiceClient = Depends(get_automation_service_client),
     instagram_client: InstagramServiceClient = Depends(get_instagram_service_client),
+    notification_client: NotificationServiceClient = Depends(get_notification_service_client),
 ) -> UserDeletionService:
     return UserDeletionService(
         operation_repo=DeletionOperationRepository(db),
@@ -240,6 +241,7 @@ def get_user_deletion_service(
         payment_client=payment_client,
         automation_client=automation_client,
         instagram_client=instagram_client,
+        notification_client=notification_client,
     )
 
 

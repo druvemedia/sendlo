@@ -37,6 +37,13 @@ class SmtpEmailProvider:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
+    def is_configured(self) -> bool:
+        """Gate 8 provider-health signal — same shape as `ApnsProvider`/
+        `AndroidPushProvider`/`WebPushProvider`'s own `is_configured()`
+        (public on all four, since a health-check route needs to call it
+        from outside the provider class)."""
+        return bool(self._settings.smtp_host and self._settings.smtp_from_email)
+
     async def send(self, *, to: str, subject: str, html_body: str, text_body: str) -> ProviderResult:
         message = EmailMessage()
         message["From"] = self._settings.smtp_from_email

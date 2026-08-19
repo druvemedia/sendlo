@@ -91,10 +91,17 @@ class NotificationServiceClient:
     # ------------------------------------------------------------------
     # Rules
     # ------------------------------------------------------------------
-    async def list_rules(self, *, admin_user_id: str, action_id: str, page: int, page_size: int) -> dict[str, Any]:
+    async def list_rules(
+        self, *, admin_user_id: str, action_id: str, page: int, page_size: int,
+        trigger_type: str | None = None, enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"page": page, "page_size": page_size}
+        if trigger_type:
+            params["trigger_type"] = trigger_type
+        if enabled is not None:
+            params["enabled"] = enabled
         return await self._client.request(
-            "GET", "/api/v1/internal/rules", admin_user_id=admin_user_id, action_id=action_id,
-            params={"page": page, "page_size": page_size},
+            "GET", "/api/v1/internal/rules", admin_user_id=admin_user_id, action_id=action_id, params=params
         )
 
     async def get_rule(self, *, admin_user_id: str, action_id: str, rule_id: str) -> dict[str, Any]:
@@ -120,7 +127,7 @@ class NotificationServiceClient:
     async def list_deliveries(
         self, *, admin_user_id: str, action_id: str, page: int, page_size: int,
         status: str | None = None, channel: str | None = None, notification_key: str | None = None,
-        recipient_user_id: str | None = None,
+        recipient_user_id: str | None = None, campaign_id: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"page": page, "page_size": page_size}
         if status:
@@ -131,6 +138,8 @@ class NotificationServiceClient:
             params["notification_key"] = notification_key
         if recipient_user_id:
             params["recipient_user_id"] = recipient_user_id
+        if campaign_id:
+            params["campaign_id"] = campaign_id
         return await self._client.request(
             "GET", "/api/v1/internal/deliveries", admin_user_id=admin_user_id, action_id=action_id, params=params
         )
@@ -181,5 +190,56 @@ class NotificationServiceClient:
     async def cancel_campaign(self, *, admin_user_id: str, action_id: str, campaign_id: str) -> dict[str, Any]:
         return await self._client.request(
             "POST", f"/api/v1/internal/campaigns/{campaign_id}/cancel",
+            admin_user_id=admin_user_id, action_id=action_id,
+        )
+
+    # ------------------------------------------------------------------
+    # Dashboard / analytics / health (Gate 8)
+    # ------------------------------------------------------------------
+    async def get_dashboard_overview(self, *, admin_user_id: str, action_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", "/api/v1/internal/dashboard/overview", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    async def get_channel_stats(
+        self, *, admin_user_id: str, action_id: str, date_from: str | None = None, date_to: str | None = None
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if date_from:
+            params["date_from"] = date_from
+        if date_to:
+            params["date_to"] = date_to
+        return await self._client.request(
+            "GET", "/api/v1/internal/dashboard/channels", admin_user_id=admin_user_id, action_id=action_id,
+            params=params,
+        )
+
+    async def get_health(self, *, admin_user_id: str, action_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", "/api/v1/internal/dashboard/health", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    # ------------------------------------------------------------------
+    # User notification-preference / device-token visibility (Gate 8)
+    # ------------------------------------------------------------------
+    async def get_user_preferences(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", f"/api/v1/internal/users/{user_id}/preferences", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    async def list_user_device_tokens(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", f"/api/v1/internal/users/{user_id}/device-tokens",
+            admin_user_id=admin_user_id, action_id=action_id,
+        )
+
+    # ------------------------------------------------------------------
+    # User hard-delete saga (Gate 9) — one step of admin-service's
+    # cross-service purge, same shape as `AutomationServiceClient.purge_
+    # user`/`InstagramServiceClient.purge_user`.
+    # ------------------------------------------------------------------
+    async def purge_user(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "DELETE", f"/api/v1/internal/users/{user_id}/purge",
             admin_user_id=admin_user_id, action_id=action_id,
         )

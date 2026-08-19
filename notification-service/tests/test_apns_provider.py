@@ -40,6 +40,13 @@ class _FakeResponse:
         return self._body
 
 
+def test_is_configured_reflects_settings():
+    """Gate 8 provider-health signal — public so `DashboardService` can
+    call it from outside this class."""
+    assert ApnsProvider(Settings()).is_configured() is False
+    assert ApnsProvider(_configured_settings()).is_configured() is True
+
+
 @pytest.mark.asyncio
 async def test_not_configured_returns_retryable_failure_without_network_call(monkeypatch):
     provider = ApnsProvider(Settings())  # every APNS_* field empty

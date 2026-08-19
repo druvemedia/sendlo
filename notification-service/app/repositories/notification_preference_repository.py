@@ -15,7 +15,7 @@ insert the first row.
 
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,3 +52,12 @@ class NotificationPreferenceRepository:
         await self._session.flush()
         await self._session.refresh(preference)
         return preference
+
+    async def delete_for_user(self, user_id: uuid.UUID) -> int:
+        """Gate 9 hard-delete saga step — same bulk-delete-by-user idiom as
+        `InstagramAccountRepository.delete_for_user`. Idempotent: a user
+        with no preference row (never visited any preference screen, or
+        already purged) is a safe 0-row no-op."""
+        result = await self._session.execute(delete(NotificationPreference).where(NotificationPreference.user_id == user_id))
+        await self._session.flush()
+        return result.rowcount or 0

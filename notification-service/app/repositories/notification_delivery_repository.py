@@ -9,7 +9,7 @@ exact nested-savepoint-plus-IntegrityError-catch idiom
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -128,3 +128,85 @@ class NotificationDeliveryRepository:
             .distinct()
         )
         return set(await self._session.scalars(stmt))
+
+    async def count_by_status(self) -> dict[str, int]:
+        """Gate 8 dashboard: platform-wide delivery status breakdown, live
+        point-in-time, ALL channels/triggers combined — the un-scoped
+        counterpart to `count_by_status_for_campaign`. Same "every enum
+        value present, even at zero" convention."""
+        stmt = select(NotificationDelivery.status, func.count()).group_by(NotificationDelivery.status)
+        rows = await self._session.execute(stmt)
+        counts = {status.value: 0 for status in DeliveryStatus}
+        for status, count in rows.all():
+            counts[status.value] = int(count)
+        return counts
+
+    async def count_by_channel_and_status(
+        self, *, date_from: datetime | None = None, date_to: datetime | None = None
+    ) -> list[tuple[str, str, int]]:
+        """Gate 8 channel-statistics view: `(channel, status, count)` rows
+        for every combination that actually occurred, one grouped query —
+        never per-channel or per-recipient. `date_from`/`date_to` (both
+        optional; UTC-aware, matching this codebase's platform-wide UTC
+        convention) scope to `created_at`; omitting both returns the
+        all-time breakdown, same "no range means everything" shape
+        `sum_by_day_in_range`-style methods elsewhere use for their own
+        optional bounds."""
+        filters = []
+        if date_from is not None:
+            filters.append(NotificationDelivery.created_at >= date_from)
+        if date_to is not None:
+            filters.append(NotificationDelivery.created_at <= date_to)
+        stmt = (
+            select(NotificationDelivery.channel, NotificationDelivery.status, func.count())
+            .where(*filters)
+            .group_by(NotificationDelivery.channel, NotificationDelivery.status)
+        )
+        rows = await self._session.execute(stmt)
+        return [(channel.value, status.value, int(count)) for channel, status, count in rows.all()]
+
+    async def get_backlog_stats(self) -> dict:
+        """Gate 8 worker-health signal: how many deliveries are waiting
+        (`PENDING`) or permanently stuck (`FAILED`), and how old the
+        OLDEST pending row is — a genuine, already-queryable proxy for
+        "is the dispatch worker keeping up," since there is no cross-
+        network worker-heartbeat mechanism in this codebase (see
+        `NotificationCampaignRepository.count_overdue_scheduled`'s
+        identical reasoning for the campaign loop). Two cheap aggregate
+        queries, never a per-row scan."""
+        pending_count = int(
+            await self._session.scalar(
+                select(func.count()).select_from(NotificationDelivery)
+                .where(NotificationDelivery.status == DeliveryStatus.PENDING)
+            ) or 0
+        )
+        failed_count = int(
+            await self._session.scalar(
+                select(func.count()).select_from(NotificationDelivery)
+                .where(NotificationDelivery.status == DeliveryStatus.FAILED)
+            ) or 0
+        )
+        oldest_pending_created_at = await self._session.scalar(
+            select(func.min(NotificationDelivery.created_at))
+            .where(NotificationDelivery.status == DeliveryStatus.PENDING)
+        )
+        return {
+            "pending_count": pending_count, "failed_count": failed_count,
+            "oldest_pending_created_at": oldest_pending_created_at,
+        }
+
+    async def delete_for_user(self, user_id: uuid.UUID) -> int:
+        """Gate 9 hard-delete saga step. Must run AFTER `InAppNotification
+        Repository.delete_for_user` (removes the FK references into this
+        table first) and BEFORE `DeviceTokenRepository.delete_all_for_user`
+        (this table's `device_token_id` FK has no `ondelete`, so a still-
+        referencing delivery row would block deleting the device token it
+        points to). Scoped to `recipient_user_id` only — `recipient_admin_
+        user_id` rows are test-sends to an ADMIN's own account (a different
+        id space entirely, see that column's docstring), never touched by a
+        creator-user purge."""
+        result = await self._session.execute(
+            delete(NotificationDelivery).where(NotificationDelivery.recipient_user_id == user_id)
+        )
+        await self._session.flush()
+        return result.rowcount or 0

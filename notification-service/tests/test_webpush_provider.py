@@ -24,6 +24,13 @@ class _FakeResponse:
         self.status_code = status_code
 
 
+def test_is_configured_reflects_settings():
+    """Gate 8 provider-health signal — public so `DashboardService` can
+    call it from outside this class."""
+    assert WebPushProvider(Settings()).is_configured() is False
+    assert WebPushProvider(_configured_settings()).is_configured() is True
+
+
 @pytest.mark.asyncio
 async def test_not_configured_returns_retryable_failure_without_calling_webpush(monkeypatch):
     provider = WebPushProvider(Settings())  # every VAPID_* field empty
