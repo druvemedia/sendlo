@@ -18,7 +18,7 @@ from app.repositories.instagram_account_repository import InstagramAccountReposi
 from app.repositories.message_delivery_repository import MessageDeliveryRepository
 from app.services.delivery_manager import DeliveryManager
 from app.services.eligibility_checker import EligibilityChecker
-from sendlo_shared.cache import WatermarkCacheEntry, WatermarkConfig, watermark_cache_key
+from sendlo_shared.cache import EntitlementCacheEntry, WatermarkConfig, entitlement_cache_key
 from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.redis import RedisClient
 
@@ -40,10 +40,15 @@ async def _disable_watermark(redis_client: RedisClient, user_id) -> None:
     """Not every test in this file cares about watermark behavior (that's
     `test_delivery_manager_watermark.py`'s job) — this keeps their exact
     message-content assertions unaffected by the free-tier-default-enabled
-    fallback (see `delivery_manager.py`'s `_FREE_TIER_WATERMARK`)."""
+    fallback (see `delivery_manager.py`'s `_FREE_TIER_WATERMARK`). Writes the
+    same `entitlement:{user_id}` cache entry `get_watermark_config` now reads
+    (see `sendlo_shared/watermark.py`), not a separate watermark-only key."""
     await redis_client.set_json(
-        watermark_cache_key(str(user_id)),
-        WatermarkCacheEntry(subscription_active=True, watermark=WatermarkConfig(enabled=False)).model_dump(),
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(
+            subscription_active=True,
+            features={"branding": {"watermark": WatermarkConfig(enabled=False).model_dump()}},
+        ).model_dump(mode="json"),
     )
 
 

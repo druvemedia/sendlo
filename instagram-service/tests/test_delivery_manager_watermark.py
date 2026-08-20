@@ -15,7 +15,7 @@ from app.repositories.instagram_account_repository import InstagramAccountReposi
 from app.repositories.message_delivery_repository import MessageDeliveryRepository
 from app.services.delivery_manager import DeliveryManager, _FREE_TIER_WATERMARK
 from app.services.eligibility_checker import EligibilityChecker
-from sendlo_shared.cache import WatermarkCacheEntry, WatermarkConfig, watermark_cache_key
+from sendlo_shared.cache import EntitlementCacheEntry, WatermarkConfig, entitlement_cache_key, free_plan_cache_key
 from sendlo_shared.redis import RedisClient
 
 from tests.fake_event_publisher import FakeEventPublisher
@@ -44,9 +44,29 @@ async def _make_account(db_session):
 
 
 async def _cache_watermark(redis_client, user_id, *, subscription_active: bool, watermark: WatermarkConfig | None) -> None:
+    """Writes the `entitlement:{user_id}` cache entry `get_watermark_config`
+    now reads (see `sendlo_shared/watermark.py`) — the same effective-
+    entitlement representation `get_effective_features`/`get_effective_limits`
+    already use, not a separate watermark-only key."""
     await redis_client.set_json(
-        watermark_cache_key(str(user_id)),
-        WatermarkCacheEntry(subscription_active=subscription_active, watermark=watermark).model_dump(),
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(
+            subscription_active=subscription_active,
+            features={"branding": {"watermark": watermark.model_dump()}} if watermark is not None else {},
+        ).model_dump(mode="json"),
+    )
+
+
+async def _cache_free_plan(redis_client, *, watermark: WatermarkConfig | None) -> None:
+    """Writes the canonical, not-per-user `entitlement:free_plan` key — the
+    tier `get_watermark_config` now falls back to before the hardcoded
+    default, populated in production by `FreePlanChangedEvent`."""
+    await redis_client.set_json(
+        free_plan_cache_key(),
+        EntitlementCacheEntry(
+            subscription_active=False,
+            features={"branding": {"watermark": watermark.model_dump()}} if watermark is not None else {},
+        ).model_dump(mode="json"),
     )
 
 
@@ -112,14 +132,14 @@ async def test_no_watermark_when_active_plan_has_it_disabled(db_session, redis_c
 
 
 @pytest.mark.asyncio
-async def test_free_tier_default_applied_on_cache_miss(db_session, redis_client):
-    """The core Payment Service 2.0.2 design decision: a user who has
-    never populated the watermark cache (never had a Subscription row at
-    all, i.e. genuinely Free) gets the free-tier default, not "no
-    watermark" — see `delivery_manager.py`'s `_FREE_TIER_WATERMARK` and
-    the plan's reasoning."""
+async def test_free_tier_default_applied_when_no_cache_at_all(db_session, redis_client):
+    """Free Plan Watermark Propagation fix: the hardcoded
+    `_FREE_TIER_WATERMARK` default now applies only when NEITHER the
+    per-user cache NOR the shared `entitlement:free_plan` cache has an
+    entry at all — a genuine cold-boot/disaster-recovery case, not the
+    everyday "this user is Free tier" case (see the next test)."""
     account = await _make_account(db_session)
-    # Deliberately no cache entry written for this account.
+    # Deliberately no per-user cache entry and no `entitlement:free_plan` entry.
     graph_client = FakeInstagramGraphClient()
     manager = _manager(db_session, graph_client=graph_client, redis_client=redis_client)
 
@@ -132,14 +152,16 @@ async def test_free_tier_default_applied_on_cache_miss(db_session, redis_client)
 
 
 @pytest.mark.asyncio
-async def test_free_tier_default_applied_when_subscription_inactive(db_session, redis_client):
-    """A cache entry exists (e.g. from a PAST_DUE/expired/cancelled
-    transition) but `subscription_active` is False — treated the same as a
-    cache miss, not as "the last known watermark config still applies"."""
+async def test_free_plan_cache_used_when_no_per_user_entry(db_session, redis_client):
+    """The regression this fix exists for: a genuinely Free-tier user (no
+    Subscription row, no per-user cache entry) whose Free Plan has been
+    admin-edited must see the Free Plan's actual configured watermark —
+    not silently fall back to the hardcoded "Powered by Sendlo" default.
+    Uses a distinctive, never-hardcoded-anywhere string so a pass can only
+    mean the `entitlement:free_plan` tier was genuinely consulted."""
     account = await _make_account(db_session)
-    await _cache_watermark(
-        redis_client, account.user_id, subscription_active=False,
-        watermark=WatermarkConfig(enabled=False),  # even an explicit "off" from the old active plan
+    await _cache_free_plan(
+        redis_client, watermark=WatermarkConfig(enabled=True, type="text", text="TEST WATERMARK 123", position="footer"),
     )
     graph_client = FakeInstagramGraphClient()
     manager = _manager(db_session, graph_client=graph_client, redis_client=redis_client)
@@ -148,7 +170,74 @@ async def test_free_tier_default_applied_when_subscription_inactive(db_session, 
         instagram_account_id=account.id, user_id=account.user_id, recipient_id="fan-1", message="Hi there!"
     )
 
-    assert _FREE_TIER_WATERMARK.text in graph_client.sent_messages[0]["message"]
+    assert graph_client.sent_messages[0]["message"] == "Hi there!\n\nTEST WATERMARK 123"
+    assert "Powered by Sendlo" not in graph_client.sent_messages[0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_free_plan_disabled_means_no_watermark(db_session, redis_client):
+    """Free Plan watermark turned OFF must actually suppress the watermark
+    for a genuinely Free-tier user — not just update the Admin Panel/DB
+    while the runtime keeps watermarking (the exact reported bug)."""
+    account = await _make_account(db_session)
+    await _cache_free_plan(redis_client, watermark=WatermarkConfig(enabled=False))
+    graph_client = FakeInstagramGraphClient()
+    manager = _manager(db_session, graph_client=graph_client, redis_client=redis_client)
+
+    await manager.send_message_now(
+        instagram_account_id=account.id, user_id=account.user_id, recipient_id="fan-1", message="Hi there!"
+    )
+
+    assert graph_client.sent_messages[0]["message"] == "Hi there!"
+
+
+@pytest.mark.asyncio
+async def test_per_user_override_takes_precedence_over_free_plan(db_session, redis_client):
+    """Precedence: a per-user cache entry (real subscription OR a
+    free-tier user with an entitlement override, via
+    `republish_entitlement_for_user`) must win over `entitlement:free_plan`
+    — the approved precedence model is per-user override -> Free Plan ->
+    hardcoded default, never the reverse."""
+    account = await _make_account(db_session)
+    await _cache_free_plan(
+        redis_client, watermark=WatermarkConfig(enabled=True, type="text", text="FREE PLAN TEXT", position="footer"),
+    )
+    await _cache_watermark(
+        redis_client, account.user_id, subscription_active=False,
+        watermark=WatermarkConfig(enabled=True, type="text", text="OVERRIDE TEXT", position="footer"),
+    )
+    graph_client = FakeInstagramGraphClient()
+    manager = _manager(db_session, graph_client=graph_client, redis_client=redis_client)
+
+    await manager.send_message_now(
+        instagram_account_id=account.id, user_id=account.user_id, recipient_id="fan-1", message="Hi there!"
+    )
+
+    assert graph_client.sent_messages[0]["message"] == "Hi there!\n\nOVERRIDE TEXT"
+
+
+@pytest.mark.asyncio
+async def test_cached_entry_respected_even_when_subscription_inactive(db_session, redis_client):
+    """Free Plan Watermark Propagation fix: a per-user cache entry with
+    `subscription_active=False` (e.g. a free-tier user with an entitlement
+    override, populated by `republish_entitlement_for_user`'s free-tier
+    branch) must have its `watermark` value respected, not silently
+    discarded in favor of the hardcoded default — the same fix already
+    applied to `get_effective_limits`/`get_effective_features` for exactly
+    this scenario (see `sendlo_shared/entitlement.py`'s docstring)."""
+    account = await _make_account(db_session)
+    await _cache_watermark(
+        redis_client, account.user_id, subscription_active=False,
+        watermark=WatermarkConfig(enabled=True, type="text", text="MERGED FREE PLUS OVERRIDE", position="footer"),
+    )
+    graph_client = FakeInstagramGraphClient()
+    manager = _manager(db_session, graph_client=graph_client, redis_client=redis_client)
+
+    await manager.send_message_now(
+        instagram_account_id=account.id, user_id=account.user_id, recipient_id="fan-1", message="Hi there!"
+    )
+
+    assert graph_client.sent_messages[0]["message"] == "Hi there!\n\nMERGED FREE PLUS OVERRIDE"
 
 
 @pytest.mark.asyncio
