@@ -11,7 +11,9 @@ and **analytics** (creator analytics dashboard + client-side event tracking — 
 hourly-aggregated, see [§18.3](18-not-implemented.md#183-analytics)
 and [the analytics-service reference](../frontend-integration/09-analytics-service.md)).
 Do not create stores/hooks for domains that don't exist yet (creator profile beyond `auth.users`,
-media, chat, notifications — see [Chapter 18](18-not-implemented.md)).
+media, chat — see [Chapter 18](18-not-implemented.md)). **Notifications now has a real backend** — see
+[the notification-service reference](../frontend-integration/11-notification-service.md) — a
+preferences/device-token/in-app-feed store or hook boundary is appropriate to build.
 
 ## 2.1 Layered architecture
 

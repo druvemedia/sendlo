@@ -98,10 +98,11 @@ Run through this before every release, not just the first one.
       [Chapter 1 §1.6](01-project-overview.md#16-service-responsibilities-frontend-relevant-summary))
 
 ## Not-implemented features
-- [ ] Every screen/component for a [Chapter 18](18-not-implemented.md) feature (notifications,
+- [ ] Every screen/component for a [Chapter 18](18-not-implemented.md) feature (
       media upload, AI, workspace/team, chat, delivery history, admin, outbound webhooks,
-      search — **billing and analytics are no longer in this list, both are real, see above and
-      [§18.3](18-not-implemented.md#183-analytics)**)
+      search — **billing, analytics, and notifications are no longer in this list, all three are real, see
+      above, [§18.3](18-not-implemented.md#183-analytics), and
+      [§18.4](18-not-implemented.md#184-notifications)**)
       is either fully hidden behind a feature flag your team controls, or visibly labeled "Coming soon"
       — **never** silently broken or fabricating fake success
 - [ ] Analytics dashboard is explicitly labeled/designed as **not realtime** (e.g. "Updated hourly") —

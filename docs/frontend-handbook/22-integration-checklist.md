@@ -169,8 +169,13 @@ markers for anything the generic brief expects but this backend doesn't support 
 - [ ] JWT never decoded for authorization decisions beyond the proactive-refresh `exp` check
 - [ ] CSP configured appropriately for the chosen web token-storage strategy
 
+## Notifications — now implemented, see the dedicated chapter
+- [ ] Preferences screen wired to `GET`/`PATCH /notifications/preferences` — merge semantics on `optional_channels`, not replace
+- [ ] Device-token registration on app launch/focus (upsert, not create-once) for push
+- [ ] In-app notification feed + unread-count badge + mark-read/mark-all-read
+- [ ] Copy does not promise "you'll get a push notification" until real device delivery is confirmed (see [frontend-integration Chapter 11](../frontend-integration/11-notification-service.md))
+
 ## Explicitly Not Applicable — do not build against a nonexistent backend contract
-- [ ] ~~Notifications feed~~ — see [§18.4](18-not-implemented.md#184-notifications)
 - [ ] ~~Media/file upload~~ — see [§18.5](18-not-implemented.md#185-media-upload)
 - [ ] ~~AI features~~ — see [§18.6](18-not-implemented.md#186-ai-features)
 - [ ] ~~Workspace / Team / multi-user~~ — see [§18.7](18-not-implemented.md#187-workspace--team)

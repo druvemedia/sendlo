@@ -402,6 +402,37 @@ This is enforced entirely from **Redis**, not from claims embedded in the JWT �
   async workers with no live-request signal at all. See [Chapter 10](10-usage-service.md) for the
   complete map.
 
+### 3.6d `notification-service`
+
+> **New.** Did not exist in any earlier pass over this codebase. Creator-facing contract is in
+> [Chapter 11: Notification Service](11-notification-service.md); the much larger Super Admin control
+> plane (template authoring, campaigns, delivery analytics) is documented separately in
+> `docs/admin-frontend-integration/06-notifications.md`, since it's an admin-only surface reached through
+> admin-service, not directly.
+
+- **Purpose**: The platform's single notification pipeline — EMAIL/IN_APP/PUSH delivery driven by a
+  data-driven rule engine (event-triggered or scheduled-check-triggered), per-user preferences, and
+  Super Admin manual campaigns.
+- **Responsibilities (creator-facing)**: `GET`/`PATCH /api/v1/notifications/preferences`,
+  `POST`/`DELETE /api/v1/notifications/device-tokens`, and the in-app feed
+  (`GET /api/v1/notifications`, `/unread-count`, `POST .../read`, `POST .../read-all`). See
+  [Chapter 11](11-notification-service.md) for the full contract.
+  **Admin-facing** (not reachable directly, only via `admin-service`): template/version authoring,
+  rules, delivery log + retry, manual campaigns, dashboard/analytics/provider-health.
+- **Routes exposed publicly (via Nginx)**: `GET`/`PATCH`/`POST`/`DELETE /api/v1/notifications/*` only.
+  `/api/v1/internal/*` has **no public route at all** — admin-service-credential-gated, docker-network
+  only, same pattern as every other service's internal surface.
+- **Dependencies**: PostgreSQL (`notification` schema), Redis, RabbitMQ (consumes a 17-key domain-event
+  routing-key allowlist — `workflow_step.failed`, every `subscription.*`/`payment.*` event, `user.
+  registered`, `auth.security_event`, `instagram_account.connected`, `instagram_status.changed`, and
+  more), plus real HTTP calls to payment-service/usage-service/instagram-service for its three scheduled
+  checks (subscription/usage/Instagram-token expiring soon). Three dedicated worker containers: an event
+  consumer, a scheduled-check + campaign-batch poller, and a delivery dispatch worker.
+- **Push delivery status**: code-complete and correct up to the provider boundary (an unconfigured
+  provider fails safely as retryable, never silently), but **no real APNs/FCM/VAPID credentials are
+  wired into any environment as of this writing** — real delivery to a physical device is not yet
+  production-verified. See `docs/NOTIFICATION_PLATFORM_FINAL_READINESS_REPORT.md` for the full status.
+
 ### 3.6 Services requested in the original brief that do not exist in this backend
 
 For completeness, and per this guide's "don't invent APIs" mandate, the following services/features
@@ -417,8 +448,12 @@ codebase**. Do not build frontend integrations for them yet:
   conversation/thread model)
 - Permission/Role service (no RBAC, no admin role)
 - Verification service beyond OTP email/phone (no KYC, no creator "verified badge")
-- Notification service (no push notifications, no in-app notification feed — `AuthSecurityEvent` is
-  published but **nothing consumes it yet**, see [Event Flow](06-events-and-sequence-diagrams.md))
+- ~~Notification service~~ — **no longer accurate, corrected below.** A real `notification-service`
+  exists: in-app notification feed, per-user preferences, push-device registration, plus the Super Admin
+  template/rule/campaign control plane; see [Chapter 11: Notification Service](11-notification-service.md).
+  Real push delivery to a physical device is the one still-unverified piece — see that chapter.
+  `AuthSecurityEvent` itself is unrelated and still has no consumer of its own (auth-service sends its own
+  separate best-effort security email directly, see [Event Flow](06-events-and-sequence-diagrams.md)).
 - ~~Analytics service~~ — **no longer accurate, corrected below.** A real `analytics-service` exists
   with a creator-facing reporting API; see [§3.6b](#36b-analytics-service) and
   [Chapter 9: Analytics Service](09-analytics-service.md).

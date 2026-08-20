@@ -1,0 +1,252 @@
+# 11. Notification Service
+
+> **New chapter.** A full `notification-service` now exists in this repository — it did not exist when
+> [Chapter 18 §18.4 of the companion handbook](../frontend-handbook/18-not-implemented.md#184-notifications)
+> was written, and that section is now **stale/incorrect**: there is a real `notification_deliveries`
+> table, a real in-app notification feed, a real device-token registry, and real per-user preferences.
+> Every claim below is traceable to `notification-service/app/**`. Built across 9 internal implementation
+> gates plus a final production-readiness review (see `docs/NOTIFICATION_PLATFORM_FINAL_READINESS_REPORT.md`
+> for the full audit trail) — treat this chapter, not Chapter 18 §18.4, as current.
+
+## What this is, in one paragraph
+
+`notification-service` is the platform's single notification pipeline: every event that matters to a
+creator (a workflow step failing, a subscription about to expire, an Instagram token about to expire, a
+usage threshold reached, plus Super Admin manual campaigns) fans out through one or more of three
+channels — **EMAIL**, **IN_APP**, **PUSH** — governed by a per-user opt-in/opt-out preference model. This
+chapter covers the four **creator-facing** endpoint groups: notification preferences, device-token
+registration (for push), and the in-app notification feed itself (list/unread-count/mark-read). It does
+**not** cover the Super Admin notification control plane (template authoring, campaigns, delivery
+analytics) — that's a separate, admin-only surface documented in the companion
+[admin-frontend-integration handbook, Chapter 6](../admin-frontend-integration/06-notifications.md).
+
+## Base path and auth
+
+`/api/v1/notifications` on `notification-service`, reached through the Nginx gateway (no direct host port
+mapping in local dev, same as usage-service and analytics-service's client-tracking endpoint). Every route
+requires `Authorization: Bearer <access_token>` and resolves the caller's identity **from the JWT only** —
+there is no `user_id` path or query parameter anywhere in this API, and every underlying repository query
+is scoped by that JWT-derived id at the query level, not just checked in the route handler
+(`notification-service/app/repositories/in_app_notification_repository.py`'s own docstring:
+*"one user can never reach another user's notification by guessing/enumerating ids"*). There is no
+`/api/v1/internal/*` public route on this service either (admin-service-credential-gated, docker-network
+only) — never call it from a creator app.
+
+## Endpoints
+
+### `GET /notifications` — list the in-app feed
+
+| | |
+|---|---|
+| **Purpose** | Paginated in-app notification list, newest first |
+| **Auth** | Required |
+| **Params (query)** | `page` (default 1), `page_size` (default 25, max 100) |
+
+**Success (200)**:
+```json
+{
+  "success": true, "message": "Success",
+  "data": [
+    {
+      "id": "b0a759ca-c677-417b-9989-cabc8d250f25",
+      "notification_key": "workflow_failed",
+      "title": "Workflow step failed",
+      "body": "Your automation's send_dm step failed after 3 attempts.",
+      "icon_url": null,
+      "action_url": null,
+      "is_read": false,
+      "read_at": null,
+      "created_at": "2026-08-19T10:47:28.559169Z"
+    }
+  ],
+  "errors": [], "metadata": { "page": 1, "page_size": 25, "total": 12 }
+}
+```
+An account with zero notifications returns an empty array, never a 404 — same "always-populated,
+never-missing" convention as usage-service's `GET /usage`.
+
+### `GET /notifications/{notification_id}` — single-notification detail
+
+Same response shape as one list item. **404** if the id doesn't exist *or* belongs to another user —
+these two cases are indistinguishable by design (a `403`/different error would leak "this id exists but
+isn't yours," which the ownership-isolation guarantee above deliberately avoids). Live-verified this
+session: an attacker JWT probing a real victim's notification id gets a plain `404 Notification not
+found`, not a 403 and not the victim's data.
+
+### `GET /notifications/unread-count`
+
+| | |
+|---|---|
+| **Success (200) `data`** | `{ "unread_count": 3 }` |
+
+Cheap, dedicated count query — don't derive this by paginating the full list and counting client-side.
+Good candidate for a badge you poll on app focus/interval; there is no WebSocket/SSE push for this today
+(see [Chapter 5](05-errors-realtime-pagination-uploads.md) — this service has the same "no real-time
+transport yet" limitation as the rest of the backend).
+
+### `POST /notifications/{notification_id}/read` — mark one read
+
+Idempotent — marking an already-read notification read again just returns the same row unchanged
+(`is_read: true`, `read_at` unchanged from the first mark). 404 under the same ownership rule as detail.
+
+### `POST /notifications/read-all` — mark every unread notification read
+
+| | |
+|---|---|
+| **Success (200) `data`** | `{ "marked_read": 7 }` — the count actually changed, `0` if nothing was unread (a safe no-op, not an error) |
+
+A single bulk `UPDATE`, not a fetch-then-loop — cheap regardless of how many notifications exist.
+
+### `GET /notifications/preferences`
+
+| | |
+|---|---|
+| **Success (200) `data`** | `{ "marketing_opt_in": false, "optional_channels": { "email": true, "push": true, "in_app": true } }` |
+
+**A brand-new user who has never touched this endpoint still gets this exact default shape**, not a 404
+— the row is materialized on first read if it doesn't exist yet (`get_or_create_for_user`). Build your
+settings screen assuming this response always exists; there is no "no preferences set yet" empty state to
+handle.
+
+### `PATCH /notifications/preferences`
+
+| | |
+|---|---|
+| **Body** | `{ "marketing_opt_in"?: boolean, "optional_channels"?: { [key: string]: boolean } }` — both fields optional, send only what changed |
+
+`optional_channels` is a **merge, not a replace** — `PATCH { optional_channels: { email: false } }`
+leaves `push`/`in_app`/`sms` exactly as they were, never resets them to defaults. Valid keys are exactly
+`email`, `push`, `in_app`, `sms` (case-sensitive, lowercase) — an unknown key returns a `422`.
+
+**What each field actually controls, read before building the settings screen**:
+
+| Preference tier | Controlled by | Notes |
+|---|---|---|
+| **MANDATORY** | Nothing — always delivered | Security/critical notifications bypass every preference check unconditionally, before any table lookup even happens. There is no toggle anywhere that can suppress a MANDATORY-tier notification. Don't build a UI control implying one exists. |
+| **OPTIONAL** (per-channel) | `optional_channels.<key>` | Defaults to `true` for all three (`email`/`push`/`in_app`) — opt-out, not opt-in. `sms` exists in the key set for future use; there is no SMS channel wired to any rule today (see the companion admin chapter's channel list). |
+| **MARKETING** | `marketing_opt_in` | Defaults to `false` — **opt-in required**, a deliberate product decision (confirmed 2026-08-19), distinct from the OPTIONAL tier's opt-out default. A marketing-tier campaign to a user who never opted in is silently suppressed (`SUPPRESSED` delivery status on the backend, never sent, never an error either side). |
+
+### `POST /notifications/device-tokens` — register a push device
+
+| | |
+|---|---|
+| **Body** | `{ "platform": "IOS" \| "ANDROID" \| "WEB", "device_id": string, "credential": { ... } }` |
+
+`credential`'s shape depends on `platform` — this is the exact payload each native/web SDK gives you,
+passed through opaquely:
+
+```ts
+type DeviceCredential =
+  | { device_token: string }                                    // IOS (APNs device token)
+  | { registration_token: string }                               // ANDROID (FCM registration token)
+  | { endpoint: string; keys: { p256dh: string; auth: string } }; // WEB (PushSubscription.toJSON() shape)
+```
+
+Re-registering the same `(your JWT's user, device_id)` **upserts in place** — call this again whenever a
+token rotates (APNs/FCM tokens do rotate) rather than trying to delete-then-recreate; the server also
+auto-revalidates a previously-invalidated token on re-registration (see "why a token stops working"
+below). **Success (200) never echoes `credential` back** — there is no legitimate reason for a client to
+re-read the secret it just submitted:
+
+```json
+{
+  "success": true, "message": "Device token registered",
+  "data": {
+    "id": "d2faedb0-1feb-4e7c-9b61-ce559269ae73",
+    "platform": "IOS", "device_id": "iphone-15-abc123",
+    "is_valid": true, "last_used_at": null,
+    "created_at": "2026-08-19T07:49:02.993379Z"
+  }
+}
+```
+
+### `DELETE /notifications/device-tokens/{device_token_id}`
+
+Unregisters one of *your own* devices (e.g. on logout, or a "manage devices" settings screen). 404 if the
+id doesn't exist or belongs to another user — same ownership rule as everywhere else in this API.
+
+### Why a device might stop receiving push without any client-side error
+
+A push send that comes back "this token is dead" (APNs `BadDeviceToken`/`Unregistered`, FCM
+`UNREGISTERED`/`NOT_FOUND`) flips that device's `is_valid` to `false` **server-side**, silently — there
+is no event or webhook telling your app this happened. **Design implication**: if you ever build a
+"push enabled" indicator, don't infer it purely from "a token was registered once" — there's no live
+endpoint to check `is_valid` from the creator side today (device-token status is currently an
+**admin-only** view — see the companion admin chapter's user-visibility section). The practical fix is to
+re-register on every app launch/focus (cheap — it's an upsert) rather than relying on a stale local
+"already registered" flag.
+
+## Multi-device behavior
+
+A user can register any number of devices across all three platforms simultaneously (there is no limit,
+and no "N devices max" enforcement). **Push fans out to every currently-valid device independently** — one
+delivery attempt per device, not one attempt per user. A permanent failure on one device (e.g. uninstalled
+app, stale token) never affects delivery to that same user's other devices; each is tracked and retried on
+its own backoff schedule.
+
+## Real push delivery — current status (read before building push-permission UI)
+
+Live-verified this session (2026-08-19): the code path is complete and correct up to the provider
+boundary — a registered device with no real APNs/FCM/VAPID credentials configured server-side gets a
+`PENDING`/retryable delivery with an honest `"APNs credentials not configured"` / `"FCM credentials not
+configured"` error, never a silent drop and never a false success. **As of this writing, no real push
+provider credentials are wired into any environment** — see
+`docs/NOTIFICATION_PLATFORM_FINAL_READINESS_REPORT.md §5/§6` for the full status and the (structurally
+genuine, currently unwired) credential material found in this repo's history. Practically: registering a
+device token today is safe and fully functional (the row is created, visible to admins, and will start
+receiving real push the moment credentials are provisioned with zero client-side changes needed) — but
+don't promise "you'll get a push notification" in product copy until that's confirmed live with a real
+device.
+
+## Data models
+
+```ts
+interface InAppNotification {
+  id: string;                 // uuid
+  notification_key: string;   // e.g. "workflow_failed", or "campaign_adhoc_<campaign_id>" for a manual send
+  title: string;
+  body: string;
+  icon_url: string | null;
+  action_url: string | null;
+  is_read: boolean;
+  read_at: string | null;     // ISO 8601
+  created_at: string;         // ISO 8601
+}
+
+interface NotificationPreferences {
+  marketing_opt_in: boolean;               // default false
+  optional_channels: {
+    email: boolean; push: boolean; in_app: boolean; sms: boolean;
+  };                                        // all default true except where explicitly opted out
+}
+
+interface DeviceToken {
+  id: string;
+  platform: "IOS" | "ANDROID" | "WEB";
+  device_id: string;
+  is_valid: boolean;          // flips false server-side on a permanent provider failure — see above
+  last_used_at: string | null;
+  created_at: string;
+  // `credential` is never present in any response, ever.
+}
+```
+
+## Key facts a frontend engineer must not miss
+
+1. **This service now exists — [Chapter 18 §18.4](../frontend-handbook/18-not-implemented.md#184-notifications)
+   of the companion handbook is stale.** There is a real notification feed, real preferences, real device
+   tokens.
+2. **`GET /notifications/preferences` always returns a fully-populated default, never a 404 or empty
+   state** — the row is materialized on first read.
+3. **`optional_channels` PATCH is a merge, not a replace** — send only the keys you're changing.
+4. **MANDATORY-tier notifications have no opt-out anywhere** — don't build a toggle implying one exists.
+5. **`MARKETING` defaults to opt-**out**-required (`marketing_opt_in: false`)** — the opposite default from
+   the `OPTIONAL` tier's per-channel opt-**in**-by-default. Don't conflate the two in a settings UI copy.
+6. **Device-token registration is an upsert, keyed on `(you, device_id)`** — re-register on rotation, don't
+   delete-then-recreate.
+7. **A device silently going invalid is not observable from the creator side today** — there is no live
+   "is my push actually working" check available to the creator app; re-register defensively on app
+   launch instead.
+8. **Real push delivery to a physical device is not yet production-verified** (no real provider
+   credentials wired anywhere as of this writing) — the registration flow is fully safe and functional
+   regardless, and requires zero frontend changes once that's resolved server-side.

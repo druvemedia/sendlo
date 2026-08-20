@@ -22,7 +22,7 @@ that should shape how you build the auth layer and the Audit Logs screen.
 
 1. [Overview & Authentication](01-overview-and-auth.md) — what the Admin Panel is, base URLs, the admin
    JWT trust domain, the access+refresh token model, login/refresh/logout/password-reset/bootstrap/`me`.
-2. [RBAC & Permissions](02-rbac-and-permissions.md) — the 6 roles, 18 permission codes, how to gate routes
+2. [RBAC & Permissions](02-rbac-and-permissions.md) — the 6 roles, 21 permission codes, how to gate routes
    and UI, and the create-admin-then-assign-role flow.
 3. [API Reference](03-api-reference.md) — every endpoint, request/response shape, query params, and
    permission required.
@@ -30,6 +30,11 @@ that should shape how you build the auth layer and the Audit Logs screen.
    interface, matching the wire format exactly (`snake_case`, exact nullability).
 5. [Screens, Errors & Environment Checklist](05-screens-errors-and-checklist.md) — a suggested screen
    list mapped to endpoints, the shared error envelope, pagination, and a pre-build checklist.
+6. [Notifications](06-notifications.md) — the Super Admin notification control plane: template authoring
+   + versioning, rules, delivery log + retry, manual campaigns (with the `notifications.send`
+   SUPER_ADMIN-only split), dashboard/analytics/provider-health, notification-scoped audit logs, and
+   per-user preference/device-token visibility. New chapter — was entirely undocumented before, despite
+   being fully implemented.
 
 ## Non-negotiable rules
 

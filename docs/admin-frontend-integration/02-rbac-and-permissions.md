@@ -2,10 +2,13 @@
 
 ## 2.1 The model
 
-Six fixed roles, **eighteen** fixed permission codes (corrected again — this chapter has now said 9, then
-11, and is currently 18; the Admin Control Plane project added 7 more via migration `e6a2c9f3d817`:
-`users.update`, `users.suspend`, `users.delete`, `users.restore`, `features.read`, `features.write`,
-`plans.delete`), seeded once by `admin-service`'s Alembic migrations — **not editable via any API**. An
+Six fixed roles, **twenty-one** fixed permission codes (corrected again — this chapter has now said 9,
+then 11, then 18, and is currently 21; the Admin Control Plane project added 7 via migration
+`e6a2c9f3d817`: `users.update`, `users.suspend`, `users.delete`, `users.restore`, `features.read`,
+`features.write`, `plans.delete`; the Notification Platform project then added 3 more via migrations
+`a2d6f9c1e835` and `b7e4f2a9c153`: `notifications.read`, `notifications.write`, `notifications.send` — see
+[Chapter 6](06-notifications.md)), seeded once by `admin-service`'s Alembic migrations — **not editable via
+any API**. An
 admin can hold multiple roles; their effective permission set is the union of every role's permissions,
 with one special case (`SUPER_ADMIN` — see §2.3). There is no "create a role" or "edit what a role can do"
 endpoint anywhere. Build the role-assignment UI as a fixed multi-select against these six names, not a
@@ -15,12 +18,12 @@ dynamic permission editor.
 
 | Role | Permissions |
 |---|---|
-| `SUPER_ADMIN` | All 18 (see §2.3 — implicit, not row-based) |
-| `ADMIN` | `dashboard.read`, `users.read`, `users.update`, `users.suspend`, `users.delete`, `users.restore`, `plans.read`, `plans.write`, `plans.delete`, `subscriptions.read`, `payments.read`, `usage.read`, `features.read`, `features.write`, `audit_logs.read` |
-| `SUPPORT` | `dashboard.read`, `users.read`, `users.update`, `users.suspend`, `users.restore`, `subscriptions.read`, `usage.read`, `features.read` |
-| `ANALYST` | `dashboard.read`, `users.read`, `features.read` |
-| `FINANCE` | `dashboard.read`, `plans.read`, `subscriptions.read`, `payments.read`, `usage.read`, `features.read` |
-| `OPERATIONS` | `dashboard.read`, `users.read`, `users.update`, `users.suspend`, `users.restore`, `subscriptions.read`, `usage.read`, `features.read` |
+| `SUPER_ADMIN` | All 21 (see §2.3 — implicit, not row-based) — the **only** role with `notifications.send` |
+| `ADMIN` | `dashboard.read`, `users.read`, `users.update`, `users.suspend`, `users.delete`, `users.restore`, `plans.read`, `plans.write`, `plans.delete`, `subscriptions.read`, `payments.read`, `usage.read`, `features.read`, `features.write`, `audit_logs.read`, `notifications.read`, `notifications.write` |
+| `SUPPORT` | `dashboard.read`, `users.read`, `users.update`, `users.suspend`, `users.restore`, `subscriptions.read`, `usage.read`, `features.read`, `notifications.read` |
+| `ANALYST` | `dashboard.read`, `users.read`, `features.read` — **does not** get `notifications.read`, unlike every other non-`SUPER_ADMIN` role |
+| `FINANCE` | `dashboard.read`, `plans.read`, `subscriptions.read`, `payments.read`, `usage.read`, `features.read`, `notifications.read` |
+| `OPERATIONS` | `dashboard.read`, `users.read`, `users.update`, `users.suspend`, `users.restore`, `subscriptions.read`, `usage.read`, `features.read`, `notifications.read` |
 
 Notice **`ADMIN` does not include `admins.manage`, `roles.manage`, or `subscriptions.write`** — creating/
 disabling admin accounts, assigning roles, and setting entitlement overrides/manually assigning a plan are
@@ -52,6 +55,9 @@ button's visibility off `users.delete` specifically, not off `users.update`/`.su
 | `audit_logs.read` | `GET /audit-logs` |
 | `admins.manage` | `GET /admins`, `POST /admins`, `PATCH /admins/{id}/active`, `POST /admins/{id}/force-password-reset` |
 | `roles.manage` | `GET /roles`, `POST /admins/{id}/roles`, `DELETE /admins/{id}/roles/{name}` |
+| `notifications.read` | Every `GET` route under `/notifications/*` — templates, versions, rules, deliveries, campaigns, dashboard, audit-logs, user-visibility. New, see [Chapter 6](06-notifications.md) |
+| `notifications.write` | Template/version authoring, rule create/update, delivery retry, campaign creation + audience estimate — **not** campaign send/cancel. New, `ADMIN` only |
+| `notifications.send` | `POST /notifications/campaigns/{id}/send`, `POST /notifications/campaigns/{id}/cancel` — **only these two routes, `SUPER_ADMIN` only, zero explicit role grants**, same tier as `users.hard_delete`/`subscriptions.write`. New — see [Chapter 6.2](06-notifications.md#62-rbac--three-permission-codes-read-this-before-gating-any-screen) before building the Send/Cancel Campaign buttons |
 
 Fetch the live catalog from `GET /api/v1/admin/roles` (requires `roles.manage`) rather than hardcoding this
 table in the frontend — it returns both the role list and the permission list with their descriptions, and

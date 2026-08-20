@@ -328,3 +328,14 @@ interface APIResponse<T> {
 }
 ```
 See Chapter 5.1 for the two distinct shapes `errors[]` takes depending on failure type.
+
+## 4.10 Notifications — `notification-service/app/schemas/*` — new, not previously documented
+
+All notification-domain interfaces (`NotificationTemplate`, `NotificationTemplateVersion`,
+`NotificationRule`, `NotificationDelivery`, `NotificationCampaign`, `CampaignDetail`,
+`DashboardOverview`, `NotificationHealth`, `DeviceToken`, `NotificationPreferences`, plus the
+`EmailContent`/`InAppContent`/`PushContent` template-content union) are defined inline in
+[Chapter 6](06-notifications.md), next to the endpoint that returns each one, rather than duplicated here
+— the domain is large enough that keeping type and endpoint together in one chapter is more useful than
+a separate flat list. `DeviceToken` and `NotificationPreferences` are wire-identical to the creator-facing
+versions in [`../frontend-integration/11-notification-service.md`](../frontend-integration/11-notification-service.md#data-models).

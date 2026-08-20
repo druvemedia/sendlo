@@ -123,27 +123,34 @@ frontend upload components against assumed endpoint names for anything other tha
 
 ## 9. Real-Time Features
 
-**No WebSocket server, no Server-Sent Events endpoint, and no push-notification integration exist
-anywhere in this backend.** Every service is a stateless HTTP request/response FastAPI app (see each
-service's `app_factory`-built `main.py`) — none of them hold open connections to a browser/mobile
-client. All "real-time-feeling" behavior the frontend can build today is **polling**, and only two
-resources are worth polling at all:
+**No WebSocket server and no Server-Sent Events endpoint exist anywhere in this backend.** Every service
+is a stateless HTTP request/response FastAPI app (see each service's `app_factory`-built `main.py`) —
+none of them hold open connections to a browser/mobile client. **Correction: push-notification
+*registration* now exists and is fully functional** (`notification-service`, see
+[Chapter 11](11-notification-service.md)) — but there is no live "is this notification arriving right
+now" transport either; the in-app feed and unread count are polled like everything else below, and real
+push delivery to a physical device is not yet production-verified regardless (see Chapter 11). All
+"real-time-feeling" behavior the frontend can build today is **polling**, and these resources are worth
+polling:
 
 | What | Poll | Recommended interval | Stop condition |
 |---|---|---|---|
 | Instagram connection status | `GET /instagram/status` | 3–5s | `connected === true`, or after a bounded timeout (~2 min) with a manual retry fallback — see [§04 §3.3](04-frontend-architecture.md#33-polling-instagramstatus) |
 | Automations list (e.g. after triggering a `dry_run` test) | `GET /automation` or `GET /automation/{id}` | On demand (refetch button), not continuous — there is no server signal that a dry-run match happened |
+| In-app notification unread count | `GET /api/v1/notifications/unread-count` | On app focus/interval (e.g. 30–60s) | Continuous — there is no push/event telling the frontend a new notification arrived; see [Chapter 11](11-notification-service.md) |
 
 ### 9.1 Explicitly not implemented (do not build against these)
 
 - **Presence** (who's online) — not implemented; no concept of "online" exists for a creator account.
 - **Typing indicators** — not implemented; there is no chat/DM-reading feature at all (Sendlo only
   *sends* automated DMs — it never reads a conversation thread).
-- **Live notifications feed** — not implemented. `AuthSecurityEvent` is published for every
-  security-relevant change (password/email/phone change, Google link/unlink, mass session revoke,
-  failed login) but **nothing consumes it** — there is no notifications table, no push service, no
-  in-app bell icon data source. If your product needs "you have 3 new notifications," that requires a
-  new consumer service; today the event is captured but goes nowhere.
+- **Live (pushed) notifications feed** — not implemented, but the feed itself now is: **correction — a
+  real in-app notification feed exists** (`GET /api/v1/notifications`, unread count, mark-read — see
+  [Chapter 11](11-notification-service.md)), it's just not *pushed* to the client — poll
+  `unread-count` per the table above. `AuthSecurityEvent` (password/email/phone change, Google
+  link/unlink, mass session revoke, failed login) is a separate, unrelated thing: auth-service still
+  sends its own best-effort security **email** directly as a side effect of the mutation, outside this
+  notification pipeline entirely — that event has no consumer of its own either way.
 - **Live chat** — not implemented.
 - **Realtime analytics** — **correction: a creator-facing analytics API now exists**
   (`GET /api/v1/analytics/*`, see [Chapter 9](09-analytics-service.md)), but it is **hourly-aggregated,

@@ -226,10 +226,12 @@ Your API layer should have exactly one place that unwraps this envelope (see
 ## 1.7 What does NOT exist yet (read this before designing screens)
 
 No creator profile beyond name/email/phone, no media/content upload, no chat/DM-inbox reading, no
-notifications feed, no admin/role system, no outbound webhooks for third parties, no team/workspace
-concept. **Billing/subscription and analytics dashboard data — unlike in an earlier revision of this
-handbook — are both real and implemented; see §1.6 above, [Chapter 5](05-api-integration-guide.md), and
-[Chapter 9 of the integration reference](../frontend-integration/09-analytics-service.md) for
-analytics.** See [Chapter 18](18-not-implemented.md) for the current, corrected list of what's still missing and how to
-handle each in your UI (never delete a component for a missing feature — disable and label it, per
-that chapter's rules).
+outbound webhooks for third parties, no team/workspace concept. **Billing/subscription, analytics
+dashboard data, and notifications — unlike in an earlier revision of this handbook — are all real and
+implemented; see §1.6 above, [Chapter 5](05-api-integration-guide.md),
+[Chapter 9 of the integration reference](../frontend-integration/09-analytics-service.md) for analytics,
+and [Chapter 11 of the integration reference](../frontend-integration/11-notification-service.md) for
+notifications (preferences, push-device registration, in-app feed — real push delivery to a device is
+the one still-unverified piece, see that chapter).** See [Chapter 18](18-not-implemented.md) for the
+current, corrected list of what's still missing and how to handle each in your UI (never delete a
+component for a missing feature — disable and label it, per that chapter's rules).

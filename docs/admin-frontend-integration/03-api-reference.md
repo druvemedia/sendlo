@@ -623,3 +623,13 @@ at all today) — flag this as a real gap to backend rather than assuming a work
 `remaining: -1` means unlimited, same convention as everywhere else in this backend's usage system — see
 [`../frontend-integration/10-usage-service.md`](../frontend-integration/10-usage-service.md) for the full
 creator-facing contract this admin surface mirrors.
+
+## 3.11 Notifications — `/notifications/*` — new, not previously documented
+
+A large, self-contained surface (templates + versioning, rules, deliveries, manual campaigns, dashboard/
+analytics/provider-health, notification-scoped audit logs, per-user preference/device-token visibility) —
+given its own dedicated chapter rather than inlined here, same as this handbook already does for the
+largest domains. **Read [Chapter 6](06-notifications.md) in full before building any notification screen**
+— in particular §6.2 for the `notifications.send` SUPER_ADMIN-only split (gates only campaign send/cancel,
+nothing else), which is the one RBAC subtlety in this entire admin panel that doesn't reduce to "read vs.
+write."

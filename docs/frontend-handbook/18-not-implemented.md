@@ -103,19 +103,22 @@ What genuinely remains unbuilt/unavailable within analytics, so you don't over-b
 
 ## 18.4 Notifications
 
-- **Current status**: `AuthSecurityEvent` is published on every security-relevant change (password/
-  email/phone change, Google link/unlink, mass session revoke, failed login) — but **it has zero
-  consumers**. There is no notifications table, no push-notification integration, no in-app bell/feed
-  data source.
-- **What partially exists instead**: auth-service sends a **best-effort security email** directly
-  (SMTP) alongside most of these actions — this is a side effect of the mutation itself, not a
-  queryable "notifications" resource; don't build a notifications feed that tries to read this from any
-  endpoint, there isn't one.
-- **Future plan**: a notification-service consuming `AuthSecurityEvent` (and ideally
-  `DMSentEvent`/`AutomationMatchedEvent`) into a real feed + push delivery (FCM/APNs).
-- **Placeholder behavior**: a bell icon that opens an empty state ("No notifications yet") rather than
-  being removed — this is one of the safer placeholders since an empty feed is indistinguishable from
-  "no notifications yet" to the user.
+> **Superseded — this section was wrong as of the last update and is kept only so old links still
+> resolve.** A full `notification-service` now exists: a real `notification_deliveries` table, a real
+> in-app notification feed with unread count/mark-read, real per-user preferences (marketing opt-in +
+> per-channel opt-out), and real device-token registration for push. See
+> [frontend-integration Chapter 11](../frontend-integration/11-notification-service.md) for the complete,
+> current, implemented API — do not build against the stale description that used to be here.
+
+- **Still true and worth knowing**: `AuthSecurityEvent` (password/email/phone change, Google link/unlink,
+  mass session revoke, failed login) still also triggers auth-service's own **separate, best-effort
+  security email** sent directly via SMTP as a side effect of the mutation itself — that path is unchanged
+  and is not part of the new notification-service pipeline described in Chapter 11.
+- **One real remaining gap, read before building push UI**: no real APNs/FCM/VAPID credentials are wired
+  into any environment as of this writing, so push registration works end-to-end but has not been
+  live-verified to a physical device. See `docs/NOTIFICATION_PLATFORM_FINAL_READINESS_REPORT.md §5` for
+  the exact current status. Everything else in Chapter 11 (preferences, in-app feed, device registration
+  itself) is fully implemented and live-verified.
 
 ## 18.5 Media Upload
 

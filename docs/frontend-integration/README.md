@@ -47,6 +47,12 @@ file is one page/section.
     rejection actually returns (it does **not** follow the usual `errors[0].code` pattern), and exactly
     which endpoints across auth/instagram/automation-service can reject a request for being over-plan.
     Real and implemented.
+12. [Notification Service](11-notification-service.md) — creator-facing notification preferences,
+    device-token registration for push, and the in-app notification feed (`/api/v1/notifications/*`).
+    Real and implemented; **supersedes [Chapter 18 §18.4 of the frontend handbook](../frontend-handbook/18-not-implemented.md#184-notifications)**,
+    which is now stale. Real push delivery to a physical device is not yet production-verified — see the
+    chapter for exact status. The separate Super Admin notification control plane (templates/campaigns/
+    dashboard) is documented in the [admin-frontend-integration handbook, Chapter 6](../admin-frontend-integration/06-notifications.md).
 
 ## Reading order
 
@@ -65,3 +71,6 @@ file is one page/section.
   workflow/account creation?** Jump to 11 — read
   [the exact error shape](10-usage-service.md#when-a-limit-is-hit--the-exact-error-shape-read-this-before-building-an-upgrade-prompt)
   before writing any `error.code === "USAGE_LIMIT_EXCEEDED"` check, since that field doesn't actually exist.
+- **Building a notification preferences screen, push-device registration, or an in-app notification
+  bell/feed?** Jump to 12 — and ignore [Chapter 18 §18.4 of the companion handbook](../frontend-handbook/18-not-implemented.md#184-notifications),
+  which predates this service and is now incorrect.
