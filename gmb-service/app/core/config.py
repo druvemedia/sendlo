@@ -109,6 +109,78 @@ class Settings(BaseServiceSettings):
     # non-terminating `nextPageToken` sequence.
     location_discovery_max_pages: int = Field(default=20, alias="LOCATION_DISCOVERY_MAX_PAGES")
 
+    # --- Review sync (Phase 2) ---
+    # Reviews remain on the LEGACY My Business API v4 — Google never
+    # migrated review listing/reply to a dedicated API when it split the
+    # rest of the old My Business API into the newer per-purpose APIs
+    # above (see docs/GMB_REVIEW_AUTOMATION_ARCHITECTURE.md, "Google API
+    # Findings"). Gated separately from account/location discovery behind
+    # Google's Business Profile API Access Request Form approval — see
+    # that same doc; this project's request is pending at 0 QPM as of
+    # Phase 2, so every live call against this host is expected to fail
+    # until approved. Tests never hit this host — see
+    # tests/fake_google_client.py / tests/test_google_client_reviews.py.
+    gmb_reviews_base_url: str = Field(
+        default="https://mybusiness.googleapis.com/v4", alias="GMB_REVIEWS_BASE_URL"
+    )
+    # How often the worker WAKES to check which locations are due — not
+    # the per-location sync cadence itself (see below). Short, since
+    # checking "is anything due" is a cheap indexed query regardless of
+    # how many locations exist.
+    gmb_review_sync_poll_interval_seconds: float = Field(
+        default=60.0, alias="GMB_REVIEW_SYNC_POLL_INTERVAL_SECONDS"
+    )
+    # How often EACH location is actually re-synced. 30 minutes by
+    # default — deliberately conservative given Google's default quota is
+    # shared project-wide across every connected business; revisit once
+    # this project has an approved, known quota to plan against (see
+    # architecture doc's scalability section).
+    gmb_review_sync_interval_seconds: float = Field(
+        default=1800.0, alias="GMB_REVIEW_SYNC_INTERVAL_SECONDS"
+    )
+    # Random jitter (0..N seconds) added to a location's next scheduled
+    # sync time every time it's recomputed — prevents every enabled
+    # location from firing in lockstep, especially right after a worker
+    # restart when many locations can look "due" simultaneously.
+    gmb_review_sync_jitter_seconds: float = Field(
+        default=300.0, alias="GMB_REVIEW_SYNC_JITTER_SECONDS"
+    )
+    # Max locations synced concurrently in one worker pass, each on its
+    # own DB session (AsyncSession is not safe for concurrent use from
+    # multiple coroutines) — see review_sync_worker.py.
+    gmb_review_sync_concurrency: int = Field(default=5, alias="GMB_REVIEW_SYNC_CONCURRENCY")
+    # How many due locations one worker pass considers at all, before the
+    # concurrency cap further limits how many run at once.
+    gmb_review_sync_batch_size: int = Field(default=50, alias="GMB_REVIEW_SYNC_BATCH_SIZE")
+    # Google's documented maximum for accounts.locations.reviews.list.
+    gmb_review_sync_page_size: int = Field(default=50, alias="GMB_REVIEW_SYNC_PAGE_SIZE")
+    # Safety cap mirroring `location_discovery_max_pages` — prevents a
+    # runaway loop if Google ever returned a non-terminating
+    # `nextPageToken` sequence for an unusually review-heavy location.
+    gmb_review_sync_max_pages: int = Field(default=20, alias="GMB_REVIEW_SYNC_MAX_PAGES")
+    # Bounded retry attempts for a single page fetch on 429/5xx/timeout
+    # (401/403/404 are never retried this way — see
+    # review_sync_service.py). Backoff uses
+    # `sendlo_shared.utils.capped_exponential_backoff_seconds` with these
+    # bounds, unless Google sends a `Retry-After` header (429 only), which
+    # takes precedence.
+    gmb_review_sync_max_retries: int = Field(default=4, alias="GMB_REVIEW_SYNC_MAX_RETRIES")
+    gmb_review_sync_retry_base_seconds: int = Field(default=5, alias="GMB_REVIEW_SYNC_RETRY_BASE_SECONDS")
+    gmb_review_sync_retry_max_seconds: int = Field(default=120, alias="GMB_REVIEW_SYNC_RETRY_MAX_SECONDS")
+    # Google Business Profile APIs policy: API-sourced Content may be
+    # stored temporarily for no more than 30 calendar days — see
+    # `GmbReview`'s model docstring. Configurable but defaults to the
+    # policy's own maximum, never a longer value in production.
+    gmb_review_content_retention_days: int = Field(default=30, alias="GMB_REVIEW_CONTENT_RETENTION_DAYS")
+    # Durable queue name for the future AI worker (Phase 5) to consume
+    # `gmb.review.discovered` from — declared (bound to the shared events
+    # exchange) by review-sync-worker at startup even though nothing
+    # consumes it yet, so no event published between now and Phase 5 is
+    # lost. See review_sync_worker.py.
+    gmb_review_discovered_queue: str = Field(
+        default="gmb_review_discovered_events", alias="GMB_REVIEW_DISCOVERED_QUEUE"
+    )
+
 
 @lru_cache
 def get_settings() -> Settings:

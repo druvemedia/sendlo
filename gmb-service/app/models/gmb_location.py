@@ -13,11 +13,12 @@ failure matrix for the unverified-location case.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Index, String
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
+from app.models.enums import ReviewSyncStatus
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
 
 
@@ -51,7 +52,39 @@ class GmbLocation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     is_verified: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # Metadata sync (discovery: display_name/address/is_verified) — kept
+    # deliberately separate from the review-sync fields below, same
+    # reasoning instagram-service gives for keeping token refresh and
+    # profile refresh on independent cadences: conflating the two would
+    # mean review-sync timing depends on whatever schedule location-
+    # metadata refresh happens to run on.
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # --- Review sync (Phase 2) ---
+    last_review_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # When this location is next due for a review-sync pass. NULL means
+    # "due immediately" (never synced, or a manual sync was requested via
+    # `POST /gmb/locations/{id}/sync` — see that endpoint). Jitter is
+    # folded into this value each time it's recomputed (see
+    # `review_sync_service.py`), not applied separately at read time, so
+    # staggering survives a worker restart instead of every due location
+    # firing simultaneously the moment the worker comes back up.
+    next_review_sync_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    review_sync_status: Mapped[ReviewSyncStatus] = mapped_column(
+        Enum(
+            ReviewSyncStatus,
+            name="review_sync_status_enum",
+            schema=Base.metadata.schema,
+            native_enum=True,
+            values_callable=lambda enum: [e.value for e in enum],
+        ),
+        default=ReviewSyncStatus.PENDING,
+        server_default=ReviewSyncStatus.PENDING.value,
+        nullable=False,
+    )
+    last_review_sync_error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
 
     __table_args__ = (
         Index(

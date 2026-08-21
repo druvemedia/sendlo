@@ -14,3 +14,17 @@ class AutomationStatus(str, Enum):
 
     AUTOMATION_ENABLED = "AUTOMATION_ENABLED"
     AUTOMATION_DISABLED = "AUTOMATION_DISABLED"
+
+
+class ReviewSyncStatus(str, Enum):
+    """Outcome of a location's most recent review-sync attempt (Phase 2).
+
+    A small, stable, Sendlo-owned set — modeled as a native Postgres enum,
+    unlike `GmbReview.reply_state` (see that model's docstring for why
+    that one is a plain string instead).
+    """
+
+    PENDING = "PENDING"  # never synced yet
+    OK = "OK"  # every page fetched successfully
+    PARTIAL = "PARTIAL"  # at least one page synced before a later page failed
+    FAILED = "FAILED"  # failed before any page synced this attempt

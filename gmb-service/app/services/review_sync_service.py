@@ -1,0 +1,299 @@
+"""Business logic for synchronizing Google Business Profile reviews into
+Sendlo. One responsibility only, per the approved architecture: reliably
+sync reviews and emit `gmb.review.discovered` when one is newly discovered
+or changed. Never calls OpenAI, never generates or publishes a reply,
+never touches usage — those are later phases.
+
+New vs. updated review detection is a single mechanism: Google's
+`updateTime` on the review differs from what's stored (or the review has
+never been seen before). One event name, `gmb.review.discovered`,
+represents both cases (`is_new` distinguishes them) — a separate
+"gmb.review.updated" event would be routing infrastructure for a
+distinction no consumer needs yet; see `GmbReviewDiscoveredEvent`'s
+docstring in shared-lib.
+"""
+
+import asyncio
+import random
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+from app.core.config import Settings
+from app.models.enums import ReviewSyncStatus
+from app.models.gmb_account import GmbAccount
+from app.models.gmb_location import GmbLocation
+from app.models.gmb_review import GmbReview
+from app.repositories.gmb_account_repository import GmbAccountRepository
+from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_review_repository import GmbReviewRepository
+from app.services.google_client import (
+    GoogleAuthExpiredError,
+    GooglePermissionDeniedError,
+    GoogleRateLimitedError,
+    GoogleResourceNotFoundError,
+    GoogleBusinessProfileClient,
+    parse_star_rating,
+)
+from app.services.oauth_service import GmbOAuthService
+from sendlo_shared.event_bus import EventPublisher, GmbReviewDiscoveredEvent, GmbStatusChangedEvent
+from sendlo_shared.exceptions import ExternalServiceException
+from sendlo_shared.logging import get_logger
+from sendlo_shared.utils import capped_exponential_backoff_seconds
+
+logger = get_logger("gmb-service.review_sync")
+
+
+@dataclass
+class ReviewSyncResult:
+    pages_fetched: int
+    new_count: int
+    updated_count: int
+    unchanged_count: int
+    status: ReviewSyncStatus
+    error: str | None
+
+
+def _parse_rfc3339(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+class ReviewSyncService:
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        oauth_service: GmbOAuthService,
+        google_client: GoogleBusinessProfileClient,
+        account_repo: GmbAccountRepository,
+        location_repo: GmbLocationRepository,
+        review_repo: GmbReviewRepository,
+        event_publisher: EventPublisher | None = None,
+    ) -> None:
+        self._settings = settings
+        self._oauth = oauth_service
+        self._google = google_client
+        self._accounts = account_repo
+        self._locations = location_repo
+        self._reviews = review_repo
+        self._events = event_publisher
+
+    async def _publish(self, event) -> None:
+        if self._events is not None:
+            await self._events.publish(event)
+
+    def _compute_next_sync_at(self, now: datetime) -> datetime:
+        jitter = random.uniform(0, self._settings.gmb_review_sync_jitter_seconds)
+        return now + timedelta(seconds=self._settings.gmb_review_sync_interval_seconds + jitter)
+
+    async def _mark_account_disconnected(self, account: GmbAccount, *, token_expired: bool) -> None:
+        await self._accounts.disconnect(account)
+        await self._publish(
+            GmbStatusChangedEvent(
+                user_id=str(account.user_id),
+                gmb_account_id=str(account.id),
+                connected=False,
+                token_expired=token_expired,
+            )
+        )
+        logger.error(
+            "gmb_account.disconnected_token_refresh_failed", extra={"gmb_account_id": str(account.id)}
+        )
+
+    async def _fetch_page_with_retry(
+        self, *, access_token: str, location_resource: str, page_token: str | None
+    ) -> dict:
+        """Bounded retry for ONE page, transient failures only (429/5xx/
+        timeout). 401/403/404 are never retried here — the caller decides
+        what to do with each (see `_fetch_page`/`sync_location`).
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                return await self._google.list_reviews_page(
+                    access_token=access_token,
+                    location_resource=location_resource,
+                    page_token=page_token,
+                    page_size=self._settings.gmb_review_sync_page_size,
+                )
+            except GoogleRateLimitedError as exc:
+                if attempt > self._settings.gmb_review_sync_max_retries:
+                    raise
+                delay = (
+                    exc.retry_after_seconds
+                    if exc.retry_after_seconds is not None
+                    else capped_exponential_backoff_seconds(
+                        attempt,
+                        base_seconds=self._settings.gmb_review_sync_retry_base_seconds,
+                        max_seconds=self._settings.gmb_review_sync_retry_max_seconds,
+                    )
+                )
+                logger.warning(
+                    "gmb_review_sync.rate_limited_retrying", extra={"attempt": attempt, "delay_seconds": delay}
+                )
+                await asyncio.sleep(delay)
+            except (GoogleAuthExpiredError, GooglePermissionDeniedError, GoogleResourceNotFoundError):
+                # Never retried by this loop — explicit re-raise for
+                # readability even though it's the default behavior.
+                raise
+            except ExternalServiceException:
+                if attempt > self._settings.gmb_review_sync_max_retries:
+                    raise
+                delay = capped_exponential_backoff_seconds(
+                    attempt,
+                    base_seconds=self._settings.gmb_review_sync_retry_base_seconds,
+                    max_seconds=self._settings.gmb_review_sync_retry_max_seconds,
+                )
+                logger.warning(
+                    "gmb_review_sync.transient_error_retrying", extra={"attempt": attempt, "delay_seconds": delay}
+                )
+                await asyncio.sleep(delay)
+
+    async def _fetch_page(
+        self, *, account: GmbAccount, location: GmbLocation, page_token: str | None
+    ) -> dict:
+        """One page, tolerating exactly one 401 by forcing a token
+        refresh and retrying once. A second 401 (refreshed token still
+        rejected) propagates — `sync_location` treats it as this pass's
+        final failure, not an infinite loop.
+        """
+        access_token = await self._oauth.get_valid_access_token(account)
+        try:
+            return await self._fetch_page_with_retry(
+                access_token=access_token,
+                location_resource=location.google_location_resource,
+                page_token=page_token,
+            )
+        except GoogleAuthExpiredError:
+            logger.warning(
+                "gmb_review_sync.token_rejected_forcing_refresh", extra={"gmb_account_id": str(account.id)}
+            )
+
+        try:
+            access_token = await self._oauth.force_refresh_access_token(account)
+        except ExternalServiceException:
+            await self._mark_account_disconnected(account, token_expired=True)
+            raise
+
+        return await self._fetch_page_with_retry(
+            access_token=access_token,
+            location_resource=location.google_location_resource,
+            page_token=page_token,
+        )
+
+    async def _upsert_review(
+        self, *, location: GmbLocation, raw: dict, now: datetime
+    ) -> tuple[GmbReview, bool, bool]:
+        reviewer = raw.get("reviewer") or {}
+        reply = raw.get("reviewReply") or {}
+        resource_name = raw.get("name", "")
+        google_review_id = raw.get("reviewId") or resource_name.rsplit("/", 1)[-1]
+
+        create_time = _parse_rfc3339(raw.get("createTime")) or now
+        update_time = _parse_rfc3339(raw.get("updateTime")) or create_time
+        reply_update_time = _parse_rfc3339(reply.get("updateTime"))
+        retention_expires_at = now + timedelta(days=self._settings.gmb_review_content_retention_days)
+
+        return await self._reviews.upsert_from_google(
+            gmb_location_id=location.id,
+            google_review_id=google_review_id,
+            google_review_resource=resource_name,
+            reviewer_display_name=reviewer.get("displayName"),
+            reviewer_profile_photo_url=reviewer.get("profilePhotoUrl"),
+            reviewer_anonymous=reviewer.get("isAnonymous"),
+            star_rating=parse_star_rating(raw.get("starRating")),
+            comment=raw.get("comment"),
+            google_create_time=create_time,
+            google_update_time=update_time,
+            google_reply_comment=reply.get("comment"),
+            google_reply_update_time=reply_update_time,
+            google_reply_state=reply.get("reviewReplyState"),
+            google_policy_violation=reply.get("policyViolation"),
+            google_review_reply_url=raw.get("reviewReplyUrl"),
+            last_synced_at=now,
+            content_retention_expires_at=retention_expires_at,
+        )
+
+    async def sync_location(self, *, location: GmbLocation, account: GmbAccount) -> ReviewSyncResult:
+        """Full pagination walk for one location. Never raises — every
+        failure mode is captured into the returned result and persisted
+        onto `location` (`review_sync_status`/`last_review_sync_error`),
+        so one location's failure can never abort the worker pass or take
+        down other locations being processed the same cycle.
+        """
+        now = datetime.now(timezone.utc)
+        pages_fetched = 0
+        new_count = updated_count = unchanged_count = 0
+        status = ReviewSyncStatus.OK
+        error: str | None = None
+        page_token: str | None = None
+
+        try:
+            while True:
+                page = await self._fetch_page(account=account, location=location, page_token=page_token)
+
+                for raw_review in page.get("reviews", []):
+                    review, is_new, changed = await self._upsert_review(location=location, raw=raw_review, now=now)
+                    if is_new:
+                        new_count += 1
+                    elif changed:
+                        updated_count += 1
+                    else:
+                        unchanged_count += 1
+                    if is_new or changed:
+                        await self._publish(
+                            GmbReviewDiscoveredEvent(
+                                user_id=str(account.user_id),
+                                gmb_account_id=str(account.id),
+                                gmb_location_id=str(location.id),
+                                gmb_review_id=str(review.id),
+                                google_review_id=review.google_review_id,
+                                google_review_resource=review.google_review_resource,
+                                is_new=is_new,
+                            )
+                        )
+
+                pages_fetched += 1
+                page_token = page.get("nextPageToken")
+                if not page_token or pages_fetched >= self._settings.gmb_review_sync_max_pages:
+                    break
+        except ExternalServiceException as exc:
+            # Covers GoogleAuthExpiredError (second 401 after refresh),
+            # GooglePermissionDeniedError, GoogleResourceNotFoundError, and
+            # the generic 5xx/timeout case once retries are exhausted.
+            # PARTIAL (not FAILED) if at least one page had already synced
+            # successfully before this — per the approved architecture, a
+            # location must never be reported as fully synchronized when
+            # the walk stopped partway through.
+            status = ReviewSyncStatus.PARTIAL if pages_fetched > 0 else ReviewSyncStatus.FAILED
+            error = str(exc)[:1000]
+            logger.error(
+                "gmb_review_sync.location_failed",
+                extra={
+                    "gmb_location_id": str(location.id),
+                    "pages_fetched": pages_fetched,
+                    "status": status.value,
+                    "error": error,
+                },
+            )
+
+        location.review_sync_status = status
+        location.last_review_sync_error = error
+        location.last_review_sync_at = now
+        location.next_review_sync_at = self._compute_next_sync_at(now)
+        await self._locations.save(location)
+
+        logger.info(
+            "gmb_review_sync.location_completed",
+            extra={
+                "gmb_location_id": str(location.id),
+                "status": status.value,
+                "pages_fetched": pages_fetched,
+                "new_reviews": new_count,
+                "updated_reviews": updated_count,
+                "unchanged_reviews": unchanged_count,
+            },
+        )
+        return ReviewSyncResult(pages_fetched, new_count, updated_count, unchanged_count, status, error)

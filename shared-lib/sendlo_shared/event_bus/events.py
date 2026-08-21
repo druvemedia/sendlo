@@ -455,6 +455,48 @@ class InstagramStatusChangedEvent(BaseEvent):
     token_expired: bool
 
 
+class GmbReviewDiscoveredEvent(BaseEvent):
+    """Published by gmb-service's review-sync-worker when a Google Business
+    Profile review is newly discovered OR its Google `updateTime` changed
+    since the last sync — one event name covers both cases (see
+    `review_sync_service.py`'s module docstring for why a separate
+    "updated" event isn't warranted), distinguished by `is_new`.
+
+    Deliberately carries only identifiers, never review text/reviewer
+    name/rating: Google's Business Profile API content policy caps how
+    long API-sourced Content may be stored, and this event's queue has no
+    consumer until a later phase — anything richer placed here would sit
+    in an unconsumed durable queue for an unbounded time with no retention
+    mechanism of its own. Consumers re-read the current (retention-aware)
+    row from gmb-service's own database instead.
+    """
+
+    event_name: Literal["gmb.review.discovered"] = "gmb.review.discovered"
+
+    user_id: str
+    gmb_account_id: str
+    gmb_location_id: str
+    gmb_review_id: str
+    google_review_id: str
+    google_review_resource: str
+    is_new: bool
+
+
+class GmbStatusChangedEvent(BaseEvent):
+    """Published by gmb-service when a connected Google account's usable
+    state changes — today, only on a review-sync token-refresh failure
+    (see `review_sync_service.py`). Same current-state-not-delta shape as
+    `InstagramStatusChangedEvent`.
+    """
+
+    event_name: Literal["gmb.status.changed"] = "gmb.status.changed"
+
+    user_id: str
+    gmb_account_id: str
+    connected: bool
+    token_expired: bool
+
+
 class PaymentSucceededEvent(BaseEvent):
     """Published by payment-service's outbox worker on Razorpay's
     `payment.captured` webhook — covers both a one-time checkout payment
@@ -787,6 +829,8 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     AuthSecurityEvent.model_fields["event_name"].default: AuthSecurityEvent,
     CapabilityChangedEvent.model_fields["event_name"].default: CapabilityChangedEvent,
     InstagramStatusChangedEvent.model_fields["event_name"].default: InstagramStatusChangedEvent,
+    GmbReviewDiscoveredEvent.model_fields["event_name"].default: GmbReviewDiscoveredEvent,
+    GmbStatusChangedEvent.model_fields["event_name"].default: GmbStatusChangedEvent,
     PaymentSucceededEvent.model_fields["event_name"].default: PaymentSucceededEvent,
     PaymentFailedEvent.model_fields["event_name"].default: PaymentFailedEvent,
     PaymentRefundedEvent.model_fields["event_name"].default: PaymentRefundedEvent,

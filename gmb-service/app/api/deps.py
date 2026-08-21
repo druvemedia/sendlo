@@ -6,24 +6,22 @@ from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.google_client import google_client
 from app.db.session import get_db
 from app.repositories.automation_settings_repository import AutomationSettingsRepository
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
 from app.services.automation_settings_service import AutomationSettingsService
 from app.services.business_context_service import BusinessContextService
-from app.services.google_client import GoogleBusinessProfileClient
 from app.services.location_service import LocationService
 from app.services.oauth_service import GmbOAuthService
+from app.services.review_query_service import ReviewQueryService
 from sendlo_shared.security import build_current_user_id_dependency
 
 settings = get_settings()
-
-# One shared httpx client for the whole service, closed in main.py's
-# lifespan — same pattern as instagram-service's `graph_client` singleton.
-google_client = GoogleBusinessProfileClient(settings)
 
 
 def get_oauth_service(db: AsyncSession = Depends(get_db)) -> GmbOAuthService:
@@ -55,6 +53,13 @@ def get_automation_settings_service(db: AsyncSession = Depends(get_db)) -> Autom
     return AutomationSettingsService(
         location_repo=GmbLocationRepository(db),
         settings_repo=AutomationSettingsRepository(db),
+    )
+
+
+def get_review_query_service(db: AsyncSession = Depends(get_db)) -> ReviewQueryService:
+    return ReviewQueryService(
+        location_repo=GmbLocationRepository(db),
+        review_repo=GmbReviewRepository(db),
     )
 
 

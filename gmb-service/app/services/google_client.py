@@ -14,14 +14,22 @@ Findings"), not older tutorials:
     (`accounts.list`)
   - Location discovery: My Business Business Information API v1
     (`accounts.locations.list`)
-Review listing/reply (legacy My Business API v4) is Phase 2+ and
-deliberately not implemented here.
+  - Review listing (Phase 2): the LEGACY My Business API v4
+    (`accounts.locations.reviews.list`) — reviews never migrated to a
+    dedicated API when the rest of the old My Business API was split into
+    the newer per-purpose APIs above; this is current fact, not an
+    oversight (see docs/GMB_REVIEW_AUTOMATION_ARCHITECTURE.md).
 
-Untested against real Google servers in this environment (no live Google
+Untested against real Google servers in this environment: no live Google
 Cloud OAuth client, no public HTTPS redirect URI to receive a real
-callback) — same caveat instagram-service's `graph_client.py` documents for
-Meta. Field names for `accounts.locations.list`'s `readMask` should be
-double-checked against a live call on first real integration.
+callback, AND (as of Phase 2) this project's Business Profile API Access
+Request is still pending Google approval (0 QPM) — every real call against
+`gmb_reviews_base_url` is expected to fail regardless of code correctness
+until that approval completes. Field names for `accounts.locations.list`'s
+`readMask` and for the Review resource below should be double-checked
+against a live call once approved. Tests use `tests/fake_google_client.py`
+and `respx`-mocked HTTP, never a live Google server — see
+`tests/test_google_client_reviews.py`.
 """
 
 import re
@@ -51,6 +59,57 @@ _TOKEN_PARAM_RE = re.compile(r"((?:access_token|refresh_token|client_secret)=)[^
 
 def _redact_url(url: str) -> str:
     return _TOKEN_PARAM_RE.sub(rf"\1{_REDACTED}", url)
+
+
+# --- Review-sync error classification (Phase 2) ---
+# Distinct typed exceptions, not just `ExternalServiceException`, because
+# `review_sync_service.py`'s retry policy genuinely differs per case (see
+# each class) — same reasoning instagram-service's `graph_client.py` gives
+# for `MetaConsentRequiredError`/`MetaGraphRateLimitedError` being their
+# own types instead of one generic wrapper.
+class GoogleAuthExpiredError(ExternalServiceException):
+    """401 — the access token was rejected. `review_sync_service.py`
+    forces one token refresh and retries the same page once; if the
+    refresh itself fails, the account is marked disconnected."""
+
+
+class GooglePermissionDeniedError(ExternalServiceException):
+    """403 — insufficient permission, a missing/revoked scope, an
+    unverified location, or (as of Phase 2, expected for every live call)
+    this project's Business Profile API access not yet being approved.
+    Google does not reliably distinguish these causes in the response
+    body, so this is one exception type with the raw status/message
+    preserved via `_log_error` for operator diagnosis. Never retried.
+    """
+
+
+class GoogleResourceNotFoundError(ExternalServiceException):
+    """404 — the location or review resource no longer exists on Google's
+    side. Never retried; the location's sync attempt is marked failed for
+    this pass and picked up again next cycle in case it was transient."""
+
+
+class GoogleRateLimitedError(ExternalServiceException):
+    """429 — project-level or per-minute quota exceeded. Carries
+    `retry_after_seconds` parsed from Google's `Retry-After` header when
+    present, which `review_sync_service.py` prefers over its own computed
+    backoff delay."""
+
+    def __init__(self, message: str, *, retry_after_seconds: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+
+
+# Google's documented `starRating` enum (v4 Review resource) -> the 1-5
+# integer this project stores. STAR_RATING_UNSPECIFIED and anything
+# unrecognized map to None rather than guessing.
+_STAR_RATING_VALUES = {"ONE": 1, "TWO": 2, "THREE": 3, "FOUR": 4, "FIVE": 5}
+
+
+def parse_star_rating(value: str | None) -> int | None:
+    if not value:
+        return None
+    return _STAR_RATING_VALUES.get(value)
 
 
 class GoogleBusinessProfileClient:
@@ -227,3 +286,75 @@ class GoogleBusinessProfileClient:
             if not page_token:
                 break
         return locations
+
+    # ------------------------------------------------------------------
+    # Reviews (Phase 2, legacy My Business API v4)
+    # ------------------------------------------------------------------
+    async def list_reviews_page(
+        self,
+        *,
+        access_token: str,
+        location_resource: str,
+        page_token: str | None = None,
+        page_size: int = 50,
+    ) -> dict:
+        """`GET accounts.locations.reviews.list` — ONE page of reviews for
+        `location_resource` (e.g. "accounts/12345/locations/67890").
+        Full pagination is `review_sync_service.py`'s job, not this
+        client's — it fetches exactly one page per call so the caller can
+        apply its own bounded retry/backoff around each individual
+        request rather than restarting a whole multi-page walk on a
+        transient failure.
+
+        Response shape (verified against Google's current REST reference,
+        not an old tutorial): `{"reviews": [...], "averageRating": float,
+        "totalReviewCount": int, "nextPageToken": str}` — `nextPageToken`
+        is simply absent, not empty-string, when there is no next page.
+
+        Deliberately bypasses the generic `_request` helper (which
+        collapses every non-2xx status into one generic
+        `ExternalServiceException`, losing the status code) — reviews
+        sync needs to react differently to 401 vs. 403 vs. 404 vs. 429 vs.
+        5xx, so this does its own status-aware classification, the same
+        way instagram-service's `get_user_follow_status` bypasses its
+        client's generic `_get` for the same reason.
+        """
+        url = f"{self._settings.gmb_reviews_base_url}/{location_resource}/reviews"
+        params: dict = {"pageSize": page_size, "orderBy": "updateTime desc"}
+        if page_token:
+            params["pageToken"] = page_token
+
+        try:
+            response = await self._http.get(url, params=params, headers=self._auth_headers(access_token))
+        except httpx.HTTPError as exc:
+            logger.error("google_api.transport_error", extra={"url": _redact_url(url), "error": str(exc)})
+            raise ExternalServiceException(f"Google reviews.list request failed: {exc}") from exc
+
+        if response.status_code == 200:
+            return response.json() if response.content else {}
+
+        self._log_error(url=url, response=response)
+        if response.status_code == 401:
+            raise GoogleAuthExpiredError("Google rejected the access token for reviews.list (401)")
+        if response.status_code == 403:
+            raise GooglePermissionDeniedError(
+                f"Google denied reviews.list for {location_resource} (403): {response.text}"
+            )
+        if response.status_code == 404:
+            raise GoogleResourceNotFoundError(
+                f"Google reviews.list: resource not found (404): {location_resource}"
+            )
+        if response.status_code == 429:
+            retry_after_header = response.headers.get("Retry-After")
+            retry_after_seconds = None
+            if retry_after_header is not None:
+                try:
+                    retry_after_seconds = float(retry_after_header)
+                except ValueError:
+                    retry_after_seconds = None
+            raise GoogleRateLimitedError(
+                "Google reviews.list rate limited (429)", retry_after_seconds=retry_after_seconds
+            )
+        raise ExternalServiceException(
+            f"Google reviews.list failed ({response.status_code}) for {location_resource}: {response.text}"
+        )

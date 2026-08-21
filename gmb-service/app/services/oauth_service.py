@@ -136,7 +136,26 @@ class GmbOAuthService:
         )
         if not needs_refresh:
             return account.access_token
+        return await self._refresh(account)
 
+    async def force_refresh_access_token(self, account: GmbAccount) -> str:
+        """Unconditional refresh, bypassing the expiry check
+        `get_valid_access_token` applies. For the case that check can't
+        catch: a stored token that still *looks* unexpired but Google has
+        actually rejected (revoked externally, e.g. the merchant removed
+        Sendlo's access in their Google Account settings) — Phase 2's
+        review-sync-service calls this after a live 401 from Google, not
+        proactively. Raises the same way `get_valid_access_token` does if
+        there's no refresh_token or the refresh call itself fails.
+        """
+        return await self._refresh(account)
+
+    async def _refresh(self, account: GmbAccount) -> str:
+        """Shared refresh mechanics for both `get_valid_access_token`
+        (proactive, expiry-gated) and `force_refresh_access_token`
+        (reactive, called after a live 401) — identical Google call and
+        persistence, different caller-side trigger.
+        """
         if not account.refresh_token:
             raise ExternalServiceException(
                 "Google access token expired and no refresh_token is stored for this account"
@@ -147,6 +166,7 @@ class GmbOAuthService:
         if not new_access_token:
             raise ExternalServiceException("Google token refresh did not return an access_token")
 
+        now = datetime.now(timezone.utc)
         expires_in = token_response.get("expires_in")
         account.access_token = new_access_token
         if expires_in is not None:

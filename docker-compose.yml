@@ -217,6 +217,23 @@ services:
     expose:
       - "8000"
 
+  # Phase 2: polls enabled+connected locations for new/updated reviews and
+  # publishes gmb.review.discovered — see
+  # gmb-service/app/workers/review_sync_worker.py. Separate process from
+  # the API container (same image, different command), same reasoning as
+  # every other worker in this file: a slow/misbehaving Google call here
+  # must never affect gmb-service's own request/response endpoints.
+  gmb-review-sync-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: gmb-service/Dockerfile
+    container_name: sendlo-gmb-review-sync-worker
+    command: ["python", "-m", "app.workers.review_sync_worker"]
+    env_file:
+      - ./gmb-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- Analytics Platform ---
   analytics-service:
     <<: *service-defaults

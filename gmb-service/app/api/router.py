@@ -12,13 +12,13 @@ from app.api.v1.automation_settings import router as automation_settings_router
 from app.api.v1.business_context import router as business_context_router
 from app.api.v1.locations import router as locations_router
 from app.api.v1.oauth import router as oauth_router
+from app.api.v1.reviews import router as reviews_router
 
 api_router = APIRouter()
 api_router.include_router(oauth_router, tags=["gmb-oauth"])
 api_router.include_router(locations_router, tags=["gmb-locations"])
 api_router.include_router(business_context_router, tags=["gmb-business-context"])
 api_router.include_router(automation_settings_router, tags=["gmb-automation-settings"])
+api_router.include_router(reviews_router, tags=["gmb-reviews"])
 
-# Phase 2+ will mount review-sync/AI-generation-facing routers here, e.g.:
-# from app.api.v1.reviews import router as reviews_router
-# api_router.include_router(reviews_router, tags=["gmb-reviews"])
+# Phase 3+ will mount AI-generation-facing routers here.

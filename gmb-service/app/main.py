@@ -1,21 +1,25 @@
 """gmb-service entrypoint.
 
-Phase 1 scope: Google OAuth connect/callback, access/refresh token storage,
+Phase 1: Google OAuth connect/callback, access/refresh token storage,
 Business Profile account/location discovery, and admin-managed business
-context + automation settings CRUD. Review sync, AI generation, validation,
-and publishing are Phase 2+ — see docs/GMB_REVIEW_AUTOMATION_ARCHITECTURE.md.
+context + automation settings CRUD.
 
-No RabbitMQ wiring yet: nothing in this phase publishes or consumes events
-(Phase 1 is pure request/response CRUD), so there's no queue connection to
-open/close here — added when Phase 2's review-sync-worker needs one.
+Phase 2 adds review read APIs (`GET /gmb/locations/{id}/reviews`, `GET
+/gmb/reviews/{id}`) and the manual-sync trigger — all still plain
+request/response against this service's own database, so this API
+process still has no RabbitMQ connection to open/close here. The actual
+review synchronization and `gmb.review.discovered` publishing happen in
+the separate `review-sync-worker` process (see
+`app/workers/review_sync_worker.py`), not here — a slow/misbehaving
+Google call there must never affect this API's OAuth/CRUD endpoints.
 """
 
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.api.deps import google_client
 from app.api.router import api_router
+from app.core.google_client import google_client
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.db.session import database

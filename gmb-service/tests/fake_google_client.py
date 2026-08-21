@@ -7,6 +7,8 @@ enough to exercise `GmbOAuthService`/`LocationService` end to end.
 
 import uuid
 
+from sendlo_shared.exceptions import ExternalServiceException
+
 
 class FakeGoogleBusinessProfileClient:
     def __init__(
@@ -36,6 +38,18 @@ class FakeGoogleBusinessProfileClient:
         }
         self.revoked_tokens: list[str] = []
         self.refresh_calls = 0
+        # Set True to simulate a refresh_token that Google has revoked —
+        # `refresh_access_token` raises instead of returning a new token.
+        self.refresh_should_fail = False
+
+        # --- Review sync (Phase 2) ---
+        # location_resource -> queue of (dict page | Exception), consumed
+        # one per `list_reviews_page` call for that resource. A dict is
+        # returned as-is; an Exception instance is raised. Empty/missing
+        # queue returns one empty page (no reviews, no nextPageToken).
+        self.review_pages: dict[str, list] = {}
+        self.list_reviews_calls = 0
+        self.list_reviews_call_log: list[tuple[str, str | None]] = []
 
     async def close(self) -> None:
         pass
@@ -54,6 +68,8 @@ class FakeGoogleBusinessProfileClient:
 
     async def refresh_access_token(self, *, refresh_token: str) -> dict:
         self.refresh_calls += 1
+        if self.refresh_should_fail:
+            raise ExternalServiceException("Google token refresh failed: invalid_grant")
         return {"access_token": f"refreshed-{self.refresh_calls}", "expires_in": 3600}
 
     async def revoke_token(self, *, token: str) -> None:
@@ -67,3 +83,16 @@ class FakeGoogleBusinessProfileClient:
 
     async def list_locations(self, *, access_token: str, account_resource: str) -> list[dict]:
         return self.locations_by_account.get(account_resource, [])
+
+    async def list_reviews_page(
+        self, *, access_token: str, location_resource: str, page_token: str | None = None, page_size: int = 50
+    ) -> dict:
+        self.list_reviews_calls += 1
+        self.list_reviews_call_log.append((location_resource, page_token))
+        queue = self.review_pages.get(location_resource)
+        if not queue:
+            return {"reviews": []}
+        item = queue.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
