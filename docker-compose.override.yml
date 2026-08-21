@@ -58,3 +58,7 @@ services:
   admin-service:
     ports:
       - "8021:8000"
+
+  gmb-service:
+    ports:
+      - "8022:8000"

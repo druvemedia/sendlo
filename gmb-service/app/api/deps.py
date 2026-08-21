@@ -1,0 +1,70 @@
+"""FastAPI dependency wiring for gmb-service's routes."""
+
+import uuid
+
+from fastapi import Depends
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
+from app.db.session import get_db
+from app.repositories.automation_settings_repository import AutomationSettingsRepository
+from app.repositories.business_context_repository import BusinessContextRepository
+from app.repositories.gmb_account_repository import GmbAccountRepository
+from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.oauth_state_repository import OAuthStateRepository
+from app.services.automation_settings_service import AutomationSettingsService
+from app.services.business_context_service import BusinessContextService
+from app.services.google_client import GoogleBusinessProfileClient
+from app.services.location_service import LocationService
+from app.services.oauth_service import GmbOAuthService
+from sendlo_shared.security import build_current_user_id_dependency
+
+settings = get_settings()
+
+# One shared httpx client for the whole service, closed in main.py's
+# lifespan — same pattern as instagram-service's `graph_client` singleton.
+google_client = GoogleBusinessProfileClient(settings)
+
+
+def get_oauth_service(db: AsyncSession = Depends(get_db)) -> GmbOAuthService:
+    return GmbOAuthService(
+        settings=settings,
+        oauth_state_repo=OAuthStateRepository(db),
+        gmb_account_repo=GmbAccountRepository(db),
+        google_client=google_client,
+    )
+
+
+def get_location_service(db: AsyncSession = Depends(get_db)) -> LocationService:
+    return LocationService(
+        gmb_account_repo=GmbAccountRepository(db),
+        gmb_location_repo=GmbLocationRepository(db),
+        google_client=google_client,
+        oauth_service=get_oauth_service(db),
+    )
+
+
+def get_business_context_service(db: AsyncSession = Depends(get_db)) -> BusinessContextService:
+    return BusinessContextService(
+        location_repo=GmbLocationRepository(db),
+        context_repo=BusinessContextRepository(db),
+    )
+
+
+def get_automation_settings_service(db: AsyncSession = Depends(get_db)) -> AutomationSettingsService:
+    return AutomationSettingsService(
+        location_repo=GmbLocationRepository(db),
+        settings_repo=AutomationSettingsRepository(db),
+    )
+
+
+_get_current_user_id_str = build_current_user_id_dependency(
+    secret_key=settings.jwt_secret_key,
+    algorithm=settings.jwt_algorithm,
+    issuer=settings.jwt_issuer,
+    audience=settings.jwt_audience,
+)
+
+
+async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) -> uuid.UUID:
+    return uuid.UUID(user_id)

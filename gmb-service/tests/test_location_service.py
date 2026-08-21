@@ -1,0 +1,100 @@
+"""Service-layer tests for `LocationService`."""
+
+import uuid
+
+import pytest
+
+from app.core.config import get_settings
+from app.repositories.gmb_account_repository import GmbAccountRepository
+from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.oauth_state_repository import OAuthStateRepository
+from app.services.location_service import LocationService
+from app.services.oauth_service import GmbOAuthService
+from sendlo_shared.exceptions import NotFoundException
+from tests.fake_google_client import FakeGoogleBusinessProfileClient
+
+pytestmark = pytest.mark.asyncio
+
+
+async def _connected_account(db_session, google_client, user_id):
+    oauth_service = GmbOAuthService(
+        settings=get_settings(),
+        oauth_state_repo=OAuthStateRepository(db_session),
+        gmb_account_repo=GmbAccountRepository(db_session),
+        google_client=google_client,
+    )
+    url = await oauth_service.create_connect_request(user_id=user_id)
+    state = url.split("state=")[1]
+    return await oauth_service.handle_callback(code="auth-code", state=state), oauth_service
+
+
+def _make_location_service(db_session, google_client, oauth_service) -> LocationService:
+    return LocationService(
+        gmb_account_repo=GmbAccountRepository(db_session),
+        gmb_location_repo=GmbLocationRepository(db_session),
+        google_client=google_client,
+        oauth_service=oauth_service,
+    )
+
+
+async def test_discover_locations_upserts_and_returns_locations(db_session):
+    client = FakeGoogleBusinessProfileClient()
+    user_id = uuid.uuid4()
+    account, oauth_service = await _connected_account(db_session, client, user_id)
+    service = _make_location_service(db_session, client, oauth_service)
+
+    locations = await service.discover_locations(user_id=user_id, account_id=account.id)
+
+    assert len(locations) == 1
+    assert locations[0].google_location_resource == "accounts/12345/locations/67890"
+    assert locations[0].display_name == "Fake Location"
+    assert locations[0].enabled is False
+    assert locations[0].is_verified is True
+
+
+async def test_discover_locations_is_idempotent(db_session):
+    client = FakeGoogleBusinessProfileClient()
+    user_id = uuid.uuid4()
+    account, oauth_service = await _connected_account(db_session, client, user_id)
+    service = _make_location_service(db_session, client, oauth_service)
+
+    first = await service.discover_locations(user_id=user_id, account_id=account.id)
+    second = await service.discover_locations(user_id=user_id, account_id=account.id)
+
+    assert len(second) == 1
+    assert second[0].id == first[0].id
+
+
+async def test_discover_locations_rejects_other_users_account(db_session):
+    client = FakeGoogleBusinessProfileClient()
+    account, oauth_service = await _connected_account(db_session, client, uuid.uuid4())
+    service = _make_location_service(db_session, client, oauth_service)
+
+    with pytest.raises(NotFoundException):
+        await service.discover_locations(user_id=uuid.uuid4(), account_id=account.id)
+
+
+async def test_enable_then_disable_location(db_session):
+    client = FakeGoogleBusinessProfileClient()
+    user_id = uuid.uuid4()
+    account, oauth_service = await _connected_account(db_session, client, user_id)
+    service = _make_location_service(db_session, client, oauth_service)
+    locations = await service.discover_locations(user_id=user_id, account_id=account.id)
+    location_id = locations[0].id
+
+    enabled = await service.enable_location(user_id=user_id, location_id=location_id)
+    assert enabled.enabled is True
+
+    disabled = await service.disable_location(user_id=user_id, location_id=location_id)
+    assert disabled.enabled is False
+
+
+async def test_enable_location_rejects_other_users_location(db_session):
+    client = FakeGoogleBusinessProfileClient()
+    user_id = uuid.uuid4()
+    account, oauth_service = await _connected_account(db_session, client, user_id)
+    service = _make_location_service(db_session, client, oauth_service)
+    locations = await service.discover_locations(user_id=user_id, account_id=account.id)
+
+    with pytest.raises(NotFoundException):
+        await service.enable_location(user_id=uuid.uuid4(), location_id=locations[0].id)

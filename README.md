@@ -14,6 +14,7 @@ added in Milestone 10.5.
 - `automation-service` — automation CRUD, keyword matching engine (port 8017)
 - `webhook-service` — Meta webhook verification & ingestion (port 8018)
 - `payment-service` — Razorpay-backed one-time payments & subscriptions (port 8019)
+- `gmb-service` — Google Business Profile OAuth, location discovery, AI review-reply automation (port 8022)
 - `shared-lib` — shared config/database/cache/queue/security/logging code
 
 Since Milestone 10.5, a single Nginx reverse proxy also sits in front of

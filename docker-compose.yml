@@ -200,6 +200,23 @@ services:
     expose:
       - "8000"
 
+  # --- GMB Review Automation, Phase 1 ---
+  # Owns Google OAuth connect/callback, connected-account + discovered-
+  # location storage, and admin-managed business context/automation
+  # settings CRUD (see docs/GMB_REVIEW_AUTOMATION_ARCHITECTURE.md). Review
+  # sync/AI generation/publishing (Phase 2+) will add worker containers
+  # here following the same pattern as instagram-service's below.
+  gmb-service:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: gmb-service/Dockerfile
+    container_name: sendlo-gmb-service
+    env_file:
+      - ./gmb-service/.env
+    expose:
+      - "8000"
+
   # --- Analytics Platform ---
   analytics-service:
     <<: *service-defaults
@@ -304,6 +321,7 @@ services:
       - analytics-service
       - admin-service
       - notification-service
+      - gmb-service
     ports:
       - "${NGINX_HTTP_PORT:-8010}:80"
     volumes:

@@ -1,0 +1,24 @@
+"""Aggregates all gmb-service API routers under a single `api_router`.
+
+Every route is nested under `/gmb/*` (see each router's own paths) so
+Nginx can route the whole service by one prefix (`/api/v1/gmb`) without
+colliding with instagram-service's existing `/api/v1/oauth/*` and
+`/api/v1/accounts` routes — see infra/nginx/conf.d/sendlo.conf.
+"""
+
+from fastapi import APIRouter
+
+from app.api.v1.automation_settings import router as automation_settings_router
+from app.api.v1.business_context import router as business_context_router
+from app.api.v1.locations import router as locations_router
+from app.api.v1.oauth import router as oauth_router
+
+api_router = APIRouter()
+api_router.include_router(oauth_router, tags=["gmb-oauth"])
+api_router.include_router(locations_router, tags=["gmb-locations"])
+api_router.include_router(business_context_router, tags=["gmb-business-context"])
+api_router.include_router(automation_settings_router, tags=["gmb-automation-settings"])
+
+# Phase 2+ will mount review-sync/AI-generation-facing routers here, e.g.:
+# from app.api.v1.reviews import router as reviews_router
+# api_router.include_router(reviews_router, tags=["gmb-reviews"])
