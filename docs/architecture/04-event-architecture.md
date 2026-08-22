@@ -1,0 +1,163 @@
+# 04 — Event Architecture
+
+## 1. Current mechanics (reused as-is)
+
+One topic exchange, **`sendlo.events`**, one dead-letter exchange,
+**`sendlo.dlx`**. Every event is a Pydantic model in
+`shared-lib/sendlo_shared/event_bus/events.py`, subclassing `BaseEvent`
+(`event_id`, `event_name`, `event_version`, `correlation_id`,
+`occurred_at`), registered in `EVENT_REGISTRY` keyed by `event_name` —
+also the routing key. Consumers bind a queue to the routing keys they
+care about, declare their own DLQ (`<queue>.dlq`, shared `dead_letter_queue_arguments`
+helper), and deduplicate via a Redis lock
+`event_processed:{queue_name}:{event_id}` (7-day TTL, released on handler
+failure so a retried delivery isn't permanently blocked). This pattern is
+reused unchanged for every new event described below — it does not need
+to be redesigned, only extended.
+
+Correlation IDs propagate automatically: whatever `X-Request-ID` started
+the request is attached to every event published during it, so one
+end-to-end flow (comment → match → DM, or a future WhatsApp order → payment
+→ invoice) is traceable across every service's logs.
+
+## 1a. Event flow, end to end
+
+```mermaid
+flowchart LR
+    subgraph Producers
+        P1["webhook-service\n(comment.received)"]
+        P2["payment-service\n(subscription.*, payment.*)"]
+        P3["automation-service\n(automation.matched, workflow.published)"]
+        P4["Core Platform Service (future)\n(contact.*, order.*, appointment.*)"]
+        P5["Channel adapters (future)\n(whatsapp.*, etc.)"]
+    end
+
+    Exchange[["sendlo.events\n(topic exchange, routing key = event_name)"]]
+    DLX[["sendlo.dlx\n(dead-letter exchange)"]]
+
+    subgraph Consumers
+        C1["instagram-service workers"]
+        C2["usage-service"]
+        C3["analytics-service\n(27 event types today)"]
+        C4["notification-service\n(17 bound, 1 acted on today)"]
+        C5["Flow Runtime (future)"]
+        C6["Core Platform Service (future)"]
+    end
+
+    P1 & P2 & P3 & P4 & P5 --> Exchange
+    Exchange --> C1 & C2 & C3 & C4 & C5 & C6
+    Exchange -.->|"handler exception,\nnack without requeue"| DLX
+    DLX -.->|"per-queue &lt;queue&gt;.dlq"| Consumers
+```
+
+Every consumer binds only the routing keys it cares about; adding a new
+producer or a new consumer never requires touching any other producer or
+consumer, since the exchange is topic-routed and the registry is purely
+additive.
+
+## 2. Current event catalog (32 events, verified from `EVENT_REGISTRY`)
+
+| Domain | Events |
+|---|---|
+| Instagram account | `instagram_account.connected`, `instagram_account.profile_snapshot`, `instagram_status.changed` |
+| Instagram inbound | `comment.received`, `instagram_message.received`, `instagram_postback.received` |
+| Automation | `automation.matched` |
+| Workflow (execution) | `workflow.published`, `workflow_step.started`, `workflow_step.completed`, `workflow_step.failed`, `workflow.completed`, `follow_gate.checked` |
+| Instagram delivery | `dm.sent`, `public_reply.sent`, `link.clicked` (reserved, never published) |
+| Auth | `user.registered`, `user.logged_in`, `auth.security_event`, `capability.changed` |
+| GMB | `gmb.review.discovered`, `gmb.status.changed` |
+| Payment | `payment.succeeded`, `payment.failed`, `payment.refunded`, `payment.dispute_created` |
+| Subscription (v2) | `subscription.created`, `subscription.activated`, `subscription.renewed`, `subscription.cancelled`, `subscription.expired` |
+| Trial | `trial.started`, `trial.ended` |
+| Entitlement | `entitlement.changed`, `plan.free_changed` |
+
+Every `subscription.*` and `entitlement.changed` event already carries a
+full "billing-fact snapshot" (plan name, billing interval, amount,
+currency, renewal mode) rather than just an ID — added specifically so
+`analytics-service` never has to re-derive historical billing facts from a
+live, mutable `Plan` row. This is the reference pattern for any new event
+that represents a state change with commercial or reporting significance:
+**carry the facts, not just the reference**, since the referenced row can
+change or be deleted later.
+
+## 3. Consumer map (who listens to what, today)
+
+| Consumer | Bound events |
+|---|---|
+| `instagram-service` (4 workers) | `automation.matched`, `workflow.published`, `instagram_message.received`, `instagram_postback.received`, `entitlement.changed` |
+| `automation-service` (2 workers) | `comment.received`; `capability.changed`, `instagram_status.changed`, `entitlement.changed`, `plan.free_changed` |
+| `usage-service` | `automation.matched`, `dm.sent`, `public_reply.sent` |
+| `analytics-service` | all 27 events except the 5 GMB/`link.clicked`/reserved ones (full list in `00-current-state.md`) |
+| `notification-service` | 17 events, but only `workflow_step.failed` currently produces output (see §4) |
+
+## 4. Design gap this exposes, and how the target design closes it
+
+`notification-service` proves that **binding to an event is cheap, but
+acting on it requires an explicit rule** — 16 of its 17 bound event types
+are received and discarded today for lack of a matching
+`NotificationRule`. This is not an architecture flaw; it's evidence the
+event-bus/registry pattern already generalizes correctly — the missing
+piece is product configuration (rules/templates), not new plumbing. The
+same will be true for every future consumer: adding a new event to
+`EVENT_REGISTRY` is necessary but not sufficient — the consuming domain
+still needs its own rule/handler for that event to have an effect. Note
+this explicitly in any future work rather than assuming "the event exists"
+means "something happens."
+
+## 5. Future event namespaces (additive, same registry/exchange)
+
+New domains register new events the same way `payment.*`/`gmb.*` do today
+— no new exchange, no new registry mechanism, just new `BaseEvent`
+subclasses and `EVENT_REGISTRY` entries.
+
+| Namespace | Example events | Published by |
+|---|---|---|
+| `contact.*` | `contact.created`, `contact.updated`, `contact.identity_linked`, `contact.merged` | Core Platform Service |
+| `conversation.*` | `conversation.started`, `conversation.message_received`, `conversation.message_sent` | Core Platform Service / Channel adapters |
+| `whatsapp.*` | `whatsapp.message.received`, `whatsapp.message.sent`, `whatsapp.message.delivered`, `whatsapp.message.read` | WhatsApp channel (future, not built) |
+| `appointment.*` | `appointment.created`, `appointment.completed`, `appointment.cancelled` | Core Platform Service |
+| `order.*` | `order.created`, `order.paid`, `order.shipped`, `order.delivered` | Core Platform Service |
+| `invoice.*` | `invoice.created`, `invoice.paid` | Core Platform Service (business invoices) or `payment-service` (billing invoices) — see `03-data-architecture.md` §2 for which is which |
+| `integration.*` | `integration.connection_created`, `integration.connection_revoked`, `integration.action_failed` | `integration-service` |
+| `flow.*` | `flow.execution_started`, `flow.execution_completed`, `flow.execution_failed`, `flow.step_waiting` | Flow Runtime (generalized from today's `workflow.*`/`workflow_step.*`) |
+
+**Relationship to today's `workflow.*`/`workflow_step.*` events:** these
+are Instagram-specific today (published by automation-service/instagram-service).
+When the Flow Runtime generalizes (see `05-automation-architecture.md`),
+new `flow.*` events are added alongside them — `workflow.*` is not
+renamed or removed, since `analytics-service` and others already consume
+it by exact name. A future consumer that wants "any flow event regardless
+of channel" listens to both namespaces during the transition; nothing is
+forced to migrate on a deadline.
+
+## 6. Versioning rule
+
+`event_version` already exists on `BaseEvent` and is already used in
+practice (`subscription.*` events are `event_version=2`, having grown
+fields since v1). The rule going forward, matching that precedent:
+
+- **Adding an optional field** does not require a version bump.
+- **Adding a required field, or changing a field's meaning**, bumps
+  `event_version` and is treated the same as an API breaking change (see
+  `10-api-architecture.md`) — existing consumers must keep working against
+  the old shape until they're explicitly migrated, exactly as `analytics-service`
+  presumably already tolerates both `subscription.*` v1 and v2 shapes
+  today (verify at implementation time; don't assume without checking).
+- **Never remove an event name** a consumer already binds to. Deprecate by
+  ceasing to publish it only after confirming (by reading the actual
+  consumer code, not assuming) that nothing still depends on it.
+
+## 7. Retry / dead-letter / idempotency — reused, not redesigned
+
+Every future producer/consumer uses exactly what exists today:
+
+- Outbox pattern (durable row in the producer's own DB + a poller/worker)
+  for anything that must never silently lose an event — the same pattern
+  `webhook-service` and `payment-service` already use, and the pattern any
+  new Channel's inbound ingestion should copy exactly (see
+  `06-channel-architecture.md`).
+- Consumer-side Redis idempotency lock, DB-level unique constraints as the
+  hard backstop when Redis is unavailable (webhook-service and
+  payment-service both already do both, not just one).
+- Per-queue DLQ declared with the shared `dead_letter_queue_arguments`
+  helper — no new DLQ mechanism needed.

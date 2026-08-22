@@ -1,0 +1,265 @@
+# 00 — Current State (Audited)
+
+This is a code-verified inventory of the Sendlo backend as it exists today
+(audited 2026-08-22). It supersedes `docs/architecture.md`, which describes
+only 6 of the 10 services that now exist and is kept as historical record,
+not current fact.
+
+## 1. System at a glance
+
+Sendlo today automates one thing end-to-end in production — **"comment a
+keyword on an Instagram post → receive a DM"** — plus billing, and has a
+second automation surface (GMB review-reply) mid-rollout. It is 10
+independently-deployable FastAPI microservices sharing one Postgres
+instance (one schema per service), one RabbitMQ broker (one topic
+exchange), one Redis instance, and a shared library (`sendlo_shared`) that
+prevents the ten services from drifting into ten different conventions.
+
+```mermaid
+flowchart TB
+    subgraph Public["Public internet"]
+        Meta["Meta / Instagram"]
+        Google["Google Business Profile"]
+        Razorpay["Razorpay"]
+        Client["Frontend / mobile client\n(not in this repo)"]
+    end
+
+    Nginx["Nginx\n(single public entry point)"]
+
+    subgraph Services["FastAPI services (10)"]
+        Auth[auth-service :8015]
+        IG[instagram-service :8016]
+        Auto[automation-service :8017]
+        Webhook[webhook-service :8018]
+        Pay[payment-service :8019]
+        Analytics[analytics-service :8020]
+        Admin[admin-service :8021]
+        GMB[gmb-service :8022]
+        Usage[usage-service]
+        Notif[notification-service]
+    end
+
+    PG[(PostgreSQL\n10 schemas, 1 instance)]
+    Redis[(Redis)]
+    MQ[[RabbitMQ\nsendlo.events exchange]]
+    MinIO[(MinIO\navatars only)]
+
+    Client -->|HTTPS| Nginx
+    Meta -->|webhook| Nginx
+    Razorpay -->|webhook| Nginx
+
+    Nginx --> Auth & IG & Auto & Webhook & Pay & Analytics & Admin & GMB & Usage & Notif
+
+    IG <-->|OAuth/Graph API| Meta
+    GMB <-->|OAuth/My Business API| Google
+    Pay <-->|OAuth/API| Razorpay
+
+    Auth & IG & Auto & Webhook & Pay & Analytics & Admin & GMB & Usage & Notif --> PG
+    Auth & IG & Auto & Webhook & Pay & Analytics & Admin & GMB & Usage & Notif --> Redis
+    Auth & IG & Auto & Webhook & Pay & Analytics & Admin & GMB & Usage & Notif -.-> MQ
+    Auth --> MinIO
+```
+
+## 2. Service inventory
+
+| Service | Port | Purpose | Schema | Status | Production-critical | Safe to change |
+|---|---|---|---|---|---|---|
+| `auth-service` | 8015 | Registration, login, JWT issuance, OTP verification, Google OAuth, sessions, avatar | `auth` | Mature, complete | **Yes** — every other service depends on its JWTs | With care; sole JWT issuer for the whole platform |
+| `instagram-service` | 8016 | Meta OAuth, token lifecycle, Graph API, DM/reply sending, workflow **execution** engine, media sync | `instagram` | Mature, actively evolved | **Yes** — real user-facing automation | With care; heaviest test suite, most consumers |
+| `automation-service` | 8017 | Automation rule CRUD, keyword matching, workflow **definition**/authoring, message templates | `automation` | Mature | **Yes** | With care; `automation.matched`/`workflow.published` have real consumers |
+| `webhook-service` | 8018 | Meta webhook signature verification + durable outbox → events | `webhook` | Mature, stable, narrow | **Yes** — Meta's only entry point | Low risk to extend (new event types), high risk to touch ingestion path |
+| `payment-service` | 8019 | Razorpay billing: checkout, subscriptions, invoices, refunds, plan/feature catalog | `payment` | Mature, has its own RUNBOOK | **Yes — real money** | Only with the RUNBOOK's operational discipline in mind |
+| `analytics-service` | 8020 | Consumes 27 event types, aggregates daily creator + platform metrics | `analytics` | Mature | Moderate — reporting only, not on any write path | Safe to extend (new consumed events), never safe to make it a dependency of a write path |
+| `admin-service` | 8021 | Admin auth/RBAC, thin audited proxy to every service's `/internal/*` | `admin` | Mature | Moderate — internal tooling, not creator-facing | Safe to extend |
+| `gmb-service` | 8022 | Google Business Profile OAuth, location discovery, review sync (read-only) | `gmb` | **In progress** — Phase 1+2 of a longer plan; Phase 3/5/6 (AI reply, publishing) not built | Low today (no automated Google-facing writes yet) | Safe, but see risk below (legacy API access pending Google approval) |
+| `usage-service` | — (internal only) | Records/reports plan-usage consumption; not on the enforcement hot path | `usage` | Mature, narrower scope than its name suggests | Low — reporting only | Safe to extend |
+| `notification-service` | — (internal only) | Templates, rules, deliveries, campaigns, preferences, device tokens across email/in-app/push | `notification` | Code mature; **product integration thin** (see §7) | Low today (few live triggers) | Safe to extend — this is the natural place to wire new event→notification rules |
+| `shared-lib` (`sendlo_shared`) | n/a | Config, DB, Redis, RabbitMQ, event bus, security, responses, logging, middleware, app factory | n/a | Mature | **Yes — every service depends on it** | Only additively; a breaking change here breaks all 10 services at once |
+
+No CI/CD pipeline exists anywhere in this repository (verified — no
+`.github/workflows/`, no other CI config). Deployments and merges are
+gated only by manual review and each service's own test suite.
+
+## 3. Database
+
+One physical PostgreSQL instance (`sendlo`), one schema per service,
+enforced in code (not just convention) via `sendlo_shared.models.build_base(schema)`,
+which bakes the schema name into every model's metadata so generated SQL
+is always schema-qualified. **No service's ORM models reference another
+service's tables — there are no cross-schema foreign keys anywhere in the
+codebase.** Cross-service references (e.g. `user_id` on every non-auth
+table) are plain UUID columns, trusted from the verified JWT, not FKs. This
+is the single most important existing constraint for any future universal
+Contact / Workspace model — see `03-data-architecture.md` and
+`08-contact-architecture.md`.
+
+| Schema | Owning service | Key tables |
+|---|---|---|
+| `auth` | auth-service | `users`, `sessions`, `login_attempts` |
+| `instagram` | instagram-service | `instagram_accounts`, `oauth_states`, `message_deliveries`, `workflow_versions`, `workflow_executions`, `workflow_execution_steps`, `creator_media` |
+| `automation` | automation-service | `automations`, `workflows`, `workflow_steps`, `message_templates` |
+| `webhook` | webhook-service | `events` (doubles as transactional outbox) |
+| `payment` | payment-service | `plans`, `subscriptions`, `payments`, `invoices`, `webhook_events` (outbox), `features`, `subscription_entitlement_overrides`, `audit_log` |
+| `analytics` | analytics-service | `raw_events`, `daily_workspace_metrics`, `daily_platform_metrics`, `daily_active_entities` |
+| `admin` | admin-service | `admin_users`, `admin_roles`, `permissions`, `role_permissions`, `admin_user_roles`, `admin_sessions`, `admin_audit_log`, `deletion_operations`, `deletion_operation_steps` |
+| `gmb` | gmb-service | `gmb_accounts`, `gmb_locations`, `gmb_reviews`, `gmb_automation_settings`, `gmb_business_context`, `oauth_states` |
+| `usage` | usage-service | `usage_periods`, `usage_ledger` |
+| `notification` | notification-service | `notification_templates`, `notification_template_versions`, `notification_rules`, `notification_deliveries`, `notification_campaigns`, `notification_preferences`, `device_tokens`, `in_app_notifications` |
+
+Each service migrates its own schema independently via its own Alembic
+history. **There is no `Workspace`/`Organization`/`Tenant` table or concept
+anywhere in the codebase** (confirmed by direct search across every
+service and shared-lib) — every table is scoped to a flat `user_id`
+representing one creator account. This is the central structural gap
+between today's system and the target multi-tenant platform; see
+`09-security-tenancy.md` §"Introducing tenancy without a rewrite".
+
+## 4. Events
+
+All inter-service async communication flows through one topic exchange,
+**`sendlo.events`**, with one dead-letter exchange, **`sendlo.dlx`**. Every
+event is a typed Pydantic model in `shared-lib/sendlo_shared/event_bus/events.py`,
+registered in `EVENT_REGISTRY` by `event_name` (also the routing key). See
+`04-event-architecture.md` for the full catalog (32 events today) and how
+it extends to new domains. Idempotency is uniform: consumers acquire a
+Redis lock `event_processed:{queue_name}:{event_id}` (7-day TTL) before
+handling, released on failure so retried/redelivered messages aren't
+permanently blocked; `notification-service` deliberately opts out of this
+in favor of DB-level unique constraints (cross-consumer key collisions were
+a concern there).
+
+## 5. Background workers
+
+21 worker containers exist today (same Docker image as their API sibling,
+different `command:`), because every service follows the same rule: **the
+API process never does slow background work.**
+
+| Worker | Service | Role |
+|---|---|---|
+| `outbox-worker` | webhook | Resolves account, publishes comment/message/postback events |
+| `comment-consumer` | automation | Matches `comment.received` against automations |
+| `automation-matched-consumer` | instagram | Executes legacy single-step DM/reply on match |
+| `workflow-definition-consumer` | instagram | Materializes published workflow definitions |
+| `workflow-worker` | instagram | Executes multi-step workflows |
+| `workflow-interaction-consumer` | instagram | Advances `WAIT_FOR_MESSAGE` steps on inbound message/postback |
+| `dm-delivery-worker` | instagram | Delivers queued DMs |
+| `watermark-cache-consumer` | instagram | Rebuilds watermark config cache on entitlement change |
+| `token-refresh-worker` | instagram | Proactive Meta token refresh |
+| `profile-refresh-worker` | instagram | Periodic IG profile enrichment |
+| `media-url-refresh-worker` | instagram | Refreshes expiring media URLs |
+| `capability-cache-consumer` | automation | Rebuilds capability/entitlement Redis cache |
+| `payment-outbox-worker` | payment | Dispatches Razorpay webhook events → domain events |
+| `subscription-worker` | payment | Reconciliation safety net (missed webhooks, grace/period sweeps) |
+| `gmb-review-sync-worker` | gmb | Polls Google for new/changed reviews |
+| `usage-event-consumer` | usage | Ledgers `automation.matched`/`dm.sent`/`public_reply.sent` |
+| `analytics-event-consumer` | analytics | Ingests 27 event types into `raw_events` |
+| `analytics-aggregation-worker` | analytics | Hourly rollup into daily metric tables |
+| `notification-event-consumer` | notification | Consumes 17 event types (see §7) |
+| `notification-scheduled-poller` | notification | Polls 3 peer services for "-soon" conditions |
+| `notification-dispatch-worker` | notification | Renders + sends via email/in-app/push providers |
+
+Workers have no HTTP port; Docker healthchecks poll a filesystem heartbeat
+file (`sendlo_shared.health.run_heartbeat`) instead of `curl`.
+
+## 6. External integrations
+
+| Provider | Used by | Purpose | Auth mechanism | Notes |
+|---|---|---|---|---|
+| Meta / Instagram Graph API | instagram-service, webhook-service | OAuth, DM/reply sending, media | Instagram Login OAuth (business login), webhook HMAC | Token encrypted at rest (Fernet); one identity = one account |
+| Google (Business Profile) | gmb-service | OAuth, location discovery, review sync | Google OAuth 2.0, `offline`+`consent` | Polling only — legacy My Business API v4 has no webhook/push option; **review-read access is pending Google's separate API approval as of the last audited commit** |
+| Razorpay | payment-service | Checkout, subscriptions, refunds | API key + webhook HMAC | Concrete, non-interfaced `RazorpayProvider` class — no `PaymentProvider` abstraction exists yet (flagged in the service's own audit doc) |
+| MSG91 | auth-service | Phone OTP delivery | API key | — |
+| SMTP | auth-service, notification-service | Email (OTP, notifications) | Credentials | notification-service's email provider is real (`aiosmtplib`), fully implemented |
+| APNs / FCM / WebPush | notification-service | Push notifications | Provider credentials | Code-complete; **no live credentials configured in any environment audited** |
+| MinIO | auth-service | Avatar object storage | Access/secret key | The **only** object storage in the codebase; `docs/frontend-integration/00-overview.md` and `07-env-vars-best-practices-checklist.md` incorrectly state no object storage exists — see `13-compatibility-rules.md` |
+
+There is no generic "integration" or "connector" framework today — each
+external provider is bespoke code inside the one service that needs it.
+This is the gap `07-integration-architecture.md` addresses.
+
+## 7. Automation reality check
+
+Two genuinely different pieces of "automation" exist today, and neither is
+channel-independent:
+
+- **automation-service** owns automation *definitions*: a keyword-match
+  rule optionally attached to a **linear, versioned, multi-step workflow**
+  (`workflows`/`workflow_steps`). There is **no branching** — `WorkflowStep.condition`
+  is a real column that is never read by any code path. Step types
+  (`SEND_DM`, `PUBLIC_REPLY`, `HIDE_COMMENT`, `WAIT_FOR_MESSAGE`,
+  `FOLLOW_GATE`) are Instagram-specific, hardcoded in a shared enum.
+- **instagram-service** owns workflow *execution* — a separate,
+  Instagram-only engine (`WorkflowExecution`/`WorkflowExecutionStep`,
+  a `StepExecutor` protocol) materialized from automation-service's
+  published definitions via an event, never a live call.
+
+This "definition service" / "execution service" split, connected only by
+an event + immutable versioning, is a real, working precedent worth
+reusing for a channel-independent flow engine — see
+`05-automation-architecture.md`.
+
+**notification-service's rules engine** (`event/scheduled-check →
+notification_key → N channel providers`) is a better structural analog for
+channel-independent dispatch than automation-service's step types, but it
+is currently under-integrated: it's wired to consume 17 event types, but
+only **one** (`workflow_step.failed`) plus 3 scheduled "-soon" checks
+actually produce a notification today — the rest are received and silently
+discarded for lack of a matching rule. This is a real product gap, not a
+bug, and a natural place to extend rather than an area of architectural
+risk.
+
+## 8. Authentication, authorization, tenancy
+
+- **Identity, not tenancy.** JWTs (`sendlo_shared.security.jwt`, HS256)
+  carry `sub` (user id), `type`, `exp`, `iat`, `jti`, `sid` — no role claim,
+  no workspace/tenant claim. Every service's authorization beyond "who is
+  this" is local logic (ownership checks, the Redis-backed
+  capability/entitlement gate), not a platform-wide RBAC.
+- **admin-service is a fully separate trust domain** — a different JWT
+  secret/audience, 6 fixed roles, ~25 permission codes (verified from
+  Alembic migrations, not from any single prose doc — several existing
+  docs undercounted this). It holds no shadow copy of business data; every
+  mutation is a synchronous, audited HTTP call to the owning service's
+  `/internal/*` routes, gated by a shared-secret `ADMIN_SERVICE_CREDENTIAL`.
+- **No workspace/organization/tenant entity exists anywhere.** Every
+  business is exactly one `auth.users` row. See `09-security-tenancy.md`
+  for how this changes without breaking every existing table's `user_id`
+  column.
+
+## 9. Frontend contracts
+
+**No frontend or mobile codebase exists in this repository.** Everything
+under `docs/frontend-integration/` and `docs/admin-frontend-integration/`
+is a contract for an external, not-in-repo client — treat every documented
+endpoint, response shape, and error code there as consumed by real code
+that cannot be inspected directly, and therefore as immovable without an
+explicit, coordinated versioned change. See `10-api-architecture.md` and
+`13-compatibility-rules.md`.
+
+## 10. Known risks and gaps (from this audit)
+
+| Risk | Detail | Where addressed |
+|---|---|---|
+| **Committed credentials** | `secrets/AuthKey_*.p8` (Apple) and `secrets/*firebase-adminsdk*.json` (Firebase) are tracked in git; the `.gitignore` patterns meant to exclude them are present but commented out — a prior "Gate 9 hardening" fix appears to have regressed | `09-security-tenancy.md` |
+| **No tenancy model** | Every table is scoped to `user_id`, not a workspace — blocks the multi-tenant integration/channel/automation vision as stated | `09-security-tenancy.md`, `03-data-architecture.md` |
+| **No integration/connector abstraction** | Each external provider is bespoke, in one service; adding a second payment provider or any customer-owned integration requires new architecture, not just new code | `07-integration-architecture.md` |
+| **No channel abstraction** | Step types and event names are Instagram-specific; a second inbound channel (WhatsApp) cannot be added without first introducing the abstraction | `06-channel-architecture.md` |
+| **No branching/conditional automation** | `WorkflowStep.condition` is unused; today's flows are strictly linear | `05-automation-architecture.md` |
+| **No tracing/metrics** | `sendlo_shared.tracing`/`metrics` are explicit no-op placeholders; `ENABLE_TRACING`/`ENABLE_METRICS` flags exist but do nothing | `12-observability.md` |
+| **No CI/CD** | No pipeline configuration anywhere in the repo | `11-infrastructure.md`, `12-observability.md` |
+| **GMB legacy API dependency** | Review sync depends on Google's legacy My Business API v4, reported in code as pending a separate access-approval request | `06-channel-architecture.md` |
+| **Missing referenced doc** | gmb-service's code repeatedly cites `docs/GMB_REVIEW_AUTOMATION_ARCHITECTURE.md` as its design source of truth; that file does not exist in the repo or git history | `13-compatibility-rules.md` |
+| **Stale docs** | `docs/architecture.md` (missing 4 services), `docs/frontend-integration/00-overview.md` and `07-env-vars-best-practices-checklist.md` (claim no object storage exists; false) | `13-compatibility-rules.md` |
+| **No `PaymentProvider` interface** | `RazorpayProvider` is a concrete class injected directly; Razorpay ID formats are baked into domain models — flagged as the one deferred piece before a second payment provider is added | `07-integration-architecture.md` |
+
+## 11. Tests
+
+Every service has its own `tests/` directory with real, substantial
+coverage (roughly, from most to least extensively tested: payment-service
+~450 tests, instagram-service and notification-service ~300 each,
+automation-service ~300, admin-service ~180, auth-service ~211,
+usage/analytics/gmb/webhook in the 50-100 range, shared-lib ~19 files).
+Coverage is concentrated on the highest-risk logic in each service
+(webhook signature verification, subscription state machines, workflow
+validation, keyword matching) rather than spread evenly — a genuinely
+tested codebase, not scaffolding.
