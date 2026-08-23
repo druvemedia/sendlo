@@ -166,6 +166,15 @@ jobs:
       # on their usual dev ports; usage-service and notification-service
       # have none by design (see docker-compose.ci.yml), hence the CI-only
       # ports there.
+      #
+      # ADMIN_SERVICE_CREDENTIAL: the 5 sibling containers above are pinned
+      # to this exact value via docker-compose.ci.yml's `environment:`
+      # overrides (see that file's own comment for why — their .env.example
+      # files disagree with each other and with shared-lib's code default).
+      # admin-service itself runs natively here, not in a container, so it
+      # needs the same value supplied the same way every other env var in
+      # this step is: via $GITHUB_ENV, for its own "Run admin-service
+      # tests" step below.
       - name: (admin-service only) Point at sibling services
         if: matrix.service == 'admin-service'
         run: |
@@ -175,6 +184,7 @@ jobs:
             echo "ANALYTICS_SERVICE_URL=http://localhost:8020"
             echo "USAGE_SERVICE_URL=http://localhost:8023"
             echo "NOTIFICATION_SERVICE_URL=http://localhost:8024"
+            echo "ADMIN_SERVICE_CREDENTIAL=admin-service-ci-credential-2026"
           } >> "$GITHUB_ENV"
 
       # No service runs migrations on startup (verified: no `alembic

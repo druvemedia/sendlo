@@ -28,12 +28,40 @@
 #    them from the runner host, so this overlay publishes them on
 #    CI-only ports. This does not change local dev or production, where
 #    this file is never loaded.
+#
+# 3. admin-service's real .env.example and its 5 siblings' .env.example
+#    files disagree on the placeholder value of ADMIN_SERVICE_CREDENTIAL
+#    (three different strings across the six files, none matching
+#    shared-lib's own code-level default either) — a pre-existing repo
+#    inconsistency, not something introduced here. In CI, admin-service
+#    itself runs with no `.env` at all (native process on the runner), so
+#    it uses the code default, while each sibling container gets whatever
+#    its own copied `.env.example` says — guaranteed to mismatch, causing
+#    every real proxied call to fail with 401. Rather than editing any
+#    `.env.example` (a real-deployment-facing file), this overlay pins one
+#    explicit, consistent, CI-only credential on the 5 sibling containers;
+#    the CI workflow sets the identical value for admin-service's own
+#    pytest environment. `environment:` always wins over `env_file:`
+#    regardless of merge order, so this is guaranteed to apply.
 services:
   minio:
     environment:
       MINIO_ROOT_USER: sendlo
       MINIO_ROOT_PASSWORD: ci-only-throwaway-minio-password
+  auth-service:
+    environment:
+      ADMIN_SERVICE_CREDENTIAL: admin-service-ci-credential-2026
+  payment-service:
+    environment:
+      ADMIN_SERVICE_CREDENTIAL: admin-service-ci-credential-2026
   usage-service:
     ports: ["8023:8000"]
+    environment:
+      ADMIN_SERVICE_CREDENTIAL: admin-service-ci-credential-2026
   notification-service:
     ports: ["8024:8000"]
+    environment:
+      ADMIN_SERVICE_CREDENTIAL: admin-service-ci-credential-2026
+  analytics-service:
+    environment:
+      ADMIN_SERVICE_CREDENTIAL: admin-service-ci-credential-2026
