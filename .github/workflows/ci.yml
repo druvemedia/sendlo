@@ -150,8 +150,25 @@ jobs:
         working-directory: ${{ matrix.service }}
         run: alembic upgrade head
 
+      # Every service's tests import `app.*`, assuming the service's own
+      # directory (not tests/) is importable. 9 of the 10 services get this
+      # for free from pytest's own import-mode: each has a tests/__init__.py,
+      # so pytest walks up to the service root (the first ancestor without
+      # an __init__.py) and inserts *that* onto sys.path. usage-service is
+      # missing tests/__init__.py, so pytest instead inserts tests/ itself,
+      # and `import app` fails with "No module named 'app'" — reproduced
+      # locally with plain `pytest`, so it isn't CI-specific, but the fix
+      # here is CI-only, per this task's scope: set PYTHONPATH explicitly so
+      # every service's own directory is on sys.path regardless of whether
+      # its tests/ package has an __init__.py, rather than adding the
+      # missing file or any sys.path hack to a test file. Applied to every
+      # matrix entry, not just usage-service, since it's a shared, additive
+      # safety net (harmless where pytest already resolves this on its own)
+      # rather than a per-service special case.
       - name: Run ${{ matrix.service }} tests
         working-directory: ${{ matrix.service }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}/${{ matrix.service }}
         run: pytest
 
       - name: Tear down infrastructure

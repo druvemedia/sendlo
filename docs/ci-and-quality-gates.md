@@ -119,6 +119,31 @@ the requirements file). The workflow therefore runs the install step with
 documented local dev flow (`cd auth-service && pip install -r requirements.txt`).
 If you ever see this exact error while changing the workflow, this is why.
 
+## Known gotcha: `usage-service` needs `PYTHONPATH` set explicitly
+
+The first real CI run failed on `usage-service` with
+`ModuleNotFoundError: No module named 'app'` while collecting
+`tests/conftest.py`. Root cause, confirmed by reproducing it locally with
+plain `pytest` (no CI involved): `usage-service/tests/` is the **only**
+`tests/` directory across the 10 services without its own `__init__.py`.
+pytest's default import mode inserts a test file's own directory onto
+`sys.path` unless that directory is itself a package (i.e. unless it has
+`__init__.py`), in which case pytest walks up to the first ancestor that
+*isn't* a package and inserts that instead. For the other 9 services, that
+walk reaches the service root (since `tests/__init__.py` exists but
+`<service>/__init__.py` doesn't), making `app` importable as a sibling
+package. For `usage-service`, with no `tests/__init__.py`, the walk stops
+at `tests/` itself, and `app` is never on `sys.path`.
+
+This isn't a CI-specific bug — a developer running plain `pytest` from
+inside `usage-service/` locally hits the exact same error. The fix applied
+here is CI-only, per this phase's scope (no test files were added or
+changed): the `service-tests` matrix job sets `PYTHONPATH` to the
+service's own absolute directory before running `pytest`, for every
+service in the matrix (not just `usage-service`) — harmless for the 9
+services that already resolve this correctly on their own, and it fixes
+`usage-service` without touching `usage-service/tests/` at all.
+
 ## Reproducing CI locally
 
 ```bash
@@ -166,8 +191,10 @@ end-to-end.
   `alembic upgrade head` + `pytest` pass end-to-end in *this* environment
   was intentionally not done after discovering this repo's working
   directory has a live, already-running Sendlo stack attached to it (see
-  the gotcha above) — the first true end-to-end proof of this workflow is
-  its first real run in GitHub Actions, on a clean runner.
+  the gotcha above). **Update**: the workflow's first real GitHub Actions
+  run did happen, and did catch a real issue — `usage-service`'s missing
+  `tests/__init__.py` (see the dedicated gotcha section above) — which is
+  exactly the outcome this note anticipated.
 - **Whether every existing test currently passes is not independently
   re-verified by this task** — this environment's live stack made a full
   local test run inadvisable to attempt (see above), and no CI existed
