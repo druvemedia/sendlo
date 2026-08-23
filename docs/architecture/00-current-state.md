@@ -76,9 +76,15 @@ flowchart TB
 | `notification-service` | — (internal only) | Templates, rules, deliveries, campaigns, preferences, device tokens across email/in-app/push | `notification` | Code mature; **product integration thin** (see §7) | Low today (few live triggers) | Safe to extend — this is the natural place to wire new event→notification rules |
 | `shared-lib` (`sendlo_shared`) | n/a | Config, DB, Redis, RabbitMQ, event bus, security, responses, logging, middleware, app factory | n/a | Mature | **Yes — every service depends on it** | Only additively; a breaking change here breaks all 10 services at once |
 
-No CI/CD pipeline exists anywhere in this repository (verified — no
-`.github/workflows/`, no other CI config). Deployments and merges are
-gated only by manual review and each service's own test suite.
+**Update (Phase 0B, CI Foundation):** a CI quality gate now exists —
+`.github/workflows/ci.yml` runs every service's existing test suite (plus
+`shared-lib`'s) against real Postgres/Redis/RabbitMQ/MinIO on every PR and
+push to `main`. It adds no linting/formatting/type-checking, since none
+existed in this codebase to reuse — see `docs/ci-and-quality-gates.md` for
+the full audit and design rationale. Before this, deployments and merges
+were gated only by manual review and each service's own test suite run by
+hand; that description is otherwise still accurate — this is a quality
+*gate*, not a deployment pipeline.
 
 ## 3. Database
 
@@ -246,7 +252,7 @@ explicit, coordinated versioned change. See `10-api-architecture.md` and
 | **No channel abstraction** | Step types and event names are Instagram-specific; a second inbound channel (WhatsApp) cannot be added without first introducing the abstraction | `06-channel-architecture.md` |
 | **No branching/conditional automation** | `WorkflowStep.condition` is unused; today's flows are strictly linear | `05-automation-architecture.md` |
 | **No tracing/metrics** | `sendlo_shared.tracing`/`metrics` are explicit no-op placeholders; `ENABLE_TRACING`/`ENABLE_METRICS` flags exist but do nothing | `12-observability.md` |
-| **No CI/CD** | No pipeline configuration anywhere in the repo | `11-infrastructure.md`, `12-observability.md` |
+| **No CI/CD** | ~~No pipeline configuration anywhere in the repo~~ — **resolved for the test-gate portion in Phase 0B**: a GitHub Actions workflow now runs every service's test suite on PRs/pushes to `main`. Deployment automation is still manual. | `11-infrastructure.md`, `12-observability.md`, `docs/ci-and-quality-gates.md` |
 | **GMB legacy API dependency** | Review sync depends on Google's legacy My Business API v4, reported in code as pending a separate access-approval request | `06-channel-architecture.md` |
 | **Missing referenced doc** | gmb-service's code repeatedly cites `docs/GMB_REVIEW_AUTOMATION_ARCHITECTURE.md` as its design source of truth; that file does not exist in the repo or git history | `13-compatibility-rules.md` |
 | **Stale docs** | `docs/architecture.md` (missing 4 services), `docs/frontend-integration/00-overview.md` and `07-env-vars-best-practices-checklist.md` (claim no object storage exists; false) | `13-compatibility-rules.md` |

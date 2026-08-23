@@ -1,0 +1,23 @@
+# CI-only Docker Compose overlay.
+#
+# Used exclusively by .github/workflows/ci.yml, via an explicit `-f` flag
+# alongside docker-compose.yml and docker-compose.override.yml. It is never
+# loaded by a plain `docker compose up` (local dev or production), and
+# nothing in docker-compose.yml or docker-compose.override.yml references
+# it — this file changes nothing about local development or production.
+#
+# It exists for exactly one reason: docker-compose.yml hardcodes a literal
+# MinIO root password rather than reading it from an environment variable,
+# so CI cannot supply its own value the normal way. Rather than have CI
+# depend on (and duplicate) that committed value, this overlay gives the
+# CI-only MinIO container its own throwaway credentials — used only to talk
+# to a MinIO instance that exists for the lifetime of one CI job and is
+# discarded immediately after. See docs/architecture/09-security-tenancy.md
+# §1 for the existing, separate finding about committed credentials — this
+# file does not address that finding, it just avoids adding a new dependency
+# on it.
+services:
+  minio:
+    environment:
+      MINIO_ROOT_USER: sendlo
+      MINIO_ROOT_PASSWORD: ci-only-throwaway-minio-password

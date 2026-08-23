@@ -65,18 +65,22 @@ this codebase already follows elsewhere (e.g. `sendlo_shared.period`'s
 triplicated logic once three services needed it — the same threshold
 applies here).
 
-## 4. CI/CD — a real gap, not a design decision
+## 4. CI/CD
 
-**No CI/CD pipeline exists anywhere in this repository** (verified —
-no `.github/workflows/`, no other CI config of any kind). Every service's
-substantial test suite runs only when someone remembers to run it
-manually. This is not something the architecture documentation can fix by
-itself, but it is worth stating plainly as a recommended near-term
-investment independent of the multi-channel platform work: at minimum, a
-pipeline that runs each changed service's `pytest` suite on every PR would
-catch regressions this audit found no other safety net for. See
-`12-observability.md` for how this relates to the broader "no automated
-gate before merge" gap.
+**Phase 0B (CI Foundation) added a test-gate**: `.github/workflows/ci.yml`
+runs every service's existing `pytest` suite (plus `shared-lib`'s) against
+real Postgres/Redis/RabbitMQ/MinIO on every PR and push to `main`, using
+the project's own `docker-compose.yml` for infrastructure rather than
+reimplementing it. It adds no lint/format/type-check stage, since none
+existed in this codebase to reuse. Full audit and rationale:
+`docs/ci-and-quality-gates.md`.
+
+This closes the "no automated gate before merge" gap for tests
+specifically. **Deployment automation is still entirely manual** —
+nothing in Phase 0B builds/pushes images or deploys anything; that remains
+a real gap and a reasonable next investment, independent of the
+multi-channel platform work. See `12-observability.md` for how this
+relates to the broader observability gap (Phase 0C, not yet started).
 
 ## 5. Secrets and configuration management
 

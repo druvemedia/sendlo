@@ -163,6 +163,9 @@ tolerate), **stop and say so explicitly** rather than making it silently.
   meant to exclude them are present but commented out. See
   `09-security-tenancy.md`. Do not add more real secrets to that directory
   or anywhere else in the tree.
-- There is no CI/CD pipeline in this repository today (see
-  `11-infrastructure.md`). Don't assume a merge is gated by anything beyond
-  manual review.
+- A CI test-gate exists (`.github/workflows/ci.yml`, Phase 0B): every
+  service's existing test suite runs on PRs and pushes to `main`, against
+  real Postgres/Redis/RabbitMQ/MinIO. There is still no lint/format/type-check
+  stage (none existed in the codebase to reuse) and no deployment
+  automation — see `docs/ci-and-quality-gates.md`. Don't assume a merge is
+  gated by anything beyond tests passing plus manual review.

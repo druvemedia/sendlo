@@ -1,0 +1,159 @@
+# Sendlo Backend CI — quality gate for the existing 10 services + shared-lib.
+#
+# Scope (Phase 0B — CI Foundation): this workflow only runs what the repo
+# already has. There is no linter, formatter, or type checker configured
+# anywhere in this codebase today (verified: no ruff/black/mypy/flake8 in
+# any requirements.txt or pyproject.toml), so none of those stages exist
+# here — adding one is a separate, deliberate decision, not part of this
+# task. See docs/architecture/00-current-state.md and
+# docs/ci-and-quality-gates.md for the full audit this workflow is based on.
+#
+# Every service's test suite is written against real Postgres/Redis/RabbitMQ
+# (and, for auth-service only, real MinIO) rather than mocks — that's this
+# codebase's own established testing philosophy (see the docstrings in e.g.
+# auth-service/tests/test_auth_api.py and 50+ other test files), so this
+# workflow provides real infrastructure via the project's own
+# docker-compose.yml instead of reimplementing it as GitHub Actions
+# `services:` containers.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.13"
+  # Every service's Settings default database_url/redis_url/rabbitmq_url to
+  # localhost with the same sendlo/sendlo credentials docker-compose.yml's
+  # postgres/redis/rabbitmq containers use, so no .env file and no extra
+  # env vars are needed here for those three — see
+  # docs/ci-and-quality-gates.md "Why no DATABASE_URL/REDIS_URL/... here".
+  COMPOSE_FILES: -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.ci.yml
+
+jobs:
+  shared-lib-tests:
+    name: shared-lib tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: shared-lib/pyproject.toml
+
+      # shared-lib's own tests need real Redis (idempotency/usage-gate
+      # tests) and real RabbitMQ (event-bus idempotency tests) — see
+      # shared-lib/tests/test_usage_gate.py and
+      # shared-lib/tests/test_event_bus_idempotency.py, both of which say
+      # so explicitly in their module docstrings. No Postgres/MinIO needed:
+      # no shared-lib test touches either.
+      - name: Start Redis + RabbitMQ
+        run: docker compose ${{ env.COMPOSE_FILES }} up -d --wait redis rabbitmq
+
+      # shared-lib has no pytest/pytest-asyncio/pytest-cov of its own in
+      # pyproject.toml (every *service* adds those in its own
+      # requirements.txt instead) — installing the exact same pinned
+      # versions every service already uses, rather than picking new ones,
+      # so this isn't introducing a second test-tooling convention.
+      - name: Install shared-lib and its test dependencies
+        run: |
+          pip install -e shared-lib
+          pip install "pytest>=8.3.3" "pytest-asyncio>=0.24.0" "pytest-cov>=5.0.0"
+
+      - name: Run shared-lib tests
+        working-directory: shared-lib
+        run: pytest
+
+      - name: Tear down infrastructure
+        if: always()
+        run: docker compose ${{ env.COMPOSE_FILES }} down -v
+
+  service-tests:
+    name: ${{ matrix.service }} tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - auth-service
+          - instagram-service
+          - automation-service
+          - webhook-service
+          - payment-service
+          - analytics-service
+          - admin-service
+          - gmb-service
+          - usage-service
+          - notification-service
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: ${{ matrix.service }}/requirements.txt
+
+      # Every service's tests run against real Postgres/Redis/RabbitMQ.
+      # MinIO is only actually used by auth-service (avatar upload,
+      # end-to-end through the real app — see
+      # auth-service/tests/test_auth_api.py), but starting it unconditionally
+      # for every job keeps this step identical across the whole matrix
+      # instead of special-casing one service; the container is small and
+      # idle time for the other 9 services costs nothing meaningful.
+      - name: Start Postgres + Redis + RabbitMQ + MinIO
+        run: docker compose ${{ env.COMPOSE_FILES }} up -d --wait postgres redis rabbitmq minio
+
+      # `-e ../shared-lib` inside each requirements.txt resolves relative to
+      # pip's working directory, not the requirements file's location —
+      # verified locally: `pip install -r auth-service/requirements.txt`
+      # from the repo root fails ("../shared-lib is not a valid editable
+      # requirement"), while running it from inside auth-service/ (exactly
+      # how the README's own dev instructions do it) works. So this step
+      # must run from inside the service directory, not the repo root.
+      - name: Install ${{ matrix.service }} dependencies
+        working-directory: ${{ matrix.service }}
+        run: pip install -r requirements.txt
+
+      # auth-service's Settings default `minio_endpoint` to the
+      # docker-compose *service* hostname ("minio:9000"), unlike
+      # database_url/redis_url/rabbitmq_url, which all default to
+      # "localhost" — the one inconsistency in an otherwise uniform set of
+      # defaults (see docs/ci-and-quality-gates.md). Since pytest runs
+      # directly on the runner, not inside the compose network, this one
+      # has to be overridden explicitly; the other three don't.
+      - name: Configure MinIO endpoint for auth-service
+        if: matrix.service == 'auth-service'
+        run: |
+          {
+            echo "MINIO_ENDPOINT=localhost:9000"
+            echo "MINIO_ACCESS_KEY=sendlo"
+            echo "MINIO_SECRET_KEY=ci-only-throwaway-minio-password"
+          } >> "$GITHUB_ENV"
+
+      # No service runs migrations on startup (verified: no `alembic
+      # upgrade` call anywhere in any app/main.py) — tests run against a
+      # real, already-migrated schema (see e.g.
+      # auth-service/tests/conftest.py's db_session fixture), so CI has to
+      # migrate explicitly before pytest, the same as a developer would.
+      - name: Run database migrations
+        working-directory: ${{ matrix.service }}
+        run: alembic upgrade head
+
+      - name: Run ${{ matrix.service }} tests
+        working-directory: ${{ matrix.service }}
+        run: pytest
+
+      - name: Tear down infrastructure
+        if: always()
+        run: docker compose ${{ env.COMPOSE_FILES }} down -v

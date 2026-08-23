@@ -21,9 +21,12 @@ all**, despite looking like they are from the settings surface:
   observability, not systems observability** — it answers "how much
   revenue/DAU/messages" not "is this service healthy/slow/erroring." Don't
   conflate the two when reasoning about what's already covered.
-- **No CI/CD** (see `11-infrastructure.md` §4) means there is also no
-  automated test-coverage/lint gate feeding into any dashboard — quality
-  signal today is entirely manual (running `pytest` locally per service).
+- **CI now runs every service's existing test suite on every PR/push**
+  (Phase 0B, see `11-infrastructure.md` §4 and `docs/ci-and-quality-gates.md`)
+  — but this is a test-execution gate, not observability: it doesn't feed
+  a coverage trend, a lint signal (none exists to run), or any dashboard.
+  It answers "did the tests pass," not "how healthy is the system," which
+  is what the rest of this document is about.
 
 ## 2. Target observability stack
 
@@ -64,11 +67,12 @@ nice-to-have:
 
 ## 4. Recommended sequencing (not mandated, a suggestion)
 
-Given no CI/CD and no tracing/metrics exist today, and given this task's
-scope is documentation/design only: treat "wire up real tracing and
-metrics" and "add a CI pipeline running each service's existing test
-suite" as two independent, high-value, low-risk pieces of near-term work
-that don't depend on any of the new multi-channel architecture landing
-first — they benefit the existing 10 services immediately and make every
-subsequent phase (Contact Core, Integration Framework, channels) land with
-actual visibility instead of relying on structured logs alone.
+The CI test-gate from Phase 0B is done (`docs/ci-and-quality-gates.md`).
+Real tracing and metrics — wiring up the existing `ENABLE_TRACING`/
+`ENABLE_METRICS` no-op hooks for real — remains the next independent,
+high-value, low-risk piece of work (tracked as Phase 0C). It doesn't
+depend on any of the new multi-channel architecture landing first — it
+benefits the existing 10 services immediately and makes every subsequent
+phase (Contact Core, Integration Framework, channels) land with actual
+visibility instead of relying on structured logs and CI test results
+alone.
