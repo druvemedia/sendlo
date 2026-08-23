@@ -30,13 +30,26 @@ _EVENTS = [
         user_id="u1", payment_id="p1", provider_payment_id="pay_1", plan_id="plan1", amount=100
     ),
     PaymentFailedEvent(user_id="u1", plan_id="plan1", amount=100),
-    SubscriptionCreatedEvent(user_id="u1", subscription_id="s1", plan_id="plan1", status="PENDING"),
-    SubscriptionActivatedEvent(user_id="u1", subscription_id="s1", plan_id="plan1"),
-    SubscriptionRenewedEvent(
-        user_id="u1", subscription_id="s1", plan_id="plan1", payment_id="p2", amount=100
+    SubscriptionCreatedEvent(
+        user_id="u1", subscription_id="s1", plan_id="plan1", status="PENDING",
+        plan_name="Pro", billing_interval="MONTHLY", amount=100, renewal_mode="AUTO",
     ),
-    SubscriptionCancelledEvent(user_id="u1", subscription_id="s1", plan_id="plan1", cancelled_at=_NOW),
-    SubscriptionExpiredEvent(user_id="u1", subscription_id="s1", plan_id="plan1", expired_at=_NOW),
+    SubscriptionActivatedEvent(
+        user_id="u1", subscription_id="s1", plan_id="plan1",
+        previous_status="PENDING", plan_name="Pro", billing_interval="MONTHLY", amount=100, renewal_mode="AUTO",
+    ),
+    SubscriptionRenewedEvent(
+        user_id="u1", subscription_id="s1", plan_id="plan1", payment_id="p2", amount=100,
+        plan_name="Pro", billing_interval="MONTHLY", renewal_mode="AUTO",
+    ),
+    SubscriptionCancelledEvent(
+        user_id="u1", subscription_id="s1", plan_id="plan1", cancelled_at=_NOW,
+        previous_status="ACTIVE", plan_name="Pro", billing_interval="MONTHLY", amount=100, renewal_mode="AUTO",
+    ),
+    SubscriptionExpiredEvent(
+        user_id="u1", subscription_id="s1", plan_id="plan1", expired_at=_NOW,
+        previous_status="PAST_DUE", plan_name="Pro", billing_interval="MONTHLY", amount=100, renewal_mode="AUTO",
+    ),
     TrialStartedEvent(user_id="u1", subscription_id="s1", plan_id="plan1", trial_end=_NOW),
     TrialEndedEvent(user_id="u1", subscription_id="s1", plan_id="plan1", converted=True),
     EntitlementChangedEvent(user_id="u1", subscription_id="s1", plan_id="plan1", subscription_active=True),

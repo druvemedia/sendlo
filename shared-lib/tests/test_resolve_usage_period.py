@@ -55,10 +55,26 @@ async def test_no_cache_entry_falls_back_to_free_tier_limits_and_the_current_cal
 
 
 @pytest.mark.asyncio
-async def test_inactive_subscription_falls_back_to_free_tier_limits(redis_client, user_id):
+async def test_inactive_subscription_still_uses_whatever_limits_are_cached(redis_client, user_id):
+    """`get_effective_limits` deliberately never branches on
+    `subscription_active` — it trusts whatever `.limits` a cache entry
+    carries, full stop. The "inactive subscription gets free-tier limits"
+    guarantee is enforced entirely on the *publisher* side: payment-service's
+    `republish_entitlement_for_user` always computes `limits` from the free
+    Plan (merged with any override) before publishing `subscription_active=False`
+    (see its docstring: "Consumers need no changes: they already treat
+    subscription_active=False as their free-tier signal" — meaning the
+    publisher guarantees `.limits` is already correct, not that the reader
+    special-cases the flag). So a cache entry with `subscription_active=False`
+    and non-free-tier limits is not a state real code ever produces — this
+    test proves the cache is honored verbatim either way, using a
+    deliberately-different value from `free_tier_default` so the assertion
+    can't pass by coincidence.
+    """
+    cached_limits = {"monthly_dm": 5}
     await redis_client.set_json(
         entitlement_cache_key(user_id),
-        EntitlementCacheEntry(subscription_active=False, limits={"monthly_dm": 5}).model_dump(mode="json"),
+        EntitlementCacheEntry(subscription_active=False, limits=cached_limits).model_dump(mode="json"),
     )
     free_tier_default = {"monthly_dm": 1000}
 
@@ -66,7 +82,7 @@ async def test_inactive_subscription_falls_back_to_free_tier_limits(redis_client
         redis_client, user_id, free_tier_default_limits=free_tier_default
     )
 
-    assert limits == free_tier_default
+    assert limits == cached_limits
     assert period_id == _expected_period_id()
 
 

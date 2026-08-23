@@ -23,6 +23,7 @@ from sendlo_shared.event_bus import BaseEvent, CapabilityChangedEvent
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.security.jwt import decode_token
 
+from tests.fake_avatar_service import FakeAvatarService
 from tests.fake_google_oauth_client import FakeGoogleOAuthClient
 
 pytestmark = pytest.mark.asyncio
@@ -98,6 +99,7 @@ def _make_service(db_session, redis_client, *, google_client=None):
         registration_sessions=registration_sessions,
         email_sender=email_sender,
         google_oauth_client=google_client or FakeGoogleOAuthClient(),
+        avatar_service=FakeAvatarService(),
         redis_client=redis_client,
         event_publisher=events,
     )

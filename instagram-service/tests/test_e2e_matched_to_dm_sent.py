@@ -21,7 +21,7 @@ from app.models.enums import DeliveryStatus
 from app.repositories.instagram_account_repository import InstagramAccountRepository
 from app.repositories.message_delivery_repository import MessageDeliveryRepository
 from app.workers import automation_matched_consumer, dm_delivery_worker
-from sendlo_shared.cache import WatermarkCacheEntry, WatermarkConfig, watermark_cache_key
+from sendlo_shared.cache import EntitlementCacheEntry, entitlement_cache_key
 from sendlo_shared.event_bus import AutomationMatchedEvent, DMSentEvent, EventConsumer, EventPublisher
 from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.redis import RedisClient
@@ -78,9 +78,19 @@ async def test_automation_matched_to_dm_sent_end_to_end(_fresh_worker_connection
     # `test_delivery_manager_watermark.py` for that) — pre-disable so the
     # exact-message assertion below isn't affected by the free-tier-
     # default-enabled fallback a genuine cache miss would otherwise trigger.
+    # `get_watermark_config` (shared-lib) reads `entitlement_cache_key`'s
+    # `.features.branding.watermark` — not `watermark_cache_key`, which is
+    # still written by `watermark_cache_consumer` for backward compatibility
+    # but no longer read by anything (see that consumer's own module
+    # docstring, which still says otherwise — stale). Writing to the wrong
+    # key here previously left `entitlement_cache_key` unset, so this
+    # fell through all the way to the free-tier-enabled default instead
+    # of actually disabling the watermark.
     await dm_delivery_worker.redis_client.set_json(
-        watermark_cache_key(str(user_id)),
-        WatermarkCacheEntry(subscription_active=True, watermark=WatermarkConfig(enabled=False)).model_dump(),
+        entitlement_cache_key(str(user_id)),
+        EntitlementCacheEntry(
+            subscription_active=True, features={"branding": {"watermark": {"enabled": False}}}
+        ).model_dump(mode="json"),
     )
 
     # 2. A real consumer bound to a real queue to observe whatever the DM

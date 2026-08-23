@@ -24,7 +24,22 @@ def client():
         yield test_client
 
 
-def test_bootstrap_rejects_wrong_secret(client):
+def test_bootstrap_rejects_wrong_secret(client, monkeypatch):
+    """Exercising the "wrong secret" rejection path requires bootstrap to
+    actually be configured (`ADMIN_BOOTSTRAP_EMAIL`/`ADMIN_BOOTSTRAP_SECRET`)
+    — real deployments configure this via their own `.env` (and correctly
+    leave it unset by default otherwise, per `.env.example`'s own comment),
+    but a hermetic test must not depend on that ambient, out-of-band state
+    to reach its target code path — a from-scratch environment with no
+    `.env` at all (like CI) would otherwise short-circuit on
+    `bootstrap_service.py`'s earlier "not configured" check (422) before
+    ever reaching the wrong-secret comparison this test means to assert on.
+    """
+    from app.api.deps import settings as admin_settings
+
+    monkeypatch.setattr(admin_settings, "admin_bootstrap_email", "bootstrap-test@example.com")
+    monkeypatch.setattr(admin_settings, "admin_bootstrap_secret", "test-only-bootstrap-secret")
+
     response = client.post(
         "/api/v1/admin/auth/bootstrap", json={"secret": "definitely-wrong", "name": "Nope", "password": "a-password"}
     )

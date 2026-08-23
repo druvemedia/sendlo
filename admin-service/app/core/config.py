@@ -26,6 +26,24 @@ class Settings(BaseServiceSettings):
     service_name: str = Field(default="admin-service", alias="SERVICE_NAME")
     postgres_schema: str = Field(default="admin", alias="POSTGRES_SCHEMA")
 
+    # --- Admin JWT trust domain ---
+    # `BaseServiceSettings.jwt_secret_key`/`jwt_audience` default to the
+    # exact values `auth-service` (and every creator-facing service) uses
+    # — fine for those services, since they're meant to accept the same
+    # creator JWT, but wrong here: this docstring and .env.example both
+    # document that admin JWTs must be a separate trust domain, and every
+    # real deployment's own `.env` already sets distinct values (env vars
+    # always win over these defaults, so this changes nothing for any
+    # already-configured deployment). Without a distinct *default* too,
+    # a from-scratch environment with no `.env` at all — exactly what CI
+    # is, and what a fresh, not-yet-configured deployment would also be —
+    # silently shares signing config with every creator-facing service,
+    # so a creator JWT decodes successfully here instead of being
+    # rejected. Defaults below match .env.example's own documented values.
+    jwt_secret_key: str = Field(default="change-me-admin-secret-in-production", alias="JWT_SECRET_KEY")
+    jwt_issuer: str = Field(default="sendlo-admin", alias="JWT_ISSUER")
+    jwt_audience: str = Field(default="sendlo-admin-api", alias="JWT_AUDIENCE")
+
     # --- Owning-service base URLs (internal Docker network only) ---
     auth_service_url: str = Field(default="http://auth-service:8000", alias="AUTH_SERVICE_URL")
     payment_service_url: str = Field(default="http://payment-service:8000", alias="PAYMENT_SERVICE_URL")

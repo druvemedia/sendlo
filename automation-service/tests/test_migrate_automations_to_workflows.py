@@ -12,10 +12,13 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import text
 
+from app.core.config import get_settings
 from app.core.rabbitmq import rabbitmq_client
 from app.db.session import database
 from app.repositories.automation_repository import AutomationRepository
+from app.scripts import migrate_automations_to_workflows
 from app.scripts.migrate_automations_to_workflows import migrate_automations
+from sendlo_shared.redis import RedisClient
 from sendlo_shared.validators import normalize_keyword
 
 
@@ -43,6 +46,26 @@ async def _fresh_rabbitmq_connection():
     await rabbitmq_client.connect()
     yield
     await rabbitmq_client.close()
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _fresh_redis_connection():
+    """Same reasoning as `_fresh_rabbitmq_connection` above, for Redis:
+    `migrate_automations()` uses the module-level `redis_client` singleton
+    (via `WorkflowService`'s entitlement check), which — like every
+    module-level async client in this codebase — is bound to whatever
+    event loop is active when its connection is first actually used.
+    pytest-asyncio gives each test function its own fresh event loop, so
+    reusing the same already-connected singleton across tests intermittently
+    fails with "Event loop is closed" (reproduced: deterministic on the
+    second test in this file that touches Redis, self-heals after). Same
+    fix as `workflow_worker.redis_client = RedisClient(...)` in
+    instagram-service/tests/test_workflow_worker.py: give the module a
+    fresh client, bound fresh to *this* test's loop, every time.
+    """
+    migrate_automations_to_workflows.redis_client = RedisClient(get_settings().redis_url)
+    yield
+    await migrate_automations_to_workflows.redis_client.close()
 
 
 async def _create_committed_automation(*, message_template: str, deleted: bool = False) -> uuid.UUID:

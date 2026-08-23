@@ -6,18 +6,34 @@
 # nothing in docker-compose.yml or docker-compose.override.yml references
 # it — this file changes nothing about local development or production.
 #
-# It exists for exactly one reason: docker-compose.yml hardcodes a literal
-# MinIO root password rather than reading it from an environment variable,
-# so CI cannot supply its own value the normal way. Rather than have CI
-# depend on (and duplicate) that committed value, this overlay gives the
-# CI-only MinIO container its own throwaway credentials — used only to talk
-# to a MinIO instance that exists for the lifetime of one CI job and is
-# discarded immediately after. See docs/architecture/09-security-tenancy.md
-# §1 for the existing, separate finding about committed credentials — this
-# file does not address that finding, it just avoids adding a new dependency
-# on it.
+# It exists for two reasons:
+#
+# 1. docker-compose.yml hardcodes a literal MinIO root password rather than
+#    reading it from an environment variable, so CI cannot supply its own
+#    value the normal way. Rather than have CI depend on (and duplicate)
+#    that committed value, this overlay gives the CI-only MinIO container
+#    its own throwaway credentials — used only to talk to a MinIO instance
+#    that exists for the lifetime of one CI job and is discarded immediately
+#    after. See docs/architecture/09-security-tenancy.md §1 for the
+#    existing, separate finding about committed credentials — this file
+#    does not address that finding, it just avoids adding a new dependency
+#    on it.
+#
+# 2. admin-service's test suite is an intentional integration test suite
+#    against real sibling services (proven by the test authors' own
+#    docstrings — see docs/ci-and-quality-gates.md), and two of the five
+#    siblings it needs (usage-service, notification-service) have no host
+#    port published even in docker-compose.override.yml's dev convenience
+#    ports (by design — see that file's own comments). CI needs to reach
+#    them from the runner host, so this overlay publishes them on
+#    CI-only ports. This does not change local dev or production, where
+#    this file is never loaded.
 services:
   minio:
     environment:
       MINIO_ROOT_USER: sendlo
       MINIO_ROOT_PASSWORD: ci-only-throwaway-minio-password
+  usage-service:
+    ports: ["8023:8000"]
+  notification-service:
+    ports: ["8024:8000"]

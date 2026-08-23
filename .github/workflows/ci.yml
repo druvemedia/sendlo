@@ -137,6 +137,46 @@ jobs:
             echo "MINIO_SECRET_KEY=ci-only-throwaway-minio-password"
           } >> "$GITHUB_ENV"
 
+      # admin-service's own test suite is an intentional integration test
+      # suite, not a unit-test suite that forgot to mock — proven by
+      # test_password_reset_service.py's own docstring, which explicitly
+      # says the real network path is "separately exercised by
+      # test_admin_auth_api.py's ... an actual, deliberately-wrong code
+      # against the real auth-service ... and by live verification."
+      # Empirically confirmed (by running the suite with zero siblings up
+      # and collecting every distinct "Failed to reach ..." hostname) that
+      # exactly 5 of admin-service's 7 configured sibling services are
+      # actually exercised today: auth, payment, usage, notification,
+      # analytics — not automation or instagram. Each sibling needs its own
+      # .env (copied from .env.example, exactly the README's documented dev
+      # setup step — these are placeholder values only, nothing real) so
+      # docker-compose.yml's `env_file:` reference resolves, and its own
+      # schema migrated before it can serve traffic, same as admin-service
+      # itself below.
+      - name: (admin-service only) Prepare and start sibling services
+        if: matrix.service == 'admin-service'
+        run: |
+          for svc in auth-service payment-service usage-service notification-service analytics-service; do
+            cp "$svc/.env.example" "$svc/.env"
+            docker compose ${{ env.COMPOSE_FILES }} run --rm "$svc" alembic upgrade head
+          done
+          docker compose ${{ env.COMPOSE_FILES }} up -d --wait auth-service payment-service usage-service notification-service analytics-service
+
+      # docker-compose.override.yml already publishes auth/payment/analytics
+      # on their usual dev ports; usage-service and notification-service
+      # have none by design (see docker-compose.ci.yml), hence the CI-only
+      # ports there.
+      - name: (admin-service only) Point at sibling services
+        if: matrix.service == 'admin-service'
+        run: |
+          {
+            echo "AUTH_SERVICE_URL=http://localhost:8015"
+            echo "PAYMENT_SERVICE_URL=http://localhost:8019"
+            echo "ANALYTICS_SERVICE_URL=http://localhost:8020"
+            echo "USAGE_SERVICE_URL=http://localhost:8023"
+            echo "NOTIFICATION_SERVICE_URL=http://localhost:8024"
+          } >> "$GITHUB_ENV"
+
       # No service runs migrations on startup (verified: no `alembic
       # upgrade` call anywhere in any app/main.py) — tests run against a
       # real, already-migrated schema (see e.g.

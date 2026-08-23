@@ -41,7 +41,18 @@ def test_otp_verify_requires_service_credential(client):
     assert response.status_code == 401
 
 
-def test_otp_request_succeeds_with_valid_credential(client):
+def test_otp_request_succeeds_with_valid_credential(client, monkeypatch):
+    """Email is faked, same as `test_otp_request_then_verify_round_trip`
+    below — this route's job is to accept the request and enqueue an OTP,
+    not to prove a real SMTP relay is reachable, and no test in this suite
+    should depend on one being configured."""
+    from app.api.deps import otp_service
+
+    async def _fake_send_otp_email(*, to: str, code: str) -> None:
+        return None
+
+    monkeypatch.setattr(otp_service._email_sender, "send_otp_email", _fake_send_otp_email)
+
     response = client.post(
         "/api/v1/internal/otp/request",
         headers=_admin_headers(),
