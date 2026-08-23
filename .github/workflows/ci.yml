@@ -35,6 +35,18 @@ env:
   # env vars are needed here for those three — see
   # docs/ci-and-quality-gates.md "Why no DATABASE_URL/REDIS_URL/... here".
   COMPOSE_FILES: -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.ci.yml
+  # admin-service's own .env.example and its 5 sibling services' .env.example
+  # files disagree on the placeholder value of ADMIN_SERVICE_CREDENTIAL
+  # (three different strings across the six files, none matching
+  # shared-lib's own code-level default either — a pre-existing repo
+  # inconsistency, not introduced here and not fixed here; see
+  # docs/ci-and-quality-gates.md). admin-service runs natively in CI with no
+  # `.env` at all, so it falls back to the shared-lib code default while
+  # each sibling container gets whatever its own copied `.env.example`
+  # says — guaranteed to mismatch, so every real proxied call gets rejected
+  # with 401. One explicit, CI-only value here, referenced everywhere it's
+  # needed below, keeps admin-service and its 5 siblings consistent.
+  ADMIN_SERVICE_CREDENTIAL_CI: ci-admin-service-credential
 
 jobs:
   shared-lib-tests:
@@ -153,11 +165,18 @@ jobs:
       # docker-compose.yml's `env_file:` reference resolves, and its own
       # schema migrated before it can serve traffic, same as admin-service
       # itself below.
+      # ADMIN_SERVICE_CREDENTIAL is appended after the .env.example copy, not
+      # edited in place — a `.env` file with the same key listed twice has
+      # its last occurrence win (standard KEY=VALUE env-file semantics, and
+      # how Compose's own env_file loader behaves), so this deterministically
+      # overrides whatever placeholder .env.example shipped with, without
+      # needing to know or match its existing value.
       - name: (admin-service only) Prepare and start sibling services
         if: matrix.service == 'admin-service'
         run: |
           for svc in auth-service payment-service usage-service notification-service analytics-service; do
             cp "$svc/.env.example" "$svc/.env"
+            echo "ADMIN_SERVICE_CREDENTIAL=${{ env.ADMIN_SERVICE_CREDENTIAL_CI }}" >> "$svc/.env"
             docker compose ${{ env.COMPOSE_FILES }} run --rm "$svc" alembic upgrade head
           done
           docker compose ${{ env.COMPOSE_FILES }} up -d --wait auth-service payment-service usage-service notification-service analytics-service
@@ -167,14 +186,12 @@ jobs:
       # have none by design (see docker-compose.ci.yml), hence the CI-only
       # ports there.
       #
-      # ADMIN_SERVICE_CREDENTIAL: the 5 sibling containers above are pinned
-      # to this exact value via docker-compose.ci.yml's `environment:`
-      # overrides (see that file's own comment for why — their .env.example
-      # files disagree with each other and with shared-lib's code default).
-      # admin-service itself runs natively here, not in a container, so it
-      # needs the same value supplied the same way every other env var in
-      # this step is: via $GITHUB_ENV, for its own "Run admin-service
-      # tests" step below.
+      # ADMIN_SERVICE_CREDENTIAL: the 5 sibling containers above already got
+      # `ADMIN_SERVICE_CREDENTIAL_CI` appended to their own `.env` file in
+      # the step above. admin-service itself runs natively here, not in a
+      # container, so it needs the identical value supplied the same way
+      # every other env var in this step is: via $GITHUB_ENV, for its own
+      # "Run admin-service tests" step below.
       - name: (admin-service only) Point at sibling services
         if: matrix.service == 'admin-service'
         run: |
@@ -184,7 +201,7 @@ jobs:
             echo "ANALYTICS_SERVICE_URL=http://localhost:8020"
             echo "USAGE_SERVICE_URL=http://localhost:8023"
             echo "NOTIFICATION_SERVICE_URL=http://localhost:8024"
-            echo "ADMIN_SERVICE_CREDENTIAL=admin-service-ci-credential-2026"
+            echo "ADMIN_SERVICE_CREDENTIAL=${{ env.ADMIN_SERVICE_CREDENTIAL_CI }}"
           } >> "$GITHUB_ENV"
 
       # No service runs migrations on startup (verified: no `alembic
