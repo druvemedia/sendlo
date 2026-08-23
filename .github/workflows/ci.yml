@@ -73,10 +73,6 @@ jobs:
         working-directory: shared-lib
         run: pytest
 
-      - name: Tear down infrastructure
-        if: always()
-        run: docker compose ${{ env.COMPOSE_FILES }} down -v
-
   service-tests:
     name: ${{ matrix.service }} tests
     runs-on: ubuntu-latest
@@ -170,7 +166,3 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/${{ matrix.service }}
         run: pytest
-
-      - name: Tear down infrastructure
-        if: always()
-        run: docker compose ${{ env.COMPOSE_FILES }} down -v

@@ -144,6 +144,38 @@ service in the matrix (not just `usage-service`) — harmless for the 9
 services that already resolve this correctly on their own, and it fixes
 `usage-service` without touching `usage-service/tests/` at all.
 
+## Known gotcha: no explicit infrastructure teardown step
+
+An earlier version of this workflow ended each job with a
+`docker compose ... down -v` step. It was removed after the second real CI
+run failed **every single job** — including `shared-lib-tests`, which
+never even touches Postgres or MinIO — all at that one step, with
+`env file .../<some-service>/.env not found`.
+
+Root cause: unlike the `up -d --wait postgres redis rabbitmq minio` step,
+which names the exact services to start, that `down -v` had no service
+arguments, so Compose had to resolve `env_file:` for **every** one of the
+10 app services defined in `docker-compose.yml` — not just the 4 infra
+containers CI actually starts. On a real, clean checkout none of those 10
+`.env` files exist (correctly — they're gitignored and CI never creates
+them), so resolution failed, and because that was the last step in the
+job, it failed the whole job regardless of whether the actual test step
+had passed. Reproduced locally in an isolated `git worktree` (a checkout
+with zero `.env` files, matching CI exactly): `docker compose config`,
+which shares the same project-loading code as `down`, fails identically,
+naming a different "missing" service each time it's run (Compose's Go map
+iteration over services is unordered) — which is exactly the pattern seen
+across different CI jobs' teardown failures.
+
+The fix is to not run that step at all: GitHub-hosted runners are
+single-use VMs destroyed immediately after the job ends, so tearing down
+Compose's containers/volumes was hygiene, never a correctness requirement.
+Scoping `down` to the same service names `up` uses was considered instead,
+but local testing showed real ambiguity — `docker compose config`, even
+when given the same service-name scoping, *still* required every
+service's `env_file` to resolve — so removing the step entirely is the
+more certain fix, not just the smaller one.
+
 ## Reproducing CI locally
 
 ```bash
@@ -195,13 +227,25 @@ end-to-end.
   run did happen, and did catch a real issue — `usage-service`'s missing
   `tests/__init__.py` (see the dedicated gotcha section above) — which is
   exactly the outcome this note anticipated.
-- **Whether every existing test currently passes is not independently
-  re-verified by this task** — this environment's live stack made a full
-  local test run inadvisable to attempt (see above), and no CI existed
-  before this to have already told us. If the first CI run surfaces
-  failing tests, that's the workflow doing its job — not a regression this
-  task introduced. Treat that outcome as new information, not as this
-  workflow being broken.
+- **Not every existing test currently passes — confirmed by CI's second
+  real run, and deliberately not fixed here** (fixing tests/application
+  code is out of this task's scope). Confirmed so far: `shared-lib`'s
+  `tests/test_payment_events_registry.py` fails at collection
+  (`SubscriptionCreatedEvent(...)` is missing the `plan_name`/
+  `billing_interval`/`amount`/`renewal_mode` fields the current, v2 event
+  model requires — interrupts collection, so none of shared-lib's other
+  136 tests ran that pass); `auth-service`'s `tests/test_capability_events.py`
+  constructs `AuthService(...)` without the `avatar_service` argument its
+  `__init__` now requires (8 failures), plus one test
+  (`test_internal_otp_api.py::test_otp_request_succeeds_with_valid_credential`)
+  that attempts a real SMTP connection and gets a 502 instead of the
+  expected 200; `instagram-service`'s `tests/test_e2e_matched_to_dm_sent.py`
+  expects a DM without a watermark suffix but the sent message has one
+  appended. `automation-service` has at least two more (in
+  `test_migrate_automations_to_workflows.py` and `test_workflow_api.py`)
+  not yet fully diagnosed. These are real, pre-existing defects CI is
+  correctly surfacing — not something this CI-foundation work introduced,
+  and not something it fixes.
 - **`payment-service`'s webhook/subscription-worker integration tests and
   every service's respx-mocked tests** were not individually re-audited
   test-by-test for whether they need any additional stubbed environment
