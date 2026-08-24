@@ -23,10 +23,11 @@ from datetime import date, timedelta
 import pytest
 
 from app.db.session import database
+from app.models.raw_event import RawEvent
 from app.repositories.daily_metrics_repository import DailyMetricsRepository
 from app.repositories.raw_event_repository import RawEventRepository
 from app.services.event_mapper import map_event
-from app.workers.aggregation_worker import aggregate_day
+from app.workers.aggregation_worker import _monthly_amount, aggregate_day
 from sendlo_shared.event_bus import (
     AutomationMatchedEvent,
     DMSentEvent,
@@ -199,8 +200,8 @@ async def test_mrr_uses_billing_snapshot_on_event_not_current_plan():
         )
     after = {r.metric_name: float(r.value) for r in after_rows}
 
-    assert after["mrr"] - before.get("mrr", 0) == 50000
-    assert after["arr"] - before.get("arr", 0) == 600000
+    assert after["mrr"] - before.get("mrr", 0) == 500  # 50,000 paise -> ₹500
+    assert after["arr"] - before.get("arr", 0) == 6000  # ₹500 * 12
     assert after["paid_subscribers"] - before.get("paid_subscribers", 0) == 1
 
 
@@ -233,7 +234,7 @@ async def test_yearly_plan_normalized_to_monthly_for_mrr():
         rows = await DailyMetricsRepository(session).get_platform_metrics(
             metric_names=["mrr"], date_from=day, date_to=day
         )
-    assert float(rows[0].value) - before_mrr == 100000  # 1,200,000 / 12
+    assert float(rows[0].value) - before_mrr == 1000  # 1,200,000 paise / 12 / 100 -> ₹1,000
 
 
 async def test_new_mrr_and_churned_mrr_across_activation_and_cancellation():
@@ -285,10 +286,10 @@ async def test_new_mrr_and_churned_mrr_across_activation_and_cancellation():
     day1_values = {r.metric_name: float(r.value) for r in day1_rows}
     day2_values = {r.metric_name: float(r.value) for r in day2_rows}
 
-    assert day1_values["mrr"] - before_day1_v.get("mrr", 0) == 75000
-    assert day1_values["new_mrr"] - before_day1_v.get("new_mrr", 0) == 75000
+    assert day1_values["mrr"] - before_day1_v.get("mrr", 0) == 750  # 75,000 paise -> ₹750
+    assert day1_values["new_mrr"] - before_day1_v.get("new_mrr", 0) == 750
     assert day2_values["mrr"] - before_day2_v.get("mrr", 0) == 0  # cancelled the same day it was added — net zero
-    assert day2_values["churned_mrr"] - before_day2_v.get("churned_mrr", 0) == 75000
+    assert day2_values["churned_mrr"] - before_day2_v.get("churned_mrr", 0) == 750
 
 
 async def test_aggregate_day_is_idempotent_on_rerun():
@@ -316,3 +317,128 @@ async def test_aggregate_day_is_idempotent_on_rerun():
             workspace_id=workspace_id, metric_names=["messages_sent"], date_from=day, date_to=day
         )
     assert float(rows[0].value) == 1  # not 2 — recompute-and-upsert, not additive
+
+
+# ----------------------------------------------------------------------
+# Currency-unit regression coverage (docs/MRR_ARR_CALCULATION_AUDIT.md).
+# `event.properties["amount"]` is paise (payment-service's `Plan.amount`
+# unit) — `_monthly_amount` must convert to rupees exactly once. These
+# pure-function tests need no DB; the `aggregate_day` tests below confirm
+# the conversion actually lands in the persisted mrr/arr/arpu/new_mrr/
+# churned_mrr/net_new_mrr rows the dashboard reads.
+# ----------------------------------------------------------------------
+
+
+def _lifecycle_event(*, amount: int, billing_interval: str = "MONTHLY") -> RawEvent:
+    return RawEvent(properties={"amount": amount, "billing_interval": billing_interval})
+
+
+def test_monthly_amount_converts_500_paise_to_5_rupees_monthly():
+    assert _monthly_amount(_lifecycle_event(amount=500)) == 5.0
+
+
+def test_monthly_amount_converts_yearly_paise_to_monthly_rupees():
+    # ₹1,200/year (120,000 paise) -> ₹100/month
+    assert _monthly_amount(_lifecycle_event(amount=120_000, billing_interval="YEARLY")) == 100.0
+
+
+def test_monthly_amount_zero_amount_stays_zero():
+    assert _monthly_amount(_lifecycle_event(amount=0)) == 0.0
+
+
+def test_monthly_amount_converts_larger_plan_amount():
+    # ₹9,999/month plan (999,900 paise)
+    assert _monthly_amount(_lifecycle_event(amount=999_900)) == 9999.0
+
+
+def test_monthly_amount_returns_none_when_billing_fact_fields_missing():
+    assert _monthly_amount(RawEvent(properties={})) is None
+
+
+async def test_mrr_arr_arpu_correct_for_five_rupee_starter_plan():
+    """The exact scenario from docs/MRR_ARR_CALCULATION_AUDIT.md: one ₹5/month
+    subscription (500 paise, matching payment-service's Plan.amount unit)
+    must produce MRR ₹5, ARR ₹60, and a correctly-converted ARPU — not the
+    previously-observed MRR ₹500 / ARR ₹6,000 (100x paise-as-rupees bug)."""
+    from datetime import datetime, timezone
+
+    day = _random_day()
+    occurred_at = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=10)
+    user_id, sub_id, plan_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+
+    async with database.session_scope() as session:
+        await aggregate_day(day, raw_repo=RawEventRepository(session), metrics_repo=DailyMetricsRepository(session))
+    async with database.session_scope() as session:
+        before_rows = await DailyMetricsRepository(session).get_platform_metrics(
+            metric_names=["mrr", "arr", "arpu", "paid_subscribers"], date_from=day, date_to=day
+        )
+    before = {r.metric_name: float(r.value) for r in before_rows}
+
+    await _insert(
+        SubscriptionActivatedEvent(
+            user_id=user_id, subscription_id=sub_id, plan_id=plan_id, previous_status="PENDING",
+            plan_name="Starter", billing_interval="MONTHLY", amount=500, currency="INR", renewal_mode="AUTO",
+        ),
+        occurred_at=occurred_at,
+    )
+
+    async with database.session_scope() as session:
+        await aggregate_day(day, raw_repo=RawEventRepository(session), metrics_repo=DailyMetricsRepository(session))
+    async with database.session_scope() as session:
+        after_rows = await DailyMetricsRepository(session).get_platform_metrics(
+            metric_names=["mrr", "arr", "arpu", "paid_subscribers"], date_from=day, date_to=day
+        )
+    after = {r.metric_name: float(r.value) for r in after_rows}
+
+    assert after["mrr"] - before.get("mrr", 0) == 5  # not 500
+    assert after["arr"] - before.get("arr", 0) == 60  # not 6,000
+    assert after["paid_subscribers"] - before.get("paid_subscribers", 0) == 1
+    # ARPU is a platform-wide ratio (mrr / paid_subscribers), not attributable
+    # to one subscription in isolation when other tests' subs coexist on the
+    # same day — assert it's internally consistent with the metrics above.
+    # (approx: the stored value is rounded to 4 decimal places in Postgres,
+    # so an exact-division comparison can differ in the last digit.)
+    assert after["arpu"] == pytest.approx(after["mrr"] / after["paid_subscribers"], abs=1e-3)
+
+
+async def test_net_new_mrr_reflects_converted_new_and_churned_mrr():
+    """net_new_mrr = new_mrr - churned_mrr, both already rupee-converted —
+    confirms the derived metric doesn't reintroduce the paise scale."""
+    from datetime import datetime, timezone
+
+    day1 = _random_day()
+    day2 = day1 + timedelta(days=1)
+    occurred_at_1 = datetime.combine(day1, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=10)
+    occurred_at_2 = datetime.combine(day2, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=10)
+    user_id, sub_id, plan_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+
+    async with database.session_scope() as session:
+        raw_repo, metrics_repo = RawEventRepository(session), DailyMetricsRepository(session)
+        await aggregate_day(day1, raw_repo=raw_repo, metrics_repo=metrics_repo)
+    async with database.session_scope() as session:
+        before_day1 = await DailyMetricsRepository(session).get_platform_metrics(
+            metric_names=["new_mrr", "churned_mrr", "net_new_mrr"], date_from=day1, date_to=day1
+        )
+    before_day1_v = {r.metric_name: float(r.value) for r in before_day1}
+
+    await _insert(
+        SubscriptionActivatedEvent(
+            user_id=user_id, subscription_id=sub_id, plan_id=plan_id, previous_status="PENDING",
+            plan_name="Starter", billing_interval="MONTHLY", amount=500, currency="INR", renewal_mode="AUTO",
+        ),
+        occurred_at=occurred_at_1,
+    )
+
+    async with database.session_scope() as session:
+        raw_repo, metrics_repo = RawEventRepository(session), DailyMetricsRepository(session)
+        await aggregate_day(day1, raw_repo=raw_repo, metrics_repo=metrics_repo)
+        await aggregate_day(day2, raw_repo=raw_repo, metrics_repo=metrics_repo)
+
+    async with database.session_scope() as session:
+        day1_rows = await DailyMetricsRepository(session).get_platform_metrics(
+            metric_names=["new_mrr", "net_new_mrr"], date_from=day1, date_to=day1
+        )
+    day1_values = {r.metric_name: float(r.value) for r in day1_rows}
+
+    assert day1_values["new_mrr"] - before_day1_v.get("new_mrr", 0) == 5  # ₹5, not 500 paise
+    assert day1_values["net_new_mrr"] - before_day1_v.get("net_new_mrr", 0) == 5

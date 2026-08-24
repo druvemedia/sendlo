@@ -155,11 +155,16 @@ jobs:
       # says the real network path is "separately exercised by
       # test_admin_auth_api.py's ... an actual, deliberately-wrong code
       # against the real auth-service ... and by live verification."
-      # Empirically confirmed (by running the suite with zero siblings up
-      # and collecting every distinct "Failed to reach ..." hostname) that
-      # exactly 5 of admin-service's 7 configured sibling services are
-      # actually exercised today: auth, payment, usage, notification,
-      # analytics — not automation or instagram. Each sibling needs its own
+      # 7 of admin-service's 7 configured sibling services are needed:
+      # auth, payment, usage, notification, analytics (exercised by the
+      # ordinary API-proxy tests) plus automation and instagram (needed
+      # only by the user hard-delete saga — its `_SERVICE_ORDER` calls
+      # all 5 of automation/instagram/notification/payment/auth; the
+      # saga catches each step's failure internally and records
+      # PARTIALLY_FAILED rather than raising, which is why a plain
+      # "Failed to reach ..." hostname grep against assertion failures
+      # missed this dependency the first time — confirmed by querying
+      # `deletion_operation_steps` directly). Each sibling needs its own
       # .env (copied from .env.example, exactly the README's documented dev
       # setup step — these are placeholder values only, nothing real) so
       # docker-compose.yml's `env_file:` reference resolves, and its own
@@ -174,19 +179,22 @@ jobs:
       - name: (admin-service only) Prepare and start sibling services
         if: matrix.service == 'admin-service'
         run: |
-          for svc in auth-service payment-service usage-service notification-service analytics-service; do
+          for svc in auth-service payment-service usage-service notification-service analytics-service automation-service instagram-service; do
             cp "$svc/.env.example" "$svc/.env"
             echo "ADMIN_SERVICE_CREDENTIAL=${{ env.ADMIN_SERVICE_CREDENTIAL_CI }}" >> "$svc/.env"
             docker compose ${{ env.COMPOSE_FILES }} run --rm "$svc" alembic upgrade head
           done
-          docker compose ${{ env.COMPOSE_FILES }} up -d --wait auth-service payment-service usage-service notification-service analytics-service
+          docker compose ${{ env.COMPOSE_FILES }} up -d --wait auth-service payment-service usage-service notification-service analytics-service automation-service instagram-service
 
-      # docker-compose.override.yml already publishes auth/payment/analytics
-      # on their usual dev ports; usage-service and notification-service
-      # have none by design (see docker-compose.ci.yml), hence the CI-only
-      # ports there.
+      # docker-compose.override.yml already publishes auth/payment/analytics/
+      # automation/instagram on their usual dev ports; usage-service and
+      # notification-service have none by design (see docker-compose.ci.yml),
+      # hence the CI-only ports there — no docker-compose.ci.yml change is
+      # needed for automation-service/instagram-service specifically, since
+      # their dev ports (8017/8016) already exist in docker-compose.override.yml,
+      # which is already part of ${{ env.COMPOSE_FILES }} for every job.
       #
-      # ADMIN_SERVICE_CREDENTIAL: the 5 sibling containers above already got
+      # ADMIN_SERVICE_CREDENTIAL: the 7 sibling containers above already got
       # `ADMIN_SERVICE_CREDENTIAL_CI` appended to their own `.env` file in
       # the step above. admin-service itself runs natively here, not in a
       # container, so it needs the identical value supplied the same way
@@ -201,6 +209,8 @@ jobs:
             echo "ANALYTICS_SERVICE_URL=http://localhost:8020"
             echo "USAGE_SERVICE_URL=http://localhost:8023"
             echo "NOTIFICATION_SERVICE_URL=http://localhost:8024"
+            echo "AUTOMATION_SERVICE_URL=http://localhost:8017"
+            echo "INSTAGRAM_SERVICE_URL=http://localhost:8016"
             echo "ADMIN_SERVICE_CREDENTIAL=${{ env.ADMIN_SERVICE_CREDENTIAL_CI }}"
           } >> "$GITHUB_ENV"
 

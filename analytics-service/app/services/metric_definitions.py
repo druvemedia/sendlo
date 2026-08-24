@@ -64,9 +64,11 @@ METRIC_DEFINITIONS: dict[str, MetricDefinition] = {
     "mrr": {
         "name": "Monthly Recurring Revenue",
         "description": (
-            "Sum of normalized monthly value of subscriptions ACTIVE as of the metric date, using the "
-            "billing-fact snapshot (amount, billing_interval) carried on the subscription lifecycle event "
-            "itself, never payment-service's current Plan row — yearly plans normalized as amount/12."
+            "Sum of normalized monthly value (INR, rupees) of subscriptions ACTIVE as of the metric date, "
+            "using the billing-fact snapshot (amount, billing_interval) carried on the subscription "
+            "lifecycle event itself, never payment-service's current Plan row — yearly plans normalized as "
+            "amount/12, then paise converted to rupees (/100; the event's amount is paise, matching "
+            "payment-service's Plan.amount)."
         ),
         "formula": "sum(monthly_amount(latest subscription.* event per subscription_id as of :date) where implied_status='ACTIVE')",
         "source": "payment-service: subscription.created/activated/renewed/cancelled/expired",

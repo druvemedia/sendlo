@@ -244,10 +244,27 @@ async def test_archive_plan_requires_plans_delete_permission(client):
 async def test_delete_plan_blocked_when_referenced_returns_409(client):
     """`ServiceClient`'s 409 mapping (Admin Control Plane project fix) —
     payment-service's reference-protection `ConflictException` must reach
-    the admin API caller as a real 409, not a 502."""
+    the admin API caller as a real 409, not a 502.
+
+    Creates its own real subscription against the enterprise plan first
+    (same admin-assign flow `test_subscriptions_overrides_api.py`'s
+    `_assign_new_subscription` uses) rather than assuming some other test
+    already left one behind — payment-service's reference count is real,
+    permanent, cross-service state with no per-test rollback, so a plan
+    with zero references at the moment this runs would otherwise actually
+    get hard-deleted here (`delete_plan` only blocks when referenced), and
+    every other test that later expects to find "enterprise" would break
+    depending on file/test execution order alone."""
     admin_user, token = await create_real_admin(roles=["ADMIN"])
     plans_response = client.get("/api/v1/admin/plans", headers=auth_header(token))
     enterprise_plan = next(p for p in plans_response.json()["data"] if p["slug"] == "enterprise")
+
+    assign_response = client.post(
+        "/api/v1/admin/subscriptions/admin-assign",
+        headers=auth_header(token),
+        json={"user_id": str(uuid.uuid4()), "plan_id": enterprise_plan["id"]},
+    )
+    assert assign_response.status_code == 200, assign_response.text
 
     response = client.delete(f"/api/v1/admin/plans/{enterprise_plan['id']}", headers=auth_header(token))
 

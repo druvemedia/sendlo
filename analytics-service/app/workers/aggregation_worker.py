@@ -48,17 +48,24 @@ _TERMINAL_SUBSCRIPTION_EVENT_NAMES = {"subscription.cancelled", "subscription.ex
 
 
 def _monthly_amount(event: RawEvent) -> float | None:
-    """Normalizes `event.properties["amount"]` to a monthly figure using the
-    billing-fact snapshot carried on the event itself — never re-derived
-    from a live `Plan` row (see module docstring). Returns `None` (skip,
-    don't guess) if the event predates the Phase 2 payload enrichment
+    """Normalizes `event.properties["amount"]` to a monthly *rupee* figure
+    using the billing-fact snapshot carried on the event itself — never
+    re-derived from a live `Plan` row (see module docstring). Returns `None`
+    (skip, don't guess) if the event predates the Phase 2 payload enrichment
     (`event_version` 1) and lacks these fields.
+
+    `amount` is snapshotted straight from `payment-service`'s `Plan.amount`,
+    which is paise (smallest currency unit) — see
+    docs/MRR_ARR_CALCULATION_AUDIT.md. This is the single point in the
+    mrr/arr/arpu/new_mrr/churned_mrr/net_new_mrr pipeline where paise is
+    converted to rupees; nothing upstream or downstream does it.
     """
     amount = event.properties.get("amount")
     interval = event.properties.get("billing_interval")
     if amount is None or interval is None:
         return None
-    return amount / 12 if interval == "YEARLY" else float(amount)
+    monthly_paise = amount / 12 if interval == "YEARLY" else float(amount)
+    return monthly_paise / 100
 
 
 def _is_active(event: RawEvent) -> bool:
