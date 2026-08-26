@@ -553,6 +553,35 @@ async def test_list_sessions_and_revoke_all(db_session, redis_client):
         await service.refresh(raw_refresh_token=tokens.refresh_token)
 
 
+async def test_revoke_all_sessions_notification_failure_logs_user_id_not_email(db_session, redis_client, caplog):
+    """Phase 0C Stage 3, item 1: `_notify_best_effort`'s failure log must
+    carry the stable `user_id` (already available at every call site)
+    instead of the recipient's email address."""
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    tokens, email, _ = await _register_full(service, email_sender, sms_sender)
+    settings = get_settings()
+    payload = decode_token(
+        tokens.access_token, secret_key=settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
+        issuer=settings.jwt_issuer, audience=settings.jwt_audience,
+    )
+    user_id = uuid.UUID(payload.sub)
+
+    async def _failing_send_security_notice(*, to, message):
+        raise RuntimeError("simulated SMTP outage")
+
+    email_sender.send_security_notice = _failing_send_security_notice
+
+    with caplog.at_level("WARNING", logger="auth-service.auth"):
+        await service.revoke_all_sessions(user_id=user_id)
+
+    records = [r for r in caplog.records if r.getMessage() == "auth.security_notice_failed"]
+    assert len(records) == 1
+    record = records[0]
+    assert email not in str(record.__dict__)
+    assert record.notify_user_id == str(user_id)
+    assert record.error_type == "RuntimeError"
+
+
 async def test_login_history_redacts_ip_and_includes_device_info(db_session, redis_client):
     service, email_sender, sms_sender = _make_service(db_session, redis_client)
     tokens, _, _ = await _register_full(service, email_sender, sms_sender)

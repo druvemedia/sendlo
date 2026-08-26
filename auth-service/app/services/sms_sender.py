@@ -20,6 +20,15 @@ logger = get_logger("auth-service.sms_sender")
 _MSG91_OTP_URL = "https://control.msg91.com/api/v5/otp"
 
 
+def _mask_phone(phone: str) -> str:
+    """Deterministic masking for logs: keeps a country-code-ish prefix and
+    the last two digits (enough to spot "same recipient recurring" without
+    exposing the dialable number), never the full number."""
+    if len(phone) <= 5:
+        return "***"
+    return f"{phone[:3]}{'*' * (len(phone) - 5)}{phone[-2:]}"
+
+
 class SmsSender:
     def __init__(self, settings: Settings, *, http_client: httpx.AsyncClient | None = None) -> None:
         self._settings = settings
@@ -46,9 +55,13 @@ class SmsSender:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             logger.warning(
-                "sms_sender.http_error", extra={"phone": phone, "status_code": exc.response.status_code}
+                "sms_sender.http_error",
+                extra={"phone": _mask_phone(phone), "status_code": exc.response.status_code},
             )
             raise ExternalServiceException(f"MSG91 request failed: {exc.response.text}") from exc
         except httpx.HTTPError as exc:
-            logger.warning("sms_sender.transport_error", extra={"phone": phone, "error": str(exc)})
+            logger.warning(
+                "sms_sender.transport_error",
+                extra={"phone": _mask_phone(phone), "error_type": type(exc).__name__},
+            )
             raise ExternalServiceException(f"MSG91 request failed: {exc}") from exc

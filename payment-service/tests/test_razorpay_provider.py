@@ -123,6 +123,36 @@ async def test_http_error_wrapped_as_external_service_exception():
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_http_error_message_is_sanitized_not_the_raw_body():
+    """Phase 0C Stage 3, item 3: the exception message must carry
+    Razorpay's documented error.code/description fields and the HTTP
+    status, never the full raw response body."""
+    huge_raw_body = {
+        "error": {
+            "code": "BAD_REQUEST_ERROR",
+            "description": "The api key/secret provided is invalid",
+            # Stands in for "whatever else a real error response might
+            # contain" — must not leak through.
+            "extra_noise": "x" * 5000,
+        }
+    }
+    respx.post(f"{BASE_URL}/orders").mock(return_value=httpx.Response(401, json=huge_raw_body))
+    provider = _make_provider()
+
+    with pytest.raises(ExternalServiceException) as excinfo:
+        await provider.create_order(amount=100, currency="INR", receipt="receipt-1")
+    await provider.close()
+
+    message = str(excinfo.value)
+    assert "BAD_REQUEST_ERROR" in message
+    assert "The api key/secret provided is invalid" in message
+    assert "401" in message
+    assert "x" * 5000 not in message
+    assert len(message) < 500
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_transport_error_wrapped_as_external_service_exception():
     respx.post(f"{BASE_URL}/orders").mock(side_effect=httpx.ConnectTimeout("timed out"))
     provider = _make_provider()

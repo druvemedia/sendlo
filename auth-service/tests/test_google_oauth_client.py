@@ -192,6 +192,35 @@ async def test_token_endpoint_error_raises_external_service_exception():
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_token_endpoint_error_message_is_sanitized_not_the_raw_body():
+    """Phase 0C Stage 3, item 3: the exception message must carry Google's
+    documented error/error_description fields and the HTTP status, never
+    the full raw response body (which could be arbitrarily large or, in
+    principle, echo back request parameters)."""
+    huge_raw_body = {
+        "error": "invalid_grant",
+        "error_description": "Malformed auth code.",
+        # A field Google's docs don't define, standing in for "whatever
+        # else a real error response might contain" — must not leak through.
+        "extra_noise": "x" * 5000,
+    }
+    respx.post(_TOKEN_URL).mock(return_value=httpx.Response(400, json=huge_raw_body))
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException) as excinfo:
+        await client.exchange_code(code="bad-code")
+    await client.close()
+
+    message = str(excinfo.value)
+    assert "invalid_grant" in message
+    assert "Malformed auth code." in message
+    assert "400" in message
+    assert "x" * 5000 not in message
+    assert len(message) < 500
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_missing_id_token_in_response_raises_external_service_exception():
     respx.post(_TOKEN_URL).mock(return_value=httpx.Response(200, json={"access_token": "no-id-token-here"}))
     client = _make_client()

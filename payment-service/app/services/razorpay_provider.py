@@ -17,6 +17,28 @@ from sendlo_shared.logging import get_logger
 
 logger = get_logger("payment-service.razorpay_provider")
 
+_MAX_DIAGNOSTIC_LENGTH = 200
+
+
+def _safe_razorpay_error_detail(response: httpx.Response) -> str:
+    """Razorpay's documented error shape is `{"error": {"code": ...,
+    "description": ...}}` — extracting just those two fields (and
+    truncating) keeps the exception message diagnostic without embedding
+    the full raw response body, which the shared exception handler would
+    otherwise log verbatim via `AppException.message`.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return "non-JSON response"
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return "unexpected response shape"
+    code = error.get("code", "unknown_error")
+    description = error.get("description", "")
+    detail = f"{code}: {description}" if description else str(code)
+    return detail[:_MAX_DIAGNOSTIC_LENGTH]
+
 
 class RazorpayProvider:
     def __init__(self, settings: Settings, *, http_client: httpx.AsyncClient | None = None) -> None:
@@ -38,7 +60,10 @@ class RazorpayProvider:
             logger.warning(
                 "razorpay.http_error", extra={"path": path, "status_code": exc.response.status_code}
             )
-            raise ExternalServiceException(f"Razorpay request to {path} failed: {exc.response.text}") from exc
+            raise ExternalServiceException(
+                f"Razorpay request to {path} failed (status={exc.response.status_code}): "
+                f"{_safe_razorpay_error_detail(exc.response)}"
+            ) from exc
         except httpx.HTTPError as exc:
             logger.warning("razorpay.transport_error", extra={"path": path, "error": str(exc)})
             raise ExternalServiceException(f"Razorpay request to {path} failed: {exc}") from exc
@@ -52,7 +77,10 @@ class RazorpayProvider:
             logger.warning(
                 "razorpay.http_error", extra={"path": path, "status_code": exc.response.status_code}
             )
-            raise ExternalServiceException(f"Razorpay request to {path} failed: {exc.response.text}") from exc
+            raise ExternalServiceException(
+                f"Razorpay request to {path} failed (status={exc.response.status_code}): "
+                f"{_safe_razorpay_error_detail(exc.response)}"
+            ) from exc
         except httpx.HTTPError as exc:
             logger.warning("razorpay.transport_error", extra={"path": path, "error": str(exc)})
             raise ExternalServiceException(f"Razorpay request to {path} failed: {exc}") from exc

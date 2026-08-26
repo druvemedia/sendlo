@@ -99,3 +99,56 @@ async def test_connect_error_is_transient_and_retryable(monkeypatch):
 
     assert result.success is False
     assert result.retryable is True
+
+
+# ----------------------------------------------------------------------
+# Phase 0C Stage 3, item 1: the full recipient address must never appear
+# in the failure log line — only a masked form, plus the diagnostics
+# (error category, SMTP status) that make the log useful without it.
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_permanent_failure_log_masks_the_recipient_email(monkeypatch, caplog):
+    import aiosmtplib
+
+    provider = _make_provider()
+
+    async def failing_send(message, **kwargs):
+        raise aiosmtplib.SMTPRecipientRefused(550, "no such user", "fan@example.com")
+
+    monkeypatch.setattr("app.providers.email_smtp.aiosmtplib.send", failing_send)
+
+    with caplog.at_level("WARNING", logger="notification-service.email_smtp_provider"):
+        result = await provider.send(to="fan@example.com", subject="Hi", html_body="<p>hi</p>", text_body="hi")
+
+    assert result.success is False
+    records = [r for r in caplog.records if r.getMessage() == "email_smtp_provider.permanent_failure"]
+    assert len(records) == 1
+    record = records[0]
+    assert "fan@example.com" not in str(record.__dict__)
+    assert record.to == "f***@example.com"
+    assert record.error_type == "SMTPRecipientRefused"
+    assert record.smtp_status == 550
+
+
+@pytest.mark.asyncio
+async def test_transient_failure_log_masks_the_recipient_email(monkeypatch, caplog):
+    import aiosmtplib
+
+    provider = _make_provider()
+
+    async def failing_send(message, **kwargs):
+        raise aiosmtplib.SMTPConnectError("could not connect")
+
+    monkeypatch.setattr("app.providers.email_smtp.aiosmtplib.send", failing_send)
+
+    with caplog.at_level("WARNING", logger="notification-service.email_smtp_provider"):
+        await provider.send(to="fan@example.com", subject="Hi", html_body="<p>hi</p>", text_body="hi")
+
+    records = [r for r in caplog.records if r.getMessage() == "email_smtp_provider.transient_failure"]
+    assert len(records) == 1
+    record = records[0]
+    assert "fan@example.com" not in str(record.__dict__)
+    assert record.to == "f***@example.com"
+    assert record.error_type == "SMTPConnectError"

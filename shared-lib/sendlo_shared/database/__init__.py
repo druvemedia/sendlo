@@ -16,6 +16,10 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from sendlo_shared.logging import get_logger
+
+logger = get_logger("sendlo.database")
+
 
 class Database:
     """Owns the async engine and session factory for a service."""
@@ -81,5 +85,10 @@ class Database:
             async with self.engine.connect() as conn:
                 await conn.execute(text("SELECT 1"))
             return True
-        except Exception:
+        except Exception as exc:
+            # Deliberately not `str(exc)`/the DSN — a DB driver's exception
+            # message can embed connection parameters. The exception's own
+            # class name is enough to tell "can't reach it" apart from
+            # "reached it but auth/timeout failed" without that risk.
+            logger.warning("database.check_connection_failed", extra={"error_type": type(exc).__name__})
             return False

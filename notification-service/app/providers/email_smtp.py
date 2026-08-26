@@ -21,6 +21,28 @@ from sendlo_shared.logging import get_logger
 
 logger = get_logger("notification-service.email_smtp_provider")
 
+
+def _mask_email(email: str) -> str:
+    """Deterministic masking for logs: keeps the first character of the
+    local part and the full domain (enough to spot "same recipient
+    recurring" or "every failure is @some-domain.com" patterns), never the
+    full address."""
+    local, _, domain = email.partition("@")
+    if not domain:
+        return "***"
+    return f"{local[:1]}***@{domain}"
+
+
+def _smtp_status_code(exc: Exception) -> int | None:
+    """`aiosmtplib.SMTPResponseException` subclasses (all four
+    `_PERMANENT_EXCEPTIONS`) carry the SMTP server's numeric status as
+    `.code` — useful diagnostic that isn't the recipient/sender address
+    some of them also carry as attributes (`SMTPRecipientRefused.recipient`,
+    `SMTPSenderRefused.sender`), which is exactly why this reads `.code`
+    specifically rather than `str(exc)` (whose default repr includes those
+    raw addresses for several of these classes)."""
+    return getattr(exc, "code", None)
+
 # aiosmtplib exception classes confirmed permanent (bad recipient/sender/
 # credentials — retrying the same send will fail identically every time).
 # Everything else under `aiosmtplib.SMTPException` (connection errors,
@@ -62,10 +84,24 @@ class SmtpEmailProvider:
                 start_tls=self._settings.smtp_use_tls,
             )
         except _PERMANENT_EXCEPTIONS as exc:
-            logger.warning("email_smtp_provider.permanent_failure", extra={"to": to, "error": str(exc)})
+            logger.warning(
+                "email_smtp_provider.permanent_failure",
+                extra={
+                    "to": _mask_email(to),
+                    "error_type": type(exc).__name__,
+                    "smtp_status": _smtp_status_code(exc),
+                },
+            )
             return ProviderResult(success=False, error=str(exc), retryable=False)
         except aiosmtplib.SMTPException as exc:
-            logger.warning("email_smtp_provider.transient_failure", extra={"to": to, "error": str(exc)})
+            logger.warning(
+                "email_smtp_provider.transient_failure",
+                extra={
+                    "to": _mask_email(to),
+                    "error_type": type(exc).__name__,
+                    "smtp_status": _smtp_status_code(exc),
+                },
+            )
             return ProviderResult(success=False, error=str(exc), retryable=True)
 
         # SMTP has no provider-assigned message id to report back (unlike

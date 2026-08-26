@@ -9,6 +9,10 @@ from typing import Any
 
 from redis.asyncio import ConnectionPool, Redis
 
+from sendlo_shared.logging import get_logger
+
+logger = get_logger("sendlo.redis")
+
 
 class RedisClient:
     """Thin wrapper around `redis.asyncio.Redis` with app-level helpers."""
@@ -25,7 +29,10 @@ class RedisClient:
         """Used by /health endpoints to verify Redis connectivity."""
         try:
             return bool(await self.client.ping())
-        except Exception:
+        except Exception as exc:
+            # error_type only — not str(exc)/the redis_url, to avoid ever
+            # logging connection parameters.
+            logger.warning("redis.check_connection_failed", extra={"error_type": type(exc).__name__})
             return False
 
     # ------------------------------------------------------------------

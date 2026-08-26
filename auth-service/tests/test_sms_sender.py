@@ -46,3 +46,53 @@ async def test_msg91_error_raises_external_service_exception():
     with pytest.raises(ExternalServiceException):
         await sender.send_otp_sms(phone="+919876543210", code="654321")
     await sender.close()
+
+
+# ----------------------------------------------------------------------
+# Phase 0C Stage 3, item 1: the full phone number must never appear in the
+# failure log line — only a masked form, plus the diagnostics (status code)
+# that make the log useful without it.
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_http_error_log_masks_the_phone_number(caplog):
+    respx.post("https://control.msg91.com/api/v5/otp").mock(
+        return_value=httpx.Response(400, json={"type": "error", "message": "invalid mobile number"})
+    )
+    sender = _make_sender()
+
+    with caplog.at_level("WARNING", logger="auth-service.sms_sender"):
+        with pytest.raises(ExternalServiceException):
+            await sender.send_otp_sms(phone="+919876543210", code="654321")
+    await sender.close()
+
+    records = [r for r in caplog.records if r.getMessage() == "sms_sender.http_error"]
+    assert len(records) == 1
+    record = records[0]
+    assert "+919876543210" not in str(record.__dict__)
+    assert record.phone == "+91********10"
+    assert record.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_transport_error_log_masks_the_phone_number(monkeypatch, caplog):
+    sender = _make_sender()
+
+    async def failing_post(*args, **kwargs):
+        raise httpx.ConnectTimeout("timed out")
+
+    monkeypatch.setattr(sender._http, "post", failing_post)
+
+    with caplog.at_level("WARNING", logger="auth-service.sms_sender"):
+        with pytest.raises(ExternalServiceException):
+            await sender.send_otp_sms(phone="+919876543210", code="654321")
+    await sender.close()
+
+    records = [r for r in caplog.records if r.getMessage() == "sms_sender.transport_error"]
+    assert len(records) == 1
+    record = records[0]
+    assert "+919876543210" not in str(record.__dict__)
+    assert record.phone == "+91********10"
+    assert record.error_type == "ConnectTimeout"

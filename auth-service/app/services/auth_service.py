@@ -116,16 +116,31 @@ class AuthService:
         if self._events is not None:
             await self._events.publish(event)
 
-    async def _notify_best_effort(self, *, to: str | None, message: str) -> None:
+    async def _notify_best_effort(self, *, to: str | None, message: str, user_id: uuid.UUID) -> None:
         """Security-notice emails must never fail the security action they're
         reporting on — logged, never raised, per the approved plan.
+
+        Logs `notify_user_id`, not `to` — a stable, non-PII identifier is
+        already available at every call site, so there's no need to put the
+        recipient's email address in the log at all.
+
+        NOT `"user_id"` — `RequestContextFilter` unconditionally overwrites
+        that key with the current request's own user_id contextvar (`None`
+        outside a request, e.g. in this best-effort background path) on
+        every log record, silently discarding whatever gets passed here.
+        Several other call sites in this file already pass `extra={"user_id":
+        ...}}` and are already silently affected the same way — a pre-existing
+        issue this method must not repeat, not one this change is fixing.
         """
         if not to:
             return
         try:
             await self._email_sender.send_security_notice(to=to, message=message)
-        except Exception:  # noqa: BLE001 - deliberately swallow: best-effort notification only
-            logger.warning("auth.security_notice_failed", extra={"to": to})
+        except Exception as exc:  # noqa: BLE001 - deliberately swallow: best-effort notification only
+            logger.warning(
+                "auth.security_notice_failed",
+                extra={"notify_user_id": str(user_id), "error_type": type(exc).__name__},
+            )
 
     async def _publish_capability_changed(self, user: User) -> None:
         """Milestone 10: the only way `capability:{user_id}` in Redis ever
@@ -399,7 +414,9 @@ class AuthService:
                 user = existing
                 await self._publish(AuthSecurityEvent(user_id=str(user.id), action="GOOGLE_LINKED"))
                 await self._notify_best_effort(
-                    to=user.email, message="Your Google account was linked to your Sendlo account."
+                    to=user.email,
+                    message="Your Google account was linked to your Sendlo account.",
+                    user_id=user.id,
                 )
             else:
                 user = await self._users.create_verified_user(
@@ -458,7 +475,9 @@ class AuthService:
         await self._publish(AuthSecurityEvent(user_id=str(user.id), action="GOOGLE_UNLINKED"))
         await self._publish_capability_changed(user)
         await self._notify_best_effort(
-            to=user.email, message="Your Google account was unlinked from your Sendlo account."
+            to=user.email,
+            message="Your Google account was unlinked from your Sendlo account.",
+            user_id=user.id,
         )
 
     # ------------------------------------------------------------------
@@ -494,7 +513,9 @@ class AuthService:
         await self._publish(AuthSecurityEvent(user_id=str(user.id), action="SESSIONS_REVOKED"))
         await self._publish_capability_changed(user)
         await self._notify_best_effort(
-            to=user.email, message="Your password was reset and all devices were logged out."
+            to=user.email,
+            message="Your password was reset and all devices were logged out.",
+            user_id=user.id,
         )
 
     async def change_password(
@@ -510,7 +531,9 @@ class AuthService:
         await self._publish(AuthSecurityEvent(user_id=str(user.id), action="PASSWORD_CHANGED"))
         await self._publish_capability_changed(user)
         await self._notify_best_effort(
-            to=user.email, message="Your password was changed. Other devices were logged out."
+            to=user.email,
+            message="Your password was changed. Other devices were logged out.",
+            user_id=user.id,
         )
 
     # ------------------------------------------------------------------
@@ -544,7 +567,9 @@ class AuthService:
         await self._publish(AuthSecurityEvent(user_id=str(user.id), action="EMAIL_CHANGED"))
         await self._publish_capability_changed(user)
         await self._notify_best_effort(
-            to=old_email, message=f"Your account email was changed to {pending_email}."
+            to=old_email,
+            message=f"Your account email was changed to {pending_email}.",
+            user_id=user.id,
         )
 
     async def change_phone_start(
@@ -571,7 +596,9 @@ class AuthService:
         await self._publish(AuthSecurityEvent(user_id=str(user.id), action="PHONE_CHANGED"))
         await self._publish_capability_changed(user)
         await self._notify_best_effort(
-            to=user.email, message=f"Your account phone number was changed to {pending_phone}."
+            to=user.email,
+            message=f"Your account phone number was changed to {pending_phone}.",
+            user_id=user.id,
         )
 
     # ------------------------------------------------------------------
@@ -584,7 +611,9 @@ class AuthService:
         await self._sessions.revoke_all_for_user(user_id)
         await self._publish(AuthSecurityEvent(user_id=str(user_id), action="SESSIONS_REVOKED"))
         user = await self.get_current_user(user_id=user_id)
-        await self._notify_best_effort(to=user.email, message="All devices were logged out of your account.")
+        await self._notify_best_effort(
+            to=user.email, message="All devices were logged out of your account.", user_id=user.id
+        )
 
     async def login_history(self, *, user_id: uuid.UUID) -> list[dict]:
         sessions = await self._sessions.list_recent_for_user(user_id)

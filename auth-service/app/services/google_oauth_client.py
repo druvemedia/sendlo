@@ -30,6 +30,28 @@ from sendlo_shared.logging import get_logger
 
 logger = get_logger("auth-service.google_oauth_client")
 
+_MAX_DIAGNOSTIC_LENGTH = 200
+
+
+def _safe_google_error_detail(response: httpx.Response) -> str:
+    """Google's documented OAuth error shape is `{"error": ..., "error_
+    description": ...}` — extracting just those two fields (and truncating)
+    keeps the exception message diagnostic without embedding the full raw
+    response body, which the shared exception handler would otherwise log
+    verbatim via `AppException.message`.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return "non-JSON response"
+    if not isinstance(body, dict):
+        return "unexpected response shape"
+    error = body.get("error", "unknown_error")
+    description = body.get("error_description", "")
+    detail = f"{error}: {description}" if description else str(error)
+    return detail[:_MAX_DIAGNOSTIC_LENGTH]
+
+
 _GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 _GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs"
 # Google documents both forms as valid `iss` values for id_tokens.
@@ -90,7 +112,10 @@ class GoogleOAuthClient:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             logger.warning("google_oauth.token_exchange_failed", extra={"status_code": exc.response.status_code})
-            raise ExternalServiceException(f"Google token exchange failed: {exc.response.text}") from exc
+            raise ExternalServiceException(
+                f"Google token exchange failed (status={exc.response.status_code}): "
+                f"{_safe_google_error_detail(exc.response)}"
+            ) from exc
         except httpx.HTTPError as exc:
             logger.warning("google_oauth.transport_error", extra={"error": str(exc)})
             raise ExternalServiceException(f"Google token exchange failed: {exc}") from exc
