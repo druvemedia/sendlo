@@ -34,7 +34,11 @@ from sendlo_shared.cache import (
 from sendlo_shared.event_bus import BaseEvent, EntitlementChangedEvent, FreePlanChangedEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
-from sendlo_shared.rabbitmq import dead_letter_queue_arguments, declare_dead_letter_queue
+from sendlo_shared.rabbitmq import (
+    dead_letter_queue_arguments,
+    declare_dead_letter_queue,
+    get_dead_letter_queue_depth,
+)
 
 logger = get_logger("instagram-service.watermark_cache_consumer")
 
@@ -94,6 +98,15 @@ async def _dispatch(event: BaseEvent) -> None:
         await handle_free_plan_changed(event)
 
 
+async def _log_watermark_events_dlq_depth(settings) -> None:
+    depth = await get_dead_letter_queue_depth(rabbitmq_client, queue_name=settings.watermark_events_queue)
+    queue = f"{settings.watermark_events_queue}.dlq"
+    if depth:
+        logger.warning("dlq.depth", extra={"queue": queue, "message_count": depth})
+    else:
+        logger.info("dlq.depth", extra={"queue": queue, "message_count": depth})
+
+
 async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.watermark-cache-consumer", settings.log_level)
@@ -104,7 +117,12 @@ async def run_forever() -> None:
     )
 
     logger.info("watermark_cache_consumer.started", extra={"queue": settings.watermark_events_queue})
-    heartbeat_task = asyncio.create_task(run_heartbeat())
+    heartbeat_task = asyncio.create_task(
+        run_heartbeat(
+            is_healthy=rabbitmq_client.check_connection,
+            dlq_check=lambda: _log_watermark_events_dlq_depth(settings),
+        )
+    )
     try:
         await event_consumer.consume(
             queue_name=settings.watermark_events_queue,

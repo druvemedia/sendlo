@@ -19,7 +19,8 @@ import uuid
 import httpx
 
 from app.core.config import Settings
-from sendlo_shared.logging import get_logger
+from sendlo_shared.constants import REQUEST_ID_HEADER
+from sendlo_shared.logging import get_current_request_id, get_logger
 
 logger = get_logger("notification-service.auth_service_client")
 
@@ -36,6 +37,9 @@ class AuthServiceClient:
         non-2xx) — callers treat both as "can't resolve this recipient
         right now," never crash the caller."""
         headers = {"Authorization": f"Bearer {self._credential}"}
+        request_id = get_current_request_id()
+        if request_id:
+            headers[REQUEST_ID_HEADER] = request_id
         try:
             async with httpx.AsyncClient(base_url=self._base_url, timeout=self._timeout) as client:
                 response = await client.get(f"/api/v1/internal/users/{user_id}/contact-info", headers=headers)

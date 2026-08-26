@@ -15,22 +15,63 @@ loop wedged or dead," not "did the container merely start."
 """
 
 import asyncio
+import logging
 from pathlib import Path
+from typing import Awaitable, Callable
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_HEARTBEAT_PATH = "/tmp/worker_healthy"
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
+DEFAULT_DLQ_CHECK_EVERY_N_TICKS = 4
 
 
 async def run_heartbeat(
-    *, path: str = DEFAULT_HEARTBEAT_PATH, interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+    *,
+    path: str = DEFAULT_HEARTBEAT_PATH,
+    interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    is_healthy: Callable[[], Awaitable[bool]] | None = None,
+    dlq_check: Callable[[], Awaitable[None]] | None = None,
+    dlq_check_every: int = DEFAULT_DLQ_CHECK_EVERY_N_TICKS,
 ) -> None:
     """Touches `path`'s mtime every `interval_seconds`, forever.
 
     Meant to be run as a concurrent `asyncio.create_task` alongside a
     worker's real work loop, and cancelled in that worker's `finally` block
     on shutdown.
+
+    `is_healthy`, if given, is awaited on every tick (e.g. a RabbitMQ-backed
+    worker passes its own `rabbitmq_client.check_connection`) — the file is
+    only touched while it returns True, so a dropped connection is now
+    visible through the same Docker healthcheck instead of only "the event
+    loop is still scheduling tasks." A single failed/raising check never
+    stops the loop — it just skips that tick's touch and tries again next
+    interval, so a transient blip can't crash the worker, only delay it
+    being marked healthy again once the connection recovers.
+
+    `dlq_check`, if given, is awaited every `dlq_check_every` ticks (default
+    every 4th tick, i.e. ~60s at the default 15s interval) — a lighter
+    cadence than the liveness/connectivity check above since it's a
+    reporting signal, not a health gate. Any exception it raises is
+    swallowed the same way, for the same reason.
     """
     heartbeat_file = Path(path)
+    tick = 0
     while True:
-        heartbeat_file.touch()
+        healthy = True
+        if is_healthy is not None:
+            try:
+                healthy = await is_healthy()
+            except Exception:
+                healthy = False
+        if healthy:
+            heartbeat_file.touch()
+
+        if dlq_check is not None and tick % dlq_check_every == 0:
+            try:
+                await dlq_check()
+            except Exception:
+                logger.exception("heartbeat.dlq_check_failed")
+
+        tick += 1
         await asyncio.sleep(interval_seconds)

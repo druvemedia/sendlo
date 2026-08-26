@@ -8,7 +8,8 @@ data. Same plain peer-read shape as `AuthServiceClient`/
 import httpx
 
 from app.core.config import Settings
-from sendlo_shared.logging import get_logger
+from sendlo_shared.constants import REQUEST_ID_HEADER
+from sendlo_shared.logging import get_current_request_id, get_logger
 
 logger = get_logger("notification-service.instagram_service_client")
 
@@ -25,6 +26,9 @@ class InstagramServiceClient:
         `id`, `user_id`, `username`, `token_expires_at`, etc. — never
         `access_token`."""
         headers = {"Authorization": f"Bearer {self._credential}"}
+        request_id = get_current_request_id()
+        if request_id:
+            headers[REQUEST_ID_HEADER] = request_id
         try:
             async with httpx.AsyncClient(base_url=self._base_url, timeout=self._timeout) as client:
                 response = await client.get(

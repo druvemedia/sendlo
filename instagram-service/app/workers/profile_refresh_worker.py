@@ -108,8 +108,8 @@ async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.profile-refresh-worker", settings.log_level)
 
-    heartbeat_task = asyncio.create_task(run_heartbeat())
     await rabbitmq_client.connect()
+    heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=rabbitmq_client.check_connection))
     logger.info(
         "profile_refresh_worker.started",
         extra={"poll_interval": settings.profile_refresh_poll_interval_seconds},

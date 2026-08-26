@@ -52,7 +52,10 @@ from app.models.deletion_operation import (
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.deletion_operation_repository import DeletionOperationRepository
 from sendlo_shared.exceptions import AppException, NotFoundException, ValidationException
+from sendlo_shared.logging import get_logger
 from sendlo_shared.utils import utcnow
+
+logger = get_logger("admin-service.user_deletion_service")
 
 _OPERATION_TYPE = "USER_HARD_DELETE"
 # Order matters — see module docstring.
@@ -146,6 +149,21 @@ class UserDeletionService:
             step.error = exc.message
             step.completed_at = utcnow()
             await self._operations.save(step)
+            logger.warning(
+                "user_deletion_service.step_failed",
+                extra={
+                    "operation_id": str(operation.id),
+                    "correlation_id": operation.action_id,
+                    # NOT "service" — `RequestContextFilter` unconditionally
+                    # overwrites that key with the emitting service's own
+                    # name ("admin-service") on every log record, silently
+                    # discarding whatever we set here.
+                    "target_service": step.service,
+                    "step_id": str(step.id),
+                    "error_code": exc.error_code,
+                    "status_code": exc.status_code,
+                },
+            )
             await self._audit_log.record(
                 admin_user_id=admin_id,
                 action="user.hard_delete_step_failed",

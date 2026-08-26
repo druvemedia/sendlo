@@ -493,6 +493,42 @@ async def test_graph_error_logging_captures_meta_error_fields_and_redacts_token(
     await client.close()
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_exchange_for_long_lived_token_error_logging_redacts_client_secret(caplog):
+    """Phase 0C Stage 2, P1 item 1: `exchange_for_long_lived_token` passes
+    `client_secret` (the platform-wide Meta app secret, not a per-user
+    token) as a query param via `_get`, so on failure it reaches
+    `_log_graph_error` the same way `access_token` does — both the built
+    request URL and the logged `payload.params` must redact it, not just
+    `access_token`.
+    """
+    respx.get("https://graph.instagram.com/access_token").mock(
+        return_value=httpx.Response(
+            400,
+            json={"error": {"message": "Invalid OAuth access token", "type": "OAuthException", "code": 190}},
+        )
+    )
+    client = _make_client()
+
+    with caplog.at_level("ERROR", logger="instagram-service.graph_client"):
+        with pytest.raises(ExternalServiceException):
+            await client.exchange_for_long_lived_token(short_lived_token="short-lived-token")
+
+    error_records = [r for r in caplog.records if r.getMessage() == "graph_api.error"]
+    assert len(error_records) == 1
+    graph_error = error_records[0].graph_error
+    assert "test-app-secret" not in graph_error["url"]
+    assert "test-app-secret" not in str(graph_error["payload"])
+    assert "short-lived-token" not in graph_error["url"]
+    assert "short-lived-token" not in str(graph_error["payload"])
+    assert graph_error["payload"]["params"]["client_secret"] == "<redacted>"
+    assert graph_error["payload"]["params"]["access_token"] == "<redacted>"
+    assert graph_error["payload"]["params"]["grant_type"] == "ig_exchange_token"
+    assert graph_error["error_code"] == 190
+    await client.close()
+
+
 # ----------------------------------------------------------------------
 # Follow verification (Follow to Get Link) — get_user_follow_status
 # ----------------------------------------------------------------------

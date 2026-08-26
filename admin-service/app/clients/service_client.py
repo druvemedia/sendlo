@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from app.core.config import Settings
+from sendlo_shared.constants import REQUEST_ID_HEADER
 from sendlo_shared.exceptions import (
     ConflictException,
     ExternalServiceException,
@@ -22,6 +23,7 @@ from sendlo_shared.exceptions import (
     UnauthorizedException,
     ValidationException,
 )
+from sendlo_shared.logging import get_current_request_id
 
 
 class ServiceClient:
@@ -39,6 +41,9 @@ class ServiceClient:
         }
         if action_id:
             headers["X-Admin-Action-ID"] = action_id
+        request_id = get_current_request_id()
+        if request_id:
+            headers[REQUEST_ID_HEADER] = request_id
         return headers
 
     async def request(

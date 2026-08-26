@@ -61,9 +61,8 @@ async def receive_webhook(
         extra={
             "path": request.url.path,
             "user_agent": request.headers.get("User-Agent"),
-            "x_hub_signature_256": signature_header,
-            "headers": dict(request.headers),
-            "body": raw_body.decode("utf-8", errors="replace"),
+            "content_length": len(raw_body),
+            "signature_present": signature_header is not None,
         },
     )
 

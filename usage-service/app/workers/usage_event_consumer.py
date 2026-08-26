@@ -37,7 +37,11 @@ from app.services.usage_period_service import get_or_create_current_period
 from sendlo_shared.event_bus import AutomationMatchedEvent, BaseEvent, DMSentEvent, PublicReplySentEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
-from sendlo_shared.rabbitmq import dead_letter_queue_arguments, declare_dead_letter_queue
+from sendlo_shared.rabbitmq import (
+    dead_letter_queue_arguments,
+    declare_dead_letter_queue,
+    get_dead_letter_queue_depth,
+)
 from sendlo_shared.usage import resolve_consumption_keys
 
 logger = get_logger("usage-service.usage_event_consumer")
@@ -112,6 +116,15 @@ async def handle_event(event: BaseEvent) -> None:
         )
 
 
+async def _log_usage_events_dlq_depth(settings) -> None:
+    depth = await get_dead_letter_queue_depth(rabbitmq_client, queue_name=settings.usage_events_queue)
+    queue = f"{settings.usage_events_queue}.dlq"
+    if depth:
+        logger.warning("dlq.depth", extra={"queue": queue, "message_count": depth})
+    else:
+        logger.info("dlq.depth", extra={"queue": queue, "message_count": depth})
+
+
 async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.usage-event-consumer", settings.log_level)
@@ -122,7 +135,12 @@ async def run_forever() -> None:
     )
 
     logger.info("usage_event_consumer.started", extra={"queue": settings.usage_events_queue})
-    heartbeat_task = asyncio.create_task(run_heartbeat())
+    heartbeat_task = asyncio.create_task(
+        run_heartbeat(
+            is_healthy=rabbitmq_client.check_connection,
+            dlq_check=lambda: _log_usage_events_dlq_depth(settings),
+        )
+    )
     try:
         await event_consumer.consume(
             queue_name=settings.usage_events_queue,

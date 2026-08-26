@@ -272,7 +272,13 @@ async def run_forever() -> None:
             # profile_refresh_worker/media_url_refresh_worker), so this
             # always sleeps the full interval rather than the "sleep only
             # if 0 processed" anti-hot-loop pattern those workers use.
-            await run_once(settings=settings)
+            try:
+                await run_once(settings=settings)
+            except Exception:
+                logger.exception(
+                    "aggregation_worker.run_once_failed",
+                    extra={"poll_interval": settings.aggregation_poll_interval_seconds},
+                )
             await asyncio.sleep(settings.aggregation_poll_interval_seconds)
     finally:
         heartbeat_task.cancel()

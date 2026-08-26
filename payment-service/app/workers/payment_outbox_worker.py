@@ -318,13 +318,21 @@ async def run_forever() -> None:
     configure_logging(f"{settings.service_name}.payment-outbox-worker", settings.log_level)
 
     razorpay = RazorpayProvider(settings)
-    heartbeat_task = asyncio.create_task(run_heartbeat())
     await rabbitmq_client.connect()
+    heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=rabbitmq_client.check_connection))
     logger.info("payment_outbox_worker.started", extra={"poll_interval": settings.outbox_poll_interval_seconds})
 
     try:
         while True:
-            processed = await run_once(settings=settings, razorpay=razorpay)
+            try:
+                processed = await run_once(settings=settings, razorpay=razorpay)
+            except Exception:
+                logger.exception(
+                    "payment_outbox_worker.run_once_failed",
+                    extra={"poll_interval": settings.outbox_poll_interval_seconds},
+                )
+                await asyncio.sleep(settings.outbox_poll_interval_seconds)
+                continue
             if processed == 0:
                 await asyncio.sleep(settings.outbox_poll_interval_seconds)
     finally:

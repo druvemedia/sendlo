@@ -225,15 +225,21 @@ async def run_forever() -> None:
     configure_logging(f"{settings.service_name}.subscription-worker", settings.log_level)
 
     razorpay = RazorpayProvider(settings)
-    heartbeat_task = asyncio.create_task(run_heartbeat())
     await rabbitmq_client.connect()
+    heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=rabbitmq_client.check_connection))
     logger.info(
         "subscription_worker.started", extra={"poll_interval": settings.subscription_worker_poll_interval_seconds}
     )
 
     try:
         while True:
-            await run_once(settings=settings, razorpay=razorpay)
+            try:
+                await run_once(settings=settings, razorpay=razorpay)
+            except Exception:
+                logger.exception(
+                    "subscription_worker.run_once_failed",
+                    extra={"poll_interval": settings.subscription_worker_poll_interval_seconds},
+                )
             await asyncio.sleep(settings.subscription_worker_poll_interval_seconds)
     finally:
         heartbeat_task.cancel()

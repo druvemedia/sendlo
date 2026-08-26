@@ -14,7 +14,8 @@ ever created for this poll attempt to begin with).
 import httpx
 
 from app.core.config import Settings
-from sendlo_shared.logging import get_logger
+from sendlo_shared.constants import REQUEST_ID_HEADER
+from sendlo_shared.logging import get_current_request_id, get_logger
 
 logger = get_logger("notification-service.payment_service_client")
 
@@ -31,6 +32,9 @@ class PaymentServiceClient:
         `current_period_end`, `plan_id` (payment-service's own
         `InternalSubscriptionResponse` shape)."""
         headers = {"Authorization": f"Bearer {self._credential}"}
+        request_id = get_current_request_id()
+        if request_id:
+            headers[REQUEST_ID_HEADER] = request_id
         try:
             async with httpx.AsyncClient(base_url=self._base_url, timeout=self._timeout) as client:
                 response = await client.get(

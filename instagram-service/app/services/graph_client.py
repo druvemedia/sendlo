@@ -21,16 +21,26 @@ from sendlo_shared.logging import get_logger
 
 logger = get_logger("instagram-service.graph_client")
 
-# Redacts `access_token=...` out of a logged URL — every call carries the
-# token as a query param, and it must never land in logs verbatim.
+# Redacts `access_token=...`/`client_secret=...` out of a logged URL —
+# `exchange_for_long_lived_token` passes `client_secret` as a query param
+# (via `_get`), so it lands in the built request URL exactly like
+# `access_token` does; both must never land in logs verbatim.
 _ACCESS_TOKEN_IN_URL_RE = re.compile(r"(access_token=)[^&]+")
+_CLIENT_SECRET_IN_URL_RE = re.compile(r"(client_secret=)[^&]+")
 _REDACTED = "<redacted>"
+
+_REDACTED_PARAM_KEYS = frozenset({"access_token", "client_secret"})
 
 
 def _redact_params(params: dict | None) -> dict | None:
     if params is None:
         return None
-    return {key: (_REDACTED if key == "access_token" else value) for key, value in params.items()}
+    return {key: (_REDACTED if key in _REDACTED_PARAM_KEYS else value) for key, value in params.items()}
+
+
+def _redact_url(url: str) -> str:
+    url = _ACCESS_TOKEN_IN_URL_RE.sub(rf"\1{_REDACTED}", url)
+    return _CLIENT_SECRET_IN_URL_RE.sub(rf"\1{_REDACTED}", url)
 
 
 class MetaConsentRequiredError(ExternalServiceException):
@@ -120,7 +130,8 @@ class InstagramGraphClient:
         """Structured logging for any failed Graph API call: HTTP status,
         Meta's own `error.code`/`error_subcode`/`message`/`fbtrace_id` (the
         fields Meta support actually asks for when you file a ticket), the
-        request URL and payload (`access_token` redacted from both), and
+        request URL and payload (`access_token`/`client_secret` redacted
+        from both), and
         the raw response body. Replaces the old status-code-only logging,
         which wasn't enough to diagnose a 403 without re-running the
         request by hand.
@@ -148,7 +159,7 @@ class InstagramGraphClient:
                     "error_subcode": meta_error.get("error_subcode"),
                     "message": meta_error.get("message"),
                     "fbtrace_id": meta_error.get("fbtrace_id"),
-                    "url": _ACCESS_TOKEN_IN_URL_RE.sub(rf"\1{_REDACTED}", url),
+                    "url": _redact_url(url),
                     "payload": {"params": _redact_params(params), "json_body": json_body},
                     "response": response_body,
                 }

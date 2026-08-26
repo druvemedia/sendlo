@@ -64,8 +64,8 @@ async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.dm-delivery-worker", settings.log_level)
 
-    heartbeat_task = asyncio.create_task(run_heartbeat())
     await rabbitmq_client.connect()
+    heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=rabbitmq_client.check_connection))
     logger.info(
         "dm_delivery_worker.started", extra={"poll_interval": settings.delivery_poll_interval_seconds}
     )

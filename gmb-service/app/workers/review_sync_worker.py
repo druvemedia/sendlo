@@ -32,7 +32,11 @@ from app.services.review_sync_service import ReviewSyncService
 from sendlo_shared.constants import DEFAULT_EVENTS_EXCHANGE
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
-from sendlo_shared.rabbitmq import dead_letter_queue_arguments, declare_dead_letter_queue
+from sendlo_shared.rabbitmq import (
+    dead_letter_queue_arguments,
+    declare_dead_letter_queue,
+    get_dead_letter_queue_depth,
+)
 from sendlo_shared.utils import utcnow
 
 logger = get_logger("gmb-service.review_sync_worker")
@@ -124,13 +128,27 @@ async def _declare_review_discovered_queue(settings: Settings) -> None:
     )
 
 
+async def _log_review_discovered_dlq_depth(settings: Settings) -> None:
+    depth = await get_dead_letter_queue_depth(rabbitmq_client, queue_name=settings.gmb_review_discovered_queue)
+    queue = f"{settings.gmb_review_discovered_queue}.dlq"
+    if depth:
+        logger.warning("dlq.depth", extra={"queue": queue, "message_count": depth})
+    else:
+        logger.info("dlq.depth", extra={"queue": queue, "message_count": depth})
+
+
 async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.review-sync-worker", settings.log_level)
 
-    heartbeat_task = asyncio.create_task(run_heartbeat())
     await rabbitmq_client.connect()
     await _declare_review_discovered_queue(settings)
+    heartbeat_task = asyncio.create_task(
+        run_heartbeat(
+            is_healthy=rabbitmq_client.check_connection,
+            dlq_check=lambda: _log_review_discovered_dlq_depth(settings),
+        )
+    )
     logger.info(
         "review_sync_worker.started",
         extra={
