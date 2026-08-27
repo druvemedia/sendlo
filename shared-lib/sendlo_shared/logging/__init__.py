@@ -18,7 +18,19 @@ _user_id_ctx: ContextVar[str | None] = ContextVar("user_id", default=None)
 
 
 class RequestContextFilter(logging.Filter):
-    """Injects `request_id` / `user_id` from contextvars into every log record."""
+    """Injects `request_id` / `user_id` from contextvars into every log record.
+
+    Only fills in `request_id`/`user_id` when the log call didn't already
+    supply one via `extra` — e.g. `logger.warning(..., extra={"user_id":
+    str(some_id)})`. Previously this unconditionally overwrote both fields
+    on every record, which silently discarded any explicit value a caller
+    passed (typically clobbering it to `None` outside an active request
+    context, e.g. in a background/best-effort code path) — several call
+    sites across the codebase learned to work around this by using a
+    differently-named field (`target_service`, `notify_user_id`) instead of
+    fixing the root cause. `service` has no legitimate caller passing it via
+    `extra`, so it stays unconditional.
+    """
 
     def __init__(self, service_name: str) -> None:
         super().__init__()
@@ -26,8 +38,10 @@ class RequestContextFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         record.service = self.service_name
-        record.request_id = _request_id_ctx.get()
-        record.user_id = _user_id_ctx.get()
+        if not hasattr(record, "request_id"):
+            record.request_id = _request_id_ctx.get()
+        if not hasattr(record, "user_id"):
+            record.user_id = _user_id_ctx.get()
         return True
 
 

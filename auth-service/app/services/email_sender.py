@@ -17,6 +17,18 @@ from sendlo_shared.logging import get_logger
 logger = get_logger("auth-service.email_sender")
 
 
+def _mask_email(email: str) -> str:
+    """Deterministic masking for logs: keeps the first character of the
+    local part and the full domain (enough to spot "same recipient
+    recurring" or "every failure is @some-domain.com" patterns), never the
+    full address. Same convention as `notification-service`'s
+    `email_smtp_provider._mask_email`."""
+    local, _, domain = email.partition("@")
+    if not domain:
+        return "***"
+    return f"{local[:1]}***@{domain}"
+
+
 class EmailSender:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -38,7 +50,20 @@ class EmailSender:
                 start_tls=self._settings.smtp_use_tls,
             )
         except aiosmtplib.SMTPException as exc:
-            logger.warning("email_sender.send_failed", extra={"to": to, "error": str(exc)})
+            # Not `str(exc)`: several `aiosmtplib.SMTPException` subclasses
+            # (e.g. `SMTPRecipientRefused`/`SMTPSenderRefused`) carry the raw
+            # recipient/sender address as an attribute their default repr
+            # includes, which would defeat the masking below. `.code` (SMTP
+            # status, when the subclass carries one) plus the exception's
+            # class name is enough to diagnose without that risk.
+            logger.warning(
+                "email_sender.send_failed",
+                extra={
+                    "to": _mask_email(to),
+                    "error_type": type(exc).__name__,
+                    "smtp_status": getattr(exc, "code", None),
+                },
+            )
             raise ExternalServiceException(f"Failed to send email: {exc}") from exc
 
     async def send_otp_email(self, *, to: str, code: str) -> None:

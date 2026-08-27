@@ -8,7 +8,6 @@ defect `test_entitlement.py` already pins for `get_effective_limits`/
 `get_effective_features`. These tests pin the parallel fix for watermark.
 """
 
-import os
 import uuid
 
 import pytest
@@ -18,7 +17,9 @@ from sendlo_shared.cache import EntitlementCacheEntry, WatermarkConfig, entitlem
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.watermark import get_watermark_config
 
-REDIS_URL = os.environ.get("SHARED_LIB_TEST_REDIS_URL", "redis://localhost:6379/0")
+from redis_test_utils import isolated_redis_url
+
+REDIS_URL = isolated_redis_url()
 
 _HARDCODED_DEFAULT = WatermarkConfig(enabled=True, type="text", text="Powered by Sendlo", position="footer")
 

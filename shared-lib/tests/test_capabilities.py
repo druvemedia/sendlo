@@ -22,7 +22,9 @@ from sendlo_shared.capabilities import (
 )
 from sendlo_shared.redis import RedisClient
 
-REDIS_URL = "redis://localhost:6379/0"
+from redis_test_utils import isolated_redis_url
+
+REDIS_URL = isolated_redis_url()
 
 
 @pytest_asyncio.fixture

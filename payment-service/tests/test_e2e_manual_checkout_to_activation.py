@@ -31,7 +31,7 @@ from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.security import create_access_token
 
 BASE_URL = "https://api.razorpay.com/v1"
-RABBITMQ_URL = "amqp://sendlo:sendlo@localhost:5672/"
+RABBITMQ_URL = get_settings().rabbitmq_url
 
 
 @pytest.fixture(autouse=True)

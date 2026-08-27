@@ -10,6 +10,7 @@ import uuid
 import pytest
 import pytest_asyncio
 
+from sendlo_shared.config import get_base_settings
 from sendlo_shared.constants import DEFAULT_DEAD_LETTER_EXCHANGE
 from sendlo_shared.event_bus import CommentReceivedEvent, EventConsumer, EventPublisher
 from sendlo_shared.rabbitmq import (
@@ -19,8 +20,10 @@ from sendlo_shared.rabbitmq import (
 )
 from sendlo_shared.redis import RedisClient
 
-RABBITMQ_URL = "amqp://sendlo:sendlo@localhost:5672/"
-REDIS_URL = "redis://localhost:6379/0"
+from redis_test_utils import isolated_redis_url
+
+RABBITMQ_URL = get_base_settings().rabbitmq_url
+REDIS_URL = isolated_redis_url()
 
 
 @pytest_asyncio.fixture

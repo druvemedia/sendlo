@@ -11,7 +11,6 @@ trust a cached entry whenever one exists; `free_tier_default` is used only
 when there is no cache entry at all.
 """
 
-import os
 import uuid
 
 import pytest
@@ -21,11 +20,14 @@ from sendlo_shared.cache import EntitlementCacheEntry, entitlement_cache_key
 from sendlo_shared.entitlement import get_effective_features, get_effective_limits
 from sendlo_shared.redis import RedisClient
 
-# Defaults to the host-side convention every other shared-lib Redis test in
-# this suite uses (Docker's port-forwarded Redis via localhost); overridable
-# so this file can also run inside a service container on the Docker
-# network (`redis://redis:6379/0`) when a host run isn't available.
-REDIS_URL = os.environ.get("SHARED_LIB_TEST_REDIS_URL", "redis://localhost:6379/0")
+from redis_test_utils import isolated_redis_url
+
+# `isolated_redis_url()` reads the same `REDIS_URL` env var every other
+# shared-lib Redis test uses (host-side via Docker port-forwarding, or the
+# Docker network hostname `redis://redis:6379/0` when run inside a service
+# container) and rewrites only the DB index to 15, so `flushdb()` below can
+# never touch whatever a live/dev Redis on that same host is using.
+REDIS_URL = isolated_redis_url()
 
 
 @pytest_asyncio.fixture

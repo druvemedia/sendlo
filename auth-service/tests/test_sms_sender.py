@@ -77,6 +77,34 @@ async def test_http_error_log_masks_the_phone_number(caplog):
 
 
 @pytest.mark.asyncio
+@respx.mock
+async def test_http_error_message_is_sanitized_not_the_raw_body():
+    """Phase 0C Stage 4A, item B5b: the exception message must carry
+    MSG91's documented type/message fields and the HTTP status, never the
+    full raw response body."""
+    huge_raw_body = {
+        "type": "error",
+        "message": "invalid mobile number",
+        # Stands in for "whatever else a real error response might
+        # contain" — must not leak through.
+        "extra_noise": "x" * 5000,
+    }
+    respx.post("https://control.msg91.com/api/v5/otp").mock(return_value=httpx.Response(400, json=huge_raw_body))
+    sender = _make_sender()
+
+    with pytest.raises(ExternalServiceException) as excinfo:
+        await sender.send_otp_sms(phone="+919876543210", code="654321")
+    await sender.close()
+
+    message = str(excinfo.value)
+    assert "error" in message
+    assert "invalid mobile number" in message
+    assert "400" in message
+    assert "x" * 5000 not in message
+    assert len(message) < 500
+
+
+@pytest.mark.asyncio
 async def test_transport_error_log_masks_the_phone_number(monkeypatch, caplog):
     sender = _make_sender()
 

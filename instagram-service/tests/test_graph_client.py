@@ -611,3 +611,98 @@ async def test_get_user_follow_status_raises_generic_error_for_unrecognized_shap
         await client.get_user_follow_status(instagram_scoped_id="igsid-123", access_token="tok")
     assert not isinstance(exc_info.value, (MetaConsentRequiredError, MetaGraphRateLimitedError))
     await client.close()
+
+
+# ----------------------------------------------------------------------
+# Phase 0C, item #22: raised exception messages must carry only Meta's
+# documented error.code/error.message fields (truncated), never the full
+# raw response body — the shared exception handler logs `AppException.
+# message` verbatim, so anything embedded here reaches the logs unfiltered.
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_generic_graph_request_error_message_is_sanitized_not_the_raw_body():
+    """Covers `_post_json`'s `HTTPStatusError` branch (shared verbatim by
+    `_get`/`_post`/`_delete` too — all four build the exception message the
+    same way)."""
+    huge_raw_body = {
+        "error": {
+            "message": "Message not sent, recipient not available",
+            "code": 551,
+            # Stands in for "whatever else a real error response might
+            # contain" — must not leak through.
+            "extra_noise": "x" * 5000,
+        }
+    }
+    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+        return_value=httpx.Response(400, json=huge_raw_body)
+    )
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException) as exc_info:
+        await client.send_dm(
+            instagram_user_id="ig-user-1",
+            comment_id="comment-abc",
+            message="Here's your guide!",
+            access_token="ig-user-token",
+        )
+    await client.close()
+
+    message = str(exc_info.value)
+    assert "Message not sent, recipient not available" in message
+    assert "551" in message
+    assert "x" * 5000 not in message
+    assert len(message) < 500
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_follow_status_generic_error_message_is_sanitized_not_the_raw_body():
+    """Covers `_classify_follow_status_error`'s fallback branch (unrecognized
+    error shape -> generic `ExternalServiceException`)."""
+    huge_raw_body = {
+        "error": {
+            "message": "Invalid parameter",
+            "code": 100,
+            "extra_noise": "x" * 5000,
+        }
+    }
+    respx.get("https://graph.instagram.com/v21.0/igsid-123").mock(
+        return_value=httpx.Response(400, json=huge_raw_body)
+    )
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException) as exc_info:
+        await client.get_user_follow_status(instagram_scoped_id="igsid-123", access_token="tok")
+    await client.close()
+
+    message = str(exc_info.value)
+    assert "Invalid parameter" in message
+    assert "100" in message
+    assert "x" * 5000 not in message
+    assert len(message) < 500
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_exchange_code_for_short_lived_token_error_message_is_sanitized_not_the_raw_body():
+    huge_raw_body = {
+        "error_message": "Invalid authorization code",
+        "error": {"message": "Invalid authorization code", "code": 400, "extra_noise": "x" * 5000},
+    }
+    respx.post("https://api.instagram.com/oauth/access_token").mock(
+        return_value=httpx.Response(400, json=huge_raw_body)
+    )
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException) as exc_info:
+        await client.exchange_code_for_short_lived_token(code="bad-code")
+    await client.close()
+
+    message = str(exc_info.value)
+    assert "Invalid authorization code" in message
+    assert "400" in message
+    assert "x" * 5000 not in message
+    assert len(message) < 500

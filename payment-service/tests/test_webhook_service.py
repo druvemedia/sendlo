@@ -9,7 +9,7 @@ import uuid
 
 import pytest
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.repositories.webhook_event_repository import WebhookEventRepository
 from app.services.exceptions import InvalidWebhookSignature
 from app.services.webhook_service import RazorpayWebhookService
@@ -19,7 +19,7 @@ from sendlo_shared.redis import RedisClient
 pytestmark = pytest.mark.asyncio
 
 SECRET = "test-webhook-secret"
-REDIS_URL = "redis://localhost:6379/0"
+REDIS_URL = get_settings().redis_url
 
 
 def _sign(payload: bytes) -> str:

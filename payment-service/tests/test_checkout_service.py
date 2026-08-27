@@ -11,7 +11,7 @@ import pytest
 import pytest_asyncio
 import respx
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.models.enums import BillingInterval, PaymentStatus, RenewalMode, SubscriptionStatus
 from app.models.payment import Payment
 from app.models.plan import Plan
@@ -39,7 +39,7 @@ from tests.fake_event_publisher import FakeEventPublisher
 pytestmark = pytest.mark.asyncio
 
 BASE_URL = "https://api.razorpay.com/v1"
-REDIS_URL = "redis://localhost:6379/0"
+REDIS_URL = get_settings().redis_url
 
 
 def _settings() -> Settings:

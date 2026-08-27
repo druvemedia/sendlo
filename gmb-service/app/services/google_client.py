@@ -61,6 +61,31 @@ def _redact_url(url: str) -> str:
     return _TOKEN_PARAM_RE.sub(rf"\1{_REDACTED}", url)
 
 
+_MAX_DIAGNOSTIC_LENGTH = 200
+
+
+def _safe_google_error_detail(response: httpx.Response) -> str:
+    """Google's documented error shape is `{"error": {"code": ...,
+    "message": ...}}` — extracting just those two fields (and truncating)
+    keeps a raised exception's message diagnostic without embedding the
+    full raw response body, which the shared exception handler would
+    otherwise log verbatim via `AppException.message`. Same extraction
+    `_log_error` already does for its own log line, reused here so a
+    raised exception's message never carries more than that log line does.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return "non-JSON response"
+    google_error = body.get("error", {}) if isinstance(body, dict) else {}
+    if not isinstance(google_error, dict):
+        return "unexpected response shape"
+    code = google_error.get("code", "unknown_error")
+    message = google_error.get("message", "")
+    detail = f"{code}: {message}" if message else str(code)
+    return detail[:_MAX_DIAGNOSTIC_LENGTH]
+
+
 # --- Review-sync error classification (Phase 2) ---
 # Distinct typed exceptions, not just `ExternalServiceException`, because
 # `review_sync_service.py`'s retry policy genuinely differs per case (see
@@ -150,7 +175,8 @@ class GoogleBusinessProfileClient:
         except httpx.HTTPStatusError as exc:
             self._log_error(url=url, response=exc.response)
             raise ExternalServiceException(
-                f"Google API request to {url} failed: {exc.response.text}"
+                f"Google API request to {url} failed (status={exc.response.status_code}): "
+                f"{_safe_google_error_detail(exc.response)}"
             ) from exc
         except httpx.HTTPError as exc:
             logger.error("google_api.transport_error", extra={"url": _redact_url(url), "error": str(exc)})
@@ -338,7 +364,8 @@ class GoogleBusinessProfileClient:
             raise GoogleAuthExpiredError("Google rejected the access token for reviews.list (401)")
         if response.status_code == 403:
             raise GooglePermissionDeniedError(
-                f"Google denied reviews.list for {location_resource} (403): {response.text}"
+                f"Google denied reviews.list for {location_resource} (403): "
+                f"{_safe_google_error_detail(response)}"
             )
         if response.status_code == 404:
             raise GoogleResourceNotFoundError(
@@ -356,5 +383,6 @@ class GoogleBusinessProfileClient:
                 "Google reviews.list rate limited (429)", retry_after_seconds=retry_after_seconds
             )
         raise ExternalServiceException(
-            f"Google reviews.list failed ({response.status_code}) for {location_resource}: {response.text}"
+            f"Google reviews.list failed ({response.status_code}) for {location_resource}: "
+            f"{_safe_google_error_detail(response)}"
         )

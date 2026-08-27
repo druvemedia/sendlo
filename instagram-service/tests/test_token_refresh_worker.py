@@ -28,7 +28,7 @@ from sendlo_shared.redis import RedisClient
 
 from tests.fake_graph_client import FakeInstagramGraphClient
 
-RABBITMQ_URL = "amqp://sendlo:sendlo@localhost:5672/"
+RABBITMQ_URL = get_settings().rabbitmq_url
 
 
 @pytest_asyncio.fixture(autouse=True)

@@ -14,7 +14,9 @@ from app.services.otp_service import OtpService
 from sendlo_shared.exceptions import RateLimitException, UnauthorizedException
 from sendlo_shared.redis import RedisClient
 
-REDIS_URL = "redis://localhost:6379/0"
+from tests.redis_test_utils import isolated_redis_url
+
+REDIS_URL = isolated_redis_url()
 
 
 class FakeEmailSender:

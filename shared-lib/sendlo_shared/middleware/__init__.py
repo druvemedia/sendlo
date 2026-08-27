@@ -23,6 +23,18 @@ class RequestContextLogMiddleware(BaseHTTPMiddleware):
 
         try:
             response = await call_next(request)
+            duration_ms = round((time.perf_counter() - start) * 1000, 2)
+            response.headers[REQUEST_ID_HEADER] = request_id
+            logger.info(
+                "http.request",
+                extra={
+                    "path": request.url.path,
+                    "method": request.method,
+                    "status_code": response.status_code,
+                    "latency_ms": duration_ms,
+                },
+            )
+            return response
         except Exception:
             logger.exception(
                 "http.request.failed",
@@ -30,20 +42,14 @@ class RequestContextLogMiddleware(BaseHTTPMiddleware):
             )
             raise
         finally:
-            duration_ms = round((time.perf_counter() - start) * 1000, 2)
-
-        response.headers[REQUEST_ID_HEADER] = request_id
-        logger.info(
-            "http.request",
-            extra={
-                "path": request.url.path,
-                "method": request.method,
-                "status_code": response.status_code,
-                "latency_ms": duration_ms,
-            },
-        )
-        clear_request_context()
-        return response
+            # Context must be cleared on every path, including when
+            # `call_next` raises — previously this only ran after the
+            # success-path logging above, so an unhandled exception left
+            # the request id/user id set for whatever ran next on this task.
+            # The success-path logging is deliberately inside the `try` (not
+            # after it) so it still runs with the request id in context,
+            # before this `finally` clears it.
+            clear_request_context()
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):

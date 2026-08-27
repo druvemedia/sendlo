@@ -43,6 +43,31 @@ def _redact_url(url: str) -> str:
     return _CLIENT_SECRET_IN_URL_RE.sub(rf"\1{_REDACTED}", url)
 
 
+_MAX_DIAGNOSTIC_LENGTH = 200
+
+
+def _safe_meta_error_detail(response: httpx.Response) -> str:
+    """Meta's documented error shape is `{"error": {"code": ..., "message":
+    ...}}` — extracting just those two fields (and truncating) keeps a
+    raised exception's message diagnostic without embedding the full raw
+    response body, which the shared exception handler would otherwise log
+    verbatim via `AppException.message`. Same extraction `_log_graph_error`
+    already does for its own log line, reused here so a raised exception's
+    message never carries more than that log line does.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return "non-JSON response"
+    meta_error = body.get("error", {}) if isinstance(body, dict) else {}
+    if not isinstance(meta_error, dict):
+        return "unexpected response shape"
+    code = meta_error.get("code", "unknown_error")
+    message = meta_error.get("message", "")
+    detail = f"{code}: {message}" if message else str(code)
+    return detail[:_MAX_DIAGNOSTIC_LENGTH]
+
+
 class MetaConsentRequiredError(ExternalServiceException):
     """Meta's own "User consent is required to access the user profile"
     error — the specific, expected outcome if this user hasn't (yet, per
@@ -89,8 +114,10 @@ def _classify_follow_status_error(response: httpx.Response) -> ExternalServiceEx
     if "consent" in message.lower():
         return MetaConsentRequiredError(f"Meta requires user consent for this profile lookup: {message}")
     if response.status_code == 429 or code in _RATE_LIMIT_ERROR_CODES:
-        return MetaGraphRateLimitedError(f"Meta Graph API rate limit: {message or response.text}")
-    return ExternalServiceException(f"Meta Graph API request failed: {response.text}")
+        return MetaGraphRateLimitedError(
+            f"Meta Graph API rate limit: {message or _safe_meta_error_detail(response)}"
+        )
+    return ExternalServiceException(f"Meta Graph API request failed: {_safe_meta_error_detail(response)}")
 
 
 def _build_message_body(message: str, buttons: list[dict] | None) -> dict:
@@ -173,7 +200,8 @@ class InstagramGraphClient:
         except httpx.HTTPStatusError as exc:
             self._log_graph_error(path=path, params=params, json_body=None, response=exc.response)
             raise ExternalServiceException(
-                f"Meta Graph API request to {path} failed: {exc.response.text}"
+                f"Meta Graph API request to {path} failed (status={exc.response.status_code}): "
+                f"{_safe_meta_error_detail(exc.response)}"
             ) from exc
         except httpx.HTTPError as exc:
             logger.error("graph_api.transport_error", extra={"path": path, "error": str(exc)})
@@ -187,7 +215,8 @@ class InstagramGraphClient:
         except httpx.HTTPStatusError as exc:
             self._log_graph_error(path=path, params=params, json_body=None, response=exc.response)
             raise ExternalServiceException(
-                f"Meta Graph API request to {path} failed: {exc.response.text}"
+                f"Meta Graph API request to {path} failed (status={exc.response.status_code}): "
+                f"{_safe_meta_error_detail(exc.response)}"
             ) from exc
         except httpx.HTTPError as exc:
             logger.error("graph_api.transport_error", extra={"path": path, "error": str(exc)})
@@ -204,7 +233,8 @@ class InstagramGraphClient:
         except httpx.HTTPStatusError as exc:
             self._log_graph_error(path=path, params=params, json_body=json_body, response=exc.response)
             raise ExternalServiceException(
-                f"Meta Graph API request to {path} failed: {exc.response.text}"
+                f"Meta Graph API request to {path} failed (status={exc.response.status_code}): "
+                f"{_safe_meta_error_detail(exc.response)}"
             ) from exc
         except httpx.HTTPError as exc:
             logger.error("graph_api.transport_error", extra={"path": path, "error": str(exc)})
@@ -218,7 +248,8 @@ class InstagramGraphClient:
         except httpx.HTTPStatusError as exc:
             self._log_graph_error(path=path, params=params, json_body=None, response=exc.response)
             raise ExternalServiceException(
-                f"Meta Graph API request to {path} failed: {exc.response.text}"
+                f"Meta Graph API request to {path} failed (status={exc.response.status_code}): "
+                f"{_safe_meta_error_detail(exc.response)}"
             ) from exc
         except httpx.HTTPError as exc:
             logger.error("graph_api.transport_error", extra={"path": path, "error": str(exc)})
@@ -383,7 +414,8 @@ class InstagramGraphClient:
                 response=exc.response,
             )
             raise ExternalServiceException(
-                f"Instagram token exchange failed: {exc.response.text}"
+                f"Instagram token exchange failed (status={exc.response.status_code}): "
+                f"{_safe_meta_error_detail(exc.response)}"
             ) from exc
         except httpx.HTTPError as exc:
             logger.error("graph_api.transport_error", extra={"path": "/oauth/access_token", "error": str(exc)})

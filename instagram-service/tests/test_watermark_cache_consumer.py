@@ -22,7 +22,9 @@ from sendlo_shared.event_bus import EntitlementChangedEvent, EventPublisher
 from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.redis import RedisClient
 
-RABBITMQ_URL = "amqp://sendlo:sendlo@localhost:5672/"
+from tests.redis_test_utils import isolated_redis_url
+
+RABBITMQ_URL = get_settings().rabbitmq_url
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -30,7 +32,7 @@ async def _fresh_worker_connections():
     """Same cross-test-event-loop reasoning as every other worker test in
     this codebase: module-level singleton connections must be rebuilt per
     test."""
-    watermark_cache_consumer.redis_client = RedisClient(get_settings().redis_url)
+    watermark_cache_consumer.redis_client = RedisClient(isolated_redis_url())
     await watermark_cache_consumer.redis_client.client.flushdb()
     await watermark_cache_consumer.rabbitmq_client.connect()
     yield

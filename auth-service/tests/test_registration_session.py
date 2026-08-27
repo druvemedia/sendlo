@@ -11,7 +11,9 @@ from app.services.registration_session import RegistrationSessionStore
 from sendlo_shared.exceptions import NotFoundException
 from sendlo_shared.redis import RedisClient
 
-REDIS_URL = "redis://localhost:6379/0"
+from tests.redis_test_utils import isolated_redis_url
+
+REDIS_URL = isolated_redis_url()
 
 
 def _settings(**overrides) -> Settings:

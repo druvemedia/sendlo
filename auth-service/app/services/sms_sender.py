@@ -18,6 +18,29 @@ from sendlo_shared.logging import get_logger
 logger = get_logger("auth-service.sms_sender")
 
 _MSG91_OTP_URL = "https://control.msg91.com/api/v5/otp"
+_MAX_DIAGNOSTIC_LENGTH = 200
+
+
+def _safe_msg91_error_detail(response: httpx.Response) -> str:
+    """MSG91's documented error shape is `{"type": "error", "message": ...}`
+    (see `tests/test_sms_sender.py`'s mocked responses) — extracting just
+    those two fields (and truncating) keeps the exception message
+    diagnostic without embedding the full raw response body, which the
+    shared exception handler would otherwise log verbatim via
+    `AppException.message`. Same pattern as `razorpay_provider.py`'s
+    `_safe_razorpay_error_detail`/`google_oauth_client.py`'s
+    `_safe_google_error_detail`.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return "non-JSON response"
+    if not isinstance(body, dict):
+        return "unexpected response shape"
+    type_ = body.get("type", "unknown_error")
+    message = body.get("message", "")
+    detail = f"{type_}: {message}" if message else str(type_)
+    return detail[:_MAX_DIAGNOSTIC_LENGTH]
 
 
 def _mask_phone(phone: str) -> str:
@@ -58,7 +81,10 @@ class SmsSender:
                 "sms_sender.http_error",
                 extra={"phone": _mask_phone(phone), "status_code": exc.response.status_code},
             )
-            raise ExternalServiceException(f"MSG91 request failed: {exc.response.text}") from exc
+            raise ExternalServiceException(
+                f"MSG91 request failed (status={exc.response.status_code}): "
+                f"{_safe_msg91_error_detail(exc.response)}"
+            ) from exc
         except httpx.HTTPError as exc:
             logger.warning(
                 "sms_sender.transport_error",

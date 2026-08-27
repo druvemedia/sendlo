@@ -193,6 +193,93 @@ async def test_list_reviews_page_transport_error_raises_external_service_excepti
     await client.close()
 
 
+# ----------------------------------------------------------------------
+# Phase 0C, item #21: raised exception messages must carry only Google's
+# documented error.code/error.message fields (truncated), never the full
+# raw response body — the shared exception handler logs `AppException.
+# message` verbatim, so anything embedded here reaches the logs unfiltered.
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_list_reviews_page_403_message_is_sanitized_not_the_raw_body():
+    huge_raw_body = {
+        "error": {
+            "code": 403,
+            "message": "The caller does not have permission",
+            # Stands in for "whatever else a real error response might
+            # contain" — must not leak through.
+            "extra_noise": "x" * 5000,
+        }
+    }
+    respx.get(_REVIEWS_URL).mock(return_value=httpx.Response(403, json=huge_raw_body))
+    client = _make_client()
+
+    with pytest.raises(GooglePermissionDeniedError) as exc_info:
+        await client.list_reviews_page(access_token="fake-token", location_resource=_LOCATION_RESOURCE)
+    await client.close()
+
+    message = str(exc_info.value)
+    assert "The caller does not have permission" in message
+    assert "403" in message
+    assert "x" * 5000 not in message
+    assert len(message) < 500
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_list_reviews_page_5xx_message_is_sanitized_not_the_raw_body():
+    huge_raw_body = {
+        "error": {
+            "code": 500,
+            "message": "Internal error",
+            "extra_noise": "x" * 5000,
+        }
+    }
+    respx.get(_REVIEWS_URL).mock(return_value=httpx.Response(500, json=huge_raw_body))
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException) as exc_info:
+        await client.list_reviews_page(access_token="fake-token", location_resource=_LOCATION_RESOURCE)
+    await client.close()
+
+    message = str(exc_info.value)
+    assert "Internal error" in message
+    assert "500" in message
+    assert "x" * 5000 not in message
+    assert len(message) < 500
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_generic_request_error_message_is_sanitized_not_the_raw_body():
+    """Covers `_request()`'s own `HTTPStatusError` branch — used by every
+    OAuth/account/location method, not just `list_reviews_page` (which
+    deliberately bypasses `_request` for its own status-aware classification,
+    per that method's docstring)."""
+    huge_raw_body = {
+        "error": {
+            "code": 400,
+            "message": "Invalid grant",
+            "extra_noise": "x" * 5000,
+        }
+    }
+    respx.post("https://oauth2.googleapis.com/revoke").mock(return_value=httpx.Response(400, json=huge_raw_body))
+    settings = Settings(GMB_OAUTH_REVOKE_URL="https://oauth2.googleapis.com/revoke")
+    client = GoogleBusinessProfileClient(settings)
+
+    with pytest.raises(ExternalServiceException) as exc_info:
+        await client.revoke_token(token="fake-token")
+    await client.close()
+
+    message = str(exc_info.value)
+    assert "Invalid grant" in message
+    assert "400" in message
+    assert "x" * 5000 not in message
+    assert len(message) < 500
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [

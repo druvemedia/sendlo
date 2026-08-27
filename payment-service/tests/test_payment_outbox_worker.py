@@ -33,7 +33,7 @@ from app.workers import payment_outbox_worker
 from sendlo_shared.event_bus import BaseEvent, EventConsumer, PaymentSucceededEvent, SubscriptionRenewedEvent
 from sendlo_shared.rabbitmq import RabbitMQClient
 
-RABBITMQ_URL = "amqp://sendlo:sendlo@localhost:5672/"
+RABBITMQ_URL = get_settings().rabbitmq_url
 
 
 @pytest_asyncio.fixture(autouse=True)

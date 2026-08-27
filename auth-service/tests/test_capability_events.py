@@ -25,10 +25,11 @@ from sendlo_shared.security.jwt import decode_token
 
 from tests.fake_avatar_service import FakeAvatarService
 from tests.fake_google_oauth_client import FakeGoogleOAuthClient
+from tests.redis_test_utils import isolated_redis_url
 
 pytestmark = pytest.mark.asyncio
 
-REDIS_URL = "redis://localhost:6379/0"
+REDIS_URL = isolated_redis_url()
 
 
 class FakeEmailSender:

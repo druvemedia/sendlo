@@ -26,7 +26,7 @@ from app.workers import subscription_worker
 from sendlo_shared.event_bus import BaseEvent, EventConsumer
 from sendlo_shared.rabbitmq import RabbitMQClient
 
-RABBITMQ_URL = "amqp://sendlo:sendlo@localhost:5672/"
+RABBITMQ_URL = get_settings().rabbitmq_url
 BASE_URL = "https://api.razorpay.com/v1"
 
 

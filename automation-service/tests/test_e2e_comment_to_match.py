@@ -21,7 +21,7 @@ from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.validators import normalize_keyword
 
-RABBITMQ_URL = "amqp://sendlo:sendlo@localhost:5672/"
+RABBITMQ_URL = get_settings().rabbitmq_url
 
 
 @pytest_asyncio.fixture(autouse=True)

@@ -67,3 +67,59 @@ async def test_smtp_failure_raises_external_service_exception(monkeypatch):
 
     with pytest.raises(ExternalServiceException):
         await sender.send_otp_email(to="fan@example.com", code="123456")
+
+
+# ----------------------------------------------------------------------
+# Phase 0C Stage 4A, item B5a: the full recipient address must never appear
+# in the failure log line — only a masked form, plus the diagnostics
+# (error category, SMTP status) that make the log useful without it.
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_send_failed_log_masks_the_recipient_email(monkeypatch, caplog):
+    import aiosmtplib
+
+    sender = _make_sender()
+
+    async def failing_send(message, **kwargs):
+        raise aiosmtplib.SMTPConnectError("could not connect")
+
+    monkeypatch.setattr("app.services.email_sender.aiosmtplib.send", failing_send)
+
+    with caplog.at_level("WARNING", logger="auth-service.email_sender"):
+        with pytest.raises(ExternalServiceException):
+            await sender.send_otp_email(to="fan@example.com", code="123456")
+
+    records = [r for r in caplog.records if r.getMessage() == "email_sender.send_failed"]
+    assert len(records) == 1
+    record = records[0]
+    assert "fan@example.com" not in str(record.__dict__)
+    assert record.to == "f***@example.com"
+    assert record.error_type == "SMTPConnectError"
+
+
+@pytest.mark.asyncio
+async def test_send_failed_log_masks_the_email_even_for_recipient_refused(monkeypatch, caplog):
+    """`SMTPRecipientRefused` carries the raw address as an attribute its
+    default `str()` repr includes — this must not defeat the masking."""
+    import aiosmtplib
+
+    sender = _make_sender()
+
+    async def failing_send(message, **kwargs):
+        raise aiosmtplib.SMTPRecipientRefused(550, "no such user", "fan@example.com")
+
+    monkeypatch.setattr("app.services.email_sender.aiosmtplib.send", failing_send)
+
+    with caplog.at_level("WARNING", logger="auth-service.email_sender"):
+        with pytest.raises(ExternalServiceException):
+            await sender.send_otp_email(to="fan@example.com", code="123456")
+
+    records = [r for r in caplog.records if r.getMessage() == "email_sender.send_failed"]
+    assert len(records) == 1
+    record = records[0]
+    assert "fan@example.com" not in str(record.__dict__)
+    assert record.to == "f***@example.com"
+    assert record.error_type == "SMTPRecipientRefused"
+    assert record.smtp_status == 550

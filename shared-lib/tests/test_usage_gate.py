@@ -12,10 +12,11 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import pytest_asyncio
 
+from sendlo_shared.config import get_base_settings
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.usage import check_and_consume, release, usage_counter_key
 
-REDIS_URL = "redis://localhost:6379/0"
+REDIS_URL = get_base_settings().redis_url
 
 
 @pytest_asyncio.fixture
