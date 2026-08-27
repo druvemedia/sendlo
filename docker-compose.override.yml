@@ -62,3 +62,11 @@ services:
   gmb-service:
     ports:
       - "8022:8000"
+
+  # 8023/8024 are reserved by docker-compose.ci.yml for usage-service/
+  # notification-service (which have no direct dev port here by design) —
+  # picking 8025 avoids a port collision when CI loads all three compose
+  # files together.
+  whatsapp-service:
+    ports:
+      - "8025:8000"

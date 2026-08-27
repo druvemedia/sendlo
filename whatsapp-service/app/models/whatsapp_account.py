@@ -1,0 +1,63 @@
+"""The `whatsapp.whatsapp_accounts` table: a Sendlo user's connected WhatsApp
+Business phone number, plus everything needed to call the WhatsApp Cloud API
+on their behalf (a System User access token).
+
+Phase 1A connects via manual entry (WABA id + phone_number_id + System User
+access token, obtained directly from Meta Business Manager) — there is no
+OAuth grant to represent, unlike `GmbAccount`/`InstagramAccount`. The row
+models one connected **phone number**, not one WABA: a WABA can hold
+multiple phone numbers, and sending/receiving happens per phone number, so
+`phone_number_id` (not `waba_id`) is the natural key and the unique
+constraint. `waba_id` is kept as a plain indexed grouping column for the
+(likely, later) case of listing every number under one WABA.
+
+See `app/models/user.py` in auth-service for why `user_id` has no database
+foreign key here.
+"""
+
+import uuid
+
+from sqlalchemy import Index, String
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.config import get_settings
+from app.models.base import Base
+from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
+from sendlo_shared.security import EncryptedString
+
+
+class WhatsAppAccount(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """A Sendlo user's connected WhatsApp Business phone number."""
+
+    __tablename__ = "whatsapp_accounts"
+
+    # No database FK to auth.users — see app/models/user.py in auth-service.
+    user_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False, index=True)
+
+    waba_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    # The natural key — see module docstring for why this, not `waba_id`,
+    # is unique.
+    phone_number_id: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+
+    # Populated from the WhatsApp Cloud API at connect time (see
+    # `WhatsAppClient.get_phone_number_details`) — both are Meta's own
+    # values, not user-entered, so a successful connect proves the token
+    # actually has access to this phone number.
+    display_phone_number: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    verified_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    # Encrypted at rest (see `EncryptedString`) — a database dump alone
+    # isn't enough to call the Cloud API on a user's behalf. No
+    # refresh_token/token_expires_at columns: a manually-entered System User
+    # token has no Sendlo-held refresh mechanism — see
+    # `WhatsAppAccountService.disconnect`'s docstring.
+    access_token: Mapped[str] = mapped_column(
+        EncryptedString(get_settings().token_encryption_key), nullable=False
+    )
+
+    connected: Mapped[bool] = mapped_column(default=True, server_default="true")
+
+    __table_args__ = (
+        Index("ix_whatsapp_accounts_user_id_connected", "user_id", "connected"),
+    )

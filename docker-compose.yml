@@ -234,6 +234,24 @@ services:
       - ./gmb-service/.env
     healthcheck: *worker-healthcheck
 
+  # --- WhatsApp Channel (Phase 1A) ---
+  # Manual connection only (System User access token + WABA id +
+  # phone_number_id, pasted in directly) — no Embedded Signup, no webhook
+  # ingestion, no inbox/message API yet. Webhook ingestion stays
+  # centralized in webhook-service per the channel-placement decision (see
+  # docs/architecture/06-channel-architecture.md); this service owns only
+  # its own account connections and schema.
+  whatsapp-service:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: whatsapp-service/Dockerfile
+    container_name: sendlo-whatsapp-service
+    env_file:
+      - ./whatsapp-service/.env
+    expose:
+      - "8000"
+
   # --- Analytics Platform ---
   analytics-service:
     <<: *service-defaults

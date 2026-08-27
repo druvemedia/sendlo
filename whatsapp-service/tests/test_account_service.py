@@ -1,0 +1,127 @@
+"""Service-layer tests for `WhatsAppAccountService`, run against the real
+(migrated) `whatsapp` schema with a `FakeWhatsAppClient` standing in for
+the Cloud API.
+"""
+
+import uuid
+
+import pytest
+
+from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
+from app.services.account_service import WhatsAppAccountService
+from app.services.whatsapp_client import WhatsAppCredentialsInvalidError
+from sendlo_shared.exceptions import ConflictException, NotFoundException
+from tests.fake_whatsapp_client import FakeWhatsAppClient
+
+pytestmark = pytest.mark.asyncio
+
+
+def _make_service(db_session, whatsapp_client=None) -> WhatsAppAccountService:
+    return WhatsAppAccountService(
+        accounts_repo=WhatsAppAccountRepository(db_session),
+        whatsapp_client=whatsapp_client or FakeWhatsAppClient(),
+    )
+
+
+async def test_connect_validates_credentials_and_persists_account(db_session):
+    service = _make_service(db_session)
+    user_id = uuid.uuid4()
+
+    account = await service.connect(
+        user_id=user_id,
+        waba_id="waba-123",
+        phone_number_id="phone-123",
+        access_token="fake-system-user-token",
+    )
+
+    assert account.user_id == user_id
+    assert account.waba_id == "waba-123"
+    assert account.phone_number_id == "phone-123"
+    assert account.display_phone_number == "+1 555-010-0000"
+    assert account.verified_name == "Fake Business"
+    assert account.connected is True
+
+
+async def test_connect_rejects_invalid_credentials_without_persisting(db_session):
+    client = FakeWhatsAppClient(should_reject_credentials=True)
+    service = _make_service(db_session, client)
+    user_id = uuid.uuid4()
+
+    with pytest.raises(WhatsAppCredentialsInvalidError):
+        await service.connect(
+            user_id=user_id,
+            waba_id="waba-123",
+            phone_number_id="phone-bad",
+            access_token="bad-token",
+        )
+
+    accounts = await service.list_accounts(user_id=user_id)
+    assert accounts == []
+
+
+async def test_second_user_cannot_connect_already_connected_number(db_session):
+    """The core ownership rule: phone number X is actively connected to
+    user A; user B connecting the same X must be rejected, not silently
+    reassigned."""
+    shared_client = FakeWhatsAppClient()
+    owner_service = _make_service(db_session, shared_client)
+    owner_id = uuid.uuid4()
+    owned_account = await owner_service.connect(
+        user_id=owner_id, waba_id="waba-shared", phone_number_id="phone-shared", access_token="owner-token"
+    )
+
+    intruder_service = _make_service(db_session, shared_client)
+    intruder_id = uuid.uuid4()
+
+    with pytest.raises(ConflictException):
+        await intruder_service.connect(
+            user_id=intruder_id,
+            waba_id="waba-shared",
+            phone_number_id="phone-shared",
+            access_token="intruder-token",
+        )
+
+    still_owned = await WhatsAppAccountRepository(db_session).get_by_id(owned_account.id)
+    assert still_owned.user_id == owner_id
+    assert still_owned.connected is True
+
+
+async def test_owner_reconnecting_own_number_still_works(db_session):
+    client = FakeWhatsAppClient()
+    service = _make_service(db_session, client)
+    user_id = uuid.uuid4()
+
+    first_account = await service.connect(
+        user_id=user_id, waba_id="waba-1", phone_number_id="phone-reconnect", access_token="token-1"
+    )
+    second_account = await service.connect(
+        user_id=user_id, waba_id="waba-1", phone_number_id="phone-reconnect", access_token="token-2"
+    )
+
+    assert second_account.id == first_account.id
+    assert second_account.connected is True
+
+
+async def test_disconnect_marks_account_disconnected(db_session):
+    client = FakeWhatsAppClient()
+    service = _make_service(db_session, client)
+    user_id = uuid.uuid4()
+    account = await service.connect(
+        user_id=user_id, waba_id="waba-1", phone_number_id="phone-disconnect", access_token="token"
+    )
+
+    await service.disconnect(user_id=user_id, account_id=account.id)
+
+    accounts = await service.list_accounts(user_id=user_id)
+    assert accounts[0].connected is False
+
+
+async def test_disconnect_rejects_other_users_account(db_session):
+    service = _make_service(db_session)
+    owner_id = uuid.uuid4()
+    account = await service.connect(
+        user_id=owner_id, waba_id="waba-1", phone_number_id="phone-owned", access_token="token"
+    )
+
+    with pytest.raises(NotFoundException):
+        await service.disconnect(user_id=uuid.uuid4(), account_id=account.id)
