@@ -10,16 +10,20 @@ import pytest
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
 from app.services.account_service import WhatsAppAccountService
 from app.services.whatsapp_client import WhatsAppCredentialsInvalidError
+from sendlo_shared.cache import WhatsAppAccountCacheEntry, whatsapp_account_cache_key
 from sendlo_shared.exceptions import ConflictException, NotFoundException
+from sendlo_shared.redis import RedisClient
 from tests.fake_whatsapp_client import FakeWhatsAppClient
+from tests.redis_test_utils import isolated_redis_url
 
 pytestmark = pytest.mark.asyncio
 
 
-def _make_service(db_session, whatsapp_client=None) -> WhatsAppAccountService:
+def _make_service(db_session, whatsapp_client=None, redis_client=None) -> WhatsAppAccountService:
     return WhatsAppAccountService(
         accounts_repo=WhatsAppAccountRepository(db_session),
         whatsapp_client=whatsapp_client or FakeWhatsAppClient(),
+        redis_client=redis_client,
     )
 
 
@@ -125,3 +129,40 @@ async def test_disconnect_rejects_other_users_account(db_session):
 
     with pytest.raises(NotFoundException):
         await service.disconnect(user_id=uuid.uuid4(), account_id=account.id)
+
+
+async def test_connect_writes_the_account_resolution_cache(db_session):
+    """webhook-service's outbox worker resolves inbound messages against
+    this exact cache entry — connect must populate it, not just the DB row."""
+    redis_client = RedisClient(isolated_redis_url())
+    await redis_client.client.flushdb()
+    service = _make_service(db_session, redis_client=redis_client)
+    user_id = uuid.uuid4()
+
+    account = await service.connect(
+        user_id=user_id, waba_id="waba-cache-1", phone_number_id="phone-cache-1", access_token="token"
+    )
+
+    cached = await redis_client.get_json(whatsapp_account_cache_key("phone-cache-1"))
+    entry = WhatsAppAccountCacheEntry.model_validate(cached)
+    assert entry.user_id == str(user_id)
+    assert entry.whatsapp_account_id == str(account.id)
+    assert entry.connected is True
+    await redis_client.close()
+
+
+async def test_disconnect_updates_the_account_resolution_cache_to_disconnected(db_session):
+    redis_client = RedisClient(isolated_redis_url())
+    await redis_client.client.flushdb()
+    service = _make_service(db_session, redis_client=redis_client)
+    user_id = uuid.uuid4()
+    account = await service.connect(
+        user_id=user_id, waba_id="waba-cache-2", phone_number_id="phone-cache-2", access_token="token"
+    )
+
+    await service.disconnect(user_id=user_id, account_id=account.id)
+
+    cached = await redis_client.get_json(whatsapp_account_cache_key("phone-cache-2"))
+    entry = WhatsAppAccountCacheEntry.model_validate(cached)
+    assert entry.connected is False
+    await redis_client.close()

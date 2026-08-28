@@ -1,0 +1,155 @@
+"""End-to-end tests for the WhatsApp inbound consumer worker, against real
+RabbitMQ, real Postgres, and an isolated Redis DB index (never the live
+Redis keyspace — see `tests/redis_test_utils.py`, the pattern Phase 0C
+established after finding a live-Redis-flush risk in an equivalent
+consumer test elsewhere in this codebase).
+"""
+
+import asyncio
+import uuid
+from datetime import datetime, timezone
+
+import pytest
+import pytest_asyncio
+
+from app.core.config import get_settings
+from app.db.session import database
+from app.repositories.conversation_message_repository import ConversationMessageRepository
+from app.repositories.conversation_repository import ConversationRepository
+from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
+from app.workers import whatsapp_inbound_consumer
+from sendlo_shared.event_bus import EventConsumer, EventPublisher, WhatsAppMessageReceivedEvent
+from sendlo_shared.rabbitmq import RabbitMQClient
+from sendlo_shared.redis import RedisClient
+from tests.redis_test_utils import isolated_redis_url
+
+RABBITMQ_URL = get_settings().rabbitmq_url
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _fresh_worker_connections():
+    """Same cross-test-event-loop reasoning as every other consumer test in
+    this codebase: module-level singleton connections must be rebuilt per
+    test, and `event_consumer` (built from `redis_client` at import time)
+    must be rebuilt too so its own idempotency checks land on the isolated
+    DB index, not whatever `redis_client` was live at import time.
+    """
+    whatsapp_inbound_consumer.redis_client = RedisClient(isolated_redis_url())
+    await whatsapp_inbound_consumer.rabbitmq_client.connect()
+    whatsapp_inbound_consumer.event_consumer = EventConsumer(
+        whatsapp_inbound_consumer.rabbitmq_client, redis_client=whatsapp_inbound_consumer.redis_client
+    )
+    yield
+    await whatsapp_inbound_consumer.rabbitmq_client.close()
+    await whatsapp_inbound_consumer.redis_client.close()
+    await database.dispose()
+
+
+async def _make_account():
+    async with database.session_scope() as session:
+        account = await WhatsAppAccountRepository(session).upsert_by_phone_number_id(
+            user_id=uuid.uuid4(),
+            waba_id=f"waba-{uuid.uuid4().hex[:8]}",
+            phone_number_id=f"phone-{uuid.uuid4().hex[:8]}",
+            access_token="fake-token",
+            display_phone_number=None,
+            verified_name=None,
+        )
+        return account.id
+
+
+def _event(*, whatsapp_account_id: str, wa_message_id: str) -> WhatsAppMessageReceivedEvent:
+    return WhatsAppMessageReceivedEvent(
+        whatsapp_account_id=whatsapp_account_id,
+        contact_wa_id="15559998888",
+        contact_name="Jane Doe",
+        wa_message_id=wa_message_id,
+        message_type="text",
+        text_body="hello",
+        message_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+
+@pytest.mark.asyncio
+async def test_published_event_is_consumed_and_persisted():
+    account_id = await _make_account()
+    wa_message_id = f"wamid-{uuid.uuid4().hex[:8]}"
+
+    queue_name = f"test-whatsapp-inbound-{uuid.uuid4().hex[:8]}"
+    await whatsapp_inbound_consumer.event_consumer.consume(
+        queue_name=queue_name,
+        routing_keys=["whatsapp_message.received"],
+        handler=whatsapp_inbound_consumer.handle_whatsapp_message_received,
+    )
+
+    publisher = EventPublisher(whatsapp_inbound_consumer.rabbitmq_client)
+    await publisher.publish(_event(whatsapp_account_id=str(account_id), wa_message_id=wa_message_id))
+    await asyncio.sleep(0.5)
+
+    async with database.session_scope() as session:
+        stored = await ConversationMessageRepository(session).get_by_wa_message_id(wa_message_id)
+    assert stored is not None
+    assert stored.text_body == "hello"
+
+    async with database.session_scope() as session:
+        conversation = await ConversationRepository(session).get_by_id(stored.conversation_id)
+    assert conversation.contact_wa_id == "15559998888"
+
+
+@pytest.mark.asyncio
+async def test_duplicate_delivery_does_not_create_a_second_message_row():
+    """A RabbitMQ redelivery of the *same* event (same event_id) is caught
+    by `EventConsumer`'s own idempotency; a redelivery under a *different*
+    event_id (e.g. an outbox-worker republish after a crash) is still
+    caught by the DB-level `wa_message_id` unique constraint — this test
+    exercises the same-event_id path, `test_conversation_message_repository.py`
+    covers the different-event_id path directly at the repository layer.
+    """
+    account_id = await _make_account()
+    wa_message_id = f"wamid-{uuid.uuid4().hex[:8]}"
+
+    queue_name = f"test-whatsapp-inbound-dup-{uuid.uuid4().hex[:8]}"
+    await whatsapp_inbound_consumer.event_consumer.consume(
+        queue_name=queue_name,
+        routing_keys=["whatsapp_message.received"],
+        handler=whatsapp_inbound_consumer.handle_whatsapp_message_received,
+    )
+
+    publisher = EventPublisher(whatsapp_inbound_consumer.rabbitmq_client)
+    event = _event(whatsapp_account_id=str(account_id), wa_message_id=wa_message_id)
+    await publisher.publish(event)
+    await publisher.publish(event)  # same event_id
+    await asyncio.sleep(0.5)
+
+    async with database.session_scope() as session:
+        messages = await ConversationMessageRepository(session).list_for_conversation(
+            (await ConversationMessageRepository(session).get_by_wa_message_id(wa_message_id)).conversation_id
+        )
+    assert len(messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_unsupported_message_type_is_persisted_not_dropped_or_crashed():
+    """'Unsupported' at the parser level (image/audio/etc.) still means a
+    valid, persistable message by the time it's an event — only the text
+    extraction is skipped upstream. The consumer must not special-case or
+    crash on `text_body=None`."""
+    account_id = await _make_account()
+    wa_message_id = f"wamid-{uuid.uuid4().hex[:8]}"
+    event = WhatsAppMessageReceivedEvent(
+        whatsapp_account_id=str(account_id),
+        contact_wa_id="15559998888",
+        contact_name=None,
+        wa_message_id=wa_message_id,
+        message_type="image",
+        text_body=None,
+        message_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+    await whatsapp_inbound_consumer.handle_whatsapp_message_received(event)
+
+    async with database.session_scope() as session:
+        stored = await ConversationMessageRepository(session).get_by_wa_message_id(wa_message_id)
+    assert stored is not None
+    assert stored.message_type == "image"
+    assert stored.text_body is None

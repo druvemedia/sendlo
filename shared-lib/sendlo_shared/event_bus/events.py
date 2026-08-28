@@ -164,6 +164,35 @@ class InstagramPostbackReceivedEvent(BaseEvent):
     mid: str
 
 
+class WhatsAppMessageReceivedEvent(BaseEvent):
+    """Published by webhook-service's outbox worker when Meta delivers an
+    inbound WhatsApp message. Phase 1B, inbound-only — no
+    `WhatsAppMessageStatusEvent` counterpart yet; delivery/read status
+    (Meta's `statuses[]` webhook shape) is explicitly deferred to a later
+    phase, including the webhook-service parsing/columns for it.
+
+    `whatsapp_account_id` is the resolved Sendlo account (the one Meta
+    delivered the message *to*, via `value.metadata.phone_number_id`) —
+    resolved once by the outbox worker via the Redis account-resolution
+    cache, never a webhook-supplied user id, same posture as
+    `InstagramMessageReceivedEvent.instagram_account_id`.
+
+    `message_timestamp` is Meta's own timestamp for when the message was
+    sent, distinct from `BaseEvent.occurred_at` (when this event was
+    published).
+    """
+
+    event_name: Literal["whatsapp_message.received"] = "whatsapp_message.received"
+
+    whatsapp_account_id: str
+    contact_wa_id: str
+    contact_name: str | None = None
+    wa_message_id: str
+    message_type: str
+    text_body: str | None = None
+    message_timestamp: datetime
+
+
 class DMSentEvent(BaseEvent):
     """Published by instagram-service once it's finished attempting the DM
     (either Meta confirmed it, or delivery was given up on) — `success`
@@ -815,6 +844,7 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     AutomationMatchedEvent.model_fields["event_name"].default: AutomationMatchedEvent,
     InstagramMessageReceivedEvent.model_fields["event_name"].default: InstagramMessageReceivedEvent,
     InstagramPostbackReceivedEvent.model_fields["event_name"].default: InstagramPostbackReceivedEvent,
+    WhatsAppMessageReceivedEvent.model_fields["event_name"].default: WhatsAppMessageReceivedEvent,
     DMSentEvent.model_fields["event_name"].default: DMSentEvent,
     PublicReplySentEvent.model_fields["event_name"].default: PublicReplySentEvent,
     LinkClickedEvent.model_fields["event_name"].default: LinkClickedEvent,

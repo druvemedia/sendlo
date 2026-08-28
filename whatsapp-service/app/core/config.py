@@ -38,6 +38,15 @@ class Settings(BaseServiceSettings):
         alias="TOKEN_ENCRYPTION_KEY",
     )
 
+    # --- Inbound message consumer (Phase 1B) ---
+    # Durable queue name `whatsapp_inbound_consumer.py` binds to
+    # `whatsapp_message.received` on, declared at startup (bound to the
+    # shared events exchange) so no event published before the worker
+    # starts is ever lost.
+    whatsapp_inbound_queue: str = Field(
+        default="whatsapp_inbound_events", alias="WHATSAPP_INBOUND_QUEUE"
+    )
+
 
 @lru_cache
 def get_settings() -> Settings:

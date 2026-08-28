@@ -1,0 +1,96 @@
+"""Consumes `WhatsAppMessageReceivedEvent` from RabbitMQ and persists it as
+a `Conversation`/`ConversationMessage` pair — the other half of the
+webhook-service -> outbox -> RabbitMQ pipeline (that side resolves the
+account and publishes; this side is where the message actually lands in
+Sendlo's own database).
+
+Runs as its own process (see `__main__` below / the
+`whatsapp-inbound-consumer` service in docker-compose), separate from the
+API process — same reasoning as every other consumer in this codebase: a
+slow/misbehaving DB write here must never affect anything else.
+"""
+
+import asyncio
+import contextlib
+
+from app.core.config import get_settings
+from app.core.rabbitmq import event_consumer, rabbitmq_client
+from app.core.redis import redis_client
+from app.db.session import database
+from app.repositories.conversation_message_repository import ConversationMessageRepository
+from app.repositories.conversation_repository import ConversationRepository
+from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
+from app.services.conversation_service import ConversationService
+from sendlo_shared.event_bus import BaseEvent, WhatsAppMessageReceivedEvent
+from sendlo_shared.health import run_heartbeat
+from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.rabbitmq import (
+    dead_letter_queue_arguments,
+    declare_dead_letter_queue,
+    get_dead_letter_queue_depth,
+)
+
+logger = get_logger("whatsapp-service.whatsapp_inbound_consumer")
+
+DEAD_LETTER_ROUTING_KEY = "whatsapp_message.received.dead"
+
+
+async def handle_whatsapp_message_received(event: BaseEvent) -> None:
+    assert isinstance(event, WhatsAppMessageReceivedEvent)
+
+    async with database.session_scope() as session:
+        service = ConversationService(
+            accounts_repo=WhatsAppAccountRepository(session),
+            conversations_repo=ConversationRepository(session),
+            messages_repo=ConversationMessageRepository(session),
+        )
+        await service.record_inbound_message(event)
+
+
+async def _log_whatsapp_inbound_dlq_depth(settings) -> None:
+    depth = await get_dead_letter_queue_depth(rabbitmq_client, queue_name=settings.whatsapp_inbound_queue)
+    queue = f"{settings.whatsapp_inbound_queue}.dlq"
+    if depth:
+        logger.warning("dlq.depth", extra={"queue": queue, "message_count": depth})
+    else:
+        logger.info("dlq.depth", extra={"queue": queue, "message_count": depth})
+
+
+async def run_forever() -> None:
+    settings = get_settings()
+    configure_logging(f"{settings.service_name}.whatsapp-inbound-consumer", settings.log_level)
+
+    await rabbitmq_client.connect()
+    await declare_dead_letter_queue(
+        rabbitmq_client, queue_name=settings.whatsapp_inbound_queue, routing_key=DEAD_LETTER_ROUTING_KEY
+    )
+
+    logger.info("whatsapp_inbound_consumer.started", extra={"queue": settings.whatsapp_inbound_queue})
+    heartbeat_task = asyncio.create_task(
+        run_heartbeat(
+            is_healthy=rabbitmq_client.check_connection,
+            dlq_check=lambda: _log_whatsapp_inbound_dlq_depth(settings),
+        )
+    )
+    try:
+        await event_consumer.consume(
+            queue_name=settings.whatsapp_inbound_queue,
+            routing_keys=["whatsapp_message.received"],
+            handler=handle_whatsapp_message_received,
+            queue_arguments=dead_letter_queue_arguments(dead_letter_routing_key=DEAD_LETTER_ROUTING_KEY),
+        )
+        # `consume()` registers the callback and returns immediately (aio-pika
+        # delivers messages via the connection's own I/O loop) — keep the
+        # process alive for as long as the connection is.
+        await asyncio.Event().wait()
+    finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
+        await rabbitmq_client.close()
+        await redis_client.close()
+        await database.dispose()
+
+
+if __name__ == "__main__":
+    asyncio.run(run_forever())

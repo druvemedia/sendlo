@@ -68,6 +68,32 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     postback_title: Mapped[str | None] = mapped_column(Text, nullable=True)
     postback_payload: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # WhatsApp pipeline (`meta_field="whatsapp_messages"`) — Phase 1B,
+    # inbound text messages only. A structurally different payload shape
+    # from every Instagram pipeline above (`entry[].changes[].value.messages[]`
+    # under `field=="messages"`, not `entry[].messaging[]`), so this gets its
+    # own columns rather than reusing `sender_instagram_id`/`message_text`/
+    # `meta_message_id` — same "separate columns per payload shape"
+    # reasoning as the postback columns above, and deliberately avoids the
+    # naming collision a shared column would create (Meta's own `field`
+    # value for WhatsApp is *also* literally "messages", the same string
+    # Instagram DMs already use for `meta_field` — reusing Instagram's
+    # columns here would conflate two different id spaces under one name).
+    # No status/delivery columns yet — Meta's `statuses[]` webhook shape
+    # (delivery/read receipts) is a later phase's scope, not this one's.
+    whatsapp_phone_number_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    whatsapp_contact_wa_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    whatsapp_contact_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    whatsapp_message_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    whatsapp_message_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    whatsapp_message_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Meta's own send timestamp, parsed once at ingestion (unlike Instagram's
+    # `_extract_commenter_username`, which re-derives a field from `payload`
+    # at outbox-publish time because nothing needed it at ingestion — here,
+    # the outbox worker needs this to construct `WhatsAppMessageReceivedEvent`,
+    # so it's captured directly instead of re-parsing raw JSON later).
+    whatsapp_message_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
     # SHA-256 of the raw request body. Meta's webhook retries resend the
     # byte-identical payload, so this catches duplicate deliveries even for
@@ -129,6 +155,19 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             "postback_mid",
             unique=True,
             postgresql_where=postback_mid.is_not(None),
+        ),
+        # Same conditional-uniqueness idea, for the WhatsApp message
+        # pipeline's natural id (Meta's `wamid`). Scoped to
+        # `meta_field='whatsapp_messages'` specifically (not just "where
+        # whatsapp_message_id is not null") because a future status-event
+        # pipeline will reuse this same column for a *different* natural
+        # key shape (one wamid recurring across several status rows), which
+        # must not collide with this uniqueness rule.
+        Index(
+            "ux_events_whatsapp_message_id",
+            "whatsapp_message_id",
+            unique=True,
+            postgresql_where=(meta_field == "whatsapp_messages"),
         ),
         # The outbox worker's polling query (Milestone 6): "give me PENDING rows".
         Index("ix_events_processing_status", "processing_status"),

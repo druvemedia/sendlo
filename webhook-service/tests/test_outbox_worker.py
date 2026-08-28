@@ -22,12 +22,18 @@ from app.db.session import database
 from app.models.enums import ProcessingStatus
 from app.repositories.event_repository import EventRepository
 from app.workers import outbox_worker
-from sendlo_shared.cache import InstagramAccountCacheEntry, instagram_account_cache_key
+from sendlo_shared.cache import (
+    InstagramAccountCacheEntry,
+    WhatsAppAccountCacheEntry,
+    instagram_account_cache_key,
+    whatsapp_account_cache_key,
+)
 from sendlo_shared.event_bus import (
     CommentReceivedEvent,
     EventConsumer,
     InstagramMessageReceivedEvent,
     InstagramPostbackReceivedEvent,
+    WhatsAppMessageReceivedEvent,
 )
 from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.redis import RedisClient
@@ -81,6 +87,13 @@ async def _seed_cache(instagram_user_id: str, *, user_id: str, instagram_account
     await outbox_worker.redis_client.set_json(
         instagram_account_cache_key(instagram_user_id), entry.model_dump()
     )
+
+
+async def _seed_whatsapp_cache(
+    phone_number_id: str, *, user_id: str, whatsapp_account_id: str, connected: bool = True
+) -> None:
+    entry = WhatsAppAccountCacheEntry(user_id=user_id, whatsapp_account_id=whatsapp_account_id, connected=connected)
+    await outbox_worker.redis_client.set_json(whatsapp_account_cache_key(phone_number_id), entry.model_dump())
 
 
 async def _create_committed_event(**kwargs) -> str:
@@ -298,3 +311,122 @@ async def test_exhausted_retries_marks_event_failed():
     event = await _fetch_by_comment_id(comment_id)
     assert event.processing_status == ProcessingStatus.FAILED
     assert event.publish_attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_resolved_whatsapp_message_event_is_published():
+    phone_number_id = f"phone-{uuid.uuid4().hex[:8]}"
+    whatsapp_account_id = str(uuid.uuid4())
+    await _seed_whatsapp_cache(
+        phone_number_id, user_id=str(uuid.uuid4()), whatsapp_account_id=whatsapp_account_id
+    )
+
+    fingerprint = uuid.uuid4().hex + uuid.uuid4().hex
+    async with database.session_scope() as session:
+        event = await EventRepository(session).create_if_not_duplicate(
+            meta_field="whatsapp_messages",
+            payload={"raw": "payload"},
+            payload_fingerprint=fingerprint,
+            whatsapp_phone_number_id=phone_number_id,
+            whatsapp_contact_wa_id="15559998888",
+            whatsapp_contact_name="Jane Doe",
+            whatsapp_message_id=f"wamid-{uuid.uuid4().hex[:8]}",
+            whatsapp_message_type="text",
+            whatsapp_message_text="hi there",
+        )
+        assert event is not None
+    wa_message_id = event.whatsapp_message_id
+
+    rabbitmq_client = RabbitMQClient(RABBITMQ_URL)
+    await rabbitmq_client.connect()
+    consumer = EventConsumer(rabbitmq_client)
+    received: list[WhatsAppMessageReceivedEvent] = []
+
+    async def handler(received_event):
+        received.append(received_event)
+
+    queue_name = f"test-outbox-whatsapp-observer-{uuid.uuid4().hex[:8]}"
+    await consumer.consume(
+        queue_name=queue_name, routing_keys=["whatsapp_message.received"], handler=handler
+    )
+
+    processed_count = await outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    assert processed_count == 1
+    assert len(received) == 1
+    assert received[0].whatsapp_account_id == whatsapp_account_id
+    assert received[0].contact_wa_id == "15559998888"
+    assert received[0].contact_name == "Jane Doe"
+    assert received[0].wa_message_id == wa_message_id
+    assert received[0].message_type == "text"
+    assert received[0].text_body == "hi there"
+
+    async with database.session_scope() as session:
+        stored = await EventRepository(session).get_by_payload_fingerprint(fingerprint)
+    assert stored.processing_status == ProcessingStatus.PUBLISHED
+
+    await rabbitmq_client.close()
+
+
+@pytest.mark.asyncio
+async def test_unresolvable_whatsapp_phone_number_id_is_retried_with_backoff():
+    """An unknown phone_number_id (no cache entry at all — e.g. a
+    misconfigured webhook subscription, or a race with account connect)
+    must be handled the same safe, observable way as an unresolvable
+    Instagram account: retried with backoff, never silently dropped, never
+    an unhandled exception."""
+    fingerprint = uuid.uuid4().hex + uuid.uuid4().hex
+    async with database.session_scope() as session:
+        event = await EventRepository(session).create_if_not_duplicate(
+            meta_field="whatsapp_messages",
+            payload={},
+            payload_fingerprint=fingerprint,
+            whatsapp_phone_number_id=f"unregistered-phone-{uuid.uuid4().hex[:8]}",
+            whatsapp_message_id=f"wamid-{uuid.uuid4().hex[:8]}",
+            whatsapp_message_type="text",
+            whatsapp_message_text="hi",
+        )
+        assert event is not None
+
+    processed_count = await outbox_worker.run_once(settings=get_settings())
+    assert processed_count >= 1
+
+    async with database.session_scope() as session:
+        stored = await EventRepository(session).get_by_payload_fingerprint(fingerprint)
+    assert stored.processing_status == ProcessingStatus.PENDING  # not FAILED yet
+    assert stored.publish_attempts == 1
+    assert stored.next_retry_at is not None
+    assert stored.last_error is not None
+    assert "phone_number_id" in stored.last_error
+
+
+@pytest.mark.asyncio
+async def test_disconnected_whatsapp_account_is_treated_as_unresolved():
+    """A cache entry that exists but is `connected=False` (the account was
+    disconnected) must be treated exactly like a cache miss — never publish
+    on behalf of a disconnected account."""
+    phone_number_id = f"phone-disconnected-{uuid.uuid4().hex[:8]}"
+    await _seed_whatsapp_cache(
+        phone_number_id, user_id=str(uuid.uuid4()), whatsapp_account_id=str(uuid.uuid4()), connected=False
+    )
+
+    fingerprint = uuid.uuid4().hex + uuid.uuid4().hex
+    async with database.session_scope() as session:
+        event = await EventRepository(session).create_if_not_duplicate(
+            meta_field="whatsapp_messages",
+            payload={},
+            payload_fingerprint=fingerprint,
+            whatsapp_phone_number_id=phone_number_id,
+            whatsapp_message_id=f"wamid-{uuid.uuid4().hex[:8]}",
+            whatsapp_message_type="text",
+            whatsapp_message_text="hi",
+        )
+        assert event is not None
+
+    await outbox_worker.run_once(settings=get_settings())
+
+    async with database.session_scope() as session:
+        stored = await EventRepository(session).get_by_payload_fingerprint(fingerprint)
+    assert stored.processing_status == ProcessingStatus.PENDING
+    assert stored.publish_attempts == 1

@@ -294,3 +294,143 @@ async def test_batched_payload_creates_one_event_per_comment(db_session):
     events = await service.handle_comment_webhooks(raw_body=body, signature_header=_sign(body))
 
     assert {e.comment_id for e in events} == {"batch-a", "batch-b"}
+
+
+def _whatsapp_message_payload(
+    wa_message_id: str, *, contact_wa_id: str = "15559998888", phone_number_id: str = "phone-abc"
+) -> dict:
+    return {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "waba-1",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "metadata": {"display_phone_number": "15550001111", "phone_number_id": phone_number_id},
+                            "contacts": [{"profile": {"name": "Jane Doe"}, "wa_id": contact_wa_id}],
+                            "messages": [
+                                {
+                                    "from": contact_wa_id,
+                                    "id": wa_message_id,
+                                    "timestamp": "1700000000",
+                                    "type": "text",
+                                    "text": {"body": "Hi, is this available?"},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_valid_signed_whatsapp_message_is_stored(db_session):
+    service = _make_service(db_session)
+    body = json.dumps(_whatsapp_message_payload("wamid.valid-1")).encode("utf-8")
+
+    events = await service.handle_whatsapp_message_webhooks(raw_body=body, signature_header=_sign(body))
+
+    assert len(events) == 1
+    assert events[0].whatsapp_message_id == "wamid.valid-1"
+    assert events[0].whatsapp_message_text == "Hi, is this available?"
+    assert events[0].whatsapp_contact_wa_id == "15559998888"
+    assert events[0].whatsapp_contact_name == "Jane Doe"
+    assert events[0].whatsapp_phone_number_id == "phone-abc"
+    assert events[0].meta_field == "whatsapp_messages"
+
+
+@pytest.mark.asyncio
+async def test_invalid_signature_is_rejected_for_whatsapp_messages(db_session):
+    service = _make_service(db_session)
+    body = json.dumps(_whatsapp_message_payload("wamid.bad-sig")).encode("utf-8")
+
+    with pytest.raises(ForbiddenException):
+        await service.handle_whatsapp_message_webhooks(raw_body=body, signature_header="sha256=deadbeef")
+
+
+@pytest.mark.asyncio
+async def test_retried_whatsapp_message_delivery_is_deduped_via_redis(db_session):
+    """Meta retries the byte-identical payload — the Redis fast-path must
+    catch it, same as every other pipeline."""
+    service = _make_service(db_session)
+    body = json.dumps(_whatsapp_message_payload("wamid.retry-1")).encode("utf-8")
+    signature = _sign(body)
+
+    first = await service.handle_whatsapp_message_webhooks(raw_body=body, signature_header=signature)
+    second = await service.handle_whatsapp_message_webhooks(raw_body=body, signature_header=signature)
+
+    assert len(first) == 1
+    assert len(second) == 0
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_duplicate_survives_a_redis_flush_via_db_constraint(db_session):
+    """Redis said 'new' (because it was flushed between deliveries) but the
+    DB's conditional unique index on whatsapp_message_id must still catch
+    the true duplicate — same defense-in-depth already proven for comments/
+    messages/postbacks."""
+    service = _make_service(db_session)
+    body = json.dumps(_whatsapp_message_payload("wamid.db-catch-1")).encode("utf-8")
+    signature = _sign(body)
+
+    first = await service.handle_whatsapp_message_webhooks(raw_body=body, signature_header=signature)
+    await RedisClient(get_settings().redis_url).client.flushdb()
+    second = await service.handle_whatsapp_message_webhooks(raw_body=body, signature_header=signature)
+
+    assert len(first) == 1
+    assert len(second) == 0
+
+
+@pytest.mark.asyncio
+async def test_malformed_whatsapp_payload_does_not_raise(db_session):
+    """A `changes[]` item with no `messages`/`statuses` at all (or missing
+    fields throughout) must be safely ignored, not crash the handler."""
+    service = _make_service(db_session)
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [{"id": "waba-1", "changes": [{"field": "messages", "value": {}}]}],
+    }
+    body = json.dumps(payload).encode("utf-8")
+
+    events = await service.handle_whatsapp_message_webhooks(raw_body=body, signature_header=_sign(body))
+
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_batched_whatsapp_payload_creates_one_event_per_message(db_session):
+    service = _make_service(db_session)
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "waba-1",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "metadata": {"phone_number_id": "phone-abc"},
+                            "contacts": [
+                                {"profile": {"name": "A"}, "wa_id": "wa-a"},
+                                {"profile": {"name": "B"}, "wa_id": "wa-b"},
+                            ],
+                            "messages": [
+                                {"from": "wa-a", "id": "wamid.batch-a", "timestamp": "1700000000", "type": "text", "text": {"body": "hi"}},
+                                {"from": "wa-b", "id": "wamid.batch-b", "timestamp": "1700000001", "type": "text", "text": {"body": "hey"}},
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    body = json.dumps(payload).encode("utf-8")
+
+    events = await service.handle_whatsapp_message_webhooks(raw_body=body, signature_header=_sign(body))
+
+    assert {e.whatsapp_message_id for e in events} == {"wamid.batch-a", "wamid.batch-b"}

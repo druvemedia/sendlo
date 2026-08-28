@@ -11,9 +11,11 @@ import uuid
 
 from app.models.whatsapp_account import WhatsAppAccount
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
+from app.services.account_cache import cache_account_mapping
 from app.services.whatsapp_client import WhatsAppClient
 from sendlo_shared.exceptions import NotFoundException
 from sendlo_shared.logging import get_logger
+from sendlo_shared.redis import RedisClient
 
 logger = get_logger("whatsapp-service.account")
 
@@ -24,9 +26,24 @@ class WhatsAppAccountService:
         *,
         accounts_repo: WhatsAppAccountRepository,
         whatsapp_client: WhatsAppClient,
+        redis_client: RedisClient | None = None,
     ) -> None:
         self._accounts = accounts_repo
         self._whatsapp = whatsapp_client
+        self._redis = redis_client
+
+    async def _cache_account_mapping(self, account: WhatsAppAccount) -> None:
+        """Lets webhook-service's outbox worker resolve a raw Meta webhook
+        `phone_number_id` to this account without a synchronous HTTP call
+        to whatsapp-service on the webhook hot path — see
+        `sendlo_shared.cache.whatsapp_account` for why. `redis_client` is
+        optional (same posture as instagram-service's `InstagramOAuthService`)
+        so tests that don't care about cache side-effects don't need to
+        wire one up.
+        """
+        if self._redis is None:
+            return
+        await cache_account_mapping(self._redis, account)
 
     async def connect(
         self,
@@ -57,6 +74,7 @@ class WhatsAppAccountService:
             verified_name=details.get("verified_name"),
         )
 
+        await self._cache_account_mapping(account)
         logger.info(
             "whatsapp_account.connected",
             extra={"user_id": str(user_id), "whatsapp_account_id": str(account.id)},
@@ -79,6 +97,7 @@ class WhatsAppAccountService:
             raise NotFoundException("WhatsApp account not found")
 
         await self._accounts.disconnect(account)
+        await self._cache_account_mapping(account)
         logger.info(
             "whatsapp_account.disconnected",
             extra={"user_id": str(user_id), "whatsapp_account_id": str(account.id)},

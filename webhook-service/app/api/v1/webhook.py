@@ -75,9 +75,17 @@ async def receive_webhook(
     created_postbacks = await webhook_service.handle_postback_webhooks(
         raw_body=raw_body, signature_header=signature_header
     )
+    created_whatsapp_messages = await webhook_service.handle_whatsapp_message_webhooks(
+        raw_body=raw_body, signature_header=signature_header
+    )
     return success_response(
         message="ok",
-        data={"events_recorded": len(created_comments) + len(created_messages) + len(created_postbacks)},
+        data={
+            "events_recorded": len(created_comments)
+            + len(created_messages)
+            + len(created_postbacks)
+            + len(created_whatsapp_messages)
+        },
     )
 
 

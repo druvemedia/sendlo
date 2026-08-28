@@ -252,6 +252,23 @@ services:
     expose:
       - "8000"
 
+  # Phase 1B: consumes `whatsapp_message.received` (published by
+  # webhook-service's outbox worker) and persists it as a
+  # Conversation/ConversationMessage pair — see
+  # whatsapp-service/app/workers/whatsapp_inbound_consumer.py. Separate
+  # process from the API container, same reasoning as every other
+  # consumer in this file.
+  whatsapp-inbound-consumer:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: whatsapp-service/Dockerfile
+    container_name: sendlo-whatsapp-inbound-consumer
+    command: ["python", "-m", "app.workers.whatsapp_inbound_consumer"]
+    env_file:
+      - ./whatsapp-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- Analytics Platform ---
   analytics-service:
     <<: *service-defaults

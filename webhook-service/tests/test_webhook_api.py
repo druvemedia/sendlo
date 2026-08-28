@@ -201,6 +201,90 @@ def test_post_webhook_with_valid_signature_stores_postback(client):
     assert response.json()["data"]["events_recorded"] == 1
 
 
+def _whatsapp_payload(wa_message_id: str, *, contact_wa_id: str = "15559998888") -> dict:
+    return {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "waba-api-test",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "metadata": {"display_phone_number": "15550001111", "phone_number_id": "phone-api-test"},
+                            "contacts": [{"profile": {"name": "Jane Doe"}, "wa_id": contact_wa_id}],
+                            "messages": [
+                                {
+                                    "from": contact_wa_id,
+                                    "id": wa_message_id,
+                                    "timestamp": "1700000000",
+                                    "type": "text",
+                                    "text": {"body": "a secret customer message"},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def test_post_webhook_with_valid_signature_stores_whatsapp_message(client):
+    body = json.dumps(_whatsapp_payload(f"api-wamid-{uuid.uuid4().hex}")).encode("utf-8")
+
+    response = client.post(
+        "/api/v1/webhook",
+        content=body,
+        headers={"X-Hub-Signature-256": _sign(body), "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["events_recorded"] == 1
+
+
+def test_post_webhook_with_invalid_signature_rejects_whatsapp_message(client):
+    body = json.dumps(_whatsapp_payload(f"api-wamid-bad-{uuid.uuid4().hex}")).encode("utf-8")
+
+    response = client.post(
+        "/api/v1/webhook",
+        content=body,
+        headers={"X-Hub-Signature-256": "sha256=deadbeef", "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 403
+
+
+def test_post_webhook_does_not_log_sensitive_data(client, caplog):
+    """Per the explicit requirement: raw body, app secret, signature value,
+    message content, and customer phone numbers must never appear in logs —
+    only structured, non-sensitive fields (path/user_agent/content_length/
+    signature_present) does.
+    """
+    contact_wa_id = "15559998888"
+    message_text = "a secret customer message"
+    body = json.dumps(_whatsapp_payload(f"api-wamid-log-{uuid.uuid4().hex}", contact_wa_id=contact_wa_id)).encode(
+        "utf-8"
+    )
+    signature = _sign(body)
+
+    with caplog.at_level("INFO"):
+        response = client.post(
+            "/api/v1/webhook",
+            content=body,
+            headers={"X-Hub-Signature-256": signature, "Content-Type": "application/json"},
+        )
+    assert response.status_code == 200
+
+    logged_text = "\n".join(record.getMessage() + str(getattr(record, "__dict__", {})) for record in caplog.records)
+    assert APP_SECRET not in logged_text
+    assert signature not in logged_text
+    assert contact_wa_id not in logged_text
+    assert message_text not in logged_text
+    assert body.decode("utf-8") not in logged_text
+
+
 def test_post_webhook_meta_legacy_alias_still_works(client):
     """`/webhook/meta` is a deprecated alias, not a separate implementation —
     this pins that it keeps working for anything still configured against

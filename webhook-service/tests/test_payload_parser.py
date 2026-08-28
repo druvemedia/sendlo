@@ -3,7 +3,12 @@ Meta's documented Instagram webhook format — not real Meta traffic (see
 that module's docstring for why).
 """
 
-from app.services.payload_parser import parse_comment_events, parse_message_events, parse_postback_events
+from app.services.payload_parser import (
+    parse_comment_events,
+    parse_message_events,
+    parse_postback_events,
+    parse_whatsapp_message_events,
+)
 
 SINGLE_COMMENT_PAYLOAD = {
     "object": "instagram",
@@ -241,3 +246,169 @@ def test_message_parser_ignores_postback_shaped_payload():
 
 def test_empty_payload_returns_empty_postback_list():
     assert parse_postback_events({}) == []
+
+
+WHATSAPP_TEXT_MESSAGE_PAYLOAD = {
+    "object": "whatsapp_business_account",
+    "entry": [
+        {
+            "id": "waba-123",
+            "changes": [
+                {
+                    "field": "messages",
+                    "value": {
+                        "messaging_product": "whatsapp",
+                        "metadata": {"display_phone_number": "15550001111", "phone_number_id": "phone-abc"},
+                        "contacts": [{"profile": {"name": "Jane Doe"}, "wa_id": "15559998888"}],
+                        "messages": [
+                            {
+                                "from": "15559998888",
+                                "id": "wamid.HBg=text1",
+                                "timestamp": "1700000000",
+                                "type": "text",
+                                "text": {"body": "Hi, is this available?"},
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+    ],
+}
+
+WHATSAPP_IMAGE_MESSAGE_PAYLOAD = {
+    "object": "whatsapp_business_account",
+    "entry": [
+        {
+            "id": "waba-123",
+            "changes": [
+                {
+                    "field": "messages",
+                    "value": {
+                        "messaging_product": "whatsapp",
+                        "metadata": {"display_phone_number": "15550001111", "phone_number_id": "phone-abc"},
+                        "contacts": [{"profile": {"name": "Jane Doe"}, "wa_id": "15559998888"}],
+                        "messages": [
+                            {
+                                "from": "15559998888",
+                                "id": "wamid.HBg=image1",
+                                "timestamp": "1700000001",
+                                "type": "image",
+                                "image": {"id": "media-id-1", "mime_type": "image/jpeg"},
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+    ],
+}
+
+WHATSAPP_STATUS_ONLY_PAYLOAD = {
+    "object": "whatsapp_business_account",
+    "entry": [
+        {
+            "id": "waba-123",
+            "changes": [
+                {
+                    "field": "messages",
+                    "value": {
+                        "messaging_product": "whatsapp",
+                        "metadata": {"display_phone_number": "15550001111", "phone_number_id": "phone-abc"},
+                        "statuses": [
+                            {"id": "wamid.HBg=text1", "status": "delivered", "timestamp": "1700000005", "recipient_id": "15559998888"}
+                        ],
+                    },
+                }
+            ],
+        }
+    ],
+}
+
+WHATSAPP_MALFORMED_TIMESTAMP_PAYLOAD = {
+    "object": "whatsapp_business_account",
+    "entry": [
+        {
+            "id": "waba-123",
+            "changes": [
+                {
+                    "field": "messages",
+                    "value": {
+                        "metadata": {"phone_number_id": "phone-abc"},
+                        "messages": [
+                            {
+                                "from": "15559998888",
+                                "id": "wamid.HBg=bad-ts",
+                                "timestamp": "not-a-number",
+                                "type": "text",
+                                "text": {"body": "hello"},
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+    ],
+}
+
+
+def test_parses_single_whatsapp_text_message():
+    parsed = parse_whatsapp_message_events(WHATSAPP_TEXT_MESSAGE_PAYLOAD)
+
+    assert len(parsed) == 1
+    message = parsed[0]
+    assert message.meta_field == "whatsapp_messages"
+    assert message.phone_number_id == "phone-abc"
+    assert message.contact_wa_id == "15559998888"
+    assert message.contact_name == "Jane Doe"
+    assert message.wa_message_id == "wamid.HBg=text1"
+    assert message.message_type == "text"
+    assert message.message_text == "Hi, is this available?"
+    assert message.message_timestamp is not None
+    assert message.message_timestamp.year == 2023
+
+
+def test_non_text_message_type_is_recorded_without_text_body():
+    """Unsupported/rich-media types must not fail the whole webhook — they
+    are still recorded (id, sender, type) with `message_text=None`, per the
+    'ignore unsupported event types safely' requirement.
+    """
+    parsed = parse_whatsapp_message_events(WHATSAPP_IMAGE_MESSAGE_PAYLOAD)
+
+    assert len(parsed) == 1
+    message = parsed[0]
+    assert message.message_type == "image"
+    assert message.message_text is None
+    assert message.wa_message_id == "wamid.HBg=image1"
+
+
+def test_status_only_change_is_not_parsed_as_a_message():
+    """`value.statuses[]` (delivery/read receipts) is a later phase's scope
+    — a change carrying only `statuses`, no `messages`, must not be
+    misparsed into a message with null fields."""
+    assert parse_whatsapp_message_events(WHATSAPP_STATUS_ONLY_PAYLOAD) == []
+
+
+def test_malformed_timestamp_does_not_raise_and_yields_none_timestamp():
+    parsed = parse_whatsapp_message_events(WHATSAPP_MALFORMED_TIMESTAMP_PAYLOAD)
+
+    assert len(parsed) == 1
+    assert parsed[0].message_timestamp is None
+    assert parsed[0].message_text == "hello"
+
+
+def test_whatsapp_parser_ignores_instagram_comment_shaped_payload():
+    """No `object`-field branching exists in the parser — it's structurally
+    impossible for an Instagram comment payload to be misparsed as a
+    WhatsApp message, since Instagram comments use `field=='comments'`."""
+    assert parse_whatsapp_message_events(SINGLE_COMMENT_PAYLOAD) == []
+
+
+def test_whatsapp_parser_ignores_instagram_message_shaped_payload():
+    """Instagram DMs live at `entry[].messaging[]`, not
+    `entry[].changes[].value.messages[]` — structurally disjoint."""
+    assert parse_whatsapp_message_events(SINGLE_MESSAGE_PAYLOAD) == []
+
+
+def test_empty_payload_returns_empty_whatsapp_message_list():
+    assert parse_whatsapp_message_events({}) == []

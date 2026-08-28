@@ -13,9 +13,11 @@ from app.services.payload_parser import (
     ParsedComment,
     ParsedMessage,
     ParsedPostback,
+    ParsedWhatsAppMessage,
     parse_comment_events,
     parse_message_events,
     parse_postback_events,
+    parse_whatsapp_message_events,
 )
 from app.services.signature import verify_meta_signature
 from sendlo_shared.exceptions import ForbiddenException
@@ -115,6 +117,27 @@ class MetaWebhookService:
                 created.append(event)
         return created
 
+    async def handle_whatsapp_message_webhooks(
+        self, *, raw_body: bytes, signature_header: str | None
+    ) -> list[Event]:
+        """Verify, parse, and durably record every inbound WhatsApp text
+        message in one POST.
+
+        Kept as its own method (not merged into `handle_message_webhooks`) —
+        WhatsApp's `entry[].changes[].value.messages[]` is a structurally
+        different payload shape from Instagram's `entry[].messaging[]`, same
+        "one pipeline, one method" posture as every other handler here.
+        """
+        payload = self._verify_and_parse(raw_body=raw_body, signature_header=signature_header)
+        messages = parse_whatsapp_message_events(payload)
+
+        created: list[Event] = []
+        for message in messages:
+            event = await self._store_whatsapp_message_if_new(payload=payload, message=message)
+            if event is not None:
+                created.append(event)
+        return created
+
     def _verify_and_parse(self, *, raw_body: bytes, signature_header: str | None) -> dict:
         if not verify_meta_signature(
             payload=raw_body,
@@ -172,6 +195,34 @@ class MetaWebhookService:
             sender_instagram_id=message.sender_instagram_id,
             message_text=message.message_text,
             meta_message_id=message.message_id,
+        )
+        if event is None:
+            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})
+        return event
+
+    async def _store_whatsapp_message_if_new(
+        self, *, payload: dict, message: ParsedWhatsAppMessage
+    ) -> Event | None:
+        fingerprint = _fingerprint(message.raw_message)
+
+        is_new = await self._redis.acquire_idempotency_lock(
+            f"webhook_event:{fingerprint}", ttl_seconds=IDEMPOTENCY_TTL_SECONDS
+        )
+        if not is_new:
+            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
+            return None
+
+        event = await self._events.create_if_not_duplicate(
+            meta_field=message.meta_field,
+            payload=payload,
+            payload_fingerprint=fingerprint,
+            whatsapp_phone_number_id=message.phone_number_id,
+            whatsapp_contact_wa_id=message.contact_wa_id,
+            whatsapp_contact_name=message.contact_name,
+            whatsapp_message_id=message.wa_message_id,
+            whatsapp_message_type=message.message_type,
+            whatsapp_message_text=message.message_text,
+            whatsapp_message_timestamp=message.message_timestamp,
         )
         if event is None:
             logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})

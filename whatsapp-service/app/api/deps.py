@@ -6,6 +6,7 @@ from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.redis import redis_client
 from app.core.whatsapp_client import whatsapp_client
 from app.db.session import get_db
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
@@ -19,6 +20,7 @@ def get_account_service(db: AsyncSession = Depends(get_db)) -> WhatsAppAccountSe
     return WhatsAppAccountService(
         accounts_repo=WhatsAppAccountRepository(db),
         whatsapp_client=whatsapp_client,
+        redis_client=redis_client,
     )
 
 

@@ -16,6 +16,7 @@ a real connected Instagram Login account.
 """
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 
@@ -38,6 +39,19 @@ class ParsedMessage:
     message_id: str | None
     message_text: str | None
     raw_messaging: dict[str, Any]
+
+
+@dataclass
+class ParsedWhatsAppMessage:
+    meta_field: str
+    phone_number_id: str | None
+    contact_wa_id: str | None
+    contact_name: str | None
+    wa_message_id: str | None
+    message_type: str | None
+    message_text: str | None
+    message_timestamp: datetime | None
+    raw_message: dict[str, Any]
 
 
 @dataclass
@@ -167,5 +181,84 @@ def parse_postback_events(payload: dict) -> list[ParsedPostback]:
                     raw_messaging=messaging,
                 )
             )
+
+    return parsed
+
+
+def parse_whatsapp_message_events(payload: dict) -> list[ParsedWhatsAppMessage]:
+    """Flatten `payload["entry"][].changes[].value.messages[]` into one
+    `ParsedWhatsAppMessage` per inbound message.
+
+    Structurally disjoint from every Instagram parser above: WhatsApp
+    delivers inbound messages under `entry[].changes[]` with
+    `field=="messages"` (the *same* field name Meta uses for WhatsApp's
+    button/interactive events too, and confusingly also the literal string
+    Instagram DMs are keyed under internally — see `meta_field="whatsapp_messages"`
+    below, chosen specifically to avoid that internal collision), and the
+    actual message list lives nested under `value.messages[]`, not at
+    `entry[].messaging[]` the way Instagram DMs do. An Instagram-shaped
+    payload has no `changes[].field=="messages"` entry at all (Instagram's
+    DM shape doesn't use `changes[]`), so this function naturally returns
+    an empty list for Instagram payloads and vice versa — no `object`-field
+    dispatch needed at the caller.
+
+    Meta's `value` can carry `messages[]` (this function) or `statuses[]`
+    (delivery/read receipts — a later phase's scope, silently not parsed by
+    this function; `"messages" not in value` skips a pure-status `changes[]`
+    item without erroring, same "ignore what this pipeline doesn't act on
+    yet" posture as `parse_comment_events`/`parse_message_events` skipping
+    fields/shapes they don't recognize).
+
+    Only `type == "text"` messages get an extracted `message_text` — every
+    other type (image/audio/video/document/location/interactive/button/...)
+    is still recorded (id, sender, type, raw payload) with `message_text=None`,
+    per the "ignore unsupported event types safely rather than failing the
+    entire webhook" requirement; rich-media extraction is later-phase scope.
+    """
+    parsed: list[ParsedWhatsAppMessage] = []
+
+    for entry in payload.get("entry", []):
+        for change in entry.get("changes", []):
+            if change.get("field") != "messages":
+                continue
+            value = change.get("value", {})
+            if "messages" not in value:
+                continue
+
+            phone_number_id = value.get("metadata", {}).get("phone_number_id")
+            contacts_by_wa_id = {
+                contact.get("wa_id"): contact for contact in value.get("contacts", []) if contact.get("wa_id")
+            }
+
+            for message in value.get("messages", []):
+                wa_id = message.get("from")
+                contact = contacts_by_wa_id.get(wa_id, {})
+                message_type = message.get("type")
+                message_text = message.get("text", {}).get("body") if message_type == "text" else None
+
+                timestamp = message.get("timestamp")
+                message_timestamp = None
+                if timestamp is not None:
+                    try:
+                        message_timestamp = datetime.fromtimestamp(int(timestamp), tz=timezone.utc)
+                    except (TypeError, ValueError):
+                        # Malformed/non-numeric timestamp — never fail the
+                        # whole webhook over one unparsable field; the raw
+                        # value is still preserved in `payload`/`raw_message`.
+                        message_timestamp = None
+
+                parsed.append(
+                    ParsedWhatsAppMessage(
+                        meta_field="whatsapp_messages",
+                        phone_number_id=phone_number_id,
+                        contact_wa_id=wa_id,
+                        contact_name=contact.get("profile", {}).get("name"),
+                        wa_message_id=message.get("id"),
+                        message_type=message_type,
+                        message_text=message_text,
+                        message_timestamp=message_timestamp,
+                        raw_message=message,
+                    )
+                )
 
     return parsed

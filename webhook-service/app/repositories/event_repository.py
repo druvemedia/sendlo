@@ -38,6 +38,13 @@ class EventRepository:
         postback_mid: str | None = None,
         postback_title: str | None = None,
         postback_payload: str | None = None,
+        whatsapp_phone_number_id: str | None = None,
+        whatsapp_contact_wa_id: str | None = None,
+        whatsapp_contact_name: str | None = None,
+        whatsapp_message_id: str | None = None,
+        whatsapp_message_type: str | None = None,
+        whatsapp_message_text: str | None = None,
+        whatsapp_message_timestamp: datetime | None = None,
     ) -> Event | None:
         """Insert a PENDING outbox row, or return `None` if it's a duplicate.
 
@@ -66,6 +73,13 @@ class EventRepository:
                     postback_mid=postback_mid,
                     postback_title=postback_title,
                     postback_payload=postback_payload,
+                    whatsapp_phone_number_id=whatsapp_phone_number_id,
+                    whatsapp_contact_wa_id=whatsapp_contact_wa_id,
+                    whatsapp_contact_name=whatsapp_contact_name,
+                    whatsapp_message_id=whatsapp_message_id,
+                    whatsapp_message_type=whatsapp_message_type,
+                    whatsapp_message_text=whatsapp_message_text,
+                    whatsapp_message_timestamp=whatsapp_message_timestamp,
                 )
                 self._session.add(event)
                 await self._session.flush()

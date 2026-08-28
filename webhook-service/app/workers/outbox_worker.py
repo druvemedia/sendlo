@@ -25,12 +25,18 @@ from app.core.redis import redis_client
 from app.db.session import database
 from app.models.event import Event
 from app.repositories.event_repository import EventRepository
-from sendlo_shared.cache import InstagramAccountCacheEntry, instagram_account_cache_key
+from sendlo_shared.cache import (
+    InstagramAccountCacheEntry,
+    WhatsAppAccountCacheEntry,
+    instagram_account_cache_key,
+    whatsapp_account_cache_key,
+)
 from sendlo_shared.constants import DEFAULT_EVENTS_EXCHANGE
 from sendlo_shared.event_bus import (
     CommentReceivedEvent,
     InstagramMessageReceivedEvent,
     InstagramPostbackReceivedEvent,
+    WhatsAppMessageReceivedEvent,
 )
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
@@ -43,15 +49,18 @@ from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
 COMMENT_RECEIVED_ROUTING_KEY = "comment.received"
 MESSAGE_RECEIVED_ROUTING_KEY = "instagram_message.received"
 POSTBACK_RECEIVED_ROUTING_KEY = "instagram_postback.received"
+WHATSAPP_MESSAGE_RECEIVED_ROUTING_KEY = "whatsapp_message.received"
 _ROUTING_KEY_BY_FIELD = {
     "comments": COMMENT_RECEIVED_ROUTING_KEY,
     "messages": MESSAGE_RECEIVED_ROUTING_KEY,
     "messaging_postbacks": POSTBACK_RECEIVED_ROUTING_KEY,
+    "whatsapp_messages": WHATSAPP_MESSAGE_RECEIVED_ROUTING_KEY,
 }
 _EVENT_NAME_BY_FIELD = {
     "comments": CommentReceivedEvent.model_fields["event_name"].default,
     "messages": InstagramMessageReceivedEvent.model_fields["event_name"].default,
     "messaging_postbacks": InstagramPostbackReceivedEvent.model_fields["event_name"].default,
+    "whatsapp_messages": WhatsAppMessageReceivedEvent.model_fields["event_name"].default,
 }
 
 logger = get_logger("webhook-service.outbox_worker")
@@ -64,6 +73,21 @@ async def _resolve_account(instagram_user_id: str | None) -> InstagramAccountCac
     if cached is None:
         return None
     entry = InstagramAccountCacheEntry.model_validate(cached)
+    return entry if entry.connected else None
+
+
+async def _resolve_whatsapp_account(phone_number_id: str | None) -> WhatsAppAccountCacheEntry | None:
+    """Same shape/reasoning as `_resolve_account`, keyed by `phone_number_id`
+    instead of `instagram_user_id` — see
+    `sendlo_shared.cache.whatsapp_account`'s module docstring for why this
+    is a Redis lookup, not a synchronous call to whatsapp-service.
+    """
+    if phone_number_id is None:
+        return None
+    cached = await redis_client.get_json(whatsapp_account_cache_key(phone_number_id))
+    if cached is None:
+        return None
+    entry = WhatsAppAccountCacheEntry.model_validate(cached)
     return entry if entry.connected else None
 
 
@@ -103,6 +127,10 @@ def _event_log_context(event: Event) -> dict:
         "comment_id": event.comment_id,
         "meta_message_id": event.meta_message_id,
         "postback_mid": event.postback_mid,
+        # Deliberately omits whatsapp_contact_wa_id (a customer phone
+        # number) and whatsapp_message_text (message content) — the
+        # message id alone is enough to diagnose a stuck event from logs.
+        "whatsapp_message_id": event.whatsapp_message_id,
     }
 
 
@@ -131,7 +159,60 @@ async def _handle_failure(
     )
 
 
+async def _process_whatsapp_message_event(
+    event: Event, *, event_repo: EventRepository, settings: Settings
+) -> None:
+    """Kept as its own function rather than folded into the Instagram
+    if/elif/else chain below — WhatsApp resolves accounts via a completely
+    different cache/key (`phone_number_id`, not `instagram_user_id`), so
+    sharing that chain's single `_resolve_account` call at the top would
+    resolve nothing for a WhatsApp row and misreport it as an Instagram
+    account-resolution failure.
+    """
+    whatsapp_account = await _resolve_whatsapp_account(event.whatsapp_phone_number_id)
+    if whatsapp_account is None:
+        # Same posture as the Instagram cache-miss branch below: not an
+        # exception, a clean "no connected account" outcome, logged with
+        # enough context to tell whether the account's cache mapping needs
+        # rebuilding rather than assuming it's transient.
+        await _handle_failure(
+            event,
+            event_repo=event_repo,
+            settings=settings,
+            error=f"No connected WhatsApp account found for phone_number_id={event.whatsapp_phone_number_id!r}",
+        )
+        return
+
+    try:
+        await event_publisher.publish(
+            WhatsAppMessageReceivedEvent(
+                correlation_id=str(event.id),
+                whatsapp_account_id=whatsapp_account.whatsapp_account_id,
+                contact_wa_id=event.whatsapp_contact_wa_id or "",
+                contact_name=event.whatsapp_contact_name,
+                wa_message_id=event.whatsapp_message_id or "",
+                message_type=event.whatsapp_message_type or "",
+                text_body=event.whatsapp_message_text,
+                message_timestamp=event.whatsapp_message_timestamp or event.created_at,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - genuinely want to catch/record any publish failure
+        logger.exception(
+            "outbox.publish_failed",
+            extra={**_event_log_context(event), "attempt": event.publish_attempts + 1, "exception_type": type(exc).__name__},
+        )
+        await _handle_failure(event, event_repo=event_repo, settings=settings, error=str(exc))
+        return
+
+    await event_repo.mark_published(event)
+    logger.info("outbox.published", extra=_event_log_context(event))
+
+
 async def _process_event(event: Event, *, event_repo: EventRepository, settings: Settings) -> None:
+    if event.meta_field == "whatsapp_messages":
+        await _process_whatsapp_message_event(event, event_repo=event_repo, settings=settings)
+        return
+
     account = await _resolve_account(event.instagram_user_id)
 
     if account is None:
