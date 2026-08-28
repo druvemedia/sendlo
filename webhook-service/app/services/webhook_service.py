@@ -14,10 +14,12 @@ from app.services.payload_parser import (
     ParsedMessage,
     ParsedPostback,
     ParsedWhatsAppMessage,
+    ParsedWhatsAppStatus,
     parse_comment_events,
     parse_message_events,
     parse_postback_events,
     parse_whatsapp_message_events,
+    parse_whatsapp_status_events,
 )
 from app.services.signature import verify_meta_signature
 from sendlo_shared.exceptions import ForbiddenException
@@ -138,6 +140,26 @@ class MetaWebhookService:
                 created.append(event)
         return created
 
+    async def handle_whatsapp_status_webhooks(
+        self, *, raw_body: bytes, signature_header: str | None
+    ) -> list[Event]:
+        """Verify, parse, and durably record every WhatsApp delivery/read/
+        failure status in one POST (Phase 1C). Kept as its own method —
+        `value.statuses[]` is a structurally distinct signal from
+        `value.messages[]` even though both share the same `changes[].field`
+        value, same "one pipeline, one method" posture as every other
+        handler here.
+        """
+        payload = self._verify_and_parse(raw_body=raw_body, signature_header=signature_header)
+        statuses = parse_whatsapp_status_events(payload)
+
+        created: list[Event] = []
+        for status in statuses:
+            event = await self._store_whatsapp_status_if_new(payload=payload, status=status)
+            if event is not None:
+                created.append(event)
+        return created
+
     def _verify_and_parse(self, *, raw_body: bytes, signature_header: str | None) -> dict:
         if not verify_meta_signature(
             payload=raw_body,
@@ -223,6 +245,32 @@ class MetaWebhookService:
             whatsapp_message_type=message.message_type,
             whatsapp_message_text=message.message_text,
             whatsapp_message_timestamp=message.message_timestamp,
+        )
+        if event is None:
+            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})
+        return event
+
+    async def _store_whatsapp_status_if_new(
+        self, *, payload: dict, status: ParsedWhatsAppStatus
+    ) -> Event | None:
+        fingerprint = _fingerprint(status.raw_status)
+
+        is_new = await self._redis.acquire_idempotency_lock(
+            f"webhook_event:{fingerprint}", ttl_seconds=IDEMPOTENCY_TTL_SECONDS
+        )
+        if not is_new:
+            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
+            return None
+
+        event = await self._events.create_if_not_duplicate(
+            meta_field=status.meta_field,
+            payload=payload,
+            payload_fingerprint=fingerprint,
+            whatsapp_phone_number_id=status.phone_number_id,
+            whatsapp_message_id=status.wa_message_id,
+            whatsapp_status=status.status,
+            whatsapp_status_timestamp=status.status_timestamp,
+            whatsapp_failed_reason=status.failed_reason,
         )
         if event is None:
             logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})

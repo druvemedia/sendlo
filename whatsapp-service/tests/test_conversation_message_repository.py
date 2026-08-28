@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import pytest
 
 from app.models.conversation import Conversation
-from app.models.enums import MessageDirection
+from app.models.enums import MessageDirection, MessageStatus
 from app.repositories.conversation_message_repository import ConversationMessageRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
@@ -167,3 +167,192 @@ async def test_non_text_message_persists_with_null_text_body(db_session):
     assert message is not None
     assert message.message_type == "image"
     assert message.text_body is None
+
+
+# ----------------------------------------------------------------------
+# Outbound persistence + status progression (Phase 1C)
+# ----------------------------------------------------------------------
+
+
+async def _make_outbound_message(db_session, wa_message_id: str = "wamid.outbound-1") -> Conversation:
+    repo = ConversationMessageRepository(db_session)
+    conversation = await _make_conversation(db_session)
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    message = await repo.create_if_not_duplicate(
+        conversation_id=conversation.id,
+        direction=MessageDirection.OUTBOUND,
+        wa_message_id=wa_message_id,
+        message_type="text",
+        text_body="a reply",
+        payload={},
+        occurred_at=now,
+        status=MessageStatus.SENT,
+        sent_at=now,
+    )
+    return conversation, message
+
+
+async def test_outbound_message_persists_with_sent_status_not_delivered(db_session):
+    """A successful send only ever means Meta accepted the message — never
+    optimistically marked DELIVERED."""
+    _, message = await _make_outbound_message(db_session)
+
+    assert message.direction == MessageDirection.OUTBOUND
+    assert message.status == MessageStatus.SENT
+    assert message.sent_at is not None
+    assert message.delivered_at is None
+    assert message.read_at is None
+
+
+async def test_apply_status_update_progresses_sent_to_delivered_to_read(db_session):
+    repo = ConversationMessageRepository(db_session)
+    _, message = await _make_outbound_message(db_session, "wamid.progression-1")
+
+    delivered_at = datetime(2026, 1, 1, 12, 5, tzinfo=timezone.utc)
+    updated = await repo.apply_status_update(
+        wa_message_id="wamid.progression-1", status=MessageStatus.DELIVERED, status_timestamp=delivered_at
+    )
+    assert updated is not None
+    assert updated.status == MessageStatus.DELIVERED
+    assert updated.delivered_at == delivered_at
+
+    read_at = datetime(2026, 1, 1, 12, 10, tzinfo=timezone.utc)
+    updated = await repo.apply_status_update(
+        wa_message_id="wamid.progression-1", status=MessageStatus.READ, status_timestamp=read_at
+    )
+    assert updated is not None
+    assert updated.status == MessageStatus.READ
+    assert updated.read_at == read_at
+
+
+async def test_apply_status_update_rejects_an_older_status_after_a_newer_one(db_session):
+    """The core ordering rule: a redelivered/out-of-order 'delivered'
+    webhook arriving after 'read' was already recorded must not roll the
+    status back."""
+    repo = ConversationMessageRepository(db_session)
+    _, message = await _make_outbound_message(db_session, "wamid.no-rewind-1")
+
+    await repo.apply_status_update(
+        wa_message_id="wamid.no-rewind-1",
+        status=MessageStatus.READ,
+        status_timestamp=datetime(2026, 1, 1, 12, 10, tzinfo=timezone.utc),
+    )
+    result = await repo.apply_status_update(
+        wa_message_id="wamid.no-rewind-1",
+        status=MessageStatus.DELIVERED,
+        status_timestamp=datetime(2026, 1, 1, 12, 5, tzinfo=timezone.utc),
+    )
+
+    assert result is None
+    current = await repo.get_by_wa_message_id("wamid.no-rewind-1")
+    assert current.status == MessageStatus.READ
+    assert current.delivered_at is None  # never set by the rejected update
+
+
+async def test_apply_status_update_rejects_a_duplicate_status(db_session):
+    """The same status redelivered (Meta webhook retry) must be a no-op,
+    not an error and not a timestamp overwrite."""
+    repo = ConversationMessageRepository(db_session)
+    _, message = await _make_outbound_message(db_session, "wamid.dup-status-1")
+    first_ts = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    later_ts = datetime(2026, 1, 1, 12, 30, tzinfo=timezone.utc)
+
+    await repo.apply_status_update(
+        wa_message_id="wamid.dup-status-1", status=MessageStatus.DELIVERED, status_timestamp=first_ts
+    )
+    result = await repo.apply_status_update(
+        wa_message_id="wamid.dup-status-1", status=MessageStatus.DELIVERED, status_timestamp=later_ts
+    )
+
+    assert result is None
+    current = await repo.get_by_wa_message_id("wamid.dup-status-1")
+    assert current.delivered_at == first_ts  # unchanged by the duplicate
+
+
+async def test_apply_status_update_failed_is_terminal(db_session):
+    repo = ConversationMessageRepository(db_session)
+    _, message = await _make_outbound_message(db_session, "wamid.terminal-1")
+
+    await repo.apply_status_update(
+        wa_message_id="wamid.terminal-1",
+        status=MessageStatus.FAILED,
+        status_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        failed_reason="Re-engagement message",
+    )
+    # A later "delivered" (e.g. genuinely out-of-order, or a bug upstream)
+    # must never overwrite a terminal FAILED status.
+    result = await repo.apply_status_update(
+        wa_message_id="wamid.terminal-1",
+        status=MessageStatus.DELIVERED,
+        status_timestamp=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert result is None
+    current = await repo.get_by_wa_message_id("wamid.terminal-1")
+    assert current.status == MessageStatus.FAILED
+    assert current.failed_reason == "Re-engagement message"
+
+
+async def test_apply_status_update_can_fail_a_previously_sent_message(db_session):
+    """FAILED is accepted regardless of current rank — Meta reporting a
+    failure is authoritative even for a message already marked SENT."""
+    repo = ConversationMessageRepository(db_session)
+    _, message = await _make_outbound_message(db_session, "wamid.late-fail-1")
+
+    result = await repo.apply_status_update(
+        wa_message_id="wamid.late-fail-1",
+        status=MessageStatus.FAILED,
+        status_timestamp=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        failed_reason="Recipient number not on WhatsApp",
+    )
+
+    assert result is not None
+    assert result.status == MessageStatus.FAILED
+
+
+async def test_apply_status_update_returns_none_for_unknown_message(db_session):
+    repo = ConversationMessageRepository(db_session)
+
+    result = await repo.apply_status_update(
+        wa_message_id="wamid.never-sent",
+        status=MessageStatus.DELIVERED,
+        status_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+    assert result is None
+
+
+async def test_delete_for_user_removes_messages_across_all_their_conversations(db_session):
+    account = await WhatsAppAccountRepository(db_session).upsert_by_phone_number_id(
+        user_id=uuid.uuid4(),
+        waba_id=f"waba-{uuid.uuid4().hex[:8]}",
+        phone_number_id=f"phone-{uuid.uuid4().hex[:8]}",
+        access_token="fake-token",
+        display_phone_number=None,
+        verified_name=None,
+    )
+    conv_repo = ConversationRepository(db_session)
+    msg_repo = ConversationMessageRepository(db_session)
+    conversation = await conv_repo.get_or_create(
+        user_id=account.user_id, whatsapp_account_id=account.id, contact_wa_id="15559998888", contact_name=None
+    )
+    await msg_repo.create_if_not_duplicate(
+        conversation_id=conversation.id,
+        direction=MessageDirection.INBOUND,
+        wa_message_id="wamid.to-delete-1",
+        message_type="text",
+        text_body="hi",
+        payload={},
+        occurred_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+    deleted = await msg_repo.delete_for_user(account.user_id)
+
+    assert deleted == 1
+    assert await msg_repo.get_by_wa_message_id("wamid.to-delete-1") is None
+
+
+async def test_delete_for_user_is_a_safe_no_op_when_nothing_to_delete(db_session):
+    msg_repo = ConversationMessageRepository(db_session)
+    deleted = await msg_repo.delete_for_user(uuid.uuid4())
+    assert deleted == 0

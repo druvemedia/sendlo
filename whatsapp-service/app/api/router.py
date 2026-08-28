@@ -4,14 +4,21 @@ Every route is nested under `/whatsapp/*` (see each router's own paths) so
 Nginx can route the whole service by one prefix (`/api/v1/whatsapp`) without
 colliding with any other service's routes — see infra/nginx/conf.d/sendlo.conf.
 
-Phase 1A only mounts the manual-connection accounts router. Webhook
-ingestion stays in webhook-service (never mounted here); the inbox/message
-API is a later phase.
+Webhook ingestion stays in webhook-service (never mounted here) — see
+`docs/architecture/06-channel-architecture.md`'s placement note.
 """
 
 from fastapi import APIRouter
 
 from app.api.v1.accounts import router as accounts_router
+from app.api.v1.conversations import router as conversations_router
+from app.api.v1.internal_whatsapp_account import router as internal_whatsapp_account_router
 
 api_router = APIRouter()
 api_router.include_router(accounts_router, tags=["whatsapp-accounts"])
+api_router.include_router(conversations_router, tags=["whatsapp-conversations"])
+# Admin-scoped, gated by the shared ADMIN_SERVICE_CREDENTIAL instead of a
+# creator JWT (Super Admin Control Plane project, Phase 1C). Not registered
+# in infra/nginx/conf.d/sendlo.conf's public ingress — internal-network-only,
+# same as every other service's `/internal/*`.
+api_router.include_router(internal_whatsapp_account_router, prefix="/internal", tags=["internal-admin"])

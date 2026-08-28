@@ -78,6 +78,9 @@ async def receive_webhook(
     created_whatsapp_messages = await webhook_service.handle_whatsapp_message_webhooks(
         raw_body=raw_body, signature_header=signature_header
     )
+    created_whatsapp_statuses = await webhook_service.handle_whatsapp_status_webhooks(
+        raw_body=raw_body, signature_header=signature_header
+    )
     return success_response(
         message="ok",
         data={
@@ -85,6 +88,7 @@ async def receive_webhook(
             + len(created_messages)
             + len(created_postbacks)
             + len(created_whatsapp_messages)
+            + len(created_whatsapp_statuses)
         },
     )
 

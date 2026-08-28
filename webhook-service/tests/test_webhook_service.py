@@ -434,3 +434,140 @@ async def test_batched_whatsapp_payload_creates_one_event_per_message(db_session
     events = await service.handle_whatsapp_message_webhooks(raw_body=body, signature_header=_sign(body))
 
     assert {e.whatsapp_message_id for e in events} == {"wamid.batch-a", "wamid.batch-b"}
+
+
+def _whatsapp_status_payload(wa_message_id: str, status: str, *, phone_number_id: str = "phone-abc") -> dict:
+    return {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "waba-1",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "metadata": {"phone_number_id": phone_number_id},
+                            "statuses": [
+                                {"id": wa_message_id, "status": status, "timestamp": "1700000010"}
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_valid_signed_whatsapp_status_is_stored(db_session):
+    service = _make_service(db_session)
+    body = json.dumps(_whatsapp_status_payload("wamid.status-valid-1", "delivered")).encode("utf-8")
+
+    events = await service.handle_whatsapp_status_webhooks(raw_body=body, signature_header=_sign(body))
+
+    assert len(events) == 1
+    assert events[0].whatsapp_message_id == "wamid.status-valid-1"
+    assert events[0].whatsapp_status == "delivered"
+    assert events[0].meta_field == "whatsapp_statuses"
+
+
+@pytest.mark.asyncio
+async def test_invalid_signature_is_rejected_for_whatsapp_statuses(db_session):
+    service = _make_service(db_session)
+    body = json.dumps(_whatsapp_status_payload("wamid.status-bad-sig", "sent")).encode("utf-8")
+
+    with pytest.raises(ForbiddenException):
+        await service.handle_whatsapp_status_webhooks(raw_body=body, signature_header="sha256=deadbeef")
+
+
+@pytest.mark.asyncio
+async def test_retried_whatsapp_status_delivery_is_deduped_via_redis(db_session):
+    service = _make_service(db_session)
+    body = json.dumps(_whatsapp_status_payload("wamid.status-retry-1", "read")).encode("utf-8")
+    signature = _sign(body)
+
+    first = await service.handle_whatsapp_status_webhooks(raw_body=body, signature_header=signature)
+    second = await service.handle_whatsapp_status_webhooks(raw_body=body, signature_header=signature)
+
+    assert len(first) == 1
+    assert len(second) == 0
+
+
+@pytest.mark.asyncio
+async def test_same_message_id_different_status_values_are_both_stored(db_session):
+    """The natural key for a status event is (wa_message_id, status), not
+    wa_message_id alone — sent/delivered/read for the SAME message are
+    three distinct, all-valid rows, not duplicates of each other."""
+    service = _make_service(db_session)
+    sent_body = json.dumps(_whatsapp_status_payload("wamid.progression-1", "sent")).encode("utf-8")
+    delivered_body = json.dumps(_whatsapp_status_payload("wamid.progression-1", "delivered")).encode("utf-8")
+
+    sent_events = await service.handle_whatsapp_status_webhooks(raw_body=sent_body, signature_header=_sign(sent_body))
+    delivered_events = await service.handle_whatsapp_status_webhooks(
+        raw_body=delivered_body, signature_header=_sign(delivered_body)
+    )
+
+    assert len(sent_events) == 1
+    assert len(delivered_events) == 1
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_status_duplicate_survives_a_redis_flush_via_db_constraint(db_session):
+    service = _make_service(db_session)
+    body = json.dumps(_whatsapp_status_payload("wamid.status-db-catch-1", "read")).encode("utf-8")
+    signature = _sign(body)
+
+    first = await service.handle_whatsapp_status_webhooks(raw_body=body, signature_header=signature)
+    await RedisClient(get_settings().redis_url).client.flushdb()
+    second = await service.handle_whatsapp_status_webhooks(raw_body=body, signature_header=signature)
+
+    assert len(first) == 1
+    assert len(second) == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_status_captures_error_reason(db_session):
+    service = _make_service(db_session)
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "waba-1",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "metadata": {"phone_number_id": "phone-abc"},
+                            "statuses": [
+                                {
+                                    "id": "wamid.failed-1",
+                                    "status": "failed",
+                                    "timestamp": "1700000030",
+                                    "errors": [{"code": 131047, "title": "Re-engagement message"}],
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    body = json.dumps(payload).encode("utf-8")
+
+    events = await service.handle_whatsapp_status_webhooks(raw_body=body, signature_header=_sign(body))
+
+    assert events[0].whatsapp_failed_reason == "Re-engagement message"
+
+
+@pytest.mark.asyncio
+async def test_malformed_whatsapp_status_payload_does_not_raise(db_session):
+    service = _make_service(db_session)
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [{"id": "waba-1", "changes": [{"field": "messages", "value": {}}]}],
+    }
+    body = json.dumps(payload).encode("utf-8")
+
+    events = await service.handle_whatsapp_status_webhooks(raw_body=body, signature_header=_sign(body))
+
+    assert events == []

@@ -137,3 +137,83 @@ async def test_touch_last_message_at_never_rewinds(db_session):
     await repo.touch_last_message_at(conversation, occurred_at=earlier)
 
     assert conversation.last_message_at == later
+
+
+# ----------------------------------------------------------------------
+# Inbox pagination + deletion saga (Phase 1C)
+# ----------------------------------------------------------------------
+
+
+async def test_list_for_user_orders_by_last_message_at_desc(db_session):
+    repo = ConversationRepository(db_session)
+    account = await _make_account(db_session)
+
+    older = await repo.get_or_create(
+        user_id=account.user_id, whatsapp_account_id=account.id, contact_wa_id="15551110000", contact_name=None
+    )
+    newer = await repo.get_or_create(
+        user_id=account.user_id, whatsapp_account_id=account.id, contact_wa_id="15552220000", contact_name=None
+    )
+    await repo.touch_last_message_at(older, occurred_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    await repo.touch_last_message_at(newer, occurred_at=datetime(2026, 1, 2, tzinfo=timezone.utc))
+
+    items = await repo.list_for_user(account.user_id, offset=0, limit=20)
+
+    assert [c.id for c in items] == [newer.id, older.id]
+
+
+async def test_list_for_user_only_returns_that_users_conversations(db_session):
+    repo = ConversationRepository(db_session)
+    account_a = await _make_account(db_session)
+    account_b = await _make_account(db_session)
+
+    conv_a = await repo.get_or_create(
+        user_id=account_a.user_id, whatsapp_account_id=account_a.id, contact_wa_id="15551110000", contact_name=None
+    )
+    await repo.get_or_create(
+        user_id=account_b.user_id, whatsapp_account_id=account_b.id, contact_wa_id="15552220000", contact_name=None
+    )
+
+    items = await repo.list_for_user(account_a.user_id, offset=0, limit=20)
+
+    assert [c.id for c in items] == [conv_a.id]
+
+
+async def test_list_for_user_pagination(db_session):
+    repo = ConversationRepository(db_session)
+    account = await _make_account(db_session)
+    for i in range(3):
+        conversation = await repo.get_or_create(
+            user_id=account.user_id,
+            whatsapp_account_id=account.id,
+            contact_wa_id=f"1555111000{i}",
+            contact_name=None,
+        )
+        await repo.touch_last_message_at(conversation, occurred_at=datetime(2026, 1, 1 + i, tzinfo=timezone.utc))
+
+    total = await repo.count_for_user(account.user_id)
+    first_page = await repo.list_for_user(account.user_id, offset=0, limit=2)
+    second_page = await repo.list_for_user(account.user_id, offset=2, limit=2)
+
+    assert total == 3
+    assert len(first_page) == 2
+    assert len(second_page) == 1
+
+
+async def test_delete_for_user_removes_all_their_conversations(db_session):
+    repo = ConversationRepository(db_session)
+    account = await _make_account(db_session)
+    await repo.get_or_create(
+        user_id=account.user_id, whatsapp_account_id=account.id, contact_wa_id="15559998888", contact_name=None
+    )
+
+    deleted = await repo.delete_for_user(account.user_id)
+
+    assert deleted == 1
+    assert await repo.count_for_user(account.user_id) == 0
+
+
+async def test_delete_for_user_is_a_safe_no_op_when_nothing_to_delete(db_session):
+    repo = ConversationRepository(db_session)
+    deleted = await repo.delete_for_user(uuid.uuid4())
+    assert deleted == 0

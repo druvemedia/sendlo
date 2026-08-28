@@ -9,8 +9,14 @@ idempotency guarantee against a Meta webhook retry creating a duplicate row
 — the consumer's own Redis-based dedup (`EventConsumer`) is a fast path,
 not the source of truth (see `app/repositories/conversation_message_repository.py`).
 
-No `status`/`sent_at`/`delivered_at`/`read_at` columns yet — delivery/read
-receipts are explicitly out of scope for this phase.
+`status`/`sent_at`/`delivered_at`/`read_at`/`failed_reason` (Phase 1C) are
+only ever set on `direction=OUTBOUND` rows — an inbound message has no
+delivery status of its own (Meta's status webhooks only ever report on
+messages the business sent). A successful send only sets `status=SENT`;
+`DELIVERED`/`READ`/`FAILED` are applied later, only by the status webhook
+pipeline (`ConversationMessageRepository.apply_status_update`), never
+optimistically by the send path itself — see that method's docstring for
+the monotonic status-progression guarantee.
 """
 
 import uuid
@@ -21,7 +27,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
-from app.models.enums import MessageDirection
+from app.models.enums import MessageDirection, MessageStatus
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
 
 
@@ -65,3 +71,20 @@ class ConversationMessage(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # Meta's own send timestamp, distinct from `created_at` (this row's
     # insert time, which can lag behind if processing is delayed).
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    # --- Outbound delivery status (Phase 1C) — see module docstring ---
+    status: Mapped[MessageStatus | None] = mapped_column(
+        Enum(
+            MessageStatus,
+            name="message_status_enum",
+            schema=Base.metadata.schema,
+            native_enum=True,
+            values_callable=lambda enum: [e.value for e in enum],
+        ),
+        nullable=True,
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Meta's `statuses[].errors[].title`/`message` on a FAILED status, best-effort.
+    failed_reason: Mapped[str | None] = mapped_column(Text, nullable=True)

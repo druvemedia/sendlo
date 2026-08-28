@@ -10,7 +10,7 @@ outbox worker, whatsapp-service's account service) depend on.
 from datetime import datetime, timezone
 
 from sendlo_shared.cache import WhatsAppAccountCacheEntry, whatsapp_account_cache_key
-from sendlo_shared.event_bus import EVENT_REGISTRY, WhatsAppMessageReceivedEvent
+from sendlo_shared.event_bus import EVENT_REGISTRY, WhatsAppMessageReceivedEvent, WhatsAppMessageStatusEvent
 
 _EVENT = WhatsAppMessageReceivedEvent(
     whatsapp_account_id="11111111-1111-1111-1111-111111111111",
@@ -56,3 +56,34 @@ def test_whatsapp_account_cache_entry_round_trips():
     entry = WhatsAppAccountCacheEntry(user_id="user-1", whatsapp_account_id="account-1", connected=True)
     rehydrated = WhatsAppAccountCacheEntry.model_validate(entry.model_dump())
     assert rehydrated == entry
+
+
+_STATUS_EVENT = WhatsAppMessageStatusEvent(
+    whatsapp_account_id="11111111-1111-1111-1111-111111111111",
+    wa_message_id="wamid.abc123",
+    status="delivered",
+    status_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+)
+
+
+def test_status_event_name_is_registered():
+    assert EVENT_REGISTRY[_STATUS_EVENT.event_name] is WhatsAppMessageStatusEvent
+
+
+def test_status_event_round_trips_through_model_dump_and_registry_lookup():
+    payload = _STATUS_EVENT.model_dump(mode="json")
+    event_cls = EVENT_REGISTRY[payload["event_name"]]
+
+    rehydrated = event_cls.model_validate(payload)
+
+    assert rehydrated == _STATUS_EVENT
+
+
+def test_status_event_failed_reason_is_optional():
+    event = WhatsAppMessageStatusEvent(
+        whatsapp_account_id="acct-1",
+        wa_message_id="wamid.x",
+        status="failed",
+        status_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    assert event.failed_reason is None

@@ -1,0 +1,25 @@
+"""admin-service's client for whatsapp-service's
+`/api/v1/internal/users/{user_id}/purge` (Super Admin Control Plane
+project, WhatsApp Core Feature Phase 1C). Mirrors `InstagramServiceClient`'s
+purge-only shape exactly — whatsapp-service has no other admin-facing
+internal surface yet.
+"""
+
+from typing import Any
+
+from app.clients.service_client import ServiceClient
+from app.core.config import Settings
+
+
+class WhatsAppServiceClient:
+    def __init__(self, settings: Settings) -> None:
+        self._client = ServiceClient(base_url=settings.whatsapp_service_url, settings=settings)
+
+    # ------------------------------------------------------------------
+    # User hard-delete saga (Super Admin Control Plane project) — see
+    # `app/services/user_deletion_service.py`.
+    # ------------------------------------------------------------------
+    async def purge_user(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "DELETE", f"/api/v1/internal/users/{user_id}/purge", admin_user_id=admin_user_id, action_id=action_id
+        )

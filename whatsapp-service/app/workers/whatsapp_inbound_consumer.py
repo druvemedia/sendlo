@@ -1,8 +1,14 @@
-"""Consumes `WhatsAppMessageReceivedEvent` from RabbitMQ and persists it as
-a `Conversation`/`ConversationMessage` pair — the other half of the
-webhook-service -> outbox -> RabbitMQ pipeline (that side resolves the
-account and publishes; this side is where the message actually lands in
-Sendlo's own database).
+"""Consumes `WhatsAppMessageReceivedEvent` and `WhatsAppMessageStatusEvent`
+from RabbitMQ — the other half of the webhook-service -> outbox -> RabbitMQ
+pipeline (that side resolves the account and publishes; this side is where
+the message actually lands in Sendlo's own database, and where a later
+delivery/read/failure status gets applied to it).
+
+Both event types are consumed on one queue (same "one consumer, dispatch by
+isinstance" shape as instagram-service's `workflow_interaction_consumer.py`,
+which binds `InstagramMessageReceivedEvent`/`InstagramPostbackReceivedEvent`
+the same way) rather than two separate worker processes — both mutate the
+same `conversation_messages` table, so splitting them would be artificial.
 
 Runs as its own process (see `__main__` below / the
 `whatsapp-inbound-consumer` service in docker-compose), separate from the
@@ -21,7 +27,7 @@ from app.repositories.conversation_message_repository import ConversationMessage
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
 from app.services.conversation_service import ConversationService
-from sendlo_shared.event_bus import BaseEvent, WhatsAppMessageReceivedEvent
+from sendlo_shared.event_bus import BaseEvent, WhatsAppMessageReceivedEvent, WhatsAppMessageStatusEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.rabbitmq import (
@@ -35,16 +41,37 @@ logger = get_logger("whatsapp-service.whatsapp_inbound_consumer")
 DEAD_LETTER_ROUTING_KEY = "whatsapp_message.received.dead"
 
 
+def _make_service(session) -> ConversationService:
+    return ConversationService(
+        accounts_repo=WhatsAppAccountRepository(session),
+        conversations_repo=ConversationRepository(session),
+        messages_repo=ConversationMessageRepository(session),
+    )
+
+
 async def handle_whatsapp_message_received(event: BaseEvent) -> None:
     assert isinstance(event, WhatsAppMessageReceivedEvent)
 
     async with database.session_scope() as session:
-        service = ConversationService(
-            accounts_repo=WhatsAppAccountRepository(session),
-            conversations_repo=ConversationRepository(session),
-            messages_repo=ConversationMessageRepository(session),
-        )
-        await service.record_inbound_message(event)
+        await _make_service(session).record_inbound_message(event)
+
+
+async def handle_whatsapp_message_status_updated(event: BaseEvent) -> None:
+    assert isinstance(event, WhatsAppMessageStatusEvent)
+
+    async with database.session_scope() as session:
+        await _make_service(session).apply_status_update(event)
+
+
+async def _dispatch(event: BaseEvent) -> None:
+    """Bound to both routing keys on one queue — `EventConsumer` has
+    already resolved `event` to its concrete class via `EVENT_REGISTRY`
+    before calling this, so dispatch is a plain isinstance check.
+    """
+    if isinstance(event, WhatsAppMessageReceivedEvent):
+        await handle_whatsapp_message_received(event)
+    elif isinstance(event, WhatsAppMessageStatusEvent):
+        await handle_whatsapp_message_status_updated(event)
 
 
 async def _log_whatsapp_inbound_dlq_depth(settings) -> None:
@@ -75,8 +102,8 @@ async def run_forever() -> None:
     try:
         await event_consumer.consume(
             queue_name=settings.whatsapp_inbound_queue,
-            routing_keys=["whatsapp_message.received"],
-            handler=handle_whatsapp_message_received,
+            routing_keys=["whatsapp_message.received", "whatsapp_message.status_updated"],
+            handler=_dispatch,
             queue_arguments=dead_letter_queue_arguments(dead_letter_routing_key=DEAD_LETTER_ROUTING_KEY),
         )
         # `consume()` registers the callback and returns immediately (aio-pika

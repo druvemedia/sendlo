@@ -1,8 +1,9 @@
 """Real cross-service integration test for `POST /admin/users/{id}/hard-
-delete` (Gate 9 adds notification-service as a step) — hits the actual
-running admin-service -> {automation,instagram,notification,payment,auth}-
-service containers over the Docker network, same real-integration-test
-pattern as `test_notification_campaigns_api.py`.
+delete` (Gate 9 adds notification-service as a step; WhatsApp Core Feature
+Phase 1C adds whatsapp-service) — hits the actual running admin-service ->
+{automation,instagram,notification,payment,whatsapp,auth}-service
+containers over the Docker network, same real-integration-test pattern as
+`test_notification_campaigns_api.py`.
 
 Uses a synthetic (never-registered) `user_id` rather than a real auth-
 service signup: every purge endpoint in this saga is independently
@@ -57,10 +58,11 @@ async def test_hard_delete_requires_a_reason(client):
 
 
 @pytest.mark.asyncio
-async def test_hard_delete_runs_all_five_steps_including_notification_service_and_completes(client):
+async def test_hard_delete_runs_all_six_steps_including_whatsapp_service_and_completes(client):
     """The real saga, real network calls, against a synthetic user with
     nothing anywhere to delete — every step must still genuinely execute
-    and report COMPLETED, notification-service included."""
+    and report COMPLETED, notification-service and (WhatsApp Core Feature
+    Phase 1C) whatsapp-service included."""
     _, token = await create_real_admin(roles=["SUPER_ADMIN"])
     target_user_id = uuid.uuid4()
 
@@ -74,7 +76,8 @@ async def test_hard_delete_runs_all_five_steps_including_notification_service_an
     assert data["status"] == "COMPLETED"
     steps_by_service = {s["service"]: s for s in data["steps"]}
     assert set(steps_by_service.keys()) == {
-        "automation-service", "instagram-service", "notification-service", "payment-service", "auth-service",
+        "automation-service", "instagram-service", "notification-service", "payment-service",
+        "whatsapp-service", "auth-service",
     }
     assert all(s["status"] == "COMPLETED" for s in steps_by_service.values())
     # notification-service's real purge response shape — proves the real

@@ -55,6 +55,9 @@ class Settings(BaseServiceSettings):
     instagram_service_url: str = Field(default="http://instagram-service:8000", alias="INSTAGRAM_SERVICE_URL")
     # Notification Platform project, Gate 2.
     notification_service_url: str = Field(default="http://notification-service:8000", alias="NOTIFICATION_SERVICE_URL")
+    # WhatsApp Core Feature, Phase 1C — user hard-delete saga integration
+    # (deferred from Phase 1A, addressed here per that phase's own note).
+    whatsapp_service_url: str = Field(default="http://whatsapp-service:8000", alias="WHATSAPP_SERVICE_URL")
     service_call_timeout_seconds: float = Field(default=10.0, alias="SERVICE_CALL_TIMEOUT_SECONDS")
 
     # --- Super Admin bootstrap (see app/services/bootstrap_service.py) ---

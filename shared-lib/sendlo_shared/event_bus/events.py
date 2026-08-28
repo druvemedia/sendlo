@@ -166,10 +166,8 @@ class InstagramPostbackReceivedEvent(BaseEvent):
 
 class WhatsAppMessageReceivedEvent(BaseEvent):
     """Published by webhook-service's outbox worker when Meta delivers an
-    inbound WhatsApp message. Phase 1B, inbound-only — no
-    `WhatsAppMessageStatusEvent` counterpart yet; delivery/read status
-    (Meta's `statuses[]` webhook shape) is explicitly deferred to a later
-    phase, including the webhook-service parsing/columns for it.
+    inbound WhatsApp message. See `WhatsAppMessageStatusEvent` below for the
+    delivery/read-status counterpart (Phase 1C).
 
     `whatsapp_account_id` is the resolved Sendlo account (the one Meta
     delivered the message *to*, via `value.metadata.phone_number_id`) —
@@ -191,6 +189,33 @@ class WhatsAppMessageReceivedEvent(BaseEvent):
     message_type: str
     text_body: str | None = None
     message_timestamp: datetime
+
+
+class WhatsAppMessageStatusEvent(BaseEvent):
+    """Published by webhook-service's outbox worker when Meta delivers a
+    delivery/read/failure status for a message *we* sent (Phase 1C).
+    Structurally a sibling of `WhatsAppMessageReceivedEvent` — same
+    resolution posture (`whatsapp_account_id` pre-resolved by the outbox
+    worker, never trusted from raw webhook data) — but a distinct event
+    name/queue routing key since it updates an existing message rather
+    than creating one.
+
+    `wa_message_id` is the correlation key back to the `ConversationMessage`
+    row this status applies to (must already exist — a status for a
+    message we never sent, or haven't persisted yet, is logged and dropped,
+    not an error). `status` is one of Meta's own values (`sent`,
+    `delivered`, `read`, `failed`); the consumer applies its own
+    monotonic-progression rule (never let an older status overwrite a
+    newer one) — that rule lives at the persistence layer, not here.
+    """
+
+    event_name: Literal["whatsapp_message.status_updated"] = "whatsapp_message.status_updated"
+
+    whatsapp_account_id: str
+    wa_message_id: str
+    status: str
+    status_timestamp: datetime
+    failed_reason: str | None = None
 
 
 class DMSentEvent(BaseEvent):
@@ -845,6 +870,7 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     InstagramMessageReceivedEvent.model_fields["event_name"].default: InstagramMessageReceivedEvent,
     InstagramPostbackReceivedEvent.model_fields["event_name"].default: InstagramPostbackReceivedEvent,
     WhatsAppMessageReceivedEvent.model_fields["event_name"].default: WhatsAppMessageReceivedEvent,
+    WhatsAppMessageStatusEvent.model_fields["event_name"].default: WhatsAppMessageStatusEvent,
     DMSentEvent.model_fields["event_name"].default: DMSentEvent,
     PublicReplySentEvent.model_fields["event_name"].default: PublicReplySentEvent,
     LinkClickedEvent.model_fields["event_name"].default: LinkClickedEvent,

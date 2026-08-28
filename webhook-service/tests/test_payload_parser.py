@@ -8,6 +8,7 @@ from app.services.payload_parser import (
     parse_message_events,
     parse_postback_events,
     parse_whatsapp_message_events,
+    parse_whatsapp_status_events,
 )
 
 SINGLE_COMMENT_PAYLOAD = {
@@ -412,3 +413,125 @@ def test_whatsapp_parser_ignores_instagram_message_shaped_payload():
 
 def test_empty_payload_returns_empty_whatsapp_message_list():
     assert parse_whatsapp_message_events({}) == []
+
+
+# ----------------------------------------------------------------------
+# WhatsApp delivery/read/failure status events (Phase 1C)
+# ----------------------------------------------------------------------
+
+WHATSAPP_DELIVERED_STATUS_PAYLOAD = {
+    "object": "whatsapp_business_account",
+    "entry": [
+        {
+            "id": "waba-123",
+            "changes": [
+                {
+                    "field": "messages",
+                    "value": {
+                        "messaging_product": "whatsapp",
+                        "metadata": {"phone_number_id": "phone-abc"},
+                        "statuses": [
+                            {
+                                "id": "wamid.outbound-1",
+                                "status": "delivered",
+                                "timestamp": "1700000010",
+                                "recipient_id": "15559998888",
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+    ],
+}
+
+WHATSAPP_FAILED_STATUS_PAYLOAD = {
+    "object": "whatsapp_business_account",
+    "entry": [
+        {
+            "id": "waba-123",
+            "changes": [
+                {
+                    "field": "messages",
+                    "value": {
+                        "metadata": {"phone_number_id": "phone-abc"},
+                        "statuses": [
+                            {
+                                "id": "wamid.outbound-2",
+                                "status": "failed",
+                                "timestamp": "1700000020",
+                                "recipient_id": "15559998888",
+                                "errors": [{"code": 131047, "title": "Re-engagement message"}],
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+    ],
+}
+
+
+def test_parses_single_delivered_status():
+    parsed = parse_whatsapp_status_events(WHATSAPP_DELIVERED_STATUS_PAYLOAD)
+
+    assert len(parsed) == 1
+    status = parsed[0]
+    assert status.meta_field == "whatsapp_statuses"
+    assert status.phone_number_id == "phone-abc"
+    assert status.wa_message_id == "wamid.outbound-1"
+    assert status.status == "delivered"
+    assert status.status_timestamp is not None
+    assert status.failed_reason is None
+
+
+def test_parses_failed_status_with_error_reason():
+    parsed = parse_whatsapp_status_events(WHATSAPP_FAILED_STATUS_PAYLOAD)
+
+    assert len(parsed) == 1
+    status = parsed[0]
+    assert status.status == "failed"
+    assert status.failed_reason == "Re-engagement message"
+
+
+def test_status_parser_ignores_message_only_change():
+    """The mirror image of `test_status_only_change_is_not_parsed_as_a_message`
+    — a `changes[]` item carrying only `messages`, no `statuses`, must not
+    be misparsed into a status."""
+    assert parse_whatsapp_status_events(WHATSAPP_TEXT_MESSAGE_PAYLOAD) == []
+
+
+def test_status_parser_ignores_instagram_shaped_payloads():
+    assert parse_whatsapp_status_events(SINGLE_COMMENT_PAYLOAD) == []
+    assert parse_whatsapp_status_events(SINGLE_MESSAGE_PAYLOAD) == []
+
+
+def test_empty_payload_returns_empty_whatsapp_status_list():
+    assert parse_whatsapp_status_events({}) == []
+
+
+def test_multiple_statuses_in_one_batch():
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "waba-123",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "metadata": {"phone_number_id": "phone-abc"},
+                            "statuses": [
+                                {"id": "wamid.a", "status": "sent", "timestamp": "1700000001"},
+                                {"id": "wamid.a", "status": "delivered", "timestamp": "1700000002"},
+                            ],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+    parsed = parse_whatsapp_status_events(payload)
+
+    assert [(s.wa_message_id, s.status) for s in parsed] == [("wamid.a", "sent"), ("wamid.a", "delivered")]

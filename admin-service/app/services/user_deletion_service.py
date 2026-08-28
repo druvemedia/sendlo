@@ -20,10 +20,13 @@ notification-service to this same tier: preferences/device-tokens/in-app
 notifications/deliveries are all creator-owned, non-financial data, exactly
 like Instagram accounts or automations) first, payment-service (which
 decides per-subscription whether to retain or delete based on payment
-history) next, and auth-service (the identity record itself) LAST — a
-failure in any earlier step still leaves the user's identity resolvable and
-the operation retryable; the auth-service step is the actual point of no
-return.
+history) next, whatsapp-service (WhatsApp Core Feature Phase 1C — same
+creator-owned, non-financial tier as instagram-service; added after this
+saga's original build, deferred from that project's Phase 1A per its own
+explicit note) next, and auth-service (the identity record itself) LAST —
+a failure in any earlier step still leaves the user's identity resolvable
+and the operation retryable; the auth-service step is the actual point of
+no return.
 
 `action_id` is generated once per operation and threaded through every
 downstream call (`X-Admin-Action-ID`) AND every step retry, so the full
@@ -39,6 +42,7 @@ from app.clients.automation_service_client import AutomationServiceClient
 from app.clients.instagram_service_client import InstagramServiceClient
 from app.clients.notification_service_client import NotificationServiceClient
 from app.clients.payment_service_client import PaymentServiceClient
+from app.clients.whatsapp_service_client import WhatsAppServiceClient
 from app.models.deletion_operation import (
     OPERATION_COMPLETED,
     OPERATION_IN_PROGRESS,
@@ -58,8 +62,17 @@ from sendlo_shared.utils import utcnow
 logger = get_logger("admin-service.user_deletion_service")
 
 _OPERATION_TYPE = "USER_HARD_DELETE"
-# Order matters — see module docstring.
-_SERVICE_ORDER = ["automation-service", "instagram-service", "notification-service", "payment-service", "auth-service"]
+# Order matters — see module docstring. whatsapp-service inserted
+# immediately before auth-service; every pre-existing entry keeps its
+# exact relative order.
+_SERVICE_ORDER = [
+    "automation-service",
+    "instagram-service",
+    "notification-service",
+    "payment-service",
+    "whatsapp-service",
+    "auth-service",
+]
 
 
 class UserDeletionService:
@@ -73,6 +86,7 @@ class UserDeletionService:
         automation_client: AutomationServiceClient,
         instagram_client: InstagramServiceClient,
         notification_client: NotificationServiceClient,
+        whatsapp_client: WhatsAppServiceClient,
     ) -> None:
         self._operations = operation_repo
         self._audit_log = audit_log_repo
@@ -82,6 +96,7 @@ class UserDeletionService:
             "automation-service": automation_client.purge_user,
             "instagram-service": instagram_client.purge_user,
             "notification-service": notification_client.purge_user,
+            "whatsapp-service": whatsapp_client.purge_user,
         }
 
     async def start(self, *, user_id: uuid.UUID, admin_id: uuid.UUID, reason: str) -> DeletionOperation:

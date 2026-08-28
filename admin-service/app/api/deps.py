@@ -29,6 +29,7 @@ from app.clients.automation_service_client import AutomationServiceClient
 from app.clients.instagram_service_client import InstagramServiceClient
 from app.clients.notification_service_client import NotificationServiceClient
 from app.clients.usage_service_client import UsageServiceClient
+from app.clients.whatsapp_service_client import WhatsAppServiceClient
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.db.session import get_db
@@ -185,6 +186,10 @@ def get_instagram_service_client() -> InstagramServiceClient:
     return InstagramServiceClient(settings)
 
 
+def get_whatsapp_service_client() -> WhatsAppServiceClient:
+    return WhatsAppServiceClient(settings)
+
+
 def get_notification_service_client() -> NotificationServiceClient:
     return NotificationServiceClient(settings)
 
@@ -233,6 +238,7 @@ def get_user_deletion_service(
     automation_client: AutomationServiceClient = Depends(get_automation_service_client),
     instagram_client: InstagramServiceClient = Depends(get_instagram_service_client),
     notification_client: NotificationServiceClient = Depends(get_notification_service_client),
+    whatsapp_client: WhatsAppServiceClient = Depends(get_whatsapp_service_client),
 ) -> UserDeletionService:
     return UserDeletionService(
         operation_repo=DeletionOperationRepository(db),
@@ -242,6 +248,7 @@ def get_user_deletion_service(
         automation_client=automation_client,
         instagram_client=instagram_client,
         notification_client=notification_client,
+        whatsapp_client=whatsapp_client,
     )
 
 

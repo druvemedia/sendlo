@@ -6,11 +6,11 @@ architecture, any other Sendlo service) talks to the Cloud API directly.
 
 The Cloud API is Meta's Graph API under the WhatsApp product — same host
 family and error shape as instagram-service's `graph_client.py`, just a
-different set of edges. Phase 1A only needs one call: fetching a phone
-number's own details, used to validate a manually-entered System User
-access token at connect time (mirrors instagram-service resolving `/me`
-right after token exchange, and gmb-service resolving `userinfo`). Sending
-messages is added in the milestone stage that actually implements replying.
+different set of edges. `get_phone_number_details` (Phase 1A) validates a
+manually-entered System User access token at connect time (mirrors
+instagram-service resolving `/me` right after token exchange, and
+gmb-service resolving `userinfo`). `send_text_message` (Phase 1C) sends a
+free-form reply within an open conversation.
 
 Untested against real Meta servers in this environment: no live WhatsApp
 Business Account/System User token available here. Endpoint shape follows
@@ -109,6 +109,52 @@ class WhatsAppClient:
             response = await self._http.get(
                 url,
                 params={"fields": "verified_name,display_phone_number,quality_rating"},
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            self._log_error(url=url, response=exc.response)
+            if exc.response.status_code in (401, 403):
+                raise WhatsAppCredentialsInvalidError(
+                    f"WhatsApp credentials rejected (status={exc.response.status_code}): "
+                    f"{_safe_whatsapp_error_detail(exc.response)}"
+                ) from exc
+            raise ExternalServiceException(
+                f"WhatsApp Cloud API request to {url} failed (status={exc.response.status_code}): "
+                f"{_safe_whatsapp_error_detail(exc.response)}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            logger.error("whatsapp_api.transport_error", extra={"url": url, "error": str(exc)})
+            raise ExternalServiceException(f"WhatsApp Cloud API request to {url} failed: {exc}") from exc
+
+        return response.json()
+
+    async def send_text_message(
+        self, *, access_token: str, phone_number_id: str, to: str, body: str
+    ) -> dict:
+        """`POST /{phone_number_id}/messages` — the free-form (session)
+        text-message send, valid only within Meta's 24-hour customer-service
+        window; Phase 1C does not pre-check that window itself (no template
+        support exists yet to fall back to), so an out-of-window send simply
+        surfaces as a sanitized Meta rejection, same as any other error here.
+
+        Returns Meta's raw response (`{"messages": [{"id": "wamid...."}]}`)
+        — a *successful* HTTP response only means Meta accepted the message
+        for delivery, not that it was delivered; callers must not treat this
+        as more than "sent" (see `ConversationMessageRepository`'s status
+        model — delivery/read confirmation only ever arrives later, via the
+        webhook status pipeline).
+        """
+        url = f"/{phone_number_id}/messages"
+        try:
+            response = await self._http.post(
+                url,
+                json={
+                    "messaging_product": "whatsapp",
+                    "to": to,
+                    "type": "text",
+                    "text": {"body": body},
+                },
                 headers={"Authorization": f"Bearer {access_token}"},
             )
             response.raise_for_status()

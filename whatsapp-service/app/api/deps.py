@@ -9,9 +9,13 @@ from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.core.whatsapp_client import whatsapp_client
 from app.db.session import get_db
+from app.repositories.conversation_message_repository import ConversationMessageRepository
+from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
 from app.services.account_service import WhatsAppAccountService
-from sendlo_shared.security import build_current_user_id_dependency
+from app.services.admin_purge_service import AdminPurgeService
+from app.services.conversation_service import ConversationService
+from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
 
 settings = get_settings()
 
@@ -19,6 +23,16 @@ settings = get_settings()
 def get_account_service(db: AsyncSession = Depends(get_db)) -> WhatsAppAccountService:
     return WhatsAppAccountService(
         accounts_repo=WhatsAppAccountRepository(db),
+        whatsapp_client=whatsapp_client,
+        redis_client=redis_client,
+    )
+
+
+def get_conversation_service(db: AsyncSession = Depends(get_db)) -> ConversationService:
+    return ConversationService(
+        accounts_repo=WhatsAppAccountRepository(db),
+        conversations_repo=ConversationRepository(db),
+        messages_repo=ConversationMessageRepository(db),
         whatsapp_client=whatsapp_client,
         redis_client=redis_client,
     )
@@ -34,3 +48,17 @@ _get_current_user_id_str = build_current_user_id_dependency(
 
 async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) -> uuid.UUID:
     return uuid.UUID(user_id)
+
+
+get_admin_service_caller = build_admin_service_auth_dependency(
+    expected_credential=settings.admin_service_credential
+)
+
+
+def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeService:
+    return AdminPurgeService(
+        account_repo=WhatsAppAccountRepository(db),
+        conversation_repo=ConversationRepository(db),
+        message_repo=ConversationMessageRepository(db),
+        redis_client=redis_client,
+    )

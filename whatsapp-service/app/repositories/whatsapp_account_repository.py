@@ -4,7 +4,7 @@ logic — those are service-layer concerns (see `app/services/account_service.py
 
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -83,3 +83,18 @@ class WhatsAppAccountRepository:
     async def disconnect(self, account: WhatsAppAccount) -> None:
         account.connected = False
         await self._session.flush()
+
+    async def delete_for_user(self, user_id: uuid.UUID) -> int:
+        """Deletion saga step (Phase 1C) — must run LAST among whatsapp-
+        service's own three purge steps (FK: `conversations.whatsapp_account_id`
+        has no `ondelete=CASCADE`). No token-revocation call is possible
+        first (unlike instagram-service's best-effort webhook-unsubscribe):
+        a manually-entered System User access token has no Cloud API
+        revoke endpoint — see `WhatsAppAccountService.disconnect`'s
+        docstring. Idempotent — a repeat call for a user with nothing left
+        is a safe no-op.
+        """
+        stmt = delete(WhatsAppAccount).where(WhatsAppAccount.user_id == user_id)
+        result = await self._session.execute(stmt)
+        await self._session.flush()
+        return result.rowcount or 0

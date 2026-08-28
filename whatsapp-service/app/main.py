@@ -1,11 +1,11 @@
 """whatsapp-service entrypoint.
 
-Phase 1A: manual WhatsApp Business account connection (System User access
-token + WABA id + phone_number_id, pasted in directly — no Embedded Signup
-yet) and credential validation against the WhatsApp Cloud API. No RabbitMQ
-connection is opened here — this phase publishes no events and consumes
-none; webhook ingestion stays centralized in webhook-service, and the
-inbox/message API is a later phase.
+Manual WhatsApp Business account connection (Phase 1A), authenticated
+inbox/manual-reply API (Phase 1C), and the admin-scoped user-purge route
+(Phase 1C). No RabbitMQ connection is opened here — the API process
+publishes/consumes nothing itself; see `app/workers/whatsapp_inbound_consumer.py`
+for the separate consumer process. Webhook ingestion stays centralized in
+webhook-service, never here.
 """
 
 from contextlib import asynccontextmanager

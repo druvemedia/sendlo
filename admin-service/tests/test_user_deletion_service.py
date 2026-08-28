@@ -42,7 +42,7 @@ class _FakeClient:
 
 
 def _service(
-    db_session, *, auth=None, payment=None, automation=None, instagram=None, notification=None
+    db_session, *, auth=None, payment=None, automation=None, instagram=None, notification=None, whatsapp=None
 ) -> UserDeletionService:
     return UserDeletionService(
         operation_repo=DeletionOperationRepository(db_session),
@@ -52,12 +52,17 @@ def _service(
         automation_client=automation or _FakeClient(),
         instagram_client=instagram or _FakeClient(),
         notification_client=notification or _FakeClient(),
+        whatsapp_client=whatsapp or _FakeClient(),
     )
 
 
-async def test_service_order_includes_notification_service_between_instagram_and_payment():
+async def test_service_order_includes_whatsapp_service_between_payment_and_auth():
+    """WhatsApp Core Feature Phase 1C — whatsapp-service inserted
+    immediately before auth-service; every pre-existing entry (Gate 9's
+    notification-service included) keeps its exact relative order."""
     assert _SERVICE_ORDER == [
-        "automation-service", "instagram-service", "notification-service", "payment-service", "auth-service",
+        "automation-service", "instagram-service", "notification-service", "payment-service",
+        "whatsapp-service", "auth-service",
     ]
 
 

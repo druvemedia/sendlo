@@ -14,11 +14,17 @@ import pytest_asyncio
 
 from app.core.config import get_settings
 from app.db.session import database
+from app.models.enums import MessageDirection, MessageStatus
 from app.repositories.conversation_message_repository import ConversationMessageRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
 from app.workers import whatsapp_inbound_consumer
-from sendlo_shared.event_bus import EventConsumer, EventPublisher, WhatsAppMessageReceivedEvent
+from sendlo_shared.event_bus import (
+    EventConsumer,
+    EventPublisher,
+    WhatsAppMessageReceivedEvent,
+    WhatsAppMessageStatusEvent,
+)
 from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.redis import RedisClient
 from tests.redis_test_utils import isolated_redis_url
@@ -153,3 +159,73 @@ async def test_unsupported_message_type_is_persisted_not_dropped_or_crashed():
     assert stored is not None
     assert stored.message_type == "image"
     assert stored.text_body is None
+
+
+# ----------------------------------------------------------------------
+# Status events (Phase 1C) — same consumer, second routing key
+# ----------------------------------------------------------------------
+
+
+async def _make_outbound_message(account_id, wa_message_id: str):
+    async with database.session_scope() as session:
+        account = await WhatsAppAccountRepository(session).get_by_id(account_id)
+        conversation = await ConversationRepository(session).get_or_create(
+            user_id=account.user_id, whatsapp_account_id=account_id, contact_wa_id="15559998888", contact_name=None
+        )
+        await ConversationMessageRepository(session).create_if_not_duplicate(
+            conversation_id=conversation.id,
+            direction=MessageDirection.OUTBOUND,
+            wa_message_id=wa_message_id,
+            message_type="text",
+            text_body="reply",
+            payload={},
+            occurred_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            status=MessageStatus.SENT,
+            sent_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
+
+
+def _status_event(*, whatsapp_account_id: str, wa_message_id: str, status: str) -> WhatsAppMessageStatusEvent:
+    return WhatsAppMessageStatusEvent(
+        whatsapp_account_id=whatsapp_account_id,
+        wa_message_id=wa_message_id,
+        status=status,
+        status_timestamp=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+    )
+
+
+@pytest.mark.asyncio
+async def test_status_event_is_consumed_and_applied_via_dispatch():
+    """Uses `_dispatch` (not the handler directly) — proves the isinstance-
+    based routing actually distinguishes the two event types on the one
+    real queue `run_forever` binds both routing keys to."""
+    account_id = await _make_account()
+    wa_message_id = f"wamid-{uuid.uuid4().hex[:8]}"
+    await _make_outbound_message(account_id, wa_message_id)
+
+    queue_name = f"test-whatsapp-inbound-status-{uuid.uuid4().hex[:8]}"
+    await whatsapp_inbound_consumer.event_consumer.consume(
+        queue_name=queue_name,
+        routing_keys=["whatsapp_message.received", "whatsapp_message.status_updated"],
+        handler=whatsapp_inbound_consumer._dispatch,
+    )
+
+    publisher = EventPublisher(whatsapp_inbound_consumer.rabbitmq_client)
+    await publisher.publish(
+        _status_event(whatsapp_account_id=str(account_id), wa_message_id=wa_message_id, status="delivered")
+    )
+    await asyncio.sleep(0.5)
+
+    async with database.session_scope() as session:
+        stored = await ConversationMessageRepository(session).get_by_wa_message_id(wa_message_id)
+    assert stored.status == MessageStatus.DELIVERED
+
+
+@pytest.mark.asyncio
+async def test_status_update_for_unknown_message_does_not_raise():
+    account_id = await _make_account()
+    event = _status_event(whatsapp_account_id=str(account_id), wa_message_id="wamid.never-persisted", status="sent")
+
+    # Must complete without raising — a status for a message we don't have
+    # yet (or ever) is a safe, expected no-op.
+    await whatsapp_inbound_consumer.handle_whatsapp_message_status_updated(event)

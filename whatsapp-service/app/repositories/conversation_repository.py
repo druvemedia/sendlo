@@ -6,7 +6,7 @@ concerns.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -90,3 +90,36 @@ class ConversationRepository:
         if conversation.last_message_at is None or occurred_at > conversation.last_message_at:
             conversation.last_message_at = occurred_at
             await self._session.flush()
+
+    async def list_for_user(
+        self, user_id: uuid.UUID, *, offset: int = 0, limit: int = 20
+    ) -> list[Conversation]:
+        """Inbox listing (Phase 1C) — most recently active conversations
+        first. `last_message_at IS NULL` (structurally shouldn't happen —
+        a conversation is only ever created alongside its first message —
+        but sorts last defensively rather than first if it ever did)."""
+        stmt = (
+            select(Conversation)
+            .where(Conversation.user_id == user_id)
+            .order_by(Conversation.last_message_at.desc().nulls_last())
+            .offset(offset)
+            .limit(limit)
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def count_for_user(self, user_id: uuid.UUID) -> int:
+        stmt = select(func.count()).select_from(Conversation).where(Conversation.user_id == user_id)
+        return await self._session.scalar(stmt) or 0
+
+    async def delete_for_user(self, user_id: uuid.UUID) -> int:
+        """Deletion saga step (Phase 1C). Must run AFTER
+        `ConversationMessageRepository.delete_for_user` (FK) and BEFORE
+        `WhatsAppAccountRepository.delete_for_user` (FK on
+        `whatsapp_account_id`) — see `AdminPurgeService.purge_user`'s
+        explicit ordering. Idempotent — a repeat call for a user with
+        nothing left is a safe no-op.
+        """
+        stmt = delete(Conversation).where(Conversation.user_id == user_id)
+        result = await self._session.execute(stmt)
+        await self._session.flush()
+        return result.rowcount or 0

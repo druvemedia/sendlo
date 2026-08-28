@@ -7,6 +7,8 @@ exception's message (same sanitization proof pattern used for
 gmb-service's `google_client.py`/instagram-service's `graph_client.py`).
 """
 
+import json
+
 import httpx
 import pytest
 import respx
@@ -154,3 +156,111 @@ async def test_404_message_is_sanitized_not_the_raw_body():
     assert "100" in message
     assert "x" * 5000 not in message
     assert len(message) < 500
+
+
+# ----------------------------------------------------------------------
+# send_text_message (Phase 1C)
+# ----------------------------------------------------------------------
+
+_SEND_URL = f"{_BASE_URL}/{_PHONE_NUMBER_ID}/messages"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_send_text_message_builds_expected_request():
+    route = respx.post(_SEND_URL).mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.sent-1"}]})
+    )
+    client = _make_client()
+
+    result = await client.send_text_message(
+        access_token="fake-token", phone_number_id=_PHONE_NUMBER_ID, to="15559998888", body="hello there"
+    )
+
+    assert result["messages"][0]["id"] == "wamid.sent-1"
+    request = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer fake-token"
+    sent_body = json.loads(request.content)
+    assert sent_body == {
+        "messaging_product": "whatsapp",
+        "to": "15559998888",
+        "type": "text",
+        "text": {"body": "hello there"},
+    }
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_send_text_message_401_raises_credentials_invalid():
+    respx.post(_SEND_URL).mock(
+        return_value=httpx.Response(401, json={"error": {"code": 190, "message": "Invalid OAuth access token"}})
+    )
+    client = _make_client()
+
+    with pytest.raises(WhatsAppCredentialsInvalidError):
+        await client.send_text_message(
+            access_token="bad-token", phone_number_id=_PHONE_NUMBER_ID, to="15559998888", body="hi"
+        )
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_send_text_message_5xx_raises_generic_external_service_exception():
+    respx.post(_SEND_URL).mock(
+        return_value=httpx.Response(500, json={"error": {"code": 0, "message": "Internal error"}})
+    )
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException) as exc_info:
+        await client.send_text_message(
+            access_token="fake-token", phone_number_id=_PHONE_NUMBER_ID, to="15559998888", body="hi"
+        )
+    assert not isinstance(exc_info.value, WhatsAppCredentialsInvalidError)
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_send_text_message_transport_error_raises_external_service_exception():
+    respx.post(_SEND_URL).mock(side_effect=httpx.ConnectTimeout("connect timed out"))
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException):
+        await client.send_text_message(
+            access_token="fake-token", phone_number_id=_PHONE_NUMBER_ID, to="15559998888", body="hi"
+        )
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_send_text_message_error_is_sanitized_not_the_raw_body():
+    huge_raw_body = {
+        "error": {
+            "code": 131047,
+            "message": "Re-engagement message",
+            "extra_noise": "x" * 5000,
+        }
+    }
+    respx.post(_SEND_URL).mock(return_value=httpx.Response(400, json=huge_raw_body))
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException) as exc_info:
+        await client.send_text_message(
+            access_token="fake-token",
+            phone_number_id=_PHONE_NUMBER_ID,
+            to="15559998888",
+            body="a private customer message body",
+        )
+    await client.close()
+
+    message = str(exc_info.value)
+    assert "Re-engagement message" in message
+    assert "131047" in message
+    assert "x" * 5000 not in message
+    assert len(message) < 500
+    # Never leak the phone number or message body into the exception either.
+    assert "15559998888" not in message
+    assert "a private customer message body" not in message

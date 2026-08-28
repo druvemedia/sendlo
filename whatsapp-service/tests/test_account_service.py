@@ -166,3 +166,20 @@ async def test_disconnect_updates_the_account_resolution_cache_to_disconnected(d
     entry = WhatsAppAccountCacheEntry.model_validate(cached)
     assert entry.connected is False
     await redis_client.close()
+
+
+async def test_delete_for_user_removes_the_account_row(db_session):
+    """Deletion saga step (Phase 1C) — see `AdminPurgeService.purge_user`."""
+    service = _make_service(db_session)
+    user_id = uuid.uuid4()
+    await service.connect(user_id=user_id, waba_id="waba-1", phone_number_id="phone-purge-1", access_token="token")
+
+    deleted = await WhatsAppAccountRepository(db_session).delete_for_user(user_id)
+
+    assert deleted == 1
+    assert await service.list_accounts(user_id=user_id) == []
+
+
+async def test_delete_for_user_is_a_safe_no_op_when_nothing_to_delete(db_session):
+    deleted = await WhatsAppAccountRepository(db_session).delete_for_user(uuid.uuid4())
+    assert deleted == 0

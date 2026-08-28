@@ -34,6 +34,7 @@ from sendlo_shared.event_bus import (
     InstagramMessageReceivedEvent,
     InstagramPostbackReceivedEvent,
     WhatsAppMessageReceivedEvent,
+    WhatsAppMessageStatusEvent,
 )
 from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.redis import RedisClient
@@ -430,3 +431,77 @@ async def test_disconnected_whatsapp_account_is_treated_as_unresolved():
         stored = await EventRepository(session).get_by_payload_fingerprint(fingerprint)
     assert stored.processing_status == ProcessingStatus.PENDING
     assert stored.publish_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_resolved_whatsapp_status_event_is_published():
+    phone_number_id = f"phone-{uuid.uuid4().hex[:8]}"
+    whatsapp_account_id = str(uuid.uuid4())
+    await _seed_whatsapp_cache(
+        phone_number_id, user_id=str(uuid.uuid4()), whatsapp_account_id=whatsapp_account_id
+    )
+
+    fingerprint = uuid.uuid4().hex + uuid.uuid4().hex
+    async with database.session_scope() as session:
+        event = await EventRepository(session).create_if_not_duplicate(
+            meta_field="whatsapp_statuses",
+            payload={"raw": "payload"},
+            payload_fingerprint=fingerprint,
+            whatsapp_phone_number_id=phone_number_id,
+            whatsapp_message_id=f"wamid-{uuid.uuid4().hex[:8]}",
+            whatsapp_status="delivered",
+        )
+        assert event is not None
+    wa_message_id = event.whatsapp_message_id
+
+    rabbitmq_client = RabbitMQClient(RABBITMQ_URL)
+    await rabbitmq_client.connect()
+    consumer = EventConsumer(rabbitmq_client)
+    received: list[WhatsAppMessageStatusEvent] = []
+
+    async def handler(received_event):
+        received.append(received_event)
+
+    queue_name = f"test-outbox-whatsapp-status-observer-{uuid.uuid4().hex[:8]}"
+    await consumer.consume(
+        queue_name=queue_name, routing_keys=["whatsapp_message.status_updated"], handler=handler
+    )
+
+    processed_count = await outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    assert processed_count == 1
+    assert len(received) == 1
+    assert received[0].whatsapp_account_id == whatsapp_account_id
+    assert received[0].wa_message_id == wa_message_id
+    assert received[0].status == "delivered"
+
+    async with database.session_scope() as session:
+        stored = await EventRepository(session).get_by_payload_fingerprint(fingerprint)
+    assert stored.processing_status == ProcessingStatus.PUBLISHED
+
+    await rabbitmq_client.close()
+
+
+@pytest.mark.asyncio
+async def test_unresolvable_whatsapp_status_phone_number_id_is_retried_with_backoff():
+    fingerprint = uuid.uuid4().hex + uuid.uuid4().hex
+    async with database.session_scope() as session:
+        event = await EventRepository(session).create_if_not_duplicate(
+            meta_field="whatsapp_statuses",
+            payload={},
+            payload_fingerprint=fingerprint,
+            whatsapp_phone_number_id=f"unregistered-phone-{uuid.uuid4().hex[:8]}",
+            whatsapp_message_id=f"wamid-{uuid.uuid4().hex[:8]}",
+            whatsapp_status="sent",
+        )
+        assert event is not None
+
+    processed_count = await outbox_worker.run_once(settings=get_settings())
+    assert processed_count >= 1
+
+    async with database.session_scope() as session:
+        stored = await EventRepository(session).get_by_payload_fingerprint(fingerprint)
+    assert stored.processing_status == ProcessingStatus.PENDING
+    assert stored.publish_attempts == 1
+    assert stored.last_error is not None

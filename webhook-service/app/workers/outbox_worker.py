@@ -37,6 +37,7 @@ from sendlo_shared.event_bus import (
     InstagramMessageReceivedEvent,
     InstagramPostbackReceivedEvent,
     WhatsAppMessageReceivedEvent,
+    WhatsAppMessageStatusEvent,
 )
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
@@ -50,17 +51,20 @@ COMMENT_RECEIVED_ROUTING_KEY = "comment.received"
 MESSAGE_RECEIVED_ROUTING_KEY = "instagram_message.received"
 POSTBACK_RECEIVED_ROUTING_KEY = "instagram_postback.received"
 WHATSAPP_MESSAGE_RECEIVED_ROUTING_KEY = "whatsapp_message.received"
+WHATSAPP_MESSAGE_STATUS_ROUTING_KEY = "whatsapp_message.status_updated"
 _ROUTING_KEY_BY_FIELD = {
     "comments": COMMENT_RECEIVED_ROUTING_KEY,
     "messages": MESSAGE_RECEIVED_ROUTING_KEY,
     "messaging_postbacks": POSTBACK_RECEIVED_ROUTING_KEY,
     "whatsapp_messages": WHATSAPP_MESSAGE_RECEIVED_ROUTING_KEY,
+    "whatsapp_statuses": WHATSAPP_MESSAGE_STATUS_ROUTING_KEY,
 }
 _EVENT_NAME_BY_FIELD = {
     "comments": CommentReceivedEvent.model_fields["event_name"].default,
     "messages": InstagramMessageReceivedEvent.model_fields["event_name"].default,
     "messaging_postbacks": InstagramPostbackReceivedEvent.model_fields["event_name"].default,
     "whatsapp_messages": WhatsAppMessageReceivedEvent.model_fields["event_name"].default,
+    "whatsapp_statuses": WhatsAppMessageStatusEvent.model_fields["event_name"].default,
 }
 
 logger = get_logger("webhook-service.outbox_worker")
@@ -131,6 +135,7 @@ def _event_log_context(event: Event) -> dict:
         # number) and whatsapp_message_text (message content) — the
         # message id alone is enough to diagnose a stuck event from logs.
         "whatsapp_message_id": event.whatsapp_message_id,
+        "whatsapp_status": event.whatsapp_status,
     }
 
 
@@ -208,9 +213,53 @@ async def _process_whatsapp_message_event(
     logger.info("outbox.published", extra=_event_log_context(event))
 
 
+async def _process_whatsapp_status_event(
+    event: Event, *, event_repo: EventRepository, settings: Settings
+) -> None:
+    """Same resolution shape as `_process_whatsapp_message_event` — a
+    status update still needs to know *which Sendlo account* it belongs to
+    (for `WhatsAppMessageStatusEvent.whatsapp_account_id`), resolved the
+    identical way via `phone_number_id`.
+    """
+    whatsapp_account = await _resolve_whatsapp_account(event.whatsapp_phone_number_id)
+    if whatsapp_account is None:
+        await _handle_failure(
+            event,
+            event_repo=event_repo,
+            settings=settings,
+            error=f"No connected WhatsApp account found for phone_number_id={event.whatsapp_phone_number_id!r}",
+        )
+        return
+
+    try:
+        await event_publisher.publish(
+            WhatsAppMessageStatusEvent(
+                correlation_id=str(event.id),
+                whatsapp_account_id=whatsapp_account.whatsapp_account_id,
+                wa_message_id=event.whatsapp_message_id or "",
+                status=event.whatsapp_status or "",
+                status_timestamp=event.whatsapp_status_timestamp or event.created_at,
+                failed_reason=event.whatsapp_failed_reason,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - genuinely want to catch/record any publish failure
+        logger.exception(
+            "outbox.publish_failed",
+            extra={**_event_log_context(event), "attempt": event.publish_attempts + 1, "exception_type": type(exc).__name__},
+        )
+        await _handle_failure(event, event_repo=event_repo, settings=settings, error=str(exc))
+        return
+
+    await event_repo.mark_published(event)
+    logger.info("outbox.published", extra=_event_log_context(event))
+
+
 async def _process_event(event: Event, *, event_repo: EventRepository, settings: Settings) -> None:
     if event.meta_field == "whatsapp_messages":
         await _process_whatsapp_message_event(event, event_repo=event_repo, settings=settings)
+        return
+    if event.meta_field == "whatsapp_statuses":
+        await _process_whatsapp_status_event(event, event_repo=event_repo, settings=settings)
         return
 
     account = await _resolve_account(event.instagram_user_id)

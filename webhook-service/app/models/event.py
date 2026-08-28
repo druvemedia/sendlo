@@ -79,8 +79,6 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # value for WhatsApp is *also* literally "messages", the same string
     # Instagram DMs already use for `meta_field` — reusing Instagram's
     # columns here would conflate two different id spaces under one name).
-    # No status/delivery columns yet — Meta's `statuses[]` webhook shape
-    # (delivery/read receipts) is a later phase's scope, not this one's.
     whatsapp_phone_number_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     whatsapp_contact_wa_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     whatsapp_contact_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -93,6 +91,22 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # the outbox worker needs this to construct `WhatsAppMessageReceivedEvent`,
     # so it's captured directly instead of re-parsing raw JSON later).
     whatsapp_message_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # WhatsApp status pipeline (`meta_field="whatsapp_statuses"`, Phase 1C)
+    # — delivery/read/failed receipts for a message *we* sent. Reuses
+    # `whatsapp_message_id`/`whatsapp_phone_number_id` above (the message
+    # being reported on, resolved the same way) but gets its own timestamp
+    # column rather than reusing `whatsapp_message_timestamp` — that column
+    # means "when the message was sent"; a status event's timestamp means
+    # "when this delivery/read/failure occurred", a different moment for
+    # the same message, so conflating them would misrepresent one or the
+    # other on read.
+    whatsapp_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    whatsapp_status_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Meta's `statuses[].errors[].title`/`message` on a FAILED status,
+    # parsed once at ingestion (same "capture directly, don't re-derive
+    # from raw JSON later" reasoning as `whatsapp_message_timestamp` above).
+    whatsapp_failed_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
     # SHA-256 of the raw request body. Meta's webhook retries resend the
@@ -168,6 +182,21 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             "whatsapp_message_id",
             unique=True,
             postgresql_where=(meta_field == "whatsapp_messages"),
+        ),
+        # WhatsApp status pipeline (Phase 1C): a status event's natural key
+        # is (wa_message_id, status) — the same message legitimately
+        # produces several status rows over its lifetime (sent, then
+        # delivered, then read), each with a different `whatsapp_status`
+        # value, so this is NOT the same uniqueness shape as the message
+        # pipeline's index above (one row per wamid, period). A retried
+        # delivery of the *same* status for the *same* message is still
+        # caught by this.
+        Index(
+            "ux_events_whatsapp_status",
+            "whatsapp_message_id",
+            "whatsapp_status",
+            unique=True,
+            postgresql_where=(meta_field == "whatsapp_statuses"),
         ),
         # The outbox worker's polling query (Milestone 6): "give me PENDING rows".
         Index("ix_events_processing_status", "processing_status"),

@@ -55,6 +55,17 @@ class ParsedWhatsAppMessage:
 
 
 @dataclass
+class ParsedWhatsAppStatus:
+    meta_field: str
+    phone_number_id: str | None
+    wa_message_id: str | None
+    status: str | None
+    status_timestamp: datetime | None
+    failed_reason: str | None
+    raw_status: dict[str, Any]
+
+
+@dataclass
 class ParsedPostback:
     meta_field: str
     instagram_user_id: str | None
@@ -236,16 +247,10 @@ def parse_whatsapp_message_events(payload: dict) -> list[ParsedWhatsAppMessage]:
                 message_type = message.get("type")
                 message_text = message.get("text", {}).get("body") if message_type == "text" else None
 
-                timestamp = message.get("timestamp")
-                message_timestamp = None
-                if timestamp is not None:
-                    try:
-                        message_timestamp = datetime.fromtimestamp(int(timestamp), tz=timezone.utc)
-                    except (TypeError, ValueError):
-                        # Malformed/non-numeric timestamp — never fail the
-                        # whole webhook over one unparsable field; the raw
-                        # value is still preserved in `payload`/`raw_message`.
-                        message_timestamp = None
+                # Malformed/non-numeric timestamp never fails the whole
+                # webhook over one unparsable field — the raw value is
+                # still preserved in `payload`/`raw_message`.
+                message_timestamp = _parse_epoch_timestamp(message.get("timestamp"))
 
                 parsed.append(
                     ParsedWhatsAppMessage(
@@ -258,6 +263,60 @@ def parse_whatsapp_message_events(payload: dict) -> list[ParsedWhatsAppMessage]:
                         message_text=message_text,
                         message_timestamp=message_timestamp,
                         raw_message=message,
+                    )
+                )
+
+    return parsed
+
+
+def _parse_epoch_timestamp(timestamp: Any) -> datetime | None:
+    if timestamp is None:
+        return None
+    try:
+        return datetime.fromtimestamp(int(timestamp), tz=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_whatsapp_status_events(payload: dict) -> list[ParsedWhatsAppStatus]:
+    """Flatten `payload["entry"][].changes[].value.statuses[]` into one
+    `ParsedWhatsAppStatus` per delivery/read/failure receipt (Phase 1C).
+
+    Same `changes[].field == "messages"` gate as `parse_whatsapp_message_events`
+    (Meta delivers both messages and statuses under that one field name,
+    disambiguated only by which key — `messages` or `statuses` — is present
+    on `value`) — `"statuses" not in value` skips a pure-message `changes[]`
+    item without erroring, the mirror image of that function's own
+    `"messages" not in value` skip.
+    """
+    parsed: list[ParsedWhatsAppStatus] = []
+
+    for entry in payload.get("entry", []):
+        for change in entry.get("changes", []):
+            if change.get("field") != "messages":
+                continue
+            value = change.get("value", {})
+            if "statuses" not in value:
+                continue
+
+            phone_number_id = value.get("metadata", {}).get("phone_number_id")
+
+            for status in value.get("statuses", []):
+                errors = status.get("errors") or []
+                failed_reason = None
+                if errors:
+                    first_error = errors[0]
+                    failed_reason = first_error.get("title") or first_error.get("message")
+
+                parsed.append(
+                    ParsedWhatsAppStatus(
+                        meta_field="whatsapp_statuses",
+                        phone_number_id=phone_number_id,
+                        wa_message_id=status.get("id"),
+                        status=status.get("status"),
+                        status_timestamp=_parse_epoch_timestamp(status.get("timestamp")),
+                        failed_reason=failed_reason,
+                        raw_status=status,
                     )
                 )
 

@@ -1,20 +1,33 @@
-"""Business logic for turning an inbound `WhatsAppMessageReceivedEvent` into
-persisted `Conversation`/`ConversationMessage` rows. The RabbitMQ consumer
-calls this; it has no knowledge of RabbitMQ itself.
+"""Business logic for WhatsApp conversations/messages: turning inbound
+events into persisted rows (Phase 1B), applying delivery/read status
+updates, sending outbound replies, and serving the authenticated inbox API
+(Phase 1C). The RabbitMQ consumer and the API routes both call this; it has
+no knowledge of RabbitMQ or HTTP itself.
 """
 
 import uuid
+from datetime import datetime, timezone
 
 from app.models.conversation import Conversation
 from app.models.conversation_message import ConversationMessage
-from app.models.enums import MessageDirection
+from app.models.enums import MessageDirection, MessageStatus
 from app.repositories.conversation_message_repository import ConversationMessageRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
-from sendlo_shared.event_bus import WhatsAppMessageReceivedEvent
+from app.services.whatsapp_client import WhatsAppClient
+from sendlo_shared.event_bus import WhatsAppMessageReceivedEvent, WhatsAppMessageStatusEvent
+from sendlo_shared.exceptions import ConflictException, NotFoundException
 from sendlo_shared.logging import get_logger
+from sendlo_shared.redis import RedisClient
 
 logger = get_logger("whatsapp-service.conversation")
+
+# How long a completed send's response is cached under its idempotency key
+# — a retry within this window returns the original result instead of
+# sending again; comfortably longer than any plausible client retry
+# window, same order of magnitude as payment-service's checkout cache.
+SEND_RESPONSE_CACHE_TTL_SECONDS = 24 * 60 * 60
+SEND_LOCK_TTL_SECONDS = 30
 
 
 class ConversationService:
@@ -24,10 +37,14 @@ class ConversationService:
         accounts_repo: WhatsAppAccountRepository,
         conversations_repo: ConversationRepository,
         messages_repo: ConversationMessageRepository,
+        whatsapp_client: WhatsAppClient | None = None,
+        redis_client: RedisClient | None = None,
     ) -> None:
         self._accounts = accounts_repo
         self._conversations = conversations_repo
         self._messages = messages_repo
+        self._whatsapp = whatsapp_client
+        self._redis = redis_client
 
     async def record_inbound_message(
         self, event: WhatsAppMessageReceivedEvent
@@ -56,7 +73,12 @@ class ConversationService:
             )
             return None
 
-        conversation = await self._get_or_create_conversation(account_user_id=account.user_id, account_id=account.id, event=event)
+        conversation = await self._conversations.get_or_create(
+            user_id=account.user_id,
+            whatsapp_account_id=account.id,
+            contact_wa_id=event.contact_wa_id,
+            contact_name=event.contact_name,
+        )
 
         message = await self._messages.create_if_not_duplicate(
             conversation_id=conversation.id,
@@ -85,12 +107,157 @@ class ConversationService:
         )
         return message
 
-    async def _get_or_create_conversation(
-        self, *, account_user_id: uuid.UUID, account_id: uuid.UUID, event: WhatsAppMessageReceivedEvent
-    ) -> Conversation:
-        return await self._conversations.get_or_create(
-            user_id=account_user_id,
-            whatsapp_account_id=account_id,
-            contact_wa_id=event.contact_wa_id,
-            contact_name=event.contact_name,
+    async def apply_status_update(
+        self, event: WhatsAppMessageStatusEvent
+    ) -> ConversationMessage | None:
+        """Applies a delivery/read/failure status to the outbound message
+        `event.wa_message_id` refers to. Returns `None` (safe, expected) if
+        no such message exists yet, or if the status was rejected as
+        stale/duplicate by `ConversationMessageRepository.apply_status_update`'s
+        monotonic-progression rule — never an error either way.
+        """
+        try:
+            status = MessageStatus(event.status.upper())
+        except ValueError:
+            # An unrecognized status value (Meta adds one we don't know
+            # about yet) — logged and dropped, not a processing failure.
+            logger.warning(
+                "whatsapp_conversation.unrecognized_status",
+                extra={"wa_message_id": event.wa_message_id, "status": event.status},
+            )
+            return None
+
+        message = await self._messages.apply_status_update(
+            wa_message_id=event.wa_message_id,
+            status=status,
+            status_timestamp=event.status_timestamp,
+            failed_reason=event.failed_reason,
         )
+        if message is None:
+            logger.info(
+                "whatsapp_conversation.status_update_skipped",
+                extra={"wa_message_id": event.wa_message_id, "status": event.status},
+            )
+            return None
+
+        logger.info(
+            "whatsapp_conversation.status_applied",
+            extra={"wa_message_id": event.wa_message_id, "status": event.status},
+        )
+        return message
+
+    async def send_reply(
+        self,
+        *,
+        user_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        text: str,
+        idempotency_key: str,
+    ) -> ConversationMessage:
+        """Sends a free-form text reply into an existing conversation and
+        persists it as an OUTBOUND message. Ownership is checked twice —
+        once via the conversation's own `user_id`, once via the connected
+        account's `user_id` — since a caller could in principle name a
+        conversation id that exists but isn't theirs, or (structurally
+        impossible today, but defended anyway) whose account changed
+        ownership.
+
+        Idempotency: a Redis lock + cached-response pair keyed by
+        `(user_id, idempotency_key)`, same shape as payment-service's
+        checkout idempotency — a retry with the same key returns the
+        original send's result without calling Meta again. `self._redis`/
+        `self._whatsapp` must be provided (see `__init__`) for this method
+        to be usable; the RabbitMQ consumer never calls it and constructs
+        `ConversationService` without them.
+        """
+        assert self._redis is not None and self._whatsapp is not None, (
+            "send_reply requires whatsapp_client/redis_client — not wired for consumer-only use"
+        )
+
+        response_cache_key = f"whatsapp_send:response:{user_id}:{idempotency_key}"
+        cached = await self._redis.get_json(response_cache_key)
+        if cached is not None:
+            cached_message = await self._messages.get_by_wa_message_id(cached["wa_message_id"])
+            if cached_message is not None:
+                return cached_message
+            # Cached response but the row is gone (should not happen —
+            # defensive only). Fall through and actually send rather than
+            # silently returning nothing for a caller waiting on a reply.
+
+        lock_key = f"whatsapp_send:lock:{user_id}:{idempotency_key}"
+        acquired = await self._redis.acquire_idempotency_lock(lock_key, ttl_seconds=SEND_LOCK_TTL_SECONDS)
+        if not acquired:
+            raise ConflictException("A send with this idempotency key is already in progress")
+
+        try:
+            conversation = await self._conversations.get_by_id(conversation_id)
+            if conversation is None or conversation.user_id != user_id:
+                raise NotFoundException("Conversation not found")
+
+            account = await self._accounts.get_by_id(conversation.whatsapp_account_id)
+            if account is None or account.user_id != user_id or not account.connected:
+                raise NotFoundException("Conversation not found")
+
+            response = await self._whatsapp.send_text_message(
+                access_token=account.access_token,
+                phone_number_id=account.phone_number_id,
+                to=conversation.contact_wa_id,
+                body=text,
+            )
+            wa_message_id = response["messages"][0]["id"]
+            now = datetime.now(timezone.utc)
+
+            message = await self._messages.create_if_not_duplicate(
+                conversation_id=conversation.id,
+                direction=MessageDirection.OUTBOUND,
+                wa_message_id=wa_message_id,
+                message_type="text",
+                text_body=text,
+                payload=response,
+                occurred_at=now,
+                # A successful API response only means Meta accepted the
+                # message for delivery — SENT, never DELIVERED. See
+                # `ConversationMessage`'s module docstring.
+                status=MessageStatus.SENT,
+                sent_at=now,
+            )
+            if message is None:
+                # Meta genuinely cannot return the same wa_message_id twice
+                # for two different sends — this is defensive symmetry with
+                # the inbound path, not an expected outcome here.
+                message = await self._messages.get_by_wa_message_id(wa_message_id)
+
+            await self._conversations.touch_last_message_at(conversation, occurred_at=now)
+
+            await self._redis.set_json(
+                response_cache_key, {"wa_message_id": wa_message_id}, ttl_seconds=SEND_RESPONSE_CACHE_TTL_SECONDS
+            )
+            logger.info(
+                "whatsapp_conversation.reply_sent",
+                extra={"conversation_id": str(conversation.id), "wa_message_id": wa_message_id},
+            )
+            return message
+        finally:
+            await self._redis.release_idempotency_lock(lock_key)
+
+    async def list_conversations(
+        self, *, user_id: uuid.UUID, offset: int, limit: int
+    ) -> tuple[list[Conversation], int]:
+        items = await self._conversations.list_for_user(user_id, offset=offset, limit=limit)
+        total = await self._conversations.count_for_user(user_id)
+        return items, total
+
+    async def list_messages(
+        self, *, user_id: uuid.UUID, conversation_id: uuid.UUID, offset: int, limit: int
+    ) -> tuple[list[ConversationMessage], int]:
+        """Ownership-checked before any data is used, same posture as
+        every resource-scoped route audited in the Phase 1 security review
+        — `NotFoundException` (not `ForbiddenException`) so a caller can't
+        distinguish "doesn't exist" from "isn't yours"."""
+        conversation = await self._conversations.get_by_id(conversation_id)
+        if conversation is None or conversation.user_id != user_id:
+            raise NotFoundException("Conversation not found")
+
+        items = await self._messages.list_for_conversation(conversation_id, offset=offset, limit=limit)
+        total = await self._messages.count_for_conversation(conversation_id)
+        return items, total
