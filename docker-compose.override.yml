@@ -70,3 +70,9 @@ services:
   whatsapp-service:
     ports:
       - "8025:8000"
+
+  # 8026: next free after whatsapp-service's 8025 (8023/8024 are the
+  # CI-only usage/notification ports).
+  review-service:
+    ports:
+      - "8026:8000"

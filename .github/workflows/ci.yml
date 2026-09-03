@@ -103,6 +103,7 @@ jobs:
           - gmb-service
           - usage-service
           - notification-service
+          - review-service
     steps:
       - uses: actions/checkout@v4
 

@@ -1,8 +1,58 @@
 # Review Collector — Phase RC-0 Backend Audit & Architecture Proposal
 
-**Status:** RC-0 (audit only — no code changed). Prepared for review before RC-1.
+**Status:** RC-0 audit complete + **RC-1 implemented** (2026-09-03). See "RC-1 as built" below.
 **Date:** 2026-09-03
 **Method:** direct code inspection of the repo as it stands on `main` (commit `6a03f15`), cross-checked against `docs/architecture/00-current-state.md` and the ADRs.
+
+### RC-1 as built (deltas from this plan)
+
+- **New service `review-service`**, schema `review`. Dev host port is **8026**, not 8023 — 8023/8024 are already reserved by `docker-compose.ci.yml` for usage/notification and whatsapp took 8025 (`docker-compose.override.yml`). Port only matters for the dev override file; internally every service is `:8000`.
+- **Tables:** `businesses`, `business_context_versions` (keyed `(business_id, source, version)` + a partial-unique `is_active` pointer per source), `locations`, `campaigns`, `review_sessions`, `review_outbox`. Deferred to RC-2/RC-3: `session_answers`, `private_feedback`, `generated_reviews`, and the full niche/service/questionnaire tables.
+- **Events:** `review.page_viewed`, `review.session_started`, `review.rating_selected` added to `shared-lib` `EVENT_REGISTRY` (additive), published via the `review_outbox` table + a `review-event-publisher` worker.
+- **Surfaces:** console `/api/v1/review/*` (creator JWT) incl. `GET .../campaigns/{id}/qr` (PNG/SVG rendered in-process, no storage); public `/api/v1/r/{public_token}`, `/session`, `/rating` (no JWT, per-IP rate limits); internal `PUT /api/v1/internal/review/businesses/{id}/context` (`ADMIN_SERVICE_CREDENTIAL`, no Nginx location).
+- **Nginx:** `upstream review_service` + `/api/v1/review` (+ health/docs) on the catch-all vhost; a **new `server_name sendlo.one` vhost** serving `/api/v1/r`. The bare `/r/{token}` short link is left for the (not-in-repo) customer frontend.
+- **AI:** `app/services/ai/` ships the `ReviewGenerator` port + plain-dataclass IO + a `factory.py` that raises `NotImplementedError`. `providers/` is empty. Nothing outside that package imports a provider.
+- **CI:** `review-service` added to the `.github/workflows/ci.yml` matrix. **`whatsapp-service` was *not* added** after all — its ~300-test suite could not be confirmed green in a CI-equivalent run here without disrupting the running local stack; recommend adding it in a separate, isolated change.
+- **Tests:** 29 review-service tests + 5 `shared-lib` registry tests, green against real Postgres/Redis (state machine incl. contradictory-re-rating 409, expired-session 410, inactive-campaign 410, ownership isolation, context versioning/provenance, outbox publish + retry + poison-row handling, IP rate limiting, internal-route credential gate).
+
+---
+
+## Part 0 — Decisions locked after RC-0 review (2026-09-03)
+
+| # | Item | Locked decision |
+|---|---|---|
+| 1 | Service | **`review-service`**, schema `review`, port `8023`. |
+| 2 | Structure | **One service**, public module + authenticated module (+ `/internal/*` for admin-service). |
+| 3 | Customer domain | **`sendlo.one` as a dedicated Nginx `server` (vhost)**, routing `/r/{token}` (and the public API) to `review-service`. The existing catch-all vhost is untouched. |
+| 4 | AI | **Provider abstraction inside `review-service`** for now — see the anti-corruption boundary in §3.7. Designed so RC-4's internal client can be replaced by the future shared AI service with **no change outside `app/services/ai/`**. |
+| 5 | Analytics | **`review-service` owns authoritative operational/product analytics** from its own DB; **also** emits `review.*` events (via outbox) to `analytics-service`. The owner dashboard must never depend on RabbitMQ having delivered an event. |
+| 6 | QR storage | **No image files stored.** The canonical object is `public_review_url`; QR (PNG/SVG/branded) is rendered on demand from that URL. |
+| 7 | Workspace / tenancy | **No workspace/tenant implementation now.** `user_id`-scoped, with workspace-ready naming where it costs nothing. |
+| 8 | Business context | **Owner + Super-Admin provenance**, with explicit precedence + versioning + a current/active version pointer. GMB-independent (pattern borrowed from `gmb_business_context`, not the table). |
+
+### RC-1 scope (approved)
+
+Production foundation only:
+
+1. New `review-service` (skeleton from `whatsapp-service`) + infra wiring: `infra/postgres/init-schemas.sql`, `docker-compose.yml`, `infra/nginx/conf.d/sendlo.conf` (incl. the `sendlo.one` vhost), CI matrix. Add `whatsapp-service` to the CI matrix **only** as a consequence of having to edit that file for `review-service` — no other unrelated fixes.
+2. **Campaign** — authenticated CRUD: owner (`user_id`), location, name, opaque public token, `google_review_url`, `is_active`, `settings`, timestamps. Customer URL is `https://sendlo.one/r/{opaque-token}` — **never a DB id**.
+3. **Review session** — campaign ref, anonymous session identifier, rating, state, `started_at` / `completed_at` / `expires_at`, timestamps. No customer auth.
+4. **Public API contract** — `GET /api/v1/r/{token}`, `POST /api/v1/r/{token}/session`, `POST /api/v1/r/{token}/rating` (exact REST shape to match existing conventions). **No JWT.** IP-based rate limiting via the RC-0 pattern.
+5. **Rating-first state machine** — server-enforced: `START → RATING_REQUIRED → (4–5 ⇒ GENERATE_FLOW | 1–3 ⇒ PRIVATE_FEEDBACK_FLOW)`. The backend owns every transition; a client cannot re-POST a different rating to skip state.
+6. **Business context foundation** — owner-provided + admin-provided context, provenance, version, active-version pointer, timestamps. GMB-independent.
+7. **Google URL** — `campaign.google_review_url`, provided by owner/admin. No OAuth, no Google API, no GMB.
+8. **Analytics foundation** — event vocabulary defined now (at least `review.page_viewed`, `review.session_started`, `review.rating_selected`; full list reserved). Authoritative counts from `review-service` DB; outbox → `analytics-service`.
+9. **Correlation chain** designed in from the start: `business_id → campaign_id → location_id → session_id → event`, carried on every `review.*` event, so campaign/location/rating/service/question/session/event drill-down is possible later **without storing PII**.
+
+### Explicitly NOT in RC-1
+
+❌ AI generation / any provider calls  ❌ Google API / GMB integration  ❌ full niche/service/questionnaire engine  ❌ Google publishing automation  ❌ dashboard UI  ❌ workspace/tenant migration  ❌ customer accounts/login  ❌ private-feedback UI beyond the state-machine branch + persistence stub
+
+### Roadmap
+
+`RC-0 ✅ audit → RC-1 core + campaign + public session + rating → RC-2 niche/service/questionnaire engine → RC-3 private feedback + review collection → RC-4 AI review generation → RC-5 copy + Google redirect → RC-6 analytics + business dashboard → RC-7 production hardening`
+
+RC-5 stays a separate phase despite being small — it is the clean, measurable milestone for the Google handoff.
 
 ---
 
@@ -244,12 +294,24 @@ Rating-based routing (`4–5★ → generate`, `1–3★ → private feedback`) 
   - **RC-6 (owner dashboard):** built directly on RC's own `review_sessions` / `session_answers` / `private_feedback` tables + a small daily rollup table inside the `review` schema. Reliable, complete, transactional. This is the deliverable the business owner sees.
   - **In parallel:** `review.*` events flow onto `sendlo.events`, so `analytics-service` (and later `platform-analytics` for the Admin Panel) can consume them with **zero RC changes** when someone wants cross-product or platform-level review metrics. Follow the "add the event now, add the consuming rule later" note in `04-event-architecture.md` §4.
 
-### 3.7 AI review generation (RC-4) — needs its own decision
+### 3.7 AI review generation (RC-4) — provider abstraction with an anti-corruption boundary
 
-No AI infra exists. Recommendation:
+No AI infra exists. Locked decision (Part 0 #4): a **provider-abstracted client inside `review-service`**, not a shared "AI Gateway" yet (one consumer; the target-arch gateway is justified only once `gmb-service` Phase 3 + Flow AI nodes also need it) — **but built so the move to a shared AI service is painless.**
 
-- Build a **provider-abstracted client inside `review-service`** (`app/services/ai/`: a `ReviewGenerationProvider` protocol + one concrete implementation), **not** a shared platform "AI Gateway" yet — there is exactly one consumer (YAGNI; the target-arch AI Gateway is justified only once `gmb-service` Phase 3 + Flow AI nodes also need it).
-- Inputs to the prompt: business context (both provenance layers merged, super-admin wins on conflict) + niche + location + selected services + question answers + staff + customer's own words + rating.
+**Anti-corruption boundary (design this in RC-1's package layout even though RC-4 fills it):**
+
+```
+app/services/ai/
+  port.py        # ReviewGenerator protocol: generate(inputs: ReviewGenerationInput) -> ReviewGenerationResult
+  input.py       # ReviewGenerationInput / ...Result — plain dataclasses, no provider types
+  providers/
+    <provider>.py  # the ONLY file that imports a provider SDK
+  factory.py     # picks the implementation from settings
+```
+
+- Provider-specific code (SDK imports, model names, request/response shapes, keys) lives **only** under `app/services/ai/providers/`. It must not leak into: review sessions, questionnaire logic, API handlers, database models, business context, or analytics. Those depend on the `ReviewGenerator` port and the plain input/result types only.
+- RC-4 initially wires an internal provider client behind `factory.py`. Later, `factory.py` returns a client that calls the shared AI service instead — **no change anywhere outside `app/services/ai/`.**
+- Inputs to the prompt: business context (both provenance layers merged, super-admin precedence per Part 0 #8) + niche + location + selected services + question answers + staff + customer's own words + rating.
 - Persist `prompt_inputs_snapshot` + `generated_text` + `edited_text` + `model`/`provider`/tokens on `generated_reviews` for reproducibility and abuse review.
 - Guardrails in the prompt **and** a cheap post-generation check: no invented specifics, no keyword stuffing, respect `avoid` / `forbidden` lists, length bounds.
 - Meter generation calls (per-campaign + per-IP rate limit now; emit to `usage-service` later if it needs to count toward a plan).
@@ -261,7 +323,7 @@ No AI infra exists. Recommendation:
 2. `review-service/` skeleton from the `whatsapp-service` layout; `core/config.py` extends `BaseServiceSettings` (`service_name`, `postgres_schema="review"`, AI + token-encryption settings); `models/base.py` = `build_base("review")`; `main.py` = thin `create_app()` wrapper.
 3. `review-service/Dockerfile`, `.env.example`; `docker-compose.yml` — API service on `expose: 8000` + worker container(s) with `command:` + `x-worker-healthcheck`.
 4. Port assignment: **8023** (next free; only matters for the dev override file).
-5. `infra/nginx/conf.d/sendlo.conf` — `upstream review_service`, `location /api/v1/review`, `location /api/v1/r/`, `location = /review/health`, `/review/docs` + `/review/openapi.json`. (Public marketing short-link `sendlo.one/r/<token>` — decide: dedicated `server_name` block vs. a later thin redirect onto this same backend. Not required for RC-1.)
+5. `infra/nginx/conf.d/sendlo.conf` — `upstream review_service`; on the **existing catch-all vhost**: `location /api/v1/review` (authenticated console), `location = /review/health`, `/review/docs` + `/review/openapi.json`. **New `server { server_name sendlo.one; ... }` vhost** (Part 0 #3): `location /r/` and `location /api/v1/r/` → `review_service`, IP rate limits applied here. The catch-all vhost's existing locations are untouched. TLS still deferred (no cert wired platform-wide).
 6. `.github/workflows/ci.yml` — add `review-service` to the `matrix.service` list. **Also add `whatsapp-service` while we're there** (pre-existing omission).
 7. Alembic history under `review-service/alembic/`, env scoped to the `review` schema.
 
@@ -275,15 +337,14 @@ No AI infra exists. Recommendation:
 
 ---
 
-## Part 4 — Open decisions for sign-off before RC-1
+## Part 4 — Decision log (resolved at RC-0 review)
 
-1. **Service name / schema / prefix:** `review-service` + `review` + `/api/v1/review` & `/api/v1/r` (proposed) vs `collector-service` / other.
-2. **One service, two internal modules** (proposed) vs two separate services (public vs console).
-3. **Public domain:** dedicated `sendlo.one` Nginx `server` block now, vs path prefix on the existing origin + short-domain redirect later (proposed).
-4. **AI:** in-service provider abstraction now (proposed) vs wait for a shared AI Gateway. Plus provider + key-management + cost-ceiling decision before RC-4.
-5. **Analytics:** RC-owned rollup tables for the owner dashboard **and** publish `review.*` events for later platform consumption (proposed) vs events-only into `analytics-service`.
-6. **QR image:** generate in-process, no storage (proposed) vs server-side render + a new MinIO bucket.
-7. **Tenancy:** keep RC `user_id`-scoped + workspace-ready naming (proposed) — confirm we are *not* introducing `workspaces` as part of RC.
-8. **Business-context provenance:** single `businesses` row with a `source` column vs a `business_context` child table keyed `(business_id, source)` so owner and super-admin layers coexist independently (proposed if both must be editable without clobbering each other).
+All eight items are resolved — see **Part 0**. Summary: `review-service` / one service / `sendlo.one` vhost / in-service AI port with anti-corruption boundary / RC-owned analytics + outbox to analytics-service / no QR storage / no workspaces now / owner+admin business-context provenance with versioning.
 
-Once these are settled, RC-1 is: the `review-service` skeleton + Business/Location/Campaign/Session models + public token + campaign activation + the public landing/session endpoints + IP rate limiting + the infra wiring in 3.8, with tests, against real infra — mirroring how `whatsapp-service` Phase 1A shipped.
+Remaining sub-decisions deferred to their phase (not blockers for RC-1):
+
+- **AI provider + key management + cost ceiling** — decide before RC-4 (keys via `EncryptedString` + per-env key, same as `whatsapp-service`'s `TOKEN_ENCRYPTION_KEY`).
+- **`business_context` shape** — single row with `source` column vs child table keyed `(business_id, source)`. RC-1 picks the child-table form if owner and super-admin layers must be editable without clobbering each other (Part 0 #8 implies they must) + a version column + `active_version_id` pointer.
+- **Retention policy specifics** (TTL on sessions/feedback) — RC-7, but `expires_at` on `review_sessions` ships in RC-1.
+
+RC-1 deliverable: `review-service` skeleton + Business/BusinessContext/Location/Campaign/Session models + opaque public token + campaign activation + public landing/session/rating endpoints + server-side rating state machine + IP rate limiting + `review.*` event vocabulary + outbox publisher + the infra wiring in §3.8 + tests against real infra — mirroring how `whatsapp-service` Phase 1A shipped. Stop after RC-1; return the implementation report + test results.

@@ -269,6 +269,40 @@ services:
       - ./whatsapp-service/.env
     healthcheck: *worker-healthcheck
 
+  # --- Review Collector (RC-1) ---
+  # Owns the `review` schema: businesses, versioned business context
+  # (owner + super-admin provenance), locations, campaigns (opaque public
+  # token), and the public review-session + rating flow. No Google API, no
+  # OAuth, no AI provider (see review-service/app/services/ai/). The public
+  # collector routes are served on Nginx's `sendlo.one` vhost; the console
+  # routes on the catch-all vhost — see infra/nginx/conf.d/sendlo.conf.
+  review-service:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: review-service/Dockerfile
+    container_name: sendlo-review-service
+    env_file:
+      - ./review-service/.env
+    expose:
+      - "8000"
+
+  # Drains the `review.review_outbox` table onto `sendlo.events`
+  # (review.page_viewed / review.session_started / review.rating_selected).
+  # Separate process from the API container, same reasoning as every other
+  # outbox worker in this file: a slow/wedged RabbitMQ connection here must
+  # never affect the public review flow.
+  review-event-publisher:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: review-service/Dockerfile
+    container_name: sendlo-review-event-publisher
+    command: ["python", "-m", "app.workers.review_event_publisher"]
+    env_file:
+      - ./review-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- Analytics Platform ---
   analytics-service:
     <<: *service-defaults

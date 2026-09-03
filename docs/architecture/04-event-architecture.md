@@ -120,6 +120,7 @@ subclasses and `EVENT_REGISTRY` entries.
 | `invoice.*` | `invoice.created`, `invoice.paid` | Core Platform Service (business invoices) or `payment-service` (billing invoices) — see `03-data-architecture.md` §2 for which is which |
 | `integration.*` | `integration.connection_created`, `integration.connection_revoked`, `integration.action_failed` | `integration-service` |
 | `flow.*` | `flow.execution_started`, `flow.execution_completed`, `flow.execution_failed`, `flow.step_waiting` | Flow Runtime (generalized from today's `workflow.*`/`workflow_step.*`) |
+| `review.*` | **Built in RC-1:** `review.page_viewed`, `review.session_started`, `review.rating_selected`. Reserved for RC-2..RC-5: `review.service_selected`, `review.question_answered`, `review.questionnaire_completed`, `review.private_feedback_submitted`, `review.generation_requested`/`.completed`/`.failed`, `review.draft_edited`, `review.copy_clicked`, `review.google_redirect_clicked` | `review-service` (Review Collector), via a transactional outbox (`review.review_outbox`) so the owner dashboard never depends on RabbitMQ delivery |
 
 **Relationship to today's `workflow.*`/`workflow_step.*` events:** these
 are Instagram-specific today (published by automation-service/instagram-service).

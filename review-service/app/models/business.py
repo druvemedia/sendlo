@@ -1,0 +1,40 @@
+"""The `review.businesses` table: a business a Sendlo user owns and collects
+reviews for.
+
+Scoped to a flat `user_id` (no DB foreign key to `auth.users` — same
+cross-schema convention as every other service in this codebase). "A
+business" is a first-class Review Collector entity rather than being
+conflated with the user account, so a later `workspace_id` backfill
+(ADR-0008) is invisible to API clients — the ownership dimension the API
+exposes is already `business`, not `user`.
+"""
+
+import uuid
+
+from sqlalchemy import Boolean, Index, String, Text
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.models.base import Base
+from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
+
+
+class Business(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """One business owned by one Sendlo user."""
+
+    __tablename__ = "businesses"
+
+    # No DB FK to auth.users — trusted from the verified JWT, same as
+    # `user_id` on every other non-auth table in the platform.
+    user_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Free-text niche label in RC-1 (e.g. "Salon", "Restaurant"). RC-2's
+    # questionnaire engine replaces this with a real `niche_id` FK; kept as
+    # a plain string now so RC-1 needs no niche table.
+    niche: Mapped[str | None] = mapped_column(String(120), nullable=True)
+
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (Index("ix_review_businesses_user_id", "user_id"),)

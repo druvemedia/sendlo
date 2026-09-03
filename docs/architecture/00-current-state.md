@@ -74,7 +74,9 @@ flowchart TB
 | `gmb-service` | 8022 | Google Business Profile OAuth, location discovery, review sync (read-only) | `gmb` | **In progress** — Phase 1+2 of a longer plan; Phase 3/5/6 (AI reply, publishing) not built | Low today (no automated Google-facing writes yet) | Safe, but see risk below (legacy API access pending Google approval) |
 | `usage-service` | — (internal only) | Records/reports plan-usage consumption; not on the enforcement hot path | `usage` | Mature, narrower scope than its name suggests | Low — reporting only | Safe to extend |
 | `notification-service` | — (internal only) | Templates, rules, deliveries, campaigns, preferences, device tokens across email/in-app/push | `notification` | Code mature; **product integration thin** (see §7) | Low today (few live triggers) | Safe to extend — this is the natural place to wire new event→notification rules |
-| `shared-lib` (`sendlo_shared`) | n/a | Config, DB, Redis, RabbitMQ, event bus, security, responses, logging, middleware, app factory | n/a | Mature | **Yes — every service depends on it** | Only additively; a breaking change here breaks all 10 services at once |
+| `whatsapp-service` | — (internal only, Nginx `/api/v1/whatsapp`) | Manual WhatsApp Business account connection, authenticated inbox/manual-reply, realtime SSE stream; consumes `whatsapp_message.received` | `whatsapp` | In progress — Phase 1A–1D | Low today | Safe to extend |
+| `review-service` | — (internal only; Nginx `/api/v1/review` on the catch-all vhost + `/api/v1/r/*` on the `sendlo.one` vhost) | **Review Collector (RC-1):** businesses, versioned business context (owner + super-admin provenance), locations, campaigns (opaque public token), public review-session + rating flow with a server-owned state machine; publishes `review.*` funnel events via a transactional outbox. No Google API, no OAuth, no AI provider (port only, `app/services/ai/`), no questionnaire engine yet | `review` | **In progress** — RC-1 of a longer plan (`docs/REVIEW_COLLECTOR_RC0_AUDIT.md`) | Low today | Safe to extend |
+| `shared-lib` (`sendlo_shared`) | n/a | Config, DB, Redis, RabbitMQ, event bus, security, responses, logging, middleware, app factory | n/a | Mature | **Yes — every service depends on it** | Only additively; a breaking change here breaks every service at once |
 
 **Update (Phase 0B, CI Foundation):** a CI quality gate now exists —
 `.github/workflows/ci.yml` runs every service's existing test suite (plus
@@ -111,6 +113,8 @@ Contact / Workspace model — see `03-data-architecture.md` and
 | `gmb` | gmb-service | `gmb_accounts`, `gmb_locations`, `gmb_reviews`, `gmb_automation_settings`, `gmb_business_context`, `oauth_states` |
 | `usage` | usage-service | `usage_periods`, `usage_ledger` |
 | `notification` | notification-service | `notification_templates`, `notification_template_versions`, `notification_rules`, `notification_deliveries`, `notification_campaigns`, `notification_preferences`, `device_tokens`, `in_app_notifications` |
+| `whatsapp` | whatsapp-service | `whatsapp_accounts`, `conversations`, `conversation_messages` |
+| `review` | review-service | `businesses`, `business_context_versions`, `locations`, `campaigns`, `review_sessions`, `review_outbox` (transactional outbox) |
 
 Each service migrates its own schema independently via its own Alembic
 history. **There is no `Workspace`/`Organization`/`Tenant` table or concept
@@ -126,8 +130,9 @@ All inter-service async communication flows through one topic exchange,
 **`sendlo.events`**, with one dead-letter exchange, **`sendlo.dlx`**. Every
 event is a typed Pydantic model in `shared-lib/sendlo_shared/event_bus/events.py`,
 registered in `EVENT_REGISTRY` by `event_name` (also the routing key). See
-`04-event-architecture.md` for the full catalog (32 events today) and how
-it extends to new domains. Idempotency is uniform: consumers acquire a
+`04-event-architecture.md` for the full catalog (32 events at the time of
+that doc; since extended additively — `whatsapp_message.*` and, in RC-1,
+the three `review.*` funnel events) and how it extends to new domains. Idempotency is uniform: consumers acquire a
 Redis lock `event_processed:{queue_name}:{event_id}` (7-day TTL) before
 handling, released on failure so retried/redelivered messages aren't
 permanently blocked; `notification-service` deliberately opts out of this
@@ -136,9 +141,12 @@ a concern there).
 
 ## 5. Background workers
 
-21 worker containers exist today (same Docker image as their API sibling,
-different `command:`), because every service follows the same rule: **the
-API process never does slow background work.**
+Every service that needs background work runs it in its own worker
+container (same Docker image as its API sibling, different `command:`),
+because every service follows the same rule: **the API process never does
+slow background work.** The table below lists them (the two rows at the
+bottom — `whatsapp-inbound-consumer`, `review-event-publisher` — were added
+after this doc's original "21 workers" count).
 
 | Worker | Service | Role |
 |---|---|---|
@@ -163,6 +171,8 @@ API process never does slow background work.**
 | `notification-event-consumer` | notification | Consumes 17 event types (see §7) |
 | `notification-scheduled-poller` | notification | Polls 3 peer services for "-soon" conditions |
 | `notification-dispatch-worker` | notification | Renders + sends via email/in-app/push providers |
+| `whatsapp-inbound-consumer` | whatsapp | Persists `whatsapp_message.received` as Conversation/ConversationMessage |
+| `review-event-publisher` | review | Drains `review.review_outbox` → publishes `review.*` funnel events |
 
 Workers have no HTTP port; Docker healthchecks poll a filesystem heartbeat
 file (`sendlo_shared.health.run_heartbeat`) instead of `curl`.

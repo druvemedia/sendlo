@@ -862,6 +862,76 @@ class FreePlanChangedEvent(BaseEvent):
     features: dict = Field(default_factory=dict)
 
 
+# ----------------------------------------------------------------------
+# Review Collector (review-service) — RC-1 vocabulary.
+#
+# Only the first three funnel steps are published in RC-1; the rest of the
+# funnel (`review.service_selected`, `review.question_answered`,
+# `review.questionnaire_completed`, `review.private_feedback_submitted`,
+# `review.generation_*`, `review.draft_edited`, `review.copy_clicked`,
+# `review.google_redirect_clicked`) is reserved for RC-2..RC-5 and added
+# here then, same additive pattern as `gmb.*`/`whatsapp.*` above.
+#
+# Every event carries the full correlation chain
+# (`business_id -> location_id -> campaign_id -> session_id`) as plain
+# string ids — never a foreign key, matching every other cross-service
+# reference in this codebase — so campaign/location/rating drill-down is
+# possible downstream without a join back into review-service, and without
+# any customer PII on the bus. `review-service` publishes these through a
+# transactional outbox (`review.review_outbox`), so the owner-facing
+# dashboard never depends on RabbitMQ delivery.
+# ----------------------------------------------------------------------
+class ReviewPageViewedEvent(BaseEvent):
+    """Published by review-service when a customer opens a campaign's public
+    review page (`GET /api/v1/r/{public_token}`). One event per resolved
+    page load of an active campaign; inactive/unknown tokens publish
+    nothing.
+    """
+
+    event_name: Literal["review.page_viewed"] = "review.page_viewed"
+
+    business_id: str
+    location_id: str
+    campaign_id: str
+    public_token: str
+    device: str | None = None
+    referrer: str | None = None
+
+
+class ReviewSessionStartedEvent(BaseEvent):
+    """Published by review-service when a customer begins a review session
+    (`POST /api/v1/r/{public_token}/session`) — the "Started" step of the
+    funnel, distinct from a bare page view.
+    """
+
+    event_name: Literal["review.session_started"] = "review.session_started"
+
+    business_id: str
+    location_id: str
+    campaign_id: str
+    session_id: str
+    device: str | None = None
+    referrer: str | None = None
+
+
+class ReviewRatingSelectedEvent(BaseEvent):
+    """Published by review-service when the customer submits their star
+    rating (`POST /api/v1/r/{public_token}/rating`). Carries the rating and
+    the server-decided `route` (`GOOGLE` for 4-5, `PRIVATE` for 1-3) so a
+    consumer can build the rating distribution and the
+    happy-path/private-feedback split without re-deriving the threshold.
+    """
+
+    event_name: Literal["review.rating_selected"] = "review.rating_selected"
+
+    business_id: str
+    location_id: str
+    campaign_id: str
+    session_id: str
+    rating: int
+    route: Literal["GOOGLE", "PRIVATE"]
+
+
 EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     InstagramAccountConnectedEvent.model_fields["event_name"].default: InstagramAccountConnectedEvent,
     InstagramAccountProfileSnapshotEvent.model_fields["event_name"].default: InstagramAccountProfileSnapshotEvent,
@@ -900,4 +970,7 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     TrialEndedEvent.model_fields["event_name"].default: TrialEndedEvent,
     EntitlementChangedEvent.model_fields["event_name"].default: EntitlementChangedEvent,
     FreePlanChangedEvent.model_fields["event_name"].default: FreePlanChangedEvent,
+    ReviewPageViewedEvent.model_fields["event_name"].default: ReviewPageViewedEvent,
+    ReviewSessionStartedEvent.model_fields["event_name"].default: ReviewSessionStartedEvent,
+    ReviewRatingSelectedEvent.model_fields["event_name"].default: ReviewRatingSelectedEvent,
 }
