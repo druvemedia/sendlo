@@ -26,6 +26,7 @@ pytestmark = pytest.mark.asyncio
 
 def _make_service(db_session, whatsapp_client=None, redis_client=None) -> ConversationService:
     return ConversationService(
+        session=db_session,
         accounts_repo=WhatsAppAccountRepository(db_session),
         conversations_repo=ConversationRepository(db_session),
         messages_repo=ConversationMessageRepository(db_session),

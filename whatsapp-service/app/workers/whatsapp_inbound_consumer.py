@@ -43,9 +43,11 @@ DEAD_LETTER_ROUTING_KEY = "whatsapp_message.received.dead"
 
 def _make_service(session) -> ConversationService:
     return ConversationService(
+        session=session,
         accounts_repo=WhatsAppAccountRepository(session),
         conversations_repo=ConversationRepository(session),
         messages_repo=ConversationMessageRepository(session),
+        redis_client=redis_client,
     )
 
 

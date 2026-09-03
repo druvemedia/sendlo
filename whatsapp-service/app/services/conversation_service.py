@@ -8,12 +8,15 @@ no knowledge of RabbitMQ or HTTP itself.
 import uuid
 from datetime import datetime, timezone
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.models.conversation import Conversation
 from app.models.conversation_message import ConversationMessage
 from app.models.enums import MessageDirection, MessageStatus
 from app.repositories.conversation_message_repository import ConversationMessageRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
+from app.services.realtime_publisher import publish_event
 from app.services.whatsapp_client import WhatsAppClient
 from sendlo_shared.event_bus import WhatsAppMessageReceivedEvent, WhatsAppMessageStatusEvent
 from sendlo_shared.exceptions import ConflictException, NotFoundException
@@ -34,17 +37,40 @@ class ConversationService:
     def __init__(
         self,
         *,
+        session: AsyncSession,
         accounts_repo: WhatsAppAccountRepository,
         conversations_repo: ConversationRepository,
         messages_repo: ConversationMessageRepository,
         whatsapp_client: WhatsAppClient | None = None,
         redis_client: RedisClient | None = None,
     ) -> None:
+        self._session = session
         self._accounts = accounts_repo
         self._conversations = conversations_repo
         self._messages = messages_repo
         self._whatsapp = whatsapp_client
         self._redis = redis_client
+
+    async def _commit_before_publish(self) -> None:
+        """Both callers of this service (a per-request `get_db` session and
+        the RabbitMQ consumer's `session_scope()`) only commit *after* the
+        method that used them returns — which would mean every `_publish`
+        call below fires before its own write is actually durable. This
+        forces the commit at the exact point it belongs: right after the
+        write, strictly before the realtime notification is ever sent. The
+        caller's own wrapping commit (still runs afterwards) then simply
+        commits an empty follow-up transaction — a safe no-op.
+        """
+        await self._session.commit()
+
+    async def _publish(self, *, user_id: uuid.UUID, event_type: str, data: dict) -> None:
+        """No-ops when constructed without a `redis_client` (e.g. plenty of
+        existing unit tests, and any future consumer-only construction) —
+        realtime notification is additive, never a precondition for the
+        database write it follows."""
+        if self._redis is None:
+            return
+        await publish_event(self._redis, user_id=user_id, event_type=event_type, data=data)
 
     async def record_inbound_message(
         self, event: WhatsAppMessageReceivedEvent
@@ -105,6 +131,31 @@ class ConversationService:
                 "message_type": event.message_type,
             },
         )
+
+        # Best-effort realtime notification — published only after the
+        # transaction above has committed the message/conversation rows;
+        # see `_commit_before_publish`'s and `realtime_publisher`'s own
+        # docstrings for why a failure here is swallowed, not raised.
+        await self._commit_before_publish()
+        await self._publish(
+            user_id=account.user_id,
+            event_type="message.created",
+            data={
+                "conversation_id": str(conversation.id),
+                "message_id": str(message.id),
+                "direction": message.direction.value,
+                "wa_message_id": message.wa_message_id,
+                "message_type": message.message_type,
+                "text_body": message.text_body,
+                "occurred_at": message.occurred_at.isoformat(),
+            },
+        )
+        unread_count = await self._messages.count_unread(conversation.id, since=conversation.last_read_at)
+        await self._publish(
+            user_id=account.user_id,
+            event_type="conversation.unread_updated",
+            data={"conversation_id": str(conversation.id), "unread_count": unread_count},
+        )
         return message
 
     async def apply_status_update(
@@ -144,6 +195,24 @@ class ConversationService:
             "whatsapp_conversation.status_applied",
             extra={"wa_message_id": event.wa_message_id, "status": event.status},
         )
+
+        await self._commit_before_publish()
+        conversation = await self._conversations.get_by_id(message.conversation_id)
+        if conversation is not None:
+            await self._publish(
+                user_id=conversation.user_id,
+                event_type="message.status_updated",
+                data={
+                    "conversation_id": str(conversation.id),
+                    "message_id": str(message.id),
+                    "wa_message_id": message.wa_message_id,
+                    "status": message.status.value if message.status else None,
+                    "sent_at": message.sent_at.isoformat() if message.sent_at else None,
+                    "delivered_at": message.delivered_at.isoformat() if message.delivered_at else None,
+                    "read_at": message.read_at.isoformat() if message.read_at else None,
+                    "failed_reason": message.failed_reason,
+                },
+            )
         return message
 
     async def send_reply(
@@ -228,6 +297,7 @@ class ConversationService:
                 message = await self._messages.get_by_wa_message_id(wa_message_id)
 
             await self._conversations.touch_last_message_at(conversation, occurred_at=now)
+            await self._commit_before_publish()
 
             await self._redis.set_json(
                 response_cache_key, {"wa_message_id": wa_message_id}, ttl_seconds=SEND_RESPONSE_CACHE_TTL_SECONDS
@@ -236,9 +306,43 @@ class ConversationService:
                 "whatsapp_conversation.reply_sent",
                 extra={"conversation_id": str(conversation.id), "wa_message_id": wa_message_id},
             )
+            await self._publish(
+                user_id=user_id,
+                event_type="message.created",
+                data={
+                    "conversation_id": str(conversation.id),
+                    "message_id": str(message.id),
+                    "direction": message.direction.value,
+                    "wa_message_id": message.wa_message_id,
+                    "message_type": message.message_type,
+                    "text_body": message.text_body,
+                    "occurred_at": message.occurred_at.isoformat(),
+                    "status": message.status.value if message.status else None,
+                },
+            )
             return message
         finally:
             await self._redis.release_idempotency_lock(lock_key)
+
+    async def mark_read(self, *, user_id: uuid.UUID, conversation_id: uuid.UUID) -> int:
+        """Marks a conversation read as of now and returns its resulting
+        unread count (0, unless a new inbound message arrived in the same
+        instant). Ownership-checked the same way as `list_messages`."""
+        conversation = await self._conversations.get_by_id(conversation_id)
+        if conversation is None or conversation.user_id != user_id:
+            raise NotFoundException("Conversation not found")
+
+        now = datetime.now(timezone.utc)
+        await self._conversations.mark_read(conversation, read_at=now)
+        await self._commit_before_publish()
+
+        unread_count = await self._messages.count_unread(conversation.id, since=conversation.last_read_at)
+        await self._publish(
+            user_id=user_id,
+            event_type="conversation.unread_updated",
+            data={"conversation_id": str(conversation.id), "unread_count": unread_count},
+        )
+        return unread_count
 
     async def list_conversations(
         self, *, user_id: uuid.UUID, offset: int, limit: int

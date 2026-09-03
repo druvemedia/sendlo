@@ -54,6 +54,20 @@ async def list_conversation_messages(
     )
 
 
+@router.post("/whatsapp/conversations/{conversation_id}/read")
+async def mark_conversation_read(
+    conversation_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> dict:
+    """Marks a conversation read as of now. 404s (not 403) for a
+    nonexistent/not-owned conversation, same posture as every other
+    conversation-scoped route. Returns the resulting unread count (0,
+    unless a new inbound message arrived in the same instant)."""
+    unread_count = await conversation_service.mark_read(user_id=user_id, conversation_id=conversation_id)
+    return success_response(data={"unread_count": unread_count}, message="Conversation marked read")
+
+
 @router.post("/whatsapp/conversations/{conversation_id}/messages")
 async def send_conversation_message(
     conversation_id: uuid.UUID,

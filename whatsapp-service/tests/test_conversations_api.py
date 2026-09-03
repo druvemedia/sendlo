@@ -63,6 +63,7 @@ def _override_conversation_service():
 
     def override(db: AsyncSession = Depends(get_db)) -> ConversationService:
         return ConversationService(
+            session=db,
             accounts_repo=WhatsAppAccountRepository(db),
             conversations_repo=ConversationRepository(db),
             messages_repo=ConversationMessageRepository(db),
@@ -272,6 +273,35 @@ def test_send_message_retry_with_same_idempotency_key_returns_same_message():
         )
 
     assert first.json()["data"]["id"] == second.json()["data"]["id"]
+
+
+def test_mark_conversation_read_requires_authentication():
+    with TestClient(app) as client:
+        response = client.post(f"/api/v1/whatsapp/conversations/{uuid.uuid4()}/read")
+    assert response.status_code == 401
+
+
+def test_mark_conversation_read_returns_zero_unread_count():
+    user_id, conversation_id = _seed(message_count=3)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/whatsapp/conversations/{conversation_id}/read", headers=_auth_header(user_id)
+        )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["unread_count"] == 0
+
+
+def test_mark_conversation_read_rejects_another_users_conversation():
+    _, conversation_id = _seed()
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/v1/whatsapp/conversations/{conversation_id}/read", headers=_auth_header(uuid.uuid4())
+        )
+
+    assert response.status_code == 404
 
 
 def test_conversation_response_never_exposes_whatsapp_account_credentials():

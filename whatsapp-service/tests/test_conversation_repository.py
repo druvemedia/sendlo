@@ -217,3 +217,35 @@ async def test_delete_for_user_is_a_safe_no_op_when_nothing_to_delete(db_session
     repo = ConversationRepository(db_session)
     deleted = await repo.delete_for_user(uuid.uuid4())
     assert deleted == 0
+
+
+async def test_mark_read_sets_last_read_at(db_session):
+    repo = ConversationRepository(db_session)
+    account = await _make_account(db_session)
+    conversation = await repo.get_or_create(
+        user_id=account.user_id, whatsapp_account_id=account.id, contact_wa_id="15559998888", contact_name=None
+    )
+    assert conversation.last_read_at is None
+
+    read_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    await repo.mark_read(conversation, read_at=read_at)
+
+    assert conversation.last_read_at == read_at
+
+
+async def test_mark_read_never_rewinds_to_an_earlier_timestamp(db_session):
+    """Same monotonic discipline as `touch_last_message_at` — a stale/
+    out-of-order mark-read call must never move `last_read_at` backwards,
+    e.g. two tabs for the same user racing each other."""
+    repo = ConversationRepository(db_session)
+    account = await _make_account(db_session)
+    conversation = await repo.get_or_create(
+        user_id=account.user_id, whatsapp_account_id=account.id, contact_wa_id="15559998888", contact_name=None
+    )
+    later = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    earlier = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    await repo.mark_read(conversation, read_at=later)
+    await repo.mark_read(conversation, read_at=earlier)
+
+    assert conversation.last_read_at == later

@@ -15,6 +15,7 @@ from app.repositories.whatsapp_account_repository import WhatsAppAccountReposito
 from app.services.account_service import WhatsAppAccountService
 from app.services.admin_purge_service import AdminPurgeService
 from app.services.conversation_service import ConversationService
+from sendlo_shared.redis import RedisClient
 from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
 
 settings = get_settings()
@@ -30,6 +31,7 @@ def get_account_service(db: AsyncSession = Depends(get_db)) -> WhatsAppAccountSe
 
 def get_conversation_service(db: AsyncSession = Depends(get_db)) -> ConversationService:
     return ConversationService(
+        session=db,
         accounts_repo=WhatsAppAccountRepository(db),
         conversations_repo=ConversationRepository(db),
         messages_repo=ConversationMessageRepository(db),
@@ -53,6 +55,14 @@ async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) 
 get_admin_service_caller = build_admin_service_auth_dependency(
     expected_credential=settings.admin_service_credential
 )
+
+
+def get_redis_client() -> RedisClient:
+    """Overridable in tests via `app.dependency_overrides`, same pattern as
+    `get_conversation_service` — the realtime ticket/stream routes (Phase
+    1D) need this so tests can point them at an isolated Redis DB instead
+    of whatever is live at import time."""
+    return redis_client
 
 
 def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeService:

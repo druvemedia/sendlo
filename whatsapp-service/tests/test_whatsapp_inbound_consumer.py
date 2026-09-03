@@ -6,8 +6,10 @@ consumer test elsewhere in this codebase).
 """
 
 import asyncio
+import json
 import uuid
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -18,6 +20,7 @@ from app.models.enums import MessageDirection, MessageStatus
 from app.repositories.conversation_message_repository import ConversationMessageRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
+from app.services.realtime_publisher import user_channel
 from app.workers import whatsapp_inbound_consumer
 from sendlo_shared.event_bus import (
     EventConsumer,
@@ -100,6 +103,70 @@ async def test_published_event_is_consumed_and_persisted():
     async with database.session_scope() as session:
         conversation = await ConversationRepository(session).get_by_id(stored.conversation_id)
     assert conversation.contact_wa_id == "15559998888"
+
+
+@pytest.mark.asyncio
+async def test_consumed_event_publishes_a_realtime_notification():
+    """Phase 1D wiring check: the consumer's `_make_service()` now passes
+    `redis_client` through, so a message consumed off real RabbitMQ must
+    also produce a realtime Pub/Sub event — not just a persisted row."""
+    account_id = await _make_account()
+    async with database.session_scope() as session:
+        account = await WhatsAppAccountRepository(session).get_by_id(account_id)
+        user_id = account.user_id
+    wa_message_id = f"wamid-{uuid.uuid4().hex[:8]}"
+
+    pubsub = whatsapp_inbound_consumer.redis_client.client.pubsub()
+    await pubsub.subscribe(user_channel(user_id))
+    await pubsub.get_message(timeout=2.0)  # discard subscribe confirmation
+
+    queue_name = f"test-whatsapp-inbound-rt-{uuid.uuid4().hex[:8]}"
+    await whatsapp_inbound_consumer.event_consumer.consume(
+        queue_name=queue_name,
+        routing_keys=["whatsapp_message.received"],
+        handler=whatsapp_inbound_consumer.handle_whatsapp_message_received,
+    )
+    publisher = EventPublisher(whatsapp_inbound_consumer.rabbitmq_client)
+    await publisher.publish(_event(whatsapp_account_id=str(account_id), wa_message_id=wa_message_id))
+
+    created = await pubsub.get_message(ignore_subscribe_messages=True, timeout=3.0)
+    assert created is not None
+    payload = json.loads(created["data"])
+    assert payload["event"] == "message.created"
+    assert payload["data"]["wa_message_id"] == wa_message_id
+
+    unread = await pubsub.get_message(ignore_subscribe_messages=True, timeout=3.0)
+    assert unread is not None
+    unread_payload = json.loads(unread["data"])
+    assert unread_payload["event"] == "conversation.unread_updated"
+    assert unread_payload["data"]["unread_count"] == 1
+
+    await pubsub.unsubscribe(user_channel(user_id))
+    await pubsub.aclose()
+
+
+@pytest.mark.asyncio
+async def test_redis_publish_failure_does_not_prevent_persistence():
+    """The consumer must still persist (and ack) a message even if the
+    best-effort realtime publish fails — a broken Redis must never turn
+    into a stuck/redelivered RabbitMQ message or a lost WhatsApp message."""
+    account_id = await _make_account()
+    wa_message_id = f"wamid-{uuid.uuid4().hex[:8]}"
+    whatsapp_inbound_consumer.redis_client.client.publish = AsyncMock(side_effect=ConnectionError("redis is down"))
+
+    queue_name = f"test-whatsapp-inbound-rtfail-{uuid.uuid4().hex[:8]}"
+    await whatsapp_inbound_consumer.event_consumer.consume(
+        queue_name=queue_name,
+        routing_keys=["whatsapp_message.received"],
+        handler=whatsapp_inbound_consumer.handle_whatsapp_message_received,
+    )
+    publisher = EventPublisher(whatsapp_inbound_consumer.rabbitmq_client)
+    await publisher.publish(_event(whatsapp_account_id=str(account_id), wa_message_id=wa_message_id))
+    await asyncio.sleep(0.5)
+
+    async with database.session_scope() as session:
+        stored = await ConversationMessageRepository(session).get_by_wa_message_id(wa_message_id)
+    assert stored is not None
 
 
 @pytest.mark.asyncio

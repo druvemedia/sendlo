@@ -127,6 +127,26 @@ class ConversationMessageRepository:
         await self._session.flush()
         return message
 
+    async def count_unread(self, conversation_id: uuid.UUID, *, since: datetime | None) -> int:
+        """Count of INBOUND messages that occurred after `since` (the
+        conversation's `last_read_at`, or `None` if it has never been
+        marked read, in which case every inbound message counts). Only
+        `direction=INBOUND` counts — an outbound message being
+        SENT/DELIVERED/READ by the customer has nothing to do with the
+        agent's own unread count.
+        """
+        stmt = (
+            select(func.count())
+            .select_from(ConversationMessage)
+            .where(
+                ConversationMessage.conversation_id == conversation_id,
+                ConversationMessage.direction == MessageDirection.INBOUND,
+            )
+        )
+        if since is not None:
+            stmt = stmt.where(ConversationMessage.occurred_at > since)
+        return await self._session.scalar(stmt) or 0
+
     async def list_for_conversation(
         self, conversation_id: uuid.UUID, *, offset: int = 0, limit: int = 50
     ) -> list[ConversationMessage]:

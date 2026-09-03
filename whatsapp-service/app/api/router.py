@@ -13,10 +13,14 @@ from fastapi import APIRouter
 from app.api.v1.accounts import router as accounts_router
 from app.api.v1.conversations import router as conversations_router
 from app.api.v1.internal_whatsapp_account import router as internal_whatsapp_account_router
+from app.api.v1.realtime import router as realtime_router
 
 api_router = APIRouter()
 api_router.include_router(accounts_router, tags=["whatsapp-accounts"])
 api_router.include_router(conversations_router, tags=["whatsapp-conversations"])
+# Client-facing WebSocket notification channel (Phase 1D) — ticket-
+# authenticated, never a source of truth; see app/api/v1/realtime.py.
+api_router.include_router(realtime_router, tags=["whatsapp-realtime"])
 # Admin-scoped, gated by the shared ADMIN_SERVICE_CREDENTIAL instead of a
 # creator JWT (Super Admin Control Plane project, Phase 1C). Not registered
 # in infra/nginx/conf.d/sendlo.conf's public ingress — internal-network-only,

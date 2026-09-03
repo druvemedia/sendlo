@@ -91,6 +91,16 @@ class ConversationRepository:
             conversation.last_message_at = occurred_at
             await self._session.flush()
 
+    async def mark_read(self, conversation: Conversation, *, read_at: datetime) -> None:
+        """Advances `last_read_at` only forward — same monotonic discipline
+        as `touch_last_message_at`, so an out-of-order or concurrent
+        mark-read call (e.g. two tabs for the same user) can never rewind
+        it back past a more recent one already recorded.
+        """
+        if conversation.last_read_at is None or read_at > conversation.last_read_at:
+            conversation.last_read_at = read_at
+            await self._session.flush()
+
     async def list_for_user(
         self, user_id: uuid.UUID, *, offset: int = 0, limit: int = 20
     ) -> list[Conversation]:

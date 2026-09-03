@@ -356,3 +356,64 @@ async def test_delete_for_user_is_a_safe_no_op_when_nothing_to_delete(db_session
     msg_repo = ConversationMessageRepository(db_session)
     deleted = await msg_repo.delete_for_user(uuid.uuid4())
     assert deleted == 0
+
+
+async def test_count_unread_counts_all_inbound_messages_when_never_read(db_session):
+    msg_repo = ConversationMessageRepository(db_session)
+    conversation = await _make_conversation(db_session)
+    for i in range(3):
+        await msg_repo.create_if_not_duplicate(
+            conversation_id=conversation.id,
+            direction=MessageDirection.INBOUND,
+            wa_message_id=f"wamid.unread-{i}",
+            message_type="text",
+            text_body="hi",
+            payload={},
+            occurred_at=datetime(2026, 1, 1 + i, tzinfo=timezone.utc),
+        )
+
+    assert await msg_repo.count_unread(conversation.id, since=None) == 3
+
+
+async def test_count_unread_excludes_messages_at_or_before_since(db_session):
+    msg_repo = ConversationMessageRepository(db_session)
+    conversation = await _make_conversation(db_session)
+    since = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    await msg_repo.create_if_not_duplicate(
+        conversation_id=conversation.id,
+        direction=MessageDirection.INBOUND,
+        wa_message_id="wamid.before-read",
+        message_type="text",
+        text_body="old",
+        payload={},
+        occurred_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    await msg_repo.create_if_not_duplicate(
+        conversation_id=conversation.id,
+        direction=MessageDirection.INBOUND,
+        wa_message_id="wamid.after-read",
+        message_type="text",
+        text_body="new",
+        payload={},
+        occurred_at=datetime(2026, 1, 3, tzinfo=timezone.utc),
+    )
+
+    assert await msg_repo.count_unread(conversation.id, since=since) == 1
+
+
+async def test_count_unread_ignores_outbound_messages(db_session):
+    msg_repo = ConversationMessageRepository(db_session)
+    conversation = await _make_conversation(db_session)
+    await msg_repo.create_if_not_duplicate(
+        conversation_id=conversation.id,
+        direction=MessageDirection.OUTBOUND,
+        wa_message_id="wamid.outbound-1",
+        message_type="text",
+        text_body="our reply",
+        payload={},
+        occurred_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        status=MessageStatus.SENT,
+        sent_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+    assert await msg_repo.count_unread(conversation.id, since=None) == 0

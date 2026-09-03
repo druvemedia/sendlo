@@ -45,6 +45,12 @@ class Conversation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     last_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # When the owning agent last viewed this conversation (Phase 1D) — a
+    # distinct concept from `ConversationMessage.read_at` (Meta's delivery
+    # receipt for an OUTBOUND message, i.e. did the *customer* read our
+    # reply). `NULL` means "never marked read", not "read at time zero".
+    last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     __table_args__ = (
         UniqueConstraint("whatsapp_account_id", "contact_wa_id", name="uq_conversations_account_contact"),
     )
