@@ -13,17 +13,15 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from app.core.config import Settings
-from app.core.exceptions import CampaignInactiveError, SessionExpiredError
-from app.models.business import Business
-from app.models.campaign import Campaign
+from app.core.exceptions import SessionExpiredError
 from app.models.enums import GOOGLE_ROUTE_MIN_RATING, ReviewRoute, SessionState
-from app.models.location import Location
 from app.models.review_session import ReviewSession
 from app.repositories.business_repository import BusinessRepository
 from app.repositories.campaign_repository import CampaignRepository
 from app.repositories.location_repository import LocationRepository
 from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from app.repositories.review_session_repository import ReviewSessionRepository
+from app.services.campaign_resolver import CampaignContext, resolve_active_campaign
 from app.services.tokens import hash_ip, new_session_token
 from sendlo_shared.event_bus import (
     ReviewPageViewedEvent,
@@ -33,14 +31,7 @@ from sendlo_shared.event_bus import (
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
 from sendlo_shared.utils import utcnow
 
-
-@dataclass
-class CampaignContext:
-    campaign: Campaign
-    location: Location
-    business: Business
-    effective_google_review_url: str | None
-    public_review_url: str
+__all__ = ["CampaignContext", "CollectorService", "RatingOutcome"]
 
 
 @dataclass
@@ -71,30 +62,12 @@ class CollectorService:
     # Resolution
     # ------------------------------------------------------------------
     async def _resolve_active(self, public_token: str) -> CampaignContext:
-        campaign = await self._campaigns.get_by_public_token(public_token)
-        if campaign is None:
-            raise NotFoundException("Review page not found")
-
-        location = await self._locations.get_by_id(campaign.location_id)
-        business = (
-            await self._businesses.get_by_id(location.business_id) if location is not None else None
-        )
-        if location is None or business is None:
-            # A campaign whose parents were hard-deleted — treat as gone,
-            # not as a 500.
-            raise CampaignInactiveError()
-
-        if not (campaign.is_active and location.is_active and business.is_active):
-            raise CampaignInactiveError()
-
-        effective_url = campaign.google_review_url or location.google_review_url
-        base = self._settings.public_base_url.rstrip("/")
-        return CampaignContext(
-            campaign=campaign,
-            location=location,
-            business=business,
-            effective_google_review_url=effective_url,
-            public_review_url=f"{base}/r/{campaign.public_token}",
+        return await resolve_active_campaign(
+            settings=self._settings,
+            campaign_repo=self._campaigns,
+            location_repo=self._locations,
+            business_repo=self._businesses,
+            public_token=public_token,
         )
 
     # ------------------------------------------------------------------

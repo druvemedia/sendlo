@@ -64,6 +64,22 @@ class BusinessContextRepository:
         )
         return await self._session.scalar(stmt)
 
+    async def get_effective_context(self, business_id: uuid.UUID) -> dict:
+        """Merge the active OWNER + SUPER_ADMIN context layers into one
+        dict, SUPER_ADMIN winning per key (RC-1 precedence). Empty
+        values (None / [] / {} / "") don't override a populated lower
+        layer. Used as AI-generation input; never mutates anything."""
+        merged: dict = {}
+        for source in (ContextSource.BUSINESS_OWNER, ContextSource.SUPER_ADMIN):
+            version = await self.get_active(business_id=business_id, source=source)
+            if version is None:
+                continue
+            for field in _CONTENT_FIELDS:
+                value = getattr(version, field, None)
+                if value not in (None, [], {}, ""):
+                    merged[field] = value
+        return merged
+
     async def _max_version(self, *, business_id: uuid.UUID, source: ContextSource) -> int:
         stmt = select(BusinessContextVersion.version).where(
             BusinessContextVersion.business_id == business_id,

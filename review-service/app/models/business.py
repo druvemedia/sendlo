@@ -11,7 +11,7 @@ exposes is already `business`, not `user`.
 
 import uuid
 
-from sqlalchemy import Boolean, Index, String, Text
+from sqlalchemy import Boolean, ForeignKey, Index, String, Text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -30,10 +30,15 @@ class Business(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # Free-text niche label in RC-1 (e.g. "Salon", "Restaurant"). RC-2's
-    # questionnaire engine replaces this with a real `niche_id` FK; kept as
-    # a plain string now so RC-1 needs no niche table.
+    # RC-1 free-text niche label (e.g. "Salon"). Kept for back-compat; RC-2
+    # adds the structured `niche_id` below and new work should use that.
     niche: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    # RC-2: the catalog niche this business belongs to. Nullable — a
+    # business set up under RC-1 has none until the owner picks one, and the
+    # questionnaire flow simply offers no services until they do.
+    niche_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("niches.id", ondelete="SET NULL"), nullable=True
+    )
 
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
 

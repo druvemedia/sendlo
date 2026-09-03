@@ -28,6 +28,7 @@ async def create_business(
         name=payload.name,
         description=payload.description,
         niche=payload.niche,
+        niche_id=payload.niche_id,
     )
     return success_response(data=_dump(business), message="Business created")
 

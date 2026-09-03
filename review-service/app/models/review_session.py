@@ -68,6 +68,13 @@ class ReviewSession(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         DateTime(timezone=True), nullable=False, server_default="now()"
     )
     rated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # RC-2: set when the customer finishes the service-specific
+    # questionnaire. Kept distinct from `completed_at` (which RC-3/RC-5 will
+    # use for "session fully done" — private feedback submitted / review
+    # copied).
+    questionnaire_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # App-set (`utcnow() + session_ttl_hours`), not a server default — the
     # rating endpoint rejects a session past this (410), and RC-7's sweeper

@@ -42,6 +42,45 @@ class Settings(BaseServiceSettings):
         default=30, alias="REVIEW_SESSION_CREATE_RATE_LIMIT"
     )
     rating_rate_limit_per_minute: int = Field(default=60, alias="REVIEW_RATING_RATE_LIMIT")
+    # RC-2: the questionnaire flow (services / select / questionnaire /
+    # answers / complete) shares one per-IP fixed-window limiter.
+    questionnaire_rate_limit_per_minute: int = Field(
+        default=120, alias="REVIEW_QUESTIONNAIRE_RATE_LIMIT"
+    )
+
+    # RC-2 questionnaire bounds.
+    max_services_per_session: int = Field(default=20, alias="REVIEW_MAX_SERVICES_PER_SESSION")
+    answer_text_max_length: int = Field(default=4000, alias="REVIEW_ANSWER_TEXT_MAX_LENGTH")
+
+    # RC-3 completion bounds (private feedback + review collection). The
+    # customer's text is `.strip()`ed and length-checked against these —
+    # never rewritten. Its own per-IP fixed-window limiter (`review-completion`
+    # scope).
+    private_feedback_text_max_length: int = Field(
+        default=4000, alias="REVIEW_PRIVATE_FEEDBACK_MAX_LENGTH"
+    )
+    review_words_max_length: int = Field(default=5000, alias="REVIEW_WORDS_MAX_LENGTH")
+    completion_rate_limit_per_minute: int = Field(
+        default=60, alias="REVIEW_COMPLETION_RATE_LIMIT"
+    )
+
+    # --- RC-2 AI questionnaire generation (config-time only; never invoked
+    # in the public customer flow) ---
+    # `template` = the deterministic structural generator that ships now.
+    # A real LLM provider (SDK + credentials + approval) is still pending;
+    # `none` disables generation entirely.
+    questionnaire_ai_provider: str = Field(
+        default="template", alias="REVIEW_QUESTIONNAIRE_AI_PROVIDER"
+    )
+    questionnaire_ai_max_questions: int = Field(
+        default=12, alias="REVIEW_QUESTIONNAIRE_AI_MAX_QUESTIONS"
+    )
+    questionnaire_ai_timeout_seconds: float = Field(
+        default=30.0, alias="REVIEW_QUESTIONNAIRE_AI_TIMEOUT_SECONDS"
+    )
+    questionnaire_ai_context_max_chars: int = Field(
+        default=8000, alias="REVIEW_QUESTIONNAIRE_AI_CONTEXT_MAX_CHARS"
+    )
 
     # Transactional outbox worker (`app/workers/review_event_publisher.py`).
     outbox_batch_size: int = Field(default=100, alias="REVIEW_OUTBOX_BATCH_SIZE")

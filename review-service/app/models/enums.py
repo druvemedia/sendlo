@@ -27,21 +27,33 @@ class CampaignType(StrEnum):
 class SessionState(StrEnum):
     """The server-owned review-session state machine.
 
-    RC-1 only reaches `RATED`:
-
         STARTED --rating(4-5)--> RATED (route=GOOGLE)
         STARTED --rating(1-3)--> RATED (route=PRIVATE)
 
-    `COMPLETED` / `ABANDONED` are declared now (RC-3+ drives them: private
-    feedback submitted, review copied, or a sweep of stale sessions) so a
-    later migration doesn't have to alter the enum. The rating transition
-    is only ever allowed from `STARTED` — a second rating POST for the same
-    session is a 409, which is how "a client cannot re-POST a different
-    rating to skip state" is enforced.
+    RC-2 extends the GOOGLE branch to the end of the questionnaire:
+
+        RATED --select >=1 service--> SERVICE_SELECTED
+        SERVICE_SELECTED --first answer--> ANSWERING
+        ANSWERING --all required answered + complete--> QUESTIONNAIRE_COMPLETED
+
+    RC-3 adds the two terminal states, one per branch:
+
+        QUESTIONNAIRE_COMPLETED --submit own words--> REVIEW_COLLECTED   (GOOGLE)
+        RATED --submit private feedback--> PRIVATE_FEEDBACK_SUBMITTED     (PRIVATE)
+
+    `COMPLETED` / `ABANDONED` remain reserved for RC-5 (copy / Google
+    redirect handoff) and RC-7 (stale-session sweep). Every transition is
+    decided on the server; a client that re-POSTs to jump a step gets a
+    409.
     """
 
     STARTED = "STARTED"
     RATED = "RATED"
+    SERVICE_SELECTED = "SERVICE_SELECTED"
+    ANSWERING = "ANSWERING"
+    QUESTIONNAIRE_COMPLETED = "QUESTIONNAIRE_COMPLETED"
+    PRIVATE_FEEDBACK_SUBMITTED = "PRIVATE_FEEDBACK_SUBMITTED"
+    REVIEW_COLLECTED = "REVIEW_COLLECTED"
     COMPLETED = "COMPLETED"
     ABANDONED = "ABANDONED"
 
@@ -52,6 +64,37 @@ class ReviewRoute(StrEnum):
 
     GOOGLE = "GOOGLE"
     PRIVATE = "PRIVATE"
+
+
+class QuestionKind(StrEnum):
+    """The answer shape a questionnaire question expects. A controlled set,
+    not a free string — the public answer validator branches on exactly
+    these three in RC-2."""
+
+    SINGLE_SELECT = "SINGLE_SELECT"
+    MULTI_SELECT = "MULTI_SELECT"
+    TEXT = "TEXT"
+
+
+class QuestionSetVersionStatus(StrEnum):
+    """Lifecycle of one `QuestionSetVersion`. Exactly one `PUBLISHED`
+    version exists per question set at a time (partial-unique index); a
+    session pins the published version at service-selection time and keeps
+    using it even after a newer version is published."""
+
+    DRAFT = "DRAFT"
+    PUBLISHED = "PUBLISHED"
+    ARCHIVED = "ARCHIVED"
+
+
+class QuestionSetGeneratedBy(StrEnum):
+    """How a `QuestionSetVersion`'s questions were authored (RC-2 AI).
+    `MANUAL` = the admin bulk-upsert / seed script. `AI` = an AI-generated
+    draft that a human then published. The generator is a config-time tool
+    only — it is never invoked during the public customer flow."""
+
+    MANUAL = "MANUAL"
+    AI = "AI"
 
 
 class OutboxStatus(StrEnum):

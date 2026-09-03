@@ -10,15 +10,26 @@ from app.core.redis import redis_client
 from app.db.session import get_db
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.business_repository import BusinessRepository
+from app.repositories.business_service_repository import BusinessServiceRepository
 from app.repositories.campaign_repository import CampaignRepository
+from app.repositories.catalog_repository import CatalogRepository
 from app.repositories.location_repository import LocationRepository
+from app.repositories.private_feedback_repository import PrivateFeedbackRepository
+from app.repositories.review_collection_repository import ReviewCollectionRepository
 from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from app.repositories.review_session_repository import ReviewSessionRepository
+from app.repositories.session_questionnaire_repository import SessionQuestionnaireRepository
+from app.services.ai.factory import get_questionnaire_generator
 from app.services.business_context_service import BusinessContextService
 from app.services.business_service import BusinessService
+from app.services.business_service_offering_service import BusinessServiceOfferingService
 from app.services.campaign_service import CampaignService
+from app.services.catalog_service import CatalogService
 from app.services.collector_service import CollectorService
+from app.services.completion_service import CompletionService
 from app.services.location_service import LocationService
+from app.services.questionnaire_draft_service import QuestionnaireDraftService
+from app.services.questionnaire_service import QuestionnaireService
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
 
@@ -49,7 +60,9 @@ get_admin_service_caller = build_admin_service_auth_dependency(
 # Services
 # ----------------------------------------------------------------------
 def get_business_service(db: AsyncSession = Depends(get_db)) -> BusinessService:
-    return BusinessService(business_repo=BusinessRepository(db))
+    return BusinessService(
+        business_repo=BusinessRepository(db), catalog_repo=CatalogRepository(db)
+    )
 
 
 def get_location_service(db: AsyncSession = Depends(get_db)) -> LocationService:
@@ -86,6 +99,64 @@ def get_collector_service(db: AsyncSession = Depends(get_db)) -> CollectorServic
     )
 
 
+def get_catalog_service(db: AsyncSession = Depends(get_db)) -> CatalogService:
+    return CatalogService(
+        catalog_repo=CatalogRepository(db), outbox_repo=ReviewOutboxRepository(db)
+    )
+
+
+def get_questionnaire_draft_service(
+    db: AsyncSession = Depends(get_db),
+) -> QuestionnaireDraftService:
+    return QuestionnaireDraftService(
+        settings=settings,
+        business_repo=BusinessRepository(db),
+        catalog_repo=CatalogRepository(db),
+        context_repo=BusinessContextRepository(db),
+        outbox_repo=ReviewOutboxRepository(db),
+        generator=get_questionnaire_generator(),
+    )
+
+
+def get_business_service_offering_service(
+    db: AsyncSession = Depends(get_db),
+) -> BusinessServiceOfferingService:
+    return BusinessServiceOfferingService(
+        business_repo=BusinessRepository(db),
+        catalog_repo=CatalogRepository(db),
+        offering_repo=BusinessServiceRepository(db),
+    )
+
+
+def get_questionnaire_service(db: AsyncSession = Depends(get_db)) -> QuestionnaireService:
+    return QuestionnaireService(
+        settings=settings,
+        campaign_repo=CampaignRepository(db),
+        location_repo=LocationRepository(db),
+        business_repo=BusinessRepository(db),
+        session_repo=ReviewSessionRepository(db),
+        outbox_repo=ReviewOutboxRepository(db),
+        catalog_repo=CatalogRepository(db),
+        offering_repo=BusinessServiceRepository(db),
+        session_q_repo=SessionQuestionnaireRepository(db),
+    )
+
+
+def get_completion_service(db: AsyncSession = Depends(get_db)) -> CompletionService:
+    return CompletionService(
+        settings=settings,
+        campaign_repo=CampaignRepository(db),
+        location_repo=LocationRepository(db),
+        business_repo=BusinessRepository(db),
+        session_repo=ReviewSessionRepository(db),
+        outbox_repo=ReviewOutboxRepository(db),
+        session_q_repo=SessionQuestionnaireRepository(db),
+        catalog_repo=CatalogRepository(db),
+        private_feedback_repo=PrivateFeedbackRepository(db),
+        review_collection_repo=ReviewCollectionRepository(db),
+    )
+
+
 # ----------------------------------------------------------------------
 # Public-surface IP rate limits (fixed-window, per client IP)
 # ----------------------------------------------------------------------
@@ -106,4 +177,16 @@ rating_rate_limit = build_rate_limit_dependency(
     limit=settings.rating_rate_limit_per_minute,
     window_seconds=60,
     scope="review-rating",
+)
+questionnaire_rate_limit = build_rate_limit_dependency(
+    redis_client,
+    limit=settings.questionnaire_rate_limit_per_minute,
+    window_seconds=60,
+    scope="review-questionnaire",
+)
+completion_rate_limit = build_rate_limit_dependency(
+    redis_client,
+    limit=settings.completion_rate_limit_per_minute,
+    window_seconds=60,
+    scope="review-completion",
 )

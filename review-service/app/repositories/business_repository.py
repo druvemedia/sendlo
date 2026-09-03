@@ -15,9 +15,17 @@ class BusinessRepository:
         self._session = session
 
     async def create(
-        self, *, user_id: uuid.UUID, name: str, description: str | None, niche: str | None
+        self,
+        *,
+        user_id: uuid.UUID,
+        name: str,
+        description: str | None,
+        niche: str | None,
+        niche_id: uuid.UUID | None = None,
     ) -> Business:
-        business = Business(user_id=user_id, name=name, description=description, niche=niche)
+        business = Business(
+            user_id=user_id, name=name, description=description, niche=niche, niche_id=niche_id
+        )
         self._session.add(business)
         await self._session.flush()
         return business

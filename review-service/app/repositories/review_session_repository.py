@@ -50,3 +50,40 @@ class ReviewSessionRepository:
         session.rated_at = rated_at
         await self._session.flush()
         return session
+
+    async def set_state(self, session: ReviewSession, *, state: SessionState) -> ReviewSession:
+        """RC-2 questionnaire transitions. The allowed-transition check is
+        `QuestionnaireService`'s job; this just persists."""
+        session.state = state
+        await self._session.flush()
+        return session
+
+    async def mark_questionnaire_complete(
+        self, session: ReviewSession, *, at: datetime
+    ) -> ReviewSession:
+        session.state = SessionState.QUESTIONNAIRE_COMPLETED
+        session.questionnaire_completed_at = at
+        await self._session.flush()
+        return session
+
+    async def mark_private_feedback_submitted(
+        self, session: ReviewSession, *, at: datetime
+    ) -> ReviewSession:
+        """RC-3 terminal transition on the PRIVATE (1-3 star) branch. The
+        allowed-transition check is `CompletionService`'s job; this just
+        persists."""
+        session.state = SessionState.PRIVATE_FEEDBACK_SUBMITTED
+        session.completed_at = at
+        await self._session.flush()
+        return session
+
+    async def mark_review_collected(
+        self, session: ReviewSession, *, at: datetime
+    ) -> ReviewSession:
+        """RC-3 terminal transition on the GOOGLE (4-5 star) branch. The
+        allowed-transition check is `CompletionService`'s job; this just
+        persists."""
+        session.state = SessionState.REVIEW_COLLECTED
+        session.completed_at = at
+        await self._session.flush()
+        return session

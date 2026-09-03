@@ -12,6 +12,9 @@ class BusinessCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=8000)
     niche: str | None = Field(default=None, max_length=120)
+    # RC-2: the structured catalog niche. Optional — a business can be
+    # created now and pick a niche later.
+    niche_id: UUID | None = None
 
 
 class BusinessUpdateRequest(BaseModel):
@@ -20,6 +23,7 @@ class BusinessUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
     description: str | None = Field(default=None, max_length=8000)
     niche: str | None = Field(default=None, max_length=120)
+    niche_id: UUID | None = None
     is_active: bool | None = None
 
 
@@ -28,6 +32,7 @@ class BusinessResponse(BaseModel):
     name: str
     description: str | None
     niche: str | None
+    niche_id: UUID | None
     is_active: bool
     created_at: datetime
     updated_at: datetime

@@ -13,11 +13,17 @@ Three surfaces, deliberately separate:
 from fastapi import APIRouter
 
 from app.api.v1.console.business_context import router as console_business_context_router
+from app.api.v1.console.business_services import router as console_business_services_router
 from app.api.v1.console.businesses import router as console_businesses_router
 from app.api.v1.console.campaigns import router as console_campaigns_router
 from app.api.v1.console.locations import router as console_locations_router
+from app.api.v1.console.questionnaire_drafts import router as console_questionnaire_drafts_router
 from app.api.v1.internal.business_context import router as internal_business_context_router
+from app.api.v1.internal.catalog import router as internal_catalog_router
+from app.api.v1.internal.questionnaire_drafts import router as internal_questionnaire_drafts_router
 from app.api.v1.public.collector import router as public_collector_router
+from app.api.v1.public.completion import router as public_completion_router
+from app.api.v1.public.questionnaire import router as public_questionnaire_router
 
 api_router = APIRouter()
 
@@ -26,9 +32,15 @@ api_router.include_router(console_businesses_router, tags=["review-businesses"])
 api_router.include_router(console_locations_router, tags=["review-locations"])
 api_router.include_router(console_campaigns_router, tags=["review-campaigns"])
 api_router.include_router(console_business_context_router, tags=["review-business-context"])
+api_router.include_router(console_business_services_router, tags=["review-business-services"])
+api_router.include_router(console_questionnaire_drafts_router, tags=["review-questionnaire-drafts"])
 
 # --- Public collector (no auth, IP rate-limited) ---
 api_router.include_router(public_collector_router, tags=["review-public"])
+api_router.include_router(public_questionnaire_router, tags=["review-public-questionnaire"])
+api_router.include_router(public_completion_router, tags=["review-public-completion"])
 
 # --- Internal (admin-service credential, no public Nginx location) ---
 api_router.include_router(internal_business_context_router, tags=["internal-admin"])
+api_router.include_router(internal_catalog_router, tags=["internal-admin"])
+api_router.include_router(internal_questionnaire_drafts_router, tags=["internal-admin"])

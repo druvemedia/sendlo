@@ -865,12 +865,14 @@ class FreePlanChangedEvent(BaseEvent):
 # ----------------------------------------------------------------------
 # Review Collector (review-service) — RC-1 vocabulary.
 #
-# Only the first three funnel steps are published in RC-1; the rest of the
-# funnel (`review.service_selected`, `review.question_answered`,
-# `review.questionnaire_completed`, `review.private_feedback_submitted`,
-# `review.generation_*`, `review.draft_edited`, `review.copy_clicked`,
-# `review.google_redirect_clicked`) is reserved for RC-2..RC-5 and added
-# here then, same additive pattern as `gmb.*`/`whatsapp.*` above.
+# Only the first three funnel steps are published in RC-1. RC-2 added
+# `review.service_selected`, `review.question_answered`,
+# `review.questionnaire_completed`; RC-2 AI added the config-time
+# `review.questionnaire_published`; RC-3 added `review.private_feedback_submitted`
+# and `review.review_collected` (the two terminal funnel steps). Still
+# reserved for RC-4..RC-5: `review.generation_*`, `review.draft_edited`,
+# `review.copy_clicked`, `review.google_redirect_clicked` — added here then,
+# same additive pattern as `gmb.*`/`whatsapp.*` above.
 #
 # Every event carries the full correlation chain
 # (`business_id -> location_id -> campaign_id -> session_id`) as plain
@@ -932,6 +934,134 @@ class ReviewRatingSelectedEvent(BaseEvent):
     route: Literal["GOOGLE", "PRIVATE"]
 
 
+class ReviewServiceSelectedEvent(BaseEvent):
+    """Published by review-service (RC-2) when a customer on the GOOGLE
+    route picks the service(s) they used, before the service-specific
+    questionnaire. `question_set_version_ids` records exactly which
+    immutable questionnaire version each service was pinned to for this
+    session.
+    """
+
+    event_name: Literal["review.service_selected"] = "review.service_selected"
+
+    business_id: str
+    location_id: str
+    campaign_id: str
+    session_id: str
+    service_ids: list[str]
+    service_slugs: list[str]
+    question_set_version_ids: list[str]
+
+
+class ReviewQuestionAnsweredEvent(BaseEvent):
+    """Published by review-service (RC-2) the first time a given
+    questionnaire question is answered in a session. Deliberately carries
+    no answer content (a text answer can be personal) — only which
+    question, of which pinned version, and its type.
+    """
+
+    event_name: Literal["review.question_answered"] = "review.question_answered"
+
+    business_id: str
+    location_id: str
+    campaign_id: str
+    session_id: str
+    question_id: str
+    question_set_version_id: str
+    question_kind: Literal["SINGLE_SELECT", "MULTI_SELECT", "TEXT"]
+
+
+class ReviewQuestionnaireCompletedEvent(BaseEvent):
+    """Published by review-service (RC-2) when every required question
+    across the session's selected services has a valid answer and the
+    customer completes the questionnaire.
+    """
+
+    event_name: Literal["review.questionnaire_completed"] = "review.questionnaire_completed"
+
+    business_id: str
+    location_id: str
+    campaign_id: str
+    session_id: str
+    service_ids: list[str]
+    question_count: int
+    answered_count: int
+
+
+class ReviewQuestionnairePublishedEvent(BaseEvent):
+    """Published by review-service (RC-2 AI) when a questionnaire version
+    goes live for a service — via the admin bulk-upsert (`generated_by`
+    MANUAL) or by publishing an AI-generated draft (`generated_by` AI).
+
+    This is a **configuration-time** event, not a customer-funnel event, so
+    it carries no session/campaign/location — only which service, which
+    version, and how it was authored. Carries no question text.
+    `business_id` is null for the global catalog template and set for a
+    per-business questionnaire override.
+    """
+
+    event_name: Literal["review.questionnaire_published"] = "review.questionnaire_published"
+
+    business_id: str | None = None
+    service_id: str
+    service_slug: str
+    question_set_version_id: str
+    previous_version_id: str | None = None
+    generated_by: Literal["MANUAL", "AI"]
+    question_count: int
+
+
+class ReviewPrivateFeedbackSubmittedEvent(BaseEvent):
+    """Published by review-service (RC-3) when a customer on the PRIVATE
+    route (rating 1-3) submits their private feedback
+    (`POST /api/v1/r/{public_token}/feedback`). The terminal step of the
+    private-feedback branch.
+
+    Deliberately carries NO feedback text — only the rating, the new
+    `private_feedback` row id, and the text length. Emitted exactly once,
+    on first submission; an idempotent replay emits nothing.
+    """
+
+    event_name: Literal["review.private_feedback_submitted"] = "review.private_feedback_submitted"
+
+    business_id: str
+    location_id: str
+    campaign_id: str
+    session_id: str
+    rating: int
+    private_feedback_id: str
+    text_length: int
+
+
+class ReviewCollectedEvent(BaseEvent):
+    """Published by review-service (RC-3) when a customer on the GOOGLE
+    route (rating 4-5) submits their own words after completing the
+    questionnaire (`POST /api/v1/r/{public_token}/words`). The terminal
+    step of the happy-path branch.
+
+    Deliberately carries NO customer words — only the rating, the new
+    `review_collections` row id, the pinned service / questionnaire-version
+    ids and answer counts (all server-derived from the session's RC-2
+    pinned record, never from the client), and the length of the words.
+    Emitted exactly once, on first submission; an idempotent replay emits
+    nothing.
+    """
+
+    event_name: Literal["review.review_collected"] = "review.review_collected"
+
+    business_id: str
+    location_id: str
+    campaign_id: str
+    session_id: str
+    rating: int
+    review_collection_id: str
+    service_ids: list[str]
+    question_set_version_ids: list[str]
+    question_count: int
+    answered_count: int
+    words_length: int
+
+
 EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     InstagramAccountConnectedEvent.model_fields["event_name"].default: InstagramAccountConnectedEvent,
     InstagramAccountProfileSnapshotEvent.model_fields["event_name"].default: InstagramAccountProfileSnapshotEvent,
@@ -973,4 +1103,10 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     ReviewPageViewedEvent.model_fields["event_name"].default: ReviewPageViewedEvent,
     ReviewSessionStartedEvent.model_fields["event_name"].default: ReviewSessionStartedEvent,
     ReviewRatingSelectedEvent.model_fields["event_name"].default: ReviewRatingSelectedEvent,
+    ReviewServiceSelectedEvent.model_fields["event_name"].default: ReviewServiceSelectedEvent,
+    ReviewQuestionAnsweredEvent.model_fields["event_name"].default: ReviewQuestionAnsweredEvent,
+    ReviewQuestionnaireCompletedEvent.model_fields["event_name"].default: ReviewQuestionnaireCompletedEvent,
+    ReviewQuestionnairePublishedEvent.model_fields["event_name"].default: ReviewQuestionnairePublishedEvent,
+    ReviewPrivateFeedbackSubmittedEvent.model_fields["event_name"].default: ReviewPrivateFeedbackSubmittedEvent,
+    ReviewCollectedEvent.model_fields["event_name"].default: ReviewCollectedEvent,
 }
