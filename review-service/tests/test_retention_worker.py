@@ -7,7 +7,12 @@ then wipes and disposes the engine before the loop closes.
 """
 
 import asyncio
+import os
 import secrets
+import signal
+import subprocess
+import sys
+import time
 import uuid
 from datetime import timedelta
 
@@ -298,3 +303,59 @@ def test_heartbeat_reflects_database_health_and_recovers():
     unhealthy_touched, recovered_touched = asyncio.run(impl())
     assert unhealthy_touched is False
     assert recovered_touched is True
+
+
+# ----------------------------------------------------------------------
+# RC-9: graceful SIGTERM handling
+#
+# Spawned as a genuine, separate OS process — the same way this worker
+# actually receives `SIGTERM` in production (`docker stop` signals the
+# *container's* process, never the API/test process). An in-process
+# `os.kill(os.getpid(), ...)` variant was tried first and works, but an
+# asyncpg connection opened by this same pytest process's long-lived
+# `run_forever()` task can — rarely, and not necessarily during *this*
+# test's own execution — leave the module-singleton `database` connection
+# pool other tests in this session share in a bad state (a class of
+# asyncio/asyncpg cross-loop hazard, not a defect in the SIGTERM handling
+# itself). A real child process fully isolates the worker's event loop,
+# connection pool, and signal handling from pytest's, which is both safer
+# and a more faithful reproduction of how this signal actually arrives.
+# ----------------------------------------------------------------------
+def test_sigterm_causes_graceful_shutdown_not_a_kill():
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "app.workers.retention_worker"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        # Generous margin for the process to import and reach
+        # `loop.add_signal_handler` (synchronous, before the worker's
+        # first `await`) — not required for correctness, just to avoid
+        # signalling before it's listening.
+        time.sleep(2.0)
+        assert proc.poll() is None, f"worker exited early:\n{proc.stdout.read() if proc.stdout else ''}"
+
+        proc.send_signal(signal.SIGTERM)
+
+        try:
+            returncode = proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+            raise AssertionError(
+                "retention_worker did not exit within 10s of SIGTERM "
+                "(had to be killed) — shutdown was not graceful"
+            )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+    output = proc.stdout.read() if proc.stdout else ""
+    # Exit code 0 = `run_forever()` returned normally (its `finally:` —
+    # heartbeat cancel, `database.dispose()` — ran to completion without
+    # raising), not the OS default terminate action (which would show up
+    # as a negative/signal-killed return code).
+    assert returncode == 0, f"expected graceful exit (0), got {returncode}:\n{output}"
+    assert "review_retention_worker.sigterm_received" in output, output

@@ -8,7 +8,7 @@ row, or vice versa. `list_due` / `mark_*` / `schedule_retry` are driven by
 
 from datetime import datetime
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import OutboxStatus
@@ -69,3 +69,34 @@ class ReviewOutboxRepository:
         row.last_error = error
         row.processed_at = now
         await self._session.flush()
+
+    # ------------------------------------------------------------------
+    # RC-9: operational visibility, folded into `GET /health` — read-only,
+    # no write, no new endpoint.
+    # ------------------------------------------------------------------
+    async def count_failed(self) -> int:
+        """How many rows have permanently exhausted publish retries.
+        FAILED rows are retained forever (RC-7 never prunes them), so this
+        count only grows until an operator investigates."""
+        return int(
+            await self._session.scalar(
+                select(func.count())
+                .select_from(ReviewOutbox)
+                .where(ReviewOutbox.processing_status == OutboxStatus.FAILED)
+            )
+            or 0
+        )
+
+    async def oldest_pending_age_seconds(self, *, now: datetime) -> float | None:
+        """Age, in seconds, of the oldest still-PENDING row — `None` if
+        there is none. A large value means the publisher is stuck or far
+        behind, not merely mid-backoff (capped exponential backoff tops out
+        at 1h between attempts, `outbox_max_publish_attempts` attempts)."""
+        oldest_created_at = await self._session.scalar(
+            select(func.min(ReviewOutbox.created_at)).where(
+                ReviewOutbox.processing_status == OutboxStatus.PENDING
+            )
+        )
+        if oldest_created_at is None:
+            return None
+        return (now - oldest_created_at).total_seconds()

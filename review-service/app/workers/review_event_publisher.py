@@ -14,10 +14,17 @@ Per due PENDING row:
   2. Publish it. On a transient publish error, apply capped exponential
      backoff (`next_retry_at`); after `outbox_max_publish_attempts`, FAILED.
   3. On success, PUBLISHED.
+
+RC-9: `run_forever` traps `SIGTERM` locally (no `shared-lib` change) so
+`docker stop` lets the current wait break immediately and the existing
+`finally:` cleanup (heartbeat cancel, RabbitMQ/Redis close, engine
+dispose) run, instead of the OS killing the process outright. No change
+to `run_once` or its per-row error handling in `_process_row`.
 """
 
 import asyncio
 import contextlib
+import signal
 from datetime import timedelta
 
 from app.core.config import Settings, get_settings
@@ -96,12 +103,28 @@ async def run_forever() -> None:
         extra={"poll_interval": settings.outbox_poll_interval_seconds},
     )
 
+    shutdown = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _handle_sigterm() -> None:
+        logger.info("review_event_publisher.sigterm_received")
+        shutdown.set()
+
+    loop.add_signal_handler(signal.SIGTERM, _handle_sigterm)
+
     try:
-        while True:
+        while not shutdown.is_set():
             processed = await run_once(settings=settings)
             if processed == 0:
-                await asyncio.sleep(settings.outbox_poll_interval_seconds)
+                # Interruptible sleep: a SIGTERM sets `shutdown` and this
+                # returns immediately instead of waiting out the full
+                # poll interval.
+                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):  # noqa: UP041 - explicit for clarity
+                    await asyncio.wait_for(
+                        shutdown.wait(), timeout=settings.outbox_poll_interval_seconds
+                    )
     finally:
+        loop.remove_signal_handler(signal.SIGTERM)
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await heartbeat_task

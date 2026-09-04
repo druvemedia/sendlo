@@ -15,11 +15,18 @@ A failing batch is logged and ends that phase for the tick; the same rows
 are re-selected next tick (both passes are idempotent). One poison row can
 never wedge the worker.
 
+RC-9: `run_forever` traps `SIGTERM` locally (no `shared-lib` change) so
+`docker stop` lets the current wait break immediately and the existing
+`finally:` cleanup (heartbeat cancel, engine dispose) run, instead of the
+OS killing the process outright. No change to `run_once`, batch limits,
+transaction boundaries, or per-batch failure isolation.
+
 Same `run_once` / `run_forever` shape as `review_event_publisher.py`.
 """
 
 import asyncio
 import contextlib
+import signal
 
 from app.core.config import Settings, get_settings
 from app.db.session import database
@@ -107,16 +114,32 @@ async def run_forever() -> None:
         },
     )
 
+    shutdown = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _handle_sigterm() -> None:
+        logger.info("review_retention_worker.sigterm_received")
+        shutdown.set()
+
+    loop.add_signal_handler(signal.SIGTERM, _handle_sigterm)
+
     try:
-        while True:
+        while not shutdown.is_set():
             try:
                 stats = await run_once(settings=settings)
             except Exception:  # noqa: BLE001 - a failed tick must not kill the worker
                 logger.exception("review_retention.tick_failed")
                 stats = RetentionStats()
             if stats.total_processed == 0:
-                await asyncio.sleep(settings.retention_poll_interval_seconds)
+                # Interruptible sleep: a SIGTERM sets `shutdown` and this
+                # returns immediately instead of waiting out the full
+                # (up to 1h) poll interval.
+                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):  # noqa: UP041 - explicit for clarity
+                    await asyncio.wait_for(
+                        shutdown.wait(), timeout=settings.retention_poll_interval_seconds
+                    )
     finally:
+        loop.remove_signal_handler(signal.SIGTERM)
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await heartbeat_task

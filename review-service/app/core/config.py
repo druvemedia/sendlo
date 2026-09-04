@@ -164,6 +164,24 @@ class Settings(BaseServiceSettings):
         default=10, alias="REVIEW_OUTBOX_MAX_PUBLISH_ATTEMPTS"
     )
 
+    # --- RC-9: outbox publishing visibility, folded into `GET /health` as
+    # one boolean (`outbox_publishing`) — not a new endpoint. Both are
+    # thresholds, not zero-tolerance flags: a handful of FAILED rows or a
+    # row still inside a normal backoff cycle must NOT flip health.
+    # `outbox_publishing = failed_count < FAILED_ALERT_THRESHOLD AND
+    # (oldest_pending_age_seconds is None OR < STALE_PENDING_SECONDS)`.
+    # Capped exponential backoff tops out at 1h between attempts with
+    # `outbox_max_publish_attempts` (10) attempts, so a single row can
+    # legitimately stay PENDING for a few hours under a real RabbitMQ
+    # outage before succeeding or exhausting retries — the staleness
+    # default is set well beyond that worst case. ---
+    outbox_failed_alert_threshold: int = Field(
+        default=5, alias="REVIEW_OUTBOX_FAILED_ALERT_THRESHOLD"
+    )
+    outbox_stale_pending_seconds: int = Field(
+        default=21600, alias="REVIEW_OUTBOX_STALE_PENDING_SECONDS"
+    )
+
     # --- AI review generation (RC-4) — placeholders only; nothing in RC-1
     # reads these. RC-4 wires a concrete provider under
     # `app/services/ai/providers/` behind `app/services/ai/factory.py`. ---
