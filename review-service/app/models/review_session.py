@@ -13,7 +13,7 @@ as far as `RATED`.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, SmallInteger, String, UniqueConstraint
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, SmallInteger, String, text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -77,12 +77,27 @@ class ReviewSession(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # App-set (`utcnow() + session_ttl_hours`), not a server default — the
-    # rating endpoint rejects a session past this (410), and RC-7's sweeper
-    # deletes it.
+    # rating endpoint rejects a session past this (410).
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # RC-7: set by `review-retention-worker` once this session's customer
+    # free-text and weak identifiers have been redacted. The single
+    # idempotency marker — `redacted_at IS NOT NULL` means cleanup is done.
+    # Redaction also blanks `session_token` to '', so its uniqueness is
+    # enforced by a partial index restricted to `redacted_at IS NULL`.
+    redacted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
-        UniqueConstraint("session_token", name="uq_review_sessions_session_token"),
+        Index(
+            "uq_review_sessions_session_token",
+            "session_token",
+            unique=True,
+            postgresql_where=text("redacted_at IS NULL"),
+        ),
         Index("ix_review_sessions_campaign_id", "campaign_id"),
         Index("ix_review_sessions_campaign_state", "campaign_id", "state"),
+        Index(
+            "ix_review_sessions_redact_candidates",
+            "started_at",
+            postgresql_where=text("redacted_at IS NULL"),
+        ),
     )

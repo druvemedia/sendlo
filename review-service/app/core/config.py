@@ -105,6 +105,32 @@ class Settings(BaseServiceSettings):
         default=30, alias="REVIEW_HANDOFF_RATE_LIMIT"
     )
 
+    # --- RC-6 owner analytics (read-only, creator JWT, live queries over
+    # this service's own operational tables). Caps the width of a requested
+    # date range so a group-by scan stays bounded. ---
+    review_analytics_max_range_days: int = Field(
+        default=366, alias="REVIEW_ANALYTICS_MAX_RANGE_DAYS"
+    )
+
+    # --- RC-7 retention (`review-retention-worker`): redacts customer
+    # free-text + weak session identifiers from aged sessions, and prunes
+    # long-PUBLISHED `review_outbox` rows. Postgres-only maintenance — no
+    # session row is ever deleted. These are ENGINEERING DEFAULTS, not a
+    # stated legal/product retention policy; set per policy. ---
+    retention_redact_after_days: int = Field(
+        default=90, alias="REVIEW_RETENTION_REDACT_AFTER_DAYS"
+    )
+    retention_outbox_published_after_days: int = Field(
+        default=14, alias="REVIEW_RETENTION_OUTBOX_PUBLISHED_AFTER_DAYS"
+    )
+    retention_batch_size: int = Field(default=500, alias="REVIEW_RETENTION_BATCH_SIZE")
+    retention_max_batches_per_tick: int = Field(
+        default=50, alias="REVIEW_RETENTION_MAX_BATCHES_PER_TICK"
+    )
+    retention_poll_interval_seconds: float = Field(
+        default=3600.0, alias="REVIEW_RETENTION_POLL_INTERVAL_SECONDS"
+    )
+
     # Ops/policy assertion only — the app cannot enforce provider-side
     # retention. A future real-provider adapter may check this.
     review_ai_provider_zero_retention: bool = Field(

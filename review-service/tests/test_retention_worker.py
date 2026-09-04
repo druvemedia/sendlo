@@ -1,0 +1,233 @@
+"""Tests for `app/workers/retention_worker.py`.
+
+`run_once` drives the module-singleton `database` engine (its own
+connection), so — like `test_outbox_publisher.py` — each test wraps its
+whole async body in one `asyncio.run` loop, commits real rows, asserts,
+then wipes and disposes the engine before the loop closes.
+"""
+
+import asyncio
+import secrets
+import uuid
+from datetime import timedelta
+
+from sqlalchemy import text, update
+
+from app.core.config import get_settings
+from app.db.session import database
+from app.models.enums import OutboxStatus
+from app.models.review_outbox import ReviewOutbox
+from app.models.review_session import ReviewSession
+from app.repositories.review_outbox_repository import ReviewOutboxRepository
+from app.workers import retention_worker as worker
+from sendlo_shared.event_bus import ReviewRatingSelectedEvent
+from sendlo_shared.utils import utcnow
+
+
+def _event() -> ReviewRatingSelectedEvent:
+    return ReviewRatingSelectedEvent(
+        business_id=str(uuid.uuid4()),
+        location_id=str(uuid.uuid4()),
+        campaign_id=str(uuid.uuid4()),
+        session_id=str(uuid.uuid4()),
+        rating=5,
+        route="GOOGLE",
+    )
+
+
+async def _wipe_outbox() -> None:
+    async with database.session_scope() as s:
+        await s.execute(ReviewOutbox.__table__.delete())
+
+
+async def _seed_published(n: int, *, processed_days_ago: int) -> None:
+    async with database.session_scope() as s:
+        repo = ReviewOutboxRepository(s)
+        for _ in range(n):
+            row = await repo.enqueue(_event())
+            await s.execute(
+                update(ReviewOutbox)
+                .where(ReviewOutbox.id == row.id)
+                .values(
+                    processing_status=OutboxStatus.PUBLISHED,
+                    processed_at=utcnow() - timedelta(days=processed_days_ago),
+                )
+            )
+
+
+# ----------------------------------------------------------------------
+# Outbox prune path (FK-free)
+# ----------------------------------------------------------------------
+def test_run_once_prunes_old_published_outbox():
+    async def impl():
+        await _wipe_outbox()
+        await _seed_published(3, processed_days_ago=30)
+        await _seed_published(2, processed_days_ago=1)  # too recent
+
+        stats = await worker.run_once()
+
+        async with database.session_scope() as s:
+            remaining = list(await s.scalars(text("SELECT id FROM review.review_outbox")))
+        await _wipe_outbox()
+        await database.dispose()
+        return stats, len(remaining)
+
+    stats, remaining = asyncio.run(impl())
+    assert stats.outbox_pruned == 3
+    assert remaining == 2
+
+
+def test_run_once_respects_max_batches_per_tick():
+    async def impl():
+        await _wipe_outbox()
+        await _seed_published(5, processed_days_ago=30)
+
+        small = get_settings().model_copy(
+            update={"retention_batch_size": 1, "retention_max_batches_per_tick": 2}
+        )
+        first = await worker.run_once(settings=small)
+        second = await worker.run_once(settings=small)
+        third = await worker.run_once(settings=small)
+
+        await _wipe_outbox()
+        await database.dispose()
+        return first.outbox_pruned, second.outbox_pruned, third.outbox_pruned
+
+    a, b, c = asyncio.run(impl())
+    assert (a, b, c) == (2, 2, 1)
+
+
+def test_batch_failure_is_isolated(monkeypatch):
+    async def impl():
+        await _wipe_outbox()
+        await _seed_published(4, processed_days_ago=30)
+
+        small = get_settings().model_copy(
+            update={"retention_batch_size": 1, "retention_max_batches_per_tick": 10}
+        )
+
+        real = worker.RetentionRepository.delete_published_outbox
+        calls = {"n": 0}
+
+        async def flaky(self, **kw):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("boom")
+            return await real(self, **kw)
+
+        monkeypatch.setattr(worker.RetentionRepository, "delete_published_outbox", flaky)
+
+        stats = await worker.run_once(settings=small)  # must not raise
+
+        async with database.session_scope() as s:
+            remaining = len(list(await s.scalars(text("SELECT id FROM review.review_outbox"))))
+        await _wipe_outbox()
+        await database.dispose()
+        return stats.outbox_pruned, remaining
+
+    pruned, remaining = asyncio.run(impl())
+    assert pruned == 1  # first batch committed
+    assert remaining == 3  # failing batch rolled back, rest untouched this tick
+
+
+# ----------------------------------------------------------------------
+# Redaction path (needs a committed FK graph; cleaned via businesses cascade)
+# ----------------------------------------------------------------------
+def test_run_once_redacts_aged_session_end_to_end():
+    async def impl():
+        biz_id = uuid.uuid4()
+        async with database.session_scope() as s:
+            await s.execute(
+                text(
+                    "INSERT INTO review.businesses (id, user_id, name, is_active) "
+                    "VALUES (:id, :uid, 'RC7 WK', true)"
+                ),
+                {"id": str(biz_id), "uid": str(uuid.uuid4())},
+            )
+            loc_id = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO review.locations (id, business_id, name, is_active) "
+                    "VALUES (:id, :b, 'L', true)"
+                ),
+                {"id": str(loc_id), "b": str(biz_id)},
+            )
+            camp_id = uuid.uuid4()
+            await s.execute(
+                text(
+                    "INSERT INTO review.campaigns (id, location_id, name, public_token, is_active) "
+                    "VALUES (:id, :l, 'C', :tok, true)"
+                ),
+                {"id": str(camp_id), "l": str(loc_id), "tok": secrets.token_urlsafe(16)},
+            )
+            sess_id = uuid.uuid4()
+            old = utcnow() - timedelta(days=200)
+            await s.execute(
+                text(
+                    "INSERT INTO review.review_sessions "
+                    "(id, campaign_id, session_token, state, started_at, expires_at, ip_hash) "
+                    "VALUES (:id, :c, :tok, 'STARTED', :old, :exp, 'deadbeef')"
+                ),
+                {
+                    "id": str(sess_id),
+                    "c": str(camp_id),
+                    "tok": secrets.token_urlsafe(24),
+                    "old": old,
+                    "exp": old + timedelta(hours=24),
+                },
+            )
+
+        stats = await worker.run_once()
+
+        async with database.session_scope() as s:
+            row = await s.get(ReviewSession, sess_id)
+            redacted = (row.redacted_at is not None, row.session_token, row.ip_hash)
+            await s.execute(
+                text("DELETE FROM review.businesses WHERE id = :id"), {"id": str(biz_id)}
+            )
+        await database.dispose()
+        return stats.sessions_redacted, redacted
+
+    n, (marked, token, ip_hash) = asyncio.run(impl())
+    assert n == 1
+    assert marked is True
+    assert token == ""
+    assert ip_hash is None
+
+
+# ----------------------------------------------------------------------
+# run_forever lifecycle
+# ----------------------------------------------------------------------
+def test_run_forever_starts_heartbeat_and_stops_cleanly():
+    async def impl():
+        import os
+
+        from sendlo_shared.health import DEFAULT_HEARTBEAT_PATH
+
+        try:
+            os.remove(DEFAULT_HEARTBEAT_PATH)
+        except FileNotFoundError:
+            pass
+
+        fast = get_settings().model_copy(update={"retention_poll_interval_seconds": 0.1})
+        import app.core.config as cfg
+
+        cfg.get_settings.cache_clear()
+        # patch the module-level get_settings the worker calls
+        orig = worker.get_settings
+        worker.get_settings = lambda: fast
+        task = asyncio.create_task(worker.run_forever())
+        try:
+            await asyncio.sleep(0.5)
+            beat_exists = os.path.exists(DEFAULT_HEARTBEAT_PATH)
+        finally:
+            worker.get_settings = orig
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        await database.dispose()
+        return beat_exists
+
+    assert asyncio.run(impl()) is True

@@ -186,3 +186,42 @@ personal workspace," before ever being made required. See
 - `core` schema tables are new; nothing reads or writes them until the
   Core Platform Service exists, so there is zero compatibility risk in
   adding them.
+
+## 7. Review Collector operational retention (RC-7)
+
+The Review Collector's operational tables (`review_sessions` and its
+`ON DELETE CASCADE` children) grow one row-set per QR scan. RC-7 bounds
+customer-content lifetime **without deleting any session row**, run by the
+dedicated `review-retention-worker` process (Postgres-only; no RabbitMQ,
+no Redis).
+
+- **`retention_anchor_at`** — the retention clock for a session is its
+  *latest lifecycle timestamp*: `GREATEST(started_at, rated_at,
+  questionnaire_completed_at, completed_at)` (Postgres `GREATEST` ignores
+  NULLs; `started_at` is always set). This deliberately means the clock
+  starts from last customer activity / completion, not session creation
+  or expiry.
+- **Redaction (default 90 days past the anchor)** — customer free-text
+  (`review_collections.customer_words` → `''`, `private_feedback.feedback_text`
+  → `''`, `session_answers.text_value` → `NULL`, `generated_reviews.generated_text`
+  / `edited_text` / `input_snapshot` → `NULL`) and weak session
+  identifiers (`review_sessions.ip_hash` / `device` / `referrer` → `NULL`,
+  `session_token` → `''`, plus `review_handoffs.google_review_url` → `NULL`)
+  are cleared in place; `review_sessions.redacted_at` is stamped as the
+  single idempotency marker. Structural columns are untouched, so the RC-6
+  owner analytics remain numerically identical (the `reviews_edited` metric
+  is anchored on the content-free `edited_at`, not on `edited_text`).
+- **Published-outbox pruning (default 14 days)** — `review_outbox` rows
+  that have been `PUBLISHED` past the window are deleted. `PENDING` and
+  `FAILED` rows are always retained.
+- **Schema delta** — one additive nullable column `review_sessions.redacted_at`;
+  the global `UNIQUE (session_token)` becomes a partial unique index
+  `WHERE redacted_at IS NULL` (redacted rows share the `''` sentinel; no
+  code path resolves a session by `''`); two partial support indexes. No
+  new table, no enum, no `session_state` value, no destructive migration.
+- **Not a promise of archival** — Review Collector does not retain
+  generated or edited review text indefinitely; it is operational
+  customer content and is redacted on the schedule above. A permanent
+  review archive, if required, is a separate architecture.
+- The 90 / 14-day windows are **engineering defaults** (`REVIEW_RETENTION_*`
+  env), pending a stated business/legal retention policy.

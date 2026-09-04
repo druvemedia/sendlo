@@ -303,6 +303,22 @@ services:
       - ./review-service/.env
     healthcheck: *worker-healthcheck
 
+  # RC-7: redacts customer free-text + weak session identifiers from aged
+  # review sessions, and prunes long-PUBLISHED `review.review_outbox` rows.
+  # Postgres-only maintenance — no RabbitMQ, no Redis, and no session row is
+  # ever deleted. Separate process from review-event-publisher: a slow bulk
+  # UPDATE/DELETE here must never stall event publishing.
+  review-retention-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: review-service/Dockerfile
+    container_name: sendlo-review-retention-worker
+    command: ["python", "-m", "app.workers.retention_worker"]
+    env_file:
+      - ./review-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- Analytics Platform ---
   analytics-service:
     <<: *service-defaults

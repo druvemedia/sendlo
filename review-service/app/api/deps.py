@@ -12,6 +12,7 @@ from app.repositories.business_context_repository import BusinessContextReposito
 from app.repositories.business_repository import BusinessRepository
 from app.repositories.business_service_repository import BusinessServiceRepository
 from app.repositories.campaign_repository import CampaignRepository
+from app.repositories.analytics_repository import AnalyticsRepository
 from app.repositories.catalog_repository import CatalogRepository
 from app.repositories.generated_review_repository import GeneratedReviewRepository
 from app.repositories.location_repository import LocationRepository
@@ -22,6 +23,7 @@ from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from app.repositories.review_session_repository import ReviewSessionRepository
 from app.repositories.session_questionnaire_repository import SessionQuestionnaireRepository
 from app.services.ai.factory import get_questionnaire_generator, get_review_generator
+from app.services.analytics_service import AnalyticsService
 from app.services.business_context_service import BusinessContextService
 from app.services.business_service import BusinessService
 from app.services.business_service_offering_service import BusinessServiceOfferingService
@@ -179,6 +181,14 @@ def get_review_generation_service(
         review_collection_repo=ReviewCollectionRepository(db),
         generated_review_repo=GeneratedReviewRepository(db),
         generator=get_review_generator(),
+    )
+
+
+def get_analytics_service(db: AsyncSession = Depends(get_db)) -> AnalyticsService:
+    return AnalyticsService(
+        settings=settings,
+        business_repo=BusinessRepository(db),
+        analytics_repo=AnalyticsRepository(db),
     )
 
 

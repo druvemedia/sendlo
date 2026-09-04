@@ -12,6 +12,7 @@ Three surfaces, deliberately separate:
 
 from fastapi import APIRouter
 
+from app.api.v1.console.analytics import router as console_analytics_router
 from app.api.v1.console.business_context import router as console_business_context_router
 from app.api.v1.console.business_services import router as console_business_services_router
 from app.api.v1.console.businesses import router as console_businesses_router
@@ -36,6 +37,7 @@ api_router.include_router(console_campaigns_router, tags=["review-campaigns"])
 api_router.include_router(console_business_context_router, tags=["review-business-context"])
 api_router.include_router(console_business_services_router, tags=["review-business-services"])
 api_router.include_router(console_questionnaire_drafts_router, tags=["review-questionnaire-drafts"])
+api_router.include_router(console_analytics_router, tags=["review-analytics"])
 
 # --- Public collector (no auth, IP rate-limited) ---
 api_router.include_router(public_collector_router, tags=["review-public"])

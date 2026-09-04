@@ -12,7 +12,7 @@ happened to deliver.
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Enum, Index, Integer, String, Text
+from sqlalchemy import DateTime, Enum, Index, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -51,4 +51,14 @@ class ReviewOutbox(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    __table_args__ = (Index("ix_review_outbox_processing_status", "processing_status"),)
+    __table_args__ = (
+        Index("ix_review_outbox_processing_status", "processing_status"),
+        # RC-7: `review-retention-worker` prunes rows that have been
+        # PUBLISHED longer than the configured window. PENDING / FAILED
+        # rows are never in that predicate.
+        Index(
+            "ix_review_outbox_published_processed",
+            "processed_at",
+            postgresql_where=text("processing_status = 'PUBLISHED'"),
+        ),
+    )
