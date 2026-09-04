@@ -24,6 +24,8 @@ from app.api.v1.internal.questionnaire_drafts import router as internal_question
 from app.api.v1.public.collector import router as public_collector_router
 from app.api.v1.public.completion import router as public_completion_router
 from app.api.v1.public.questionnaire import router as public_questionnaire_router
+from app.api.v1.public.review_generation import router as public_review_generation_router
+from app.api.v1.public.review_handoff import router as public_review_handoff_router
 
 api_router = APIRouter()
 
@@ -39,6 +41,8 @@ api_router.include_router(console_questionnaire_drafts_router, tags=["review-que
 api_router.include_router(public_collector_router, tags=["review-public"])
 api_router.include_router(public_questionnaire_router, tags=["review-public-questionnaire"])
 api_router.include_router(public_completion_router, tags=["review-public-completion"])
+api_router.include_router(public_review_generation_router, tags=["review-public-generation"])
+api_router.include_router(public_review_handoff_router, tags=["review-public-handoff"])
 
 # --- Internal (admin-service credential, no public Nginx location) ---
 api_router.include_router(internal_business_context_router, tags=["internal-admin"])

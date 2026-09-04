@@ -9,6 +9,11 @@ publication.
 from sendlo_shared.event_bus import (
     EVENT_REGISTRY,
     ReviewCollectedEvent,
+    ReviewCopiedEvent,
+    ReviewEditedEvent,
+    ReviewGeneratedEvent,
+    ReviewGenerationFailedEvent,
+    ReviewGoogleRedirectedEvent,
     ReviewPageViewedEvent,
     ReviewPrivateFeedbackSubmittedEvent,
     ReviewQuestionAnsweredEvent,
@@ -86,6 +91,52 @@ _REVIEW_COLLECTED = ReviewCollectedEvent(
     answered_count=4,
     words_length=88,
 )
+_REVIEW_GENERATED = ReviewGeneratedEvent(
+    business_id="b1",
+    location_id="l1",
+    campaign_id="c1",
+    session_id="s1",
+    rating=5,
+    generated_review_id="gr1",
+    attempt=2,
+    provider="template",
+    model="structural-v1",
+    generated_text_length=140,
+)
+_REVIEW_GENERATION_FAILED = ReviewGenerationFailedEvent(
+    business_id="b1",
+    location_id="l1",
+    campaign_id="c1",
+    session_id="s1",
+    attempt=3,
+    error_kind="TIMEOUT",
+)
+_REVIEW_EDITED = ReviewEditedEvent(
+    business_id="b1",
+    location_id="l1",
+    campaign_id="c1",
+    session_id="s1",
+    generated_review_id="gr1",
+    edited_text_length=155,
+)
+_REVIEW_COPIED = ReviewCopiedEvent(
+    business_id="b1",
+    location_id="l1",
+    campaign_id="c1",
+    session_id="s1",
+    generated_review_id="gr1",
+    source="EDITED",
+    effective_text_length=155,
+    copy_count=2,
+)
+_REVIEW_GOOGLE_REDIRECTED = ReviewGoogleRedirectedEvent(
+    business_id="b1",
+    location_id="l1",
+    campaign_id="c1",
+    session_id="s1",
+    generated_review_id="gr1",
+    redirect_count=1,
+)
 
 # The funnel events (carry the full customer correlation chain).
 _FUNNEL = (
@@ -97,6 +148,11 @@ _FUNNEL = (
     _QUESTIONNAIRE_COMPLETED,
     _PRIVATE_FEEDBACK_SUBMITTED,
     _REVIEW_COLLECTED,
+    _REVIEW_GENERATED,
+    _REVIEW_GENERATION_FAILED,
+    _REVIEW_EDITED,
+    _REVIEW_COPIED,
+    _REVIEW_GOOGLE_REDIRECTED,
 )
 _ALL = (*_FUNNEL, _QUESTIONNAIRE_PUBLISHED)
 
@@ -114,6 +170,112 @@ def test_all_names_are_registered():
         is ReviewPrivateFeedbackSubmittedEvent
     )
     assert EVENT_REGISTRY["review.review_collected"] is ReviewCollectedEvent
+    assert EVENT_REGISTRY["review.review_generated"] is ReviewGeneratedEvent
+    assert EVENT_REGISTRY["review.review_generation_failed"] is ReviewGenerationFailedEvent
+    assert EVENT_REGISTRY["review.review_edited"] is ReviewEditedEvent
+    assert EVENT_REGISTRY["review.review_copied"] is ReviewCopiedEvent
+    assert EVENT_REGISTRY["review.google_redirected"] is ReviewGoogleRedirectedEvent
+
+
+def test_rc5_handoff_events_carry_no_review_text_and_no_url():
+    """`review.review_copied` / `review.google_redirected` carry only ids /
+    counts / a length / a coarse source flag — never review or customer
+    text, and the redirect event carries no URL."""
+    copied = _REVIEW_COPIED.model_dump(mode="json")
+    assert set(copied) == {
+        "event_id",
+        "event_name",
+        "event_version",
+        "correlation_id",
+        "occurred_at",
+        "business_id",
+        "location_id",
+        "campaign_id",
+        "session_id",
+        "generated_review_id",
+        "source",
+        "effective_text_length",
+        "copy_count",
+    }
+    assert copied["source"] in ("GENERATED", "EDITED")
+
+    redirected = _REVIEW_GOOGLE_REDIRECTED.model_dump(mode="json")
+    assert set(redirected) == {
+        "event_id",
+        "event_name",
+        "event_version",
+        "correlation_id",
+        "occurred_at",
+        "business_id",
+        "location_id",
+        "campaign_id",
+        "session_id",
+        "generated_review_id",
+        "redirect_count",
+    }
+    assert "google_review_url" not in redirected and "url" not in redirected
+
+
+def test_rc5_copied_source_is_constrained():
+    import pytest
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        ReviewCopiedEvent(
+            business_id="b", location_id="l", campaign_id="c", session_id="s",
+            generated_review_id="g", source="PASTED", effective_text_length=1, copy_count=1,
+        )
+
+
+def test_rc4_generation_events_carry_no_review_text():
+    """The three RC-4 events carry only ids / counts / lengths / provider —
+    never the generated or edited review text."""
+    gen = _REVIEW_GENERATED.model_dump(mode="json")
+    assert set(gen) == {
+        "event_id",
+        "event_name",
+        "event_version",
+        "correlation_id",
+        "occurred_at",
+        "business_id",
+        "location_id",
+        "campaign_id",
+        "session_id",
+        "rating",
+        "generated_review_id",
+        "attempt",
+        "provider",
+        "model",
+        "generated_text_length",
+    }
+    failed = _REVIEW_GENERATION_FAILED.model_dump(mode="json")
+    assert set(failed) == {
+        "event_id",
+        "event_name",
+        "event_version",
+        "correlation_id",
+        "occurred_at",
+        "business_id",
+        "location_id",
+        "campaign_id",
+        "session_id",
+        "attempt",
+        "error_kind",
+    }
+    edited = _REVIEW_EDITED.model_dump(mode="json")
+    assert set(edited) == {
+        "event_id",
+        "event_name",
+        "event_version",
+        "correlation_id",
+        "occurred_at",
+        "business_id",
+        "location_id",
+        "campaign_id",
+        "session_id",
+        "generated_review_id",
+        "edited_text_length",
+    }
 
 
 def test_rc3_completion_events_carry_no_customer_text():

@@ -15,7 +15,11 @@ database models, business context, and analytics depend on the ports and
 the plain dataclasses, never on a provider type.
 """
 
-from app.services.ai.input import ReviewGenerationInput, ReviewGenerationResult
+from app.services.ai.input import (
+    GroundedAnswer,
+    ReviewGenerationInput,
+    ReviewGenerationResult,
+)
 from app.services.ai.port import ReviewGenerator
 from app.services.ai.questionnaire_input import (
     GeneratedOption,
@@ -28,6 +32,7 @@ from app.services.ai.questionnaire_port import QuestionnaireGenerator
 __all__ = [
     "GeneratedOption",
     "GeneratedQuestion",
+    "GroundedAnswer",
     "QuestionnaireGenerationInput",
     "QuestionnaireGenerationResult",
     "QuestionnaireGenerator",

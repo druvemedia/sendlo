@@ -869,10 +869,11 @@ class FreePlanChangedEvent(BaseEvent):
 # `review.service_selected`, `review.question_answered`,
 # `review.questionnaire_completed`; RC-2 AI added the config-time
 # `review.questionnaire_published`; RC-3 added `review.private_feedback_submitted`
-# and `review.review_collected` (the two terminal funnel steps). Still
-# reserved for RC-4..RC-5: `review.generation_*`, `review.draft_edited`,
-# `review.copy_clicked`, `review.google_redirect_clicked` — added here then,
-# same additive pattern as `gmb.*`/`whatsapp.*` above.
+# and `review.review_collected` (the two terminal funnel steps); RC-4 added
+# `review.review_generated`, `review.review_generation_failed`,
+# `review.review_edited`; RC-5 added `review.review_copied` and
+# `review.google_redirected` (Sendlo never submits to Google — these are
+# copy / handoff beacons). Nothing further is reserved.
 #
 # Every event carries the full correlation chain
 # (`business_id -> location_id -> campaign_id -> session_id`) as plain
@@ -1062,6 +1063,113 @@ class ReviewCollectedEvent(BaseEvent):
     words_length: int
 
 
+class ReviewGeneratedEvent(BaseEvent):
+    """Published by review-service (RC-4) on every SUCCEEDED AI-review
+    generation attempt for a GOOGLE / 4-5 star session, including every
+    regeneration. Consumers use `attempt` to distinguish the initial
+    success from regenerations — there is no separate "regenerated" event.
+
+    Carries NO review text — only the rating, the new `generated_reviews`
+    row id, the attempt number, the provider/model, and the text length.
+    """
+
+    event_name: Literal["review.review_generated"] = "review.review_generated"
+
+    business_id: str
+    location_id: str
+    campaign_id: str
+    session_id: str
+    rating: int
+    generated_review_id: str
+    attempt: int
+    provider: str
+    model: str
+    generated_text_length: int
+
+
+class ReviewGenerationFailedEvent(BaseEvent):
+    """Published by review-service (RC-4) on every FAILED AI-review
+    generation attempt — an ops / abuse signal. `error_kind` is the
+    internal taxonomy (`TIMEOUT`, `PROVIDER_UNAVAILABLE`, `PROVIDER_AUTH`,
+    `PROVIDER_ERROR`, `MALFORMED_OUTPUT`, `OUTPUT_VALIDATION`).
+
+    A failed attempt never changes the session or the RC-3 review record.
+    Carries NO text.
+    """
+
+    event_name: Literal["review.review_generation_failed"] = "review.review_generation_failed"
+
+    business_id: str
+    location_id: str
+    campaign_id: str
+    session_id: str
+    attempt: int
+    error_kind: str
+
+
+class ReviewEditedEvent(BaseEvent):
+    """Published by review-service (RC-4) the first time a customer edits a
+    given generated review (`PUT /api/v1/r/{public_token}/review/text`).
+    Re-saving the same attempt's edit emits nothing.
+
+    Carries NO edited text — only the `generated_reviews` row id and the
+    edited length.
+    """
+
+    event_name: Literal["review.review_edited"] = "review.review_edited"
+
+    business_id: str
+    location_id: str
+    campaign_id: str
+    session_id: str
+    generated_review_id: str
+    edited_text_length: int
+
+
+class ReviewCopiedEvent(BaseEvent):
+    """Published by review-service (RC-5) on every successful
+    `POST /api/v1/r/{public_token}/review/copy` — the customer copied their
+    finished review. Emitted on every call, not just the first; `copy_count`
+    carries the running total.
+
+    Carries NO review text — only the `generated_reviews` row id, a coarse
+    `source` flag (was the copied text the customer's edit or the raw AI
+    text), the effective text length, and the count.
+    """
+
+    event_name: Literal["review.review_copied"] = "review.review_copied"
+
+    business_id: str
+    location_id: str
+    campaign_id: str
+    session_id: str
+    generated_review_id: str
+    source: Literal["GENERATED", "EDITED"]
+    effective_text_length: int
+    copy_count: int
+
+
+class ReviewGoogleRedirectedEvent(BaseEvent):
+    """Published by review-service (RC-5) on every successful
+    `POST /api/v1/r/{public_token}/review/redirect` — the customer was
+    handed the business's configured Google review URL. **Sendlo does not
+    submit the review to Google**; this only records that the handoff
+    happened. Emitted on every call; `redirect_count` carries the total.
+
+    Carries NO review text and NO URL — only the `generated_reviews` row id
+    and the count.
+    """
+
+    event_name: Literal["review.google_redirected"] = "review.google_redirected"
+
+    business_id: str
+    location_id: str
+    campaign_id: str
+    session_id: str
+    generated_review_id: str
+    redirect_count: int
+
+
 EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     InstagramAccountConnectedEvent.model_fields["event_name"].default: InstagramAccountConnectedEvent,
     InstagramAccountProfileSnapshotEvent.model_fields["event_name"].default: InstagramAccountProfileSnapshotEvent,
@@ -1109,4 +1217,9 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     ReviewQuestionnairePublishedEvent.model_fields["event_name"].default: ReviewQuestionnairePublishedEvent,
     ReviewPrivateFeedbackSubmittedEvent.model_fields["event_name"].default: ReviewPrivateFeedbackSubmittedEvent,
     ReviewCollectedEvent.model_fields["event_name"].default: ReviewCollectedEvent,
+    ReviewGeneratedEvent.model_fields["event_name"].default: ReviewGeneratedEvent,
+    ReviewGenerationFailedEvent.model_fields["event_name"].default: ReviewGenerationFailedEvent,
+    ReviewEditedEvent.model_fields["event_name"].default: ReviewEditedEvent,
+    ReviewCopiedEvent.model_fields["event_name"].default: ReviewCopiedEvent,
+    ReviewGoogleRedirectedEvent.model_fields["event_name"].default: ReviewGoogleRedirectedEvent,
 }

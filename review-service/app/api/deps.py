@@ -13,13 +13,15 @@ from app.repositories.business_repository import BusinessRepository
 from app.repositories.business_service_repository import BusinessServiceRepository
 from app.repositories.campaign_repository import CampaignRepository
 from app.repositories.catalog_repository import CatalogRepository
+from app.repositories.generated_review_repository import GeneratedReviewRepository
 from app.repositories.location_repository import LocationRepository
 from app.repositories.private_feedback_repository import PrivateFeedbackRepository
 from app.repositories.review_collection_repository import ReviewCollectionRepository
+from app.repositories.review_handoff_repository import ReviewHandoffRepository
 from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from app.repositories.review_session_repository import ReviewSessionRepository
 from app.repositories.session_questionnaire_repository import SessionQuestionnaireRepository
-from app.services.ai.factory import get_questionnaire_generator
+from app.services.ai.factory import get_questionnaire_generator, get_review_generator
 from app.services.business_context_service import BusinessContextService
 from app.services.business_service import BusinessService
 from app.services.business_service_offering_service import BusinessServiceOfferingService
@@ -30,6 +32,8 @@ from app.services.completion_service import CompletionService
 from app.services.location_service import LocationService
 from app.services.questionnaire_draft_service import QuestionnaireDraftService
 from app.services.questionnaire_service import QuestionnaireService
+from app.services.review_generation_service import ReviewGenerationService
+from app.services.review_handoff_service import HandoffService
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
 
@@ -157,6 +161,41 @@ def get_completion_service(db: AsyncSession = Depends(get_db)) -> CompletionServ
     )
 
 
+def get_review_generation_service(
+    db: AsyncSession = Depends(get_db),
+) -> ReviewGenerationService:
+    return ReviewGenerationService(
+        settings=settings,
+        session=db,
+        redis=redis_client,
+        campaign_repo=CampaignRepository(db),
+        location_repo=LocationRepository(db),
+        business_repo=BusinessRepository(db),
+        session_repo=ReviewSessionRepository(db),
+        outbox_repo=ReviewOutboxRepository(db),
+        session_q_repo=SessionQuestionnaireRepository(db),
+        catalog_repo=CatalogRepository(db),
+        context_repo=BusinessContextRepository(db),
+        review_collection_repo=ReviewCollectionRepository(db),
+        generated_review_repo=GeneratedReviewRepository(db),
+        generator=get_review_generator(),
+    )
+
+
+def get_review_handoff_service(db: AsyncSession = Depends(get_db)) -> HandoffService:
+    return HandoffService(
+        settings=settings,
+        campaign_repo=CampaignRepository(db),
+        location_repo=LocationRepository(db),
+        business_repo=BusinessRepository(db),
+        session_repo=ReviewSessionRepository(db),
+        outbox_repo=ReviewOutboxRepository(db),
+        review_collection_repo=ReviewCollectionRepository(db),
+        generated_review_repo=GeneratedReviewRepository(db),
+        handoff_repo=ReviewHandoffRepository(db),
+    )
+
+
 # ----------------------------------------------------------------------
 # Public-surface IP rate limits (fixed-window, per client IP)
 # ----------------------------------------------------------------------
@@ -189,4 +228,16 @@ completion_rate_limit = build_rate_limit_dependency(
     limit=settings.completion_rate_limit_per_minute,
     window_seconds=60,
     scope="review-completion",
+)
+generation_rate_limit = build_rate_limit_dependency(
+    redis_client,
+    limit=settings.review_generation_rate_limit_per_minute,
+    window_seconds=60,
+    scope="review-generation",
+)
+handoff_rate_limit = build_rate_limit_dependency(
+    redis_client,
+    limit=settings.review_handoff_rate_limit_per_minute,
+    window_seconds=60,
+    scope="review-handoff",
 )

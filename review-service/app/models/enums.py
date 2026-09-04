@@ -106,6 +106,32 @@ class OutboxStatus(StrEnum):
     FAILED = "FAILED"
 
 
+class GeneratedReviewStatus(StrEnum):
+    """Terminal outcome of one AI-review generation *attempt* (RC-4).
+
+    A row is written only on a terminal outcome. `SUCCEEDED` carries the
+    generated text; `FAILED` carries an `error_kind` and no text. This is a
+    property of a `generated_reviews` row, NOT of the session — the session
+    stays `REVIEW_COLLECTED` whatever happens here."""
+
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+
+
+# `generated_reviews.error_kind` is a plain string column, not an enum:
+# this is an operational taxonomy that will grow, and Postgres enum values
+# are costly to add/remove (RC-2 migration lesson). These are the values
+# RC-4 writes.
+GENERATION_ERROR_KINDS = (
+    "TIMEOUT",  # provider did not respond within review_ai_timeout_seconds
+    "PROVIDER_UNAVAILABLE",  # network / connection error reaching the provider
+    "PROVIDER_AUTH",  # provider rejected credentials / configuration
+    "PROVIDER_ERROR",  # any other provider-side failure
+    "MALFORMED_OUTPUT",  # provider returned an unusable response shape
+    "OUTPUT_VALIDATION",  # output failed format / length / min-overlap plausibility checks
+)
+
+
 # Rating at or above this goes to the Google review handoff; below it goes
 # to private feedback. Central so the API, the state machine, and the
 # emitted `review.rating_selected` event all agree.

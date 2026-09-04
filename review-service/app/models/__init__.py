@@ -7,6 +7,7 @@ from app.models.enums import (
     GOOGLE_ROUTE_MIN_RATING,
     CampaignType,
     ContextSource,
+    GeneratedReviewStatus,
     OutboxStatus,
     QuestionKind,
     QuestionSetGeneratedBy,
@@ -14,12 +15,14 @@ from app.models.enums import (
     ReviewRoute,
     SessionState,
 )
+from app.models.generated_review import GeneratedReview
 from app.models.location import Location
 from app.models.niche import Niche
 from app.models.private_feedback import PrivateFeedback
 from app.models.question import AnswerOption, Question
 from app.models.question_set import QuestionSet, QuestionSetVersion
 from app.models.review_collection import ReviewCollection
+from app.models.review_handoff import ReviewHandoff
 from app.models.review_outbox import ReviewOutbox
 from app.models.review_session import ReviewSession
 from app.models.service import Service
@@ -35,6 +38,8 @@ __all__ = [
     "Campaign",
     "CampaignType",
     "ContextSource",
+    "GeneratedReview",
+    "GeneratedReviewStatus",
     "Location",
     "Niche",
     "OutboxStatus",
@@ -46,6 +51,7 @@ __all__ = [
     "QuestionSetVersion",
     "QuestionSetVersionStatus",
     "ReviewCollection",
+    "ReviewHandoff",
     "ReviewOutbox",
     "ReviewRoute",
     "ReviewSession",

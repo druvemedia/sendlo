@@ -64,6 +64,53 @@ class Settings(BaseServiceSettings):
         default=60, alias="REVIEW_COMPLETION_RATE_LIMIT"
     )
 
+    # --- RC-4 AI review generation (GOOGLE / 4-5 star route, customer
+    # runtime, explicitly customer-triggered). Provider is `ai_provider`
+    # above (`none` default / `template` / real pending). ---
+    review_ai_timeout_seconds: float = Field(default=30.0, alias="REVIEW_AI_TIMEOUT_SECONDS")
+    review_ai_output_max_chars: int = Field(default=1200, alias="REVIEW_AI_OUTPUT_MAX_CHARS")
+    review_ai_context_max_chars: int = Field(default=8000, alias="REVIEW_AI_CONTEXT_MAX_CHARS")
+    review_ai_field_max_chars: int = Field(default=2000, alias="REVIEW_AI_FIELD_MAX_CHARS")
+    # Minimum lexical overlap between generated text and supplied input.
+    # A PLAUSIBILITY / anti-garbage backstop only — NOT factuality
+    # verification; a legitimate heavy paraphrase may fail here and is
+    # simply retryable.
+    review_ai_min_input_overlap_ratio: float = Field(
+        default=0.35, alias="REVIEW_AI_MIN_INPUT_OVERLAP_RATIO"
+    )
+    # Per-session caps. Successful generations are capped low; the broader
+    # attempt ceiling (successes + every failure) absorbs a flaky provider
+    # without permanently consuming the success allowance.
+    review_ai_max_generations_per_session: int = Field(
+        default=3, alias="REVIEW_AI_MAX_GENERATIONS_PER_SESSION"
+    )
+    review_ai_max_attempts_per_session: int = Field(
+        default=10, alias="REVIEW_AI_MAX_ATTEMPTS_PER_SESSION"
+    )
+    review_generation_rate_limit_per_minute: int = Field(
+        default=10, alias="REVIEW_GENERATION_RATE_LIMIT"
+    )
+    review_generation_session_rate_limit: int = Field(
+        default=3, alias="REVIEW_GENERATION_SESSION_RATE_LIMIT"
+    )
+    review_generation_session_rate_window_seconds: int = Field(
+        default=300, alias="REVIEW_GENERATION_SESSION_RATE_WINDOW_SECONDS"
+    )
+    review_edit_max_length: int = Field(default=1500, alias="REVIEW_EDIT_MAX_LENGTH")
+
+    # --- RC-5 copy + Google redirect (customer runtime). Sendlo never
+    # submits to Google — it returns the finished text + the configured
+    # Google review URL and records the handoff. Its own per-IP limiter. ---
+    review_handoff_rate_limit_per_minute: int = Field(
+        default=30, alias="REVIEW_HANDOFF_RATE_LIMIT"
+    )
+
+    # Ops/policy assertion only — the app cannot enforce provider-side
+    # retention. A future real-provider adapter may check this.
+    review_ai_provider_zero_retention: bool = Field(
+        default=False, alias="REVIEW_AI_PROVIDER_ZERO_RETENTION"
+    )
+
     # --- RC-2 AI questionnaire generation (config-time only; never invoked
     # in the public customer flow) ---
     # `template` = the deterministic structural generator that ships now.
