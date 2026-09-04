@@ -40,6 +40,7 @@ async def drive_to_review_collected(
     )
     completion = CompletionService(
         settings=get_settings(),
+        session=db,
         campaign_repo=CampaignRepository(db),
         location_repo=LocationRepository(db),
         business_repo=BusinessRepository(db),

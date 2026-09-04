@@ -88,7 +88,16 @@ async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.retention-worker", settings.log_level)
 
-    heartbeat_task = asyncio.create_task(run_heartbeat())
+    # RC-8: reflect actual Postgres reachability in the heartbeat, the same
+    # way `review_event_publisher` reflects RabbitMQ via
+    # `is_healthy=rabbitmq_client.check_connection` — without it, a Postgres
+    # outage lets each batch's own try/except (which exists to isolate one
+    # bad batch, not to hide a dead dependency) keep the tick loop alive and
+    # touching the heartbeat file while no retention work is actually
+    # getting done.
+    heartbeat_task = asyncio.create_task(
+        run_heartbeat(is_healthy=database.check_connection)
+    )
     logger.info(
         "review_retention_worker.started",
         extra={

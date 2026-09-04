@@ -6,6 +6,7 @@ tests (own `asyncio.run` loop, dispose the shared engine before opening a
 """
 
 import asyncio
+import threading
 import uuid
 from datetime import timedelta
 
@@ -219,6 +220,75 @@ def test_words_over_limit_is_422():
             json={"session_token": seed["session_token"], "text": "x" * (limit + 1)},
         )
         assert r.status_code == 422, r.text
+
+
+# ----------------------------------------------------------------------
+# RC-8: genuine concurrent HTTP submission
+# ----------------------------------------------------------------------
+def _concurrent_posts(client: TestClient, *, path: str, bodies: list[dict]):
+    """Fire `len(bodies)` real, overlapping HTTP requests at `client` from
+    separate OS threads (not a sequential replay) and return their
+    responses in call order. `TestClient` dispatches submissions from any
+    calling thread onto its one running app event loop, so these requests
+    genuinely interleave there — the same DB-level race two real concurrent
+    browsers hitting the same session would produce."""
+    responses: list = [None] * len(bodies)
+    barrier = threading.Barrier(len(bodies))
+
+    def _call(i: int, body: dict) -> None:
+        barrier.wait()
+        responses[i] = client.post(path, json=body)
+
+    threads = [
+        threading.Thread(target=_call, args=(i, body)) for i, body in enumerate(bodies)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return responses
+
+
+def test_concurrent_private_feedback_http_requests_never_500_and_are_idempotent():
+    seed = _seed_private(rating=2)
+    token = seed["public_token"]
+    with TestClient(app) as client:
+        r1, r2 = _concurrent_posts(
+            client,
+            path=f"/api/v1/r/{token}/feedback",
+            bodies=[
+                {"session_token": seed["session_token"], "text": "first concurrent try"},
+                {"session_token": seed["session_token"], "text": "second concurrent try"},
+            ],
+        )
+
+    assert r1.status_code == 200, r1.text
+    assert r2.status_code == 200, r2.text
+    flags = sorted([r1.json()["data"]["already_submitted"], r2.json()["data"]["already_submitted"]])
+    assert flags == [False, True]
+    assert r1.json()["data"]["state"] == "PRIVATE_FEEDBACK_SUBMITTED"
+    assert r2.json()["data"]["state"] == "PRIVATE_FEEDBACK_SUBMITTED"
+
+
+def test_concurrent_words_http_requests_never_500_and_are_idempotent():
+    seed = _seed_questionnaire_completed()
+    token = seed["public_token"]
+    with TestClient(app) as client:
+        r1, r2 = _concurrent_posts(
+            client,
+            path=f"/api/v1/r/{token}/words",
+            bodies=[
+                {"session_token": seed["session_token"], "text": "first concurrent words"},
+                {"session_token": seed["session_token"], "text": "second concurrent words"},
+            ],
+        )
+
+    assert r1.status_code == 200, r1.text
+    assert r2.status_code == 200, r2.text
+    flags = sorted([r1.json()["data"]["already_collected"], r2.json()["data"]["already_collected"]])
+    assert flags == [False, True]
+    assert r1.json()["data"]["state"] == "REVIEW_COLLECTED"
+    assert r2.json()["data"]["state"] == "REVIEW_COLLECTED"
 
 
 # ----------------------------------------------------------------------

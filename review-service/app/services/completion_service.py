@@ -20,10 +20,26 @@ Duplicate submissions are idempotent: the first call creates the row +
 enqueues exactly one event; any later call returns the existing state with
 `already_submitted` / `already_collected` set, creates no second row, and
 emits no second event (RC3-B).
+
+RC-8: the pre-write state check above is check-then-act, not itself a lock
+— two genuinely concurrent submissions for the same session can both pass
+it. The DB `unique(session_id)` constraint on `private_feedback` /
+`review_collections` is the real backstop; the loser's `INSERT` raises
+`IntegrityError` (same mechanism `GeneratedReviewRepository.set_current`
+already relies on for RC-4's concurrent-generation race). That is caught
+narrowly around just the write it guards: roll back (required before this
+session can be used again — Postgres aborts the transaction on the failed
+`INSERT`), `refresh()` the session so its `state` reflects what the winner
+actually committed, then return the same idempotent shape the state-check
+branch above returns. The event is enqueued only after the guarded write
+succeeds, so the loser never enqueues a second one.
 """
 
 from dataclasses import dataclass
 from datetime import datetime
+
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.models.enums import ReviewRoute, SessionState
@@ -77,6 +93,7 @@ class CompletionService:
         self,
         *,
         settings: Settings,
+        session: AsyncSession,
         campaign_repo: CampaignRepository,
         location_repo: LocationRepository,
         business_repo: BusinessRepository,
@@ -88,6 +105,10 @@ class CompletionService:
         review_collection_repo: ReviewCollectionRepository,
     ) -> None:
         self._settings = settings
+        # RC-8: needed to `rollback()` + `refresh()` on the concurrent-loser
+        # path below — same `session=` / `self._db` shape as
+        # `ReviewGenerationService` (RC-4).
+        self._db = session
         self._campaigns = campaign_repo
         self._locations = location_repo
         self._businesses = business_repo
@@ -135,15 +156,27 @@ class CompletionService:
         clean = _clean_text(
             text, limit=self._settings.private_feedback_text_max_length, label="Feedback"
         )
-        row = await self._pf.create(
-            session_id=session.id,
-            campaign_id=ctx.campaign.id,
-            location_id=ctx.location.id,
-            business_id=ctx.business.id,
-            rating=int(session.rating),
-            feedback_text=clean,
-        )
-        await self._sessions.mark_private_feedback_submitted(session, at=utcnow())
+        try:
+            row = await self._pf.create(
+                session_id=session.id,
+                campaign_id=ctx.campaign.id,
+                location_id=ctx.location.id,
+                business_id=ctx.business.id,
+                rating=int(session.rating),
+                feedback_text=clean,
+            )
+            await self._sessions.mark_private_feedback_submitted(session, at=utcnow())
+        except IntegrityError:
+            # Lost the race for `uq_review_private_feedback_session` — the
+            # winner's row and state transition already stand.
+            await self._db.rollback()
+            await self._db.refresh(session)
+            existing = await self._pf.get_by_session_id(session.id)
+            return PrivateFeedbackResult(
+                session=session,
+                already_submitted=True,
+                submitted_at=existing.submitted_at if existing else session.completed_at,
+            )
         await self._outbox.enqueue(
             ReviewPrivateFeedbackSubmittedEvent(
                 business_id=str(ctx.business.id),
@@ -199,15 +232,28 @@ class CompletionService:
         )
         answers = await self._sq.list_answers(session.id)
 
-        row = await self._rc.create(
-            session_id=session.id,
-            campaign_id=ctx.campaign.id,
-            location_id=ctx.location.id,
-            business_id=ctx.business.id,
-            rating=int(session.rating),
-            customer_words=clean,
-        )
-        await self._sessions.mark_review_collected(session, at=utcnow())
+        try:
+            row = await self._rc.create(
+                session_id=session.id,
+                campaign_id=ctx.campaign.id,
+                location_id=ctx.location.id,
+                business_id=ctx.business.id,
+                rating=int(session.rating),
+                customer_words=clean,
+            )
+            await self._sessions.mark_review_collected(session, at=utcnow())
+        except IntegrityError:
+            # Lost the race for `uq_review_review_collections_session` — the
+            # winner's row and state transition already stand.
+            await self._db.rollback()
+            await self._db.refresh(session)
+            existing = await self._rc.get_by_session_id(session.id)
+            return ReviewCollectionResult(
+                session=session,
+                already_collected=True,
+                google_review_url=ctx.effective_google_review_url,
+                submitted_at=existing.submitted_at if existing else session.completed_at,
+            )
         await self._outbox.enqueue(
             ReviewCollectedEvent(
                 business_id=str(ctx.business.id),

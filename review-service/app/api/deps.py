@@ -151,6 +151,7 @@ def get_questionnaire_service(db: AsyncSession = Depends(get_db)) -> Questionnai
 def get_completion_service(db: AsyncSession = Depends(get_db)) -> CompletionService:
     return CompletionService(
         settings=settings,
+        session=db,
         campaign_repo=CampaignRepository(db),
         location_repo=LocationRepository(db),
         business_repo=BusinessRepository(db),

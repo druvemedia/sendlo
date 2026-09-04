@@ -6,6 +6,7 @@ Run against the real migrated `review` schema via the rollback
 `db_session` fixture. No HTTP, no Redis.
 """
 
+import asyncio
 import uuid
 from datetime import timedelta
 
@@ -15,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
 from app.core.exceptions import CampaignInactiveError, SessionExpiredError
+from app.db.session import database
 from app.models.enums import SessionState
 from app.models.private_feedback import PrivateFeedback
 from app.models.review_collection import ReviewCollection
@@ -41,6 +43,7 @@ pytestmark = pytest.mark.asyncio
 def _svc(db) -> CompletionService:
     return CompletionService(
         settings=get_settings(),
+        session=db,
         campaign_repo=CampaignRepository(db),
         location_repo=LocationRepository(db),
         business_repo=BusinessRepository(db),
@@ -550,3 +553,117 @@ async def test_wrong_flow_cannot_bypass_server_state(db_session):
         await _svc(db_session).submit_private_feedback(
             campaign.public_token, session_token=google_done.session_token, text="x"
         )
+
+
+# ----------------------------------------------------------------------
+# RC-8: genuine concurrent submission (real, independent DB transactions
+# racing on the DB backstop — NOT the rollback `db_session` fixture, which
+# is one connection/transaction and cannot produce a real race). Same
+# "own `asyncio.run` loop, real committed database, dispose before the
+# loop closes" posture as `test_outbox_publisher.py` / the RC-7 worker
+# tests, since this needs the module-singleton `database` engine's
+# connection pool to hand out two genuinely separate connections.
+# ----------------------------------------------------------------------
+@pytest.mark.filterwarnings("ignore::pytest.PytestWarning")
+def test_concurrent_private_feedback_submission_is_race_safe():
+    async def impl():
+        async with database.session_scope() as seed_session:
+            biz, loc, campaign, _ = await _seed(seed_session)
+            rs = await seed_google_session(seed_session, campaign, rating=2)
+            token, session_token, session_id = (
+                campaign.public_token,
+                rs.session_token,
+                rs.id,
+            )
+
+        async def _submit(text):
+            async with database.session_scope() as s:
+                return await _svc(s).submit_private_feedback(
+                    token, session_token=session_token, text=text
+                )
+
+        r1, r2 = await asyncio.gather(
+            _submit("first attempt"), _submit("second attempt")
+        )
+
+        async with database.session_scope() as check:
+            rows = list(
+                await check.scalars(
+                    select(PrivateFeedback).where(PrivateFeedback.session_id == session_id)
+                )
+            )
+            events = [
+                row
+                for row in await _outbox(check, campaign.id)
+                if row.event_name == "review.private_feedback_submitted"
+            ]
+        await database.dispose()
+        return r1, r2, rows, events
+
+    r1, r2, rows, events = asyncio.run(impl())
+
+    # Exactly one row, exactly one event, no matter which of the two
+    # concurrent callers happened to win.
+    assert len(rows) == 1
+    assert len(events) == 1
+    # Both callers succeeded (no IntegrityError escaped, no 500-equivalent
+    # exception) and exactly one of them is the actual submission.
+    flags = sorted([r1.already_submitted, r2.already_submitted])
+    assert flags == [False, True]
+    winner, loser = (r1, r2) if r1.already_submitted is False else (r2, r1)
+    assert winner.session.state is SessionState.PRIVATE_FEEDBACK_SUBMITTED
+    assert loser.session.state is SessionState.PRIVATE_FEEDBACK_SUBMITTED
+    assert loser.submitted_at == winner.submitted_at
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestWarning")
+def test_concurrent_review_words_submission_is_race_safe():
+    async def impl():
+        async with database.session_scope() as seed_session:
+            biz, loc, campaign, services = await _seed(seed_session)
+
+        async with database.session_scope() as seed_session2:
+            rs = await drive_to_questionnaire_completed(
+                seed_session2, campaign, service_ids=[services["haircut"].id]
+            )
+            token, session_token, session_id = (
+                campaign.public_token,
+                rs.session_token,
+                rs.id,
+            )
+
+        async def _submit(text):
+            async with database.session_scope() as s:
+                return await _svc(s).submit_words(
+                    token, session_token=session_token, text=text
+                )
+
+        r1, r2 = await asyncio.gather(
+            _submit("first words"), _submit("second words")
+        )
+
+        async with database.session_scope() as check:
+            rows = list(
+                await check.scalars(
+                    select(ReviewCollection).where(ReviewCollection.session_id == session_id)
+                )
+            )
+            events = [
+                row
+                for row in await _outbox(check, campaign.id)
+                if row.event_name == "review.review_collected"
+            ]
+        await database.dispose()
+        return r1, r2, rows, events
+
+    r1, r2, rows, events = asyncio.run(impl())
+
+    assert len(rows) == 1
+    assert len(events) == 1
+    flags = sorted([r1.already_collected, r2.already_collected])
+    assert flags == [False, True]
+    winner, loser = (r1, r2) if r1.already_collected is False else (r2, r1)
+    assert winner.session.state is SessionState.REVIEW_COLLECTED
+    assert loser.session.state is SessionState.REVIEW_COLLECTED
+    assert loser.submitted_at == winner.submitted_at
+    assert loser.google_review_url == winner.google_review_url

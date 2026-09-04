@@ -231,3 +231,70 @@ def test_run_forever_starts_heartbeat_and_stops_cleanly():
         return beat_exists
 
     assert asyncio.run(impl()) is True
+
+
+def test_heartbeat_reflects_database_health_and_recovers():
+    """RC-8: `run_heartbeat(is_healthy=database.check_connection)` — the
+    heartbeat file must NOT be touched while Postgres is reported
+    unreachable, and must resume being touched once it recovers. Two
+    short-lived `run_forever()` runs (rather than one long one spanning a
+    real 15s heartbeat interval) so the test stays fast."""
+
+    async def impl():
+        import os
+
+        from sendlo_shared.health import DEFAULT_HEARTBEAT_PATH
+
+        def _reset_heartbeat_file():
+            try:
+                os.remove(DEFAULT_HEARTBEAT_PATH)
+            except FileNotFoundError:
+                pass
+
+        fast = get_settings().model_copy(update={"retention_poll_interval_seconds": 0.1})
+        orig_get_settings = worker.get_settings
+        orig_check_connection = worker.database.check_connection
+        worker.get_settings = lambda: fast
+
+        async def _unhealthy() -> bool:
+            return False
+
+        async def _healthy() -> bool:
+            return True
+
+        # --- tick with Postgres reported unreachable ---
+        _reset_heartbeat_file()
+        worker.database.check_connection = _unhealthy
+        task = asyncio.create_task(worker.run_forever())
+        try:
+            await asyncio.sleep(0.5)
+            unhealthy_touched = os.path.exists(DEFAULT_HEARTBEAT_PATH)
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        # --- recovery: Postgres reachable again ---
+        _reset_heartbeat_file()
+        worker.database.check_connection = _healthy
+        task = asyncio.create_task(worker.run_forever())
+        try:
+            await asyncio.sleep(0.5)
+            recovered_touched = os.path.exists(DEFAULT_HEARTBEAT_PATH)
+        finally:
+            worker.get_settings = orig_get_settings
+            worker.database.check_connection = orig_check_connection
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        await database.dispose()
+        return unhealthy_touched, recovered_touched
+
+    unhealthy_touched, recovered_touched = asyncio.run(impl())
+    assert unhealthy_touched is False
+    assert recovered_touched is True
