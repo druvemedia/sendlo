@@ -37,7 +37,6 @@ fabricated claims; grounding is the provider prompt's responsibility.
 import asyncio
 import hashlib
 import json
-import re
 import uuid
 from dataclasses import asdict, dataclass
 
@@ -58,8 +57,10 @@ from app.repositories.review_collection_repository import ReviewCollectionReposi
 from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from app.repositories.review_session_repository import ReviewSessionRepository
 from app.repositories.session_questionnaire_repository import SessionQuestionnaireRepository
+from app.services.ai.errors import AIErrorKind, ProviderError, is_retryable_hint
 from app.services.ai.input import GroundedAnswer, ReviewGenerationInput
 from app.services.ai.port import ReviewGenerator
+from app.services.ai.review_validation import validate_review_output
 from app.services.campaign_resolver import CampaignContext, load_flow_session
 from sendlo_shared.event_bus import (
     ReviewEditedEvent,
@@ -78,7 +79,6 @@ from sendlo_shared.utils import utcnow
 
 logger = get_logger("review-service.review_generation")
 
-_WORD_RE = re.compile(r"[a-z]{4,}")
 _CONTEXT_KEYS = (
     "brand_tone",
     "preferred_terminology",
@@ -205,8 +205,11 @@ class ReviewGenerationService:
         await self._enforce_session_rate_window(session.session_token)
 
         # --- serialized critical section ---
+        # The lock must outlive the WHOLE provider fallback chain (AI-1),
+        # not a single provider call — hence the chain timeout, not the
+        # legacy per-call `review_ai_timeout_seconds`.
         lock_key = f"review-gen:{session.id}"
-        lock_ttl = int(self._settings.review_ai_timeout_seconds) + 10
+        lock_ttl = int(self._settings.review_ai_chain_timeout_seconds) + 10
         acquired, backend_ok = await self._acquire_lock(lock_key, lock_ttl)
         if backend_ok and not acquired:
             raise ConflictException("A review is already being generated for this session")
@@ -255,10 +258,15 @@ class ReviewGenerationService:
         inp, version_ids, service_ids = await self._build_input(ctx, session, collection)
 
         # --- provider call: nothing persisted yet ---
+        # `self._generator` is the AI-1 `ProviderRouter`-backed generator
+        # (real providers, transport + one-validation fallback, whole-chain
+        # deadline), OR the template stub, OR the unconfigured stub. The
+        # outer `wait_for` is a hard safety net above the router's own
+        # deadline — never the operative bound.
         try:
             result = await asyncio.wait_for(
                 self._generator.generate(inp),
-                timeout=self._settings.review_ai_timeout_seconds,
+                timeout=self._settings.review_ai_chain_timeout_seconds + 5.0,
             )
         except NotImplementedError as exc:
             # Provider unconfigured / pending — nothing was attempted, so
@@ -268,13 +276,28 @@ class ReviewGenerationService:
                 extra={"session_id": str(session.id)},
             )
             raise ExternalServiceException("AI review generation is not available") from exc
+        except ProviderError as exc:
+            # Normalised failure from the router: chain exhausted, a
+            # terminal kind (safety refusal / invalid request), or the one
+            # allowed output-validation fallback also failed.
+            if exc.kind is AIErrorKind.NO_PROVIDER:
+                logger.warning(
+                    "review_generation.no_provider", extra={"session_id": str(session.id)}
+                )
+                raise ExternalServiceException("AI review generation is not available") from exc
+            return await self._fail(
+                ctx, session, collection, inp, attempt, version_ids, service_ids,
+                error_kind=exc.kind.value, provider=exc.provider, model=exc.model,
+                public_message="Review generation failed",
+                retryable=is_retryable_hint(exc.kind), cause=exc,
+            )
         except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - explicit for clarity
             return await self._fail(
                 ctx, session, collection, inp, attempt, version_ids, service_ids,
                 error_kind="TIMEOUT", provider=None, model=None,
                 public_message="Review generation timed out", retryable=True, cause=exc,
             )
-        except Exception as exc:  # noqa: BLE001 - any provider failure -> FAILED row + 502
+        except Exception as exc:  # noqa: BLE001 - any other failure -> FAILED row + 502
             kind = _classify_provider_error(exc)
             retryable = kind not in ("PROVIDER_AUTH",)
             return await self._fail(
@@ -539,31 +562,16 @@ class ReviewGenerationService:
     # ------------------------------------------------------------------
     # Output validation — PLAUSIBILITY / anti-garbage ONLY.
     #
-    # Format, length, control-char and minimum lexical-overlap checks. This
-    # does NOT verify factual grounding and cannot detect a fluent
-    # fabricated claim; that is the provider prompt's job. A legitimate
-    # heavy paraphrase may fail here and is simply retryable.
+    # The single implementation lives in `app.services.ai.review_validation`
+    # so `ProviderRouter` can invoke the exact same check to drive the
+    # locked one-fallback-on-validation rule. This stays as the final gate
+    # for the template path and a (redundant, guaranteed-pass) re-check for
+    # the router path.
     # ------------------------------------------------------------------
     def _validate_output(self, text: str, inp: ReviewGenerationInput) -> tuple[bool, str | None]:
-        if not text:
-            return False, "empty"
-        if len(text) < 20:
-            return False, "too_short"
-        if len(text) > inp.max_chars:
-            return False, "too_long"
-        if any(ord(c) < 9 or (13 < ord(c) < 32) for c in text):
-            return False, "control_chars"
-
-        corpus_parts = [inp.customer_words or "", *[a.answer_text for a in inp.qa], *inp.services]
-        corpus_parts += [str(v) for v in inp.preferred_terminology.values()]
-        corpus_parts += list(inp.emphasize)
-        corpus = set(_WORD_RE.findall(" ".join(corpus_parts).lower()))
-        out_tokens = _WORD_RE.findall(text.lower())
-        if out_tokens and corpus:
-            overlap = sum(1 for t in out_tokens if t in corpus) / len(out_tokens)
-            if overlap < self._settings.review_ai_min_input_overlap_ratio:
-                return False, "low_input_overlap"
-        return True, None
+        return validate_review_output(
+            text, inp, min_overlap_ratio=self._settings.review_ai_min_input_overlap_ratio
+        )
 
     # ------------------------------------------------------------------
     # Helpers

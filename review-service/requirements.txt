@@ -15,6 +15,11 @@ orjson>=3.10.7
 cryptography>=43.0.0
 qrcode[pil]>=7.4.2
 
+# AI-1: official provider SDKs. xAI uses the openai client against its
+# OpenAI-compatible endpoint (no separate xai-sdk dependency in AI-1).
+openai>=1.99,<4
+google-genai>=2.20,<3
+
 -e ../shared-lib
 
 pytest>=8.3.3

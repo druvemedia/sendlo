@@ -22,6 +22,8 @@ import json
 import uuid
 from dataclasses import asdict, dataclass
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.config import Settings
 from app.models.enums import QuestionSetGeneratedBy, QuestionSetVersionStatus
 from app.models.question_set import QuestionSet, QuestionSetVersion
@@ -29,7 +31,11 @@ from app.models.service import Service
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.business_repository import BusinessRepository
 from app.repositories.catalog_repository import CatalogRepository
+from app.repositories.questionnaire_generation_attempt_repository import (
+    QuestionnaireGenerationAttemptRepository,
+)
 from app.repositories.review_outbox_repository import ReviewOutboxRepository
+from app.services.ai.errors import AIErrorKind, ProviderError
 from app.services.ai.questionnaire_input import QuestionnaireGenerationInput
 from app.services.ai.questionnaire_port import QuestionnaireGenerator
 from app.services.catalog_content import persist_questions, validate_and_normalize_questions
@@ -64,17 +70,24 @@ class QuestionnaireDraftService:
         self,
         *,
         settings: Settings,
+        session: AsyncSession,
         business_repo: BusinessRepository,
         catalog_repo: CatalogRepository,
         context_repo: BusinessContextRepository,
         outbox_repo: ReviewOutboxRepository,
+        attempt_repo: QuestionnaireGenerationAttemptRepository,
         generator: QuestionnaireGenerator,
     ) -> None:
         self._settings = settings
+        # AI-1: needed so a FAILED generation-attempt row survives the 502's
+        # rollback — same `commit()`-after-persist pattern RC-4's `_fail`
+        # uses for `generated_reviews`.
+        self._db = session
         self._businesses = business_repo
         self._catalog = catalog_repo
         self._contexts = context_repo
         self._outbox = outbox_repo
+        self._attempts = attempt_repo
         self._generator = generator
 
     # ------------------------------------------------------------------
@@ -191,18 +204,56 @@ class QuestionnaireDraftService:
             max_questions=self._settings.questionnaire_ai_max_questions,
         )
 
+        input_hash = _hash_input(inp)
+
+        async def _record_failure(
+            *, error_kind: str, provider: str | None, model: str | None, attempts: int
+        ) -> None:
+            await self._attempts.record(
+                business_id=scope.business_id,
+                service_id=scope.service.id,
+                status="FAILED",
+                provider=provider,
+                model=model,
+                error_kind=error_kind,
+                provider_attempts=attempts,
+                input_hash=input_hash,
+                actor_user_id=scope.actor_user_id,
+                actor_admin_id=scope.actor_admin_id,
+            )
+            # Commit the FAILED row now so it survives the 502's rollback;
+            # the request has written nothing else at this point.
+            await self._db.commit()
+            logger.warning(
+                "questionnaire_generation.failed",
+                extra={
+                    "service_id": str(scope.service.id),
+                    "business_id": str(scope.business_id) if scope.business_id else None,
+                    "error_kind": error_kind,
+                    "provider": provider,
+                },
+            )
+
         # --- call the generator (nothing persisted yet) ---
         try:
             result = await asyncio.wait_for(
                 self._generator.generate(inp),
-                timeout=self._settings.questionnaire_ai_timeout_seconds,
+                timeout=self._settings.questionnaire_ai_chain_timeout_seconds + 5.0,
             )
-        except asyncio.TimeoutError as exc:
+        except ProviderError as exc:
+            await _record_failure(
+                error_kind=exc.kind.value, provider=exc.provider, model=exc.model, attempts=0
+            )
+            if exc.kind is AIErrorKind.NO_PROVIDER:
+                raise ExternalServiceException("Questionnaire generation is not available") from exc
+            raise ExternalServiceException("Questionnaire generation failed") from exc
+        except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041
+            await _record_failure(error_kind="TIMEOUT", provider=None, model=None, attempts=0)
             raise ExternalServiceException("Questionnaire generation timed out") from exc
-        except ValidationException:
-            raise
-        except Exception as exc:  # noqa: BLE001 - any provider failure → clean 502
-            logger.warning("questionnaire_generation.failed", extra={"error_type": type(exc).__name__})
+        except Exception as exc:  # noqa: BLE001 - any other failure → recorded 502
+            await _record_failure(
+                error_kind="UNKNOWN", provider=None, model=None, attempts=0
+            )
             raise ExternalServiceException("Questionnaire generation failed") from exc
 
         raw = [
@@ -218,11 +269,21 @@ class QuestionnaireDraftService:
             }
             for q in result.questions
         ]
-        # Same domain validation as manual catalog data. Raises before any
-        # write, so an invalid generation leaves nothing behind.
-        normalized = validate_and_normalize_questions(
-            raw, max_questions=self._settings.questionnaire_ai_max_questions
-        )
+        # Same domain validation as manual catalog data. For the real-provider
+        # path the router already ran this exact check (and applied the one
+        # allowed fallback); this call re-derives the normalised list to
+        # persist and is guaranteed to pass. For the template path it is the
+        # real gate.
+        try:
+            normalized = validate_and_normalize_questions(
+                raw, max_questions=self._settings.questionnaire_ai_max_questions
+            )
+        except ValidationException as exc:
+            await _record_failure(
+                error_kind=AIErrorKind.VALIDATION_ERROR.value,
+                provider=result.provider, model=result.model, attempts=0,
+            )
+            raise ExternalServiceException("Questionnaire generation returned unusable output") from exc
 
         qs = await self._question_set(scope, create=True)
         # The version currently live for this scope (business override or,
@@ -240,7 +301,7 @@ class QuestionnaireDraftService:
         version.generated_by = QuestionSetGeneratedBy.AI
         version.generation_provider = result.provider
         version.generation_model = result.model
-        version.generation_input_hash = _hash_input(inp)
+        version.generation_input_hash = input_hash
         version.generation_input_snapshot = asdict(inp)
         version.generation_prompt_tokens = result.prompt_tokens
         version.generation_completion_tokens = result.completion_tokens
@@ -251,6 +312,20 @@ class QuestionnaireDraftService:
 
         await persist_questions(
             self._catalog, question_set_version_id=version.id, questions=normalized
+        )
+        await self._attempts.record(
+            business_id=scope.business_id,
+            service_id=scope.service.id,
+            status="SUCCEEDED",
+            question_set_version_id=version.id,
+            provider=result.provider,
+            model=result.model,
+            provider_attempts=1,
+            input_hash=input_hash,
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            actor_user_id=scope.actor_user_id,
+            actor_admin_id=scope.actor_admin_id,
         )
         logger.info(
             "questionnaire_draft.generated",

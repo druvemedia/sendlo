@@ -21,8 +21,13 @@ from app.repositories.review_collection_repository import ReviewCollectionReposi
 from app.repositories.review_handoff_repository import ReviewHandoffRepository
 from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from app.repositories.review_session_repository import ReviewSessionRepository
+from app.repositories.ai_provider_config_repository import AIProviderConfigRepository
+from app.repositories.questionnaire_generation_attempt_repository import (
+    QuestionnaireGenerationAttemptRepository,
+)
 from app.repositories.session_questionnaire_repository import SessionQuestionnaireRepository
 from app.services.ai.factory import get_questionnaire_generator, get_review_generator
+from app.services.ai_provider_config_service import AIProviderConfigService
 from app.services.analytics_service import AnalyticsService
 from app.services.business_context_service import BusinessContextService
 from app.services.business_service import BusinessService
@@ -111,16 +116,18 @@ def get_catalog_service(db: AsyncSession = Depends(get_db)) -> CatalogService:
     )
 
 
-def get_questionnaire_draft_service(
+async def get_questionnaire_draft_service(
     db: AsyncSession = Depends(get_db),
 ) -> QuestionnaireDraftService:
     return QuestionnaireDraftService(
         settings=settings,
+        session=db,
         business_repo=BusinessRepository(db),
         catalog_repo=CatalogRepository(db),
         context_repo=BusinessContextRepository(db),
         outbox_repo=ReviewOutboxRepository(db),
-        generator=get_questionnaire_generator(),
+        attempt_repo=QuestionnaireGenerationAttemptRepository(db),
+        generator=await get_questionnaire_generator(db, settings),
     )
 
 
@@ -164,7 +171,7 @@ def get_completion_service(db: AsyncSession = Depends(get_db)) -> CompletionServ
     )
 
 
-def get_review_generation_service(
+async def get_review_generation_service(
     db: AsyncSession = Depends(get_db),
 ) -> ReviewGenerationService:
     return ReviewGenerationService(
@@ -181,8 +188,14 @@ def get_review_generation_service(
         context_repo=BusinessContextRepository(db),
         review_collection_repo=ReviewCollectionRepository(db),
         generated_review_repo=GeneratedReviewRepository(db),
-        generator=get_review_generator(),
+        generator=await get_review_generator(db, settings),
     )
+
+
+def get_ai_provider_config_service(
+    db: AsyncSession = Depends(get_db),
+) -> AIProviderConfigService:
+    return AIProviderConfigService(config_repo=AIProviderConfigRepository(db))
 
 
 def get_analytics_service(db: AsyncSession = Depends(get_db)) -> AnalyticsService:

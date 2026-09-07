@@ -25,13 +25,24 @@ from tests._rc4_helpers import RaisingGenerator, RecordingGenerator, drive_to_re
 from tests.redis_test_utils import isolated_redis_url
 
 
+def _async_generator_factory(generator):
+    """`deps.get_review_generator` is an async `(db, settings)` function
+    (AI-1). Tests inject a fake by replacing it with an async wrapper of
+    the same shape that ignores its args and yields the fake."""
+
+    async def _factory(*_args, **_kwargs):
+        return generator
+
+    return _factory
+
+
 @pytest.fixture(autouse=True)
 def _rc4_api_env(monkeypatch):
     """Default a real deterministic structural generator, and disable the
     per-IP generation limiter (its cumulative counter across a whole test
     file would otherwise 429 later tests). The dedicated rate-limit test
     installs its own strict override."""
-    monkeypatch.setattr(deps, "get_review_generator", lambda: TemplateReviewGenerator())
+    monkeypatch.setattr(deps, "get_review_generator", _async_generator_factory(TemplateReviewGenerator()))
     # Fresh Redis client per test — the module singleton's pool would be
     # reused across TestClient event loops and break.
     monkeypatch.setattr(deps, "redis_client", RedisClient(get_settings().redis_url))
@@ -41,7 +52,7 @@ def _rc4_api_env(monkeypatch):
 
 
 def _use(monkeypatch, generator):
-    monkeypatch.setattr(deps, "get_review_generator", lambda: generator)
+    monkeypatch.setattr(deps, "get_review_generator", _async_generator_factory(generator))
 
 
 def _seed_review_collected(*, rating: int = 5) -> dict:
@@ -220,7 +231,9 @@ def test_provider_error_is_502_but_records_failure_and_keeps_review_collected(mo
         got = client.get(f"/api/v1/r/{t}/review", params={"session_token": seed["session_token"]})
         assert got.json()["data"]["status"] == "failed"
         # a subsequent real generation still works (REVIEW_COLLECTED intact)
-        monkeypatch.setattr(deps, "get_review_generator", lambda: RecordingGenerator())
+        monkeypatch.setattr(
+            deps, "get_review_generator", _async_generator_factory(RecordingGenerator())
+        )
         ok = client.post(
             f"/api/v1/r/{t}/review/regenerate", json={"session_token": seed["session_token"]}
         )

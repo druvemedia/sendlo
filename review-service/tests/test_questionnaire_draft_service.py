@@ -22,6 +22,9 @@ from app.repositories.business_service_repository import BusinessServiceReposito
 from app.repositories.campaign_repository import CampaignRepository
 from app.repositories.catalog_repository import CatalogRepository
 from app.repositories.location_repository import LocationRepository
+from app.repositories.questionnaire_generation_attempt_repository import (
+    QuestionnaireGenerationAttemptRepository,
+)
 from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from app.repositories.review_session_repository import ReviewSessionRepository
 from app.repositories.session_questionnaire_repository import SessionQuestionnaireRepository
@@ -83,10 +86,12 @@ def _good_result() -> QuestionnaireGenerationResult:
 def _draft_service(db, *, generator=None):
     return QuestionnaireDraftService(
         settings=get_settings(),
+        session=db,
         business_repo=BusinessRepository(db),
         catalog_repo=CatalogRepository(db),
         context_repo=BusinessContextRepository(db),
         outbox_repo=ReviewOutboxRepository(db),
+        attempt_repo=QuestionnaireGenerationAttemptRepository(db),
         generator=generator or TemplateQuestionnaireGenerator(),
     )
 
@@ -99,6 +104,15 @@ async def _business_with_niche(db, *, user_id, niche_id):
 
 async def _all_qsv(db):
     return list(await db.scalars(select(QuestionSetVersion)))
+
+
+async def _attempts(db, *, status=None):
+    from app.models.questionnaire_generation_attempt import QuestionnaireGenerationAttempt
+
+    stmt = select(QuestionnaireGenerationAttempt)
+    if status is not None:
+        stmt = stmt.where(QuestionnaireGenerationAttempt.status == status)
+    return list(await db.scalars(stmt))
 
 
 # ----------------------------------------------------------------------
@@ -285,21 +299,29 @@ async def test_discard_draft(db_session):
         [GeneratedQuestion(kind="TEXT", prompt=f"q{i}") for i in range(200)],
     ],
 )
-async def test_malformed_ai_output_is_rejected_and_nothing_persisted(db_session, bad):
+async def test_malformed_ai_output_no_draft_version_but_records_failed_attempt(db_session, bad):
+    """AI-1: malformed provider output is a generation FAILURE (502), not a
+    client 422, and it is now RECORDED as a FAILED
+    questionnaire_generation_attempts row — no DRAFT version is created."""
     user_id = uuid.uuid4()
     niche, services = await seed_beauty_salon(db_session)
     biz = await _business_with_niche(db_session, user_id=user_id, niche_id=niche.id)
     result = QuestionnaireGenerationResult(questions=bad, provider="fake", model="m")
     svc = _draft_service(db_session, generator=_FakeGenerator(result=result))
     before = len(await _all_qsv(db_session))
-    with pytest.raises(ValidationException):
+    with pytest.raises(ExternalServiceException):
         await svc.generate_owner_draft(
             user_id=user_id, business_id=biz.id, service_id=services["haircut"].id, objective=None
         )
     assert len(await _all_qsv(db_session)) == before
+    failed = await _attempts(db_session, status="FAILED")
+    assert len(failed) == 1
+    assert failed[0].error_kind == "VALIDATION_ERROR"
+    assert failed[0].question_set_version_id is None
+    assert failed[0].business_id == biz.id
 
 
-async def test_provider_failure_raises_and_persists_nothing(db_session):
+async def test_provider_failure_no_draft_version_but_records_failed_attempt(db_session):
     user_id = uuid.uuid4()
     niche, services = await seed_beauty_salon(db_session)
     biz = await _business_with_niche(db_session, user_id=user_id, niche_id=niche.id)
@@ -310,15 +332,18 @@ async def test_provider_failure_raises_and_persists_nothing(db_session):
             user_id=user_id, business_id=biz.id, service_id=services["haircut"].id, objective=None
         )
     assert len(await _all_qsv(db_session)) == before
+    failed = await _attempts(db_session, status="FAILED")
+    assert len(failed) == 1 and failed[0].error_kind == "UNKNOWN"
 
 
-async def test_generation_timeout_raises_and_persists_nothing(db_session, monkeypatch):
-    monkeypatch.setattr(get_settings(), "questionnaire_ai_timeout_seconds", 0.05, raising=False)
+async def test_generation_timeout_no_draft_version_but_records_failed_attempt(db_session):
+    import asyncio as _asyncio
+
     user_id = uuid.uuid4()
     niche, services = await seed_beauty_salon(db_session)
     biz = await _business_with_niche(db_session, user_id=user_id, niche_id=niche.id)
     svc = _draft_service(
-        db_session, generator=_FakeGenerator(result=_good_result(), delay=1.0)
+        db_session, generator=_FakeGenerator(exc=_asyncio.TimeoutError())
     )
     before = len(await _all_qsv(db_session))
     with pytest.raises(ExternalServiceException):
@@ -326,6 +351,8 @@ async def test_generation_timeout_raises_and_persists_nothing(db_session, monkey
             user_id=user_id, business_id=biz.id, service_id=services["haircut"].id, objective=None
         )
     assert len(await _all_qsv(db_session)) == before
+    failed = await _attempts(db_session, status="FAILED")
+    assert len(failed) == 1 and failed[0].error_kind == "TIMEOUT"
 
 
 async def test_publish_twice_is_conflict(db_session):

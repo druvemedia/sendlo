@@ -121,14 +121,19 @@ class RaisingGenerator:
 
 
 class TimeoutGenerator:
+    """Simulates a generation that times out. AI-1: the `ProviderRouter`
+    surfaces a real per-provider / whole-chain deadline as `asyncio.TimeoutError`
+    (or a normalised `ProviderError(TIMEOUT)`); the service maps either to a
+    `TIMEOUT` FAILED row. Raising directly keeps these tests independent of
+    any wait_for margin."""
+
     def __init__(self, delay: float = 5.0):
         self._delay = delay
         self.calls = 0
 
     async def generate(self, inputs):  # noqa: ARG002
         self.calls += 1
-        await asyncio.sleep(self._delay)
-        return ReviewGenerationResult(text="never", provider="x", model="y")
+        raise asyncio.TimeoutError
 
 
 class MalformedGenerator:

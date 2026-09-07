@@ -1,3 +1,4 @@
+from app.models.ai_provider_config import AIProvider, AIProviderConfig
 from app.models.base import Base
 from app.models.business import Business
 from app.models.business_context import BusinessContextVersion
@@ -21,6 +22,7 @@ from app.models.niche import Niche
 from app.models.private_feedback import PrivateFeedback
 from app.models.question import AnswerOption, Question
 from app.models.question_set import QuestionSet, QuestionSetVersion
+from app.models.questionnaire_generation_attempt import QuestionnaireGenerationAttempt
 from app.models.review_collection import ReviewCollection
 from app.models.review_handoff import ReviewHandoff
 from app.models.review_outbox import ReviewOutbox
@@ -30,6 +32,8 @@ from app.models.session_questionnaire import SessionAnswer, SessionSelectedServi
 
 __all__ = [
     "GOOGLE_ROUTE_MIN_RATING",
+    "AIProvider",
+    "AIProviderConfig",
     "AnswerOption",
     "Base",
     "Business",
@@ -50,6 +54,7 @@ __all__ = [
     "QuestionSetGeneratedBy",
     "QuestionSetVersion",
     "QuestionSetVersionStatus",
+    "QuestionnaireGenerationAttempt",
     "ReviewCollection",
     "ReviewHandoff",
     "ReviewOutbox",

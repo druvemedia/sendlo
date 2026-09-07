@@ -68,6 +68,20 @@ class Settings(BaseServiceSettings):
     # runtime, explicitly customer-triggered). Provider is `ai_provider`
     # above (`none` default / `template` / real pending). ---
     review_ai_timeout_seconds: float = Field(default=30.0, alias="REVIEW_AI_TIMEOUT_SECONDS")
+    # AI-1: real-provider generation runs a fallback chain. Each provider
+    # gets `min(provider_timeout, remaining_chain_budget)`; the whole chain
+    # (all providers, sequentially) is hard-capped at `chain_timeout`.
+    # Legacy `review_ai_timeout_seconds` is no longer the operative bound —
+    # it is only referenced by the generation Redis-lock TTL fallback.
+    review_ai_provider_timeout_seconds: float = Field(
+        default=15.0, alias="REVIEW_AI_PROVIDER_TIMEOUT_SECONDS"
+    )
+    review_ai_chain_timeout_seconds: float = Field(
+        default=45.0, alias="REVIEW_AI_CHAIN_TIMEOUT_SECONDS"
+    )
+    review_ai_max_output_tokens: int = Field(
+        default=600, alias="REVIEW_AI_MAX_OUTPUT_TOKENS"
+    )
     review_ai_output_max_chars: int = Field(default=1200, alias="REVIEW_AI_OUTPUT_MAX_CHARS")
     review_ai_context_max_chars: int = Field(default=8000, alias="REVIEW_AI_CONTEXT_MAX_CHARS")
     review_ai_field_max_chars: int = Field(default=2000, alias="REVIEW_AI_FIELD_MAX_CHARS")
@@ -151,6 +165,17 @@ class Settings(BaseServiceSettings):
     questionnaire_ai_timeout_seconds: float = Field(
         default=30.0, alias="REVIEW_QUESTIONNAIRE_AI_TIMEOUT_SECONDS"
     )
+    # AI-1: same per-provider / whole-chain semantics as review generation,
+    # its own knobs since questionnaire generation is not latency-critical.
+    questionnaire_ai_provider_timeout_seconds: float = Field(
+        default=15.0, alias="REVIEW_QUESTIONNAIRE_AI_PROVIDER_TIMEOUT_SECONDS"
+    )
+    questionnaire_ai_chain_timeout_seconds: float = Field(
+        default=45.0, alias="REVIEW_QUESTIONNAIRE_AI_CHAIN_TIMEOUT_SECONDS"
+    )
+    questionnaire_ai_max_output_tokens: int = Field(
+        default=3000, alias="REVIEW_QUESTIONNAIRE_AI_MAX_OUTPUT_TOKENS"
+    )
     questionnaire_ai_context_max_chars: int = Field(
         default=8000, alias="REVIEW_QUESTIONNAIRE_AI_CONTEXT_MAX_CHARS"
     )
@@ -182,12 +207,22 @@ class Settings(BaseServiceSettings):
         default=21600, alias="REVIEW_OUTBOX_STALE_PENDING_SECONDS"
     )
 
-    # --- AI review generation (RC-4) — placeholders only; nothing in RC-1
-    # reads these. RC-4 wires a concrete provider under
-    # `app/services/ai/providers/` behind `app/services/ai/factory.py`. ---
+    # --- AI provider dispatch ---
+    # `ai_provider` / `questionnaire_ai_provider` still select the built-in
+    # `template` (deterministic stub) or `none` behaviour. Any OTHER value,
+    # OR — authoritatively — the presence of enabled rows in
+    # `review.ai_provider_configs` with a matching env key, engages the
+    # real-provider `ProviderRouter` (AI-1). `ai_model` / `ai_api_key` are
+    # legacy single-provider placeholders, unused by AI-1.
     ai_provider: str = Field(default="none", alias="REVIEW_AI_PROVIDER")
     ai_model: str = Field(default="", alias="REVIEW_AI_MODEL")
     ai_api_key: str = Field(default="", alias="REVIEW_AI_API_KEY")
+
+    # --- AI-1: real provider API keys. ENVIRONMENT SECRETS ONLY — never
+    # written to Postgres, logs, events, API responses, or exception text. ---
+    review_openai_api_key: str = Field(default="", alias="REVIEW_OPENAI_API_KEY")
+    review_gemini_api_key: str = Field(default="", alias="REVIEW_GEMINI_API_KEY")
+    review_xai_api_key: str = Field(default="", alias="REVIEW_XAI_API_KEY")
 
 
 @lru_cache
