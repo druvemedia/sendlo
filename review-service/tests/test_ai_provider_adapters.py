@@ -209,6 +209,17 @@ async def test_gemini_success_maps_to_adapter_result():
     assert r.request_id == "gem_req_1"
 
 
+async def test_gemini_disables_sdk_retries_and_sets_timeout():
+    # PH-1-D: one HTTP call per logical attempt — SDK retry explicitly off.
+    a = _gem(result=_gem_resp("ok"))
+    await a.complete(model="gemini-x", system="s", user="u", max_output_tokens=100,
+                     timeout_seconds=7.0)
+    http_opts = a._client.aio.models.last.config.http_options
+    assert http_opts.retry_options is not None
+    assert http_opts.retry_options.attempts == 1  # tenacity stop_after_attempt(1) => no retry
+    assert http_opts.timeout == 7000  # provider budget, in ms
+
+
 async def test_gemini_structured_output_wires_schema_and_parses():
     schema = {"type": "object", "properties": {"questions": {"type": "array"}}}
     a = _gem(result=_gem_resp('{"questions": []}'))

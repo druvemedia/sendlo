@@ -628,6 +628,94 @@ async def test_degraded_mode_still_generates_when_lock_backend_errors(db_session
     assert row is not None and row.is_current is True
 
 
+@pytest.mark.filterwarnings("ignore::pytest.PytestWarning")
+def test_two_concurrent_generations_with_no_lock_cannot_both_succeed():
+    """PH-1-C: even with the Redis mutex completely unavailable for BOTH
+    racers (the RC-10 'expired / degraded lock' case), the DB uniqueness
+    constraints — `uq(session_id, attempt)` + partial-unique `is_current` —
+    guarantee at most one successful current review; the other request
+    resolves as a `ConflictException`.
+
+    Genuine concurrency on two real `database.session_scope()` connections.
+    An `asyncio.Barrier` inside the injected generator pins BOTH requests
+    inside the critical section at once (each has already computed
+    `attempt = next_attempt()` and re-checked `get_current()`), so they
+    genuinely collide on the `INSERT` — not two effectively-sequential calls.
+    """
+    from app.db.session import database
+    from app.services.ai.input import ReviewGenerationResult
+
+    class _BrokenRedis:
+        async def acquire_idempotency_lock(self, *a, **k):
+            raise RuntimeError("redis down")
+
+        async def release_idempotency_lock(self, *a, **k):
+            raise RuntimeError("redis down")
+
+        async def is_rate_limited(self, *a, **k):
+            raise RuntimeError("redis down")
+
+    barrier = asyncio.Barrier(2)
+
+    class _BarrierGenerator:
+        async def generate(self, inputs):
+            await barrier.wait()  # both racers are now past next_attempt + re-check
+            bits = [inputs.customer_words or ""] + [a.answer_text for a in inputs.qa]
+            text = " ".join(b for b in bits if b) or "A good visit overall, thank you."
+            return ReviewGenerationResult(
+                text=text[: inputs.max_chars], provider="fake", model="fake-1",
+                prompt_tokens=1, completion_tokens=1,
+            )
+
+    async def impl():
+        async with database.session_scope() as seed:
+            _, _, campaign, services = await _seed(seed)
+            session = await drive_to_review_collected(
+                seed, campaign, service_ids=[services["haircut"].id]
+            )
+            token, session_token, session_id = (
+                campaign.public_token,
+                session.session_token,
+                session.id,
+            )
+
+        async def _gen():
+            async with database.session_scope() as s:
+                return await make_service(
+                    s, generator=_BarrierGenerator(), redis=_BrokenRedis()
+                ).generate(token, session_token=session_token, regenerate=False)
+
+        results = await asyncio.gather(_gen(), _gen(), return_exceptions=True)
+
+        async with database.session_scope() as check:
+            rows = list(
+                await check.scalars(
+                    select(GeneratedReview).where(GeneratedReview.session_id == session_id)
+                )
+            )
+        await database.dispose()
+        return results, rows
+
+    results, rows = asyncio.run(impl())
+
+    successes = [r for r in results if not isinstance(r, Exception)]
+    conflicts = [r for r in results if isinstance(r, ConflictException)]
+    other = [
+        r for r in results
+        if isinstance(r, Exception) and not isinstance(r, ConflictException)
+    ]
+    assert other == [], f"unexpected error(s): {other!r}"
+    assert len(successes) == 1, f"expected exactly one winner, got {results!r}"
+    assert len(conflicts) == 1
+    assert successes[0].status == "ready"
+
+    succeeded = [r for r in rows if r.status is GeneratedReviewStatus.SUCCEEDED]
+    current = [r for r in rows if r.is_current]
+    assert len(succeeded) == 1  # the loser's INSERT never committed
+    assert len(current) == 1
+    assert current[0].id == succeeded[0].id
+
+
 async def test_db_partial_unique_is_the_current_pointer_backstop(db_session):
     """Two rows can never both be is_current for a session."""
     from sqlalchemy.exc import IntegrityError

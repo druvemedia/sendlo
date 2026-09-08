@@ -1,7 +1,7 @@
-"""RC-7: Review Collector retention worker logic.
+"""RC-7 / PH-1-E: Review Collector retention worker logic.
 
-Two internal, DB-only, idempotent maintenance passes, run on a schedule by
-`app/workers/retention_worker.py`:
+Three internal, DB-only, idempotent maintenance passes, run on a schedule
+by `app/workers/retention_worker.py`:
 
   1. REDACT — strip customer free-text and weak session identifiers from
      sessions whose retention anchor (see `RetentionRepository`) is older
@@ -14,6 +14,14 @@ Two internal, DB-only, idempotent maintenance passes, run on a schedule by
   2. PRUNE OUTBOX — delete `review_outbox` rows that have been PUBLISHED
      longer than `REVIEW_RETENTION_OUTBOX_PUBLISHED_AFTER_DAYS`. PENDING
      and FAILED rows are retained.
+
+  3. PRUNE GENERATION ATTEMPTS (PH-1-E) — delete
+     `questionnaire_generation_attempts` rows older than
+     `REVIEW_RETENTION_GENERATION_ATTEMPTS_AFTER_DAYS`. This is an
+     append-only AI-generation diagnostic log (provider / model /
+     error_kind / input_hash / actor ids / token counts) with no customer
+     PII, prompts, or raw output. `generated_reviews`, `review_sessions`,
+     `private_feedback`, `review_handoffs` and outbox rows are untouched.
 
 No session row is ever deleted. No event is emitted. No customer text is
 logged. Review Collector does **not** promise indefinite archival of
@@ -37,12 +45,18 @@ from sendlo_shared.utils import utcnow
 class RetentionStats:
     sessions_redacted: int = 0
     outbox_pruned: int = 0
+    generation_attempts_pruned: int = 0
     redact_batches: int = 0
     outbox_batches: int = 0
+    generation_attempt_batches: int = 0
 
     @property
     def total_processed(self) -> int:
-        return self.sessions_redacted + self.outbox_pruned
+        return (
+            self.sessions_redacted
+            + self.outbox_pruned
+            + self.generation_attempts_pruned
+        )
 
 
 class RetentionService:
@@ -69,5 +83,16 @@ class RetentionService:
             days=self._settings.retention_outbox_published_after_days
         )
         return await self._repo.delete_published_outbox(
+            older_than=cutoff, limit=self._settings.retention_batch_size
+        )
+
+    async def prune_generation_attempts_batch(self) -> int:
+        """PH-1-E: delete one batch of aged `questionnaire_generation_attempts`
+        rows. Returns how many were deleted (0 when nothing is due). No
+        customer content is involved; the operation is idempotent."""
+        cutoff = utcnow() - timedelta(
+            days=self._settings.retention_generation_attempts_after_days
+        )
+        return await self._repo.delete_generation_attempts(
             older_than=cutoff, limit=self._settings.retention_batch_size
         )

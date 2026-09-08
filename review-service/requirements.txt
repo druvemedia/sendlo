@@ -16,9 +16,16 @@ cryptography>=43.0.0
 qrcode[pil]>=7.4.2
 
 # AI-1: official provider SDKs. xAI uses the openai client against its
-# OpenAI-compatible endpoint (no separate xai-sdk dependency in AI-1).
-openai>=1.99,<4
-google-genai>=2.20,<3
+# OpenAI-compatible endpoint (no separate xai-sdk dependency).
+# PH-1-D: pinned to the majors/minors actually verified in CI (openai 3.8.x,
+# google-genai 2.22.x) rather than a wide multi-major range, for
+# deterministic production behaviour. openai 3.x also depends on `httpx2`,
+# not `httpx`, so the 1.x/2.x floor is deliberately dropped. The Gemini
+# adapter additionally disables SDK-level retries explicitly
+# (HttpRetryOptions(attempts=1)) so retry behaviour does not depend on the
+# resolved minor.
+openai>=3.8,<4
+google-genai>=2.22,<3
 
 -e ../shared-lib
 

@@ -82,6 +82,73 @@ def test_run_once_prunes_old_published_outbox():
     assert remaining == 2
 
 
+def test_run_once_prunes_old_generation_attempts():
+    """PH-1-E: the retention worker's third pass deletes aged
+    `questionnaire_generation_attempts` rows in bounded batches and leaves
+    recent ones."""
+    async def impl():
+        niche_id, svc_id = uuid.uuid4(), uuid.uuid4()
+        async with database.session_scope() as s:
+            await s.execute(text("DELETE FROM review.questionnaire_generation_attempts"))
+            await s.execute(
+                text(
+                    "INSERT INTO review.niches (id, slug, name, is_active) "
+                    "VALUES (:id, :slug, 'PH1E', true)"
+                ),
+                {"id": str(niche_id), "slug": f"ph1e-{niche_id.hex[:8]}"},
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO review.services (id, niche_id, slug, name, position, is_active) "
+                    "VALUES (:id, :n, :slug, 'Svc', 0, true)"
+                ),
+                {"id": str(svc_id), "n": str(niche_id), "slug": f"svc-{svc_id.hex[:8]}"},
+            )
+            for age in (120, 200, 365):  # old
+                await s.execute(
+                    text(
+                        "INSERT INTO review.questionnaire_generation_attempts "
+                        "(id, service_id, status, provider, model, provider_attempts, created_at, updated_at, finished_at) "
+                        "VALUES (gen_random_uuid(), :svc, 'SUCCEEDED', 'openai', 'm', 1, "
+                        "now() - make_interval(days => :d), now(), now())"
+                    ),
+                    {"svc": str(svc_id), "d": age},
+                )
+            for _ in range(2):  # recent
+                await s.execute(
+                    text(
+                        "INSERT INTO review.questionnaire_generation_attempts "
+                        "(id, service_id, status, provider, model, provider_attempts, created_at, updated_at, finished_at) "
+                        "VALUES (gen_random_uuid(), :svc, 'FAILED', 'openai', 'm', 0, "
+                        "now() - make_interval(days => 2), now(), now())"
+                    ),
+                    {"svc": str(svc_id)},
+                )
+
+        stats = await worker.run_once()
+
+        async with database.session_scope() as s:
+            remaining = len(
+                list(
+                    await s.scalars(
+                        text("SELECT id FROM review.questionnaire_generation_attempts")
+                    )
+                )
+            )
+            await s.execute(
+                text("DELETE FROM review.questionnaire_generation_attempts WHERE service_id = :s"),
+                {"s": str(svc_id)},
+            )
+            await s.execute(text("DELETE FROM review.services WHERE id = :id"), {"id": str(svc_id)})
+            await s.execute(text("DELETE FROM review.niches WHERE id = :id"), {"id": str(niche_id)})
+        await database.dispose()
+        return stats, remaining
+
+    stats, remaining = asyncio.run(impl())
+    assert stats.generation_attempts_pruned == 3
+    assert remaining == 2
+
+
 def test_run_once_respects_max_batches_per_tick():
     async def impl():
         await _wipe_outbox()

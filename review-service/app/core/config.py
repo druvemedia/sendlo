@@ -67,17 +67,31 @@ class Settings(BaseServiceSettings):
     # --- RC-4 AI review generation (GOOGLE / 4-5 star route, customer
     # runtime, explicitly customer-triggered). Provider is `ai_provider`
     # above (`none` default / `template` / real pending). ---
+    # Legacy single-call knob. AI-1 replaced it with the provider/chain
+    # budgets below; PH-1-C moved the generation Redis-lock TTL onto
+    # `review_ai_chain_timeout_seconds + review_ai_lock_ttl_margin_seconds`.
+    # Nothing operative reads this field any more; kept only so existing
+    # `.env` files don't error.
     review_ai_timeout_seconds: float = Field(default=30.0, alias="REVIEW_AI_TIMEOUT_SECONDS")
     # AI-1: real-provider generation runs a fallback chain. Each provider
     # gets `min(provider_timeout, remaining_chain_budget)`; the whole chain
     # (all providers, sequentially) is hard-capped at `chain_timeout`.
-    # Legacy `review_ai_timeout_seconds` is no longer the operative bound —
-    # it is only referenced by the generation Redis-lock TTL fallback.
     review_ai_provider_timeout_seconds: float = Field(
         default=15.0, alias="REVIEW_AI_PROVIDER_TIMEOUT_SECONDS"
     )
     review_ai_chain_timeout_seconds: float = Field(
         default=45.0, alias="REVIEW_AI_CHAIN_TIMEOUT_SECONDS"
+    )
+    # PH-1-C: the per-session generation Redis lock must comfortably outlive
+    # the whole protected operation — the chain deadline PLUS the outer
+    # `wait_for` slack PLUS the surrounding DB build/commit work. The lock
+    # TTL is `review_ai_chain_timeout_seconds + review_ai_lock_ttl_margin_seconds`
+    # (default 45 + 40 = 85s). The DB uniqueness constraints remain the
+    # correctness backstop; this margin only prevents a second request from
+    # wastefully re-entering the provider chain while the first is still
+    # finishing.
+    review_ai_lock_ttl_margin_seconds: int = Field(
+        default=40, alias="REVIEW_AI_LOCK_TTL_MARGIN_SECONDS"
     )
     review_ai_max_output_tokens: int = Field(
         default=600, alias="REVIEW_AI_MAX_OUTPUT_TOKENS"
@@ -127,15 +141,24 @@ class Settings(BaseServiceSettings):
     )
 
     # --- RC-7 retention (`review-retention-worker`): redacts customer
-    # free-text + weak session identifiers from aged sessions, and prunes
-    # long-PUBLISHED `review_outbox` rows. Postgres-only maintenance — no
-    # session row is ever deleted. These are ENGINEERING DEFAULTS, not a
-    # stated legal/product retention policy; set per policy. ---
+    # free-text + weak session identifiers from aged sessions, prunes
+    # long-PUBLISHED `review_outbox` rows, and (PH-1-E) prunes aged
+    # `questionnaire_generation_attempts` diagnostic rows. Postgres-only
+    # maintenance — no session row is ever deleted. These are ENGINEERING
+    # DEFAULTS, not a stated legal/product retention policy; set per policy. ---
     retention_redact_after_days: int = Field(
         default=90, alias="REVIEW_RETENTION_REDACT_AFTER_DAYS"
     )
     retention_outbox_published_after_days: int = Field(
         default=14, alias="REVIEW_RETENTION_OUTBOX_PUBLISHED_AFTER_DAYS"
+    )
+    # PH-1-E: `questionnaire_generation_attempts` is an append-only,
+    # owner/admin-triggered AI-generation diagnostic log (provider / model /
+    # error_kind / input_hash / actor ids / token counts — NO customer PII,
+    # no prompts, no raw output). Bounded operational retention: rows older
+    # than this are deleted in batches by the retention worker.
+    retention_generation_attempts_after_days: int = Field(
+        default=90, alias="REVIEW_RETENTION_GENERATION_ATTEMPTS_AFTER_DAYS"
     )
     retention_batch_size: int = Field(default=500, alias="REVIEW_RETENTION_BATCH_SIZE")
     retention_max_batches_per_tick: int = Field(

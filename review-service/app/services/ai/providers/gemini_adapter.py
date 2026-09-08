@@ -1,10 +1,14 @@
 """AI-1: Google Gemini provider adapter.
 
 Uses the official `google-genai` async client (`client.aio.models.generate_content`).
-The `google-genai` SDK retries transient errors internally by default; that
-is bounded here by the per-request `http_options.timeout` (set to the
-provider budget) AND by the router's `asyncio.wait_for` deadline, so Sendlo
-adds no retry of its own and no unexpected latency multiplication.
+
+PH-1-D: the SDK's internal retry is disabled explicitly per request via
+`http_options.retry_options = HttpRetryOptions(attempts=1)` — one HTTP call
+per logical attempt, exactly like `OpenAIAdapter(max_retries=0)`. This does
+not depend on the resolved `google-genai` minor (whose *default* retry
+policy has varied). The router alone owns fallback; there is no retry loop
+anywhere in Sendlo. The per-request `http_options.timeout` (the provider
+budget) and the router's `asyncio.wait_for` deadline still bound latency.
 """
 
 from __future__ import annotations
@@ -47,7 +51,11 @@ class GeminiAdapter(ProviderAdapter):
         config_kwargs: dict = {
             "system_instruction": system,
             "max_output_tokens": max_output_tokens,
-            "http_options": types.HttpOptions(timeout=int(timeout_seconds * 1000)),
+            "http_options": types.HttpOptions(
+                timeout=int(timeout_seconds * 1000),
+                # PH-1-D: one attempt, no SDK-level retry (see module docstring).
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
         }
         if json_schema is not None:
             config_kwargs["response_mime_type"] = "application/json"

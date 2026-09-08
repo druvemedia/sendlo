@@ -1,6 +1,6 @@
-"""RC-7: persistence for `review-retention-worker`.
+"""RC-7 / PH-1-E: persistence for `review-retention-worker`.
 
-Two DB-only maintenance operations, both idempotent:
+Three DB-only maintenance operations, all idempotent:
 
   * **Session redaction** — strip customer free-text and weak session
     identifiers from aged sessions. Structural columns RC-6 analytics
@@ -10,6 +10,10 @@ Two DB-only maintenance operations, both idempotent:
   * **Outbox pruning** — delete `review_outbox` rows that have been
     PUBLISHED longer than the configured window. PENDING and FAILED rows
     are never touched.
+  * **Generation-attempt pruning** (PH-1-E) — delete
+    `questionnaire_generation_attempts` rows older than the configured
+    window. Append-only AI-generation diagnostics, no customer content;
+    touches no other table.
 
 `retention_anchor_at` — the session's retention clock start: the *latest
 lifecycle timestamp available for the session*, i.e. the SQL
@@ -36,6 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.enums import OutboxStatus
 from app.models.generated_review import GeneratedReview
 from app.models.private_feedback import PrivateFeedback
+from app.models.questionnaire_generation_attempt import QuestionnaireGenerationAttempt
 from app.models.review_collection import ReviewCollection
 from app.models.review_handoff import ReviewHandoff
 from app.models.review_outbox import ReviewOutbox
@@ -156,6 +161,35 @@ class RetentionRepository:
             return 0
         result = await self._session.execute(
             ReviewOutbox.__table__.delete().where(ReviewOutbox.id.in_(ids))
+        )
+        await self._session.flush()
+        return result.rowcount or 0
+
+    # ------------------------------------------------------------------
+    # Questionnaire generation-attempt pruning (PH-1-E)
+    # ------------------------------------------------------------------
+    async def delete_generation_attempts(
+        self, *, older_than: datetime, limit: int
+    ) -> int:
+        """Delete up to `limit` `questionnaire_generation_attempts` rows
+        created before `older_than`. Append-only diagnostic log with no
+        customer content; deletes are safe and idempotent (a re-run simply
+        re-selects whatever is still past the horizon). Touches no other
+        table."""
+        ids = list(
+            await self._session.scalars(
+                select(QuestionnaireGenerationAttempt.id)
+                .where(QuestionnaireGenerationAttempt.created_at < older_than)
+                .order_by(QuestionnaireGenerationAttempt.created_at)
+                .limit(limit)
+            )
+        )
+        if not ids:
+            return 0
+        result = await self._session.execute(
+            QuestionnaireGenerationAttempt.__table__.delete().where(
+                QuestionnaireGenerationAttempt.id.in_(ids)
+            )
         )
         await self._session.flush()
         return result.rowcount or 0

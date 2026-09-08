@@ -10,6 +10,7 @@ Per tick (`run_once`), in bounded batches with ONE transaction per batch
 
   1. Redact aged sessions' customer content (see `RetentionService`).
   2. Prune long-PUBLISHED `review_outbox` rows.
+  3. Prune aged `questionnaire_generation_attempts` diagnostic rows (PH-1-E).
 
 A failing batch is logged and ends that phase for the tick; the same rows
 are re-selected next tick (both passes are idempotent). One poison row can
@@ -78,13 +79,33 @@ async def run_once(*, settings: Settings | None = None) -> RetentionStats:
         stats.outbox_pruned += pruned
         stats.outbox_batches += 1
 
+    # PH-1-E: prune aged questionnaire_generation_attempts diagnostic rows.
+    # Same bounded-batch / one-transaction-per-batch / poison-row isolation
+    # shape as the two passes above.
+    for _ in range(settings.retention_max_batches_per_tick):
+        try:
+            async with database.session_scope() as session:
+                svc = RetentionService(
+                    settings=settings, repo=RetentionRepository(session)
+                )
+                pruned = await svc.prune_generation_attempts_batch()
+        except Exception:  # noqa: BLE001 - isolate a bad batch; retried next tick
+            logger.exception("review_retention.generation_attempts_prune_batch_failed")
+            break
+        if pruned == 0:
+            break
+        stats.generation_attempts_pruned += pruned
+        stats.generation_attempt_batches += 1
+
     logger.info(
         "review_retention.sweep_complete",
         extra={
             "sessions_redacted": stats.sessions_redacted,
             "outbox_pruned": stats.outbox_pruned,
+            "generation_attempts_pruned": stats.generation_attempts_pruned,
             "redact_batches": stats.redact_batches,
             "outbox_batches": stats.outbox_batches,
+            "generation_attempt_batches": stats.generation_attempt_batches,
             "duration_ms": int((utcnow() - started).total_seconds() * 1000),
         },
     )

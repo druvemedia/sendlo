@@ -205,11 +205,18 @@ class ReviewGenerationService:
         await self._enforce_session_rate_window(session.session_token)
 
         # --- serialized critical section ---
-        # The lock must outlive the WHOLE provider fallback chain (AI-1),
-        # not a single provider call — hence the chain timeout, not the
-        # legacy per-call `review_ai_timeout_seconds`.
+        # The lock must outlive the WHOLE protected operation: the provider
+        # fallback chain (AI-1), the outer `wait_for` slack, AND the DB
+        # build/commit around it. PH-1-C: TTL = chain deadline + an explicit
+        # safety margin (default 45 + 40 = 85s), not `chain + 10`. The DB
+        # uniqueness constraints (`uq(session_id, attempt)` + partial-unique
+        # `is_current`) stay the correctness backstop — this margin only
+        # stops a second request from wastefully re-entering the chain while
+        # the first is still finishing.
         lock_key = f"review-gen:{session.id}"
-        lock_ttl = int(self._settings.review_ai_chain_timeout_seconds) + 10
+        lock_ttl = int(self._settings.review_ai_chain_timeout_seconds) + int(
+            self._settings.review_ai_lock_ttl_margin_seconds
+        )
         acquired, backend_ok = await self._acquire_lock(lock_key, lock_ttl)
         if backend_ok and not acquired:
             raise ConflictException("A review is already being generated for this session")

@@ -262,6 +262,90 @@ async def test_outbox_prune_is_idempotent(db_session):
 
 
 # ----------------------------------------------------------------------
+# PH-1-E: questionnaire_generation_attempts pruning
+# ----------------------------------------------------------------------
+async def _mk_attempt(db, *, business_id, service_id, created_days_ago: int, status="SUCCEEDED"):
+    from app.models.questionnaire_generation_attempt import QuestionnaireGenerationAttempt
+    from app.repositories.questionnaire_generation_attempt_repository import (
+        QuestionnaireGenerationAttemptRepository,
+    )
+
+    row = await QuestionnaireGenerationAttemptRepository(db).record(
+        business_id=business_id,
+        service_id=service_id,
+        status=status,
+        provider="openai",
+        model="gpt-5-mini",
+        error_kind=None if status == "SUCCEEDED" else "UNKNOWN",
+        input_hash="deadbeef" * 8,
+    )
+    await db.execute(
+        update(QuestionnaireGenerationAttempt)
+        .where(QuestionnaireGenerationAttempt.id == row.id)
+        .values(created_at=utcnow() - timedelta(days=created_days_ago))
+    )
+    await db.flush()
+    return row.id
+
+
+async def test_generation_attempts_prune_only_touches_aged_rows(db_session):
+    from app.models.questionnaire_generation_attempt import QuestionnaireGenerationAttempt
+
+    db = db_session
+    # Isolate this test's view from any attempt rows other suites committed
+    # via the real `session_scope` (rolled back with `db_session`).
+    await db.execute(QuestionnaireGenerationAttempt.__table__.delete())
+    biz, loc, campaign, services, _ = await seed(db)
+    svc_id = services[_HAIR].id
+
+    old_ok = await _mk_attempt(db, business_id=biz.id, service_id=svc_id, created_days_ago=120)
+    old_failed = await _mk_attempt(
+        db, business_id=None, service_id=svc_id, created_days_ago=200, status="FAILED"
+    )
+    recent = await _mk_attempt(db, business_id=biz.id, service_id=svc_id, created_days_ago=3)
+
+    deleted = await retention_service(db).prune_generation_attempts_batch()
+    assert deleted == 2
+
+    surviving = set(await db.scalars(select(QuestionnaireGenerationAttempt.id)))
+    assert surviving == {recent}
+    assert {old_ok, old_failed} & surviving == set()
+
+
+async def test_generation_attempts_prune_is_idempotent(db_session):
+    from app.models.questionnaire_generation_attempt import QuestionnaireGenerationAttempt
+
+    db = db_session
+    await db.execute(QuestionnaireGenerationAttempt.__table__.delete())
+    biz, loc, campaign, services, _ = await seed(db)
+    await _mk_attempt(db, business_id=biz.id, service_id=services[_HAIR].id, created_days_ago=100)
+    assert await retention_service(db).prune_generation_attempts_batch() == 1
+    assert await retention_service(db).prune_generation_attempts_batch() == 0
+
+
+async def test_generation_attempts_prune_touches_no_other_table(db_session):
+    from app.models.generated_review import GeneratedReview
+    from app.models.question_set import QuestionSetVersion
+
+    db = db_session
+    biz, loc, campaign, services, _ = await seed(db)
+    sids = [services[_HAIR].id]
+    # a full session with a generated review + a published questionnaire version
+    s = await drive_full(db, campaign, service_ids=sids, stop_after="edited")
+    gr_before = set(await db.scalars(select(GeneratedReview.id)))
+    qsv_before = set(await db.scalars(select(QuestionSetVersion.id)))
+    sess_token_before = s.session_token
+
+    await _mk_attempt(db, business_id=biz.id, service_id=services[_HAIR].id, created_days_ago=365)
+    assert await retention_service(db).prune_generation_attempts_batch() == 1
+
+    assert set(await db.scalars(select(GeneratedReview.id))) == gr_before
+    assert set(await db.scalars(select(QuestionSetVersion.id))) == qsv_before
+    await db.refresh(s)
+    assert s.session_token == sess_token_before  # not redacted, not touched
+
+
+# ----------------------------------------------------------------------
 # RC-6 parity — the hard acceptance criterion
 # ----------------------------------------------------------------------
 async def _snapshot(svc, *, user_id, business_id):
