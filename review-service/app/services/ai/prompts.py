@@ -114,7 +114,13 @@ _QUESTIONNAIRE_JSON_SCHEMA: dict = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["kind", "prompt", "required", "options"],
+                # OpenAI strict structured output requires EVERY key in
+                # `properties` to appear in `required`. `max_length` is
+                # nullable (`["integer", "null"]`) — the model emits `null`
+                # for SINGLE_SELECT / MULTI_SELECT and for TEXT questions
+                # with no explicit limit; downstream normalisation already
+                # treats a null/absent `max_length` as "unset".
+                "required": ["kind", "prompt", "required", "max_length", "options"],
                 "properties": {
                     "kind": {"type": "string", "enum": ["SINGLE_SELECT", "MULTI_SELECT", "TEXT"]},
                     "prompt": {"type": "string"},
