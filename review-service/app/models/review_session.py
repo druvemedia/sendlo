@@ -95,6 +95,9 @@ class ReviewSession(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         ),
         Index("ix_review_sessions_campaign_id", "campaign_id"),
         Index("ix_review_sessions_campaign_state", "campaign_id", "state"),
+        # RC-6 analytics group-by supporting indexes (migration b3e7d1a52c98).
+        Index("ix_review_sessions_campaign_created", "campaign_id", "started_at"),
+        Index("ix_review_sessions_campaign_rated", "campaign_id", "rated_at"),
         Index(
             "ix_review_sessions_redact_candidates",
             "started_at",

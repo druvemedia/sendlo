@@ -93,4 +93,6 @@ class ReviewHandoff(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         UniqueConstraint("session_id", name="uq_review_review_handoffs_session"),
         Index("ix_review_review_handoffs_business_id", "business_id"),
         Index("ix_review_review_handoffs_campaign_id", "campaign_id"),
+        # RC-6 analytics group-by supporting index (migration b3e7d1a52c98).
+        Index("ix_review_handoffs_campaign_created", "campaign_id", "created_at"),
     )

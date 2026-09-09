@@ -66,4 +66,6 @@ class ReviewCollection(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         UniqueConstraint("session_id", name="uq_review_review_collections_session"),
         Index("ix_review_review_collections_business_id", "business_id"),
         Index("ix_review_review_collections_campaign_id", "campaign_id"),
+        # RC-6 analytics group-by supporting index (migration b3e7d1a52c98).
+        Index("ix_review_collections_campaign_submitted", "campaign_id", "submitted_at"),
     )

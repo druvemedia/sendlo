@@ -135,4 +135,6 @@ class GeneratedReview(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Index("ix_review_generated_reviews_session_id", "session_id"),
         Index("ix_review_generated_reviews_review_collection_id", "review_collection_id"),
         Index("ix_review_generated_reviews_business_id", "business_id"),
+        # RC-6 analytics group-by supporting index (migration b3e7d1a52c98).
+        Index("ix_review_generated_reviews_campaign_created", "campaign_id", "created_at"),
     )
