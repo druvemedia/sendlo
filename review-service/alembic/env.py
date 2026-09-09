@@ -35,18 +35,54 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+async def _bootstrap_schema() -> None:
+    """Ensure this service's Postgres schema exists BEFORE Alembic runs.
+
+    Alembic creates its version table in `version_table_schema` (= the
+    `review` schema) as the very first step of `upgrade`, *before* the
+    initial migration's own `CREATE SCHEMA IF NOT EXISTS` gets a chance to
+    run. On a shared cluster whose Postgres data volume predates this
+    service (so `infra/postgres/init-schemas.sql` never created `review`),
+    that first step fails with `InvalidSchemaNameError: schema "review"
+    does not exist`.
+
+    Creating it here first makes a fresh production bootstrap work. It is
+    a plain `CREATE SCHEMA IF NOT EXISTS` — a no-op on every existing
+    database and on every repeated `alembic upgrade head`, and it never
+    touches another service's schema (`settings.postgres_schema` is this
+    service's own, `review`).
+    """
+    import re
+
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    schema = settings.postgres_schema
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", schema or ""):
+        raise ValueError(f"refusing to bootstrap unsafe schema name: {schema!r}")
+
+    engine = create_async_engine(settings.database_url)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
+    finally:
+        await engine.dispose()
+
+
 def run_migrations_online() -> None:
     """Run migrations against a live async connection."""
     import asyncio
 
-    asyncio.run(
-        run_async_migrations(
+    async def _run() -> None:
+        await _bootstrap_schema()
+        await run_async_migrations(
             alembic_context=context,
             config_section=config.get_section(config.config_ini_section, {}),
             target_metadata=target_metadata,
             schema=settings.postgres_schema,
         )
-    )
+
+    asyncio.run(_run())
 
 
 if context.is_offline_mode():
