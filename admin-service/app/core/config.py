@@ -55,6 +55,20 @@ class Settings(BaseServiceSettings):
     instagram_service_url: str = Field(default="http://instagram-service:8000", alias="INSTAGRAM_SERVICE_URL")
     # Notification Platform project, Gate 2.
     notification_service_url: str = Field(default="http://notification-service:8000", alias="NOTIFICATION_SERVICE_URL")
+    # GAP-1 (Review Collector Super Admin surface) — review-service had zero
+    # admin-service integration before this. `/internal/review/*` is gated by
+    # `ADMIN_SERVICE_CREDENTIAL`, same posture as every other client here.
+    review_service_url: str = Field(default="http://review-service:8000", alias="REVIEW_SERVICE_URL")
+    # The questionnaire-draft generate call runs an AI provider chain
+    # synchronously inside review-service, bounded there by
+    # `questionnaire_ai_chain_timeout_seconds` (default 45s) + a 5s grace
+    # period = up to 50s. `service_call_timeout_seconds` (10s) would abort
+    # a request review-service is still legitimately processing, so this
+    # ONE route gets its own longer timeout instead of raising the shared
+    # default for every other proxied call.
+    review_questionnaire_generate_timeout_seconds: float = Field(
+        default=60.0, alias="REVIEW_QUESTIONNAIRE_GENERATE_TIMEOUT_SECONDS"
+    )
     # WhatsApp Core Feature, Phase 1C — user hard-delete saga integration
     # (deferred from Phase 1A, addressed here per that phase's own note).
     whatsapp_service_url: str = Field(default="http://whatsapp-service:8000", alias="WHATSAPP_SERVICE_URL")

@@ -83,6 +83,24 @@ class DiscardDraftResponse(BaseModel):
     status: str
 
 
+class PublishedQuestionnaireResponse(BaseModel):
+    """GAP-4: the live questionnaire for a (business, service) — always
+    `status == "PUBLISHED"`. Deliberately leaner than `DraftVersionResponse`:
+    no `generation_provider`/`generation_model`/`generation_input_snapshot`/
+    token counts — those are config-time authoring internals an owner
+    previewing what their customers will see has no need for."""
+
+    id: UUID
+    version: int
+    status: str
+    is_business_override: bool
+    published_at: datetime | None
+    question_count: int
+    questions: list[DraftQuestion]
+
+    model_config = {"from_attributes": True}
+
+
 # ----------------------------------------------------------------------
 # ORM -> schema mappers. `business_id` lives on the parent QuestionSet, not
 # the version, so it's passed explicitly (the caller always knows the
@@ -102,6 +120,34 @@ def summary_from_version(version, *, business_id) -> DraftVersionSummary:
         source_version_id=version.source_version_id,
         generated_at=version.generated_at,
         created_at=version.created_at,
+    )
+
+
+def published_response_from_version(
+    version, questions, *, is_business_override: bool
+) -> PublishedQuestionnaireResponse:
+    return PublishedQuestionnaireResponse(
+        id=version.id,
+        version=version.version,
+        status=version.status.value,
+        is_business_override=is_business_override,
+        published_at=version.published_at,
+        question_count=len(questions),
+        questions=[
+            DraftQuestion(
+                id=str(q.id),
+                kind=q.kind.value,
+                prompt=q.prompt,
+                position=q.position,
+                is_required=q.is_required,
+                max_length=q.max_length,
+                options=[
+                    DraftOption(id=str(o.id), value=o.value, label=o.label, position=o.position)
+                    for o in q.options
+                ],
+            )
+            for q in questions
+        ],
     )
 
 

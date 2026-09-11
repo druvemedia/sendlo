@@ -44,6 +44,12 @@ ALL_PERMISSION_CODES = {
     "payments.read", "audit_logs.read", "admins.manage", "roles.manage", "usage.read",
     "features.read", "features.write", "automations.read", "instagram.read",
     "notifications.read", "notifications.write", "notifications.send",
+    # GAP-2 (Review Collector Super Admin surface), migration e2b6a4d91f73 —
+    # zero explicit grants, SUPER_ADMIN implicit, same reasoning as
+    # `users.hard_delete`/`plans.free.write`: these gate mutating,
+    # platform-wide Review Collector configuration, not read-alongside-
+    # operational-data visibility.
+    "review_ai.read", "review_ai.manage", "review_catalog.read", "review_catalog.manage", "review_context.manage",
 }
 
 # role -> exact set of permission codes it should hold (SUPER_ADMIN excluded — see module docstring).
@@ -216,3 +222,30 @@ async def test_super_admin_can_hard_delete_subscriptions(db_session):
     service = RbacService(RbacRepository(db_session))
 
     assert await service.has_permission(admin_id, "subscriptions.hard_delete") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code", ["review_ai.read", "review_ai.manage", "review_catalog.read", "review_catalog.manage", "review_context.manage"]
+)
+@pytest.mark.parametrize("role_name", ["ADMIN", "SUPPORT", "OPERATIONS", "ANALYST", "FINANCE"])
+async def test_only_super_admin_holds_review_collector_permissions(db_session, role_name, code):
+    """GAP-2: none of the five `review_*` codes are granted to any
+    non-SUPER_ADMIN role (migration e2b6a4d91f73 inserts zero
+    `role_permissions` rows) — ordinary business owners are a completely
+    separate JWT trust domain and were never a candidate for this grant."""
+    admin_id = await _create_admin_with_role(db_session, role_name)
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, code) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code", ["review_ai.read", "review_ai.manage", "review_catalog.read", "review_catalog.manage", "review_context.manage"]
+)
+async def test_super_admin_holds_every_review_collector_permission(db_session, code):
+    admin_id = await _create_admin_with_role(db_session, "SUPER_ADMIN")
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, code) is True

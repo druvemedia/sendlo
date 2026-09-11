@@ -17,15 +17,18 @@ from app.schemas.questionnaire_draft import (
     DraftListResponse,
     GenerateOwnerDraftRequest,
     PublishDraftResponse,
+    published_response_from_version,
     response_from_version,
     summary_from_version,
 )
 from app.services.questionnaire_draft_service import QuestionnaireDraftService
+from sendlo_shared.exceptions import NotFoundException
 from sendlo_shared.responses import success_response
 
 router = APIRouter(prefix="/review")
 
 _BASE = "/businesses/{business_id}/services/{service_id}/questionnaire-drafts"
+_PUBLISHED = "/businesses/{business_id}/services/{service_id}/questionnaire"
 
 
 @router.post(_BASE)
@@ -80,6 +83,30 @@ async def get_draft(
         user_id=user_id, business_id=business_id, service_id=service_id, version_id=version_id
     )
     return success_response(data=response_from_version(version, questions, business_id=business_id).model_dump(mode="json"))
+
+
+@router.get(_PUBLISHED)
+async def get_published_questionnaire(
+    business_id: uuid.UUID,
+    service_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: QuestionnaireDraftService = Depends(get_questionnaire_draft_service),
+) -> dict:
+    """GAP-4: the currently PUBLISHED questionnaire a new customer session
+    would be pinned to right now for this service — never a DRAFT or
+    ARCHIVED version. 404 if nothing has been published yet (a draft alone
+    is not enough)."""
+    result = await service.get_owner_published(
+        user_id=user_id, business_id=business_id, service_id=service_id
+    )
+    if result is None:
+        raise NotFoundException("No published questionnaire for this service yet")
+    version, questions, is_business_override = result
+    return success_response(
+        data=published_response_from_version(
+            version, questions, is_business_override=is_business_override
+        ).model_dump(mode="json")
+    )
 
 
 @router.post(_BASE + "/{version_id}/publish")

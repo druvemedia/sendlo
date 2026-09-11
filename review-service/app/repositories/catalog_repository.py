@@ -40,6 +40,11 @@ class CatalogRepository:
             await self._session.scalars(select(Niche).where(Niche.is_active.is_(True)).order_by(Niche.name))
         )
 
+    # GAP-5: owner catalog discovery can optionally include inactive
+    # niches; ordered the same way as the active-only listing.
+    async def list_all_niches(self) -> list[Niche]:
+        return list(await self._session.scalars(select(Niche).order_by(Niche.name)))
+
     # ---- services ----
     async def get_service_by_id(self, service_id: uuid.UUID) -> Service | None:
         return await self._session.get(Service, service_id)

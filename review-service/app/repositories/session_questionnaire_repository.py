@@ -7,6 +7,7 @@ import uuid
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.service import Service
 from app.models.session_questionnaire import SessionAnswer, SessionSelectedService
 
 
@@ -23,6 +24,25 @@ class SessionQuestionnaireRepository:
                 .order_by(SessionSelectedService.position, SessionSelectedService.created_at)
             )
         )
+
+    # GAP-3: one batched query for a whole inbox page, instead of one
+    # `list_selected_services` call per row. No ORM relationship exists
+    # between `SessionSelectedService` and `Service` (this codebase's
+    # convention is plain FK columns + explicit joins, e.g.
+    # `AnalyticsRepository`), so this is a manual join returning
+    # `(SessionSelectedService, Service)` row pairs.
+    async def list_selected_services_for_sessions(
+        self, session_ids: list[uuid.UUID]
+    ) -> list[tuple[SessionSelectedService, Service]]:
+        if not session_ids:
+            return []
+        stmt = (
+            select(SessionSelectedService, Service)
+            .join(Service, Service.id == SessionSelectedService.service_id)
+            .where(SessionSelectedService.session_id.in_(session_ids))
+            .order_by(SessionSelectedService.session_id, SessionSelectedService.position)
+        )
+        return [(row[0], row[1]) for row in (await self._session.execute(stmt)).all()]
 
     async def clear_selected_services(self, session_id: uuid.UUID) -> None:
         await self._session.execute(

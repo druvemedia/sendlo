@@ -19,6 +19,7 @@ from app.repositories.location_repository import LocationRepository
 from app.repositories.private_feedback_repository import PrivateFeedbackRepository
 from app.repositories.review_collection_repository import ReviewCollectionRepository
 from app.repositories.review_handoff_repository import ReviewHandoffRepository
+from app.repositories.review_inbox_repository import ReviewInboxRepository
 from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from app.repositories.review_session_repository import ReviewSessionRepository
 from app.repositories.ai_provider_config_repository import AIProviderConfigRepository
@@ -41,6 +42,7 @@ from app.services.questionnaire_draft_service import QuestionnaireDraftService
 from app.services.questionnaire_service import QuestionnaireService
 from app.services.review_generation_service import ReviewGenerationService
 from app.services.review_handoff_service import HandoffService
+from app.services.review_inbox_service import ReviewInboxService
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
 
@@ -203,6 +205,17 @@ def get_analytics_service(db: AsyncSession = Depends(get_db)) -> AnalyticsServic
         settings=settings,
         business_repo=BusinessRepository(db),
         analytics_repo=AnalyticsRepository(db),
+    )
+
+
+def get_review_inbox_service(db: AsyncSession = Depends(get_db)) -> ReviewInboxService:
+    return ReviewInboxService(
+        business_repo=BusinessRepository(db),
+        analytics_repo=AnalyticsRepository(db),
+        inbox_repo=ReviewInboxRepository(db),
+        generated_review_repo=GeneratedReviewRepository(db),
+        handoff_repo=ReviewHandoffRepository(db),
+        session_q_repo=SessionQuestionnaireRepository(db),
     )
 
 

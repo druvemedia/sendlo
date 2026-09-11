@@ -32,6 +32,19 @@ class GeneratedReviewRepository:
             )
         )
 
+    async def list_current_for_sessions(
+        self, session_ids: list[uuid.UUID]
+    ) -> list[GeneratedReview]:
+        """GAP-3: the current attempt (if any) for each of a page's
+        sessions, in one query instead of one `get_current` per row."""
+        if not session_ids:
+            return []
+        stmt = select(GeneratedReview).where(
+            GeneratedReview.session_id.in_(session_ids),
+            GeneratedReview.is_current.is_(True),
+        )
+        return list(await self._session.scalars(stmt))
+
     async def get_latest(self, session_id: uuid.UUID) -> GeneratedReview | None:
         return await self._session.scalar(
             select(GeneratedReview)

@@ -28,6 +28,7 @@ from app.clients.payment_service_client import PaymentServiceClient
 from app.clients.automation_service_client import AutomationServiceClient
 from app.clients.instagram_service_client import InstagramServiceClient
 from app.clients.notification_service_client import NotificationServiceClient
+from app.clients.review_service_client import ReviewServiceClient
 from app.clients.usage_service_client import UsageServiceClient
 from app.clients.whatsapp_service_client import WhatsAppServiceClient
 from app.core.config import get_settings
@@ -47,6 +48,7 @@ from app.services.notification_admin_service import NotificationAdminService
 from app.services.password_reset_service import PasswordResetService
 from app.services.plan_admin_service import PlanAdminService
 from app.services.rbac_service import RbacService
+from app.services.review_admin_service import ReviewAdminService
 from app.services.user_admin_service import UserAdminService
 from app.services.user_deletion_service import UserDeletionService
 from sendlo_shared.exceptions import ForbiddenException, UnauthorizedException
@@ -257,3 +259,14 @@ def get_feature_catalog_admin_service(
     client: PaymentServiceClient = Depends(get_payment_service_client),
 ) -> FeatureCatalogAdminService:
     return FeatureCatalogAdminService(client=client, audit_log_repo=AuditLogRepository(db))
+
+
+def get_review_service_client() -> ReviewServiceClient:
+    return ReviewServiceClient(settings)
+
+
+def get_review_admin_service(
+    db: AsyncSession = Depends(get_db),
+    client: ReviewServiceClient = Depends(get_review_service_client),
+) -> ReviewAdminService:
+    return ReviewAdminService(client=client, audit_log_repo=AuditLogRepository(db))

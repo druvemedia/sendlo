@@ -47,6 +47,31 @@ class CatalogService:
         self._catalog = catalog_repo
         self._outbox = outbox_repo
 
+    # ------------------------------------------------------------------
+    # GAP-5: owner-facing catalog discovery (read-only)
+    # ------------------------------------------------------------------
+    async def list_catalog_for_console(self, *, include_inactive: bool = False) -> list[dict]:
+        """Every niche (optionally including inactive ones) with its
+        services, for the owner console's niche picker — replacing the
+        need to already know a `niche_id`. Ids returned here are exactly
+        `Niche.id` / `Service.id`, the same ids `BusinessUpdateRequest.
+        niche_id` and `SetBusinessServicesRequest.enabled_service_ids`
+        already accept (`BusinessService._validate_niche_id`,
+        `BusinessServiceOfferingService.set_enabled`) — no translation
+        layer needed."""
+        niches = (
+            await self._catalog.list_all_niches()
+            if include_inactive
+            else await self._catalog.list_active_niches()
+        )
+        out = []
+        for niche in niches:
+            services = await self._catalog.list_services_for_niche(
+                niche.id, active_only=not include_inactive
+            )
+            out.append({"niche": niche, "services": services})
+        return out
+
     async def upsert_catalog(self, *, niche: dict, services: list[dict]) -> dict:
         niche_slug = _require_slug(niche.get("slug"), "niche.slug")
         niche_row = await self._catalog.get_niche_by_slug(niche_slug)

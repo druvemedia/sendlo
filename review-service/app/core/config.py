@@ -140,6 +140,16 @@ class Settings(BaseServiceSettings):
         default=366, alias="REVIEW_ANALYTICS_MAX_RANGE_DAYS"
     )
 
+    # --- GAP-3 owner reviews / private-feedback inbox (read-only, creator
+    # JWT). Same page/page_size + bounded-max convention as admin-service's
+    # `list_page` endpoints (`DEFAULT_PAGE_SIZE`/`MAX_PAGE_SIZE`). ---
+    review_inbox_default_page_size: int = Field(
+        default=25, alias="REVIEW_INBOX_DEFAULT_PAGE_SIZE"
+    )
+    review_inbox_max_page_size: int = Field(
+        default=100, alias="REVIEW_INBOX_MAX_PAGE_SIZE"
+    )
+
     # --- RC-7 retention (`review-retention-worker`): redacts customer
     # free-text + weak session identifiers from aged sessions, prunes
     # long-PUBLISHED `review_outbox` rows, and (PH-1-E) prunes aged

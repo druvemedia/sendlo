@@ -18,6 +18,7 @@ from app.api.v1.notifications import router as notifications_router
 from app.api.v1.operations import router as operations_router
 from app.api.v1.payments import router as payments_router
 from app.api.v1.plans import router as plans_router
+from app.api.v1.review import router as review_router
 from app.api.v1.roles import router as roles_router
 from app.api.v1.subscriptions import router as subscriptions_router
 from app.api.v1.usage import router as usage_router
@@ -37,6 +38,8 @@ _admin_router.include_router(automations_router, tags=["admin-automations"])
 _admin_router.include_router(instagram_accounts_router, tags=["admin-instagram"])
 # Notification Platform project.
 _admin_router.include_router(notifications_router, tags=["admin-notifications"])
+# GAP-1 — Review Collector Super Admin surface.
+_admin_router.include_router(review_router, tags=["admin-review"])
 _admin_router.include_router(operations_router, tags=["admin-operations"])
 _admin_router.include_router(admins_router, tags=["admin-admins"])
 _admin_router.include_router(roles_router, tags=["admin-roles"])

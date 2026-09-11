@@ -55,11 +55,18 @@ class ServiceClient:
         action_id: str | None = None,
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
+        """`timeout` overrides `settings.service_call_timeout_seconds` for a
+        single call — needed by the one downstream route (review-service's
+        questionnaire-draft generation) that legitimately runs far longer
+        than every other proxied call. Every existing caller omits it and
+        gets the exact same shared default as before."""
         headers = self._headers(admin_user_id=admin_user_id, action_id=action_id)
         try:
             async with httpx.AsyncClient(
-                base_url=self._base_url, timeout=self._settings.service_call_timeout_seconds
+                base_url=self._base_url,
+                timeout=timeout if timeout is not None else self._settings.service_call_timeout_seconds,
             ) as client:
                 response = await client.request(method, path, headers=headers, params=params, json=json)
         except httpx.HTTPError as exc:

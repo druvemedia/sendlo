@@ -393,6 +393,42 @@ class QuestionnaireDraftService:
         return version, questions
 
     # ------------------------------------------------------------------
+    # GAP-4: published (live) questionnaire preview
+    # ------------------------------------------------------------------
+    async def get_owner_published(
+        self, *, user_id: uuid.UUID, business_id: uuid.UUID, service_id: uuid.UUID
+    ) -> tuple[QuestionSetVersion, list, bool] | None:
+        """The version a NEW customer session would be pinned to right now
+        for this (business, service) — i.e. exactly
+        `CatalogRepository.get_published_version_for_service`, the same
+        call `QuestionnaireService.select_services` makes on the public
+        collector path. Returns `None` if no PUBLISHED version exists yet
+        (draft-only, or nothing generated/published at all) — never a
+        DRAFT or ARCHIVED row; `get_published_version_for_service` filters
+        on `status == PUBLISHED` at the SQL level, so there is no such
+        thing as this method accidentally returning either.
+
+        The third element of the tuple, `is_business_override`, reports
+        whether the returned version comes from this business's own
+        override `QuestionSet` or the global catalog template it falls
+        back to — derived from the version's actual parent `QuestionSet`,
+        not merely echoed from the request, since a business without its
+        own override still resolves to (and should honestly report) the
+        global template.
+        """
+        scope = await self._owner_scope(
+            user_id=user_id, business_id=business_id, service_id=service_id
+        )
+        version = await self._catalog.get_published_version_for_service(
+            scope.service.id, business_id=scope.business_id
+        )
+        if version is None:
+            return None
+        qs = await self._catalog.get_question_set_by_id(version.question_set_id)
+        questions = await self._catalog.list_questions_for_versions([version.id])
+        return version, questions, (qs is not None and qs.business_id is not None)
+
+    # ------------------------------------------------------------------
     # Publish / discard
     # ------------------------------------------------------------------
     async def publish_owner_draft(

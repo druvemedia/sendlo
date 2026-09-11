@@ -30,6 +30,14 @@ class ReviewHandoffRepository:
             select(ReviewHandoff).where(ReviewHandoff.session_id == session_id)
         )
 
+    async def list_for_sessions(self, session_ids: list[uuid.UUID]) -> list[ReviewHandoff]:
+        """GAP-3: one batched query for a whole inbox page instead of one
+        `get_by_session_id` per row."""
+        if not session_ids:
+            return []
+        stmt = select(ReviewHandoff).where(ReviewHandoff.session_id.in_(session_ids))
+        return list(await self._session.scalars(stmt))
+
     async def _reload(self, session_id: uuid.UUID) -> ReviewHandoff:
         row = await self._session.scalar(
             select(ReviewHandoff)
