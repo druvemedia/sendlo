@@ -42,6 +42,15 @@ class Settings(BaseServiceSettings):
         default=30, alias="REVIEW_SESSION_CREATE_RATE_LIMIT"
     )
     rating_rate_limit_per_minute: int = Field(default=60, alias="REVIEW_RATING_RATE_LIMIT")
+    # GAP-6: GET /{public_token}/session is a read-only, refresh-safe poll —
+    # as frequent and as cheap as the landing page load it replaces on
+    # resume, so it gets the same generous default as
+    # `public_landing_rate_limit_per_minute` rather than sharing that scope
+    # (each public route keeps its own counter, same convention as every
+    # other limit here).
+    session_read_rate_limit_per_minute: int = Field(
+        default=120, alias="REVIEW_SESSION_READ_RATE_LIMIT"
+    )
     # RC-2: the questionnaire flow (services / select / questionnaire /
     # answers / complete) shares one per-IP fixed-window limiter.
     questionnaire_rate_limit_per_minute: int = Field(
@@ -51,6 +60,19 @@ class Settings(BaseServiceSettings):
     # RC-2 questionnaire bounds.
     max_services_per_session: int = Field(default=20, alias="REVIEW_MAX_SERVICES_PER_SESSION")
     answer_text_max_length: int = Field(default=4000, alias="REVIEW_ANSWER_TEXT_MAX_LENGTH")
+
+    # GAP-7: `campaigns.settings` (JSONB) is genuinely opaque — no stable
+    # semantic schema exists or is invented here (see
+    # docs/BACKEND_REVIEW_COLLECTOR_GAP6_GAP7_CHECKPOINT.md). This is the
+    # one safety bound that applies regardless of content: a serialized-size
+    # cap on the owner-console request, matching the magnitude of this
+    # codebase's other "large free-form text" ceilings (e.g.
+    # `additional_instructions`, 8000 chars) rather than inventing a new
+    # order of magnitude. Existing rows already in the database are never
+    # re-validated — this only bounds new writes.
+    campaign_settings_max_bytes: int = Field(
+        default=8000, alias="REVIEW_CAMPAIGN_SETTINGS_MAX_BYTES"
+    )
 
     # RC-3 completion bounds (private feedback + review collection). The
     # customer's text is `.strip()`ed and length-checked against these —

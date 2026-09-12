@@ -21,7 +21,7 @@ from app.repositories.campaign_repository import CampaignRepository
 from app.repositories.location_repository import LocationRepository
 from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from app.repositories.review_session_repository import ReviewSessionRepository
-from app.services.campaign_resolver import CampaignContext, resolve_active_campaign
+from app.services.campaign_resolver import CampaignContext, load_flow_session, resolve_active_campaign
 from app.services.tokens import hash_ip, new_session_token
 from sendlo_shared.event_bus import (
     ReviewPageViewedEvent,
@@ -147,4 +147,27 @@ class CollectorService:
         return RatingOutcome(
             session=session,
             google_review_url=ctx.effective_google_review_url if route is ReviewRoute.GOOGLE else None,
+        )
+
+    # ------------------------------------------------------------------
+    # GAP-6: universal, read-only session-state read
+    # ------------------------------------------------------------------
+    async def get_session(
+        self, public_token: str, *, session_token: str
+    ) -> tuple[CampaignContext, ReviewSession]:
+        """The authoritative current state of a session, for ANY branch or
+        stage — no state gating, no mutation. Reuses `load_flow_session`,
+        the exact same resolution + guards every other flow-session read
+        (RC-2/RC-3/RC-4/RC-5) already shares: unknown/deactivated token
+        (404/410 via `resolve_active_campaign`), a session missing or bound
+        to a different campaign (404), or a session past `expires_at`
+        (410). Nothing here writes to the database."""
+        return await load_flow_session(
+            settings=self._settings,
+            campaign_repo=self._campaigns,
+            location_repo=self._locations,
+            business_repo=self._businesses,
+            session_repo=self._sessions,
+            public_token=public_token,
+            session_token=session_token,
         )

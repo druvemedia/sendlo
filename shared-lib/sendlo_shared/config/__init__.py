@@ -85,7 +85,21 @@ class BaseServiceSettings(BaseSettings):
     )
 
     # --- CORS ---
-    cors_origins: list[str] = Field(default_factory=lambda: ["*"], alias="CORS_ORIGINS")
+    # GAP-8 (Review Collector final integration): the code-level fallback
+    # used to be `["*"]`. Combined with `app_factory.py`'s
+    # `allow_credentials=True`, Starlette's CORSMiddleware reflects back
+    # ANY requesting Origin with `Access-Control-Allow-Credentials: true`
+    # once `allow_origins` contains `"*"` (confirmed against the installed
+    # `starlette.middleware.cors.CORSMiddleware.send()`) — effectively
+    # trusting every origin with credentials. Every service in this repo
+    # already sets `CORS_ORIGINS` explicitly in its own `.env`/`.env.example`,
+    # so this fallback is never actually reached today; it is hardened here
+    # as defense-in-depth for the root cause, not a behavior change for any
+    # currently-configured service. A service that genuinely wants wildcard
+    # CORS (rare, and never appropriate with credentials) must now say so
+    # explicitly via its own `CORS_ORIGINS=["*"]` rather than getting it by
+    # omission.
+    cors_origins: list[str] = Field(default_factory=list, alias="CORS_ORIGINS")
 
     # --- Logging ---
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")

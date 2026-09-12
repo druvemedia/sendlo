@@ -1,4 +1,13 @@
-"""Request/response schemas for `/api/v1/review/locations/{id}/campaigns/*`."""
+"""Request/response schemas for `/api/v1/review/locations/{id}/campaigns/*`.
+
+GAP-7: `settings` is intentionally typed as a plain `dict` — see
+`app/models/campaign.py`'s own docstring and
+docs/BACKEND_REVIEW_COLLECTOR_GAP6_GAP7_CHECKPOINT.md. It is genuinely
+opaque (no key is read anywhere in the backend); inventing a narrower
+Pydantic shape here would silently reject or reshape whatever an owner
+already has stored. `CampaignService` enforces only a serialized-size cap
+— never a key/shape check — before persisting it.
+"""
 
 from datetime import datetime
 from uuid import UUID

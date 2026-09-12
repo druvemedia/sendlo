@@ -254,6 +254,13 @@ rating_rate_limit = build_rate_limit_dependency(
     window_seconds=60,
     scope="review-rating",
 )
+# GAP-6: GET /{public_token}/session.
+session_read_rate_limit = build_rate_limit_dependency(
+    redis_client,
+    limit=settings.session_read_rate_limit_per_minute,
+    window_seconds=60,
+    scope="review-session-read",
+)
 questionnaire_rate_limit = build_rate_limit_dependency(
     redis_client,
     limit=settings.questionnaire_rate_limit_per_minute,

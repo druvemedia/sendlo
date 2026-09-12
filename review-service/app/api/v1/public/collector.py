@@ -11,12 +11,14 @@ from app.api.deps import (
     public_landing_rate_limit,
     rating_rate_limit,
     session_create_rate_limit,
+    session_read_rate_limit,
 )
-from app.models.enums import GOOGLE_ROUTE_MIN_RATING
+from app.models.enums import GOOGLE_ROUTE_MIN_RATING, ReviewRoute
 from app.schemas.public import (
     PublicBusinessInfo,
     PublicLandingResponse,
     PublicLocationInfo,
+    SessionStateResponse,
     StartSessionRequest,
     StartSessionResponse,
     SubmitRatingRequest,
@@ -78,6 +80,36 @@ async def start_session(
             mode="json"
         ),
         message="Review session started",
+    )
+
+
+@router.get("/{public_token}/session", dependencies=[Depends(session_read_rate_limit)])
+async def get_session(
+    public_token: str,
+    session_token: str,
+    service: CollectorService = Depends(get_collector_service),
+) -> dict:
+    """GAP-6 — the authoritative current state of a session, for any
+    branch (GOOGLE/PRIVATE) and any stage (before rating, mid-questionnaire,
+    after private feedback, after review collection, terminal). Read-only:
+    never advances or otherwise mutates the session. The collector uses
+    this to recover the correct screen after a refresh instead of relying
+    on client-side storage; once it knows the state it fetches that
+    stage's own detail from the existing dedicated endpoint
+    (`.../questionnaire`, `.../review`, `.../review/handoff`) as needed.
+
+    Same token/session guards as every other flow-session read: 404 for an
+    unknown token or a session token not bound to this campaign, 410 for a
+    deactivated campaign or an expired session."""
+    ctx, session = await service.get_session(public_token, session_token=session_token)
+    google_url = ctx.effective_google_review_url if session.route is ReviewRoute.GOOGLE else None
+    return success_response(
+        data=SessionStateResponse(
+            state=session.state,
+            rating=session.rating,
+            route=session.route,
+            google_review_url=google_url,
+        ).model_dump(mode="json")
     )
 
 

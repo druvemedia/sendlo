@@ -3,8 +3,20 @@
 Ownership chain on every authenticated call: campaign -> location ->
 business (`user_id`-scoped). The public collector flow does NOT go through
 this service (see `CollectorService`).
+
+GAP-7: `Campaign.settings` (JSONB) is a genuinely opaque, unvalidated free
+dict — see the model's own docstring ("Reserved for later phases; a
+validated shape is not enforced") and
+docs/BACKEND_REVIEW_COLLECTOR_GAP6_GAP7_CHECKPOINT.md. Nothing here
+interprets its keys; the only guard is a serialized-size cap (matching
+`_clean_text`'s own settings-driven-limit style elsewhere in this
+codebase), so an unbounded payload can't be written through the console.
+Unknown/arbitrary keys are otherwise preserved exactly as submitted —
+callers may already depend on round-tripping a dict shape this service
+never validates.
 """
 
+import json
 import uuid
 
 from app.core.config import Settings
@@ -14,7 +26,7 @@ from app.repositories.business_repository import BusinessRepository
 from app.repositories.campaign_repository import CampaignRepository
 from app.repositories.location_repository import LocationRepository
 from app.services.tokens import new_public_token
-from sendlo_shared.exceptions import NotFoundException
+from sendlo_shared.exceptions import NotFoundException, ValidationException
 
 
 class CampaignService:
@@ -63,6 +75,17 @@ class CampaignService:
         return location.google_review_url if location else None
 
     # ------------------------------------------------------------------
+    # GAP-7: opaque-settings size guard (no shape/key validation)
+    # ------------------------------------------------------------------
+    def _check_settings_size(self, settings: dict | None) -> None:
+        if not settings:
+            return
+        size = len(json.dumps(settings))
+        limit = self._settings.campaign_settings_max_bytes
+        if size > limit:
+            raise ValidationException(f"settings exceeds the {limit}-byte limit")
+
+    # ------------------------------------------------------------------
     # CRUD
     # ------------------------------------------------------------------
     async def create(
@@ -76,6 +99,7 @@ class CampaignService:
         settings: dict | None = None,
     ) -> Campaign:
         await self._owned_location(user_id=user_id, location_id=location_id)
+        self._check_settings_size(settings)
         return await self._campaigns.create(
             location_id=location_id,
             name=name,
@@ -94,6 +118,8 @@ class CampaignService:
 
     async def update(self, *, user_id: uuid.UUID, campaign_id: uuid.UUID, fields: dict) -> Campaign:
         campaign = await self._owned_campaign(user_id=user_id, campaign_id=campaign_id)
+        if fields.get("settings") is not None:
+            self._check_settings_size(fields["settings"])
         for key in ("name", "campaign_type", "google_review_url", "settings", "is_active"):
             if key in fields and fields[key] is not None:
                 setattr(campaign, key, fields[key])

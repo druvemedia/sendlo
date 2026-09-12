@@ -54,7 +54,12 @@ class Campaign(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
 
     # Free-form campaign config (e.g. QR styling hints, copy overrides).
-    # Reserved for later phases; a validated shape is not enforced in RC-1.
+    # GAP-7 investigation (docs/BACKEND_REVIEW_COLLECTOR_GAP6_GAP7_CHECKPOINT.md):
+    # confirmed genuinely opaque — no key here is read/interpreted anywhere
+    # in the backend (QR rendering takes only the URL; nothing else
+    # consults this column). A validated shape is deliberately NOT
+    # introduced without a product decision on what belongs in it; the only
+    # guard is a serialized-size cap (`CampaignService._check_settings_size`).
     settings: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
 
     __table_args__ = (

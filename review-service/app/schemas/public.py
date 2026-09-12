@@ -56,3 +56,30 @@ class SubmitRatingResponse(BaseModel):
     route: ReviewRoute
     # Present only when `route == GOOGLE`; the client opens this next.
     google_review_url: str | None = None
+
+
+class SessionStateResponse(BaseModel):
+    """GAP-6 — `GET /{public_token}/session`. The authoritative current
+    state of a session, for ANY branch/stage the state machine defines
+    (unlike `GET .../questionnaire`, which is gated to the GOOGLE branch's
+    mid-flow states). Deliberately the same field vocabulary as
+    `SubmitRatingResponse` (state/rating/route/google_review_url) — this is
+    the GET-at-any-time analog of that POST response, not a second,
+    competing shape. `rating`/`route` are nullable here (unlike
+    `SubmitRatingResponse`) since a session can be read before a rating is
+    ever submitted.
+
+    Deliberately excludes: session/business/campaign/location internal
+    ids, provider/AI data, questionnaire/answer detail, generated or
+    private-feedback text. A caller that needs that level of detail for a
+    specific stage already has a dedicated, stage-appropriate endpoint
+    (`GET .../questionnaire`, `GET .../review`, `GET .../review/handoff`);
+    this endpoint's job is only to tell the client WHICH stage it's in, not
+    to duplicate what those already return.
+    """
+
+    state: SessionState
+    rating: int | None = None
+    route: ReviewRoute | None = None
+    # Present only when `route == GOOGLE`; mirrors `SubmitRatingResponse`.
+    google_review_url: str | None = None
