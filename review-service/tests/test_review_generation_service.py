@@ -35,6 +35,7 @@ from tests._rc2_helpers import seed_beauty_salon, seed_business_ready, seed_goog
 from tests._rc4_helpers import (
     EmptyTextGenerator,
     MalformedGenerator,
+    NaturalLanguageGenerator,
     RaisingGenerator,
     RecordingGenerator,
     TimeoutGenerator,
@@ -251,7 +252,13 @@ async def test_generation_succeeds_with_no_customer_words(db_session):
     collection = await ReviewCollectionRepository(db_session).get_by_session_id(session.id)
     assert collection.customer_words is None
 
-    gen = RecordingGenerator()
+    # `NaturalLanguageGenerator`, not `RecordingGenerator`: a real LLM writes
+    # fluent prose (naming the business/location, using connective words),
+    # not a verbatim echo of the input tokens. Only a generator like this
+    # actually exercises the anti-hallucination overlap check the way
+    # production traffic does — an echo-only fake would trivially pass
+    # regardless of whether the corpus is complete.
+    gen = NaturalLanguageGenerator()
     outcome = await make_service(db_session, generator=gen).generate(
         campaign.public_token, session_token=session.session_token, regenerate=False
     )
@@ -259,6 +266,25 @@ async def test_generation_succeeds_with_no_customer_words(db_session):
     inp = gen.last_input
     assert inp.customer_words is None
     assert inp.qa, "questionnaire answers alone must still ground the review"
+
+
+@pytest.mark.parametrize("words", ["Great haircut", "Loved it"])
+async def test_generation_succeeds_with_short_customer_words(db_session, words):
+    """A few words — not a full sentence — must be enough. This is the
+    exact shape Step 3 is now designed for."""
+    _, _, campaign, services = await _seed(db_session)
+    session = await drive_to_review_collected(
+        db_session, campaign, service_ids=[services["haircut"].id], words=words
+    )
+    collection = await ReviewCollectionRepository(db_session).get_by_session_id(session.id)
+    assert collection.customer_words == words
+
+    gen = NaturalLanguageGenerator()
+    outcome = await make_service(db_session, generator=gen).generate(
+        campaign.public_token, session_token=session.session_token, regenerate=False
+    )
+    assert outcome.status == "ready"
+    assert gen.last_input.customer_words == words
 
 
 async def test_business_context_precedence_super_admin_wins(db_session):
@@ -283,6 +309,25 @@ async def test_business_context_precedence_super_admin_wins(db_session):
     )
     assert gen.last_input.brand_tone == "admin-tone"  # super-admin wins
     assert gen.last_input.emphasize == ["owner-thing"]  # empty never overrides
+
+
+async def test_business_description_flows_to_input_as_style_not_a_fact(db_session):
+    biz, loc, campaign, services = await _seed(db_session)
+    biz.description = "Skyra offers premium hair coloring, styling, and spa treatments."
+    await db_session.flush()
+
+    session = await drive_to_review_collected(
+        db_session, campaign, service_ids=[services["haircut"].id], words="Great haircut"
+    )
+    gen = NaturalLanguageGenerator()
+    outcome = await make_service(db_session, generator=gen).generate(
+        campaign.public_token, session_token=session.session_token, regenerate=False
+    )
+    assert outcome.status == "ready"
+    assert gen.last_input.business_description == biz.description
+    # Generation succeeded without the model needing to mention the
+    # description at all — NaturalLanguageGenerator never references it,
+    # proving business_description is optional flavor, not a requirement.
 
 
 async def test_redacted_snapshot_has_no_verbatim_customer_text(db_session):

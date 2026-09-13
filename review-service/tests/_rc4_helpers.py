@@ -110,6 +110,41 @@ class RecordingGenerator:
         )
 
 
+class NaturalLanguageGenerator:
+    """Writes fluent prose the way a real LLM would — full sentences with
+    connective words, not a verbatim echo of the input tokens — while still
+    only asserting facts actually present in the input (rating, services,
+    qa, customer words, business name/niche/location). Unlike
+    `RecordingGenerator` (which echoes input so verbatim it trivially passes
+    any overlap check regardless of corpus completeness), this exercises
+    the real anti-hallucination gate the way production traffic does."""
+
+    def __init__(self, *, provider="fake", model="fake-1"):
+        self.calls = 0
+        self.last_input: ReviewGenerationInput | None = None
+        self._provider = provider
+        self._model = model
+
+    async def generate(self, inputs: ReviewGenerationInput) -> ReviewGenerationResult:
+        self.calls += 1
+        self.last_input = inputs
+        highlights = ", ".join(a.answer_text for a in inputs.qa) or "the overall experience"
+        service = inputs.services[0] if inputs.services else "the service"
+        own_words = f" {inputs.customer_words.strip()}." if inputs.customer_words else ""
+        location = f" in {inputs.location_name}" if inputs.location_name else ""
+        text = (
+            f"I had a wonderful visit to {inputs.business_name}{location} for {service}. "
+            f"{highlights}, and I would happily come back again.{own_words}"
+        )
+        return ReviewGenerationResult(
+            text=text[: inputs.max_chars],
+            provider=self._provider,
+            model=self._model,
+            prompt_tokens=11,
+            completion_tokens=22,
+        )
+
+
 class RaisingGenerator:
     def __init__(self, exc: Exception):
         self._exc = exc

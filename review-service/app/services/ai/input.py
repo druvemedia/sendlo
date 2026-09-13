@@ -57,6 +57,13 @@ class ReviewGenerationInput:
     avoid: list[str] = field(default_factory=list)
     review_writing_preferences: str | None = None
     additional_instructions: str | None = None
+    # `businesses.description` (free text, owner-authored). Deliberately
+    # STYLE, never a fact: it commonly names services/amenities the
+    # business offers in general, which the customer did not necessarily
+    # experience — see `build_review_messages`'s HARD RULES. It steers
+    # tone/word choice only and is never added to `review_validation`'s
+    # grounded-facts corpus.
+    business_description: str | None = None
     # Server-imposed output ceiling (chars). The generator MUST respect it.
     max_chars: int = 1200
     # Kept for forward-compatibility; ALWAYS None in RC-4 — review-service

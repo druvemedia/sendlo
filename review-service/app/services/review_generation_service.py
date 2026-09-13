@@ -86,6 +86,7 @@ _CONTEXT_KEYS = (
     "avoid",
     "review_writing_preferences",
     "additional_instructions",
+    "business_description",
 )
 
 
@@ -563,6 +564,7 @@ class ReviewGenerationService:
             avoid=list(context.get("avoid") or []),
             review_writing_preferences=_cap(context.get("review_writing_preferences")),
             additional_instructions=_cap(context.get("additional_instructions")),
+            business_description=_cap(ctx.business.description),
             max_chars=self._settings.review_ai_output_max_chars,
             staff_name=None,
         )

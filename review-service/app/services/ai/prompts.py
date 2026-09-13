@@ -21,20 +21,31 @@ from app.services.ai.questionnaire_input import QuestionnaireGenerationInput
 # ----------------------------------------------------------------------
 _REVIEW_SYSTEM = (
     "You write a short, natural first-person customer review, in English, for a "
-    "local business. You are given a set of grounded facts and some style "
-    "guidance.\n"
+    "local business. You are given CUSTOMER EXPERIENCE facts, BUSINESS CONTEXT "
+    "facts, and some style guidance.\n"
     "\n"
     "HARD RULES — never break these:\n"
-    "- Assert ONLY facts present in the supplied input: the star rating, the "
-    "service names, the questionnaire answers, and the customer's own words. "
-    "Everything else is style guidance and never a fact.\n"
+    "- CUSTOMER EXPERIENCE is the only source of what actually happened: the "
+    "star rating, the service(s) the customer selected, the questionnaire "
+    "answers, and the customer's own words. Only these may be described as "
+    "something the customer personally experienced, used, or received.\n"
+    "- BUSINESS CONTEXT (business name, category/niche, location, areas "
+    "served) is legitimate background you may use to identify the business "
+    "naturally, use the right terminology, and add specific (non-generic) "
+    "color. It is NOT something the customer experienced. Never convert a "
+    "business-context fact into a claim about what the customer personally "
+    "did, used, received, or was told — in particular, never say the "
+    "customer experienced a service, product, amenity, or staff member "
+    "that appears only in business context and not in CUSTOMER EXPERIENCE.\n"
     "- Never invent or imply services, staff names, prices, discounts, "
-    "outcomes, amenities, treatments, products, guarantees, locations, or any "
-    "business claim that is not in the input.\n"
+    "outcomes, amenities, treatments, products, guarantees, or any other "
+    "business claim that is not present in CUSTOMER EXPERIENCE.\n"
     "- Do not change the sentiment implied by the rating and the customer's "
     "words. Do not exaggerate.\n"
     "- Do not keyword-stuff, do not add hashtags, do not add contact details "
-    "or URLs, do not address the reader as 'you'.\n"
+    "or URLs, do not address the reader as 'you'. Do not write like an "
+    "advertisement — use business context sparingly, only where it makes the "
+    "review read more naturally and specifically.\n"
     "- Write plain prose. No markdown, no headings, no bullet points, no "
     "emoji.\n"
     "- Respect the maximum length given below. Return ONLY the review text."
@@ -42,23 +53,32 @@ _REVIEW_SYSTEM = (
 
 
 def build_review_messages(inp: ReviewGenerationInput) -> tuple[str, str]:
-    """Returns (system, user)."""
-    facts: dict = {
+    """Returns (system, user).
+
+    `customer_experience` and `business_context` are kept as separate JSON
+    objects (not flattened together) specifically so the model's own
+    HARD RULES distinction — what the customer did vs. background about the
+    business — has a structural counterpart in the input it reads, not just
+    prose. `review_validation.py`'s grounded-facts corpus mirrors exactly
+    this same set of two objects (never `style`), so a fact the prompt
+    allows is never one the validator rejects, and vice versa.
+    """
+    customer_experience: dict = {
         "star_rating": inp.rating,
-        "business_name": inp.business_name,
         "services": list(inp.services),
         "questionnaire_answers": [
             {"question": a.question_prompt, "answer": a.answer_text} for a in inp.qa
         ],
         "customer_own_words": inp.customer_words or "",
-        "max_review_length_chars": inp.max_chars,
     }
+
+    business_context: dict = {"business_name": inp.business_name}
     if inp.niche:
-        facts["business_category"] = inp.niche
+        business_context["business_category"] = inp.niche
     if inp.location_name:
-        facts["location_name"] = inp.location_name
+        business_context["location_name"] = inp.location_name
     if inp.areas_served:
-        facts["areas_served"] = list(inp.areas_served)
+        business_context["areas_served"] = list(inp.areas_served)
 
     style: dict = {}
     if inp.brand_tone:
@@ -73,12 +93,21 @@ def build_review_messages(inp: ReviewGenerationInput) -> tuple[str, str]:
         style["writing_preferences"] = inp.review_writing_preferences
     if inp.additional_instructions:
         style["additional_instructions"] = inp.additional_instructions
+    if inp.business_description:
+        style["business_description"] = inp.business_description
 
     user = (
-        "GROUNDED FACTS (the only things you may assert):\n"
-        + json.dumps(facts, ensure_ascii=False, indent=2)
-        + "\n\nSTYLE GUIDANCE (never a fact):\n"
+        "CUSTOMER EXPERIENCE (what actually happened — the only things you "
+        "may say the customer did, used, or received):\n"
+        + json.dumps(customer_experience, ensure_ascii=False, indent=2)
+        + "\n\nBUSINESS CONTEXT (background facts you may use to identify "
+        "the business and sound specific — NEVER as something the customer "
+        "experienced):\n"
+        + json.dumps(business_context, ensure_ascii=False, indent=2)
+        + "\n\nSTYLE GUIDANCE (shapes tone and word choice only — never a "
+        "fact, and never something the customer experienced):\n"
         + json.dumps(style, ensure_ascii=False, indent=2)
+        + f"\n\nMaximum review length: {inp.max_chars} characters."
         + "\n\nWrite the review now."
     )
     return _REVIEW_SYSTEM, user
