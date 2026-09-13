@@ -195,6 +195,72 @@ async def test_input_is_server_derived_from_pinned_records(db_session):
     assert {str(v) for v in row.question_set_version_ids} == pinned
 
 
+async def test_generation_succeeds_with_no_customer_words(db_session):
+    """Step 3 free text is optional. With none supplied, generation must
+    still succeed, grounded only in the questionnaire answers — the removed
+    redundant free-text question is not required either."""
+    from app.repositories.business_repository import BusinessRepository
+    from app.repositories.campaign_repository import CampaignRepository
+    from app.repositories.catalog_repository import CatalogRepository
+    from app.repositories.location_repository import LocationRepository
+    from app.repositories.private_feedback_repository import PrivateFeedbackRepository
+    from app.repositories.review_outbox_repository import ReviewOutboxRepository
+    from app.repositories.review_session_repository import ReviewSessionRepository
+    from app.services.completion_service import CompletionService
+    from app.services.questionnaire_service import AnswerInput
+
+    from tests._rc3_helpers import _questionnaire_service
+
+    _, _, campaign, services = await _seed(db_session)
+    q = _questionnaire_service(db_session)
+    session = await seed_google_session(db_session, campaign, rating=5)
+    summary = await q.select_services(
+        campaign.public_token,
+        session_token=session.session_token,
+        service_ids=[services["haircut"].id],
+    )
+    # Answer every non-TEXT question (not just the required ones) so the
+    # questionnaire alone carries enough grounding content — this is the
+    # scenario Step 3 being optional is meant to support.
+    answers = [
+        AnswerInput(question_id=uuid.UUID(qq["id"]), option_ids=[uuid.UUID(qq["options"][0]["id"])])
+        for qq in summary["questions"]
+        if qq["kind"] != "TEXT"
+    ]
+    await q.submit_answers(
+        campaign.public_token, session_token=session.session_token, answers=answers
+    )
+    await q.complete(campaign.public_token, session_token=session.session_token)
+
+    completion = CompletionService(
+        settings=get_settings(),
+        session=db_session,
+        campaign_repo=CampaignRepository(db_session),
+        location_repo=LocationRepository(db_session),
+        business_repo=BusinessRepository(db_session),
+        session_repo=ReviewSessionRepository(db_session),
+        outbox_repo=ReviewOutboxRepository(db_session),
+        session_q_repo=SessionQuestionnaireRepository(db_session),
+        catalog_repo=CatalogRepository(db_session),
+        private_feedback_repo=PrivateFeedbackRepository(db_session),
+        review_collection_repo=ReviewCollectionRepository(db_session),
+    )
+    await completion.submit_words(campaign.public_token, session_token=session.session_token, text="")
+    await db_session.refresh(session)
+
+    collection = await ReviewCollectionRepository(db_session).get_by_session_id(session.id)
+    assert collection.customer_words is None
+
+    gen = RecordingGenerator()
+    outcome = await make_service(db_session, generator=gen).generate(
+        campaign.public_token, session_token=session.session_token, regenerate=False
+    )
+    assert outcome.status == "ready"
+    inp = gen.last_input
+    assert inp.customer_words is None
+    assert inp.qa, "questionnaire answers alone must still ground the review"
+
+
 async def test_business_context_precedence_super_admin_wins(db_session):
     biz, loc, campaign, services = await _seed(db_session)
     ctx = BusinessContextRepository(db_session)

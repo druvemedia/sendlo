@@ -2,11 +2,13 @@
 GOOGLE route) completion record.
 
 One row per session (`unique(session_id)`), created when the customer
-submits their own words after finishing the RC-2 questionnaire.
-`customer_words` is the customer's original, customer-authored source
-content — stored verbatim (`.strip()` only), never rewritten, summarised,
-embellished, keyword-stuffed, inferred, or fabricated, and never placed on
-the event bus.
+completes the GOOGLE-route terminal step after finishing the RC-2
+questionnaire. `customer_words` is OPTIONAL — the structured questionnaire
+answers already ground the AI review — and when present is the customer's
+original, customer-authored source content: stored verbatim (`.strip()`
+only), never rewritten, summarised, embellished, keyword-stuffed, inferred,
+or fabricated, and never placed on the event bus. `None` means the
+customer supplied no free text, not an empty string.
 
 The selected services and questionnaire answers are NOT duplicated here —
 they are already immutably pinned on `session_selected_services` /
@@ -54,8 +56,9 @@ class ReviewCollection(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     rating: Mapped[int] = mapped_column(SmallInteger, nullable=False)
 
     # The customer's own words, verbatim (leading/trailing whitespace
-    # stripped, nothing else touched). Source / customer-authored content.
-    customer_words: Mapped[str] = mapped_column(Text, nullable=False)
+    # stripped, nothing else touched). Optional — `None` if the customer
+    # left this blank, never an empty string.
+    customer_words: Mapped[str | None] = mapped_column(Text, nullable=True)
     customer_words_char_count: Mapped[int] = mapped_column(Integer, nullable=False)
 
     submitted_at: Mapped[datetime] = mapped_column(

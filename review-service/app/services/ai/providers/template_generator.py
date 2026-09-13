@@ -96,12 +96,6 @@ class TemplateQuestionnaireGenerator:
                 required=False,
                 options=highlight_options,
             ),
-            GeneratedQuestion(
-                kind=QuestionKind.TEXT.value,
-                prompt=f"In your own words, how was your {service}?",
-                required=False,
-                max_length=1500,
-            ),
         ]
 
         max_q = max(1, inputs.max_questions)

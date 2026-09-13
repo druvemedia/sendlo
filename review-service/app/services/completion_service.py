@@ -88,6 +88,19 @@ def _clean_text(raw: str, *, limit: int, label: str) -> str:
     return text
 
 
+def _clean_optional_text(raw: str, *, limit: int, label: str) -> str | None:
+    """Like `_clean_text`, but empty input is valid: the structured
+    questionnaire answers already ground the AI review, so the customer's
+    own words are optional. Returns `None` (never `""`) for blank input —
+    genuinely absent, not an empty string."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if len(text) > limit:
+        raise ValidationException(f"{label} exceeds the {limit}-character limit")
+    return text
+
+
 class CompletionService:
     def __init__(
         self,
@@ -220,7 +233,9 @@ class CompletionService:
         if session.state is not SessionState.QUESTIONNAIRE_COMPLETED:
             raise ConflictException("Complete the questionnaire before adding your review")
 
-        clean = _clean_text(text, limit=self._settings.review_words_max_length, label="Review")
+        clean = _clean_optional_text(
+            text, limit=self._settings.review_words_max_length, label="Review"
+        )
 
         # Everything below is server-derived from the session's RC-2 pinned
         # record — nothing here comes from the request body.
@@ -266,12 +281,12 @@ class CompletionService:
                 question_set_version_ids=version_ids,
                 question_count=len(questions),
                 answered_count=len(answers),
-                words_length=len(clean),
+                words_length=len(clean or ""),
             )
         )
         logger.info(
             "review_collected",
-            extra={"session_id": str(session.id), "words_length": len(clean)},
+            extra={"session_id": str(session.id), "words_length": len(clean or "")},
         )
         return ReviewCollectionResult(
             session=session,

@@ -552,9 +552,11 @@ class ReviewGenerationService:
             areas_served=areas,
             services=service_names,
             qa=qa,
-            customer_words=(collection.customer_words or "")[
-                : self._settings.review_ai_context_max_chars
-            ],
+            customer_words=(
+                collection.customer_words[: self._settings.review_ai_context_max_chars]
+                if collection.customer_words
+                else None
+            ),
             brand_tone=context.get("brand_tone"),
             preferred_terminology=dict(context.get("preferred_terminology") or {}),
             emphasize=list(context.get("emphasize") or []),

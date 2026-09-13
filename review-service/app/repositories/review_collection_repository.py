@@ -30,7 +30,7 @@ class ReviewCollectionRepository:
         location_id: uuid.UUID,
         business_id: uuid.UUID,
         rating: int,
-        customer_words: str,
+        customer_words: str | None,
     ) -> ReviewCollection:
         row = ReviewCollection(
             session_id=session_id,
@@ -39,7 +39,7 @@ class ReviewCollectionRepository:
             business_id=business_id,
             rating=rating,
             customer_words=customer_words,
-            customer_words_char_count=len(customer_words),
+            customer_words_char_count=len(customer_words) if customer_words else 0,
         )
         self._session.add(row)
         await self._session.flush()

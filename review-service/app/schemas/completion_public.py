@@ -4,6 +4,12 @@
 The client supplies ONLY `session_token` + `text`. Everything else
 (business/location/campaign/session ids, rating, route, selected services,
 pinned questionnaire versions, answer counts) is derived server-side.
+
+`/words` `text` is OPTIONAL (unlike `/feedback`): the structured
+questionnaire answers already ground the AI review, so a customer may
+complete the GOOGLE route with no free text at all. Missing/blank text is
+normalised to `None` server-side (`CompletionService`), never stored as
+`""`.
 """
 
 from datetime import datetime
@@ -33,7 +39,7 @@ class SubmitWordsRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
     session_token: str = Field(min_length=1, max_length=64)
-    text: str = Field(min_length=1, max_length=_TEXT_CEILING)
+    text: str = Field(default="", max_length=_TEXT_CEILING)
 
 
 class SubmitWordsResponse(BaseModel):

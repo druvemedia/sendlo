@@ -433,16 +433,37 @@ async def test_review_collection_over_limit_is_422(db_session):
     assert await ReviewCollectionRepository(db_session).get_by_session_id(session.id) is None
 
 
-@pytest.mark.parametrize("bad", ["", "   ", "\n\t "])
-async def test_review_collection_empty_words_is_422(db_session, bad):
+@pytest.mark.parametrize("blank", ["", "   ", "\n\t "])
+async def test_review_collection_empty_words_is_optional_and_stores_null(db_session, blank):
+    """Step 3 free text is optional — the structured questionnaire answers
+    already ground the AI review. Blank input must succeed and persist
+    `customer_words=None` (genuinely absent), never `""`."""
     _, _, campaign, services = await _seed(db_session)
     session = await drive_to_questionnaire_completed(
         db_session, campaign, service_ids=[services["haircut"].id]
     )
-    with pytest.raises(ValidationException):
-        await _svc(db_session).submit_words(
-            campaign.public_token, session_token=session.session_token, text=bad
-        )
+    result = await _svc(db_session).submit_words(
+        campaign.public_token, session_token=session.session_token, text=blank
+    )
+    assert result.already_collected is False
+    row = await ReviewCollectionRepository(db_session).get_by_session_id(session.id)
+    assert row.customer_words is None
+    assert row.customer_words_char_count == 0
+
+
+async def test_review_collection_short_words_are_accepted(db_session):
+    """A few words (not a full sentence) is exactly the intended input
+    shape for Step 3 now — must not be rejected."""
+    _, _, campaign, services = await _seed(db_session)
+    session = await drive_to_questionnaire_completed(
+        db_session, campaign, service_ids=[services["haircut"].id]
+    )
+    await _svc(db_session).submit_words(
+        campaign.public_token, session_token=session.session_token, text="Great haircut"
+    )
+    row = await ReviewCollectionRepository(db_session).get_by_session_id(session.id)
+    assert row.customer_words == "Great haircut"
+    assert row.customer_words_char_count == len("Great haircut")
 
 
 # ----------------------------------------------------------------------
