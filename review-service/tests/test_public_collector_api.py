@@ -42,16 +42,26 @@ def _auth_header(user_id: uuid.UUID) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _seed_active_campaign(*, google_review_url: str = "https://g.page/skyra") -> str:
+def _seed_active_campaign(
+    *,
+    google_review_url: str = "https://g.page/skyra",
+    logo_url: str | None = None,
+    welcome_image_url: str | None = None,
+) -> str:
     """Returns the campaign's public_token. Real committed rows, unique ids
     per call so concurrent runs don't collide."""
 
     async def _impl() -> str:
         user_id = uuid.uuid4()
         async with database.session_scope() as session:
-            biz = await BusinessService(business_repo=BusinessRepository(session)).create(
+            biz_repo = BusinessRepository(session)
+            biz = await BusinessService(business_repo=biz_repo).create(
                 user_id=user_id, name=f"Skyra {uuid.uuid4().hex[:6]}", niche="Salon"
             )
+            if logo_url is not None:
+                await biz_repo.update_logo(biz, url=logo_url)
+            if welcome_image_url is not None:
+                await biz_repo.update_welcome_image(biz, url=welcome_image_url)
             loc = await LocationService(
                 business_repo=BusinessRepository(session),
                 location_repo=LocationRepository(session),
@@ -83,6 +93,22 @@ def test_public_flow_happy_path_high_rating():
         assert body["public_token"] == token
         assert body["campaign_name"] == "Reception QR"
         assert body["business"]["niche"] == "Salon"
+        # No branding image uploaded for this seeded business — the field
+        # is present (not omitted) and null, never fabricated.
+        assert body["business"]["logo_url"] is None
+        assert body["business"]["welcome_image_url"] is None
+
+
+def test_public_landing_surfaces_business_branding_images_when_set():
+    logo = "http://localhost/business-images/some-id/logo/abc.webp"
+    welcome = "http://localhost/business-images/some-id/welcome/def.webp"
+    token = _seed_active_campaign(logo_url=logo, welcome_image_url=welcome)
+    with TestClient(app) as client:
+        landing = client.get(f"/api/v1/r/{token}")
+        assert landing.status_code == 200, landing.text
+        business = landing.json()["data"]["business"]
+        assert business["logo_url"] == logo
+        assert business["welcome_image_url"] == welcome
 
         started = client.post(f"/api/v1/r/{token}/session")
         assert started.status_code == 200, started.text

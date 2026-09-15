@@ -9,11 +9,12 @@
 # docs/ci-and-quality-gates.md for the full audit this workflow is based on.
 #
 # Every service's test suite is written against real Postgres/Redis/RabbitMQ
-# (and, for auth-service only, real MinIO) rather than mocks — that's this
-# codebase's own established testing philosophy (see the docstrings in e.g.
-# auth-service/tests/test_auth_api.py and 50+ other test files), so this
-# workflow provides real infrastructure via the project's own
-# docker-compose.yml instead of reimplementing it as GitHub Actions
+# (and, for auth-service and review-service, real MinIO) rather than mocks —
+# that's this codebase's own established testing philosophy (see the
+# docstrings in e.g. auth-service/tests/test_auth_api.py,
+# review-service/tests/test_business_image_api.py, and 50+ other test
+# files), so this workflow provides real infrastructure via the project's
+# own docker-compose.yml instead of reimplementing it as GitHub Actions
 # `services:` containers.
 name: CI
 
@@ -134,15 +135,20 @@ jobs:
         working-directory: ${{ matrix.service }}
         run: pip install -r requirements.txt
 
-      # auth-service's Settings default `minio_endpoint` to the
-      # docker-compose *service* hostname ("minio:9000"), unlike
-      # database_url/redis_url/rabbitmq_url, which all default to
-      # "localhost" — the one inconsistency in an otherwise uniform set of
-      # defaults (see docs/ci-and-quality-gates.md). Since pytest runs
-      # directly on the runner, not inside the compose network, this one
-      # has to be overridden explicitly; the other three don't.
-      - name: Configure MinIO endpoint for auth-service
-        if: matrix.service == 'auth-service'
+      # auth-service's and review-service's Settings both default
+      # `minio_endpoint` to the docker-compose *service* hostname
+      # ("minio:9000"), unlike database_url/redis_url/rabbitmq_url, which
+      # all default to "localhost" — the one inconsistency in an otherwise
+      # uniform set of defaults (see docs/ci-and-quality-gates.md). Since
+      # pytest runs directly on the runner, not inside the compose network,
+      # this one has to be overridden explicitly; the other three don't.
+      # review-service joined auth-service as a real-MinIO consumer when it
+      # gained business logo/welcome-image uploads
+      # (review-service/app/services/business_image_service.py,
+      # exercised end-to-end by tests/test_business_image_api.py) — same
+      # override, same throwaway CI credentials from docker-compose.ci.yml.
+      - name: Configure MinIO endpoint for auth-service / review-service
+        if: matrix.service == 'auth-service' || matrix.service == 'review-service'
         run: |
           {
             echo "MINIO_ENDPOINT=localhost:9000"

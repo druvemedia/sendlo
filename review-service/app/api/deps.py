@@ -6,6 +6,7 @@ from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.external_clients import business_image_service
 from app.core.redis import redis_client
 from app.db.session import get_db
 from app.repositories.business_context_repository import BusinessContextRepository
@@ -74,7 +75,9 @@ get_admin_service_caller = build_admin_service_auth_dependency(
 # ----------------------------------------------------------------------
 def get_business_service(db: AsyncSession = Depends(get_db)) -> BusinessService:
     return BusinessService(
-        business_repo=BusinessRepository(db), catalog_repo=CatalogRepository(db)
+        business_repo=BusinessRepository(db),
+        catalog_repo=CatalogRepository(db),
+        image_service=business_image_service,
     )
 
 
@@ -284,4 +287,15 @@ handoff_rate_limit = build_rate_limit_dependency(
     limit=settings.review_handoff_rate_limit_per_minute,
     window_seconds=60,
     scope="review-handoff",
+)
+
+# ----------------------------------------------------------------------
+# Owner console — business branding image uploads. Same shape as
+# auth-service's `avatar_rate_limit` (per-client-IP, hourly window).
+# ----------------------------------------------------------------------
+business_image_upload_rate_limit = build_rate_limit_dependency(
+    redis_client,
+    limit=settings.business_image_rate_limit_per_hour,
+    window_seconds=3600,
+    scope="review-business-image-upload",
 )

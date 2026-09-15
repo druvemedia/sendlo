@@ -34,6 +34,11 @@ class BusinessResponse(BaseModel):
     niche: str | None
     niche_id: UUID | None
     is_active: bool
+    # Owner-managed branding (public collector landing screen). Uploaded via
+    # the dedicated multipart endpoints below, never through this JSON
+    # response — these fields are read-only here.
+    logo_url: str | None
+    welcome_image_url: str | None
     created_at: datetime
     updated_at: datetime
 

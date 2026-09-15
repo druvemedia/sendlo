@@ -42,4 +42,13 @@ class Business(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
 
+    # Owner-managed branding assets (public collector landing screen). Both
+    # nullable — a business has neither until the owner uploads one. Every
+    # value here is a full public URL through the `/business-images/` Nginx
+    # proxy (see `BusinessImageStorage`), never a raw MinIO URL, and every
+    # upload mints a brand-new immutable object key — these columns are
+    # never pointed at an object that gets overwritten in place.
+    logo_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    welcome_image_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+
     __table_args__ = (Index("ix_review_businesses_user_id", "user_id"),)

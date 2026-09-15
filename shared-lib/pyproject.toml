@@ -23,6 +23,8 @@ dependencies = [
     "orjson>=3.10.7",
     "cryptography>=43.0.0",
     "phonenumbers>=8.13",
+    # sendlo_shared.storage — thin MinIO wrapper (see that module's docstring).
+    "minio>=7.2.9",
 ]
 
 [tool.setuptools.packages.find]

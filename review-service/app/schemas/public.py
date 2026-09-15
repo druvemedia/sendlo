@@ -10,6 +10,12 @@ from app.models.enums import ReviewRoute, SessionState
 class PublicBusinessInfo(BaseModel):
     name: str
     niche: str | None
+    # Owner-uploaded branding for the landing screen — full public URLs
+    # through the `/business-images/` Nginx proxy, or `None` if the owner
+    # hasn't set one. The customer's browser loads these directly; this
+    # response is the only API call involved (no separate image-fetch call).
+    logo_url: str | None = None
+    welcome_image_url: str | None = None
 
 
 class PublicLocationInfo(BaseModel):

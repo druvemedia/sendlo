@@ -286,6 +286,19 @@ services:
       - ./review-service/.env
     expose:
       - "8000"
+    # Explicit override of `service-defaults`' `depends_on` (an explicit
+    # key always wins over a merged `<<:` one) — review-service additionally
+    # needs MinIO healthy before serving business logo/welcome-image
+    # uploads (same reasoning as auth-service's avatar upload override).
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
 
   # Drains the `review.review_outbox` table onto `sendlo.events`
   # (review.page_viewed / review.session_started / review.rating_selected).

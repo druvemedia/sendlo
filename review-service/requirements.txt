@@ -15,6 +15,15 @@ orjson>=3.10.7
 cryptography>=43.0.0
 qrcode[pil]>=7.4.2
 
+# Business branding images (logo + welcome/banner) — mirrors auth-service's
+# avatar pipeline. `Pillow` is pinned explicitly even though `qrcode[pil]`
+# already pulls it in transitively, matching auth-service's own explicit
+# pin for the same library. `python-multipart` is required by FastAPI for
+# any `UploadFile`/`File(...)` route (same as auth-service's avatar upload).
+minio>=7.2.9
+Pillow>=10.4.0
+python-multipart>=0.0.12
+
 # AI-1: official provider SDKs. xAI uses the openai client against its
 # OpenAI-compatible endpoint (no separate xai-sdk dependency).
 # PH-1-D: pinned to the majors/minors actually verified in CI (openai 3.8.x,

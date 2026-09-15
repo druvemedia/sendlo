@@ -52,7 +52,12 @@ async def landing(
     payload = PublicLandingResponse(
         public_token=ctx.campaign.public_token,
         campaign_name=ctx.campaign.name,
-        business=PublicBusinessInfo(name=ctx.business.name, niche=ctx.business.niche),
+        business=PublicBusinessInfo(
+            name=ctx.business.name,
+            niche=ctx.business.niche,
+            logo_url=ctx.business.logo_url,
+            welcome_image_url=ctx.business.welcome_image_url,
+        ),
         location=PublicLocationInfo(name=ctx.location.name, area_served=ctx.location.area_served),
         google_route_min_rating=GOOGLE_ROUTE_MIN_RATING,
     )

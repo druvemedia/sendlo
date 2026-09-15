@@ -6,15 +6,21 @@ import uuid
 from app.models.business import Business
 from app.repositories.business_repository import BusinessRepository
 from app.repositories.catalog_repository import CatalogRepository
+from app.services.business_image_service import BusinessImageService
 from sendlo_shared.exceptions import NotFoundException, ValidationException
 
 
 class BusinessService:
     def __init__(
-        self, *, business_repo: BusinessRepository, catalog_repo: CatalogRepository | None = None
+        self,
+        *,
+        business_repo: BusinessRepository,
+        catalog_repo: CatalogRepository | None = None,
+        image_service: BusinessImageService | None = None,
     ) -> None:
         self._businesses = business_repo
         self._catalog = catalog_repo
+        self._images = image_service
 
     async def _validate_niche_id(self, niche_id: uuid.UUID) -> None:
         if self._catalog is None:  # pragma: no cover - always wired via deps
@@ -68,3 +74,55 @@ class BusinessService:
     async def delete(self, *, user_id: uuid.UUID, business_id: uuid.UUID) -> None:
         business = await self.get(user_id=user_id, business_id=business_id)
         await self._businesses.delete(business)
+
+    def _require_image_service(self) -> BusinessImageService:
+        if self._images is None:  # pragma: no cover - always wired via deps
+            raise ValidationException("Business image storage is unavailable")
+        return self._images
+
+    async def upload_logo(
+        self, *, user_id: uuid.UUID, business_id: uuid.UUID, raw_bytes: bytes
+    ) -> Business:
+        """Ownership is enforced by `get()` (404, not 403, for an
+        unowned/unknown business — same as every other mutation here).
+        Order matches the avatar pipeline: store the new object, THEN point
+        the DB at it, THEN best-effort delete the old object — a storage
+        failure never leaves the business mid-update, and the old object is
+        never removed before the DB stops referencing it.
+        """
+        business = await self.get(user_id=user_id, business_id=business_id)
+        images = self._require_image_service()
+        new_url = await images.process_and_store_logo(raw_bytes=raw_bytes, business_id=business.id)
+        old_url = business.logo_url
+        await self._businesses.update_logo(business, url=new_url)
+        await images.delete_previous(old_url=old_url)
+        return business
+
+    async def remove_logo(self, *, user_id: uuid.UUID, business_id: uuid.UUID) -> Business:
+        business = await self.get(user_id=user_id, business_id=business_id)
+        images = self._require_image_service()
+        old_url = business.logo_url
+        await self._businesses.clear_logo(business)
+        await images.delete_previous(old_url=old_url)
+        return business
+
+    async def upload_welcome_image(
+        self, *, user_id: uuid.UUID, business_id: uuid.UUID, raw_bytes: bytes
+    ) -> Business:
+        business = await self.get(user_id=user_id, business_id=business_id)
+        images = self._require_image_service()
+        new_url = await images.process_and_store_welcome_image(
+            raw_bytes=raw_bytes, business_id=business.id
+        )
+        old_url = business.welcome_image_url
+        await self._businesses.update_welcome_image(business, url=new_url)
+        await images.delete_previous(old_url=old_url)
+        return business
+
+    async def remove_welcome_image(self, *, user_id: uuid.UUID, business_id: uuid.UUID) -> Business:
+        business = await self.get(user_id=user_id, business_id=business_id)
+        images = self._require_image_service()
+        old_url = business.welcome_image_url
+        await self._businesses.clear_welcome_image(business)
+        await images.delete_previous(old_url=old_url)
+        return business

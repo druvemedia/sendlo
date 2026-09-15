@@ -46,3 +46,29 @@ class BusinessRepository:
     async def delete(self, business: Business) -> None:
         await self._session.delete(business)
         await self._session.flush()
+
+    async def update_logo(self, business: Business, *, url: str) -> None:
+        business.logo_url = url
+        await self._session.flush()
+        # `updated_at`'s `onupdate=func.now()` is a DB-computed value the
+        # flush doesn't populate back onto the Python object — without this,
+        # the route's later *synchronous* Pydantic `model_validate(business)`
+        # would try to lazy-load it outside any async context and raise
+        # `MissingGreenlet`. Refreshed here, inside the awaited repository
+        # call, where an async DB round trip is safe to make.
+        await self._session.refresh(business, attribute_names=["updated_at"])
+
+    async def clear_logo(self, business: Business) -> None:
+        business.logo_url = None
+        await self._session.flush()
+        await self._session.refresh(business, attribute_names=["updated_at"])
+
+    async def update_welcome_image(self, business: Business, *, url: str) -> None:
+        business.welcome_image_url = url
+        await self._session.flush()
+        await self._session.refresh(business, attribute_names=["updated_at"])
+
+    async def clear_welcome_image(self, business: Business) -> None:
+        business.welcome_image_url = None
+        await self._session.flush()
+        await self._session.refresh(business, attribute_names=["updated_at"])

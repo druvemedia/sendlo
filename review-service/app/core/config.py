@@ -279,6 +279,48 @@ class Settings(BaseServiceSettings):
     review_gemini_api_key: str = Field(default="", alias="REVIEW_GEMINI_API_KEY")
     review_xai_api_key: str = Field(default="", alias="REVIEW_XAI_API_KEY")
 
+    # --- Business branding images (logo + welcome/banner). review-service is
+    # the second real MinIO consumer (auth-service's avatar bucket is the
+    # first) — same shared MinIO instance, a separate bucket so the two
+    # features' lifecycles/policies never entangle. Architecture mirrors
+    # auth-service's avatar pipeline exactly: server-mediated upload,
+    # decode/verify/re-encode to WEBP, immutable UUID object keys, public-read
+    # bucket policy scoped to this bucket only, served through Nginx's own
+    # `/business-images/` proxy — never a raw MinIO URL, never presigned. ---
+    minio_endpoint: str = Field(default="minio:9000", alias="MINIO_ENDPOINT")
+    minio_access_key: str = Field(default="sendlo", alias="MINIO_ACCESS_KEY")
+    minio_secret_key: str = Field(default="change-me-minio-secret", alias="MINIO_SECRET_KEY")
+    minio_secure: bool = Field(default=False, alias="MINIO_SECURE")
+    minio_business_images_bucket: str = Field(
+        default="business-images", alias="MINIO_BUSINESS_IMAGES_BUCKET"
+    )
+    # PRODUCTION: set to the customer collector's own origin (same value as
+    # `public_base_url` above, e.g. "https://sendlo.one/business-images") —
+    # NOT a separate domain. The collector's CSP only allows `img-src
+    # 'self'` (plus its own dev-only override), so these URLs must be
+    # same-origin with the collector app it's rendered in, unlike avatars
+    # (consumed only by the owner console, a different app/origin).
+    business_image_public_base_url: str = Field(
+        default="http://localhost/business-images", alias="BUSINESS_IMAGE_PUBLIC_BASE_URL"
+    )
+    business_image_max_bytes: int = Field(
+        default=8 * 1024 * 1024, alias="BUSINESS_IMAGE_MAX_BYTES"
+    )
+    # A welcome/banner image is a full-width hero, displayed much larger
+    # than a small avatar — auth-service's 1024px avatar cap would look soft
+    # here, so this gets its own, wider cap (shrink-only, never upscaled).
+    business_welcome_image_max_dimension: int = Field(
+        default=1920, alias="BUSINESS_WELCOME_IMAGE_MAX_DIMENSION"
+    )
+    # The logo sits over the banner at a small, fixed display size — reuse
+    # the avatar-proven 1024px-class cap rather than inventing a new one.
+    business_logo_max_dimension: int = Field(
+        default=1024, alias="BUSINESS_LOGO_MAX_DIMENSION"
+    )
+    business_image_rate_limit_per_hour: int = Field(
+        default=20, alias="BUSINESS_IMAGE_RATE_LIMIT_PER_HOUR"
+    )
+
 
 @lru_cache
 def get_settings() -> Settings:
