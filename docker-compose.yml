@@ -113,7 +113,10 @@ services:
     container_name: sendlo-minio
     environment:
       MINIO_ROOT_USER: sendlo
-      MINIO_ROOT_PASSWORD: 29041e14b4eb799af1bbffd16f8b7ef68b162097a495864b10c58ed427ab84a1
+      # Compose-level `${VAR}` substitution from the root `.env` (see
+      # `.env.example` — gitignored, one per deployment) — same mechanism
+      # as DOMAIN/NGINX_HTTP_PORT above, so no real credential is tracked.
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set in .env}
     command: server /data --console-address ":9001"
     expose:
       - "9000"
