@@ -83,6 +83,29 @@ async def upsert_catalog(
     return success_response(data=result.get("data"), message="Catalog upserted")
 
 
+# RC-8: Verified: GET /api/v1/internal/review/catalog/niches[/{niche_id}]
+# (review-service app/api/v1/internal/catalog.py) — a niche's services plus
+# its combined-questionnaire status, closing the "always starts blank" gap
+# `upsert_catalog` above has lived with since GAP-1.
+@router.get("/catalog/niches")
+async def list_niches(
+    admin_id: uuid.UUID = Depends(require_permission("review_catalog.read")),
+    service: ReviewAdminService = Depends(get_review_admin_service),
+) -> dict:
+    result = await service.list_niches(admin_id=admin_id)
+    return success_response(data=result.get("data"))
+
+
+@router.get("/catalog/niches/{niche_id}")
+async def get_niche(
+    niche_id: uuid.UUID,
+    admin_id: uuid.UUID = Depends(require_permission("review_catalog.read")),
+    service: ReviewAdminService = Depends(get_review_admin_service),
+) -> dict:
+    result = await service.get_niche(admin_id=admin_id, niche_id=str(niche_id))
+    return success_response(data=result.get("data"))
+
+
 # ------------------------------------------------------------ Questionnaire drafts
 # Verified: POST/GET .../questionnaire-drafts, GET/POST .../{version_id}[/publish|discard]
 # (review-service app/api/v1/internal/questionnaire_drafts.py). Returns the
@@ -150,6 +173,79 @@ async def discard_questionnaire_draft(
 ) -> dict:
     result = await service.discard_questionnaire_draft(
         admin_id=admin_id, service_id=str(service_id), version_id=str(version_id)
+    )
+    return success_response(data=result.get("data"), message="Draft discarded")
+
+
+# -------------------------------------------- RC-8: niche combined drafts
+# Same shape as the per-service block above, addressed by `niche_id` —
+# verified against review-service's
+# app/api/v1/internal/niche_questionnaire_drafts.py. Generates the ONE
+# combined question a customer under this niche answers regardless of how
+# many services they selected (`_MAX_COMBINED_QUESTIONS` on the public
+# side); reuses `ReviewGenerateDraftRequest` unchanged since the request
+# shape (objective + context) doesn't depend on scope.
+@router.post("/catalog/niches/{niche_id}/questionnaire-drafts")
+async def generate_niche_questionnaire_draft(
+    niche_id: uuid.UUID,
+    payload: ReviewGenerateDraftRequest,
+    admin_id: uuid.UUID = Depends(require_permission("review_catalog.manage")),
+    service: ReviewAdminService = Depends(get_review_admin_service),
+) -> dict:
+    result = await service.generate_niche_questionnaire_draft(
+        admin_id=admin_id,
+        niche_id=str(niche_id),
+        objective=payload.objective,
+        context=payload.context.model_dump(exclude_unset=True),
+    )
+    return success_response(data=result.get("data"), message="Combined questionnaire draft generated")
+
+
+@router.get("/catalog/niches/{niche_id}/questionnaire-drafts")
+async def list_niche_questionnaire_drafts(
+    niche_id: uuid.UUID,
+    admin_id: uuid.UUID = Depends(require_permission("review_catalog.read")),
+    service: ReviewAdminService = Depends(get_review_admin_service),
+) -> dict:
+    result = await service.list_niche_questionnaire_drafts(admin_id=admin_id, niche_id=str(niche_id))
+    return success_response(data=result.get("data"))
+
+
+@router.get("/catalog/niches/{niche_id}/questionnaire-drafts/{version_id}")
+async def get_niche_questionnaire_draft(
+    niche_id: uuid.UUID,
+    version_id: uuid.UUID,
+    admin_id: uuid.UUID = Depends(require_permission("review_catalog.read")),
+    service: ReviewAdminService = Depends(get_review_admin_service),
+) -> dict:
+    result = await service.get_niche_questionnaire_draft(
+        admin_id=admin_id, niche_id=str(niche_id), version_id=str(version_id)
+    )
+    return success_response(data=result.get("data"))
+
+
+@router.post("/catalog/niches/{niche_id}/questionnaire-drafts/{version_id}/publish")
+async def publish_niche_questionnaire_draft(
+    niche_id: uuid.UUID,
+    version_id: uuid.UUID,
+    admin_id: uuid.UUID = Depends(require_permission("review_catalog.manage")),
+    service: ReviewAdminService = Depends(get_review_admin_service),
+) -> dict:
+    result = await service.publish_niche_questionnaire_draft(
+        admin_id=admin_id, niche_id=str(niche_id), version_id=str(version_id)
+    )
+    return success_response(data=result.get("data"), message="Combined questionnaire published")
+
+
+@router.post("/catalog/niches/{niche_id}/questionnaire-drafts/{version_id}/discard")
+async def discard_niche_questionnaire_draft(
+    niche_id: uuid.UUID,
+    version_id: uuid.UUID,
+    admin_id: uuid.UUID = Depends(require_permission("review_catalog.manage")),
+    service: ReviewAdminService = Depends(get_review_admin_service),
+) -> dict:
+    result = await service.discard_niche_questionnaire_draft(
+        admin_id=admin_id, niche_id=str(niche_id), version_id=str(version_id)
     )
     return success_response(data=result.get("data"), message="Draft discarded")
 

@@ -14,6 +14,7 @@ from sendlo_shared.event_bus import (
     ReviewGeneratedEvent,
     ReviewGenerationFailedEvent,
     ReviewGoogleRedirectedEvent,
+    ReviewNicheQuestionnairePublishedEvent,
     ReviewPageViewedEvent,
     ReviewPrivateFeedbackSubmittedEvent,
     ReviewQuestionAnsweredEvent,
@@ -68,6 +69,15 @@ _QUESTIONNAIRE_PUBLISHED = ReviewQuestionnairePublishedEvent(
     previous_version_id="v1",
     generated_by="AI",
     question_count=4,
+)
+_NICHE_QUESTIONNAIRE_PUBLISHED = ReviewNicheQuestionnairePublishedEvent(
+    business_id=None,
+    niche_id="n1",
+    niche_slug="beauty-salon",
+    question_set_version_id="v9",
+    previous_version_id=None,
+    generated_by="AI",
+    question_count=1,
 )
 _PRIVATE_FEEDBACK_SUBMITTED = ReviewPrivateFeedbackSubmittedEvent(
     business_id="b1",
@@ -154,7 +164,7 @@ _FUNNEL = (
     _REVIEW_COPIED,
     _REVIEW_GOOGLE_REDIRECTED,
 )
-_ALL = (*_FUNNEL, _QUESTIONNAIRE_PUBLISHED)
+_ALL = (*_FUNNEL, _QUESTIONNAIRE_PUBLISHED, _NICHE_QUESTIONNAIRE_PUBLISHED)
 
 
 def test_all_names_are_registered():
@@ -165,6 +175,10 @@ def test_all_names_are_registered():
     assert EVENT_REGISTRY["review.question_answered"] is ReviewQuestionAnsweredEvent
     assert EVENT_REGISTRY["review.questionnaire_completed"] is ReviewQuestionnaireCompletedEvent
     assert EVENT_REGISTRY["review.questionnaire_published"] is ReviewQuestionnairePublishedEvent
+    assert (
+        EVENT_REGISTRY["review.niche_questionnaire_published"]
+        is ReviewNicheQuestionnairePublishedEvent
+    )
     assert (
         EVENT_REGISTRY["review.private_feedback_submitted"]
         is ReviewPrivateFeedbackSubmittedEvent
@@ -344,6 +358,16 @@ def test_questionnaire_published_is_a_config_event_no_session_chain():
         generated_by="MANUAL", question_count=1,
     )
     assert glob.model_dump(mode="json")["business_id"] is None
+
+
+def test_niche_questionnaire_published_carries_niche_not_service():
+    """RC-8: the combined-questionnaire event addresses a niche, never a
+    single service — distinguishing it from its per-service sibling."""
+    payload = _NICHE_QUESTIONNAIRE_PUBLISHED.model_dump(mode="json")
+    assert "service_id" not in payload and "service_slug" not in payload
+    assert payload["niche_id"] == "n1"
+    assert payload["niche_slug"] == "beauty-salon"
+    assert "session_id" not in payload and "campaign_id" not in payload
 
 
 def test_questionnaire_published_generated_by_is_constrained():

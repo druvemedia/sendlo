@@ -20,7 +20,8 @@ class QuestionnaireGenerationAttemptRepository:
         self,
         *,
         business_id: uuid.UUID | None,
-        service_id: uuid.UUID,
+        service_id: uuid.UUID | None = None,
+        niche_id: uuid.UUID | None = None,
         status: str,
         question_set_version_id: uuid.UUID | None = None,
         provider: str | None = None,
@@ -33,9 +34,13 @@ class QuestionnaireGenerationAttemptRepository:
         actor_user_id: uuid.UUID | None = None,
         actor_admin_id: str | None = None,
     ) -> QuestionnaireGenerationAttempt:
+        """Exactly one of `service_id` (legacy) / `niche_id` (RC-8 combined)
+        must be given — enforced at the DB level by
+        `ck_review_qga_exactly_one_scope`."""
         row = QuestionnaireGenerationAttempt(
             business_id=business_id,
             service_id=service_id,
+            niche_id=niche_id,
             question_set_version_id=question_set_version_id,
             status=status,
             provider=provider,

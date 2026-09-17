@@ -1012,6 +1012,31 @@ class ReviewQuestionnairePublishedEvent(BaseEvent):
     question_count: int
 
 
+class ReviewNicheQuestionnairePublishedEvent(BaseEvent):
+    """RC-8: published by review-service when a **combined** (niche-scoped)
+    questionnaire version goes live — the niche-level sibling of
+    `ReviewQuestionnairePublishedEvent`. A combined questionnaire applies
+    to every service selected in a session under that niche at once,
+    rather than one service, so this carries `niche_id`/`niche_slug`
+    instead of `service_id`/`service_slug`. Same configuration-time-only,
+    no-question-text discipline as its per-service sibling.
+    `business_id` is null for the niche's global template and set for a
+    per-business override of that niche's combined questionnaire.
+    """
+
+    event_name: Literal["review.niche_questionnaire_published"] = (
+        "review.niche_questionnaire_published"
+    )
+
+    business_id: str | None = None
+    niche_id: str
+    niche_slug: str
+    question_set_version_id: str
+    previous_version_id: str | None = None
+    generated_by: Literal["MANUAL", "AI"]
+    question_count: int
+
+
 class ReviewPrivateFeedbackSubmittedEvent(BaseEvent):
     """Published by review-service (RC-3) when a customer on the PRIVATE
     route (rating 1-3) submits their private feedback
@@ -1215,6 +1240,9 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     ReviewQuestionAnsweredEvent.model_fields["event_name"].default: ReviewQuestionAnsweredEvent,
     ReviewQuestionnaireCompletedEvent.model_fields["event_name"].default: ReviewQuestionnaireCompletedEvent,
     ReviewQuestionnairePublishedEvent.model_fields["event_name"].default: ReviewQuestionnairePublishedEvent,
+    ReviewNicheQuestionnairePublishedEvent.model_fields[
+        "event_name"
+    ].default: ReviewNicheQuestionnairePublishedEvent,
     ReviewPrivateFeedbackSubmittedEvent.model_fields["event_name"].default: ReviewPrivateFeedbackSubmittedEvent,
     ReviewCollectedEvent.model_fields["event_name"].default: ReviewCollectedEvent,
     ReviewGeneratedEvent.model_fields["event_name"].default: ReviewGeneratedEvent,

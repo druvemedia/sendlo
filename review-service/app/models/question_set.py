@@ -1,14 +1,24 @@
 """`review.question_sets` + `review.question_set_versions`.
 
-`QuestionSet` is the *identity* of "the questionnaire for a service". RC-2
-AI adds a nullable `business_id`:
+`QuestionSet` is the *identity* of a questionnaire, scoped to exactly one
+of two levels (enforced by `ck_review_qs_exactly_one_scope`):
 
-  - `business_id IS NULL` — the global catalog template for a service
-    (admin/bulk-upsert authored). Every business in the niche falls back to
-    this.
-  - `business_id = X` — a per-business questionnaire override, typically
-    AI-generated from that business's context. Resolved ahead of the
-    global one for that business's sessions.
+  - `service_id` set, `niche_id` NULL — the RC-2 per-service set. Every
+    selected service used to pin its own version of one of these, which is
+    how the questionnaire used to multiply with the number of selected
+    services.
+  - `niche_id` set, `service_id` NULL — the RC-8 **combined** questionnaire
+    for an entire niche. One version of this is pinned once per session
+    regardless of how many services were selected; the selections
+    themselves still flow to AI as context (see `QuestionnaireService`).
+
+Both levels share the same `business_id` override convention:
+
+  - `business_id IS NULL` — the global catalog template (admin/bulk-upsert
+    authored). Every business in the niche falls back to this.
+  - `business_id = X` — a per-business override, typically AI-generated
+    from that business's context. Resolved ahead of the global one for
+    that business's sessions.
 
 `QuestionSetVersion` is an immutable snapshot: editing a published
 questionnaire means creating a new version and publishing it, never
@@ -23,6 +33,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     DateTime,
     Enum,
     ForeignKey,
@@ -30,6 +41,7 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    and_,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -41,13 +53,21 @@ from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
 
 
 class QuestionSet(Base, UUIDPrimaryKeyMixin, TimestampMixin):
-    """The questionnaire identity for one `Service` — global (`business_id`
-    NULL) or a per-business override."""
+    """The questionnaire identity for one `Service` (legacy, RC-2) or one
+    `Niche` (combined, RC-8) — global (`business_id` NULL) or a
+    per-business override."""
 
     __tablename__ = "question_sets"
 
-    service_id: Mapped[uuid.UUID] = mapped_column(
-        PG_UUID(as_uuid=True), ForeignKey("services.id", ondelete="CASCADE"), nullable=False
+    # Legacy per-service scope. Nullable since RC-8: a niche-scoped set
+    # leaves this NULL instead.
+    service_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("services.id", ondelete="CASCADE"), nullable=True
+    )
+    # RC-8 combined-questionnaire scope. Exactly one of service_id/niche_id
+    # is set on any row (ck_review_qs_exactly_one_scope).
+    niche_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("niches.id", ondelete="CASCADE"), nullable=True
     )
     # NULL = global template; set = a per-business override (RC-2 AI).
     business_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -57,6 +77,11 @@ class QuestionSet(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
 
     __table_args__ = (
+        CheckConstraint(
+            "(service_id IS NOT NULL AND niche_id IS NULL) OR "
+            "(service_id IS NULL AND niche_id IS NOT NULL)",
+            name="ck_review_qs_exactly_one_scope",
+        ),
         # One global set per service, and one override per (service, business).
         Index(
             "uq_review_qs_global_per_service",
@@ -71,7 +96,23 @@ class QuestionSet(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             unique=True,
             postgresql_where=business_id.isnot(None),
         ),
+        # Same pair, one level up: one global combined set per niche, and
+        # one per-business combined override per niche.
+        Index(
+            "uq_review_qs_global_per_niche",
+            "niche_id",
+            unique=True,
+            postgresql_where=and_(business_id.is_(None), niche_id.isnot(None)),
+        ),
+        Index(
+            "uq_review_qs_business_per_niche",
+            "niche_id",
+            "business_id",
+            unique=True,
+            postgresql_where=and_(niche_id.isnot(None), business_id.isnot(None)),
+        ),
         Index("ix_review_qs_business_id", "business_id"),
+        Index("ix_review_qs_niche_id", "niche_id"),
     )
 
 

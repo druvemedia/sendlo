@@ -88,6 +88,18 @@ REVIEW_ROUTES_AND_PERMISSIONS = [
         f"/api/v1/admin/review/catalog/services/{uuid.uuid4()}/questionnaire-drafts",
         "review_catalog.manage",
     ),
+    ("GET", "/api/v1/admin/review/catalog/niches", "review_catalog.read"),
+    ("GET", f"/api/v1/admin/review/catalog/niches/{uuid.uuid4()}", "review_catalog.read"),
+    (
+        "GET",
+        f"/api/v1/admin/review/catalog/niches/{uuid.uuid4()}/questionnaire-drafts",
+        "review_catalog.read",
+    ),
+    (
+        "POST",
+        f"/api/v1/admin/review/catalog/niches/{uuid.uuid4()}/questionnaire-drafts",
+        "review_catalog.manage",
+    ),
     (
         "PUT",
         f"/api/v1/admin/review/businesses/{uuid.uuid4()}/context",
@@ -382,6 +394,161 @@ async def test_questionnaire_draft_not_found_is_404_not_502(client):
     _, token = await create_real_admin(roles=["SUPER_ADMIN"])
     response = client.get(
         f"/api/v1/admin/review/catalog/services/{uuid.uuid4()}/questionnaire-drafts/{uuid.uuid4()}",
+        headers=auth_header(token),
+    )
+    assert response.status_code == 404
+
+
+# --------------------------------------------------------- RC-8: niche catalog read
+@pytest.mark.asyncio
+async def test_list_niches_includes_a_freshly_upserted_one(client):
+    """RC-8 closes the 'this screen always starts blank' gap: unlike the
+    catalog PUT, this round-trips through a real GET."""
+    admin_user, token = await create_real_admin(roles=["SUPER_ADMIN"])
+    slug = f"test-niche-{uuid.uuid4().hex[:8]}"
+    upsert = client.put(
+        "/api/v1/admin/review/catalog",
+        headers=auth_header(token),
+        json={
+            "niche": {"slug": slug, "name": "Test Niche"},
+            "services": [{"slug": "a", "name": "A"}, {"slug": "b", "name": "B"}],
+        },
+    )
+    assert upsert.status_code == 200, upsert.text
+    niche_id = upsert.json()["data"]["niche"]["id"]
+
+    listing = client.get("/api/v1/admin/review/catalog/niches", headers=auth_header(token))
+    assert listing.status_code == 200
+    row = next(n for n in listing.json()["data"]["niches"] if n["id"] == niche_id)
+    assert row["slug"] == slug
+    assert row["service_count"] == 2
+    assert row["has_combined_questionnaire"] is False
+
+    detail = client.get(f"/api/v1/admin/review/catalog/niches/{niche_id}", headers=auth_header(token))
+    assert detail.status_code == 200
+    assert {s["slug"] for s in detail.json()["data"]["services"]} == {"a", "b"}
+    assert detail.json()["data"]["combined_questionnaire"] is None
+
+
+@pytest.mark.asyncio
+async def test_get_unknown_niche_is_404_not_502(client):
+    _, token = await create_real_admin(roles=["SUPER_ADMIN"])
+    response = client.get(f"/api/v1/admin/review/catalog/niches/{uuid.uuid4()}", headers=auth_header(token))
+    assert response.status_code == 404
+
+
+# --------------------------------------------------- RC-8: niche combined drafts
+@pytest.mark.asyncio
+async def test_niche_questionnaire_draft_lifecycle_generate_publish(client):
+    """The niche-level sibling of `test_questionnaire_draft_lifecycle_generate_publish`
+    — same audit + lifecycle contract, addressed by `niche_id` (readily
+    available from the upsert response, unlike a service id) instead of
+    `service_id`. Also confirms the published combined questionnaire is
+    ONE question, per the locked product decision."""
+    admin_user, token = await create_real_admin(roles=["SUPER_ADMIN"])
+    slug = f"test-niche-{uuid.uuid4().hex[:8]}"
+    catalog_response = client.put(
+        "/api/v1/admin/review/catalog",
+        headers=auth_header(token),
+        json={
+            "niche": {"slug": slug, "name": "Test Niche"},
+            "services": [{"slug": "consult", "name": "Consultation"}, {"slug": "install", "name": "Installation"}],
+        },
+    )
+    assert catalog_response.status_code == 200, catalog_response.text
+    niche_id = catalog_response.json()["data"]["niche"]["id"]
+
+    generate_response = client.post(
+        f"/api/v1/admin/review/catalog/niches/{niche_id}/questionnaire-drafts",
+        headers=auth_header(token),
+        json={"objective": "keep it short"},
+    )
+    assert generate_response.status_code == 200, generate_response.text
+    draft = generate_response.json()["data"]
+    assert draft["status"] == "DRAFT"
+    assert draft["generated_by"] == "AI"
+    assert draft["business_id"] is None  # the niche's global template
+    assert draft["question_count"] == 1  # RC-8: combined questionnaire is ONE question
+    version_id = draft["id"]
+
+    list_response = client.get(
+        f"/api/v1/admin/review/catalog/niches/{niche_id}/questionnaire-drafts", headers=auth_header(token)
+    )
+    assert list_response.status_code == 200
+    assert any(d["id"] == version_id for d in list_response.json()["data"]["drafts"])
+
+    get_response = client.get(
+        f"/api/v1/admin/review/catalog/niches/{niche_id}/questionnaire-drafts/{version_id}",
+        headers=auth_header(token),
+    )
+    assert get_response.status_code == 200
+    assert get_response.json()["data"]["question_count"] == 1
+
+    publish_response = client.post(
+        f"/api/v1/admin/review/catalog/niches/{niche_id}/questionnaire-drafts/{version_id}/publish",
+        headers=auth_header(token),
+    )
+    assert publish_response.status_code == 200, publish_response.text
+    assert publish_response.json()["data"]["status"] == "PUBLISHED"
+
+    # The niche detail GET now reports it live.
+    detail = client.get(f"/api/v1/admin/review/catalog/niches/{niche_id}", headers=auth_header(token))
+    combined = detail.json()["data"]["combined_questionnaire"]
+    assert combined is not None
+    assert combined["status"] == "PUBLISHED"
+    assert combined["version_id"] == version_id
+
+    # Discard-after-publish is a real 409 (only a DRAFT can be discarded).
+    discard_after_publish = client.post(
+        f"/api/v1/admin/review/catalog/niches/{niche_id}/questionnaire-drafts/{version_id}/discard",
+        headers=auth_header(token),
+    )
+    assert discard_after_publish.status_code == 409
+
+    entries = await _admin_audit_entries_for(admin_user.id)
+    assert any(
+        e.action == "review.niche_questionnaire.generated" and e.target_id == niche_id and e.payload["success"]
+        for e in entries
+    )
+    assert any(
+        e.action == "review.niche_questionnaire.published"
+        and e.target_id == version_id
+        and e.payload["success"]
+        for e in entries
+    )
+
+
+@pytest.mark.asyncio
+async def test_discard_a_niche_draft(client):
+    _, token = await create_real_admin(roles=["SUPER_ADMIN"])
+    slug = f"test-niche-{uuid.uuid4().hex[:8]}"
+    catalog_response = client.put(
+        "/api/v1/admin/review/catalog",
+        headers=auth_header(token),
+        json={"niche": {"slug": slug, "name": "Test Niche"}, "services": [{"slug": "svc3", "name": "Service Three"}]},
+    )
+    niche_id = catalog_response.json()["data"]["niche"]["id"]
+
+    generate_response = client.post(
+        f"/api/v1/admin/review/catalog/niches/{niche_id}/questionnaire-drafts",
+        headers=auth_header(token),
+        json={},
+    )
+    version_id = generate_response.json()["data"]["id"]
+
+    discard_response = client.post(
+        f"/api/v1/admin/review/catalog/niches/{niche_id}/questionnaire-drafts/{version_id}/discard",
+        headers=auth_header(token),
+    )
+    assert discard_response.status_code == 200
+    assert discard_response.json()["data"]["status"] == "ARCHIVED"
+
+
+@pytest.mark.asyncio
+async def test_niche_questionnaire_draft_not_found_is_404_not_502(client):
+    _, token = await create_real_admin(roles=["SUPER_ADMIN"])
+    response = client.get(
+        f"/api/v1/admin/review/catalog/niches/{uuid.uuid4()}/questionnaire-drafts/{uuid.uuid4()}",
         headers=auth_header(token),
     )
     assert response.status_code == 404

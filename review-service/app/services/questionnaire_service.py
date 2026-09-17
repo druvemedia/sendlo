@@ -1,4 +1,4 @@
-"""RC-2: the public service-selection + service-specific questionnaire flow.
+"""RC-2/RC-8: the public service-selection + questionnaire flow.
 
 Extends the RC-1 server-owned state machine on the GOOGLE branch only:
 
@@ -10,6 +10,23 @@ Every transition and every piece of validation happens here on the server.
 No question id, service id, or option id from the public client is trusted
 — each is checked against the session's own pinned questionnaire versions.
 The PRIVATE branch (rating 1-3) is untouched.
+
+RC-8 (locked product decision): selecting N services must not multiply the
+questionnaire into N services' worth of questions. `select_services` now
+resolves ONE combined `QuestionSetVersion` per session — scoped to the
+business's niche, business-override-then-global, same resolution pattern
+as the legacy per-service lookup one level down — and pins that same
+version onto every `SessionSelectedService` row. All N selections are
+still stored and still reach `ReviewGenerationInput.services`; only the
+number of *questions asked* stops scaling with N.
+
+Fallback: a niche with no combined `QuestionSet` configured yet (every
+niche today, until Super Admin authors one) falls back to the original
+RC-2 behaviour untouched — one `QuestionSetVersion` resolved per selected
+service, unioned. This is not "inventing" anything: it is the existing,
+already-published catalog data, so existing businesses/sessions keep
+working exactly as they do today until a combined set is deliberately
+configured for their niche.
 """
 
 import uuid
@@ -47,6 +64,15 @@ _VIEW_STATES = {
     SessionState.ANSWERING,
     SessionState.QUESTIONNAIRE_COMPLETED,
 }
+
+# RC-8 locked product decision: a combined (niche-scoped) questionnaire
+# shows at most this many questions per session — regardless of how many
+# questions its published QuestionSetVersion actually contains, and
+# regardless of how many services were selected. This is a pure count
+# policy, applied identically for every niche; the question's own wording
+# stays entirely data-driven via the existing QuestionSet/Question tables.
+# Legacy per-service sets (the fallback below) are uncapped, unchanged.
+_MAX_COMBINED_QUESTIONS = 1
 
 
 @dataclass
@@ -130,9 +156,21 @@ class QuestionnaireService:
         if not enabled_ids:
             return []
         catalog = await self._catalog.list_services_for_niche(ctx.business.niche_id, active_only=True)
-        # A service is selectable only if a PUBLISHED questionnaire version
+
+        combined_version = await self._catalog.get_published_version_for_niche(
+            ctx.business.niche_id, business_id=ctx.business.id
+        )
+        if combined_version is not None:
+            # RC-8 combined mode: the questionnaire no longer depends on
+            # which service was picked, so every enabled/active catalog
+            # service is selectable.
+            return [s for s in catalog if s.id in enabled_ids]
+
+        # Fallback (no combined set configured for this niche yet): a
+        # service is selectable only if a PUBLISHED questionnaire version
         # resolves for it (this business's override, else the global
-        # template). One without one is hidden from the customer entirely.
+        # template) — the original RC-2 behaviour. One without one is
+        # hidden from the customer entirely.
         selectable: list[Service] = []
         for s in catalog:
             if s.id not in enabled_ids:
@@ -163,6 +201,17 @@ class QuestionnaireService:
             )
 
         enabled_ids = set(await self._offerings.list_enabled_service_ids(ctx.business.id))
+
+        # RC-8: resolve ONE combined questionnaire version for the whole
+        # session up front — business override, else the niche's global
+        # template. Every selected service pins this SAME version, so the
+        # question count no longer scales with the number of selections.
+        combined_version = None
+        if ctx.business.niche_id is not None:
+            combined_version = await self._catalog.get_published_version_for_niche(
+                ctx.business.niche_id, business_id=ctx.business.id
+            )
+
         resolved: list[tuple[Service, uuid.UUID]] = []
         for sid in wanted:
             service = await self._catalog.get_service_by_id(sid)
@@ -170,16 +219,23 @@ class QuestionnaireService:
                 # Uniform "not available" — never leaks whether the id
                 # exists under another business/niche.
                 raise NotFoundException("One or more selected services are not available")
-            # Prefer this business's own questionnaire override, else the
-            # global template. A service with no PUBLISHED version anywhere
-            # is not selectable — same uniform rejection, and the pinned
-            # id is therefore never NULL.
-            version = await self._catalog.get_published_version_for_service(
-                sid, business_id=ctx.business.id
-            )
-            if version is None:
-                raise NotFoundException("One or more selected services are not available")
-            resolved.append((service, version.id))
+            if combined_version is not None:
+                # Combined mode: catalog membership (checked above) is all
+                # that's required — the questionnaire itself is shared.
+                version_id = combined_version.id
+            else:
+                # Fallback: no combined set configured for this niche yet
+                # — resolve one version per service, exactly as RC-2 did.
+                # A service with no PUBLISHED version anywhere is not
+                # selectable — same uniform rejection, and the pinned id
+                # is therefore never NULL.
+                version = await self._catalog.get_published_version_for_service(
+                    sid, business_id=ctx.business.id
+                )
+                if version is None:
+                    raise NotFoundException("One or more selected services are not available")
+                version_id = version.id
+            resolved.append((service, version_id))
 
         # Re-selection wipes any prior selection + answers (only reachable
         # from RATED / SERVICE_SELECTED, i.e. before ANSWERING, so this can
@@ -319,18 +375,63 @@ class QuestionnaireService:
     # ------------------------------------------------------------------
     # Shared helpers
     # ------------------------------------------------------------------
-    async def _pinned_questions(self, session_id: uuid.UUID) -> dict[uuid.UUID, object]:
+    async def _session_questions(self, session_id: uuid.UUID) -> tuple[list, set[uuid.UUID]]:
+        """The questions "in" a session's questionnaire, plus the set of
+        pinned version ids that are RC-8 niche-scoped (combined) rather
+        than legacy per-service ones.
+
+        Shared by `_pinned_questions` (answer validation — an id not
+        returned here is rejected as foreign) and `_build_summary`
+        (rendering), so the two can never disagree about what the
+        customer is actually being asked. `list_questions_for_versions`
+        already orders by `(version, position, created_at)`, so capping
+        the first `_MAX_COMBINED_QUESTIONS` per niche-scoped version below
+        deterministically keeps the lowest-position question(s).
+        """
         selected = await self._sq.list_selected_services(session_id)
-        version_ids = [s.question_set_version_id for s in selected if s.question_set_version_id]
+        version_ids = list(
+            dict.fromkeys(s.question_set_version_id for s in selected if s.question_set_version_id)
+        )
+        niche_scoped: set[uuid.UUID] = set()
+        for vid in version_ids:
+            version_row = await self._catalog.get_version_by_id(vid)
+            qs_row = (
+                await self._catalog.get_question_set_by_id(version_row.question_set_id)
+                if version_row is not None
+                else None
+            )
+            if qs_row is not None and qs_row.niche_id is not None:
+                niche_scoped.add(vid)
+
         questions = await self._catalog.list_questions_for_versions(version_ids)
+        if niche_scoped:
+            capped = []
+            count_per_version: dict[uuid.UUID, int] = {}
+            for q in questions:
+                if q.question_set_version_id in niche_scoped:
+                    seen = count_per_version.get(q.question_set_version_id, 0)
+                    if seen >= _MAX_COMBINED_QUESTIONS:
+                        continue
+                    count_per_version[q.question_set_version_id] = seen + 1
+                capped.append(q)
+            questions = capped
+        return questions, niche_scoped
+
+    async def _pinned_questions(self, session_id: uuid.UUID) -> dict[uuid.UUID, object]:
+        questions, _ = await self._session_questions(session_id)
         return {q.id: q for q in questions}
 
     async def _build_summary(self, session: ReviewSession) -> dict:
         selected = await self._sq.list_selected_services(session.id)
+        questions, niche_scoped = await self._session_questions(session.id)
+        # A niche-scoped (combined) question isn't "owned" by any one of
+        # the selected services, so it carries no service attribution —
+        # the Collector UI already renders that group label conditionally
+        # and simply omits it when service_slug is null.
         version_to_service: dict[uuid.UUID, uuid.UUID] = {
             s.question_set_version_id: s.service_id
             for s in selected
-            if s.question_set_version_id is not None
+            if s.question_set_version_id is not None and s.question_set_version_id not in niche_scoped
         }
         service_rows = {}
         for s in selected:
@@ -338,8 +439,6 @@ class QuestionnaireService:
             if svc is not None:
                 service_rows[s.service_id] = svc
 
-        version_ids = [s.question_set_version_id for s in selected if s.question_set_version_id]
-        questions = await self._catalog.list_questions_for_versions(version_ids)
         answers = {a.question_id: a for a in await self._sq.list_answers(session.id)}
 
         q_out = []

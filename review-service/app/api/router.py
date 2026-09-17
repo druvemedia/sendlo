@@ -19,11 +19,17 @@ from app.api.v1.console.businesses import router as console_businesses_router
 from app.api.v1.console.campaigns import router as console_campaigns_router
 from app.api.v1.console.catalog import router as console_catalog_router
 from app.api.v1.console.locations import router as console_locations_router
+from app.api.v1.console.niche_questionnaire_drafts import (
+    router as console_niche_questionnaire_drafts_router,
+)
 from app.api.v1.console.questionnaire_drafts import router as console_questionnaire_drafts_router
 from app.api.v1.console.review_inbox import router as console_review_inbox_router
 from app.api.v1.internal.ai_providers import router as internal_ai_providers_router
 from app.api.v1.internal.business_context import router as internal_business_context_router
 from app.api.v1.internal.catalog import router as internal_catalog_router
+from app.api.v1.internal.niche_questionnaire_drafts import (
+    router as internal_niche_questionnaire_drafts_router,
+)
 from app.api.v1.internal.questionnaire_drafts import router as internal_questionnaire_drafts_router
 from app.api.v1.public.collector import router as public_collector_router
 from app.api.v1.public.completion import router as public_completion_router
@@ -41,6 +47,9 @@ api_router.include_router(console_catalog_router, tags=["review-catalog"])
 api_router.include_router(console_business_context_router, tags=["review-business-context"])
 api_router.include_router(console_business_services_router, tags=["review-business-services"])
 api_router.include_router(console_questionnaire_drafts_router, tags=["review-questionnaire-drafts"])
+api_router.include_router(
+    console_niche_questionnaire_drafts_router, tags=["review-niche-questionnaire-drafts"]
+)
 api_router.include_router(console_analytics_router, tags=["review-analytics"])
 api_router.include_router(console_review_inbox_router, tags=["review-inbox"])
 
@@ -55,4 +64,5 @@ api_router.include_router(public_review_handoff_router, tags=["review-public-han
 api_router.include_router(internal_business_context_router, tags=["internal-admin"])
 api_router.include_router(internal_catalog_router, tags=["internal-admin"])
 api_router.include_router(internal_questionnaire_drafts_router, tags=["internal-admin"])
+api_router.include_router(internal_niche_questionnaire_drafts_router, tags=["internal-admin"])
 api_router.include_router(internal_ai_providers_router, tags=["internal-admin"])

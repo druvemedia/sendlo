@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sendlo-ai"
+version = "0.1.0"
+description = "Provider-neutral AI infrastructure shared by Sendlo backend microservices (adapters, fallback router, error taxonomy). No domain logic, no persistence, no DB."
+requires-python = ">=3.13"
+dependencies = [
+    # Structured logging (get_logger) and utcnow() — pure, dependency-light
+    # helpers with no DB/Redis/RabbitMQ connection at import time. Resolved
+    # from the already-installed editable `shared-lib` in this monorepo.
+    "sendlo-shared",
+    # AI-1: official provider SDKs, pinned to the same majors/minors
+    # verified in review-service's CI (openai 3.8.x, google-genai 2.22.x).
+    "openai>=3.8,<4",
+    "google-genai>=2.22,<3",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8.3.3",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["sendlo_ai*"]

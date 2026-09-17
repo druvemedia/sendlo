@@ -1,9 +1,16 @@
 """Schemas for the admin-service-proxied catalog bulk-upsert
-(`PUT /api/v1/internal/review/catalog`)."""
+(`PUT /api/v1/internal/review/catalog`) and RC-8's admin-facing catalog
+read endpoints (`GET /api/v1/internal/review/catalog/niches[/{niche_id}]`)
+— closing the gap where that screen had no way to see or edit an existing
+niche's current services / combined-questionnaire state."""
+
+import uuid
+from datetime import datetime
 
 from pydantic import BaseModel, Field
 
 from app.models.enums import QuestionKind
+from app.schemas.questionnaire_draft import DraftQuestion
 
 
 class CatalogNicheIn(BaseModel):
@@ -54,3 +61,50 @@ class CatalogUpsertRequest(BaseModel):
 
     niche: CatalogNicheIn
     services: list[CatalogServiceIn] = Field(min_length=1, max_length=100)
+
+
+# ----------------------------------------------------------------------
+# RC-8: admin-facing catalog read (GET) responses
+# ----------------------------------------------------------------------
+class NicheAdminSummary(BaseModel):
+    id: uuid.UUID
+    slug: str
+    name: str
+    is_active: bool
+    service_count: int
+    has_combined_questionnaire: bool
+
+
+class NicheAdminListResponse(BaseModel):
+    niches: list[NicheAdminSummary]
+
+
+class NicheAdminServiceItem(BaseModel):
+    id: uuid.UUID
+    slug: str
+    name: str
+    description: str | None
+    position: int
+    is_active: bool
+
+
+class NicheAdminCombinedQuestionnaire(BaseModel):
+    question_set_id: uuid.UUID
+    version_id: uuid.UUID
+    version: int
+    status: str
+    published_at: datetime | None
+    questions: list[DraftQuestion]
+
+
+class NicheAdminDetailResponse(BaseModel):
+    id: uuid.UUID
+    slug: str
+    name: str
+    is_active: bool
+    services: list[NicheAdminServiceItem]
+    # None when this niche has no PUBLISHED combined questionnaire yet —
+    # either nothing was ever generated, or a draft exists but hasn't been
+    # published (same "live means PUBLISHED, never DRAFT" rule as the
+    # existing per-service GAP-4 published-preview endpoint).
+    combined_questionnaire: NicheAdminCombinedQuestionnaire | None

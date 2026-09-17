@@ -17,7 +17,7 @@ classifications.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -26,7 +26,13 @@ from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
 
 
 class QuestionnaireGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
-    """One questionnaire draft generation attempt (append-only)."""
+    """One questionnaire draft generation attempt (append-only).
+
+    RC-8 adds `niche_id` alongside `service_id`, exactly one of which is
+    set per row (`ck_review_qga_exactly_one_scope`) — the same scope split
+    `QuestionSet` itself uses for the legacy per-service vs. RC-8 combined
+    (niche-level) questionnaire generation paths.
+    """
 
     __tablename__ = "questionnaire_generation_attempts"
 
@@ -36,8 +42,14 @@ class QuestionnaireGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         ForeignKey("businesses.id", ondelete="CASCADE"),
         nullable=True,
     )
-    service_id: Mapped[uuid.UUID] = mapped_column(
-        PG_UUID(as_uuid=True), ForeignKey("services.id", ondelete="CASCADE"), nullable=False
+    # Legacy per-service scope. Nullable since RC-8: a niche-scoped
+    # (combined questionnaire) attempt leaves this NULL instead.
+    service_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("services.id", ondelete="CASCADE"), nullable=True
+    )
+    # RC-8 combined-questionnaire scope.
+    niche_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("niches.id", ondelete="CASCADE"), nullable=True
     )
     # Set only on SUCCESS — the DRAFT version this attempt produced.
     question_set_version_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -72,7 +84,13 @@ class QuestionnaireGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
 
     __table_args__ = (
+        CheckConstraint(
+            "(service_id IS NOT NULL AND niche_id IS NULL) OR "
+            "(service_id IS NULL AND niche_id IS NOT NULL)",
+            name="ck_review_qga_exactly_one_scope",
+        ),
         Index("ix_review_qga_service_id", "service_id"),
+        Index("ix_review_qga_niche_id", "niche_id"),
         Index("ix_review_qga_business_id", "business_id"),
         Index("ix_review_qga_status_created", "status", "created_at"),
     )

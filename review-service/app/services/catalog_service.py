@@ -72,6 +72,59 @@ class CatalogService:
             out.append({"niche": niche, "services": services})
         return out
 
+    # ------------------------------------------------------------------
+    # RC-8: admin-facing catalog discovery (read-only)
+    # ------------------------------------------------------------------
+    # `PUT /internal/review/catalog` had no matching GET — the admin form
+    # always started blank, with no way to see or edit an existing niche's
+    # current services/combined-questionnaire state. These two reuse the
+    # exact same repository calls `list_catalog_for_console` already makes
+    # for the owner-facing route, plus the niche-level combined-set lookup
+    # RC-8 added — no new persistence, no parallel catalog system.
+    async def list_niches_for_admin(self, *, include_inactive: bool = True) -> list[dict]:
+        niches = (
+            await self._catalog.list_all_niches()
+            if include_inactive
+            else await self._catalog.list_active_niches()
+        )
+        out = []
+        for niche in niches:
+            services = await self._catalog.list_services_for_niche(
+                niche.id, active_only=not include_inactive
+            )
+            combined = await self._catalog.get_niche_global_question_set(niche.id)
+            combined_version = (
+                await self._catalog.get_published_version(combined.id) if combined else None
+            )
+            out.append(
+                {
+                    "niche": niche,
+                    "service_count": len(services),
+                    "has_combined_questionnaire": combined_version is not None,
+                }
+            )
+        return out
+
+    async def get_niche_detail(self, niche_id: uuid.UUID, *, include_inactive: bool = True) -> dict | None:
+        niche = await self._catalog.get_niche_by_id(niche_id)
+        if niche is None:
+            return None
+        services = await self._catalog.list_services_for_niche(niche.id, active_only=not include_inactive)
+        combined_qs = await self._catalog.get_niche_global_question_set(niche.id)
+        combined_version = await self._catalog.get_published_version(combined_qs.id) if combined_qs else None
+        combined_questions = (
+            await self._catalog.list_questions_for_versions([combined_version.id])
+            if combined_version
+            else []
+        )
+        return {
+            "niche": niche,
+            "services": services,
+            "combined_question_set_id": combined_qs.id if combined_qs else None,
+            "combined_version": combined_version,
+            "combined_questions": combined_questions,
+        }
+
     async def upsert_catalog(self, *, niche: dict, services: list[dict]) -> dict:
         niche_slug = _require_slug(niche.get("slug"), "niche.slug")
         niche_row = await self._catalog.get_niche_by_slug(niche_slug)

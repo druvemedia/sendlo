@@ -86,6 +86,34 @@ jobs:
         working-directory: shared-lib
         run: pytest
 
+  ai-lib-tests:
+    name: ai-lib tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: ai-lib/pyproject.toml
+
+      # ai-lib (AI-COMMON-1) is provider-neutral AI infrastructure with no
+      # DB/Redis/RabbitMQ dependency of its own — every adapter/router test
+      # uses a fake SDK client or a bare SDK exception instance, never a
+      # real network call. No infra containers are started for this job,
+      # mirroring the "no unnecessary infra" principle already applied to
+      # shared-lib-tests above (which starts only what its own tests touch).
+      - name: Install shared-lib (ai-lib's own dependency) and ai-lib
+        run: |
+          pip install -e shared-lib
+          pip install -e "ai-lib[test]"
+
+      - name: Run ai-lib tests
+        working-directory: ai-lib
+        run: pytest
+
   service-tests:
     name: ${{ matrix.service }} tests
     runs-on: ubuntu-latest

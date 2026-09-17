@@ -98,12 +98,59 @@ class CatalogRepository:
         return await self._session.get(QuestionSet, question_set_id)
 
     async def create_question_set(
-        self, *, service_id: uuid.UUID, name: str, business_id: uuid.UUID | None = None
+        self,
+        *,
+        service_id: uuid.UUID | None = None,
+        niche_id: uuid.UUID | None = None,
+        name: str,
+        business_id: uuid.UUID | None = None,
     ) -> QuestionSet:
-        qs = QuestionSet(service_id=service_id, name=name, business_id=business_id)
+        """Exactly one of `service_id` (legacy, per-service) / `niche_id`
+        (RC-8, combined) must be given — enforced at the DB level by
+        `ck_review_qs_exactly_one_scope`."""
+        qs = QuestionSet(
+            service_id=service_id, niche_id=niche_id, name=name, business_id=business_id
+        )
         self._session.add(qs)
         await self._session.flush()
         return qs
+
+    # ---- RC-8: niche-scoped (combined) question sets ----
+    async def get_niche_global_question_set(self, niche_id: uuid.UUID) -> QuestionSet | None:
+        return await self._session.scalar(
+            select(QuestionSet).where(
+                QuestionSet.niche_id == niche_id, QuestionSet.business_id.is_(None)
+            )
+        )
+
+    async def get_niche_business_question_set(
+        self, *, niche_id: uuid.UUID, business_id: uuid.UUID
+    ) -> QuestionSet | None:
+        return await self._session.scalar(
+            select(QuestionSet).where(
+                QuestionSet.niche_id == niche_id, QuestionSet.business_id == business_id
+            )
+        )
+
+    async def get_published_version_for_niche(
+        self, niche_id: uuid.UUID, *, business_id: uuid.UUID | None = None
+    ) -> QuestionSetVersion | None:
+        """Resolve the live COMBINED questionnaire version for a niche: a
+        business's own override first (when `business_id` is given), then
+        the niche's global template. Mirrors
+        `get_published_version_for_service` one level up."""
+        if business_id is not None:
+            biz_qs = await self.get_niche_business_question_set(
+                niche_id=niche_id, business_id=business_id
+            )
+            if biz_qs is not None:
+                biz_pub = await self.get_published_version(biz_qs.id)
+                if biz_pub is not None:
+                    return biz_pub
+        global_qs = await self.get_niche_global_question_set(niche_id)
+        if global_qs is None:
+            return None
+        return await self.get_published_version(global_qs.id)
 
     async def get_published_version(self, question_set_id: uuid.UUID) -> QuestionSetVersion | None:
         return await self._session.scalar(
