@@ -34,3 +34,23 @@ class AIProviderConfigItem(BaseModel):
 
 class AIProviderConfigListResponse(BaseModel):
     providers: list[AIProviderConfigItem]
+
+
+class EffectiveAIProviderEntry(BaseModel):
+    """AI-COMMON-5: the internal peer-service read contract. Deliberately
+    narrower than `AIProviderConfigItem` — no `id` (GMB has no use for the
+    row's internal primary key to construct a `ProviderConfigEntry`), and
+    every entry here is already `enabled=True` (this endpoint returns the
+    EFFECTIVE chain, not the raw table) — `enabled` is still included,
+    always `true`, so the shape maps 1:1 onto `sendlo_ai.ProviderConfigEntry`
+    without the caller having to assume it. Never an API key — see this
+    module's own docstring."""
+
+    provider: str
+    model: str
+    enabled: bool
+    priority: int
+
+
+class EffectiveAIProviderChainResponse(BaseModel):
+    providers: list[EffectiveAIProviderEntry]

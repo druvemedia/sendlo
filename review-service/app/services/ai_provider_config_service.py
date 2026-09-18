@@ -30,6 +30,17 @@ class AIProviderConfigService:
     async def list(self) -> list[AIProviderConfig]:
         return await self._repo.list_all()
 
+    async def list_effective(self) -> list[AIProviderConfig]:
+        """AI-COMMON-5: the EFFECTIVE global chain — enabled rows only,
+        priority-ascending — for the internal peer-service read (GMB and
+        any future consumer). Distinct from `list()` (the admin view,
+        which includes disabled rows so an operator can see and re-enable
+        them). Delegates to the same `list_enabled()` the real-provider
+        `ProviderRouter` itself is built from, so this is genuinely "what
+        a caller's request would resolve to," not a second notion of
+        effective configuration."""
+        return await self._repo.list_enabled()
+
     async def replace(self, entries: list[dict]) -> list[AIProviderConfig]:
         cleaned = self._validate(entries)
         return await self._repo.replace_all(cleaned)

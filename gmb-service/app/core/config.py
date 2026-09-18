@@ -181,21 +181,21 @@ class Settings(BaseServiceSettings):
         default="gmb_review_discovered_events", alias="GMB_REVIEW_DISCOVERED_QUEUE"
     )
 
-    # --- AI-COMMON-3: review-reply generation ---
+    # --- AI-COMMON-3/5: review-reply generation ---
     # Provider-neutral execution (adapters, fallback router, error
     # taxonomy) lives in `sendlo_ai` (see
-    # docs/AI_COMMON_ARCHITECTURE_AUDIT.md). `template` (default) is the
+    # docs/AI_COMMON_ARCHITECTURE_AUDIT.md). `template` is the
     # deterministic non-AI stub used for dev/CI/offline — no SDK, no
     # network call, exactly review-service's own RC-1 bootstrap pattern.
-    # `none` disables generation cleanly. A real value (openai/gemini/xai)
-    # additionally needs its matching GMB_*_API_KEY below.
-    #
-    # AI-COMMON-5 owns cross-service provider-configuration reading; this
-    # is a deliberately temporary, env-only, single-provider seam (no DB
-    # table, no admin API, no second source of truth) — see
-    # app/services/ai/provider_config.py's module docstring.
+    # `none` disables generation cleanly. Any OTHER value (the production
+    # default) means "remote" — resolve the provider/model/priority chain
+    # from Review Service's authoritative configuration (AI-COMMON-5's
+    # `app/services/ai/remote_provider_config.py`) instead of a local
+    # single-provider name. There is no local `gmb_reply_ai_model` setting
+    # any more — the model now comes from Review Service's chain, per
+    # provider; only the API KEY stays local (see below) — Review Service
+    # never sees or returns a credential.
     gmb_reply_ai_provider: str = Field(default="template", alias="GMB_REPLY_AI_PROVIDER")
-    gmb_reply_ai_model: str = Field(default="", alias="GMB_REPLY_AI_MODEL")
     gmb_openai_api_key: str = Field(default="", alias="GMB_OPENAI_API_KEY")
     gmb_gemini_api_key: str = Field(default="", alias="GMB_GEMINI_API_KEY")
     gmb_xai_api_key: str = Field(default="", alias="GMB_XAI_API_KEY")
@@ -226,15 +226,13 @@ class Settings(BaseServiceSettings):
         default=5, alias="GMB_REPLY_AI_MAX_ATTEMPTS_PER_REVIEW"
     )
 
-    # --- AI-COMMON-4: Google Business Profile post generation ---
-    # Same seam shape as AI-COMMON-3's review-reply settings above (own
-    # provider/model selection, same shared GMB_*_API_KEY credentials) —
-    # see app/services/ai/post_provider_config.py's module docstring for
-    # why this is a separate provider/model setting rather than reusing
-    # gmb_reply_ai_provider (mirrors review-service's own two independent
-    # settings for review vs. questionnaire generation).
+    # --- AI-COMMON-4/5: Google Business Profile post generation ---
+    # Same seam shape as AI-COMMON-3/5's review-reply settings above (own
+    # `template`/`none`/"remote" provider selection, same shared
+    # GMB_*_API_KEY credentials, same remote-chain resolution) — mirrors
+    # review-service's own two independent settings for review vs.
+    # questionnaire generation, both backed by the SAME DB-owned chain.
     gmb_post_ai_provider: str = Field(default="template", alias="GMB_POST_AI_PROVIDER")
-    gmb_post_ai_model: str = Field(default="", alias="GMB_POST_AI_MODEL")
     gmb_post_ai_provider_timeout_seconds: float = Field(
         default=15.0, alias="GMB_POST_AI_PROVIDER_TIMEOUT_SECONDS"
     )
@@ -246,6 +244,42 @@ class Settings(BaseServiceSettings):
     # body length limit (unverified this session; see
     # gmb_post_generation_service.py's module docstring).
     gmb_post_ai_output_max_chars: int = Field(default=1500, alias="GMB_POST_AI_OUTPUT_MAX_CHARS")
+
+    # --- AI-COMMON-5: cross-service provider-configuration read ---
+    # Review Service remains the ONE persistent provider-config source of
+    # truth (`review.ai_provider_configs`, admin-managed). GMB reads the
+    # EFFECTIVE chain via its own internal peer-service credential (the
+    # same shared `admin_service_credential` from `BaseServiceSettings` —
+    # no second secret introduced) and resolves the actual provider API
+    # key locally (`gmb_*_api_key` above) — see
+    # app/services/ai/remote_provider_config.py's module docstring.
+    review_service_url: str = Field(
+        default="http://review-service:8000", alias="REVIEW_SERVICE_URL"
+    )
+    review_service_call_timeout_seconds: float = Field(
+        default=10.0, alias="REVIEW_SERVICE_CALL_TIMEOUT_SECONDS"
+    )
+    # Conservative TTL: admin-driven config changes are rare, so a cached
+    # copy being up to this many seconds stale after a change is an
+    # accepted, explicit trade-off (see remote_provider_config.py) —
+    # short enough that a real config change is live for callers within
+    # about a minute, long enough that a normal request volume never
+    # triggers more than one Review Service round trip per minute.
+    review_service_config_cache_ttl_seconds: float = Field(
+        default=60.0, alias="REVIEW_SERVICE_CONFIG_CACHE_TTL_SECONDS"
+    )
+    # AI-COMMON-5 FIX-A: bounds how long a cached chain may be served
+    # AFTER it goes stale (age > TTL above) while Review Service refresh
+    # attempts keep failing. Below this bound, a prolonged Review Service
+    # outage degrades gracefully (last-known-good chain still serves);
+    # beyond it, GMB stops trusting a configuration old enough that it may
+    # no longer reflect Review Service's intent, and generation reports
+    # itself unavailable rather than running on indefinitely-stale
+    # provider/model/enabled data — see
+    # app/services/ai/remote_provider_config.py's module docstring.
+    review_service_config_max_stale_seconds: float = Field(
+        default=300.0, alias="REVIEW_SERVICE_CONFIG_MAX_STALE_SECONDS"
+    )
 
 
 @lru_cache

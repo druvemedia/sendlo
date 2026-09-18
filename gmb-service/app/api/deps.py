@@ -74,7 +74,12 @@ def get_review_query_service(db: AsyncSession = Depends(get_db)) -> ReviewQueryS
     )
 
 
-def get_reply_generation_service(db: AsyncSession = Depends(get_db)) -> GmbReplyGenerationService:
+async def get_reply_generation_service(
+    db: AsyncSession = Depends(get_db),
+) -> GmbReplyGenerationService:
+    # AI-COMMON-5: get_reply_generator is now async — it may read Review
+    # Service's provider chain (via the shared TTL cache) to build the
+    # real-provider router. See app/services/ai/provider_config.py.
     return GmbReplyGenerationService(
         db=db,
         settings=settings,
@@ -84,18 +89,20 @@ def get_reply_generation_service(db: AsyncSession = Depends(get_db)) -> GmbReply
         context_repo=BusinessContextRepository(db),
         automation_repo=AutomationSettingsRepository(db),
         attempt_repo=GmbReplyGenerationAttemptRepository(db),
-        generator=get_reply_generator(settings),
+        generator=await get_reply_generator(settings),
     )
 
 
-def get_post_generation_service(db: AsyncSession = Depends(get_db)) -> GmbPostGenerationService:
+async def get_post_generation_service(
+    db: AsyncSession = Depends(get_db),
+) -> GmbPostGenerationService:
     return GmbPostGenerationService(
         db=db,
         settings=settings,
         location_repo=GmbLocationRepository(db),
         context_repo=BusinessContextRepository(db),
         attempt_repo=GmbPostGenerationAttemptRepository(db),
-        generator=get_post_generator(settings),
+        generator=await get_post_generator(settings),
     )
 
 

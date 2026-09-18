@@ -12,10 +12,11 @@ environment secrets and are never accepted here.
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_admin_service_caller, get_ai_provider_config_service
+from app.api.deps import get_admin_service_caller, get_ai_provider_config_service, get_service_caller
 from app.schemas.ai_provider import (
     AIProviderConfigListResponse,
     AIProviderConfigReplaceRequest,
+    EffectiveAIProviderChainResponse,
 )
 from app.services.ai_provider_config_service import AIProviderConfigService
 from sendlo_shared.responses import success_response
@@ -60,3 +61,29 @@ async def replace_ai_providers(
     return success_response(
         data=_serialize(rows), message="AI provider configuration updated"
     )
+
+
+def _serialize_effective(rows) -> dict:
+    return EffectiveAIProviderChainResponse(
+        providers=[
+            {"provider": r.provider, "model": r.model, "enabled": r.enabled, "priority": r.priority}
+            for r in rows
+        ]
+    ).model_dump(mode="json")
+
+
+@router.get(f"{_BASE}/effective")
+async def get_effective_ai_providers(
+    _caller: None = Depends(get_service_caller),
+    service: AIProviderConfigService = Depends(get_ai_provider_config_service),
+) -> dict:
+    """AI-COMMON-5: the read-only peer-service contract — GMB (and any
+    future consumer) resolves its `sendlo_ai.ProviderConfigEntry` chain
+    from this. Enabled rows only, priority-ascending (the EFFECTIVE
+    chain, not the raw table — see `AIProviderConfigService.list_effective`).
+    Gated by `get_service_caller` (plain internal-credential check, no
+    acting-admin concept — this isn't an admin action), NOT
+    `get_admin_service_caller` used by the two routes above. Never
+    returns an id, an API key, or any admin-only metadata."""
+    rows = await service.list_effective()
+    return success_response(data=_serialize_effective(rows))

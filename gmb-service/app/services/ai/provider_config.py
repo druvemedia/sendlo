@@ -1,70 +1,42 @@
-"""AI-COMMON-3: GMB's own env-only provider-selection bridge.
+"""AI-COMMON-5: GMB's review-reply provider-selection bridge — now backed
+by Review Service's authoritative provider chain
+(`remote_provider_config.py`) instead of AI-COMMON-3's temporary,
+env-only, single-provider seam.
 
-IMPORTANT SEAM (see docs/AI_COMMON_ARCHITECTURE_AUDIT.md §9 and
-docs/AI_COMMON_IMPLEMENTATION_PLAN.md's AI-COMMON-3/AI-COMMON-5 sections):
-AI-COMMON-5 owns cross-service provider-configuration reading. This phase
-deliberately does NOT build a persistent, admin-API-backed provider chain
-for GMB — no `gmb_ai_provider_configs` table, no second source of truth,
-no cross-service config read yet. GMB starts exactly where review-service
-itself started before AI-1: a single provider named by one env var
-(`GMB_REPLY_AI_PROVIDER`), resolved here into a `sendlo_ai.ProviderConfigEntry`
-and handed to the exact same common `sendlo_ai.build_router` /
-`has_usable_provider` functions review-service's own
-`app/services/ai/provider_factory.py` delegates to post-AI-COMMON-2.
-
-This module IS the temporary seam AI-COMMON-5 is expected to widen (e.g.
-into a cached read of review-service's existing admin-managed chain) —
-nothing above this module (the generator, prompts, validation,
-persistence) needs to change when that happens; only this file's internals
-would.
+`has_usable_provider`/`build_router` are now ASYNC (they may need one
+network round trip, absorbed by the shared TTL cache) — this is the one
+behavior-visible consequence of the seam replacement, and both call sites
+(`factory.get_reply_generator`, `app/main.py`'s health check) were
+updated accordingly. See `remote_provider_config.py`'s module docstring
+for the full architecture (config-vs-credential separation, cache policy,
+failure semantics) — this module is a thin, review-reply-specific
+wrapper around it, mirroring how `provider_factory.py`/`post_factory.py`
+call the exact same `sendlo_ai.build_router`/`has_usable_provider`
+functions in review-service.
 """
 
 from __future__ import annotations
 
 from app.core.config import Settings
-from sendlo_ai import ProviderConfigEntry, ProviderRouter
+from app.services.ai.remote_provider_config import shared_provider_config_cache
+from sendlo_ai import ProviderRouter
 from sendlo_ai import build_router as _build_router
 from sendlo_ai import has_usable_provider as _has_usable_provider
 
-_KNOWN_PROVIDERS = ("OPENAI", "GEMINI", "XAI")
+
+async def has_usable_provider(settings: Settings) -> bool:
+    """True iff Review Service's effective chain (as currently cached or
+    freshly fetched) has at least one enabled provider with a matching
+    local `GMB_*_API_KEY`. May perform one network call on a cold/expired
+    cache — see `remote_provider_config.RemoteProviderConfigCache`."""
+    entries = await shared_provider_config_cache.get_entries(settings)
+    return _has_usable_provider(entries)
 
 
-def api_key_for(settings: Settings, provider: str) -> str:
-    return {
-        "OPENAI": settings.gmb_openai_api_key,
-        "GEMINI": settings.gmb_gemini_api_key,
-        "XAI": settings.gmb_xai_api_key,
-    }.get(provider, "")
-
-
-def _entry(settings: Settings) -> ProviderConfigEntry | None:
-    """The single named provider, if any — GMB has no DB-backed priority
-    chain yet (see module docstring)."""
-    provider = settings.gmb_reply_ai_provider.strip().upper()
-    if provider not in _KNOWN_PROVIDERS:
-        return None
-    return ProviderConfigEntry(
-        provider=provider,
-        model=settings.gmb_reply_ai_model,
-        enabled=True,
-        priority=0,
-        api_key=api_key_for(settings, provider).strip(),
-    )
-
-
-def has_usable_provider(settings: Settings) -> bool:
-    """True iff `GMB_REPLY_AI_PROVIDER` names a real provider AND its
-    matching `GMB_*_API_KEY` is set. Pure — zero network calls. Used by
-    `/health` and generator selection."""
-    entry = _entry(settings)
-    return entry is not None and _has_usable_provider([entry])
-
-
-def build_router(
+async def build_router(
     settings: Settings, *, per_provider_seconds: float, chain_seconds: float
 ) -> ProviderRouter:
-    entry = _entry(settings)
-    entries = [entry] if entry is not None else []
+    entries = await shared_provider_config_cache.get_entries(settings)
     return _build_router(
         entries, per_provider_seconds=per_provider_seconds, chain_seconds=chain_seconds
     )

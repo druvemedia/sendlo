@@ -23,8 +23,7 @@ from app.core.google_client import google_client
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.db.session import database
-from app.services.ai.post_provider_config import has_usable_provider as post_has_usable_provider
-from app.services.ai.provider_config import has_usable_provider
+from app.services.ai.remote_provider_config import shared_provider_config_cache
 from sendlo_shared.app_factory import create_app
 from sendlo_shared.logging import configure_logging, get_logger
 
@@ -35,6 +34,17 @@ logger = get_logger("gmb-service.health")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # AI-COMMON-5: best-effort warm-up so `peek_usable` (used by the
+    # zero-network-call health check above) has something to report on
+    # the very first request rather than always reading "cold" until the
+    # first AI generation request happens to warm it. Startup must never
+    # block on or fail because of Review Service being unreachable.
+    try:
+        await shared_provider_config_cache.get_raw_chain()
+    except Exception as exc:  # noqa: BLE001 - startup must never fail on this
+        logger.warning(
+            "provider_config_cache_warmup_failed", extra={"error_type": type(exc).__name__}
+        )
     yield
     await redis_client.close()
     await google_client.close()
@@ -42,29 +52,37 @@ async def lifespan(app: FastAPI):
 
 
 async def _ai_generation_ready() -> bool:
-    """AI-COMMON-3: CONFIGURATION READINESS ONLY — is there a usable
+    """AI-COMMON-3/5: CONFIGURATION READINESS ONLY — is there a usable
     reply-generation path? True when running the built-in `template`
-    generator, or when `GMB_REPLY_AI_PROVIDER` names a real provider with
-    its matching `GMB_*_API_KEY` present. ZERO network calls — never a
-    paid provider request. Mirrors review-service's own
-    `_ai_generation_ready` exactly."""
+    generator, or when Review Service's cached effective chain has at
+    least one enabled provider with a matching local `GMB_*_API_KEY`.
+    ZERO network calls — health checks must never depend on Review
+    Service being reachable at request time, and never trigger a paid
+    provider request. `peek_usable` only inspects whatever is already in
+    the shared cache; on a cold cache (nothing fetched yet) it reports
+    `False` until the first successful lazy/background fetch, and (FIX-A)
+    also reports `False` once the cached chain has exceeded
+    `REVIEW_SERVICE_CONFIG_MAX_STALE_SECONDS` — the same bound
+    `get_raw_chain` itself enforces before refusing to serve a too-stale
+    chain. Mirrors review-service's own `_ai_generation_ready` in spirit,
+    not mechanism."""
     try:
-        if settings.gmb_reply_ai_provider == "template":
-            return True
-        return has_usable_provider(settings)
+        if settings.gmb_reply_ai_provider in ("template", "none"):
+            return settings.gmb_reply_ai_provider == "template"
+        return shared_provider_config_cache.peek_usable(settings)
     except Exception as exc:  # noqa: BLE001 - a health check must never raise
         logger.warning("ai_health_check_failed", extra={"error_type": type(exc).__name__})
         return False
 
 
 async def _post_ai_generation_ready() -> bool:
-    """AI-COMMON-4: same configuration-readiness-only contract as
+    """AI-COMMON-4/5: same configuration-readiness-only contract as
     `_ai_generation_ready`, for post generation's own independent
     provider/model seam (`GMB_POST_AI_PROVIDER`)."""
     try:
-        if settings.gmb_post_ai_provider == "template":
-            return True
-        return post_has_usable_provider(settings)
+        if settings.gmb_post_ai_provider in ("template", "none"):
+            return settings.gmb_post_ai_provider == "template"
+        return shared_provider_config_cache.peek_usable(settings)
     except Exception as exc:  # noqa: BLE001 - a health check must never raise
         logger.warning("post_ai_health_check_failed", extra={"error_type": type(exc).__name__})
         return False

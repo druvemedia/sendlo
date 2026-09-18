@@ -45,7 +45,11 @@ from app.services.review_generation_service import ReviewGenerationService
 from app.services.review_handoff_service import HandoffService
 from app.services.review_inbox_service import ReviewInboxService
 from sendlo_shared.redis import build_rate_limit_dependency
-from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
+from sendlo_shared.security import (
+    build_admin_service_auth_dependency,
+    build_current_user_id_dependency,
+    build_service_auth_dependency,
+)
 
 settings = get_settings()
 
@@ -66,6 +70,15 @@ async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) 
 
 
 get_admin_service_caller = build_admin_service_auth_dependency(
+    expected_credential=settings.admin_service_credential
+)
+
+# AI-COMMON-5: plain internal peer-service read (no acting-admin concept) —
+# reuses the SAME shared ADMIN_SERVICE_CREDENTIAL as the platform's one
+# "internal caller, not the public internet" credential, per
+# `build_service_auth_dependency`'s own docstring and auth-service's
+# `get_service_caller` precedent (`GET /internal/users/{id}/contact-info`).
+get_service_caller = build_service_auth_dependency(
     expected_credential=settings.admin_service_credential
 )
 

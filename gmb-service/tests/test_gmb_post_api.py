@@ -46,7 +46,12 @@ class _FixedTextGenerator:
 
 @pytest.fixture(autouse=True)
 def _post_api_env(monkeypatch):
-    monkeypatch.setattr(deps, "get_post_generator", lambda settings: _FixedTextGenerator())  # noqa: ARG005
+    # AI-COMMON-5: get_post_generator is now async (it may read Review
+    # Service's remote provider chain) — the fake must be awaitable too.
+    async def _fake_get_post_generator(settings):  # noqa: ARG001
+        return _FixedTextGenerator()
+
+    monkeypatch.setattr(deps, "get_post_generator", _fake_get_post_generator)
     monkeypatch.setattr(deps, "redis_client", RedisClient(get_settings().redis_url))
     app.dependency_overrides[post_generate_rate_limit] = lambda: None
     yield
