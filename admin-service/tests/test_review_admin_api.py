@@ -468,7 +468,8 @@ async def test_niche_questionnaire_draft_lifecycle_generate_publish(client):
     assert draft["status"] == "DRAFT"
     assert draft["generated_by"] == "AI"
     assert draft["business_id"] is None  # the niche's global template
-    assert draft["question_count"] == 1  # RC-8: combined questionnaire is ONE question
+    assert draft["question_count"] == 4  # RC-9: combined questionnaire is exactly 4 questions
+    assert draft["questions"][-1]["prompt"] == "Anything you'd like to add?"
     version_id = draft["id"]
 
     list_response = client.get(
@@ -482,7 +483,7 @@ async def test_niche_questionnaire_draft_lifecycle_generate_publish(client):
         headers=auth_header(token),
     )
     assert get_response.status_code == 200
-    assert get_response.json()["data"]["question_count"] == 1
+    assert get_response.json()["data"]["question_count"] == 4
 
     publish_response = client.post(
         f"/api/v1/admin/review/catalog/niches/{niche_id}/questionnaire-drafts/{version_id}/publish",

@@ -14,19 +14,28 @@ The PRIVATE branch (rating 1-3) is untouched.
 RC-8 (locked product decision): selecting N services must not multiply the
 questionnaire into N services' worth of questions. `select_services` now
 resolves ONE combined `QuestionSetVersion` per session — scoped to the
-business's niche, business-override-then-global, same resolution pattern
-as the legacy per-service lookup one level down — and pins that same
-version onto every `SessionSelectedService` row. All N selections are
-still stored and still reach `ReviewGenerationInput.services`; only the
-number of *questions asked* stops scaling with N.
+business's niche — and pins that same version onto every
+`SessionSelectedService` row. All N selections are still stored and still
+reach `ReviewGenerationInput.services`; only the number of *questions
+asked* stops scaling with N.
 
-Fallback: a niche with no combined `QuestionSet` configured yet (every
-niche today, until Super Admin authors one) falls back to the original
-RC-2 behaviour untouched — one `QuestionSetVersion` resolved per selected
-service, unioned. This is not "inventing" anything: it is the existing,
-already-published catalog data, so existing businesses/sessions keep
-working exactly as they do today until a combined set is deliberately
-configured for their niche.
+RC-9: a niche's combined questionnaire is admin-authored only — there is
+no per-business override competing with it (see
+`QuestionnaireDraftService`'s module docstring for why that was removed).
+Resolution is therefore a single step: `business.niche_id` → that niche's
+one PUBLISHED combined version. RC-9 also moved the "exactly 4 questions"
+enforcement to publish-time (`QuestionnaireDraftService._generate`/
+`_publish`) — the published artifact is guaranteed correct by
+construction, so this module no longer truncates at read-time (RC-8 did,
+capping at 1 question); `_session_questions` just serves whatever is
+pinned.
+
+Fallback: a niche with no combined `QuestionSet` configured yet falls back
+to the original RC-2 behaviour untouched — one `QuestionSetVersion`
+resolved per selected service, unioned. This is not "inventing" anything:
+it is the existing, already-published catalog data, so existing
+businesses/sessions keep working exactly as they do today until a
+combined set is deliberately configured for their niche.
 """
 
 import uuid
@@ -64,16 +73,6 @@ _VIEW_STATES = {
     SessionState.ANSWERING,
     SessionState.QUESTIONNAIRE_COMPLETED,
 }
-
-# RC-8 locked product decision: a combined (niche-scoped) questionnaire
-# shows at most this many questions per session — regardless of how many
-# questions its published QuestionSetVersion actually contains, and
-# regardless of how many services were selected. This is a pure count
-# policy, applied identically for every niche; the question's own wording
-# stays entirely data-driven via the existing QuestionSet/Question tables.
-# Legacy per-service sets (the fallback below) are uncapped, unchanged.
-_MAX_COMBINED_QUESTIONS = 1
-
 
 @dataclass
 class AnswerInput:
@@ -157,20 +156,18 @@ class QuestionnaireService:
             return []
         catalog = await self._catalog.list_services_for_niche(ctx.business.niche_id, active_only=True)
 
-        combined_version = await self._catalog.get_published_version_for_niche(
-            ctx.business.niche_id, business_id=ctx.business.id
-        )
+        combined_version = await self._catalog.get_published_version_for_niche(ctx.business.niche_id)
         if combined_version is not None:
-            # RC-8 combined mode: the questionnaire no longer depends on
-            # which service was picked, so every enabled/active catalog
+            # RC-8/RC-9 combined mode: the questionnaire no longer depends
+            # on which service was picked, so every enabled/active catalog
             # service is selectable.
             return [s for s in catalog if s.id in enabled_ids]
 
         # Fallback (no combined set configured for this niche yet): a
         # service is selectable only if a PUBLISHED questionnaire version
-        # resolves for it (this business's override, else the global
-        # template) — the original RC-2 behaviour. One without one is
-        # hidden from the customer entirely.
+        # resolves for it (this business's owner-console override, else
+        # the global template) — the original RC-2 behaviour. One without
+        # one is hidden from the customer entirely.
         selectable: list[Service] = []
         for s in catalog:
             if s.id not in enabled_ids:
@@ -202,15 +199,14 @@ class QuestionnaireService:
 
         enabled_ids = set(await self._offerings.list_enabled_service_ids(ctx.business.id))
 
-        # RC-8: resolve ONE combined questionnaire version for the whole
-        # session up front — business override, else the niche's global
-        # template. Every selected service pins this SAME version, so the
-        # question count no longer scales with the number of selections.
+        # RC-8/RC-9: resolve ONE combined questionnaire version for the
+        # whole session up front — the niche's one admin-published global
+        # template, no per-business override. Every selected service pins
+        # this SAME version, so the question count no longer scales with
+        # the number of selections.
         combined_version = None
         if ctx.business.niche_id is not None:
-            combined_version = await self._catalog.get_published_version_for_niche(
-                ctx.business.niche_id, business_id=ctx.business.id
-            )
+            combined_version = await self._catalog.get_published_version_for_niche(ctx.business.niche_id)
 
         resolved: list[tuple[Service, uuid.UUID]] = []
         for sid in wanted:
@@ -383,10 +379,14 @@ class QuestionnaireService:
         Shared by `_pinned_questions` (answer validation — an id not
         returned here is rejected as foreign) and `_build_summary`
         (rendering), so the two can never disagree about what the
-        customer is actually being asked. `list_questions_for_versions`
-        already orders by `(version, position, created_at)`, so capping
-        the first `_MAX_COMBINED_QUESTIONS` per niche-scoped version below
-        deterministically keeps the lowest-position question(s).
+        customer is actually being asked.
+
+        RC-9: no truncation happens here. A niche-scoped PUBLISHED version
+        is guaranteed to have exactly 4 questions by construction —
+        `QuestionnaireDraftService._generate` rejects a draft that isn't
+        exactly 4, and `_publish` re-checks before allowing it to go
+        live — so this simply serves everything pinned. Legacy per-service
+        sets were never capped and still aren't.
         """
         selected = await self._sq.list_selected_services(session_id)
         version_ids = list(
@@ -404,17 +404,6 @@ class QuestionnaireService:
                 niche_scoped.add(vid)
 
         questions = await self._catalog.list_questions_for_versions(version_ids)
-        if niche_scoped:
-            capped = []
-            count_per_version: dict[uuid.UUID, int] = {}
-            for q in questions:
-                if q.question_set_version_id in niche_scoped:
-                    seen = count_per_version.get(q.question_set_version_id, 0)
-                    if seen >= _MAX_COMBINED_QUESTIONS:
-                        continue
-                    count_per_version[q.question_set_version_id] = seen + 1
-                capped.append(q)
-            questions = capped
         return questions, niche_scoped
 
     async def _pinned_questions(self, session_id: uuid.UUID) -> dict[uuid.UUID, object]:

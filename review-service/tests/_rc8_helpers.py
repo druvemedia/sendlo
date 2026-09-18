@@ -12,6 +12,7 @@ import uuid
 
 from app.models.enums import QuestionKind, QuestionSetVersionStatus
 from app.repositories.catalog_repository import CatalogRepository
+from app.services.questionnaire_draft_service import _COMBINED_Q4_PROMPT
 from sendlo_shared.utils import utcnow
 
 
@@ -24,8 +25,12 @@ async def seed_niche_with_combined_questionnaire(
     question_prompt: str = "What did you like most?",
 ):
     """A niche with N services and ONE published, niche-scoped (global,
-    business_id=NULL) combined QuestionSet containing a single generic
-    TEXT question. Returns (niche, {slug: service}, version)."""
+    business_id=NULL) combined QuestionSet — RC-9: exactly 4 questions
+    (Q1 uses `question_prompt`, Q2/Q3 are generic fillers, Q4 is the real
+    fixed closing question — imported from the service module rather than
+    a second hardcoded literal, so this fixture can never silently drift
+    from what `QuestionnaireDraftService` actually enforces). Returns
+    (niche, {slug: service}, version)."""
     repo = CatalogRepository(db)
     niche = await repo.create_niche(slug=niche_slug, name=niche_name)
     services = {
@@ -40,14 +45,21 @@ async def seed_niche_with_combined_questionnaire(
         question_set_id=qs.id, version=1, status=QuestionSetVersionStatus.PUBLISHED
     )
     version.published_at = utcnow()
-    await repo.create_question(
-        question_set_version_id=version.id,
-        kind=QuestionKind.TEXT,
-        prompt=question_prompt,
-        position=0,
-        is_required=True,
-        max_length=None,
-    )
+    questions = [
+        (question_prompt, True),
+        ("How was your experience with our staff or team?", True),
+        ("How would you describe your overall experience?", True),
+        (_COMBINED_Q4_PROMPT, False),
+    ]
+    for position, (prompt, required) in enumerate(questions):
+        await repo.create_question(
+            question_set_version_id=version.id,
+            kind=QuestionKind.TEXT,
+            prompt=prompt,
+            position=position,
+            is_required=required,
+            max_length=None,
+        )
     return niche, services, version
 
 

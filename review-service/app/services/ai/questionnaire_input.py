@@ -33,6 +33,14 @@ class QuestionnaireGenerationInput:
     additional_instructions: str | None = None
     objective: str | None = None
     max_questions: int = 12
+    # RC-9: True for a niche's COMBINED questionnaire (one shared set of
+    # Q1-Q3 answered regardless of how many services a customer selected),
+    # False (default — every existing caller) for the legacy per-service
+    # questionnaire. Generators that care about the semantic shape of the
+    # 3 questions (main offering / staff / overall — see
+    # `TemplateQuestionnaireGenerator`) branch on this; generators that
+    # don't (a real LLM steered by `objective` instead) can ignore it.
+    combined: bool = False
 
 
 @dataclass(frozen=True)

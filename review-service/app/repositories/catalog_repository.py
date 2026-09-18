@@ -115,7 +115,11 @@ class CatalogRepository:
         await self._session.flush()
         return qs
 
-    # ---- RC-8: niche-scoped (combined) question sets ----
+    # ---- RC-8/RC-9: niche-scoped (combined) question set — admin-only,
+    # global template only. RC-8 briefly added a per-business override
+    # (`get_niche_business_question_set`); RC-9 removed that product
+    # capability (see `QuestionnaireDraftService` module docstring), so
+    # resolution here is deliberately a single step, not a fallback chain.
     async def get_niche_global_question_set(self, niche_id: uuid.UUID) -> QuestionSet | None:
         return await self._session.scalar(
             select(QuestionSet).where(
@@ -123,30 +127,9 @@ class CatalogRepository:
             )
         )
 
-    async def get_niche_business_question_set(
-        self, *, niche_id: uuid.UUID, business_id: uuid.UUID
-    ) -> QuestionSet | None:
-        return await self._session.scalar(
-            select(QuestionSet).where(
-                QuestionSet.niche_id == niche_id, QuestionSet.business_id == business_id
-            )
-        )
-
-    async def get_published_version_for_niche(
-        self, niche_id: uuid.UUID, *, business_id: uuid.UUID | None = None
-    ) -> QuestionSetVersion | None:
-        """Resolve the live COMBINED questionnaire version for a niche: a
-        business's own override first (when `business_id` is given), then
-        the niche's global template. Mirrors
-        `get_published_version_for_service` one level up."""
-        if business_id is not None:
-            biz_qs = await self.get_niche_business_question_set(
-                niche_id=niche_id, business_id=business_id
-            )
-            if biz_qs is not None:
-                biz_pub = await self.get_published_version(biz_qs.id)
-                if biz_pub is not None:
-                    return biz_pub
+    async def get_published_version_for_niche(self, niche_id: uuid.UUID) -> QuestionSetVersion | None:
+        """The live COMBINED questionnaire version for a niche — the one
+        every business under it uses, with no per-business override."""
         global_qs = await self.get_niche_global_question_set(niche_id)
         if global_qs is None:
             return None

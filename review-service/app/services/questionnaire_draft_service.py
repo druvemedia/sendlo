@@ -8,23 +8,43 @@ mutated, and an in-progress session keeps the version it pinned.
 
 Two addressing scopes, orthogonal to who's asking:
   - **service** (RC-2, legacy): drafts the questionnaire for one `Service`.
-  - **niche** (RC-8): drafts the single **combined** questionnaire for an
-    entire `Niche` — the one a customer answers regardless of how many
-    services they selected under it (`QuestionnaireService`/
-    `_MAX_COMBINED_QUESTIONS` on the public side enforces that cap; this
-    module additionally requests `max_questions=1` from the generator for
-    a niche scope, so what gets drafted already matches what a customer
-    will see).
+    Owner and admin variants both exist; this is unchanged by RC-9.
+  - **niche** (RC-8/RC-9): drafts the single **combined** questionnaire for
+    an entire `Niche` — the one a customer answers regardless of how many
+    services they selected under it. RC-9 locked the shape: exactly 4
+    questions with fixed SEMANTIC roles — Q1 = main service/product/
+    treatment/experience, Q2 = staff/team/service delivery, Q3 = overall
+    experience, Q4 always the fixed "Anything you'd like to add?" (never
+    generated — appended by this module, see `_COMBINED_Q4_PROMPT`). The
+    role guarantee for Q1-Q3 is enforced by passing
+    `QuestionnaireGenerationInput.combined=True` for this scope — the
+    deterministic `TemplateQuestionnaireGenerator` branches on that flag
+    to produce role-correct questions (see its own docstring) rather than
+    depending on an LLM to infer the right structure; wording still varies
+    per niche purely through the niche's own name, never a niche-name
+    branch. `_generate` rejects a niche draft that doesn't come out to
+    exactly 4 after Q4 is appended, and `_publish` re-checks it defensively
+    so a hand-crafted or legacy row can never go live malformed.
+    `QuestionnaireService` no longer truncates at read-time (RC-8 did,
+    capping at 1) — the published artifact is now guaranteed correct by
+    construction, so runtime just serves it as-is.
 
-Two callers, also orthogonal:
-  - **owner** (creator JWT): drafts a *per-business* question set —
-    `(business, service)` or, for a combined niche draft, just
-    `(business,)`, using the business's own niche. Publishing creates a
-    business-scoped PUBLISHED version — it can never touch the global
-    template.
+  RC-9 product decision: **niche-scoped generation is admin-only.** There
+  is no owner/business-override variant of the niche draft anymore (RC-8
+  briefly added one; removed here — see git history for
+  `_owner_niche_scope`/`generate_owner_niche_draft`/etc. if it's ever
+  needed again). A business's questionnaire is simply
+  `business.niche_id` → that niche's one PUBLISHED combined version — no
+  per-business override competes with it. The legacy **service**-scoped
+  owner override (RC-2, one real Business Console feature) is untouched.
+
+Two callers for the service scope, still orthogonal:
+  - **owner** (creator JWT): drafts a *per-business* question set for
+    `(business, service)`. Publishing creates a business-scoped PUBLISHED
+    version — it can never touch the global template.
   - **admin** (ADMIN_SERVICE_CREDENTIAL): drafts the *global* question set
-    for a service, or the niche's global combined set, from a supplied
-    context.
+    for a service, or (niche scope) the niche's one combined set, from a
+    supplied context.
 
 Every generator output goes through `catalog_content.validate_and_normalize_questions`
 — the same rules manual catalog data faces — before anything is persisted.
@@ -39,7 +59,7 @@ from dataclasses import asdict, dataclass
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.models.enums import QuestionSetGeneratedBy, QuestionSetVersionStatus
+from app.models.enums import QuestionKind, QuestionSetGeneratedBy, QuestionSetVersionStatus
 from app.models.niche import Niche
 from app.models.question_set import QuestionSet, QuestionSetVersion
 from app.models.service import Service
@@ -71,13 +91,17 @@ logger = get_logger("review-service.questionnaire_draft")
 
 _NOT_AVAILABLE = "This service is not available for questionnaire generation"
 _NICHE_NOT_AVAILABLE = "This niche is not available for questionnaire generation"
-# RC-8 locked product decision: a combined questionnaire is ONE question.
-# Requesting exactly that from the generator means what gets drafted here
-# already matches what a customer will see — `_MAX_COMBINED_QUESTIONS` in
-# `questionnaire_service.py` is the actual runtime enforcement; this is
-# just so the admin/owner isn't shown a draft that looks larger than what
-# will ever reach a customer.
-_NICHE_MAX_QUESTIONS = 1
+
+# RC-9 locked product decision: a niche's combined questionnaire is always
+# exactly 4 questions — Q1-Q3 come from the generator (niche-appropriate,
+# adaptable), Q4 is this fixed string, appended here rather than ever asked
+# of the generator (a real LLM provider could easily drift on wording; the
+# product spec requires an exact match). The generator is asked for exactly
+# 3, then this is appended, then the combined 4 are validated together
+# (see `_generate`) — never a truncation of something larger.
+_COMBINED_Q1_TO_Q3_COUNT = 3
+_COMBINED_TOTAL_QUESTIONS = 4
+_COMBINED_Q4_PROMPT = "Anything you'd like to add?"
 
 
 @dataclass
@@ -178,28 +202,8 @@ class QuestionnaireDraftService:
         )
 
     # ------------------------------------------------------------------
-    # Scope resolution — niche combined questionnaire (RC-8)
+    # Scope resolution — niche combined questionnaire (RC-8/RC-9, admin-only)
     # ------------------------------------------------------------------
-    async def _owner_niche_scope(self, *, user_id: uuid.UUID, business_id: uuid.UUID) -> _Scope:
-        business = await self._businesses.get_owned(user_id=user_id, business_id=business_id)
-        if business is None:
-            raise NotFoundException("Business not found")
-        if business.niche_id is None:
-            raise ConflictException("Set the business niche before generating a questionnaire")
-        niche = await self._catalog.get_niche_by_id(business.niche_id)
-        if niche is None or not niche.is_active:
-            raise NotFoundException(_NICHE_NOT_AVAILABLE)
-        return _Scope(
-            service=None,
-            niche=niche,
-            business_id=business_id,
-            actor_user_id=user_id,
-            actor_admin_id=None,
-            business_name=business.name,
-            business_description=business.description,
-            niche_name=niche.name,
-        )
-
     async def _admin_niche_scope(self, *, admin_id: str, niche_id: uuid.UUID) -> _Scope:
         niche = await self._catalog.get_niche_by_id(niche_id)
         if niche is None or not niche.is_active:
@@ -220,17 +224,14 @@ class QuestionnaireDraftService:
     # ------------------------------------------------------------------
     async def _question_set(self, scope: _Scope, *, create: bool) -> QuestionSet | None:
         if scope.is_niche_scope:
-            if scope.business_id is not None:
-                qs = await self._catalog.get_niche_business_question_set(
-                    niche_id=scope.niche.id, business_id=scope.business_id
-                )
-            else:
-                qs = await self._catalog.get_niche_global_question_set(scope.niche.id)
+            # RC-9: admin-only, always the niche's one global set — no
+            # business-override branch anymore (see module docstring).
+            qs = await self._catalog.get_niche_global_question_set(scope.niche.id)
             if qs is None and create:
                 qs = await self._catalog.create_question_set(
                     niche_id=scope.niche.id,
                     name=f"{scope.niche.name} — combined questionnaire",
-                    business_id=scope.business_id,
+                    business_id=None,
                 )
             return qs
 
@@ -262,9 +263,7 @@ class QuestionnaireDraftService:
 
     async def _resolve_published(self, scope: _Scope) -> QuestionSetVersion | None:
         if scope.is_niche_scope:
-            return await self._catalog.get_published_version_for_niche(
-                scope.niche.id, business_id=scope.business_id
-            )
+            return await self._catalog.get_published_version_for_niche(scope.niche.id)
         return await self._catalog.get_published_version_for_service(
             scope.service.id, business_id=scope.business_id
         )
@@ -293,24 +292,13 @@ class QuestionnaireDraftService:
         return await self._generate(scope, context=context or {}, objective=objective)
 
     # ------------------------------------------------------------------
-    # Generate — niche combined questionnaire (RC-8)
+    # Generate — niche combined questionnaire (RC-8/RC-9, admin-only)
     # ------------------------------------------------------------------
-    async def generate_owner_niche_draft(
-        self, *, user_id: uuid.UUID, business_id: uuid.UUID, objective: str | None
-    ) -> QuestionSetVersion:
-        scope = await self._owner_niche_scope(user_id=user_id, business_id=business_id)
-        context = await self._contexts.get_effective_context(business_id)
-        return await self._generate(
-            scope, context=context, objective=objective, max_questions=_NICHE_MAX_QUESTIONS
-        )
-
     async def generate_admin_niche_draft(
         self, *, admin_id: str, niche_id: uuid.UUID, context: dict, objective: str | None
     ) -> QuestionSetVersion:
         scope = await self._admin_niche_scope(admin_id=admin_id, niche_id=niche_id)
-        return await self._generate(
-            scope, context=context or {}, objective=objective, max_questions=_NICHE_MAX_QUESTIONS
-        )
+        return await self._generate(scope, context=context or {}, objective=objective)
 
     async def _generate(
         self,
@@ -318,14 +306,20 @@ class QuestionnaireDraftService:
         *,
         context: dict,
         objective: str | None,
-        max_questions: int | None = None,
     ) -> QuestionSetVersion:
         cap = self._settings.questionnaire_ai_context_max_chars
 
         def _cap(value):
             return value[:cap] if isinstance(value, str) else value
 
-        effective_max_questions = max_questions or self._settings.questionnaire_ai_max_questions
+        # RC-9: a niche's combined questionnaire is Q1-Q3 (generated) + a
+        # fixed Q4 appended below — so exactly 3 is requested here, never 4;
+        # the legacy per-service path is unchanged (settings-driven default).
+        requested_max_questions = (
+            _COMBINED_Q1_TO_Q3_COUNT
+            if scope.is_niche_scope
+            else self._settings.questionnaire_ai_max_questions
+        )
         inp = QuestionnaireGenerationInput(
             service_name=scope.label_name,
             service_slug=scope.label_slug,
@@ -340,7 +334,8 @@ class QuestionnaireDraftService:
             review_writing_preferences=_cap(context.get("review_writing_preferences")),
             additional_instructions=_cap(context.get("additional_instructions")),
             objective=_cap(objective),
-            max_questions=effective_max_questions,
+            max_questions=requested_max_questions,
+            combined=scope.is_niche_scope,
         )
 
         input_hash = _hash_input(inp)
@@ -410,13 +405,44 @@ class QuestionnaireDraftService:
             }
             for q in result.questions
         ]
+        if scope.is_niche_scope:
+            # The fixed closing question — never asked of the generator
+            # (an LLM could drift on exact wording; the product spec
+            # requires an exact match), always the last of the 4.
+            raw.append(
+                {
+                    "kind": QuestionKind.TEXT.value,
+                    "prompt": _COMBINED_Q4_PROMPT,
+                    "required": False,
+                    "max_length": None,
+                    "options": [],
+                }
+            )
+
         # Same domain validation as manual catalog data. For the real-provider
         # path the router already ran this exact check (and applied the one
         # allowed fallback); this call re-derives the normalised list to
         # persist and is guaranteed to pass. For the template path it is the
-        # real gate.
+        # real gate. For a niche scope, this only enforces the UPPER bound
+        # (<=4) — the exact-count check right after catches a generator that
+        # under-produced (e.g. only 2 of the requested 3 Q1-Q3).
         try:
-            normalized = validate_and_normalize_questions(raw, max_questions=effective_max_questions)
+            normalized = validate_and_normalize_questions(
+                raw,
+                max_questions=_COMBINED_TOTAL_QUESTIONS if scope.is_niche_scope else requested_max_questions,
+            )
+            if scope.is_niche_scope and len(normalized) != _COMBINED_TOTAL_QUESTIONS:
+                raise ValidationException(
+                    f"A combined niche questionnaire must have exactly "
+                    f"{_COMBINED_TOTAL_QUESTIONS} questions (got {len(normalized)})"
+                )
+            if scope.is_niche_scope and normalized[-1]["prompt"] != _COMBINED_Q4_PROMPT:
+                # Unreachable given the append above, but a future change to
+                # this method must never silently let the fixed closing
+                # question drift or move — fail loudly instead.
+                raise ValidationException(
+                    "The combined questionnaire's last question must be the fixed closing question"
+                )
         except ValidationException as exc:
             await _record_failure(
                 error_kind=AIErrorKind.VALIDATION_ERROR.value,
@@ -496,14 +522,8 @@ class QuestionnaireDraftService:
         return await self._list_drafts(scope)
 
     # ------------------------------------------------------------------
-    # List / get — niche combined questionnaire (RC-8)
+    # List / get — niche combined questionnaire (RC-8/RC-9, admin-only)
     # ------------------------------------------------------------------
-    async def list_owner_niche_drafts(
-        self, *, user_id: uuid.UUID, business_id: uuid.UUID
-    ) -> list[QuestionSetVersion]:
-        scope = await self._owner_niche_scope(user_id=user_id, business_id=business_id)
-        return await self._list_drafts(scope)
-
     async def list_admin_niche_drafts(
         self, *, admin_id: str, niche_id: uuid.UUID
     ) -> list[QuestionSetVersion]:
@@ -535,12 +555,6 @@ class QuestionnaireDraftService:
         self, *, admin_id: str, service_id: uuid.UUID, version_id: uuid.UUID
     ) -> tuple[QuestionSetVersion, list]:
         scope = await self._admin_scope(admin_id=admin_id, service_id=service_id)
-        return await self._get(scope, version_id)
-
-    async def get_owner_niche_draft(
-        self, *, user_id: uuid.UUID, business_id: uuid.UUID, version_id: uuid.UUID
-    ) -> tuple[QuestionSetVersion, list]:
-        scope = await self._owner_niche_scope(user_id=user_id, business_id=business_id)
         return await self._get(scope, version_id)
 
     async def get_admin_niche_draft(
@@ -587,17 +601,6 @@ class QuestionnaireDraftService:
         )
         return await self._get_published(scope)
 
-    async def get_owner_niche_published(
-        self, *, user_id: uuid.UUID, business_id: uuid.UUID
-    ) -> tuple[QuestionSetVersion, list, bool] | None:
-        """RC-8 sibling of `get_owner_published`: the COMBINED questionnaire
-        version a new session under this business's niche would be pinned
-        to right now — `None` if the niche has no combined questionnaire
-        configured yet (the business is on the legacy per-service
-        fallback; see `QuestionnaireService`)."""
-        scope = await self._owner_niche_scope(user_id=user_id, business_id=business_id)
-        return await self._get_published(scope)
-
     async def _get_published(self, scope: _Scope) -> tuple[QuestionSetVersion, list, bool] | None:
         version = await self._resolve_published(scope)
         if version is None:
@@ -628,12 +631,6 @@ class QuestionnaireDraftService:
         scope = await self._admin_scope(admin_id=admin_id, service_id=service_id)
         return await self._publish(scope, version_id)
 
-    async def publish_owner_niche_draft(
-        self, *, user_id: uuid.UUID, business_id: uuid.UUID, version_id: uuid.UUID
-    ) -> dict:
-        scope = await self._owner_niche_scope(user_id=user_id, business_id=business_id)
-        return await self._publish(scope, version_id)
-
     async def publish_admin_niche_draft(
         self, *, admin_id: str, niche_id: uuid.UUID, version_id: uuid.UUID
     ) -> dict:
@@ -653,6 +650,16 @@ class QuestionnaireDraftService:
         questions = await self._catalog.list_questions_for_versions([version.id])
         if not questions:
             raise ValidationException("This draft has no questions")
+        if scope.is_niche_scope and len(questions) != _COMBINED_TOTAL_QUESTIONS:
+            # Defense in depth: `_generate` already enforces this before a
+            # niche-scoped draft is ever persisted, but publish re-checks
+            # so a malformed row — however it got created — can never go
+            # live. The published artifact itself must be valid; runtime
+            # no longer truncates (see `QuestionnaireService`).
+            raise ValidationException(
+                f"A combined niche questionnaire must have exactly "
+                f"{_COMBINED_TOTAL_QUESTIONS} questions to publish (has {len(questions)})"
+            )
 
         previous = await self._catalog.get_published_version(qs.id)
         await self._catalog.archive_published_versions(qs.id)
@@ -708,12 +715,6 @@ class QuestionnaireDraftService:
         self, *, admin_id: str, service_id: uuid.UUID, version_id: uuid.UUID
     ) -> dict:
         scope = await self._admin_scope(admin_id=admin_id, service_id=service_id)
-        return await self._discard(scope, version_id)
-
-    async def discard_owner_niche_draft(
-        self, *, user_id: uuid.UUID, business_id: uuid.UUID, version_id: uuid.UUID
-    ) -> dict:
-        scope = await self._owner_niche_scope(user_id=user_id, business_id=business_id)
         return await self._discard(scope, version_id)
 
     async def discard_admin_niche_draft(

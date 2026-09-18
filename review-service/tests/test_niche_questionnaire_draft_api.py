@@ -1,14 +1,15 @@
-"""HTTP tests for the RC-8 niche-level COMBINED questionnaire surface
-(internal admin + console owner) — the new API wiring this phase adds on
-top of the already-tested `QuestionnaireDraftService` niche methods
-(see `test_niche_questionnaire_draft_service.py`).
+"""HTTP tests for the RC-8/RC-9 niche-level COMBINED questionnaire surface
+(internal admin only — RC-9 removed the owner/console variant) — the API
+wiring on top of the already-tested `QuestionnaireDraftService` niche
+methods (see `test_niche_questionnaire_draft_service.py`).
 
 Also doubles as the end-to-end acceptance proof for the product's locked
 invariant: a Super Admin creates a brand-new, unrelated niche purely
-through this generic API (no code change), publishes ONE combined
-question, a business owner enables it via the ordinary console API, a
-customer selects 3 experience options, and gets exactly 1 question while
-all 3 selections still reach the session record.
+through this generic API (no code change), publishes a combined
+questionnaire of EXACTLY 4 questions, a business owner enables it via the
+ordinary console API (no questionnaire action of any kind), a customer
+selects 3 experience options, and gets exactly 4 questions while all 3
+selections still reach the session record.
 
 Everything here goes through the actual HTTP surface end to end (catalog
 upsert, business/location/campaign creation, service adoption, the public
@@ -104,7 +105,7 @@ def _start_session_and_rate(client: TestClient, *, public_token: str, rating: in
     return session_token
 
 
-def test_admin_generic_niche_end_to_end_multi_selection_stays_one_question():
+def test_admin_generic_niche_end_to_end_multi_selection_stays_four_questions():
     """Solar Panel Installation: a completely unseen niche, created purely
     through the generic catalog + niche-questionnaire-draft API. No code
     anywhere branches on this niche's name."""
@@ -143,7 +144,8 @@ def test_admin_generic_niche_end_to_end_multi_selection_stays_one_question():
         gen = client.post(base, json={"objective": "keep it upbeat"}, headers=_admin())
         assert gen.status_code == 200, gen.text
         d = gen.json()["data"]
-        assert d["questions"] and len(d["questions"]) == 1
+        assert d["questions"] and len(d["questions"]) == 4
+        assert d["questions"][-1]["prompt"] == "Anything you'd like to add?"
         version_id = d["id"]
 
         pub = client.post(f"{base}/{version_id}/publish", headers=_admin())
@@ -153,11 +155,12 @@ def test_admin_generic_niche_end_to_end_multi_selection_stays_one_question():
         combined = detail_after.json()["data"]["combined_questionnaire"]
         assert combined is not None
         assert combined["status"] == "PUBLISHED"
-        assert len(combined["questions"]) == 1
+        assert len(combined["questions"]) == 4
 
         # Business owner side: pick the niche, enable all 3 experience
         # options, go live — the ordinary console flow, no questionnaire
-        # configuration required.
+        # configuration required (RC-9: owners cannot generate/publish a
+        # niche questionnaire at all, see `test_owner_cannot_reach_the_removed_niche_questionnaire_endpoints`).
         business_id = _create_business_with_niche(
             client, user_id=owner_id, name="Sunrise Solar", niche_id=niche_id
         )
@@ -172,22 +175,26 @@ def test_admin_generic_niche_end_to_end_multi_selection_stays_one_question():
         )
         assert select.status_code == 200, select.text
         summary = select.json()["data"]
-        # Invariant: N selected = N stored, but exactly 1 question.
+        # Invariant: N selected = N stored, but exactly 4 questions.
         assert len(summary["services"]) == 3
         assert {s["id"] for s in summary["services"]} == set(service_ids.values())
-        assert summary["question_count"] == 1
-        assert len(summary["questions"]) == 1
+        assert summary["question_count"] == 4
+        assert len(summary["questions"]) == 4
+        assert summary["questions"][-1]["prompt"] == "Anything you'd like to add?"
 
         q = client.get(
             f"/api/v1/r/{public_token}/questionnaire", params={"session_token": session_token}
         )
-        assert len(q.json()["data"]["questions"]) == 1
+        assert len(q.json()["data"]["questions"]) == 4
         assert len(q.json()["data"]["services"]) == 3  # all 3 selections still visible here
 
 
-def test_console_owner_can_override_the_niche_combined_questionnaire():
-    """The 'coexistence' path: an owner overrides their niche's combined
-    question for their business only, without touching the niche global."""
+def test_owner_cannot_reach_the_removed_niche_questionnaire_endpoints():
+    """RC-9: business owners have no niche-questionnaire generation surface
+    at all — the RC-8 owner endpoints are gone, not merely gated. This is
+    the "no remaining frontend/backend references are broken" check: the
+    route must 404 (no route), never 401/403 (a route that exists but is
+    denied) and never 500."""
     niche_slug = _unique_slug("bespoke-tailoring")
     owner_id = uuid.uuid4()
 
@@ -196,46 +203,27 @@ def test_console_owner_can_override_the_niche_combined_questionnaire():
             "/api/v1/internal/review/catalog",
             json={
                 "niche": {"slug": niche_slug, "name": "Bespoke Tailoring"},
-                "services": [{"slug": "fitting", "name": "Fitting"}, {"slug": "alterations", "name": "Alterations"}],
+                "services": [{"slug": "fitting", "name": "Fitting"}],
             },
             headers=_admin(),
         )
         assert upsert.status_code == 200, upsert.text
         niche_id = upsert.json()["data"]["niche"]["id"]
-        base_admin = f"/api/v1/internal/review/catalog/niches/{niche_id}/questionnaire-drafts"
-        gen = client.post(base_admin, json={}, headers=_admin())
-        assert gen.status_code == 200, gen.text
-        pub = client.post(f"{base_admin}/{gen.json()['data']['id']}/publish", headers=_admin())
-        assert pub.status_code == 200, pub.text
-
         business_id = _create_business_with_niche(
             client, user_id=owner_id, name="Savile & Co", niche_id=niche_id
         )
 
-        base = f"/api/v1/review/businesses/{business_id}/questionnaire-drafts"
-        assert client.post(base, json={}).status_code == 401  # needs JWT
-
-        # Before any override: the owner's "live questionnaire" preview
-        # reports the niche's global template, honestly.
-        before = client.get(
-            f"/api/v1/review/businesses/{business_id}/questionnaire", headers=_auth(owner_id)
+        removed_base = f"/api/v1/review/businesses/{business_id}/questionnaire-drafts"
+        assert client.post(removed_base, json={}, headers=_auth(owner_id)).status_code == 404
+        assert client.get(removed_base, headers=_auth(owner_id)).status_code == 404
+        assert (
+            client.get(f"/api/v1/review/businesses/{business_id}/questionnaire", headers=_auth(owner_id)).status_code
+            == 404
         )
-        assert before.status_code == 200
-        assert before.json()["data"]["is_business_override"] is False
 
-        gen_owner = client.post(base, json={"objective": "very formal tone"}, headers=_auth(owner_id))
-        assert gen_owner.status_code == 200, gen_owner.text
-        version_id = gen_owner.json()["data"]["id"]
-
-        pub_owner = client.post(f"{base}/{version_id}/publish", headers=_auth(owner_id))
-        assert pub_owner.status_code == 200, pub_owner.text
-
-        after = client.get(
-            f"/api/v1/review/businesses/{business_id}/questionnaire", headers=_auth(owner_id)
-        )
-        assert after.status_code == 200
-        assert after.json()["data"]["is_business_override"] is True
-
-        # The niche's own global template is untouched by the override.
-        niche_detail = client.get(f"/api/v1/internal/review/catalog/niches/{niche_id}", headers=_admin())
-        assert niche_detail.json()["data"]["combined_questionnaire"]["version_id"] == gen.json()["data"]["id"]
+        # The legacy PER-SERVICE owner override route is a different path
+        # and must be completely unaffected by the niche-route removal.
+        service_id = upsert.json()["data"]["services"][0]["id"]
+        legacy_base = f"/api/v1/review/businesses/{business_id}/services/{service_id}/questionnaire-drafts"
+        legacy = client.get(legacy_base, headers=_auth(owner_id))
+        assert legacy.status_code == 200, legacy.text
