@@ -1,18 +1,29 @@
-"""AI-COMMON-5 / FIX-A: `RemoteProviderConfigCache` and `_entries_from_raw`
-— the shared, process-local TTL cache both GMB Review-Reply AI and GMB
-Post AI consume. Pure unit tests against a fake `ReviewServiceClient` (no
-real HTTP, no DB) — verifies cache hit/expiry, bounded stale-serve-on-
-failure, fail-closed-when-never-fetched, fail-closed-once-too-stale, and
-the config-vs-credential mapping.
+"""AI-COMMON-5 / FIX-A / AI-COMMON-6: `RemoteProviderConfigCache` and
+`_entries_from_raw` — the shared, process-local TTL cache both GMB
+Review-Reply AI and GMB Post AI consume. Pure unit tests against a fake
+`ReviewServiceClient` (no real HTTP, no DB) — verifies cache hit/expiry,
+bounded stale-serve-on-failure, fail-closed-when-never-fetched,
+fail-closed-once-too-stale, the config-vs-credential mapping, strict
+per-row response validation, and (AI-COMMON-6) single-flight refresh
+coordination plus the failure cooldown.
 
 FIX-A note: unless a test is specifically about the bounded-stale
 boundary, `_cache()` below defaults `max_stale_seconds` to a value far
 larger than any TTL used in this file, so those tests exercise the same
 "serve stale forever within policy" path as before FIX-A without needing
 to know about the new bound.
+
+AI-COMMON-6 note: `_cache()` also defaults `failure_cooldown_seconds` to
+`0.0` — a cooldown that never actually suppresses anything (an elapsed
+time is never `< 0.0`) — so every pre-existing test in this file keeps
+observing "every call past TTL attempts a real fetch" exactly as before
+this phase, unless a test explicitly opts into a nonzero cooldown to
+exercise it.
 """
 
 from __future__ import annotations
+
+import asyncio
 
 import pytest
 
@@ -33,9 +44,18 @@ from sendlo_shared.exceptions import ExternalServiceException
 _LARGE_MAX_STALE = 1_000_000.0
 
 
-def _cache(client, *, ttl_seconds: float, max_stale_seconds: float = _LARGE_MAX_STALE):
+def _cache(
+    client,
+    *,
+    ttl_seconds: float,
+    max_stale_seconds: float = _LARGE_MAX_STALE,
+    failure_cooldown_seconds: float = 0.0,
+):
     return RemoteProviderConfigCache(
-        client=client, ttl_seconds=ttl_seconds, max_stale_seconds=max_stale_seconds
+        client=client,
+        ttl_seconds=ttl_seconds,
+        max_stale_seconds=max_stale_seconds,
+        failure_cooldown_seconds=failure_cooldown_seconds,
     )
 
 
@@ -51,6 +71,29 @@ class _FakeClient:
     async def get_effective_providers(self):
         self.call_count += 1
         return self._responses[self.call_count - 1]
+
+
+class _SlowFakeClient:
+    """Like `_FakeClient`, but each call blocks on an `asyncio.Event`
+    until the test releases it — used to prove single-flight behavior by
+    holding a "network call in flight" state open while other callers
+    pile up behind the lock."""
+
+    def __init__(self, *responses):
+        self._responses = list(responses)
+        self.call_count = 0
+        self.started = asyncio.Event()
+        self._release = asyncio.Event()
+
+    def release(self):
+        self._release.set()
+
+    async def get_effective_providers(self):
+        self.call_count += 1
+        idx = self.call_count - 1
+        self.started.set()
+        await self._release.wait()
+        return self._responses[idx]
 
 
 def _settings(**overrides):
@@ -417,3 +460,236 @@ async def test_shared_reply_and_post_bridges_use_the_identical_cache_singleton()
     assert reply_mod.shared_provider_config_cache is shared_provider_config_cache
     assert post_mod.shared_provider_config_cache is shared_provider_config_cache
     assert reply_mod.shared_provider_config_cache is post_mod.shared_provider_config_cache
+
+
+# ----------------------------------------------------------------------
+# AI-COMMON-6: strict per-row response validation — a malformed row is
+# dropped, never crashes the process, never partially trusts a bad field.
+# ----------------------------------------------------------------------
+def test_entries_from_raw_drops_row_with_non_string_provider():
+    raw = [{"provider": 123, "model": "m", "enabled": True, "priority": 1}, *_CHAIN]
+    entries = _entries_from_raw(_settings(), raw)
+    assert [e.provider for e in entries] == ["OPENAI", "XAI"]
+
+
+def test_entries_from_raw_drops_row_with_non_string_model():
+    raw = [{"provider": "OPENAI", "model": 42, "enabled": True, "priority": 1}]
+    entries = _entries_from_raw(_settings(), raw)
+    assert entries == []
+
+
+def test_entries_from_raw_drops_row_with_non_bool_enabled():
+    """Also proves `enabled` is no longer loosely coerced with `bool()` —
+    `bool("false")` is `True` in Python, which would have silently
+    mis-enabled a provider Review Service meant to report as disabled."""
+    raw = [{"provider": "OPENAI", "model": "m", "enabled": "false", "priority": 1}]
+    entries = _entries_from_raw(_settings(), raw)
+    assert entries == []
+
+
+def test_entries_from_raw_drops_row_with_non_int_priority():
+    """The core AI-COMMON-6 fix: this used to raise an uncaught
+    `ValueError` from `int("not-a-number")` instead of following the
+    controlled config-unavailable path — now it is simply dropped, like
+    any other malformed row."""
+    raw = [{"provider": "OPENAI", "model": "m", "enabled": True, "priority": "not-a-number"}]
+    entries = _entries_from_raw(_settings(), raw)
+    assert entries == []
+
+
+def test_entries_from_raw_drops_row_with_bool_priority():
+    """`bool` is an `int` subclass in Python — `isinstance(True, int)` is
+    `True` — so a `priority: true` row must be excluded explicitly, not
+    accidentally accepted as `priority=1`."""
+    raw = [{"provider": "OPENAI", "model": "m", "enabled": True, "priority": True}]
+    entries = _entries_from_raw(_settings(), raw)
+    assert entries == []
+
+
+def test_entries_from_raw_drops_row_missing_a_required_field():
+    raw = [{"provider": "OPENAI", "model": "m", "enabled": True}]  # no priority
+    entries = _entries_from_raw(_settings(), raw)
+    assert entries == []
+
+
+def test_entries_from_raw_one_malformed_row_does_not_affect_other_valid_rows():
+    raw = [
+        {"provider": "OPENAI", "model": "m", "enabled": True, "priority": "bad"},
+        *_CHAIN,
+    ]
+    entries = _entries_from_raw(_settings(), raw)
+    assert [e.provider for e in entries] == ["OPENAI", "XAI"]
+
+
+@pytest.mark.asyncio
+async def test_get_entries_never_raises_on_a_malformed_cached_chain():
+    """End-to-end: a malformed row reaching `get_entries` (e.g. Review
+    Service starts returning a subtly wrong shape) must not crash the
+    caller — it should just resolve to whatever valid entries remain."""
+    malformed = [{"provider": "OPENAI", "model": "m", "enabled": True, "priority": "bad"}]
+    client = _FakeClient(malformed)
+    cache = _cache(client, ttl_seconds=60.0)
+    entries = await cache.get_entries(_settings())
+    assert entries == []
+
+
+# ----------------------------------------------------------------------
+# AI-COMMON-6: single-flight refresh coordination
+# ----------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_two_concurrent_expired_cache_callers_produce_one_fetch():
+    slow_client = _SlowFakeClient(_CHAIN)
+    cache = _cache(slow_client, ttl_seconds=60.0)
+
+    task_a = asyncio.create_task(cache.get_raw_chain())
+    task_b = asyncio.create_task(cache.get_raw_chain())
+
+    await asyncio.wait_for(slow_client.started.wait(), timeout=1.0)
+    await asyncio.sleep(0)  # let the second caller reach (and block on) the lock
+    slow_client.release()
+
+    result_a, result_b = await asyncio.gather(task_a, task_b)
+    assert result_a == result_b == _CHAIN
+    assert slow_client.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_many_concurrent_callers_produce_one_refresh():
+    slow_client = _SlowFakeClient(_CHAIN)
+    cache = _cache(slow_client, ttl_seconds=60.0)
+
+    tasks = [asyncio.create_task(cache.get_raw_chain()) for _ in range(20)]
+    await asyncio.wait_for(slow_client.started.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+    slow_client.release()
+
+    results = await asyncio.gather(*tasks)
+    assert all(r == _CHAIN for r in results)
+    assert slow_client.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_refresh_success_wakes_all_waiters_with_fresh_config():
+    slow_client = _SlowFakeClient(_CHAIN)
+    cache = _cache(slow_client, ttl_seconds=60.0)
+
+    tasks = [asyncio.create_task(cache.get_raw_chain()) for _ in range(5)]
+    await asyncio.wait_for(slow_client.started.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+    slow_client.release()
+
+    for result in await asyncio.gather(*tasks):
+        assert result == _CHAIN
+
+
+@pytest.mark.asyncio
+async def test_refresh_failure_preserves_bounded_stale_behavior_under_concurrency(monkeypatch):
+    fake_time = _patched_clock(monkeypatch)
+    client = _FakeClient(_CHAIN, None, None, None)
+    cache = _cache(client, ttl_seconds=60.0, max_stale_seconds=300.0, failure_cooldown_seconds=0.0)
+
+    await cache.get_raw_chain()
+    fake_time["t"] += 70.0  # past TTL, within max-stale
+
+    results = await asyncio.gather(*(cache.get_raw_chain() for _ in range(3)))
+    assert all(r == _CHAIN for r in results)
+
+
+# ----------------------------------------------------------------------
+# AI-COMMON-6: failure cooldown
+# ----------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_failed_refresh_cooldown_suppresses_repeated_network_calls(monkeypatch):
+    fake_time = _patched_clock(monkeypatch)
+    client = _FakeClient(_CHAIN, None, None, None)
+    cache = _cache(client, ttl_seconds=60.0, max_stale_seconds=300.0, failure_cooldown_seconds=5.0)
+
+    await cache.get_raw_chain()
+    fake_time["t"] += 70.0  # expire the cache
+    first_failure = await cache.get_raw_chain()
+    assert client.call_count == 2  # the real failed attempt
+
+    fake_time["t"] += 1.0  # still well within the 5s cooldown
+    second_call = await cache.get_raw_chain()
+    fake_time["t"] += 1.0
+    third_call = await cache.get_raw_chain()
+
+    assert first_failure == second_call == third_call == _CHAIN
+    assert client.call_count == 2  # no additional network calls during cooldown
+
+
+@pytest.mark.asyncio
+async def test_cooldown_expiry_allows_another_refresh(monkeypatch):
+    fake_time = _patched_clock(monkeypatch)
+    second_chain = [{"provider": "GEMINI", "model": "g", "enabled": True, "priority": 1}]
+    client = _FakeClient(_CHAIN, None, second_chain)
+    cache = _cache(client, ttl_seconds=60.0, max_stale_seconds=300.0, failure_cooldown_seconds=5.0)
+
+    await cache.get_raw_chain()
+    fake_time["t"] += 70.0
+    await cache.get_raw_chain()  # fails, starts cooldown
+    assert client.call_count == 2
+
+    fake_time["t"] += 6.0  # past the 5s cooldown
+    recovered = await cache.get_raw_chain()
+
+    assert recovered == second_chain
+    assert client.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_successful_refresh_clears_cooldown_immediately(monkeypatch):
+    fake_time = _patched_clock(monkeypatch)
+    second_chain = [{"provider": "GEMINI", "model": "g", "enabled": True, "priority": 1}]
+    client = _FakeClient(_CHAIN, second_chain)
+    cache = _cache(client, ttl_seconds=10.0, max_stale_seconds=300.0, failure_cooldown_seconds=5.0)
+
+    await cache.get_raw_chain()
+    assert cache._last_failure_at is None
+    fake_time["t"] += 11.0
+    await cache.get_raw_chain()
+    assert cache._last_failure_at is None  # never entered cooldown at all
+
+
+@pytest.mark.asyncio
+async def test_cooldown_never_extends_max_stale_age(monkeypatch):
+    """A run of failures during cooldown must not push `_cached_at`
+    forward — the staleness clock is independent of the cooldown clock."""
+    fake_time = _patched_clock(monkeypatch)
+    client = _FakeClient(_CHAIN, None, None)
+    cache = _cache(client, ttl_seconds=60.0, max_stale_seconds=300.0, failure_cooldown_seconds=5.0)
+
+    await cache.get_raw_chain()
+    cached_at_after_success = cache._cached_at
+
+    fake_time["t"] += 70.0
+    await cache.get_raw_chain()  # real failure
+    fake_time["t"] += 1.0
+    await cache.get_raw_chain()  # cooldown-skipped
+
+    assert cache._cached_at == cached_at_after_success
+
+
+@pytest.mark.asyncio
+async def test_cached_config_rejected_after_max_stale_even_during_cooldown(monkeypatch):
+    fake_time = _patched_clock(monkeypatch)
+    client = _FakeClient(_CHAIN, None)
+    cache = _cache(client, ttl_seconds=60.0, max_stale_seconds=300.0, failure_cooldown_seconds=5.0)
+
+    await cache.get_raw_chain()
+    fake_time["t"] += 301.0  # past max-stale
+    with pytest.raises(ExternalServiceException):
+        await cache.get_raw_chain()  # real failure, starts cooldown, still raises
+
+    fake_time["t"] += 1.0  # within cooldown, still past max-stale
+    with pytest.raises(ExternalServiceException):
+        await cache.get_raw_chain()  # cooldown-skipped, still raises
+
+
+@pytest.mark.asyncio
+async def test_never_fetched_cache_fails_normally_regardless_of_cooldown(monkeypatch):
+    _patched_clock(monkeypatch)
+    client = _FakeClient(None)
+    cache = _cache(client, ttl_seconds=60.0, max_stale_seconds=300.0, failure_cooldown_seconds=5.0)
+    with pytest.raises(ExternalServiceException):
+        await cache.get_raw_chain()

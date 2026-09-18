@@ -48,10 +48,41 @@ environment-defined alternate provider — the only two outcomes on a
 config-retrieval failure are "serve the still-within-policy cached
 value" or "raise". See `docs/AI_COMMON_ARCHITECTURE_AUDIT.md` §9/§18 for
 the architecture this implements.
+
+SINGLE-FLIGHT + FAILURE COOLDOWN (AI-COMMON-6): AI-COMMON-5/FIX-A left
+one operational gap open by design — once the cache expires, EVERY
+concurrent caller independently attempted its own Review Service
+request, and every failure was retried on the very next call with no
+delay. Under concurrent GMB request volume during a Review Service
+outage this could both hammer Review Service with duplicate requests and
+serialize queued callers behind each other's full network timeout. This
+phase closes that gap with two small, process-local additions on
+`RemoteProviderConfigCache`:
+
+  - an `asyncio.Lock` (`_refresh_lock`) so only one caller performs the
+    actual refresh attempt at a time; every other concurrent caller
+    reuses whatever that attempt produces instead of firing its own.
+  - a fixed failure cooldown (`REVIEW_SERVICE_CONFIG_REFRESH_FAILURE_COOLDOWN_SECONDS`,
+    default 5s) that suppresses further refresh ATTEMPTS for a short
+    window right after a real failure, so a steady stream of callers
+    during a prolonged outage doesn't turn into a steady stream of
+    outbound requests (or a steady stream of callers each queued behind
+    the lock waiting out a full timeout).
+
+Neither addition changes the bounded-stale POLICY from FIX-A: cooldown
+only ever suppresses whether a refresh is ATTEMPTED, never whether a
+cached value is served — `_cached_at` (the staleness clock) is untouched
+by cooldown, and the max-stale bound is still enforced on every call
+regardless of cooldown state. Both are plain in-process primitives, not
+Redis-backed — appropriate because gmb-service runs a single uvicorn
+worker per container today (see `Dockerfile`); see
+`RemoteProviderConfigCache`'s own docstring for what changes if that
+ever stops being true.
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 from app.clients.review_service_client import ReviewServiceClient
@@ -84,23 +115,54 @@ def _entries_from_raw(settings: Settings, raw: list[dict]) -> list[ProviderConfi
     (an entry with no local API key simply resolves to an empty
     `api_key`; `sendlo_ai.build_router`'s own, already-established
     semantics are what decide such an entry is unusable, not this
-    function — see `sendlo_ai.provider_config`'s docstring)."""
+    function — see `sendlo_ai.provider_config`'s docstring).
+
+    AI-COMMON-6: each row's `provider`/`model`/`enabled`/`priority` fields
+    are now STRICTLY type-checked (not coerced with `str()`/`bool()`/
+    `int()`, which either silently produced a wrong value — e.g.
+    `bool("false")` is `True` — or, for `int("not-a-number")`, raised an
+    uncaught `ValueError` that would have crashed the request instead of
+    following the existing controlled config-unavailable path). A row
+    failing any check is dropped, exactly like the pre-existing
+    unknown-provider-name and non-dict-row defenses just above/below it —
+    one bad row never fails the whole chain or crashes the process. An
+    unexpected extra field on a row (e.g. a stray `api_key`) is simply
+    never read — `api_key_for` is the only source of credentials here."""
     entries: list[ProviderConfigEntry] = []
     for row in raw:
         if not isinstance(row, dict):
             continue
-        provider = str(row.get("provider", "")).strip().upper()
+
+        provider_raw = row.get("provider")
+        if not isinstance(provider_raw, str):
+            continue
+        provider = provider_raw.strip().upper()
         if provider not in _KNOWN_PROVIDERS:
             # Review Service validates provider names on write
             # (AIProviderConfigService._validate) — this is defensive
             # only, for a genuinely malformed/future response.
             continue
+
+        model = row.get("model")
+        if not isinstance(model, str):
+            continue
+
+        enabled = row.get("enabled")
+        if not isinstance(enabled, bool):
+            continue
+
+        priority = row.get("priority")
+        # `bool` is a subclass of `int` in Python — excluded explicitly so
+        # an `enabled`-shaped value can never be mistaken for a priority.
+        if not isinstance(priority, int) or isinstance(priority, bool):
+            continue
+
         entries.append(
             ProviderConfigEntry(
                 provider=provider,
-                model=str(row.get("model", "")),
-                enabled=bool(row.get("enabled", True)),
-                priority=int(row.get("priority", 0)),
+                model=model,
+                enabled=enabled,
+                priority=priority,
                 api_key=api_key_for(settings, provider).strip(),
             )
         )
@@ -109,14 +171,37 @@ def _entries_from_raw(settings: Settings, raw: list[dict]) -> list[ProviderConfi
 
 class RemoteProviderConfigCache:
     """One shared instance for both GMB Review-Reply AI and GMB Post AI
-    (Step 10) — there is exactly one config source, not two."""
+    (Step 10) — there is exactly one config source, not two.
 
-    def __init__(self, *, client: ReviewServiceClient, ttl_seconds: float, max_stale_seconds: float) -> None:
+    AI-COMMON-6: adds single-flight refresh coordination and a short
+    failure cooldown on top of AI-COMMON-5/FIX-A's bounded-stale policy —
+    see `get_raw_chain`'s docstring for the full behavior. Both additions
+    are process-local (a plain `asyncio.Lock` plus a monotonic timestamp);
+    gmb-service runs one uvicorn worker per container today (see
+    `Dockerfile`), so this fully closes the refresh-storm gap for the
+    current deployment. If gmb-service is ever run with multiple worker
+    processes, this coordination would need to move to a
+    cross-process/Redis primitive — it would NOT be automatically wrong
+    (each process would just run its own independent single-flight +
+    cooldown, which is still strictly better than no coordination at
+    all), only less effective than a single shared refresh."""
+
+    def __init__(
+        self,
+        *,
+        client: ReviewServiceClient,
+        ttl_seconds: float,
+        max_stale_seconds: float,
+        failure_cooldown_seconds: float,
+    ) -> None:
         self._client = client
         self._ttl = ttl_seconds
         self._max_stale = max_stale_seconds
+        self._failure_cooldown = failure_cooldown_seconds
         self._cached_raw: list[dict] | None = None
         self._cached_at: float = 0.0
+        self._last_failure_at: float | None = None
+        self._refresh_lock = asyncio.Lock()
 
     def _age(self) -> float:
         """Seconds since the last SUCCESSFUL fetch (`_cached_at`) — a
@@ -136,19 +221,48 @@ class RemoteProviderConfigCache:
         distinguish those two cases separately."""
         return self._cached_raw is not None and self._age() > self._max_stale
 
+    def _in_failure_cooldown(self) -> bool:
+        """True for `_failure_cooldown` seconds after the most recent
+        REAL failed fetch attempt (never after a cooldown-skipped one —
+        see `get_raw_chain`, which only (re)sets `_last_failure_at` right
+        after an attempt actually fails, so this window can't be
+        perpetually extended by a steady stream of callers arriving
+        during an outage)."""
+        return (
+            self._last_failure_at is not None
+            and (time.monotonic() - self._last_failure_at) < self._failure_cooldown
+        )
+
     async def get_raw_chain(self) -> list[dict]:
         """The effective chain as raw dicts.
 
-        - Fresh (age < TTL): served immediately, zero network call.
+        - Fresh (age < TTL): served immediately, zero network call, no
+          lock taken at all.
         - Expired but within the bounded stale lifetime (TTL <= age <=
-          max_stale): a refresh is attempted; on failure, the
-          last-known-good copy is served anyway (a temporary Review
-          Service outage must not itself break GMB AI generation).
+          max_stale): a refresh is attempted (single-flight — see below);
+          on failure, the last-known-good copy is served anyway (a
+          temporary Review Service outage must not itself break GMB AI
+          generation).
         - Expired AND beyond the bounded stale lifetime (age > max_stale):
           a refresh is still attempted (Review Service may have recovered
           right at this call), but on failure the stale copy is no longer
           trusted and `ExternalServiceException` is raised instead —
           identical to the never-successfully-fetched case.
+
+        SINGLE-FLIGHT + COOLDOWN (AI-COMMON-6): concurrent callers that
+        all observe an expired cache serialize on `self._refresh_lock`
+        rather than each firing an independent HTTP request. The first to
+        acquire the lock re-checks freshness (a prior lock-holder may
+        have just refreshed) and, only if still expired AND not within
+        the post-failure cooldown window, performs the ONE real network
+        attempt; every other waiter reuses whatever that attempt just
+        produced instead of making its own. This collapses a burst of N
+        concurrent requests behind an expired cache into at most one
+        Review Service call per cooldown window, and — just as
+        importantly — bounds how long the lock itself can queue callers
+        during an outage (without cooldown, N queued callers behind the
+        lock would each pay a full network-timeout wait in turn instead
+        of returning immediately once the first one fails).
 
         A config-retrieval failure is a controlled domain-level error,
         NEVER fed into ai-lib's provider fallback as though a provider
@@ -157,19 +271,35 @@ class RemoteProviderConfigCache:
         if self._is_fresh():
             return self._cached_raw  # type: ignore[return-value]
 
-        fresh = await self._client.get_effective_providers()
-        if fresh is not None:
-            self._cached_raw = fresh
-            self._cached_at = time.monotonic()
-            return fresh
+        async with self._refresh_lock:
+            # Double-checked: another caller may have already refreshed
+            # (or already started this cooldown window) while we waited.
+            if self._is_fresh():
+                return self._cached_raw  # type: ignore[return-value]
 
-        if self._cached_raw is not None and not self._is_too_stale():
-            logger.warning("remote_provider_config.serving_stale_cache_after_fetch_failure")
-            return self._cached_raw
+            fresh = None
+            if not self._in_failure_cooldown():
+                fresh = await self._client.get_effective_providers()
+                if fresh is not None:
+                    self._cached_raw = fresh
+                    self._cached_at = time.monotonic()
+                    self._last_failure_at = None
+                    return fresh
+                # A real attempt just failed — (re)start the cooldown
+                # clock. Deliberately NOT set in the cooldown-skip branch
+                # below, or a steady stream of callers would keep pushing
+                # this forward and the cooldown would never expire.
+                self._last_failure_at = time.monotonic()
+            else:
+                logger.warning("remote_provider_config.refresh_skipped_due_to_cooldown")
 
-        if self._cached_raw is not None:
-            logger.warning("remote_provider_config.stale_cache_exceeded_max_stale_seconds")
-        raise ExternalServiceException("AI provider configuration is currently unavailable")
+            if self._cached_raw is not None and not self._is_too_stale():
+                logger.warning("remote_provider_config.serving_stale_cache_after_fetch_failure")
+                return self._cached_raw
+
+            if self._cached_raw is not None:
+                logger.warning("remote_provider_config.stale_cache_exceeded_max_stale_seconds")
+            raise ExternalServiceException("AI provider configuration is currently unavailable")
 
     async def get_entries(self, settings: Settings) -> list[ProviderConfigEntry]:
         raw = await self.get_raw_chain()
@@ -214,4 +344,5 @@ shared_provider_config_cache = RemoteProviderConfigCache(
     client=get_review_service_client(_settings),
     ttl_seconds=_settings.review_service_config_cache_ttl_seconds,
     max_stale_seconds=_settings.review_service_config_max_stale_seconds,
+    failure_cooldown_seconds=_settings.review_service_config_refresh_failure_cooldown_seconds,
 )

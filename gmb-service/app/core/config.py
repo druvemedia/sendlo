@@ -7,7 +7,7 @@ and API credentials. All values are sourced from environment variables /
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from sendlo_shared.config import BaseServiceSettings
 
 
@@ -256,8 +256,33 @@ class Settings(BaseServiceSettings):
     review_service_url: str = Field(
         default="http://review-service:8000", alias="REVIEW_SERVICE_URL"
     )
+
+    @field_validator("review_service_url")
+    @classmethod
+    def _validate_review_service_url(cls, value: str) -> str:
+        """AI-COMMON-6: minimal, deterministic SSRF-adjacent hardening —
+        this value is deployment configuration only (never derived from a
+        request, a customer, or any runtime input; `ReviewServiceClient`
+        always appends the same compile-time-constant internal path, see
+        that module), so the goal here is catching an operator
+        misconfiguration at startup, not defending against a hostile
+        caller. Deliberately does NOT require a public-looking hostname —
+        Docker service DNS names like `http://review-service:8000` and
+        `http://localhost:8000` must keep working."""
+        stripped = value.strip()
+        if not stripped.startswith(("http://", "https://")):
+            raise ValueError("REVIEW_SERVICE_URL must start with http:// or https://")
+        if len(stripped) <= len("https://"):
+            raise ValueError("REVIEW_SERVICE_URL must include a host")
+        return stripped
+
+    # AI-COMMON-6: bounded so a misconfigured value can neither leave a
+    # request waiting forever (too large) nor make every call spuriously
+    # fail against real network latency (too small / zero / negative).
+    # 60s upper bound is generous relative to the 10s default — well
+    # above realistic internal-network latency, while still finite.
     review_service_call_timeout_seconds: float = Field(
-        default=10.0, alias="REVIEW_SERVICE_CALL_TIMEOUT_SECONDS"
+        default=10.0, alias="REVIEW_SERVICE_CALL_TIMEOUT_SECONDS", gt=0, le=60.0
     )
     # Conservative TTL: admin-driven config changes are rare, so a cached
     # copy being up to this many seconds stale after a change is an
@@ -279,6 +304,19 @@ class Settings(BaseServiceSettings):
     # app/services/ai/remote_provider_config.py's module docstring.
     review_service_config_max_stale_seconds: float = Field(
         default=300.0, alias="REVIEW_SERVICE_CONFIG_MAX_STALE_SECONDS"
+    )
+    # AI-COMMON-6: after a failed refresh attempt, suppresses further
+    # refresh ATTEMPTS (never the underlying bounded-stale serving policy
+    # above) for this many seconds — the fix for the refresh-storm/
+    # request-level-hammering gap AI-COMMON-5 FIX-A intentionally left
+    # open. Cooldown only controls whether `RemoteProviderConfigCache`
+    # calls Review Service again; it never resets `_cached_at`, never
+    # extends the max-stale bound, and is cleared immediately by the next
+    # successful refresh. A short fixed value (not exponential backoff)
+    # is sufficient here — see remote_provider_config.py's module
+    # docstring for the full single-flight + cooldown design.
+    review_service_config_refresh_failure_cooldown_seconds: float = Field(
+        default=5.0, alias="REVIEW_SERVICE_CONFIG_REFRESH_FAILURE_COOLDOWN_SECONDS", gt=0
     )
 
 

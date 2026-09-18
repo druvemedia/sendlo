@@ -111,3 +111,42 @@ async def test_get_effective_providers_never_sends_a_local_api_key():
     sent_headers = {k.lower(): v for k, v in route.calls.last.request.headers.items()}
     assert "x-api-key" not in sent_headers
     assert "gmb_openai_api_key" not in str(sent_headers)
+
+
+# ----------------------------------------------------------------------
+# AI-COMMON-6: the shared internal credential must never reach logs, on
+# either the success or every failure path this client has.
+# ----------------------------------------------------------------------
+_SECRET = "test-shared-credential-should-never-be-logged"
+
+
+@respx.mock
+async def test_credential_never_logged_on_success(caplog):
+    respx.get(_EFFECTIVE_URL).mock(return_value=httpx.Response(200, json={"data": {"providers": []}}))
+    with caplog.at_level("DEBUG"):
+        await _client(admin_service_credential=_SECRET).get_effective_providers()
+    assert _SECRET not in caplog.text
+
+
+@respx.mock
+async def test_credential_never_logged_on_non_200(caplog):
+    respx.get(_EFFECTIVE_URL).mock(return_value=httpx.Response(401, json={"detail": "nope"}))
+    with caplog.at_level("DEBUG"):
+        await _client(admin_service_credential=_SECRET).get_effective_providers()
+    assert _SECRET not in caplog.text
+
+
+@respx.mock
+async def test_credential_never_logged_on_connection_error(caplog):
+    respx.get(_EFFECTIVE_URL).mock(side_effect=httpx.ConnectError("connection refused"))
+    with caplog.at_level("DEBUG"):
+        await _client(admin_service_credential=_SECRET).get_effective_providers()
+    assert _SECRET not in caplog.text
+
+
+@respx.mock
+async def test_credential_never_logged_on_malformed_response(caplog):
+    respx.get(_EFFECTIVE_URL).mock(return_value=httpx.Response(200, content=b"not json"))
+    with caplog.at_level("DEBUG"):
+        await _client(admin_service_credential=_SECRET).get_effective_providers()
+    assert _SECRET not in caplog.text

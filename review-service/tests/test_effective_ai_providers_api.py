@@ -74,6 +74,53 @@ def test_rejects_wrong_credential():
     assert resp.status_code == 401
 
 
+def test_rejects_malformed_authorization_header_missing_bearer_prefix():
+    """AI-COMMON-6: a header holding the right credential but the wrong
+    scheme (or no scheme at all) must still be rejected — the dependency
+    requires the literal `Bearer ` prefix, not just a matching value
+    anywhere in the header."""
+    real_credential = get_settings().admin_service_credential
+    with TestClient(app) as client:
+        no_scheme = client.get(_EFFECTIVE_BASE, headers={"Authorization": real_credential})
+        wrong_scheme = client.get(_EFFECTIVE_BASE, headers={"Authorization": f"Basic {real_credential}"})
+        no_space = client.get(_EFFECTIVE_BASE, headers={"Authorization": f"Bearer{real_credential}"})
+    assert no_scheme.status_code == 401
+    assert wrong_scheme.status_code == 401
+    assert no_space.status_code == 401
+
+
+def test_rejects_credential_passed_as_query_parameter():
+    """The credential is read exclusively from the `Authorization` header
+    (`fastapi.Header`) — a request that only supplies it as a query
+    parameter must be treated as unauthenticated, not accidentally
+    accepted."""
+    real_credential = get_settings().admin_service_credential
+    with TestClient(app) as client:
+        resp = client.get(f"{_EFFECTIVE_BASE}?admin_service_credential={real_credential}")
+    assert resp.status_code == 401
+
+
+def test_credential_never_appears_in_response_body():
+    real_credential = get_settings().admin_service_credential
+    with TestClient(app) as client:
+        missing = client.get(_EFFECTIVE_BASE)
+        wrong = client.get(_EFFECTIVE_BASE, headers={"Authorization": "Bearer wrong"})
+        ok = client.get(_EFFECTIVE_BASE, headers=_peer_headers())
+    for resp in (missing, wrong, ok):
+        assert real_credential not in resp.text
+
+
+def test_effective_endpoint_is_get_only():
+    """AI-COMMON-6: the internal effective-config contract must remain
+    strictly read-only — no verb other than GET should be routed here at
+    all (FastAPI returns 405 for a defined path with an unsupported
+    method, distinct from 404 for an undefined path)."""
+    with TestClient(app) as client:
+        assert client.post(_EFFECTIVE_BASE, headers=_peer_headers()).status_code in (404, 405)
+        assert client.put(_EFFECTIVE_BASE, json={}, headers=_peer_headers()).status_code in (404, 405)
+        assert client.delete(_EFFECTIVE_BASE, headers=_peer_headers()).status_code in (404, 405)
+
+
 def test_accepts_plain_peer_credential_without_admin_identity_headers():
     """Unlike the admin GET/PUT routes, this route must NOT require
     X-Admin-Service-Identity / X-Admin-User-ID — GMB is not admin-service
