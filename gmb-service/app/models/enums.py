@@ -28,3 +28,15 @@ class ReviewSyncStatus(str, Enum):
     OK = "OK"  # every page fetched successfully
     PARTIAL = "PARTIAL"  # at least one page synced before a later page failed
     FAILED = "FAILED"  # failed before any page synced this attempt
+
+
+class GmbReplyGenerationStatus(str, Enum):
+    """Outcome of one AI reply-generation attempt (AI-COMMON-3).
+
+    A small, stable, Sendlo-owned set — modeled as a native Postgres enum,
+    same reasoning as `ReviewSyncStatus` (contrast `GmbReview.reply_state`,
+    which is Google's own growing enum and stays a plain string).
+    """
+
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"

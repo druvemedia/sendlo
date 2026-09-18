@@ -23,11 +23,13 @@ from app.core.google_client import google_client
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.db.session import database
+from app.services.ai.provider_config import has_usable_provider
 from sendlo_shared.app_factory import create_app
-from sendlo_shared.logging import configure_logging
+from sendlo_shared.logging import configure_logging, get_logger
 
 settings = get_settings()
 configure_logging(settings.service_name, settings.log_level)
+logger = get_logger("gmb-service.health")
 
 
 @asynccontextmanager
@@ -38,10 +40,27 @@ async def lifespan(app: FastAPI):
     await database.dispose()
 
 
+async def _ai_generation_ready() -> bool:
+    """AI-COMMON-3: CONFIGURATION READINESS ONLY — is there a usable
+    reply-generation path? True when running the built-in `template`
+    generator, or when `GMB_REPLY_AI_PROVIDER` names a real provider with
+    its matching `GMB_*_API_KEY` present. ZERO network calls — never a
+    paid provider request. Mirrors review-service's own
+    `_ai_generation_ready` exactly."""
+    try:
+        if settings.gmb_reply_ai_provider == "template":
+            return True
+        return has_usable_provider(settings)
+    except Exception as exc:  # noqa: BLE001 - a health check must never raise
+        logger.warning("ai_health_check_failed", extra={"error_type": type(exc).__name__})
+        return False
+
+
 async def health_check() -> dict[str, bool]:
     return {
         "database": await database.check_connection(),
         "redis": await redis_client.check_connection(),
+        "ai_generation": await _ai_generation_ready(),
     }
 
 

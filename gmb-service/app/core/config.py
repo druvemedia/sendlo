@@ -181,6 +181,51 @@ class Settings(BaseServiceSettings):
         default="gmb_review_discovered_events", alias="GMB_REVIEW_DISCOVERED_QUEUE"
     )
 
+    # --- AI-COMMON-3: review-reply generation ---
+    # Provider-neutral execution (adapters, fallback router, error
+    # taxonomy) lives in `sendlo_ai` (see
+    # docs/AI_COMMON_ARCHITECTURE_AUDIT.md). `template` (default) is the
+    # deterministic non-AI stub used for dev/CI/offline — no SDK, no
+    # network call, exactly review-service's own RC-1 bootstrap pattern.
+    # `none` disables generation cleanly. A real value (openai/gemini/xai)
+    # additionally needs its matching GMB_*_API_KEY below.
+    #
+    # AI-COMMON-5 owns cross-service provider-configuration reading; this
+    # is a deliberately temporary, env-only, single-provider seam (no DB
+    # table, no admin API, no second source of truth) — see
+    # app/services/ai/provider_config.py's module docstring.
+    gmb_reply_ai_provider: str = Field(default="template", alias="GMB_REPLY_AI_PROVIDER")
+    gmb_reply_ai_model: str = Field(default="", alias="GMB_REPLY_AI_MODEL")
+    gmb_openai_api_key: str = Field(default="", alias="GMB_OPENAI_API_KEY")
+    gmb_gemini_api_key: str = Field(default="", alias="GMB_GEMINI_API_KEY")
+    gmb_xai_api_key: str = Field(default="", alias="GMB_XAI_API_KEY")
+
+    # Same shape as review-service's REVIEW_AI_PROVIDER_TIMEOUT_SECONDS /
+    # REVIEW_AI_CHAIN_TIMEOUT_SECONDS / REVIEW_AI_LOCK_TTL_MARGIN_SECONDS —
+    # independently configurable, not shared values, per
+    # docs/AI_COMMON_ARCHITECTURE_AUDIT.md §20 (each consumer owns its own
+    # deadline; ai-lib only owns the mechanism).
+    gmb_reply_ai_provider_timeout_seconds: float = Field(
+        default=15.0, alias="GMB_REPLY_AI_PROVIDER_TIMEOUT_SECONDS"
+    )
+    gmb_reply_ai_chain_timeout_seconds: float = Field(
+        default=45.0, alias="GMB_REPLY_AI_CHAIN_TIMEOUT_SECONDS"
+    )
+    gmb_reply_ai_lock_ttl_margin_seconds: int = Field(
+        default=40, alias="GMB_REPLY_AI_LOCK_TTL_MARGIN_SECONDS"
+    )
+    gmb_reply_ai_max_output_tokens: int = Field(default=400, alias="GMB_REPLY_AI_MAX_OUTPUT_TOKENS")
+    # Sendlo's own operational cap — not asserted as Google's exact reply
+    # length limit (unverified here; see AI-COMMON-4's own note on not
+    # assuming unverified provider/platform limits).
+    gmb_reply_ai_output_max_chars: int = Field(default=1500, alias="GMB_REPLY_AI_OUTPUT_MAX_CHARS")
+    # Smallest common protection against runaway retries for one review —
+    # mirrors review-service's REVIEW_AI_MAX_ATTEMPTS_PER_SESSION in spirit,
+    # not value (see docs/AI_COMMON_ARCHITECTURE_AUDIT.md §19).
+    gmb_reply_ai_max_attempts_per_review: int = Field(
+        default=5, alias="GMB_REPLY_AI_MAX_ATTEMPTS_PER_REVIEW"
+    )
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -1,0 +1,70 @@
+"""Persistence for `GmbReplyGenerationAttempt` (AI-COMMON-3). The
+generation lock, caps, validation, and provider selection all live in
+`GmbReplyGenerationService` — this repo only reads/writes rows. Mirrors
+review-service's `GeneratedReviewRepository`.
+
+Rows are append-only. `set_current` moves the single `is_current` pointer
+(partial-unique per review); a lost race there raises `IntegrityError`,
+which the service maps to a 409.
+"""
+
+import uuid
+
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
+
+
+class GmbReplyGenerationAttemptRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get_current(self, gmb_review_id: uuid.UUID) -> GmbReplyGenerationAttempt | None:
+        return await self._session.scalar(
+            select(GmbReplyGenerationAttempt).where(
+                GmbReplyGenerationAttempt.gmb_review_id == gmb_review_id,
+                GmbReplyGenerationAttempt.is_current.is_(True),
+            )
+        )
+
+    async def count_for_review(self, gmb_review_id: uuid.UUID) -> int:
+        return int(
+            await self._session.scalar(
+                select(func.count())
+                .select_from(GmbReplyGenerationAttempt)
+                .where(GmbReplyGenerationAttempt.gmb_review_id == gmb_review_id)
+            )
+            or 0
+        )
+
+    async def next_attempt(self, gmb_review_id: uuid.UUID) -> int:
+        current_max = await self._session.scalar(
+            select(func.max(GmbReplyGenerationAttempt.attempt)).where(
+                GmbReplyGenerationAttempt.gmb_review_id == gmb_review_id
+            )
+        )
+        return int(current_max or 0) + 1
+
+    async def create(self, **kwargs) -> GmbReplyGenerationAttempt:
+        row = GmbReplyGenerationAttempt(**kwargs)
+        self._session.add(row)
+        await self._session.flush()
+        return row
+
+    async def set_current(self, gmb_review_id: uuid.UUID, row: GmbReplyGenerationAttempt) -> None:
+        """Make `row` the single current reply for the review, demoting
+        whatever was current. A concurrent writer that also tries this
+        trips `uq_gmb_reply_generation_attempts_current` — the caller maps
+        that `IntegrityError` to a 409."""
+        await self._session.execute(
+            update(GmbReplyGenerationAttempt)
+            .where(
+                GmbReplyGenerationAttempt.gmb_review_id == gmb_review_id,
+                GmbReplyGenerationAttempt.is_current.is_(True),
+                GmbReplyGenerationAttempt.id != row.id,
+            )
+            .values(is_current=False)
+        )
+        row.is_current = True
+        await self._session.flush()

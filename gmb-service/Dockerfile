@@ -1,5 +1,5 @@
 # Build context is the `backend/` directory (see docker-compose.yml) so that
-# both this service and `shared-lib` are visible to the build.
+# this service, `shared-lib`, and `ai-lib` are all visible to the build.
 FROM python:3.13-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -13,6 +13,8 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY shared-lib /shared-lib
+# AI-COMMON-3: provider-neutral AI infrastructure (see ai-lib/README.md).
+COPY ai-lib /ai-lib
 COPY gmb-service/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 

@@ -7,15 +7,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.google_client import google_client
+from app.core.redis import redis_client
 from app.db.session import get_db
 from app.repositories.automation_settings_repository import AutomationSettingsRepository
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_reply_generation_attempt_repository import (
+    GmbReplyGenerationAttemptRepository,
+)
 from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
+from app.services.ai.factory import get_reply_generator
 from app.services.automation_settings_service import AutomationSettingsService
 from app.services.business_context_service import BusinessContextService
+from app.services.gmb_reply_generation_service import GmbReplyGenerationService
 from app.services.location_service import LocationService
 from app.services.oauth_service import GmbOAuthService
 from app.services.review_query_service import ReviewQueryService
@@ -60,6 +66,20 @@ def get_review_query_service(db: AsyncSession = Depends(get_db)) -> ReviewQueryS
     return ReviewQueryService(
         location_repo=GmbLocationRepository(db),
         review_repo=GmbReviewRepository(db),
+    )
+
+
+def get_reply_generation_service(db: AsyncSession = Depends(get_db)) -> GmbReplyGenerationService:
+    return GmbReplyGenerationService(
+        db=db,
+        settings=settings,
+        redis_client=redis_client,
+        location_repo=GmbLocationRepository(db),
+        review_repo=GmbReviewRepository(db),
+        context_repo=BusinessContextRepository(db),
+        automation_repo=AutomationSettingsRepository(db),
+        attempt_repo=GmbReplyGenerationAttemptRepository(db),
+        generator=get_reply_generator(settings),
     )
 
 

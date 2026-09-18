@@ -14,6 +14,13 @@ python-json-logger>=2.0.7
 orjson>=3.10.7
 cryptography>=43.0.0
 
+# AI-COMMON-3: provider-neutral AI infrastructure (adapters, fallback
+# router, error taxonomy) — see ../ai-lib. Brings openai/google-genai in
+# transitively via ai-lib's own pyproject.toml; gmb-service had no prior
+# direct pin of its own to preserve (unlike review-service, which kept
+# its pre-existing pins alongside this line).
+-e ../ai-lib
+
 -e ../shared-lib
 
 pytest>=8.3.3
