@@ -9,24 +9,27 @@ mutated, and an in-progress session keeps the version it pinned.
 Two addressing scopes, orthogonal to who's asking:
   - **service** (RC-2, legacy): drafts the questionnaire for one `Service`.
     Owner and admin variants both exist; this is unchanged by RC-9.
-  - **niche** (RC-8/RC-9): drafts the single **combined** questionnaire for
-    an entire `Niche` — the one a customer answers regardless of how many
-    services they selected under it. RC-9 locked the shape: exactly 4
-    questions with fixed SEMANTIC roles — Q1 = main service/product/
-    treatment/experience, Q2 = staff/team/service delivery, Q3 = overall
-    experience, Q4 always the fixed "Anything you'd like to add?" (never
-    generated — appended by this module, see `_COMBINED_Q4_PROMPT`). The
-    role guarantee for Q1-Q3 is enforced by passing
-    `QuestionnaireGenerationInput.combined=True` for this scope — the
-    deterministic `TemplateQuestionnaireGenerator` branches on that flag
-    to produce role-correct questions (see its own docstring) rather than
-    depending on an LLM to infer the right structure; wording still varies
-    per niche purely through the niche's own name, never a niche-name
-    branch. `_generate` rejects a niche draft that doesn't come out to
-    exactly 4 after Q4 is appended, and `_publish` re-checks it defensively
-    so a hand-crafted or legacy row can never go live malformed.
-    `QuestionnaireService` no longer truncates at read-time (RC-8 did,
-    capping at 1) — the published artifact is now guaranteed correct by
+  - **niche** (RC-8/RC-9/RC-10): drafts the single **combined**
+    questionnaire for an entire `Niche` — the one a customer answers
+    regardless of how many services they selected under it. RC-10 locked
+    the shape: exactly 3 questions with fixed SEMANTIC roles — Q1 = main
+    service/product/treatment/experience, Q2 = staff/team/service
+    delivery, Q3 = overall experience. There is deliberately no 4th
+    question here: the Collector's existing final "Anything you'd like to
+    add?" step (separate — customer free-text words, unrelated to this
+    `Question`/`SessionAnswer` mechanism) already covers that, so RC-9's
+    fixed Q4 (added, then immediately reverted here) was pure duplicate
+    UX, not a missing capability. The role guarantee for Q1-Q3 is enforced
+    by passing `QuestionnaireGenerationInput.combined=True` for this
+    scope — the deterministic `TemplateQuestionnaireGenerator` branches on
+    that flag to produce role-correct questions (see its own docstring,
+    unchanged by RC-10) rather than depending on an LLM to infer the right
+    structure; wording still varies per niche purely through the niche's
+    own name, never a niche-name branch. `_generate` rejects a niche draft
+    that doesn't come out to exactly 3, and `_publish` re-checks it
+    defensively so a hand-crafted or legacy row can never go live
+    malformed. `QuestionnaireService` does not truncate at read-time (RC-8
+    did, capping at 1) — the published artifact is guaranteed correct by
     construction, so runtime just serves it as-is.
 
   RC-9 product decision: **niche-scoped generation is admin-only.** There
@@ -59,7 +62,7 @@ from dataclasses import asdict, dataclass
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.models.enums import QuestionKind, QuestionSetGeneratedBy, QuestionSetVersionStatus
+from app.models.enums import QuestionSetGeneratedBy, QuestionSetVersionStatus
 from app.models.niche import Niche
 from app.models.question_set import QuestionSet, QuestionSetVersion
 from app.models.service import Service
@@ -92,16 +95,15 @@ logger = get_logger("review-service.questionnaire_draft")
 _NOT_AVAILABLE = "This service is not available for questionnaire generation"
 _NICHE_NOT_AVAILABLE = "This niche is not available for questionnaire generation"
 
-# RC-9 locked product decision: a niche's combined questionnaire is always
-# exactly 4 questions — Q1-Q3 come from the generator (niche-appropriate,
-# adaptable), Q4 is this fixed string, appended here rather than ever asked
-# of the generator (a real LLM provider could easily drift on wording; the
-# product spec requires an exact match). The generator is asked for exactly
-# 3, then this is appended, then the combined 4 are validated together
-# (see `_generate`) — never a truncation of something larger.
-_COMBINED_Q1_TO_Q3_COUNT = 3
-_COMBINED_TOTAL_QUESTIONS = 4
-_COMBINED_Q4_PROMPT = "Anything you'd like to add?"
+# RC-10 locked product decision: a niche's combined questionnaire is
+# always exactly these 3 questions (Q1-Q3, niche-appropriate/adaptable via
+# the generator). RC-9 had briefly appended a fixed 4th "Anything you'd
+# like to add?" question here; removed — the Collector's existing final
+# "your words" step already asks exactly that as a separate, unrelated
+# free-text field (`ReviewCollection.customer_words`, not a `Question`
+# row), so a 4th questionnaire question was pure duplicate UX, not a real
+# gap. Do not reintroduce it.
+_COMBINED_TOTAL_QUESTIONS = 3
 
 
 @dataclass
@@ -312,11 +314,11 @@ class QuestionnaireDraftService:
         def _cap(value):
             return value[:cap] if isinstance(value, str) else value
 
-        # RC-9: a niche's combined questionnaire is Q1-Q3 (generated) + a
-        # fixed Q4 appended below — so exactly 3 is requested here, never 4;
-        # the legacy per-service path is unchanged (settings-driven default).
+        # RC-10: a niche's combined questionnaire is exactly Q1-Q3
+        # (generated, no 4th question appended) — the legacy per-service
+        # path is unchanged (settings-driven default).
         requested_max_questions = (
-            _COMBINED_Q1_TO_Q3_COUNT
+            _COMBINED_TOTAL_QUESTIONS
             if scope.is_niche_scope
             else self._settings.questionnaire_ai_max_questions
         )
@@ -405,27 +407,18 @@ class QuestionnaireDraftService:
             }
             for q in result.questions
         ]
-        if scope.is_niche_scope:
-            # The fixed closing question — never asked of the generator
-            # (an LLM could drift on exact wording; the product spec
-            # requires an exact match), always the last of the 4.
-            raw.append(
-                {
-                    "kind": QuestionKind.TEXT.value,
-                    "prompt": _COMBINED_Q4_PROMPT,
-                    "required": False,
-                    "max_length": None,
-                    "options": [],
-                }
-            )
+        # RC-10: no 4th question is ever appended for a niche scope — the
+        # Collector's separate "your words" step already covers "anything
+        # you'd like to add", so the combined questionnaire is exactly
+        # Q1-Q3 as the generator produced them.
 
         # Same domain validation as manual catalog data. For the real-provider
         # path the router already ran this exact check (and applied the one
         # allowed fallback); this call re-derives the normalised list to
         # persist and is guaranteed to pass. For the template path it is the
         # real gate. For a niche scope, this only enforces the UPPER bound
-        # (<=4) — the exact-count check right after catches a generator that
-        # under-produced (e.g. only 2 of the requested 3 Q1-Q3).
+        # (<=3) — the exact-count check right after catches a generator that
+        # under-produced (e.g. only 2 of the requested 3).
         try:
             normalized = validate_and_normalize_questions(
                 raw,
@@ -435,13 +428,6 @@ class QuestionnaireDraftService:
                 raise ValidationException(
                     f"A combined niche questionnaire must have exactly "
                     f"{_COMBINED_TOTAL_QUESTIONS} questions (got {len(normalized)})"
-                )
-            if scope.is_niche_scope and normalized[-1]["prompt"] != _COMBINED_Q4_PROMPT:
-                # Unreachable given the append above, but a future change to
-                # this method must never silently let the fixed closing
-                # question drift or move — fail loudly instead.
-                raise ValidationException(
-                    "The combined questionnaire's last question must be the fixed closing question"
                 )
         except ValidationException as exc:
             await _record_failure(

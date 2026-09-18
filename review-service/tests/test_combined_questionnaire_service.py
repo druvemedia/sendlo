@@ -1,11 +1,14 @@
-"""RC-8/RC-9: the combined-questionnaire product decision.
+"""RC-8/RC-9/RC-10: the combined-questionnaire product decision.
 
 Selecting N services/experience-options must:
   - store ALL N selections (never discarded, never split into separate
     sessions/flows), and surface ALL N to `ReviewGenerationInput.services`
   - but drive exactly ONE small, niche-agnostic questionnaire — the
-    question count must NOT scale with N, and (RC-9) is always exactly 4
-    (Q1-Q3 niche-appropriate, Q4 the fixed closing question).
+    question count must NOT scale with N, and (RC-10) is always exactly 3
+    (Q1-Q3, niche-appropriate). RC-9 briefly added a fixed 4th "Anything
+    you'd like to add?" question; RC-10 removed it — the Collector's
+    separate, pre-existing final "your words" step already asks exactly
+    that, so a 4th questionnaire question was duplicate UX, not a gap.
 
 A niche with no combined `QuestionSet` configured yet must fall back to
 the pre-RC-8 per-service behaviour (already covered exhaustively by
@@ -32,7 +35,6 @@ from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from app.repositories.review_session_repository import ReviewSessionRepository
 from app.repositories.session_questionnaire_repository import SessionQuestionnaireRepository
 from app.services.ai.input import ReviewGenerationInput
-from app.services.questionnaire_draft_service import _COMBINED_Q4_PROMPT
 from app.services.questionnaire_service import AnswerInput, QuestionnaireService
 from sendlo_shared.exceptions import NotFoundException, ValidationException
 from tests._rc2_helpers import seed_business_ready, seed_google_session
@@ -71,10 +73,10 @@ def _answers_for(summary: dict) -> list[AnswerInput]:
 
 
 # ----------------------------------------------------------------------
-# 1-4: N selections -> exactly FOUR questions, for N in {1, 2, 3, 5, 10}
+# 1-4: N selections -> exactly THREE questions, for N in {1, 2, 3, 5, 10}
 # ----------------------------------------------------------------------
 @pytest.mark.parametrize("n", [1, 2, 3, 5, 10])
-async def test_n_selections_yield_exactly_four_questions(db_session, n):
+async def test_n_selections_yield_exactly_three_questions(db_session, n):
     all_slugs = [f"option-{i}" for i in range(max(n, 10))]
     niche, services, _ = await seed_niche_with_combined_questionnaire(
         db_session,
@@ -90,10 +92,14 @@ async def test_n_selections_yield_exactly_four_questions(db_session, n):
     summary = await _svc(db_session).select_services(
         campaign.public_token, session_token=session.session_token, service_ids=[s.id for s in chosen]
     )
-    assert summary["question_count"] == 4
-    assert len(summary["questions"]) == 4
+    assert summary["question_count"] == 3
+    assert len(summary["questions"]) == 3
     assert summary["questions"][0]["prompt"] == "What did you like most?"  # Q1
-    assert summary["questions"][-1]["prompt"] == _COMBINED_Q4_PROMPT  # Q4, always fixed
+    # RC-10: no 4th question — the Collector's separate final "your words"
+    # step covers "anything you'd like to add" instead.
+    assert not any(
+        q["prompt"] == "Anything you'd like to add?" for q in summary["questions"]
+    )
     # All N selections stored regardless of N — never discarded, never
     # split into a separate questionnaire per selection.
     rows = await SessionQuestionnaireRepository(db_session).list_selected_services(session.id)
@@ -120,7 +126,7 @@ async def test_all_selections_are_stored_regardless_of_question_count(db_session
     summary = await svc.select_services(
         campaign.public_token, session_token=session.session_token, service_ids=[s.id for s in chosen]
     )
-    assert summary["question_count"] == 4  # the questionnaire stays combined (fixed 4)...
+    assert summary["question_count"] == 3  # the questionnaire stays combined (fixed 3)...
 
     rows = await SessionQuestionnaireRepository(db_session).list_selected_services(session.id)
     assert {r.service_id for r in rows} == {s.id for s in chosen}  # ...but nothing was dropped
@@ -184,7 +190,7 @@ async def test_answer_to_the_combined_question_is_stored_normally(db_session):
     after = await svc.submit_answers(
         campaign.public_token, session_token=session.session_token, answers=_answers_for(summary)
     )
-    assert after["answered_count"] == 4  # all 4 questions answered, not just one
+    assert after["answered_count"] == 3  # all 3 questions answered, not just one
     assert after["questions"][0]["answer"] == {"text": "Staff"}
     outcome = await svc.complete(campaign.public_token, session_token=session.session_token)
     assert outcome.already_complete is False
@@ -245,9 +251,8 @@ async def test_generic_niches_are_driven_by_data_not_niche_name(db_session):
         summary = await _svc(db_session).select_services(
             campaign.public_token, session_token=session.session_token, service_ids=[s.id for s in chosen]
         )
-        assert summary["question_count"] == 4
+        assert summary["question_count"] == 3
         assert summary["questions"][0]["prompt"] == expected_prompt
-        assert summary["questions"][-1]["prompt"] == _COMBINED_Q4_PROMPT
     # No niche name ("salon"/"restaurant"/"dentist"/"gym"/"home") appears
     # anywhere in questionnaire_service.py driving this — see the grep-based
     # architecture audit; this test only proves the *data* differs per niche.
@@ -395,4 +400,4 @@ async def test_combined_pin_survives_a_later_republish(db_session):
 
     after = await svc.get_questionnaire(campaign.public_token, session_token=session.session_token)
     assert after["questions"][0]["prompt"] == "What did you like most?"  # still pinned to v1
-    assert after["question_count"] == 4  # v1's full 4, unaffected by v2 having only 1
+    assert after["question_count"] == 3  # v1's full 3, unaffected by v2 having only 1

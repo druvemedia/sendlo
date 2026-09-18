@@ -444,7 +444,8 @@ async def test_niche_questionnaire_draft_lifecycle_generate_publish(client):
     — same audit + lifecycle contract, addressed by `niche_id` (readily
     available from the upsert response, unlike a service id) instead of
     `service_id`. Also confirms the published combined questionnaire is
-    ONE question, per the locked product decision."""
+    exactly THREE questions with no 4th "Anything you'd like to add?"
+    question, per the locked product decision (RC-10)."""
     admin_user, token = await create_real_admin(roles=["SUPER_ADMIN"])
     slug = f"test-niche-{uuid.uuid4().hex[:8]}"
     catalog_response = client.put(
@@ -468,8 +469,10 @@ async def test_niche_questionnaire_draft_lifecycle_generate_publish(client):
     assert draft["status"] == "DRAFT"
     assert draft["generated_by"] == "AI"
     assert draft["business_id"] is None  # the niche's global template
-    assert draft["question_count"] == 4  # RC-9: combined questionnaire is exactly 4 questions
-    assert draft["questions"][-1]["prompt"] == "Anything you'd like to add?"
+    assert draft["question_count"] == 3  # RC-10: combined questionnaire is exactly 3 questions
+    # RC-10: no 4th "Anything you'd like to add?" question — the
+    # Collector's separate final "your words" step covers that instead.
+    assert not any(q["prompt"] == "Anything you'd like to add?" for q in draft["questions"])
     version_id = draft["id"]
 
     list_response = client.get(
@@ -483,7 +486,7 @@ async def test_niche_questionnaire_draft_lifecycle_generate_publish(client):
         headers=auth_header(token),
     )
     assert get_response.status_code == 200
-    assert get_response.json()["data"]["question_count"] == 4
+    assert get_response.json()["data"]["question_count"] == 3
 
     publish_response = client.post(
         f"/api/v1/admin/review/catalog/niches/{niche_id}/questionnaire-drafts/{version_id}/publish",

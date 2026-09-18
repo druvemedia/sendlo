@@ -23,12 +23,15 @@ RC-9: a niche's combined questionnaire is admin-authored only — there is
 no per-business override competing with it (see
 `QuestionnaireDraftService`'s module docstring for why that was removed).
 Resolution is therefore a single step: `business.niche_id` → that niche's
-one PUBLISHED combined version. RC-9 also moved the "exactly 4 questions"
+one PUBLISHED combined version. RC-9 also moved the "exactly N questions"
 enforcement to publish-time (`QuestionnaireDraftService._generate`/
 `_publish`) — the published artifact is guaranteed correct by
 construction, so this module no longer truncates at read-time (RC-8 did,
 capping at 1 question); `_session_questions` just serves whatever is
-pinned.
+pinned. RC-10 corrected N from 4 to 3 — no 4th "Anything you'd like to
+add?" question, since the Collector's separate final "your words" step
+already asks exactly that; nothing in this module changed for that, since
+it already just serves whatever the published version pinned.
 
 Fallback: a niche with no combined `QuestionSet` configured yet falls back
 to the original RC-2 behaviour untouched — one `QuestionSetVersion`
@@ -381,10 +384,10 @@ class QuestionnaireService:
         (rendering), so the two can never disagree about what the
         customer is actually being asked.
 
-        RC-9: no truncation happens here. A niche-scoped PUBLISHED version
-        is guaranteed to have exactly 4 questions by construction —
+        RC-9/RC-10: no truncation happens here. A niche-scoped PUBLISHED
+        version is guaranteed to have exactly 3 questions by construction —
         `QuestionnaireDraftService._generate` rejects a draft that isn't
-        exactly 4, and `_publish` re-checks before allowing it to go
+        exactly 3, and `_publish` re-checks before allowing it to go
         live — so this simply serves everything pinned. Legacy per-service
         sets were never capped and still aren't.
         """

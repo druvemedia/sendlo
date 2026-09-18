@@ -1,4 +1,4 @@
-"""RC-9: Super Admin is the SOLE authority for a niche's combined
+"""RC-9/RC-10: Super Admin is the SOLE authority for a niche's combined
 questionnaire, built on the same `QuestionnaireDraftService` engine as
 RC-2's per-service drafts — no separate AI generation engine, no new admin
 system. There is no business-owner override of a niche's combined
@@ -6,9 +6,15 @@ questionnaire anymore (RC-8 briefly added one; RC-9 removed it as a
 product decision — see the module docstring in
 `questionnaire_draft_service.py`).
 
+RC-10: the combined questionnaire is exactly 3 questions (Q1-Q3), not 4.
+RC-9 briefly added a fixed 4th "Anything you'd like to add?" question;
+removed — the Collector's existing separate final "your words" step
+already asks exactly that, so a 4th questionnaire question was pure
+duplicate UX.
+
 Covers: admin generates/publishes/discards a niche's global combined
-draft, always ending up with exactly 4 questions (Q1-Q3 generated, Q4 the
-fixed closing question, never generated); the resulting `QuestionSet`
+draft, always ending up with exactly 3 questions with locked semantic
+roles (main offering / staff / overall); the resulting `QuestionSet`
 always has `niche_id` set and `service_id`/`business_id` NULL; count
 enforcement at both generate-time and publish-time; and scope isolation
 (a niche draft can't be fetched through the service-scoped methods or
@@ -36,7 +42,6 @@ from app.services.ai.questionnaire_input import (
 )
 from app.services.business_service import BusinessService
 from app.services.questionnaire_draft_service import (
-    _COMBINED_Q4_PROMPT,
     _COMBINED_TOTAL_QUESTIONS,
     QuestionnaireDraftService,
 )
@@ -94,9 +99,9 @@ async def _fresh_niche(db, *, slug, name, service_slugs):
 
 # ----------------------------------------------------------------------
 # Admin: generate / publish / discard a niche's global combined draft —
-# always exactly 4 questions.
+# always exactly 3 questions (RC-10), never a 4th.
 # ----------------------------------------------------------------------
-async def test_admin_generate_creates_a_niche_scoped_question_set_with_four_questions(db_session):
+async def test_admin_generate_creates_a_niche_scoped_question_set_with_three_questions(db_session):
     niche = await _fresh_niche(
         db_session, slug="solar-installation", name="Solar Panel Installation",
         service_slugs=["installation", "consultation", "support", "product"],
@@ -116,24 +121,23 @@ async def test_admin_generate_creates_a_niche_scoped_question_set_with_four_ques
     assert qs.business_id is None  # RC-9: niches have no business override at all
 
     questions = await catalog.list_questions_for_versions([version.id])
-    assert len(questions) == _COMBINED_TOTAL_QUESTIONS == 4
+    assert len(questions) == _COMBINED_TOTAL_QUESTIONS == 3
 
     # Q1-Q3: niche-appropriate (the real template generator interpolates
     # the niche's own name — data, not a hardcoded branch), generated,
     # non-empty. Exact semantic-role wording is covered in detail by
     # `test_niche_questionnaire_has_correct_semantic_roles` below.
-    for q in questions[:3]:
+    for q in questions:
         assert q.prompt.strip()
 
-    # Q4: exact, fixed, never generated.
-    assert questions[3].prompt == _COMBINED_Q4_PROMPT == "Anything you'd like to add?"
-    assert questions[3].kind is QuestionKind.TEXT
-    assert questions[3].is_required is False
+    # RC-10: no 4th "Anything you'd like to add?" question — the
+    # Collector's separate final "your words" step covers that instead.
+    assert not any("anything you'd like to add" in q.prompt.lower() for q in questions)
 
 
 # ----------------------------------------------------------------------
-# RC-9 follow-up: the fixed SEMANTIC roles (main offering / staff / overall)
-# must hold for every niche — proven with the REAL, non-mocked
+# The fixed SEMANTIC roles (main offering / staff / overall) must hold for
+# every niche — proven with the REAL, non-mocked
 # `TemplateQuestionnaireGenerator` across four unrelated niches, including
 # one nobody could have hardcoded (Solar Panel Installation).
 # ----------------------------------------------------------------------
@@ -153,9 +157,9 @@ async def test_niche_questionnaire_has_correct_semantic_roles(db_session, niche_
         admin_id="admin-1", niche_id=niche.id, context={}, objective=None
     )
     questions = await CatalogRepository(db_session).list_questions_for_versions([version.id])
-    assert len(questions) == 4
+    assert len(questions) == 3
 
-    q1, q2, q3, q4 = questions
+    q1, q2, q3 = questions
 
     # Q1 — main service/product/treatment/experience: mentions what was
     # experienced AND this niche by name, so it reads correctly whether
@@ -180,9 +184,9 @@ async def test_niche_questionnaire_has_correct_semantic_roles(db_session, niche_
     assert q3.kind is QuestionKind.SINGLE_SELECT
     assert q3.is_required is True
 
-    # Q4 — fixed, exact, identical regardless of niche.
-    assert q4.prompt == _COMBINED_Q4_PROMPT == "Anything you'd like to add?"
-    assert q4.is_required is False
+    # RC-10: no 4th question of any kind, fixed or otherwise.
+    for q in questions:
+        assert q.prompt != "Anything you'd like to add?"
 
 
 async def test_semantic_q2_is_identical_across_niches_proving_no_niche_branch(db_session):
@@ -204,6 +208,7 @@ async def test_semantic_q2_is_identical_across_niches_proving_no_niche_branch(db
             admin_id="admin-1", niche_id=niche.id, context={}, objective=None
         )
         questions = await CatalogRepository(db_session).list_questions_for_versions([version.id])
+        assert len(questions) == 3
         prompts.add(questions[1].prompt)
     assert prompts == {"How was your experience with our staff or team?"}
 
@@ -224,7 +229,7 @@ async def test_admin_publish_makes_it_the_niche_global_combined_version(db_sessi
     assert live is not None
     assert live.id == version.id
     questions = await CatalogRepository(db_session).list_questions_for_versions([live.id])
-    assert len(questions) == 4
+    assert len(questions) == 3
 
 
 async def test_admin_republish_archives_the_previous_combined_version(db_session):
@@ -282,9 +287,8 @@ async def test_generating_for_an_unknown_niche_is_rejected(db_session):
 # Question-count enforcement — generate time
 # ----------------------------------------------------------------------
 async def test_generate_rejects_a_generator_that_under_produces(db_session):
-    """The generator is asked for 3 (Q1-Q3); if it returns fewer, the
-    combined total can never reach 4 even after Q4 is appended — this must
-    be rejected, not silently persisted short."""
+    """The generator is asked for exactly 3; if it returns fewer, that
+    must be rejected, not silently persisted short."""
     niche = await _fresh_niche(
         db_session, slug="under-produce", name="Under Produce Co", service_slugs=["a", "b"]
     )
@@ -313,7 +317,7 @@ async def test_generate_rejects_a_generator_that_over_produces(db_session):
 # ----------------------------------------------------------------------
 # Question-count enforcement — publish time (defense in depth)
 # ----------------------------------------------------------------------
-async def test_publish_rejects_a_niche_draft_that_does_not_have_exactly_four_questions(db_session):
+async def test_publish_rejects_a_niche_draft_that_does_not_have_exactly_three_questions(db_session):
     """A malformed niche-scoped draft — however it got created — must
     never be publishable. Constructed directly via the repository to
     simulate a row that bypassed `_generate`'s own enforcement (e.g. an
@@ -340,6 +344,30 @@ async def test_publish_rejects_a_niche_draft_that_does_not_have_exactly_four_que
     assert fresh.status is QuestionSetVersionStatus.DRAFT
 
 
+async def test_publish_rejects_a_niche_draft_with_four_questions_too(db_session):
+    """RC-10 regression guard: a draft that has the OLD (RC-9) 4-question
+    shape — e.g. a row left over from before this change, or a future
+    generator that reintroduces a 4th question — must also be rejected,
+    not accepted because 4 used to be valid."""
+    niche = await _fresh_niche(
+        db_session, slug="four-question-niche", name="Four Question Niche", service_slugs=["a"]
+    )
+    catalog = CatalogRepository(db_session)
+    qs = await catalog.create_question_set(niche_id=niche.id, name="Four", business_id=None)
+    version = await catalog.create_version(
+        question_set_id=qs.id, version=1, status=QuestionSetVersionStatus.DRAFT
+    )
+    for i, prompt in enumerate(["Q1", "Q2", "Q3", "Anything you'd like to add?"]):
+        await catalog.create_question(
+            question_set_version_id=version.id, kind=QuestionKind.TEXT,
+            prompt=prompt, position=i, is_required=False, max_length=None,
+        )
+
+    svc = _draft_service(db_session)
+    with pytest.raises(ValidationException):
+        await svc.publish_admin_niche_draft(admin_id="a1", niche_id=niche.id, version_id=version.id)
+
+
 # ----------------------------------------------------------------------
 # Business owner needs no action — the published niche questionnaire
 # applies automatically, with no per-business override to configure.
@@ -356,7 +384,7 @@ async def test_business_owner_does_not_need_to_generate_or_publish_anything(db_s
     resolved = await CatalogRepository(db_session).get_published_version_for_niche(niche.id)
     assert resolved is not None
     questions = await CatalogRepository(db_session).list_questions_for_versions([resolved.id])
-    assert len(questions) == 4
+    assert len(questions) == 3
     # Confirms this is really the SAME niche-global version an actual
     # customer session under this business would be pinned to.
     _, _, campaign = await seed_business_ready(

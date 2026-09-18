@@ -12,7 +12,6 @@ import uuid
 
 from app.models.enums import QuestionKind, QuestionSetVersionStatus
 from app.repositories.catalog_repository import CatalogRepository
-from app.services.questionnaire_draft_service import _COMBINED_Q4_PROMPT
 from sendlo_shared.utils import utcnow
 
 
@@ -25,11 +24,11 @@ async def seed_niche_with_combined_questionnaire(
     question_prompt: str = "What did you like most?",
 ):
     """A niche with N services and ONE published, niche-scoped (global,
-    business_id=NULL) combined QuestionSet — RC-9: exactly 4 questions
-    (Q1 uses `question_prompt`, Q2/Q3 are generic fillers, Q4 is the real
-    fixed closing question — imported from the service module rather than
-    a second hardcoded literal, so this fixture can never silently drift
-    from what `QuestionnaireDraftService` actually enforces). Returns
+    business_id=NULL) combined QuestionSet — RC-10: exactly 3 questions
+    (Q1 uses `question_prompt`, Q2/Q3 are generic fillers matching the
+    real `TemplateQuestionnaireGenerator`'s combined-mode wording). No 4th
+    question — the Collector's separate final "your words" step covers
+    "anything you'd like to add" instead. Returns
     (niche, {slug: service}, version)."""
     repo = CatalogRepository(db)
     niche = await repo.create_niche(slug=niche_slug, name=niche_name)
@@ -49,7 +48,6 @@ async def seed_niche_with_combined_questionnaire(
         (question_prompt, True),
         ("How was your experience with our staff or team?", True),
         ("How would you describe your overall experience?", True),
-        (_COMBINED_Q4_PROMPT, False),
     ]
     for position, (prompt, required) in enumerate(questions):
         await repo.create_question(

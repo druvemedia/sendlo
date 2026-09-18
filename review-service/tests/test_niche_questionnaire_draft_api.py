@@ -1,15 +1,17 @@
-"""HTTP tests for the RC-8/RC-9 niche-level COMBINED questionnaire surface
-(internal admin only — RC-9 removed the owner/console variant) — the API
-wiring on top of the already-tested `QuestionnaireDraftService` niche
-methods (see `test_niche_questionnaire_draft_service.py`).
+"""HTTP tests for the RC-8/RC-9/RC-10 niche-level COMBINED questionnaire
+surface (internal admin only — RC-9 removed the owner/console variant) —
+the API wiring on top of the already-tested `QuestionnaireDraftService`
+niche methods (see `test_niche_questionnaire_draft_service.py`).
 
 Also doubles as the end-to-end acceptance proof for the product's locked
 invariant: a Super Admin creates a brand-new, unrelated niche purely
 through this generic API (no code change), publishes a combined
-questionnaire of EXACTLY 4 questions, a business owner enables it via the
-ordinary console API (no questionnaire action of any kind), a customer
-selects 3 experience options, and gets exactly 4 questions while all 3
-selections still reach the session record.
+questionnaire of EXACTLY 3 questions (RC-10: no 4th "Anything you'd like
+to add?" question — the Collector's separate final "your words" step
+already covers that), a business owner enables it via the ordinary
+console API (no questionnaire action of any kind), a customer selects 3
+experience options, and gets exactly 3 questions while all 3 selections
+still reach the session record.
 
 Everything here goes through the actual HTTP surface end to end (catalog
 upsert, business/location/campaign creation, service adoption, the public
@@ -105,7 +107,7 @@ def _start_session_and_rate(client: TestClient, *, public_token: str, rating: in
     return session_token
 
 
-def test_admin_generic_niche_end_to_end_multi_selection_stays_four_questions():
+def test_admin_generic_niche_end_to_end_multi_selection_stays_three_questions():
     """Solar Panel Installation: a completely unseen niche, created purely
     through the generic catalog + niche-questionnaire-draft API. No code
     anywhere branches on this niche's name."""
@@ -144,8 +146,10 @@ def test_admin_generic_niche_end_to_end_multi_selection_stays_four_questions():
         gen = client.post(base, json={"objective": "keep it upbeat"}, headers=_admin())
         assert gen.status_code == 200, gen.text
         d = gen.json()["data"]
-        assert d["questions"] and len(d["questions"]) == 4
-        assert d["questions"][-1]["prompt"] == "Anything you'd like to add?"
+        assert d["questions"] and len(d["questions"]) == 3
+        # RC-10: no 4th question — the Collector's separate final "your
+        # words" step covers "anything you'd like to add" instead.
+        assert not any(q["prompt"] == "Anything you'd like to add?" for q in d["questions"])
         version_id = d["id"]
 
         pub = client.post(f"{base}/{version_id}/publish", headers=_admin())
@@ -155,7 +159,7 @@ def test_admin_generic_niche_end_to_end_multi_selection_stays_four_questions():
         combined = detail_after.json()["data"]["combined_questionnaire"]
         assert combined is not None
         assert combined["status"] == "PUBLISHED"
-        assert len(combined["questions"]) == 4
+        assert len(combined["questions"]) == 3
 
         # Business owner side: pick the niche, enable all 3 experience
         # options, go live — the ordinary console flow, no questionnaire
@@ -175,17 +179,17 @@ def test_admin_generic_niche_end_to_end_multi_selection_stays_four_questions():
         )
         assert select.status_code == 200, select.text
         summary = select.json()["data"]
-        # Invariant: N selected = N stored, but exactly 4 questions.
+        # Invariant: N selected = N stored, but exactly 3 questions.
         assert len(summary["services"]) == 3
         assert {s["id"] for s in summary["services"]} == set(service_ids.values())
-        assert summary["question_count"] == 4
-        assert len(summary["questions"]) == 4
-        assert summary["questions"][-1]["prompt"] == "Anything you'd like to add?"
+        assert summary["question_count"] == 3
+        assert len(summary["questions"]) == 3
+        assert not any(q["prompt"] == "Anything you'd like to add?" for q in summary["questions"])
 
         q = client.get(
             f"/api/v1/r/{public_token}/questionnaire", params={"session_token": session_token}
         )
-        assert len(q.json()["data"]["questions"]) == 4
+        assert len(q.json()["data"]["questions"]) == 3
         assert len(q.json()["data"]["services"]) == 3  # all 3 selections still visible here
 
 
