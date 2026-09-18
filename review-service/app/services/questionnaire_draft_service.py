@@ -73,10 +73,10 @@ from app.repositories.questionnaire_generation_attempt_repository import (
     QuestionnaireGenerationAttemptRepository,
 )
 from app.repositories.review_outbox_repository import ReviewOutboxRepository
-from app.services.ai.errors import AIErrorKind, ProviderError
 from app.services.ai.questionnaire_input import QuestionnaireGenerationInput
 from app.services.ai.questionnaire_port import QuestionnaireGenerator
 from app.services.catalog_content import persist_questions, validate_and_normalize_questions
+from sendlo_ai import AIErrorKind, ProviderError
 from sendlo_shared.event_bus import (
     ReviewNicheQuestionnairePublishedEvent,
     ReviewQuestionnairePublishedEvent,

@@ -6,13 +6,13 @@ import pytest
 
 from app.core.config import get_settings
 from app.models.ai_provider_config import AIProviderConfig
-from app.services.ai.errors import AIErrorKind, ProviderError
 from app.services.ai.provider_factory import (
     api_key_for,
     build_router,
     has_usable_provider,
 )
 from app.services.ai_provider_config_service import AIProviderConfigService
+from sendlo_ai import AIErrorKind, ProviderError
 from sendlo_shared.exceptions import ValidationException
 
 

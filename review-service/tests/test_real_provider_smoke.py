@@ -59,19 +59,26 @@ if not os.getenv("REVIEW_SMOKE_REAL_PROVIDERS"):
     )
 
 from app.core.config import get_settings
-from app.services.ai.errors import AIErrorKind, AIOutputRejected, ProviderError
 from app.services.ai.input import GroundedAnswer, ReviewGenerationInput
-from app.services.ai.providers.base import AdapterResult, ProviderAdapter
-from app.services.ai.providers.gemini_adapter import GeminiAdapter
-from app.services.ai.providers.openai_adapter import OpenAIAdapter, XAIAdapter
 from app.services.ai.questionnaire_input import QuestionnaireGenerationInput
 from app.services.ai.review_validation import validate_review_output
-from app.services.ai.router import ProviderPlan, ProviderRouter
 from app.services.ai.router_generators import (
     RouterQuestionnaireGenerator,
     RouterReviewGenerator,
 )
 from app.services.catalog_content import validate_and_normalize_questions
+from sendlo_ai import (
+    AdapterResult,
+    AIErrorKind,
+    AIOutputRejected,
+    GeminiAdapter,
+    OpenAIAdapter,
+    ProviderAdapter,
+    ProviderError,
+    ProviderPlan,
+    ProviderRouter,
+    XAIAdapter,
+)
 
 pytestmark = pytest.mark.asyncio
 

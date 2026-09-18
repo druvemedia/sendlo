@@ -57,11 +57,11 @@ from app.repositories.review_collection_repository import ReviewCollectionReposi
 from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from app.repositories.review_session_repository import ReviewSessionRepository
 from app.repositories.session_questionnaire_repository import SessionQuestionnaireRepository
-from app.services.ai.errors import AIErrorKind, ProviderError, is_retryable_hint
 from app.services.ai.input import GroundedAnswer, ReviewGenerationInput
 from app.services.ai.port import ReviewGenerator
 from app.services.ai.review_validation import validate_review_output
 from app.services.campaign_resolver import CampaignContext, load_flow_session
+from sendlo_ai import AIErrorKind, ProviderError, is_retryable_hint
 from sendlo_shared.event_bus import (
     ReviewEditedEvent,
     ReviewGeneratedEvent,

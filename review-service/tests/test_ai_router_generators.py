@@ -12,15 +12,13 @@ from __future__ import annotations
 
 import pytest
 
-from app.services.ai.errors import AIErrorKind, ProviderError
 from app.services.ai.input import GroundedAnswer, ReviewGenerationInput
-from app.services.ai.providers.base import AdapterResult
 from app.services.ai.questionnaire_input import QuestionnaireGenerationInput
-from app.services.ai.router import ProviderPlan, ProviderRouter
 from app.services.ai.router_generators import (
     RouterQuestionnaireGenerator,
     RouterReviewGenerator,
 )
+from sendlo_ai import AdapterResult, AIErrorKind, ProviderError, ProviderPlan, ProviderRouter
 
 pytestmark = pytest.mark.asyncio
 

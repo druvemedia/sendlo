@@ -16,14 +16,12 @@ from __future__ import annotations
 
 from functools import partial
 
-from app.services.ai.errors import AIOutputRejected
 from app.services.ai.input import ReviewGenerationInput, ReviewGenerationResult
 from app.services.ai.prompts import (
     build_questionnaire_messages,
     build_review_messages,
     questionnaire_json_schema,
 )
-from app.services.ai.providers.base import AdapterResult
 from app.services.ai.questionnaire_input import (
     GeneratedOption,
     GeneratedQuestion,
@@ -31,8 +29,8 @@ from app.services.ai.questionnaire_input import (
     QuestionnaireGenerationResult,
 )
 from app.services.ai.review_validation import validate_review_output
-from app.services.ai.router import ProviderRouter
 from app.services.catalog_content import validate_and_normalize_questions
+from sendlo_ai import AdapterResult, AIOutputRejected, ProviderRouter
 from sendlo_shared.exceptions import ValidationException
 
 

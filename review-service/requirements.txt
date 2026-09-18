@@ -36,6 +36,14 @@ python-multipart>=0.0.12
 openai>=3.8,<4
 google-genai>=2.22,<3
 
+# AI-COMMON-2: the provider adapters, fallback router, and error taxonomy
+# now live in ai-lib (extracted from this service in AI-COMMON-1) — see
+# app/services/ai/provider_factory.py and app/services/ai/router_generators.py.
+# The openai/google-genai pins above are kept (not removed) even though
+# ai-lib's own pyproject.toml declares the same packages, so this service's
+# dependency set stays self-describing without relying on ai-lib's pins.
+-e ../ai-lib
+
 -e ../shared-lib
 
 pytest>=8.3.3
