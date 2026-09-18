@@ -23,6 +23,7 @@ from app.core.google_client import google_client
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.db.session import database
+from app.services.ai.post_provider_config import has_usable_provider as post_has_usable_provider
 from app.services.ai.provider_config import has_usable_provider
 from sendlo_shared.app_factory import create_app
 from sendlo_shared.logging import configure_logging, get_logger
@@ -56,11 +57,25 @@ async def _ai_generation_ready() -> bool:
         return False
 
 
+async def _post_ai_generation_ready() -> bool:
+    """AI-COMMON-4: same configuration-readiness-only contract as
+    `_ai_generation_ready`, for post generation's own independent
+    provider/model seam (`GMB_POST_AI_PROVIDER`)."""
+    try:
+        if settings.gmb_post_ai_provider == "template":
+            return True
+        return post_has_usable_provider(settings)
+    except Exception as exc:  # noqa: BLE001 - a health check must never raise
+        logger.warning("post_ai_health_check_failed", extra={"error_type": type(exc).__name__})
+        return False
+
+
 async def health_check() -> dict[str, bool]:
     return {
         "database": await database.check_connection(),
         "redis": await redis_client.check_connection(),
         "ai_generation": await _ai_generation_ready(),
+        "post_ai_generation": await _post_ai_generation_ready(),
     }
 
 

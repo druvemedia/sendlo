@@ -226,6 +226,27 @@ class Settings(BaseServiceSettings):
         default=5, alias="GMB_REPLY_AI_MAX_ATTEMPTS_PER_REVIEW"
     )
 
+    # --- AI-COMMON-4: Google Business Profile post generation ---
+    # Same seam shape as AI-COMMON-3's review-reply settings above (own
+    # provider/model selection, same shared GMB_*_API_KEY credentials) —
+    # see app/services/ai/post_provider_config.py's module docstring for
+    # why this is a separate provider/model setting rather than reusing
+    # gmb_reply_ai_provider (mirrors review-service's own two independent
+    # settings for review vs. questionnaire generation).
+    gmb_post_ai_provider: str = Field(default="template", alias="GMB_POST_AI_PROVIDER")
+    gmb_post_ai_model: str = Field(default="", alias="GMB_POST_AI_MODEL")
+    gmb_post_ai_provider_timeout_seconds: float = Field(
+        default=15.0, alias="GMB_POST_AI_PROVIDER_TIMEOUT_SECONDS"
+    )
+    gmb_post_ai_chain_timeout_seconds: float = Field(
+        default=45.0, alias="GMB_POST_AI_CHAIN_TIMEOUT_SECONDS"
+    )
+    gmb_post_ai_max_output_tokens: int = Field(default=400, alias="GMB_POST_AI_MAX_OUTPUT_TOKENS")
+    # Sendlo's own operational cap — not asserted as Google's exact post
+    # body length limit (unverified this session; see
+    # gmb_post_generation_service.py's module docstring).
+    gmb_post_ai_output_max_chars: int = Field(default=1500, alias="GMB_POST_AI_OUTPUT_MAX_CHARS")
+
 
 @lru_cache
 def get_settings() -> Settings:

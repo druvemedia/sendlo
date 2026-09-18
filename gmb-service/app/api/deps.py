@@ -13,14 +13,19 @@ from app.repositories.automation_settings_repository import AutomationSettingsRe
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_post_generation_attempt_repository import (
+    GmbPostGenerationAttemptRepository,
+)
 from app.repositories.gmb_reply_generation_attempt_repository import (
     GmbReplyGenerationAttemptRepository,
 )
 from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
 from app.services.ai.factory import get_reply_generator
+from app.services.ai.post_factory import get_post_generator
 from app.services.automation_settings_service import AutomationSettingsService
 from app.services.business_context_service import BusinessContextService
+from app.services.gmb_post_generation_service import GmbPostGenerationService
 from app.services.gmb_reply_generation_service import GmbReplyGenerationService
 from app.services.location_service import LocationService
 from app.services.oauth_service import GmbOAuthService
@@ -80,6 +85,17 @@ def get_reply_generation_service(db: AsyncSession = Depends(get_db)) -> GmbReply
         automation_repo=AutomationSettingsRepository(db),
         attempt_repo=GmbReplyGenerationAttemptRepository(db),
         generator=get_reply_generator(settings),
+    )
+
+
+def get_post_generation_service(db: AsyncSession = Depends(get_db)) -> GmbPostGenerationService:
+    return GmbPostGenerationService(
+        db=db,
+        settings=settings,
+        location_repo=GmbLocationRepository(db),
+        context_repo=BusinessContextRepository(db),
+        attempt_repo=GmbPostGenerationAttemptRepository(db),
+        generator=get_post_generator(settings),
     )
 
 

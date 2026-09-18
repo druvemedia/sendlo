@@ -1,0 +1,298 @@
+"""AI-COMMON-4: AI-assisted Google Business Profile post content —
+generation + persistence only. NO Google publishing (Google Business
+Profile has no post-publishing integration anywhere in this codebase to
+connect to — confirmed by inspection of `app/services/google_client.py`;
+this phase does not add one).
+
+Mirrors `GmbReplyGenerationService`'s (AI-COMMON-3) failure-isolation
+pattern (a FAILED row is persisted and explicitly COMMITTED before
+raising, so it survives the 502) but differs from it in two deliberate
+ways:
+
+1. **No `is_current`/regenerate concept.** A reply attaches to a
+   pre-existing `GmbReview`; a post has no such anchor — the generation
+   call itself creates the draft. Each call independently creates its own
+   row; there is no "the current post for this location" to move a
+   pointer between.
+2. **No Redis mutual-exclusion lock.** The lock in AI-COMMON-3 protects
+   the `is_current` partial-unique index from a concurrent-write race.
+   Since post generation has no shared mutable pointer, two concurrent
+   calls simply create two independent rows — correct, not a race.
+   Anti-abuse protection is a Redis rate limit at the API layer instead
+   (`app/api/v1/posts.py`), matching the same `build_rate_limit_dependency`
+   convention already used for reply generation and OAuth.
+
+`AutomationStatus` (`gmb_automation_settings`) is documented, by its own
+model docstring, as "per-location AI **review-reply** automation
+configuration" — a reply-specific kill switch. Post generation is
+deliberately NOT gated by it; repurposing a reply-scoped switch for an
+unrelated content type would be a scope overreach this phase avoids.
+Ownership (only the location's own owner may generate) is still enforced.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import uuid
+from dataclasses import asdict
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import Settings
+from app.models.enums import GmbPostGenerationStatus, GmbPostType
+from app.models.gmb_location import GmbLocation
+from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
+from app.repositories.business_context_repository import BusinessContextRepository
+from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_post_generation_attempt_repository import (
+    GmbPostGenerationAttemptRepository,
+)
+from app.services.ai.post_input import GMBPostGenerationInput
+from app.services.ai.post_port import GMBPostGenerator
+from sendlo_ai import AIErrorKind, ProviderError, is_retryable_hint
+from sendlo_shared.exceptions import ExternalServiceException, NotFoundException, ValidationException
+from sendlo_shared.logging import get_logger
+from sendlo_shared.utils import utcnow
+
+logger = get_logger("gmb-service.post_generation")
+
+
+class GmbPostGenerationService:
+    def __init__(
+        self,
+        *,
+        db: AsyncSession,
+        settings: Settings,
+        location_repo: GmbLocationRepository,
+        context_repo: BusinessContextRepository,
+        attempt_repo: GmbPostGenerationAttemptRepository,
+        generator: GMBPostGenerator,
+    ) -> None:
+        self._db = db
+        self._settings = settings
+        self._locations = location_repo
+        self._contexts = context_repo
+        self._attempts = attempt_repo
+        self._generator = generator
+
+    async def _load_owned_location(self, *, user_id: uuid.UUID, location_id: uuid.UUID) -> GmbLocation:
+        location = await self._locations.get_owned_by_user(location_id=location_id, user_id=user_id)
+        if location is None:
+            raise NotFoundException("Google Business Profile location not found")
+        return location
+
+    async def get(self, *, user_id: uuid.UUID, post_id: uuid.UUID) -> GmbPostGenerationAttempt:
+        row = await self._attempts.get_owned_by_user(post_id=post_id, user_id=user_id)
+        if row is None:
+            raise NotFoundException("Generated post not found")
+        return row
+
+    async def list_for_location(
+        self, *, user_id: uuid.UUID, location_id: uuid.UUID, offset: int, limit: int
+    ) -> tuple[list[GmbPostGenerationAttempt], int]:
+        await self._load_owned_location(user_id=user_id, location_id=location_id)
+        return await self._attempts.list_for_location(
+            gmb_location_id=location_id, offset=offset, limit=limit
+        )
+
+    # ------------------------------------------------------------------
+    async def generate(
+        self,
+        *,
+        user_id: uuid.UUID,
+        location_id: uuid.UUID,
+        post_type: GmbPostType,
+        topic: str | None,
+        details: str | None,
+        cta_text: str | None,
+        offer_details: str | None,
+        event_details: str | None,
+    ) -> GmbPostGenerationAttempt:
+        location = await self._load_owned_location(user_id=user_id, location_id=location_id)
+
+        # Domain contract (Step 13): never let the model invent an offer or
+        # event that the owner didn't actually supply. Reject up front —
+        # never silently fall back to an UPDATE post instead of what was
+        # asked for.
+        if post_type is GmbPostType.OFFER and not (offer_details or "").strip():
+            raise ValidationException("offer_details is required when post_type is OFFER")
+        if post_type is GmbPostType.EVENT and not (event_details or "").strip():
+            raise ValidationException("event_details is required when post_type is EVENT")
+
+        inp = await self._build_input(
+            location,
+            post_type=post_type,
+            topic=topic,
+            details=details,
+            cta_text=cta_text,
+            offer_details=offer_details,
+            event_details=event_details,
+        )
+
+        try:
+            result = await asyncio.wait_for(
+                self._generator.generate(inp),
+                timeout=self._settings.gmb_post_ai_chain_timeout_seconds + 5.0,
+            )
+        except NotImplementedError as exc:
+            logger.warning(
+                "gmb_post_generation.provider_unconfigured", extra={"location_id": str(location.id)}
+            )
+            raise ExternalServiceException("AI post generation is not available") from exc
+        except ProviderError as exc:
+            if exc.kind is AIErrorKind.NO_PROVIDER:
+                logger.warning(
+                    "gmb_post_generation.no_provider", extra={"location_id": str(location.id)}
+                )
+                raise ExternalServiceException("AI post generation is not available") from exc
+            return await self._fail(
+                location, inp,
+                error_kind=exc.kind.value, provider=exc.provider, model=exc.model, cause=exc,
+            )
+        except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - explicit for clarity
+            return await self._fail(
+                location, inp, error_kind="TIMEOUT", provider=None, model=None, cause=exc,
+            )
+        except Exception as exc:  # noqa: BLE001 - any other failure -> FAILED row + 502
+            kind = _classify_provider_error(exc)
+            return await self._fail(
+                location, inp, error_kind=kind, provider=None, model=None, cause=exc,
+            )
+
+        # Validation already ran inside `sendlo_ai.ProviderRouter.run()` via
+        # the `validate` callback wired in `RouterGMBPostGenerator`.
+        now = utcnow()
+        row = await self._attempts.create(
+            gmb_location_id=location.id,
+            post_type=post_type,
+            status=GmbPostGenerationStatus.SUCCEEDED,
+            title=result.title,
+            body=result.body,
+            body_char_count=len(result.body),
+            cta_text=result.cta_text,
+            provider=result.provider,
+            model=result.model,
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            input_hash=_hash_input(inp),
+            input_snapshot=_redacted_snapshot(inp),
+            succeeded_at=now,
+        )
+        await self._db.commit()
+        logger.info(
+            "gmb_post_generation.succeeded",
+            extra={"location_id": str(location.id), "post_type": post_type.value, "provider": result.provider},
+        )
+        return row
+
+    async def _fail(
+        self,
+        location: GmbLocation,
+        inp: GMBPostGenerationInput,
+        *,
+        error_kind: str,
+        provider: str | None,
+        model: str | None,
+        cause: Exception,
+    ) -> GmbPostGenerationAttempt:
+        """Persist a FAILED attempt row, COMMIT it (so the failure survives
+        the 502), then raise. Mirrors `GmbReplyGenerationService._fail`."""
+        now = utcnow()
+        await self._attempts.create(
+            gmb_location_id=location.id,
+            post_type=GmbPostType(inp.post_type),
+            status=GmbPostGenerationStatus.FAILED,
+            error_kind=error_kind,
+            provider=provider,
+            model=model,
+            input_hash=_hash_input(inp),
+            input_snapshot=_redacted_snapshot(inp),
+            failed_at=now,
+        )
+        await self._db.commit()
+        logger.warning(
+            "gmb_post_generation.failed",
+            extra={"location_id": str(location.id), "error_kind": error_kind},
+        )
+        retryable = is_retryable_hint(AIErrorKind(error_kind)) if error_kind in AIErrorKind.__members__ else True
+        raise ExternalServiceException(
+            "Post generation failed" + (" — you can try again" if retryable else "")
+        ) from cause
+
+    # ------------------------------------------------------------------
+    async def _build_input(
+        self,
+        location: GmbLocation,
+        *,
+        post_type: GmbPostType,
+        topic: str | None,
+        details: str | None,
+        cta_text: str | None,
+        offer_details: str | None,
+        event_details: str | None,
+    ) -> GMBPostGenerationInput:
+        context = await self._contexts.get_by_location_id(location.id)
+        business_name = (
+            (context.business_name if context else None) or location.display_name or "our business"
+        )
+        return GMBPostGenerationInput(
+            post_type=post_type,
+            business_name=business_name,
+            category=context.category if context else None,
+            description=context.description if context else None,
+            brand_tone=context.brand_tone if context else None,
+            brand_instructions=context.brand_instructions if context else None,
+            forbidden_topics=list(context.forbidden_topics) if context and context.forbidden_topics else [],
+            preferred_phrases=list(context.preferred_phrases) if context and context.preferred_phrases else [],
+            sign_off=context.sign_off if context else None,
+            language=(context.language if context and context.language else "en"),
+            topic=topic,
+            details=details,
+            cta_text=cta_text,
+            offer_details=offer_details,
+            event_details=event_details,
+            max_chars=self._settings.gmb_post_ai_output_max_chars,
+        )
+
+
+# ----------------------------------------------------------------------
+# Module-level pure helpers
+# ----------------------------------------------------------------------
+def _classify_provider_error(exc: Exception) -> str:
+    name = type(exc).__name__.lower()
+    text = f"{name} {exc}".lower()
+    if "timeout" in text:
+        return "TIMEOUT"
+    if any(w in text for w in ("auth", "unauthorized", "forbidden", "credential", "api key", "apikey")):
+        return "AUTHENTICATION_ERROR"
+    if any(w in text for w in ("connection", "connect", "unavailable", "network", "dns", "refused")):
+        return "PROVIDER_UNAVAILABLE"
+    return "UNKNOWN"
+
+
+def _hash_input(inp: GMBPostGenerationInput) -> str:
+    canonical = json.dumps(asdict(inp), sort_keys=True, default=str, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _redacted_snapshot(inp: GMBPostGenerationInput) -> dict:
+    """Structure and counts ONLY. Never the verbatim owner-supplied
+    topic/details/offer/event text — mirrors
+    `GmbReplyGenerationAttempt`'s redaction discipline."""
+    return {
+        "post_type": GmbPostType(inp.post_type).value,
+        "business_name": inp.business_name,
+        "category": inp.category,
+        "has_description": bool(inp.description),
+        "has_topic": bool(inp.topic),
+        "has_details": bool(inp.details),
+        "has_cta_text": bool(inp.cta_text),
+        "has_offer_details": bool(inp.offer_details),
+        "has_event_details": bool(inp.event_details),
+        "forbidden_topics_count": len(inp.forbidden_topics),
+        "preferred_phrases_count": len(inp.preferred_phrases),
+        "language": inp.language,
+        "max_chars": inp.max_chars,
+    }
