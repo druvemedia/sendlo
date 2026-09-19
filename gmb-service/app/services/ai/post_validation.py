@@ -119,3 +119,65 @@ def validate_edited_optional_field(value: str | None, *, max_chars: int) -> tupl
     if any(ord(c) < 9 or (13 < ord(c) < 32) for c in value):
         return False, "control_chars"
     return True, None
+
+
+# GMB-8: Sendlo's own URL rule per Google LocalPost `callToAction.actionType`
+# — Google's reference explicitly states the URL field must be left unset
+# for the Call CTA (the location's own phone number is used instead);
+# every other currently-supported, non-deprecated action type requires one.
+_CTA_URL_REQUIRED = {
+    "BOOK": True,
+    "ORDER": True,
+    "SHOP": True,
+    "LEARN_MORE": True,
+    "SIGN_UP": True,
+    "CALL": False,
+}
+_CTA_URL_MAX_CHARS = 2048
+
+
+def validate_structured_cta(
+    action_type: str | None, url: str | None
+) -> tuple[bool, str | None]:
+    """GMB-8: OWNER-INPUT-ONLY structured `callToAction` validation, called
+    from both `edit()` and `approve()` (the latter as defense-in-depth —
+    see `GmbPostPublishingService.approve`). Deliberately independent of
+    `cta_text`/`validate_edited_optional_field` above: this validates the
+    STRUCTURED pair Google's API itself will receive, never free text.
+
+    Rules (see `GmbPostCtaActionType`'s own docstring for the contract
+    this encodes):
+    1. No action type -> a URL must also be absent (a URL alone, with no
+       action type to attach it to, is meaningless to Google's API).
+    2. `CALL` -> a URL MUST be absent (Google's own documented rule).
+    3. Any other supported action type -> a URL MUST be present.
+    4. A present URL must start with `http://`/`https://`, contain no
+       control characters, and be at most `_CTA_URL_MAX_CHARS` long. Never
+       normalized/rewritten — rejected outright or accepted verbatim.
+    """
+    if action_type is None:
+        if url is not None:
+            return False, "url_without_action_type"
+        return True, None
+
+    if action_type not in _CTA_URL_REQUIRED:
+        # Defense in depth only — the API layer's `GmbPostCtaActionType`
+        # enum already rejects an unknown value with a 422 before this is
+        # ever reached.
+        return False, "invalid_action_type"
+
+    url_required = _CTA_URL_REQUIRED[action_type]
+    if url_required and not url:
+        return False, "url_required_for_action_type"
+    if not url_required and url is not None:
+        return False, "url_must_be_absent_for_call"
+
+    if url is not None:
+        if not (url.startswith("http://") or url.startswith("https://")):
+            return False, "invalid_url_scheme"
+        if len(url) > _CTA_URL_MAX_CHARS:
+            return False, "url_too_long"
+        if any(ord(c) < 9 or (13 < ord(c) < 32) for c in url):
+            return False, "control_chars"
+
+    return True, None

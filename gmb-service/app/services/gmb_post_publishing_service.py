@@ -22,14 +22,24 @@ GMB-6 FIX-A corrected Google-contract verification) ---
 Google's LocalPost `topicType EVENT` requires a fully-populated `event`
 object (`LocalPostEvent.schedule` — start/end date AND time); `OFFER`
 requires an `offer` object (`couponCode`/`redeemOnlineUrl`/
-`termsConditions`); any topic type's `callToAction` requires a structured
-`actionType` enum. Sendlo's current architecture captures NONE of this as
+`termsConditions`). Sendlo's current architecture captures NONE of this as
 structured data (`offer_details`/`event_details` are free-text prompt
-hints; `cta_text` is free display text) — fabricating any of it to
-satisfy Google's requirement is explicitly forbidden. `publish()`
-therefore only ever succeeds for `GmbPostType.UPDATE` (mapped to Google's
-`STANDARD` topicType, no `callToAction`); `OFFER`/`EVENT` publish attempts
-are rejected with a controlled failure, never a fabricated request.
+hints) — fabricating any of it to satisfy Google's requirement is
+explicitly forbidden. `publish()` therefore only ever succeeds for
+`GmbPostType.UPDATE` (mapped to Google's `STANDARD` topicType); `OFFER`/
+`EVENT` publish attempts are rejected with a controlled failure, never a
+fabricated request.
+
+--- Structured callToAction (GMB-8, OWNER-INPUT-ONLY) ---
+`UPDATE` posts may additionally carry a structured `callToAction`
+(`actionType` + `url`) — see `GmbPostCtaActionType`'s own docstring for
+the exact contract and Sendlo's per-type URL rule. This is entirely
+owner-input: the AI never produces one (no generation-stage column
+exists to fabricate into — see `GmbPostGenerationAttempt`'s own
+docstring), so `approve()` always sources it from `edited_cta_action_type`
+/`edited_cta_url` directly, never from a nonexistent "AI-generated
+original." `cta_text` remains independent free display text, never
+parsed into and never a fallback for the structured pair.
 
 --- Reconciliation (unlike a review's single reply slot) ---
 A Local Post is a brand-new independent Google resource on every create —
@@ -86,7 +96,11 @@ from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_post_generation_attempt_repository import (
     GmbPostGenerationAttemptRepository,
 )
-from app.services.ai.post_validation import validate_edited_optional_field, validate_edited_post_body
+from app.services.ai.post_validation import (
+    validate_edited_optional_field,
+    validate_edited_post_body,
+    validate_structured_cta,
+)
 from app.services.google_client import (
     GoogleAuthExpiredError,
     GoogleBusinessProfileClient,
@@ -125,6 +139,41 @@ _PUBLISHABLE_WORKFLOW_STATES = {
 
 _TITLE_MAX_CHARS = 255
 _CTA_MAX_CHARS = 255
+
+
+def _build_cta_payload(action_type: str | None, url: str | None) -> dict | None:
+    """GMB-8: builds the exact `callToAction` object to send Google, or
+    `None` when no structured CTA was approved (the caller omits the key
+    entirely in that case — never an empty/null `callToAction`). `url` is
+    deliberately never included for `CALL` (Google's own documented rule
+    — see `GmbPostCtaActionType`'s docstring), never sent as `"url": None`
+    for any type."""
+    if action_type is None:
+        return None
+    cta: dict = {"actionType": action_type}
+    if url is not None:
+        cta["url"] = url
+    return cta
+
+
+def _cta_matches_approved(action_type: str | None, url: str | None, returned: object) -> bool:
+    """GMB-8: verifies Google's own returned `callToAction` (if any)
+    actually matches what was approved — mirrors the existing `summary`/
+    `state` confirmation `publish()` already requires (an HTTP 200 alone
+    is never sufficient). A no-op (`True`) when no structured CTA was
+    approved — nothing to verify. Any mismatch here is always classified
+    as a DEFINITIVE failure by the caller (never `PUBLISH_UNKNOWN`) since
+    a resource id is already known by the time this runs."""
+    if action_type is None:
+        return True
+    if not isinstance(returned, dict):
+        return False
+    if returned.get("actionType") != action_type:
+        return False
+    returned_url = returned.get("url")
+    if action_type == "CALL":
+        return not returned_url
+    return returned_url == url
 
 
 class GmbPostPublishingService:
@@ -217,6 +266,8 @@ class GmbPostPublishingService:
         title: str | None,
         body: str,
         cta_text: str | None,
+        cta_action_type: str | None = None,
+        cta_url: str | None = None,
     ) -> GmbPostGenerationAttempt:
         """The owner directly changes the draft. Reverts a PUBLISHED/
         PUBLISH_FAILED/PUBLISH_UNKNOWN post back to EDITED and clears any
@@ -227,7 +278,13 @@ class GmbPostPublishingService:
         editing). This is deliberately the ONLY way out of
         `PUBLISH_UNKNOWN` (GMB-6 FIX-A) — an explicit owner action, never
         an automatic retry; see `GmbPostWorkflowStatus`'s own docstring
-        for the accepted, informed risk this carries."""
+        for the accepted, informed risk this carries.
+
+        GMB-8: `cta_action_type`/`cta_url` are the OWNER-INPUT-ONLY
+        structured CTA fields — full-replace, same as every other field
+        here: omitting them (passing `None`) means "no structured CTA,"
+        including clearing a previously-set one. Never inferred from
+        `cta_text`, which stays independent free display text."""
         post, lock_key, should_release = await self._locked_post(
             user_id=user_id, post_id=post_id, allowed_statuses=None
         )
@@ -241,10 +298,15 @@ class GmbPostPublishingService:
             ok, reason = validate_edited_optional_field(cta_text, max_chars=_CTA_MAX_CHARS)
             if not ok:
                 raise ValidationException(f"Invalid CTA text ({reason})")
+            ok, reason = validate_structured_cta(cta_action_type, cta_url)
+            if not ok:
+                raise ValidationException(f"Invalid structured CTA ({reason})")
 
             post.edited_title = title
             post.edited_body = body
             post.edited_cta_text = cta_text
+            post.edited_cta_action_type = cta_action_type
+            post.edited_cta_url = cta_url
             post.edited_at = utcnow()
             post.workflow_status = GmbPostWorkflowStatus.EDITED.value
             post.google_post_resource_id = None
@@ -261,7 +323,14 @@ class GmbPostPublishingService:
         """Freezes the COMPLETE approved content (title/body/cta_text —
         every field publishing could use, see `GmbPostGenerationAttempt`'s
         own docstring) — the owner's own edit if one exists, else the AI's
-        original output. Never calls Google."""
+        original output. Never calls Google.
+
+        GMB-8: the structured CTA pair (`approved_cta_action_type`/
+        `approved_cta_url`) is always sourced directly from
+        `edited_cta_action_type`/`edited_cta_url` — there is NO
+        generation-stage fallback (the AI never produces one; see
+        `GmbPostGenerationAttempt`'s own docstring). Re-validated here as
+        defense-in-depth even though `edit()` already validated it."""
         post, lock_key, should_release = await self._locked_post(
             user_id=user_id, post_id=post_id, allowed_statuses=None
         )
@@ -269,16 +338,23 @@ class GmbPostPublishingService:
             effective_title = post.edited_title if post.edited_body is not None else post.title
             effective_body = post.edited_body if post.edited_body is not None else post.body
             effective_cta = post.edited_cta_text if post.edited_body is not None else post.cta_text
+            effective_cta_action_type = post.edited_cta_action_type
+            effective_cta_url = post.edited_cta_url
 
             ok, reason = validate_edited_post_body(
                 effective_body or "", max_chars=self._settings.gmb_post_ai_output_max_chars
             )
             if not ok:  # pragma: no cover - defense in depth; generation/edit already enforce this
                 raise ValidationException(f"Cannot approve an invalid post ({reason})")
+            ok, reason = validate_structured_cta(effective_cta_action_type, effective_cta_url)
+            if not ok:  # pragma: no cover - defense in depth; edit() already enforces this
+                raise ValidationException(f"Cannot approve an invalid structured CTA ({reason})")
 
             post.approved_title = effective_title
             post.approved_body = effective_body
             post.approved_cta_text = effective_cta
+            post.approved_cta_action_type = effective_cta_action_type
+            post.approved_cta_url = effective_cta_url
             post.approved_at = utcnow()
             post.workflow_status = GmbPostWorkflowStatus.APPROVED.value
             await self._attempts.save(post)
@@ -331,9 +407,12 @@ class GmbPostPublishingService:
                     post, error="Google account is not connected; reconnect before publishing"
                 )
 
-            # GMB-6 Step 8 immutability: the ONLY text this call will ever
-            # send to Google, captured once, before any Google call.
+            # GMB-6 Step 8 immutability (GMB-8: extended to the structured
+            # CTA pair) — the ONLY content this call will ever send to
+            # Google, captured once, before any Google call.
             approved_body = post.approved_body
+            approved_cta_action_type = post.approved_cta_action_type
+            approved_cta_url = post.approved_cta_url
 
             post.publish_attempted_at = utcnow()
             await self._attempts.save(post)
@@ -349,6 +428,9 @@ class GmbPostPublishingService:
             context = await self._contexts.get_by_location_id(location.id)
             language_code = context.language if context and context.language else "en"
             payload = {"languageCode": language_code, "summary": approved_body, "topicType": "STANDARD"}
+            cta_payload = _build_cta_payload(approved_cta_action_type, approved_cta_url)
+            if cta_payload is not None:
+                payload["callToAction"] = cta_payload
 
             try:
                 result = await self._create_local_post_with_retry(
@@ -409,6 +491,18 @@ class GmbPostPublishingService:
             if state == "REJECTED" or summary != approved_body:
                 return await self._fail_publish(
                     post, error=f"Google did not confirm the post as submitted (state={state!r})"
+                )
+
+            # GMB-8: once a resource id exists (as it does here), a
+            # structured-CTA mismatch is a DEFINITIVE failure, never
+            # PUBLISH_UNKNOWN — the resource id already makes any retry
+            # safe (it reconciles via `_reconcile_existing_post`, never a
+            # blind create). This never happens when no CTA was approved
+            # (`_cta_matches_approved` is a no-op in that case).
+            if not _cta_matches_approved(approved_cta_action_type, approved_cta_url, result.get("callToAction")):
+                return await self._fail_publish(
+                    post,
+                    error="Google did not confirm the requested call-to-action as submitted",
                 )
 
             return await self._mark_published(post)

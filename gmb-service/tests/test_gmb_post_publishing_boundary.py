@@ -117,9 +117,11 @@ def test_no_content_based_post_matching_in_publishing_service():
 # — exists only to keep the CORRECTED per-topic-type field requirements
 # visible and testably accurate, replacing an earlier, inaccurate claim
 # that EVENT and OFFER shared the identical `LocalPostEvent.schedule`
-# requirement. Nothing here constructs or sends an `event`/`offer`/
-# `callToAction` payload — GMB-6 never does (see `GmbPostType`'s own
-# docstring for why).
+# requirement. Nothing here constructs or sends an `event`/`offer`
+# payload — GMB-6/GMB-8 never do (see `GmbPostType`'s own docstring for
+# why). `callToAction` IS constructed for `UPDATE` posts as of GMB-8 —
+# see `test_gmb_post_publishing_service.py`'s own structured-CTA tests
+# for live verification of the actual payload construction.
 # ----------------------------------------------------------------------
 def test_local_post_topic_type_field_contract_documentation():
     contract = {
@@ -148,3 +150,39 @@ def test_local_post_topic_type_field_contract_documentation():
 
     assert contract["CTA"]["requires"] == "callToAction"
     assert "actionType" in contract["CTA"]["call_to_action_fields"]
+
+
+# ----------------------------------------------------------------------
+# GMB-8: structured callToAction (OWNER-INPUT-ONLY) static guards.
+# ----------------------------------------------------------------------
+def test_cta_action_type_enum_matches_the_authoritative_contract():
+    """Exactly the six currently-supported, non-deprecated Google
+    `callToAction.actionType` values — never the deprecated `GET_OFFER`,
+    never an invented value."""
+    from app.models.enums import GmbPostCtaActionType
+
+    assert {t.value for t in GmbPostCtaActionType} == {
+        "BOOK", "ORDER", "SHOP", "LEARN_MORE", "SIGN_UP", "CALL",
+    }
+
+
+def test_ai_generation_service_never_writes_structured_cta_fields():
+    """GMB-8: structured CTA is OWNER-INPUT-ONLY — the AI generation
+    service must never assign `cta_action_type`/`cta_url` (there isn't
+    even a generation-stage column to assign — see
+    `GmbPostGenerationAttempt`'s own docstring for why)."""
+    generation_source = (_APP_DIR / "services" / "gmb_post_generation_service.py").read_text(encoding="utf-8")
+    assert "cta_action_type" not in generation_source
+    assert "cta_url" not in generation_source
+
+
+def test_ai_output_schema_never_includes_structured_cta_fields():
+    """The AI JSON-schema output contract stays exactly
+    `{title, body, cta_text}` — GMB-8 adds no `cta_action_type`/`cta_url`
+    output slot for the model to (mis)fill in."""
+    prompts_source = (_APP_DIR / "services" / "ai" / "post_prompts.py").read_text(encoding="utf-8")
+    assert "cta_action_type" not in prompts_source
+    assert "cta_url" not in prompts_source
+    input_source = (_APP_DIR / "services" / "ai" / "post_input.py").read_text(encoding="utf-8")
+    assert "cta_action_type" not in input_source
+    assert "cta_url" not in input_source

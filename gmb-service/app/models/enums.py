@@ -133,19 +133,23 @@ class GmbPostType(str, Enum):
       - Any topic type's `callToAction` needs a structured
         `actionType` (an enum: BOOK/ORDER/SHOP/LEARN_MORE/SIGN_UP/CALL)
         plus optionally a `url`.
-    Sendlo's current architecture captures NONE of this as structured
-    data: `offer_details`/`event_details` are free-text prompt hints only
-    (see `app/services/ai/post_input.py`), never parsed into dates/coupon
-    codes/URLs, and `cta_text` is free display text, never a Google
-    `actionType` enum value. Fabricating any of these to satisfy Google's
-    requirement would violate the explicit "never fabricate dates/offers/
-    CTA claims" policy, so GMB-6's publishing only ever maps `UPDATE` ->
-    Google's `STANDARD` topicType with no `callToAction`; `OFFER`/`EVENT`
-    remain generable/editable/approvable but are REJECTED at publish time
-    with a controlled validation error (see
-    `GmbPostPublishingService.publish`) — a deliberate, documented scope
-    boundary, not a bug. `ALERT` is not exposed to owners at all (not one
-    of Sendlo's three post types).
+    Sendlo's current architecture captures NONE of the OFFER/EVENT
+    structured data: `offer_details`/`event_details` are free-text prompt
+    hints only (see `app/services/ai/post_input.py`), never parsed into
+    dates/coupon codes/URLs. Fabricating any of this to satisfy Google's
+    requirement would violate the explicit "never fabricate dates/offers"
+    policy, so GMB-6's publishing only ever maps `UPDATE` -> Google's
+    `STANDARD` topicType; `OFFER`/`EVENT` remain generable/editable/
+    approvable but are REJECTED at publish time with a controlled
+    validation error (see `GmbPostPublishingService.publish`) — a
+    deliberate, documented scope boundary, not a bug. `ALERT` is not
+    exposed to owners at all (not one of Sendlo's three post types).
+
+    GMB-8 adds OWNER-INPUT-ONLY structured `callToAction` support for
+    `UPDATE` posts specifically — see `GmbPostCtaActionType`'s own
+    docstring. `cta_text` remains free display text, entirely independent
+    of the structured `cta_action_type`/`cta_url` fields GMB-8 adds; it is
+    never parsed into, and never used as a fallback for, either of them.
     """
 
     UPDATE = "UPDATE"
@@ -221,3 +225,37 @@ class GmbPostWorkflowStatus(str, Enum):
     PUBLISHED = "PUBLISHED"
     PUBLISH_FAILED = "PUBLISH_FAILED"
     PUBLISH_UNKNOWN = "PUBLISH_UNKNOWN"
+
+
+class GmbPostCtaActionType(str, Enum):
+    """GMB-8: Google LocalPost `callToAction.actionType` — the exact six
+    currently-supported, non-deprecated values (deliberately excludes the
+    deprecated `GET_OFFER`). This is GOOGLE's own enum, not a small,
+    Sendlo-controlled set like `GmbPostType` — so unlike that enum, this
+    value is stored on `GmbPostGenerationAttempt` as a PLAIN STRING
+    column, never a native Postgres enum (same reasoning as
+    `GmbReview.reply_state`/`GmbLocation.business_status`: a native enum
+    would need an `ALTER TYPE ... ADD VALUE` migration the moment Google
+    adds a seventh value). This Python enum exists purely so FastAPI/
+    Pydantic can structurally reject an unknown action type with a 422
+    before it ever reaches the service layer.
+
+    OWNER-INPUT-ONLY (GMB-8): the AI generation contract never produces
+    one of these — `GmbPostGenerationAttempt` has no generation-stage
+    `cta_action_type` column at all (see that model's own docstring for
+    why there is deliberately no such slot to fabricate into). Only the
+    owner's own explicit `edit()` call ever sets `edited_cta_action_type`.
+
+    Sendlo's own URL rule per action type (`gmb_post_publishing_service
+    .validate_structured_cta`): `CALL` must NEVER carry a `url` (Google's
+    own reference states the URL field must be left unset for the Call
+    CTA — the location's own phone number is used instead); every other
+    value REQUIRES one.
+    """
+
+    BOOK = "BOOK"
+    ORDER = "ORDER"
+    SHOP = "SHOP"
+    LEARN_MORE = "LEARN_MORE"
+    SIGN_UP = "SIGN_UP"
+    CALL = "CALL"

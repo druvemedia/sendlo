@@ -1,9 +1,13 @@
 """Unit tests for `validate_post_output` — plausibility/structural checks
-on the STRUCTURED (`parsed`) output only (see that module's docstring)."""
+on the STRUCTURED (`parsed`) output only (see that module's docstring).
 
-from app.models.enums import GmbPostType
+Also covers `validate_structured_cta` (GMB-8) — OWNER-INPUT-ONLY
+structured `callToAction` validation, entirely independent of the
+AI-output checks above."""
+
+from app.models.enums import GmbPostCtaActionType, GmbPostType
 from app.services.ai.post_input import GMBPostGenerationInput
-from app.services.ai.post_validation import validate_post_output
+from app.services.ai.post_validation import validate_post_output, validate_structured_cta
 
 
 def _input(**overrides) -> GMBPostGenerationInput:
@@ -104,3 +108,90 @@ def test_valid_post_accepted():
         _input(),
     )
     assert ok and reason is None
+
+
+# ----------------------------------------------------------------------
+# GMB-8: validate_structured_cta (OWNER-INPUT-ONLY, independent of the
+# AI-output validation above).
+# ----------------------------------------------------------------------
+def test_cta_enum_contains_exactly_six_supported_non_deprecated_types():
+    assert {t.value for t in GmbPostCtaActionType} == {
+        "BOOK", "ORDER", "SHOP", "LEARN_MORE", "SIGN_UP", "CALL",
+    }
+    assert "GET_OFFER" not in {t.value for t in GmbPostCtaActionType}
+
+
+def test_no_action_type_and_no_url_is_valid():
+    ok, reason = validate_structured_cta(None, None)
+    assert ok and reason is None
+
+
+def test_book_with_url_is_valid():
+    ok, reason = validate_structured_cta("BOOK", "https://example.com/book")
+    assert ok and reason is None
+
+
+def test_order_with_url_is_valid():
+    ok, reason = validate_structured_cta("ORDER", "https://example.com/order")
+    assert ok and reason is None
+
+
+def test_shop_with_url_is_valid():
+    ok, reason = validate_structured_cta("SHOP", "https://example.com/shop")
+    assert ok and reason is None
+
+
+def test_learn_more_with_url_is_valid():
+    ok, reason = validate_structured_cta("LEARN_MORE", "https://example.com/learn")
+    assert ok and reason is None
+
+
+def test_sign_up_with_url_is_valid():
+    ok, reason = validate_structured_cta("SIGN_UP", "https://example.com/signup")
+    assert ok and reason is None
+
+
+def test_call_with_no_url_is_valid():
+    ok, reason = validate_structured_cta("CALL", None)
+    assert ok and reason is None
+
+
+def test_call_with_url_is_rejected():
+    ok, reason = validate_structured_cta("CALL", "https://example.com")
+    assert not ok and reason == "url_must_be_absent_for_call"
+
+
+def test_non_call_without_url_is_rejected():
+    ok, reason = validate_structured_cta("ORDER", None)
+    assert not ok and reason == "url_required_for_action_type"
+
+
+def test_unsupported_deprecated_get_offer_is_rejected():
+    """GET_OFFER is not a member of `GmbPostCtaActionType` at all, so the
+    API layer's Pydantic enum already rejects it with a 422 before this
+    function is ever reached (see `test_gmb_post_api.py`'s API-level
+    test) — this asserts the service-layer function's own defense-in-depth
+    behavior if an unknown string somehow reached it directly."""
+    ok, reason = validate_structured_cta("GET_OFFER", "https://example.com")
+    assert not ok and reason == "invalid_action_type"
+
+
+def test_invalid_url_scheme_is_rejected():
+    ok, reason = validate_structured_cta("ORDER", "ftp://example.com/order")
+    assert not ok and reason == "invalid_url_scheme"
+
+
+def test_url_without_action_type_is_rejected():
+    ok, reason = validate_structured_cta(None, "https://example.com")
+    assert not ok and reason == "url_without_action_type"
+
+
+def test_url_control_characters_rejected():
+    ok, reason = validate_structured_cta("ORDER", "https://example.com/\x00order")
+    assert not ok and reason == "control_chars"
+
+
+def test_url_over_max_length_rejected():
+    long_url = "https://example.com/" + ("a" * 2048)
+    ok, reason = validate_structured_cta("ORDER", long_url)
+    assert not ok and reason == "url_too_long"

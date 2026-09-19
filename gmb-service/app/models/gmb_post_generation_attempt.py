@@ -50,6 +50,23 @@ identifier is still literally "returned by a Business Profile API call,"
 which is the plain-text trigger for the policy. `publish_error` mirrors
 `GmbLocation.profile_sync_error`'s convention: one sanitized message,
 never a raw Google response.
+
+--- GMB-8: structured callToAction (OWNER-INPUT-ONLY) ---
+`edited_cta_action_type`/`edited_cta_url` and
+`approved_cta_action_type`/`approved_cta_url` are GMB-8 additions.
+Deliberately NO generation-stage `cta_action_type`/`cta_url` columns
+exist — the AI never produces structured CTA data (see
+`GmbPostCtaActionType`'s own docstring), so there is no "AI-generated
+original" value for `approve()` to ever fall back to; the effective
+value is always sourced directly from `edited_*`, which is itself a
+structural guard against fabrication, not just a validation rule.
+`cta_text` remains entirely independent free display text — never
+parsed into, and never a fallback for, either of these two fields.
+`*_cta_action_type` is a PLAIN STRING column (not a native Postgres
+enum), matching `GmbReview.reply_state`'s own reasoning: this is
+Google's own growing enum (`GmbPostCtaActionType` only mirrors it for
+request-schema validation), so no `ALTER TYPE ... ADD VALUE` migration
+is ever needed if Google adds a new action type later.
 """
 
 import uuid
@@ -118,10 +135,15 @@ class GmbPostGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     edited_title: Mapped[str | None] = mapped_column(Text, nullable=True)
     edited_body: Mapped[str | None] = mapped_column(Text, nullable=True)
     edited_cta_text: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # --- GMB-8: structured callToAction (owner-input-only) — see module docstring ---
+    edited_cta_action_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    edited_cta_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     approved_title: Mapped[str | None] = mapped_column(Text, nullable=True)
     approved_body: Mapped[str | None] = mapped_column(Text, nullable=True)
     approved_cta_text: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    approved_cta_action_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    approved_cta_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # --- GMB-6: publishing — see module docstring ---

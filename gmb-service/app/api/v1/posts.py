@@ -112,9 +112,20 @@ async def edit_post(
 ) -> dict:
     """GMB-6: the business owner edits the draft. Reverts a PUBLISHED/
     PUBLISH_FAILED post back to EDITED — the only sanctioned way out of
-    those states (see `GmbPostWorkflowStatus`'s docstring)."""
+    those states (see `GmbPostWorkflowStatus`'s docstring).
+
+    GMB-8: `cta_action_type`/`cta_url` carry the OWNER-INPUT-ONLY
+    structured CTA — `.value` is passed through (never the enum instance
+    itself) since the persisted column is a plain string (see
+    `GmbPostCtaActionType`'s own docstring for why)."""
     row = await service.edit(
-        user_id=user_id, post_id=post_id, title=body.title, body=body.body, cta_text=body.cta_text
+        user_id=user_id,
+        post_id=post_id,
+        title=body.title,
+        body=body.body,
+        cta_text=body.cta_text,
+        cta_action_type=body.cta_action_type.value if body.cta_action_type else None,
+        cta_url=body.cta_url,
     )
     return success_response(data=GmbPostResponse.model_validate(row).model_dump(mode="json"))
 

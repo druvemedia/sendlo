@@ -381,3 +381,136 @@ def test_publish_response_never_carries_tokens_or_raw_google_data(fake_client):
     data = resp.json()["data"]
     assert "input_hash" not in data
     assert "input_snapshot" not in data
+
+
+# ----------------------------------------------------------------------
+# GMB-8: structured callToAction (OWNER-INPUT-ONLY), over HTTP.
+# ----------------------------------------------------------------------
+def test_invalid_cta_action_type_is_422_over_http(fake_client):
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location(owner_id, fake_client)
+    with TestClient(app) as client:
+        gen = client.post(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/posts/generate",
+            json={"post_type": "UPDATE"},
+            headers=_auth_header(owner_id),
+        )
+        post_id = gen.json()["data"]["id"]
+        resp = client.put(
+            f"/api/v1/gmb/posts/{post_id}",
+            json={"body": "Order today.", "cta_action_type": "GET_OFFER", "cta_url": "https://example.com"},
+            headers=_auth_header(owner_id),
+        )
+    assert resp.status_code == 422
+
+
+def test_call_cta_with_url_is_rejected_over_http(fake_client):
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location(owner_id, fake_client)
+    with TestClient(app) as client:
+        gen = client.post(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/posts/generate",
+            json={"post_type": "UPDATE"},
+            headers=_auth_header(owner_id),
+        )
+        post_id = gen.json()["data"]["id"]
+        resp = client.put(
+            f"/api/v1/gmb/posts/{post_id}",
+            json={"body": "Call us today.", "cta_action_type": "CALL", "cta_url": "https://example.com"},
+            headers=_auth_header(owner_id),
+        )
+    assert resp.status_code == 422
+
+
+def test_owner_can_edit_structured_cta_over_http(fake_client):
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location(owner_id, fake_client)
+    with TestClient(app) as client:
+        gen = client.post(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/posts/generate",
+            json={"post_type": "UPDATE"},
+            headers=_auth_header(owner_id),
+        )
+        post_id = gen.json()["data"]["id"]
+        resp = client.put(
+            f"/api/v1/gmb/posts/{post_id}",
+            json={
+                "body": "Book your table today.",
+                "cta_text": "Book now",
+                "cta_action_type": "BOOK",
+                "cta_url": "https://example.com/book",
+            },
+            headers=_auth_header(owner_id),
+        )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["edited_cta_action_type"] == "BOOK"
+    assert data["edited_cta_url"] == "https://example.com/book"
+
+
+def test_update_publish_with_cta_over_http(fake_client):
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location(owner_id, fake_client)
+    with TestClient(app) as client:
+        gen = client.post(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/posts/generate",
+            json={"post_type": "UPDATE"},
+            headers=_auth_header(owner_id),
+        )
+        post_id = gen.json()["data"]["id"]
+        client.put(
+            f"/api/v1/gmb/posts/{post_id}",
+            json={
+                "body": "Shop our new collection.",
+                "cta_text": "Shop now",
+                "cta_action_type": "SHOP",
+                "cta_url": "https://example.com/shop",
+            },
+            headers=_auth_header(owner_id),
+        )
+        client.post(f"/api/v1/gmb/posts/{post_id}/approve", headers=_auth_header(owner_id))
+        resp = client.post(f"/api/v1/gmb/posts/{post_id}/publish", headers=_auth_header(owner_id))
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["workflow_status"] == "PUBLISHED"
+    assert data["approved_cta_action_type"] == "SHOP"
+    assert data["approved_cta_url"] == "https://example.com/shop"
+    _location_resource, payload = fake_client.create_local_post_call_log[-1]
+    assert payload["callToAction"] == {"actionType": "SHOP", "url": "https://example.com/shop"}
+
+
+def test_ambiguous_publish_with_cta_blocks_retry_over_http(fake_client):
+    """Extends `test_ambiguous_publish_outcome_blocks_retry_over_http` to
+    confirm the PUBLISH_UNKNOWN lockout invariant is unaffected by a
+    structured CTA being involved in the ambiguous attempt."""
+    from sendlo_shared.exceptions import ExternalServiceException as _ExternalServiceException
+
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location(owner_id, fake_client)
+    location = asyncio.run(_location_resource_for(seeded["location_id"]))
+    fake_client.create_local_post_queue[location] = [
+        _ExternalServiceException("Google localPosts.create failed: timed out")
+    ]
+    with TestClient(app) as client:
+        gen = client.post(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/posts/generate",
+            json={"post_type": "UPDATE"},
+            headers=_auth_header(owner_id),
+        )
+        post_id = gen.json()["data"]["id"]
+        client.put(
+            f"/api/v1/gmb/posts/{post_id}",
+            json={
+                "body": "Order today.", "cta_text": "Order now",
+                "cta_action_type": "ORDER", "cta_url": "https://example.com/order",
+            },
+            headers=_auth_header(owner_id),
+        )
+        client.post(f"/api/v1/gmb/posts/{post_id}/approve", headers=_auth_header(owner_id))
+
+        first = client.post(f"/api/v1/gmb/posts/{post_id}/publish", headers=_auth_header(owner_id))
+        assert first.status_code == 502
+
+        second = client.post(f"/api/v1/gmb/posts/{post_id}/publish", headers=_auth_header(owner_id))
+        assert second.status_code == 409
+    assert fake_client.create_local_post_calls == 1

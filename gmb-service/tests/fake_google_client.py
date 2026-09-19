@@ -210,13 +210,20 @@ class FakeGoogleBusinessProfileClient:
                 raise item
             return item
         name = f"{location_resource}/localPosts/fake-{self.create_local_post_calls}"
-        return {
+        response = {
             "name": name,
             "languageCode": post.get("languageCode"),
             "summary": post.get("summary"),
             "topicType": post.get("topicType"),
             "state": "LIVE",
         }
+        # GMB-8: a realistic default success echoes back whatever
+        # `callToAction` was sent (a real Google response would confirm
+        # what it accepted) — only present when the request actually sent
+        # one, matching Google's own "field omitted means no CTA" shape.
+        if "callToAction" in post:
+            response["callToAction"] = post["callToAction"]
+        return response
 
     async def get_local_post(self, *, access_token: str, post_resource: str) -> dict:
         self.get_local_post_calls += 1

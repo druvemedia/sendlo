@@ -15,6 +15,17 @@ and the frozen approval separately, same shape as `GmbReplyResponse`'s
 `approved_text`. `google_post_resource_id` is deliberately NOT exposed —
 same "internal Google resource addressing detail, not user-facing"
 precedent already set for `google_review_resource`/`google_account_resource`.
+
+GMB-8: `GmbPostEditRequest.cta_action_type`/`cta_url` are OWNER-INPUT-ONLY
+structured `callToAction` fields, entirely independent of `cta_text` (see
+`GmbPostCtaActionType`'s own docstring — never parsed from, and never a
+fallback to/from, `cta_text`). `cta_action_type` is typed as
+`GmbPostCtaActionType` so an unknown action type is rejected with a 422
+before the request reaches the service, same structural-validation
+principle as `post_type` above. Full-replace PUT semantics apply exactly
+like every other field on this request: omitting these fields (or sending
+`null`) means "no structured CTA," including clearing a previously-set
+one — never a silent "leave unchanged."
 """
 
 from datetime import datetime
@@ -22,7 +33,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models.enums import GmbPostType
+from app.models.enums import GmbPostCtaActionType, GmbPostType
 
 
 class GmbPostGenerateRequest(BaseModel):
@@ -60,6 +71,12 @@ class GmbPostResponse(BaseModel):
     published_at: datetime | None
     publish_error: str | None
 
+    # --- GMB-8: structured callToAction (owner-input-only) ---
+    edited_cta_action_type: str | None
+    edited_cta_url: str | None
+    approved_cta_action_type: str | None
+    approved_cta_url: str | None
+
     model_config = ConfigDict(from_attributes=True)
 
 
@@ -69,3 +86,5 @@ class GmbPostEditRequest(BaseModel):
     title: str | None = None
     body: str = Field(min_length=1)
     cta_text: str | None = None
+    cta_action_type: GmbPostCtaActionType | None = None
+    cta_url: str | None = Field(default=None, max_length=2048)

@@ -862,3 +862,268 @@ async def test_publish_has_no_free_text_parameter(db_session):
 
     params = inspect.signature(GmbPostPublishingService.publish).parameters
     assert set(params) - {"self"} == {"user_id", "post_id"}
+
+
+# ----------------------------------------------------------------------
+# GMB-8: structured callToAction (OWNER-INPUT-ONLY).
+# ----------------------------------------------------------------------
+async def test_edit_persists_structured_cta(db_session):
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _enabled_location(db_session, owner_id, client=client)
+    post = await _make_generation_service(db_session).generate(
+        user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+        topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
+    )
+    pub_service = _make_publishing_service(db_session, client=client)
+
+    edited = await pub_service.edit(
+        user_id=owner_id, post_id=post.id, title=None, body="Book your table today.",
+        cta_text="Book now", cta_action_type="BOOK", cta_url="https://example.com/book",
+    )
+
+    assert edited.edited_cta_action_type == "BOOK"
+    assert edited.edited_cta_url == "https://example.com/book"
+    assert edited.edited_cta_text == "Book now"  # independent of the structured pair
+
+
+async def test_edit_with_null_clears_structured_cta(db_session):
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _enabled_location(db_session, owner_id, client=client)
+    post = await _make_generation_service(db_session).generate(
+        user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+        topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
+    )
+    pub_service = _make_publishing_service(db_session, client=client)
+    await pub_service.edit(
+        user_id=owner_id, post_id=post.id, title=None, body="Book your table today.",
+        cta_text="Book now", cta_action_type="BOOK", cta_url="https://example.com/book",
+    )
+
+    cleared = await pub_service.edit(
+        user_id=owner_id, post_id=post.id, title=None, body="No CTA this time.", cta_text=None,
+    )
+
+    assert cleared.edited_cta_action_type is None
+    assert cleared.edited_cta_url is None
+
+
+async def test_approve_freezes_exact_structured_cta(db_session):
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _enabled_location(db_session, owner_id, client=client)
+    post = await _make_generation_service(db_session).generate(
+        user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+        topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
+    )
+    pub_service = _make_publishing_service(db_session, client=client)
+    await pub_service.edit(
+        user_id=owner_id, post_id=post.id, title=None, body="Order online today.",
+        cta_text="Order now", cta_action_type="ORDER", cta_url="https://example.com/order",
+    )
+
+    approved = await pub_service.approve(user_id=owner_id, post_id=post.id)
+
+    assert approved.approved_cta_action_type == "ORDER"
+    assert approved.approved_cta_url == "https://example.com/order"
+
+
+async def test_later_edit_does_not_mutate_approved_structured_cta(db_session):
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _enabled_location(db_session, owner_id, client=client)
+    post = await _make_generation_service(db_session).generate(
+        user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+        topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
+    )
+    pub_service = _make_publishing_service(db_session, client=client)
+    await pub_service.edit(
+        user_id=owner_id, post_id=post.id, title=None, body="Order online today.",
+        cta_text="Order now", cta_action_type="ORDER", cta_url="https://example.com/order",
+    )
+    await pub_service.approve(user_id=owner_id, post_id=post.id)
+
+    # A later edit changes the structured CTA again, but must never
+    # retroactively change what was already frozen at approval time.
+    await pub_service.edit(
+        user_id=owner_id, post_id=post.id, title=None, body="Shop online instead.",
+        cta_text="Shop now", cta_action_type="SHOP", cta_url="https://example.com/shop",
+    )
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+
+    assert reloaded.approved_cta_action_type == "ORDER"
+    assert reloaded.approved_cta_url == "https://example.com/order"
+    assert reloaded.edited_cta_action_type == "SHOP"  # the new edit itself is not lost
+
+
+async def test_update_publish_with_cta_sends_exact_call_to_action(db_session):
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _enabled_location(db_session, owner_id, client=client)
+    post = await _make_generation_service(db_session).generate(
+        user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+        topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
+    )
+    pub_service = _make_publishing_service(db_session, client=client)
+    await pub_service.edit(
+        user_id=owner_id, post_id=post.id, title=None, body=_APPROVED_BODY,
+        cta_text="Learn more", cta_action_type="LEARN_MORE", cta_url="https://example.com/learn",
+    )
+    await pub_service.approve(user_id=owner_id, post_id=post.id)
+
+    published = await pub_service.publish(user_id=owner_id, post_id=post.id)
+
+    assert published.workflow_status == "PUBLISHED"
+    _location_resource, payload = client.create_local_post_call_log[-1]
+    assert payload["callToAction"] == {"actionType": "LEARN_MORE", "url": "https://example.com/learn"}
+
+
+async def test_call_publish_omits_url_entirely(db_session):
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _enabled_location(db_session, owner_id, client=client)
+    post = await _make_generation_service(db_session).generate(
+        user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+        topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
+    )
+    pub_service = _make_publishing_service(db_session, client=client)
+    await pub_service.edit(
+        user_id=owner_id, post_id=post.id, title=None, body=_APPROVED_BODY,
+        cta_text="Call us", cta_action_type="CALL", cta_url=None,
+    )
+    await pub_service.approve(user_id=owner_id, post_id=post.id)
+
+    published = await pub_service.publish(user_id=owner_id, post_id=post.id)
+
+    assert published.workflow_status == "PUBLISHED"
+    _location_resource, payload = client.create_local_post_call_log[-1]
+    assert payload["callToAction"] == {"actionType": "CALL"}
+    assert "url" not in payload["callToAction"]
+
+
+async def test_publish_without_cta_omits_call_to_action_key(db_session):
+    """Regression-shaped, but explicit for GMB-8: a post with no
+    structured CTA at all must never send `callToAction`, `null` or
+    otherwise."""
+    owner_id = uuid.uuid4()
+    pub_service, post, client = await _approved_post(db_session, owner_id, post_type=GmbPostType.UPDATE)
+
+    await pub_service.publish(user_id=owner_id, post_id=post.id)
+
+    _location_resource, payload = client.create_local_post_call_log[-1]
+    assert "callToAction" not in payload
+
+
+async def test_google_response_cta_match_publishes_successfully(db_session):
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _enabled_location(db_session, owner_id, client=client)
+    post = await _make_generation_service(db_session).generate(
+        user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+        topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
+    )
+    pub_service = _make_publishing_service(db_session, client=client)
+    await pub_service.edit(
+        user_id=owner_id, post_id=post.id, title=None, body=_APPROVED_BODY,
+        cta_text="Sign up", cta_action_type="SIGN_UP", cta_url="https://example.com/signup",
+    )
+    await pub_service.approve(user_id=owner_id, post_id=post.id)
+    # The fake's default success echo already reflects back whatever
+    # `callToAction` was sent — no custom queue entry needed to prove the
+    # matching case.
+
+    published = await pub_service.publish(user_id=owner_id, post_id=post.id)
+
+    assert published.workflow_status == "PUBLISHED"
+
+
+async def test_google_response_cta_mismatch_is_a_definitive_failure(db_session):
+    """GMB-8: once a resource id exists (as it does after any successful
+    create), a structured-CTA mismatch is classified exactly like a body
+    mismatch already is — a DEFINITIVE `PUBLISH_FAILED`, never
+    `PUBLISH_UNKNOWN` (the resource id already makes retry safe via the
+    existing reconciliation path, never a blind create)."""
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _enabled_location(db_session, owner_id, client=client)
+    post = await _make_generation_service(db_session).generate(
+        user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+        topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
+    )
+    pub_service = _make_publishing_service(db_session, client=client)
+    await pub_service.edit(
+        user_id=owner_id, post_id=post.id, title=None, body=_APPROVED_BODY,
+        cta_text="Sign up", cta_action_type="SIGN_UP", cta_url="https://example.com/signup",
+    )
+    await pub_service.approve(user_id=owner_id, post_id=post.id)
+    resolved_location = await GmbLocationRepository(db_session).get_by_id(post.gmb_location_id)
+    client.create_local_post_queue[resolved_location.google_location_resource] = [
+        {
+            "name": f"{resolved_location.google_location_resource}/localPosts/mismatch-1",
+            "summary": _APPROVED_BODY,
+            "state": "LIVE",
+            "callToAction": {"actionType": "SIGN_UP", "url": "https://different.example.com"},
+        }
+    ]
+
+    with pytest.raises(ExternalServiceException):
+        await pub_service.publish(user_id=owner_id, post_id=post.id)
+
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.workflow_status == "PUBLISH_FAILED"
+    assert reloaded.google_post_resource_id is not None  # persisted before classification, per the module docstring
+
+
+async def test_ambiguous_create_with_cta_becomes_publish_unknown(db_session):
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _enabled_location(db_session, owner_id, client=client)
+    post = await _make_generation_service(db_session).generate(
+        user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+        topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
+    )
+    pub_service = _make_publishing_service(db_session, client=client)
+    await pub_service.edit(
+        user_id=owner_id, post_id=post.id, title=None, body=_APPROVED_BODY,
+        cta_text="Order now", cta_action_type="ORDER", cta_url="https://example.com/order",
+    )
+    await pub_service.approve(user_id=owner_id, post_id=post.id)
+    resolved_location = await GmbLocationRepository(db_session).get_by_id(post.gmb_location_id)
+    client.create_local_post_queue[resolved_location.google_location_resource] = [
+        ExternalServiceException("timed out")
+    ]
+
+    with pytest.raises(ExternalServiceException):
+        await pub_service.publish(user_id=owner_id, post_id=post.id)
+
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.workflow_status == "PUBLISH_UNKNOWN"
+    assert reloaded.google_post_resource_id is None
+
+    # The primary duplicate-prevention invariant holds regardless of
+    # whether a CTA was involved: the next publish click is rejected
+    # outright, never a second create.
+    with pytest.raises(ConflictException):
+        await pub_service.publish(user_id=owner_id, post_id=post.id)
+    assert client.create_local_post_calls == 1
+
+
+async def test_legacy_post_with_cta_text_only_publishes_with_no_call_to_action(db_session):
+    """GMB-8 legacy compatibility: a post approved with no structured CTA
+    ever set (the exact shape every pre-GMB-8 row has — `cta_text` may be
+    populated, `approved_cta_action_type`/`approved_cta_url` are NULL)
+    must publish byte-identically to before GMB-8: no `callToAction`, no
+    fabrication from `cta_text`."""
+    owner_id = uuid.uuid4()
+    pub_service, post, client = await _approved_post(db_session, owner_id, post_type=GmbPostType.UPDATE)
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.approved_cta_text == "Learn more"  # the AI-generated free text IS present
+    assert reloaded.approved_cta_action_type is None  # but nothing structured was ever set
+    assert reloaded.approved_cta_url is None
+
+    published = await pub_service.publish(user_id=owner_id, post_id=post.id)
+
+    assert published.workflow_status == "PUBLISHED"
+    _location_resource, payload = client.create_local_post_call_log[-1]
+    assert "callToAction" not in payload
