@@ -278,10 +278,40 @@ class ReviewSyncService:
                     "error": error,
                 },
             )
+        except Exception:  # noqa: BLE001 - GMB-3: this method's own contract
+            # (see its docstring) is "never raises" — an unclassified bug
+            # (e.g. malformed Google data `_upsert_review`/`_parse_rfc3339`
+            # didn't anticipate) must still land as a sanitized FAILED/
+            # PARTIAL status on THIS location, not propagate and take down
+            # the worker's whole batch (see `review_sync_worker.py`'s
+            # `run_once`). The message is deliberately generic, never
+            # `str(exc)` — an unclassified exception's text could echo back
+            # a fragment of Google-provided review Content (e.g. a
+            # malformed timestamp string), unlike the classified Google
+            # exceptions above, whose messages are already sanitized (see
+            # `google_client._safe_google_error_detail`). Full traceback
+            # still reaches the logs via `logger.exception`.
+            status = ReviewSyncStatus.PARTIAL if pages_fetched > 0 else ReviewSyncStatus.FAILED
+            error = "Unexpected error during review sync"
+            logger.exception(
+                "gmb_review_sync.location_failed_unexpected",
+                extra={"gmb_location_id": str(location.id), "pages_fetched": pages_fetched, "status": status.value},
+            )
 
         location.review_sync_status = status
         location.last_review_sync_error = error
-        location.last_review_sync_at = now
+        # GMB-3 fix: only a sync that made real progress (OK or PARTIAL —
+        # i.e. `status != FAILED`) updates `last_review_sync_at`. A total
+        # FAILED attempt (nothing synced this pass) must not make stale
+        # data look freshly synced — same "never update on failure"
+        # contract this codebase already established for
+        # `GmbLocation.last_profile_synced_at` (see that field's own
+        # docstring). `next_review_sync_at` is still always rescheduled
+        # below, success or failure, so a failed location is retried later
+        # rather than becoming permanently "due" (an uncontrolled retry
+        # loop) or permanently stuck.
+        if status != ReviewSyncStatus.FAILED:
+            location.last_review_sync_at = now
         location.next_review_sync_at = self._compute_next_sync_at(now)
         await self._locations.save(location)
 

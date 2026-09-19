@@ -7,11 +7,25 @@ import uuid
 from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import get_current_user_id, get_review_query_service
+from app.core.redis import redis_client
 from app.schemas.review import GmbReviewResponse
 from app.services.review_query_service import ReviewQueryService
+from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import ResponseMetadata, success_response
 
 router = APIRouter()
+
+# GMB-3: `request_sync` itself is cheap (a timestamp write — see
+# `ReviewQueryService.request_sync`/`mark_due_now`), but with no limit a
+# caller could repeatedly mark a location "due now," bypassing the normal
+# `GMB_REVIEW_SYNC_INTERVAL_SECONDS` cadence and forcing the worker to hit
+# Google far more often than intended for that location (Step 13's "one
+# location cannot enter an uncontrolled sync loop"). Same
+# limit/window/pattern as `locations.py`'s `enable_location_rate_limit` —
+# another cheap, DB-only, ownership-gated write trigger.
+manual_sync_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=30, window_seconds=60, scope="gmb-reviews-sync"
+)
 
 
 @router.get("/gmb/locations/{location_id}/reviews")
@@ -42,7 +56,7 @@ async def get_review(
     return success_response(data=GmbReviewResponse.model_validate(review).model_dump(mode="json"))
 
 
-@router.post("/gmb/locations/{location_id}/sync")
+@router.post("/gmb/locations/{location_id}/sync", dependencies=[Depends(manual_sync_rate_limit)])
 async def request_sync(
     location_id: uuid.UUID,
     user_id: uuid.UUID = Depends(get_current_user_id),

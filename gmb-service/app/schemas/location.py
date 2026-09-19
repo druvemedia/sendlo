@@ -7,7 +7,7 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from app.models.enums import GmbProfileSyncStatus
+from app.models.enums import GmbProfileSyncStatus, ReviewSyncStatus
 
 
 class GmbLocationResponse(BaseModel):
@@ -38,5 +38,18 @@ class GmbLocationResponse(BaseModel):
     last_profile_synced_at: datetime | None
     profile_sync_status: GmbProfileSyncStatus
     profile_sync_error: str | None
+
+    # --- GMB-3: review-sync status (already tracked on the model since
+    # Phase 2; simply not previously surfaced over HTTP) — lets a dashboard
+    # or the manual-sync caller see whether reviews are actually current
+    # without a separate endpoint. `last_review_sync_error` is already a
+    # sanitized message (see `review_sync_service.py`'s classified Google
+    # exceptions / `google_client._safe_google_error_detail`), same
+    # exposure precedent as `profile_sync_error` above — never a token,
+    # never a raw Google response.
+    review_sync_status: ReviewSyncStatus
+    last_review_sync_at: datetime | None
+    next_review_sync_at: datetime | None
+    last_review_sync_error: str | None
 
     model_config = {"from_attributes": True}

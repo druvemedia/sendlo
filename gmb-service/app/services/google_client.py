@@ -485,7 +485,25 @@ class GoogleBusinessProfileClient:
             raise ExternalServiceException(f"Google reviews.list request failed: {exc}") from exc
 
         if response.status_code == 200:
-            return response.json() if response.content else {}
+            if not response.content:
+                return {}
+            try:
+                return response.json()
+            except ValueError as exc:
+                # GMB-3: same malformed-JSON-on-200 protection `_request`
+                # already has (see its own comment) — `list_reviews_page`
+                # deliberately bypasses `_request` for its own status-aware
+                # classification, but that bypass had reimplemented the
+                # 200-branch without this guard, so an unparsable 200 body
+                # would otherwise propagate as a raw, unclassified
+                # `json.JSONDecodeError` instead of a controlled
+                # `ExternalServiceException` the caller's retry/error
+                # handling already knows how to treat as a transient
+                # failure (see `ReviewSyncService._fetch_page_with_retry`).
+                logger.error("google_api.malformed_response", extra={"url": _redact_url(url)})
+                raise ExternalServiceException(
+                    f"Google reviews.list response from {url} was not valid JSON"
+                ) from exc
 
         self._log_error(url=url, response=response)
         if response.status_code == 401:

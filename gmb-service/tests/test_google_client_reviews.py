@@ -280,6 +280,64 @@ async def test_generic_request_error_message_is_sanitized_not_the_raw_body():
     assert len(message) < 500
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_list_reviews_page_200_with_malformed_json_raises_external_service_exception():
+    """GMB-3: `list_reviews_page` bypasses `_request` for its own status-
+    aware classification and had reimplemented the 200-branch without
+    `_request`'s existing malformed-JSON guard — an unparsable 200 body
+    must raise a controlled `ExternalServiceException` (retryable by
+    `ReviewSyncService._fetch_page_with_retry`), not a raw, unclassified
+    `json.JSONDecodeError`."""
+    respx.get(_REVIEWS_URL).mock(
+        return_value=httpx.Response(200, content=b"not json", headers={"content-type": "application/json"})
+    )
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException) as exc_info:
+        await client.list_reviews_page(access_token="fake-token", location_resource=_LOCATION_RESOURCE)
+    assert not isinstance(
+        exc_info.value,
+        (GoogleAuthExpiredError, GooglePermissionDeniedError, GoogleResourceNotFoundError, GoogleRateLimitedError),
+    )
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_list_reviews_page_never_logs_the_access_token(caplog):
+    """GMB-3 security audit item: the token is only ever sent in the
+    `Authorization` header, never the URL/query string, and no log call in
+    `list_reviews_page`/`_log_error` includes request headers — so a
+    distinctive token value must never appear in any log record across a
+    full range of outcomes (success, every classified error, and the
+    malformed-response path)."""
+    secret_token = "super-secret-access-token-xyz"  # noqa: S105 - test fixture value, not a real credential
+    outcomes = [
+        httpx.Response(200, json={"reviews": []}),
+        httpx.Response(401, json={"error": {"code": 401, "message": "Invalid Credentials"}}),
+        httpx.Response(403, json={"error": {"code": 403, "message": "denied"}}),
+        httpx.Response(404, json={"error": {"code": 404, "message": "not found"}}),
+        httpx.Response(429, json={"error": {"code": 429, "message": "quota"}}),
+        httpx.Response(500, json={"error": {"code": 500, "message": "internal"}}),
+        httpx.Response(200, content=b"not json"),
+    ]
+
+    for outcome in outcomes:
+        with respx.mock:
+            respx.get(_REVIEWS_URL).mock(return_value=outcome)
+            client = _make_client()
+            try:
+                await client.list_reviews_page(access_token=secret_token, location_resource=_LOCATION_RESOURCE)
+            except ExternalServiceException:
+                pass
+            await client.close()
+
+    for record in caplog.records:
+        assert secret_token not in record.getMessage()
+        assert secret_token not in str(record.__dict__)
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [

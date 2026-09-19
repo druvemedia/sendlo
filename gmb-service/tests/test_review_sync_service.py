@@ -344,3 +344,105 @@ async def test_first_page_failure_marks_failed_not_partial(db_session):
     result = await sync_service.sync_location(location=location, account=account)
 
     assert result.status == ReviewSyncStatus.FAILED
+
+
+async def test_empty_page_is_handled_cleanly(db_session):
+    client = FakeGoogleBusinessProfileClient()
+    sync_service, location, account, review_repo, events, client = await _setup(db_session, google_client=client)
+    client.review_pages[_LOCATION_RESOURCE] = [{"reviews": []}]
+
+    result = await sync_service.sync_location(location=location, account=account)
+
+    assert result.status == ReviewSyncStatus.OK
+    assert result.new_count == 0
+    assert result.pages_fetched == 1
+
+
+# ----------------------------------------------------------------------
+# GMB-3: an unclassified/unexpected error (malformed data `_upsert_review`
+# didn't anticipate, a bug, etc.) must still land as a sanitized FAILED/
+# PARTIAL status on THIS location — `sync_location`'s own docstring already
+# claims "never raises"; before this fix that only held for
+# `ExternalServiceException`, not for a genuinely unexpected exception,
+# which would have propagated out and (per `review_sync_worker.py`'s
+# `run_once`) crashed every other location's sync in the same batch.
+# ----------------------------------------------------------------------
+async def test_unexpected_error_on_first_page_marks_failed_not_raised(db_session):
+    client = FakeGoogleBusinessProfileClient()
+    sync_service, location, account, review_repo, events, client = await _setup(db_session, google_client=client)
+    client.review_pages[_LOCATION_RESOURCE] = [ValueError("Invalid isoformat string: 'not-a-real-timestamp'")]
+
+    result = await sync_service.sync_location(location=location, account=account)
+
+    assert result.status == ReviewSyncStatus.FAILED
+    assert result.error == "Unexpected error during review sync"
+    assert "not-a-real-timestamp" not in result.error  # never echoes the raw exception text
+
+
+async def test_unexpected_error_after_first_page_marks_partial_not_raised(db_session):
+    client = FakeGoogleBusinessProfileClient()
+    sync_service, location, account, review_repo, events, client = await _setup(db_session, google_client=client)
+    client.review_pages[_LOCATION_RESOURCE] = [
+        {"reviews": [_review(review_id="rev-1")], "nextPageToken": "page-2"},
+        RuntimeError("unexpected bug"),
+    ]
+
+    result = await sync_service.sync_location(location=location, account=account)
+
+    assert result.status == ReviewSyncStatus.PARTIAL
+    assert result.new_count == 1  # the first page's review is still persisted
+
+
+# ----------------------------------------------------------------------
+# GMB-3 fix: `last_review_sync_at` must only advance on real progress
+# (OK/PARTIAL), matching the "never update on failure" contract this
+# codebase already established for `GmbLocation.last_profile_synced_at`
+# (see that field's own docstring) — a total FAILED attempt must not make
+# stale data look freshly synced. `next_review_sync_at` still always
+# advances (success or failure) so a failed location is retried later
+# rather than looping tightly or getting stuck.
+# ----------------------------------------------------------------------
+async def test_total_failure_does_not_update_last_review_sync_at(db_session):
+    client = FakeGoogleBusinessProfileClient()
+    sync_service, location, account, review_repo, events, client = await _setup(db_session, google_client=client)
+    assert location.last_review_sync_at is None  # never synced yet
+
+    client.review_pages[_LOCATION_RESOURCE] = [GooglePermissionDeniedError("no access")]
+    result = await sync_service.sync_location(location=location, account=account)
+
+    assert result.status == ReviewSyncStatus.FAILED
+    assert location.last_review_sync_at is None
+    assert location.next_review_sync_at is not None  # still scheduled for a future retry
+
+
+async def test_a_later_total_failure_does_not_erase_a_prior_success_timestamp(db_session):
+    client = FakeGoogleBusinessProfileClient()
+    sync_service, location, account, review_repo, events, client = await _setup(db_session, google_client=client)
+    client.review_pages[_LOCATION_RESOURCE] = [{"reviews": [_review()]}]
+    await sync_service.sync_location(location=location, account=account)
+    first_success_at = location.last_review_sync_at
+    assert first_success_at is not None
+
+    client.review_pages[_LOCATION_RESOURCE] = [GooglePermissionDeniedError("revoked")]
+    result = await sync_service.sync_location(location=location, account=account)
+
+    assert result.status == ReviewSyncStatus.FAILED
+    assert location.last_review_sync_at == first_success_at  # stale-but-valid timestamp untouched
+    assert location.review_sync_status == ReviewSyncStatus.FAILED  # status still reflects the real outcome
+
+
+async def test_partial_success_still_updates_last_review_sync_at(db_session):
+    settings = _fast_retry_settings(GMB_REVIEW_SYNC_MAX_RETRIES=0)
+    client = FakeGoogleBusinessProfileClient()
+    sync_service, location, account, review_repo, events, client = await _setup(
+        db_session, google_client=client, settings=settings
+    )
+    client.review_pages[_LOCATION_RESOURCE] = [
+        {"reviews": [_review(review_id="rev-1")], "nextPageToken": "page-2"},
+        GooglePermissionDeniedError("revoked mid-walk"),
+    ]
+
+    result = await sync_service.sync_location(location=location, account=account)
+
+    assert result.status == ReviewSyncStatus.PARTIAL
+    assert location.last_review_sync_at is not None

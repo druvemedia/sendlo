@@ -17,6 +17,7 @@ connects or the business-context/automation-settings API.
 
 import asyncio
 import contextlib
+import signal
 
 from app.core.config import Settings, get_settings
 from app.core.google_client import google_client
@@ -67,13 +68,39 @@ async def _sync_one_location(location_id, *, settings: Settings) -> None:
             event_publisher=event_publisher,
         )
 
-        location = await location_repo.get_by_id(location_id)
+        # GMB-3: `now=` applies the same opportunistic Content-expiry
+        # clearing every other GMB-2 read path applies (see
+        # `GmbLocationRepository._apply_content_expiry`) — without it, a
+        # location whose `google_content_expires_at` passed since it was
+        # last read could still carry a stale-but-not-yet-cleared
+        # `google_location_resource` here, and this is the read that
+        # decides whether reviews.list is actually called. Applying expiry
+        # at the point of use is what makes the "never send an expired
+        # identifier to Google" guarantee (see `review_sync_service.py`'s
+        # module docstring) hold regardless of whether the periodic
+        # profile-retention-worker sweep has run yet.
+        location = await location_repo.get_by_id(location_id, now=utcnow())
         if location is None or not location.enabled:
             # Disabled/deleted between selection and processing — skip
             # quietly, it will simply not be selected again.
             return
         account = await account_repo.get_by_id(location.gmb_account_id)
         if account is None or not account.connected:
+            return
+        if location.google_location_resource is None:
+            # Content expired (just cleared above, or already cleared by a
+            # prior read/sweep). No safe deterministic signal survives
+            # expiry to auto-rediscover and relink this row (see
+            # `GmbLocation`'s module docstring) — guessing which freshly
+            # discovered Google location "is really" this one would risk
+            # attaching the wrong location, which is explicitly forbidden.
+            # Skip quietly; the business owner must re-run discovery and
+            # explicitly re-select/re-enable, same as `location_service.py`
+            # `_sync_profile`'s identical guard for profile sync.
+            logger.info(
+                "review_sync_worker.skipped_expired_identifier",
+                extra={"gmb_location_id": str(location.id)},
+            )
             return
 
         await sync_service.sync_location(location=location, account=account)
@@ -105,7 +132,20 @@ async def run_once(*, settings: Settings | None = None) -> int:
         async with semaphore:
             await _sync_one_location(location_id, settings=settings)
 
-    await asyncio.gather(*(_bounded(location.id) for location in due_locations))
+    # GMB-3: `return_exceptions=True` — `sync_location` itself never raises
+    # (every classified Google failure is captured into the location's own
+    # status), but a genuinely unexpected bug (e.g. malformed Google data
+    # `ReviewSyncService` didn't anticipate) must still not cancel every
+    # OTHER location's in-flight sync in this same batch. One bad location
+    # is logged and skipped; the batch converges on the rest.
+    results = await asyncio.gather(*(_bounded(location.id) for location in due_locations), return_exceptions=True)
+    for location, result in zip(due_locations, results):
+        if isinstance(result, BaseException):
+            logger.exception(
+                "gmb_review_sync.location_processing_crashed",
+                extra={"gmb_location_id": str(location.id)},
+                exc_info=result,
+            )
     return len(due_locations)
 
 
@@ -159,12 +199,30 @@ async def run_forever() -> None:
         },
     )
 
+    # GMB-3: same local SIGTERM trap `app/workers/profile_retention_worker.py`
+    # / review-service's `retention_worker.py` already use — `docker stop`
+    # then breaks the poll wait immediately and runs the existing `finally:`
+    # cleanup, instead of the OS killing the process mid-cycle. No change
+    # to `run_once`'s batching, scheduling, or per-location isolation.
+    shutdown = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _handle_sigterm() -> None:
+        logger.info("review_sync_worker.sigterm_received")
+        shutdown.set()
+
+    loop.add_signal_handler(signal.SIGTERM, _handle_sigterm)
+
     try:
-        while True:
+        while not shutdown.is_set():
             processed = await run_once(settings=settings)
             if processed == 0:
-                await asyncio.sleep(settings.gmb_review_sync_poll_interval_seconds)
+                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):  # noqa: UP041 - explicit for clarity
+                    await asyncio.wait_for(
+                        shutdown.wait(), timeout=settings.gmb_review_sync_poll_interval_seconds
+                    )
     finally:
+        loop.remove_signal_handler(signal.SIGTERM)
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await heartbeat_task
