@@ -295,6 +295,19 @@ class Settings(BaseServiceSettings):
     gmb_post_content_retention_days: int = Field(
         default=30, le=30, alias="GMB_POST_CONTENT_RETENTION_DAYS"
     )
+    # GMB-7: how often the standalone post-content-retention worker wakes
+    # to sweep expired `google_post_resource_id`s — same shape/reasoning
+    # as `gmb_profile_retention_poll_interval_seconds` (cheap indexed
+    # check, short interval is fine). See
+    # `app/workers/post_content_retention_worker.py`.
+    gmb_post_retention_poll_interval_seconds: float = Field(
+        default=3600.0, alias="GMB_POST_RETENTION_POLL_INTERVAL_SECONDS"
+    )
+    # Bounded batch size per sweep call, same purpose/default as
+    # `gmb_profile_retention_batch_size`.
+    gmb_post_retention_batch_size: int = Field(
+        default=500, alias="GMB_POST_RETENTION_BATCH_SIZE"
+    )
 
     # --- AI-COMMON-5: cross-service provider-configuration read ---
     # Review Service remains the ONE persistent provider-config source of

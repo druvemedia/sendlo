@@ -253,6 +253,23 @@ services:
       - ./gmb-service/.env
     healthcheck: *worker-healthcheck
 
+  # GMB-7 compliance: sweeps GmbPostGenerationAttempt rows whose Local Post
+  # `google_post_resource_id` has exceeded its Business Profile API Content
+  # retention window — see
+  # gmb-service/app/workers/post_content_retention_worker.py. Postgres
+  # only, no RabbitMQ/Redis/Google calls; separate process, same isolation
+  # reasoning as gmb-profile-retention-worker.
+  gmb-post-retention-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: gmb-service/Dockerfile
+    container_name: sendlo-gmb-post-retention-worker
+    command: ["python", "-m", "app.workers.post_content_retention_worker"]
+    env_file:
+      - ./gmb-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- WhatsApp Channel (Phase 1A) ---
   # Manual connection only (System User access token + WABA id +
   # phone_number_id, pasted in directly) — no Embedded Signup, no webhook
