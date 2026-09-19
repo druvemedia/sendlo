@@ -150,9 +150,21 @@ async def _enabled_location_with_review(db_session, user_id, *, star_rating=5, c
     return location, review
 
 
-def _make_service(db, *, generator, redis=None) -> GmbReplyGenerationService:
+def _make_service(db, *, generator, redis=None, google_client=None) -> GmbReplyGenerationService:
     # A FRESH RedisClient per service (never the app's shared singleton) —
-    # mirrors review-service's tests/_rc4_helpers.py::make_service.
+    # mirrors review-service's tests/_rc4_helpers.py::make_service. GMB-5:
+    # `google_client`/`oauth_service` default to a fresh fake — need not be
+    # the SAME instance used to originally connect the account (token
+    # refresh/Google calls are keyed by the account row + resource
+    # strings, not object identity), but a test that needs to control
+    # `get_review`/`update_review_reply` responses passes its own fake in.
+    client = google_client or FakeGoogleBusinessProfileClient()
+    oauth_service = GmbOAuthService(
+        settings=get_settings(),
+        oauth_state_repo=OAuthStateRepository(db),
+        gmb_account_repo=GmbAccountRepository(db),
+        google_client=client,
+    )
     return GmbReplyGenerationService(
         db=db,
         settings=get_settings(),
@@ -162,6 +174,9 @@ def _make_service(db, *, generator, redis=None) -> GmbReplyGenerationService:
         context_repo=BusinessContextRepository(db),
         automation_repo=AutomationSettingsRepository(db),
         attempt_repo=GmbReplyGenerationAttemptRepository(db),
+        account_repo=GmbAccountRepository(db),
+        oauth_service=oauth_service,
+        google_client=client,
         generator=generator,
     )
 
@@ -842,19 +857,21 @@ async def test_explicit_edit_after_approval_unblocks_regeneration(db_session):
 
 
 async def test_approval_does_not_call_google(db_session):
-    """No Google write client method exists to call — `approve()`'s only
-    dependencies are the local repositories; asserting this directly
-    documents the boundary GMB-4 Step 20 requires."""
+    """`approve()` never touches Google — it only mutates the local
+    attempt row. GMB-5 legitimately added a `google_client` dependency to
+    this SAME service class (for `publish()`), so the meaningful assertion
+    is now behavioral (no fake-client call counters move), not "the
+    service has no Google dependency at all"."""
     owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
     _location, review = await _enabled_location_with_review(db_session, owner_id)
-    service = _make_service(db_session, generator=RecordingGenerator())
+    service = _make_service(db_session, generator=RecordingGenerator(), google_client=client)
     await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
 
-    import inspect
+    await service.approve(user_id=owner_id, review_id=review.id)
 
-    assert "google" not in inspect.signature(service.approve).parameters
-    assert not hasattr(service, "_google")
-    await service.approve(user_id=owner_id, review_id=review.id)  # completes with no Google dependency at all
+    assert client.get_review_calls == 0
+    assert client.update_review_reply_calls == 0
 
 
 # ----------------------------------------------------------------------

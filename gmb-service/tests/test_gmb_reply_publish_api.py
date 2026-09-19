@@ -1,0 +1,258 @@
+"""End-to-end HTTP tests for GMB-5's `POST /gmb/reviews/{id}/reply/publish`,
+against the real app + real Postgres/Redis. Mirrors `test_gmb_reply_api.py`'s
+seeding/env posture, but ALSO monkeypatches `deps.google_client` (unlike
+that file, which only needs the AI generator faked) — `publish()` is the
+first reply-workflow method that calls `GoogleBusinessProfileClient`
+directly via that shared dependency.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+
+import app.api.deps as deps
+from app.api.v1.reply import (
+    reply_approve_rate_limit,
+    reply_edit_rate_limit,
+    reply_generate_rate_limit,
+    reply_publish_rate_limit,
+)
+from app.core.config import get_settings
+from app.db.session import database
+from app.main import app
+from app.repositories.gmb_account_repository import GmbAccountRepository
+from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_review_repository import GmbReviewRepository
+from app.repositories.oauth_state_repository import OAuthStateRepository
+from app.services.ai.input import GMBReplyGenerationInput, GMBReplyGenerationResult
+from app.services.location_service import LocationService
+from app.services.oauth_service import GmbOAuthService
+from sendlo_shared.redis import RedisClient
+from sendlo_shared.security import create_access_token
+from tests.fake_google_client import FakeGoogleBusinessProfileClient
+
+_FAR_FUTURE = datetime(2099, 1, 1, tzinfo=timezone.utc)
+_APPROVED_TEXT = "Thank you so much for your kind review!"
+
+
+class _FixedTextGenerator:
+    async def generate(self, inputs: GMBReplyGenerationInput) -> GMBReplyGenerationResult:  # noqa: ARG002
+        return GMBReplyGenerationResult(
+            text=_APPROVED_TEXT, provider="fake", model="fake-1", prompt_tokens=1, completion_tokens=1
+        )
+
+
+@pytest.fixture
+def fake_client() -> FakeGoogleBusinessProfileClient:
+    return FakeGoogleBusinessProfileClient()
+
+
+@pytest.fixture(autouse=True)
+def _publish_api_env(monkeypatch, fake_client):
+    async def _fake_get_reply_generator(settings):  # noqa: ARG001
+        return _FixedTextGenerator()
+
+    monkeypatch.setattr(deps, "get_reply_generator", _fake_get_reply_generator)
+    monkeypatch.setattr(deps, "google_client", fake_client)
+    monkeypatch.setattr(deps, "redis_client", RedisClient(get_settings().redis_url))
+    app.dependency_overrides[reply_generate_rate_limit] = lambda: None
+    app.dependency_overrides[reply_edit_rate_limit] = lambda: None
+    app.dependency_overrides[reply_approve_rate_limit] = lambda: None
+    app.dependency_overrides[reply_publish_rate_limit] = lambda: None
+    yield
+    app.dependency_overrides.pop(reply_generate_rate_limit, None)
+    app.dependency_overrides.pop(reply_edit_rate_limit, None)
+    app.dependency_overrides.pop(reply_approve_rate_limit, None)
+    app.dependency_overrides.pop(reply_publish_rate_limit, None)
+
+
+def _auth_header(user_id: uuid.UUID) -> dict[str, str]:
+    settings = get_settings()
+    token = create_access_token(
+        subject=str(user_id),
+        secret_key=settings.jwt_secret_key,
+        algorithm=settings.jwt_algorithm,
+        session_id=str(uuid.uuid4()),
+        issuer=settings.jwt_issuer,
+        audience=settings.jwt_audience,
+    )
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _seed_enabled_location_with_review(user_id: uuid.UUID, client: FakeGoogleBusinessProfileClient) -> dict:
+    async def _impl() -> dict:
+        async with database.session_scope() as session:
+            oauth_service = GmbOAuthService(
+                settings=get_settings(),
+                oauth_state_repo=OAuthStateRepository(session),
+                gmb_account_repo=GmbAccountRepository(session),
+                google_client=client,
+            )
+            url = await oauth_service.create_connect_request(user_id=user_id)
+            state = url.split("state=")[1]
+            account = await oauth_service.handle_callback(code="auth-code", state=state)
+
+            location_service = LocationService(
+                settings=get_settings(),
+                gmb_account_repo=GmbAccountRepository(session),
+                gmb_location_repo=GmbLocationRepository(session),
+                google_client=client,
+                oauth_service=oauth_service,
+            )
+            locations = await location_service.discover_locations(user_id=user_id, account_id=account.id)
+            location = await location_service.enable_location(user_id=user_id, location_id=locations[0].id)
+            location.next_review_sync_at = _FAR_FUTURE
+            await session.flush()
+
+            review_repo = GmbReviewRepository(session)
+            now = datetime.now(timezone.utc)
+            review, _, _ = await review_repo.upsert_from_google(
+                gmb_location_id=location.id,
+                google_review_id="rev-publish-1",
+                google_review_resource=f"{location.google_location_resource}/reviews/rev-publish-1",
+                reviewer_display_name="Jane D.",
+                reviewer_profile_photo_url=None,
+                reviewer_anonymous=False,
+                star_rating=5,
+                comment="Loved it!",
+                google_create_time=now,
+                google_update_time=now,
+                google_reply_comment=None,
+                google_reply_update_time=None,
+                google_reply_state=None,
+                google_policy_violation=None,
+                google_review_reply_url=None,
+                last_synced_at=now,
+                content_retention_expires_at=now + timedelta(days=30),
+            )
+            out = {"review_id": str(review.id), "google_review_resource": review.google_review_resource}
+        await database.dispose()
+        return out
+
+    return asyncio.run(_impl())
+
+
+def _approve_via_http(client: TestClient, review_id: str, owner_id: uuid.UUID) -> None:
+    client.post(f"/api/v1/gmb/reviews/{review_id}/reply", headers=_auth_header(owner_id))
+    client.post(f"/api/v1/gmb/reviews/{review_id}/reply/approve", headers=_auth_header(owner_id))
+
+
+# ----------------------------------------------------------------------
+# Authorization
+# ----------------------------------------------------------------------
+def test_publish_requires_authentication():
+    with TestClient(app) as client:
+        resp = client.post(f"/api/v1/gmb/reviews/{uuid.uuid4()}/reply/publish")
+    assert resp.status_code == 401
+
+
+def test_owner_can_publish_over_http(fake_client):
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id, fake_client)
+    with TestClient(app) as client:
+        _approve_via_http(client, seeded["review_id"], owner_id)
+        resp = client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/publish", headers=_auth_header(owner_id))
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]["reply"]
+    assert data["workflow_status"] == "PUBLISHED"
+    assert data["published_at"] is not None
+
+
+def test_non_owner_cannot_publish_over_http(fake_client):
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id, fake_client)
+    with TestClient(app) as client:
+        _approve_via_http(client, seeded["review_id"], owner_id)
+        resp = client.post(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/publish", headers=_auth_header(uuid.uuid4())
+        )
+    assert resp.status_code == 404
+
+
+def test_generated_only_reply_cannot_publish_over_http(fake_client):
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id, fake_client)
+    with TestClient(app) as client:
+        client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+        resp = client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/publish", headers=_auth_header(owner_id))
+    assert resp.status_code == 409
+
+
+def test_edited_only_reply_cannot_publish_over_http(fake_client):
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id, fake_client)
+    with TestClient(app) as client:
+        client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+        client.put(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply",
+            json={"reply_text": "edited but not approved"},
+            headers=_auth_header(owner_id),
+        )
+        resp = client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/publish", headers=_auth_header(owner_id))
+    assert resp.status_code == 409
+
+
+# ----------------------------------------------------------------------
+# Request body / API contract
+# ----------------------------------------------------------------------
+def test_publish_ignores_and_does_not_require_a_request_body(fake_client):
+    """GMB-5 Step 16: the endpoint takes NO body — posting an arbitrary
+    `comment` must have no effect (it's simply not read by the route)."""
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id, fake_client)
+    with TestClient(app) as client:
+        _approve_via_http(client, seeded["review_id"], owner_id)
+        resp = client.post(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/publish",
+            json={"comment": "an injected, unapproved comment"},
+            headers=_auth_header(owner_id),
+        )
+    assert resp.status_code == 200, resp.text
+    assert (
+        seeded["google_review_resource"],
+        _APPROVED_TEXT,
+    ) == fake_client.update_review_reply_call_log[-1]
+
+
+def test_publish_is_rate_limited():
+    app.dependency_overrides.pop(reply_publish_rate_limit, None)
+    owner_id = uuid.uuid4()
+    client_fake = FakeGoogleBusinessProfileClient()
+    import app.api.deps as _deps
+
+    _deps.google_client = client_fake
+    seeded = _seed_enabled_location_with_review(owner_id, client_fake)
+    try:
+        with TestClient(app) as client:
+            _approve_via_http(client, seeded["review_id"], owner_id)
+            responses = [
+                client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/publish", headers=_auth_header(owner_id))
+                for _ in range(11)
+            ]
+        assert responses[-1].status_code == 429
+        assert all(r.status_code == 200 for r in responses[:10])
+    finally:
+        app.dependency_overrides[reply_publish_rate_limit] = lambda: None
+
+
+# ----------------------------------------------------------------------
+# Response safety
+# ----------------------------------------------------------------------
+def test_publish_response_never_carries_tokens_or_raw_google_data(fake_client):
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id, fake_client)
+    with TestClient(app) as client:
+        _approve_via_http(client, seeded["review_id"], owner_id)
+        resp = client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/publish", headers=_auth_header(owner_id))
+    body = resp.text
+    assert "access_token" not in body
+    assert "refresh_token" not in body
+    assert "fake-access-token" not in body
+    data = resp.json()["data"]["reply"]
+    assert "input_hash" not in data
+    assert "input_snapshot" not in data

@@ -90,6 +90,11 @@ async def get_reply_generation_service(
         context_repo=BusinessContextRepository(db),
         automation_repo=AutomationSettingsRepository(db),
         attempt_repo=GmbReplyGenerationAttemptRepository(db),
+        # GMB-5: publish()'s own dependencies — same OAuth/Google-client
+        # wiring `get_location_service` already uses, no second instance.
+        account_repo=GmbAccountRepository(db),
+        oauth_service=get_oauth_service(db),
+        google_client=google_client,
         generator=await get_reply_generator(settings),
     )
 

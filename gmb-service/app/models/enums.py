@@ -82,23 +82,35 @@ class GmbReplyWorkflowStatus(str, Enum):
 
     Stored as a plain string column (see `GmbReplyGenerationAttempt
     .workflow_status`), not a native Postgres enum — same reasoning as
-    `GmbReview.reply_state`: this set is expected to grow in GMB-5/6
-    (PUBLISHED, PUBLISH_FAILED, REJECTED, SUPERSEDED), and a native enum
-    would need an `ALTER TYPE ... ADD VALUE` migration for every one of
-    those; a plain string needs none.
+    `GmbReview.reply_state`: this set was always expected to grow (GMB-6+
+    may add e.g. REJECTED/SUPERSEDED), and a native enum would need an
+    `ALTER TYPE ... ADD VALUE` migration for every one of those; a plain
+    string needs none — exactly how GMB-5 added its three states below
+    with no enum migration.
 
     GENERATED -> EDITED (owner explicitly changes the text) -> APPROVED
-    (owner explicitly approves the current text for GMB-5 to eventually
-    publish). Editing an APPROVED draft moves it back to EDITED — the
-    owner's own edit action IS the required explicit transition out of
-    APPROVED (see `GmbReplyGenerationService.edit`); an AI regeneration
-    is never allowed to make that transition silently (see
-    `GmbReplyGenerationService._run_generation`'s approved-draft guard).
+    (owner explicitly approves the current text) -> PUBLISHED (GMB-5
+    confirmed Google's own state matches `approved_text` exactly — never
+    set on a bare HTTP 200 alone) or PUBLISH_FAILED (a publish attempt
+    failed; retryable) or CONFLICT (Google already carries a DIFFERENT
+    reply GMB-5 refused to silently overwrite; requires the owner's own
+    `edit()` + re-`approve()` to resolve, same as leaving APPROVED always
+    has). Editing an APPROVED (or PUBLISHED/PUBLISH_FAILED/CONFLICT) draft
+    moves it back to EDITED — the owner's own edit action IS the required
+    explicit transition, never an implicit side effect of anything else
+    (see `GmbReplyGenerationService.edit`); an AI regeneration is never
+    allowed to make that transition silently (see
+    `GmbReplyGenerationService._run_generation`'s approved-draft guard,
+    which also blocks regeneration once PUBLISHED/PUBLISH_FAILED/CONFLICT
+    — see that guard's own docstring).
     """
 
     GENERATED = "GENERATED"
     EDITED = "EDITED"
     APPROVED = "APPROVED"
+    PUBLISHED = "PUBLISHED"
+    PUBLISH_FAILED = "PUBLISH_FAILED"
+    CONFLICT = "CONFLICT"
 
 
 class GmbPostType(str, Enum):

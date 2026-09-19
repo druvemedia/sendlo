@@ -1,10 +1,14 @@
-"""`/gmb/reviews/{id}/reply` routes (AI-COMMON-3, extended by GMB-4) — AI-
-generated Google review reply plus the business owner's edit/approve
-workflow. Generation, editing, and approval all persist state ONLY;
-nothing here calls Google's reply-publishing API (see
-`docs/AI_COMMON_IMPLEMENTATION_PLAN.md`'s AI-COMMON-3 section, and
-`GmbReplyGenerationService`'s own module docstring for the GMB-4 addition)
-— publishing an approved reply to Google is GMB-5's job.
+"""`/gmb/reviews/{id}/reply` routes (AI-COMMON-3, extended by GMB-4/GMB-5)
+— AI-generated Google review reply, the business owner's edit/approve
+workflow, and (GMB-5) publishing the approved text to Google. See
+`GmbReplyGenerationService`'s own module docstring for the full design.
+
+GMB-5's `POST .../reply/publish` deliberately takes NO request body at
+all — publishing always consumes whatever `approved_text` the owner
+already committed to via `POST .../reply/approve`, never text supplied
+independently of that workflow (GMB-5 Step 2's owner-consent boundary:
+this is structurally what makes it impossible to bypass approval from
+this endpoint).
 """
 
 import uuid
@@ -38,6 +42,15 @@ reply_edit_rate_limit = build_rate_limit_dependency(
 )
 reply_approve_rate_limit = build_rate_limit_dependency(
     redis_client, limit=30, window_seconds=60, scope="gmb-reply-approve"
+)
+# GMB-5: publishing is a real Google WRITE — deliberately the most
+# conservative bound of any reply action (tighter than generation's own
+# 20/60s), per Step 12's "double-click / repeated retry / accidental
+# concurrent requests" concern. The per-review Redis lock (reused from
+# GMB-4 — see `GmbReplyGenerationService._locked_publishable_draft`) is
+# the primary safety net; this is defense in depth, not a substitute.
+reply_publish_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=10, window_seconds=60, scope="gmb-reply-publish"
 )
 
 
@@ -97,4 +110,18 @@ async def approve_reply(
     """GMB-4: the business owner approves the current draft's exact text
     for a future Google-publishing operation (GMB-5). Never calls Google."""
     outcome = await service.approve(user_id=user_id, review_id=review_id)
+    return success_response(data=GmbReplyStatusResponse.model_validate(outcome).model_dump(mode="json"))
+
+
+@router.post("/gmb/reviews/{review_id}/reply/publish", dependencies=[Depends(reply_publish_rate_limit)])
+async def publish_reply(
+    review_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: GmbReplyGenerationService = Depends(get_reply_generation_service),
+) -> dict:
+    """GMB-5: publishes the current APPROVED reply's `approved_text` to
+    Google. Takes no request body — see this module's own docstring for
+    why that's a deliberate, structural anti-bypass property, not an
+    oversight."""
+    outcome = await service.publish(user_id=user_id, review_id=review_id)
     return success_response(data=GmbReplyStatusResponse.model_validate(outcome).model_dump(mode="json"))

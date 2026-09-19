@@ -25,6 +25,16 @@ Findings"), not older tutorials:
     dedicated API when the rest of the old My Business API was split into
     the newer per-purpose APIs above; this is current fact, not an
     oversight (see docs/GMB_REVIEW_AUTOMATION_ARCHITECTURE.md).
+  - Review reply read + publish (GMB-5): same LEGACY My Business API v4
+    (`accounts.locations.reviews.get` / `.updateReply`) — verified live
+    against Google's current reference docs this phase: `GET
+    {name=accounts/*/locations/*/reviews/*}` and `PUT .../reply` with body
+    `{"comment": "..."}`; "a reply is created if one does not exist ...
+    only valid if the specified location is verified" (i.e. Google itself
+    performs a blind overwrite — see `update_review_reply`'s own docstring
+    for why GMB-5 reconciles Google's current state before ever calling
+    it). `update_review_reply` is this codebase's first and only Google
+    WRITE call for review replies.
 
 Untested against real Google servers in this environment: no live Google
 Cloud OAuth client, no public HTTPS redirect URI to receive a real
@@ -531,4 +541,59 @@ class GoogleBusinessProfileClient:
         raise ExternalServiceException(
             f"Google reviews.list failed ({response.status_code}) for {location_resource}: "
             f"{_safe_google_error_detail(response)}"
+        )
+
+    # ------------------------------------------------------------------
+    # GMB-5: review reply read + publish (legacy My Business API v4).
+    # `update_review_reply` is this codebase's ONLY Google WRITE call for
+    # review replies — see `test_gmb_reply_publishing_boundary.py`.
+    # ------------------------------------------------------------------
+    async def get_review(self, *, access_token: str, review_resource: str) -> dict:
+        """`GET {gmb_reviews_base_url}/{review_resource}`
+        (`accounts.locations.reviews.get`, verified against Google's
+        current reference docs) — the CURRENT state of exactly one review,
+        `review_resource` in the SAME fully-qualified
+        "accounts/{a}/locations/{l}/reviews/{r}" form already stored as
+        `GmbReview.google_review_resource` (see `list_reviews_page`'s
+        docstring for why this project stores it fully-qualified — the
+        legacy v4 API's `name` path segment is exactly this string, no
+        conversion needed, unlike `locations.get`'s bare-form requirement).
+
+        GMB-5 calls this immediately before publishing a reply (to see
+        whether Google already has one that must not be silently
+        overwritten) and again after a network-level failure of unknown
+        outcome (to determine what Google actually did) — see
+        `GmbReplyGenerationService.publish`'s module docstring.
+
+        Uses the generic `_request(..., classify_errors=True)` path (unlike
+        `list_reviews_page`'s bespoke bypass) — there is no per-status
+        behavior here beyond what `_raise_classified` already provides.
+        """
+        url = f"{self._settings.gmb_reviews_base_url}/{review_resource}"
+        return await self._request(
+            "GET", url, headers=self._auth_headers(access_token), classify_errors=True
+        )
+
+    async def update_review_reply(self, *, access_token: str, review_resource: str, comment: str) -> dict:
+        """`PUT {gmb_reviews_base_url}/{review_resource}/reply`
+        (`accounts.locations.reviews.updateReply`, verified against
+        Google's current reference docs: "A reply is created if one does
+        not exist ... only valid if the specified location is verified" —
+        i.e. Google itself performs a blind overwrite with no conflict
+        detection of its own, which is exactly why
+        `GmbReplyGenerationService.publish` reconciles Google's current
+        reply state BEFORE ever calling this). Sends ONLY `comment` — never
+        any other field, never anything beyond the owner's own
+        `approved_text`. Returns whatever `ReviewReply` object Google
+        responds with (comment/updateTime/reviewReplyState/policyViolation
+        /reviewReplyUrl — the same shape already parsed out of
+        `list_reviews_page`'s embedded `reviewReply`).
+        """
+        url = f"{self._settings.gmb_reviews_base_url}/{review_resource}/reply"
+        return await self._request(
+            "PUT",
+            url,
+            json={"comment": comment},
+            headers=self._auth_headers(access_token),
+            classify_errors=True,
         )

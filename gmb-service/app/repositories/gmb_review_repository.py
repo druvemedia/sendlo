@@ -1,7 +1,10 @@
 """Persistence for `GmbReview`. No Google API calls, no event publishing —
-those are `review_sync_service.py`'s job. This repository's only
-responsibilities are the race-safe upsert (the idempotency source of
-truth), ownership-scoped reads, and the content-retention deletion sweep.
+those are `review_sync_service.py`'s job (GMB-3) and, for the one Google
+WRITE call this codebase makes, `gmb_reply_generation_service.py`'s job
+(GMB-5). This repository's only responsibilities are the race-safe upsert
+(the idempotency source of truth), ownership-scoped reads, the content-
+retention deletion sweep, and (GMB-5) converging the same Google-reply
+columns from a source other than a full review-sync pass.
 """
 
 import uuid
@@ -96,6 +99,38 @@ class GmbReviewRepository:
             await self._session.flush()
 
         return review, is_new, changed
+
+    async def update_google_reply(
+        self,
+        review: GmbReview,
+        *,
+        google_reply_comment: str | None,
+        google_reply_update_time: datetime | None,
+        google_reply_state: str | None,
+        google_policy_violation: dict | None,
+        google_review_reply_url: str | None,
+    ) -> None:
+        """GMB-5: converges the SAME Google-reply columns
+        `upsert_from_google` already owns, from a source other than a full
+        review-sync pass — a pre-publish read, a publish response, or a
+        post-timeout reconciliation read (see
+        `GmbReplyGenerationService.publish`). Never touches any other
+        column: not `comment`/`star_rating`/any other Content field, not
+        `content_retention_expires_at` (GMB-5 does not extend retention —
+        see that field's own docstring), not `reply_state` (Sendlo's own
+        workflow field on this same row, untouched by Google's reply
+        state). Callers pass the CURRENT value of a field they don't have
+        fresh data for (e.g. `updateReply`'s response carries no
+        `reviewReplyUrl`) rather than omitting it — this method always
+        sets every field it's given, same convention as
+        `upsert_from_google`/`_set_fields`.
+        """
+        review.google_reply_comment = google_reply_comment
+        review.google_reply_update_time = google_reply_update_time
+        review.google_reply_state = google_reply_state
+        review.google_policy_violation = google_policy_violation
+        review.google_review_reply_url = google_review_reply_url
+        await self._session.flush()
 
     async def get_owned_by_user(self, *, review_id: uuid.UUID, user_id: uuid.UUID) -> GmbReview | None:
         stmt = (

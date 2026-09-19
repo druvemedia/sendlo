@@ -35,6 +35,50 @@ retention window. See `GmbReplyWorkflowStatus` for the state machine and
 needs no separate check here (an expired row is already gone, so ownership
 lookups on it already 404) — publishing an approved reply to Google is
 GMB-5's job, not this file's.
+
+--- GMB-5: publishing (`update_review_reply` — this codebase's ONLY
+Google WRITE call for review replies, see `test_gmb_reply_publishing_
+boundary.py`) ---
+`publish()` consumes ONLY `approved_text` — never `edited_text`, never
+re-runs AI, never accepts caller-supplied text (the API route's request
+body is empty; see `app/api/v1/reply.py`). It shares the exact same
+`gmb-reply-gen:{review_id}` lock as generate/edit/approve (see
+`_locked_publishable_draft`), so it can never race a concurrent edit,
+approve, or regenerate into an inconsistent state.
+
+Reconciliation-before-write (the core design, per Google's OWN documented
+behavior that `updateReply` "creates a reply if one does not exist" —
+i.e. Google performs a blind overwrite with NO conflict detection of its
+own): before ever calling `update_review_reply`, `publish()` first calls
+the read-only `get_review` to see Google's CURRENT reply state.
+  - Google's reply already equals `approved_text` exactly -> idempotent
+    success (`PUBLISHED`), no write issued at all.
+  - Google has a DIFFERENT, non-empty reply -> `CONFLICT` — never
+    overwritten; requires the owner's own `edit()` + re-`approve()` (the
+    same explicit-transition mechanism GMB-4 already established for
+    leaving `APPROVED`) before publishing can be retried.
+  - Google has no reply -> proceed to the actual write.
+
+Unknown-outcome handling: a network/timeout/5xx/malformed-response failure
+of the WRITE call itself means Google's own outcome is genuinely unknown
+(the request may have been applied before the failure). Rather than
+blindly retrying the write, `_reconcile_unknown_outcome` performs ONE
+follow-up read and classifies from what it observes: exact match ->
+`PUBLISHED`; no reply -> `PUBLISH_FAILED` (safe to retry — the write never
+landed); a different reply -> `CONFLICT`. A classified 401(-after-retry)/
+403/404/429 from the write itself is NOT ambiguous (Google explicitly
+rejected the request) and is recorded as a plain `PUBLISH_FAILED` without
+a follow-up read.
+
+`GmbReview`'s own `google_reply_*` columns (already owned by GMB-3's
+review-sync) are the single source of truth for "what Google currently
+shows" — `publish()` converges them from whatever it just observed (a
+pre-write read, the write's own response, or a reconciliation read) via
+`GmbReviewRepository.update_google_reply`, so `GET /gmb/reviews/{id}`
+reflects a just-published reply immediately, without waiting for GMB-3's
+next sync pass. GMB-3's own sync code is untouched — it only ever writes
+the SAME columns from its own, separate GET/list calls, so there is no
+collision requiring a code change there (see `_reconcile_google_reply`).
 """
 
 from __future__ import annotations
@@ -44,6 +88,7 @@ import hashlib
 import json
 import uuid
 from dataclasses import asdict
+from datetime import datetime
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,6 +100,7 @@ from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
 from app.models.gmb_review import GmbReview
 from app.repositories.automation_settings_repository import AutomationSettingsRepository
 from app.repositories.business_context_repository import BusinessContextRepository
+from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_reply_generation_attempt_repository import (
     GmbReplyGenerationAttemptRepository,
@@ -63,6 +109,14 @@ from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.services.ai.input import GMBReplyGenerationInput
 from app.services.ai.port import GMBReviewReplyGenerator
 from app.services.ai.reply_validation import validate_edited_reply_text
+from app.services.google_client import (
+    GoogleAuthExpiredError,
+    GoogleBusinessProfileClient,
+    GooglePermissionDeniedError,
+    GoogleRateLimitedError,
+    GoogleResourceNotFoundError,
+)
+from app.services.oauth_service import GmbOAuthService
 from sendlo_ai import AIErrorKind, ProviderError, is_retryable_hint
 from sendlo_shared.exceptions import (
     ConflictException,
@@ -77,6 +131,33 @@ from sendlo_shared.utils import utcnow
 
 logger = get_logger("gmb-service.reply_generation")
 
+# GMB-5: publish is allowed to (re)start from any of these current
+# workflow states — APPROVED (first attempt), or PUBLISH_FAILED (retry
+# after a definitive failure). PUBLISHED itself is handled as an idempotent
+# short-circuit inside `publish()`, not excluded here, so a repeat call
+# after success still resolves deterministically. GENERATED/EDITED/CONFLICT
+# are deliberately NOT publishable — see `_locked_publishable_draft`.
+_PUBLISHABLE_WORKFLOW_STATES = {
+    GmbReplyWorkflowStatus.APPROVED.value,
+    GmbReplyWorkflowStatus.PUBLISHED.value,
+    GmbReplyWorkflowStatus.PUBLISH_FAILED.value,
+}
+
+# GMB-4/5: once a draft has moved this far, an AI regeneration must never
+# silently replace it — only the owner's own explicit `edit()` call may.
+_REGENERATION_LOCKED_WORKFLOW_STATES = {
+    GmbReplyWorkflowStatus.APPROVED.value,
+    GmbReplyWorkflowStatus.PUBLISHED.value,
+    GmbReplyWorkflowStatus.PUBLISH_FAILED.value,
+    GmbReplyWorkflowStatus.CONFLICT.value,
+}
+
+
+def _parse_rfc3339(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
 
 class GmbReplyGenerationService:
     def __init__(
@@ -90,6 +171,9 @@ class GmbReplyGenerationService:
         context_repo: BusinessContextRepository,
         automation_repo: AutomationSettingsRepository,
         attempt_repo: GmbReplyGenerationAttemptRepository,
+        account_repo: GmbAccountRepository,
+        oauth_service: GmbOAuthService,
+        google_client: GoogleBusinessProfileClient,
         generator: GMBReviewReplyGenerator,
     ) -> None:
         self._db = db
@@ -100,6 +184,9 @@ class GmbReplyGenerationService:
         self._contexts = context_repo
         self._automation = automation_repo
         self._attempts = attempt_repo
+        self._accounts = account_repo
+        self._oauth = oauth_service
+        self._google = google_client
         self._generator = generator
 
     # ------------------------------------------------------------------
@@ -318,16 +405,18 @@ class GmbReplyGenerationService:
     # Step 18's "approval cannot race with regeneration").
     # ------------------------------------------------------------------
     async def _reject_if_approved(self, gmb_review_id: uuid.UUID) -> None:
-        """A regeneration must never silently replace an owner-approved
-        draft (GMB-4 Step 9) — the only sanctioned way out of `APPROVED` is
-        the owner's own explicit `edit()` call. Checked both before AND
-        after lock acquisition (see `generate`/`_run_generation`), same
-        double-check shape already used for the `not regenerate` idempotent
-        gate above."""
+        """A regeneration must never silently replace an owner-approved (or
+        published/publish-attempted/conflicted) draft (GMB-4 Step 9, GMB-5
+        Step 6) — the only sanctioned way out of any of
+        `_REGENERATION_LOCKED_WORKFLOW_STATES` is the owner's own explicit
+        `edit()` call. Checked both before AND after lock acquisition (see
+        `generate`/`_run_generation`), same double-check shape already used
+        for the `not regenerate` idempotent gate above."""
         current = await self._attempts.get_current(gmb_review_id)
-        if current is not None and current.workflow_status == GmbReplyWorkflowStatus.APPROVED.value:
+        if current is not None and current.workflow_status in _REGENERATION_LOCKED_WORKFLOW_STATES:
             raise ConflictException(
-                "This reply has already been approved. Edit it explicitly before requesting a new AI draft."
+                "This reply has already been approved or published. "
+                "Edit it explicitly before requesting a new AI draft."
             )
 
     async def _locked_current_draft(self, review_id: uuid.UUID) -> tuple[GmbReplyGenerationAttempt, str, bool]:
@@ -423,6 +512,268 @@ class GmbReplyGenerationService:
                 await self._release_lock(lock_key)
 
     # ------------------------------------------------------------------
+    # GMB-5: publishing — see module docstring for the full reconciliation/
+    # idempotency/conflict design. This is the ONLY code path in this
+    # codebase that calls `GoogleBusinessProfileClient.update_review_reply`
+    # (see `test_gmb_reply_publishing_boundary.py`).
+    # ------------------------------------------------------------------
+    async def _locked_publishable_draft(
+        self, review_id: uuid.UUID
+    ) -> tuple[GmbReplyGenerationAttempt, str, bool]:
+        """Same acquire-lock-then-fetch prelude as `_locked_current_draft`,
+        but requires the current attempt to be in one of
+        `_PUBLISHABLE_WORKFLOW_STATES` with a non-empty `approved_text` —
+        a merely `GENERATED`/`EDITED` draft, or one already `CONFLICT`ed,
+        must never reach Google (GMB-5 Step 2's owner-consent boundary)."""
+        lock_key = f"gmb-reply-gen:{review_id}"
+        lock_ttl = int(self._settings.gmb_reply_ai_chain_timeout_seconds) + int(
+            self._settings.gmb_reply_ai_lock_ttl_margin_seconds
+        )
+        acquired, backend_ok = await self._acquire_lock(lock_key, lock_ttl)
+        if backend_ok and not acquired:
+            raise ConflictException("A reply operation is already in progress for this review")
+        try:
+            current = await self._attempts.get_current(review_id)
+        except Exception:
+            if backend_ok and acquired:
+                await self._release_lock(lock_key)
+            raise
+        not_publishable = (
+            current is None
+            or current.status != GmbReplyGenerationStatus.SUCCEEDED
+            or current.workflow_status not in _PUBLISHABLE_WORKFLOW_STATES
+            or not current.approved_text
+        )
+        if not_publishable:
+            if backend_ok and acquired:
+                await self._release_lock(lock_key)
+            raise ConflictException("This reply must be approved before it can be published")
+        return current, lock_key, (backend_ok and acquired)
+
+    async def publish(self, *, user_id: uuid.UUID, review_id: uuid.UUID) -> dict:
+        """Publishes `approved_text` — captured into a local variable
+        exactly once below and never re-read from `current` again for the
+        rest of this call — to Google as this review's reply. Never
+        accepts caller-supplied text; never regenerates; never extends any
+        Content-retention window (see module docstring).
+        """
+        review, location = await self._load_owned_review(user_id=user_id, review_id=review_id)
+        current, lock_key, should_release = await self._locked_publishable_draft(review.id)
+        try:
+            if current.workflow_status == GmbReplyWorkflowStatus.PUBLISHED.value:
+                # Idempotent short-circuit (GMB-5 Step 4/16 test #16) — a
+                # repeat call after a confirmed publish is deterministic
+                # and issues no further Google call at all.
+                return self._outcome(current)
+
+            # GMB-4/5 Step 6 immutability: the ONLY text this call will
+            # ever send to Google, captured once, before any Google call.
+            approved_text = current.approved_text
+
+            account = await self._accounts.get_by_id(location.gmb_account_id)
+            if account is None or not account.connected:
+                return await self._fail_publish(
+                    current, error="Google account is not connected; reconnect before publishing"
+                )
+
+            current.publish_attempted_at = utcnow()
+            await self._attempts.save(current)
+            await self._db.commit()
+
+            try:
+                pre_publish_state = await self._fetch_google_review_with_retry(
+                    account, review.google_review_resource
+                )
+            except (
+                GoogleAuthExpiredError,
+                GooglePermissionDeniedError,
+                GoogleResourceNotFoundError,
+                GoogleRateLimitedError,
+            ) as exc:
+                return await self._fail_publish(current, error=str(exc)[:1000])
+            except ExternalServiceException as exc:
+                return await self._fail_publish(
+                    current, error=f"Could not verify current Google review state: {exc}"[:1000]
+                )
+
+            existing_reply = await self._reconcile_from_review_get(review, pre_publish_state)
+            existing_comment = existing_reply.get("comment")
+
+            if existing_comment == approved_text:
+                # GMB-5 Step 3/4: Google already has exactly this text —
+                # idempotently satisfied, no write needed at all.
+                return await self._mark_published(current)
+            if existing_comment:
+                # GMB-5 Step 3: a DIFFERENT reply already exists — never
+                # silently overwritten. The owner must edit + re-approve
+                # (the same explicit-transition mechanism that already
+                # governs leaving APPROVED) before retrying.
+                return await self._mark_conflict(current)
+
+            try:
+                published_reply = await self._publish_to_google(
+                    account, review.google_review_resource, approved_text
+                )
+            except (
+                GoogleAuthExpiredError,
+                GooglePermissionDeniedError,
+                GoogleResourceNotFoundError,
+                GoogleRateLimitedError,
+            ) as exc:
+                return await self._fail_publish(current, error=str(exc)[:1000])
+            except ExternalServiceException:
+                # GMB-5 Step 10: genuinely ambiguous outcome (transport
+                # error, timeout, unclassified 5xx, or malformed 200) —
+                # reconcile via a read rather than blindly retrying the
+                # write.
+                return await self._reconcile_unknown_outcome(current, review, account, approved_text)
+
+            await self._reconcile_from_reply_put(review, published_reply)
+            published_comment = published_reply.get("comment")
+            reply_state = published_reply.get("reviewReplyState")
+            policy_violation = published_reply.get("policyViolation")
+            if published_comment != approved_text or policy_violation or reply_state == "REJECTED":
+                # GMB-5 Step 11: an HTTP 200 alone is never sufficient —
+                # Google's own returned state must actually confirm the
+                # exact approved text was accepted, unmodified, un-rejected.
+                detail = "policy violation" if policy_violation else f"reviewReplyState={reply_state!r}"
+                return await self._fail_publish(
+                    current, error=f"Google did not confirm the reply as submitted ({detail})"
+                )
+
+            return await self._mark_published(current)
+        finally:
+            if should_release:
+                await self._release_lock(lock_key)
+
+    async def _fetch_google_review_with_retry(self, account, review_resource: str) -> dict:
+        """One 401-triggered forced-refresh-and-retry, exactly mirroring
+        `ReviewSyncService._fetch_page`'s established pattern (GMB-5 Step
+        8 — reuse the existing token mechanism, no second refresh
+        implementation)."""
+        access_token = await self._oauth.get_valid_access_token(account)
+        try:
+            return await self._google.get_review(access_token=access_token, review_resource=review_resource)
+        except GoogleAuthExpiredError:
+            logger.warning(
+                "gmb_reply_publish.token_rejected_forcing_refresh", extra={"gmb_account_id": str(account.id)}
+            )
+        access_token = await self._oauth.force_refresh_access_token(account)
+        return await self._google.get_review(access_token=access_token, review_resource=review_resource)
+
+    async def _publish_to_google(self, account, review_resource: str, comment: str) -> dict:
+        """Same one-retry-on-401 shape as `_fetch_google_review_with_retry`
+        above, for the actual write call."""
+        access_token = await self._oauth.get_valid_access_token(account)
+        try:
+            return await self._google.update_review_reply(
+                access_token=access_token, review_resource=review_resource, comment=comment
+            )
+        except GoogleAuthExpiredError:
+            logger.warning(
+                "gmb_reply_publish.token_rejected_forcing_refresh", extra={"gmb_account_id": str(account.id)}
+            )
+        access_token = await self._oauth.force_refresh_access_token(account)
+        return await self._google.update_review_reply(
+            access_token=access_token, review_resource=review_resource, comment=comment
+        )
+
+    async def _reconcile_unknown_outcome(
+        self, current: GmbReplyGenerationAttempt, review: GmbReview, account, approved_text: str
+    ) -> dict:
+        """GMB-5 Step 10: the write's outcome is genuinely unknown (Google
+        may have applied it before the failure). Never retries the write
+        blindly — performs exactly ONE follow-up read and classifies from
+        what it actually observes."""
+        try:
+            reconciled_state = await self._fetch_google_review_with_retry(account, review.google_review_resource)
+        except Exception:  # noqa: BLE001 - reconciliation itself failing must not raise/crash the request
+            return await self._fail_publish(
+                current, error="Publish outcome could not be confirmed after a network failure; please retry"
+            )
+
+        reply = await self._reconcile_from_review_get(review, reconciled_state)
+        comment = reply.get("comment")
+        if comment == approved_text:
+            return await self._mark_published(current)
+        if not comment:
+            return await self._fail_publish(
+                current,
+                error="Publish outcome could not be confirmed; the write did not appear to apply — safe to retry",
+            )
+        return await self._mark_conflict(current)
+
+    async def _reconcile_from_review_get(self, review: GmbReview, raw_review: dict) -> dict:
+        """Converges `GmbReview`'s Google-reply columns from a full
+        `reviews.get` response and returns the embedded `reviewReply`
+        sub-object for the caller's own comparison. `reviewReplyUrl` lives
+        at the top level of this response shape (unlike `updateReply`'s
+        response — see `_reconcile_from_reply_put`)."""
+        reply = (raw_review or {}).get("reviewReply") or {}
+        await self._reviews.update_google_reply(
+            review,
+            google_reply_comment=reply.get("comment"),
+            google_reply_update_time=_parse_rfc3339(reply.get("updateTime")),
+            google_reply_state=reply.get("reviewReplyState"),
+            google_policy_violation=reply.get("policyViolation"),
+            google_review_reply_url=(raw_review or {}).get("reviewReplyUrl") or review.google_review_reply_url,
+        )
+        await self._db.commit()
+        return reply
+
+    async def _reconcile_from_reply_put(self, review: GmbReview, raw_reply: dict) -> None:
+        """Converges `GmbReview`'s Google-reply columns from
+        `updateReply`'s own response — just the `ReviewReply` object
+        itself, no sibling `reviewReplyUrl` (preserved from whatever was
+        last known instead of being cleared)."""
+        await self._reviews.update_google_reply(
+            review,
+            google_reply_comment=raw_reply.get("comment"),
+            google_reply_update_time=_parse_rfc3339(raw_reply.get("updateTime")) or utcnow(),
+            google_reply_state=raw_reply.get("reviewReplyState"),
+            google_policy_violation=raw_reply.get("policyViolation"),
+            google_review_reply_url=review.google_review_reply_url,
+        )
+        await self._db.commit()
+
+    async def _mark_published(self, current: GmbReplyGenerationAttempt) -> dict:
+        current.workflow_status = GmbReplyWorkflowStatus.PUBLISHED.value
+        current.published_at = utcnow()
+        current.publish_error = None
+        await self._attempts.save(current)
+        await self._db.commit()
+        logger.info(
+            "gmb_reply_publish.published",
+            extra={"gmb_review_id": str(current.gmb_review_id), "attempt": current.attempt},
+        )
+        return self._outcome(current)
+
+    async def _mark_conflict(self, current: GmbReplyGenerationAttempt) -> dict:
+        current.workflow_status = GmbReplyWorkflowStatus.CONFLICT.value
+        current.publish_error = "Google already has a different reply for this review"
+        await self._attempts.save(current)
+        await self._db.commit()
+        logger.warning(
+            "gmb_reply_publish.conflict",
+            extra={"gmb_review_id": str(current.gmb_review_id), "attempt": current.attempt},
+        )
+        raise ConflictException(
+            "Google already has a different reply for this review. "
+            "Edit and re-approve to publish a new one."
+        )
+
+    async def _fail_publish(self, current: GmbReplyGenerationAttempt, *, error: str) -> dict:
+        current.workflow_status = GmbReplyWorkflowStatus.PUBLISH_FAILED.value
+        current.publish_error = error
+        await self._attempts.save(current)
+        await self._db.commit()
+        logger.warning(
+            "gmb_reply_publish.failed",
+            extra={"gmb_review_id": str(current.gmb_review_id), "attempt": current.attempt, "error": error},
+        )
+        raise ExternalServiceException(f"Publishing the reply failed: {error}")
+
+    # ------------------------------------------------------------------
     async def _build_input(
         self, review: GmbReview, location: GmbLocation
     ) -> GMBReplyGenerationInput:
@@ -470,6 +821,8 @@ class GmbReplyGenerationService:
                 "edited_at": row.edited_at,
                 "approved_text": row.approved_text,
                 "approved_at": row.approved_at,
+                "published_at": row.published_at,
+                "publish_error": row.publish_error,
             }
             if status == "ready"
             else None,

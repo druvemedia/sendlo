@@ -30,6 +30,21 @@ docstring for the state machine and `GmbReplyGenerationService.edit`/
 to `EDITED`) does not silently rewrite what was actually approved; it
 remains the historical record of "the exact text approved, and when"
 even after the row moves on.
+
+--- GMB-5: publishing (Google review reply write) ---
+`publish_attempted_at`/`published_at`/`publish_error` extend the SAME
+plain-string `workflow_status` set with `PUBLISHED`/`PUBLISH_FAILED`/
+`CONFLICT` — no native-enum migration needed, exactly the flexibility
+GMB-4 built this column for. `publish_attempted_at` is set at the START
+of every publish attempt (success or failure) so a `PUBLISH_FAILED`/
+`CONFLICT` row still records when the last attempt happened; `published_at`
+is set ONLY once Google's own state is confirmed to match `approved_text`
+(see `GmbReplyGenerationService.publish` — never on a bare HTTP 200 alone).
+`publish_error` mirrors `GmbLocation.profile_sync_error`'s exact
+convention: one sanitized, human-readable message, never a raw Google
+response. GMB-5 never publishes anything but `approved_text` itself — see
+`GmbReplyGenerationService.publish`'s own docstring for the immutability
+guarantee.
 """
 
 import uuid
@@ -104,6 +119,11 @@ class GmbReplyGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     approved_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # --- GMB-5: publishing — see module docstring ---
+    publish_attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    publish_error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
 
     __table_args__ = (
         Index(

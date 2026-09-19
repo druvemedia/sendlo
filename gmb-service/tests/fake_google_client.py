@@ -88,6 +88,22 @@ class FakeGoogleBusinessProfileClient:
         self.list_reviews_calls = 0
         self.list_reviews_call_log: list[tuple[str, str | None]] = []
 
+        # --- Review reply read + publish (GMB-5) ---
+        # review_resource -> queue of (dict | Exception), consumed one per
+        # `get_review`/`update_review_reply` call for that resource — same
+        # shape as `review_pages`/`get_location_queue` above. Empty/missing
+        # `get_review_queue` returns a review with NO existing reply (the
+        # common case); empty/missing `update_review_reply_queue` echoes
+        # back a successful `ReviewReply` matching whatever `comment` was
+        # sent, so a test that doesn't care about the exact response still
+        # gets a realistic, self-consistent success.
+        self.get_review_queue: dict[str, list] = {}
+        self.get_review_calls = 0
+        self.get_review_call_log: list[str] = []
+        self.update_review_reply_queue: dict[str, list] = {}
+        self.update_review_reply_calls = 0
+        self.update_review_reply_call_log: list[tuple[str, str]] = []
+
     async def close(self) -> None:
         pass
 
@@ -144,3 +160,25 @@ class FakeGoogleBusinessProfileClient:
         if isinstance(item, Exception):
             raise item
         return item
+
+    async def get_review(self, *, access_token: str, review_resource: str) -> dict:
+        self.get_review_calls += 1
+        self.get_review_call_log.append(review_resource)
+        queue = self.get_review_queue.get(review_resource)
+        if queue:
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        return {"name": review_resource, "reviewReply": {}}
+
+    async def update_review_reply(self, *, access_token: str, review_resource: str, comment: str) -> dict:
+        self.update_review_reply_calls += 1
+        self.update_review_reply_call_log.append((review_resource, comment))
+        queue = self.update_review_reply_queue.get(review_resource)
+        if queue:
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        return {"comment": comment, "updateTime": "2026-08-01T00:00:00Z", "reviewReplyState": "PENDING"}
