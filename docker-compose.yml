@@ -237,6 +237,22 @@ services:
       - ./gmb-service/.env
     healthcheck: *worker-healthcheck
 
+  # GMB-2 compliance: sweeps GmbLocation rows whose Business Profile API
+  # Content (profile fields + Google resource identifiers) has exceeded its
+  # retention window — see gmb-service/app/workers/profile_retention_worker.py.
+  # Postgres only, no RabbitMQ/Redis/Google calls; separate process from both
+  # the API container and gmb-review-sync-worker, same isolation reasoning.
+  gmb-profile-retention-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: gmb-service/Dockerfile
+    container_name: sendlo-gmb-profile-retention-worker
+    command: ["python", "-m", "app.workers.profile_retention_worker"]
+    env_file:
+      - ./gmb-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- WhatsApp Channel (Phase 1A) ---
   # Manual connection only (System User access token + WABA id +
   # phone_number_id, pasted in directly) — no Embedded Signup, no webhook

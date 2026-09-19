@@ -39,6 +39,7 @@ async def _create_location(session: AsyncSession) -> uuid.UUID:
         scope=None,
         email=None,
     )
+    now = datetime.now(timezone.utc)
     location = await location_repo.upsert(
         gmb_account_id=account.id,
         google_account_resource="accounts/1",
@@ -46,7 +47,8 @@ async def _create_location(session: AsyncSession) -> uuid.UUID:
         display_name="Test Location",
         address=None,
         is_verified=None,
-        synced_at=datetime.now(timezone.utc),
+        synced_at=now,
+        content_expires_at=now + timedelta(days=30),
     )
     return location.id
 

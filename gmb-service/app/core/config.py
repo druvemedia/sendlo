@@ -115,6 +115,32 @@ class Settings(BaseServiceSettings):
     # than reusing `location_discovery_max_pages`.
     account_discovery_max_pages: int = Field(default=20, alias="GMB_ACCOUNT_DISCOVERY_MAX_PAGES")
 
+    # GMB-2 compliance fix: Google's Business Profile API Content policy
+    # requires stored Content be "temporary for no more than 30 calendar
+    # days" — see `GmbLocation`'s model docstring's "Google Business
+    # Profile API Content retention" section for the full policy
+    # analysis and exactly which columns this governs (both profile
+    # fields AND `google_account_resource`/`google_location_resource` —
+    # a locked product decision, not inferred). Configurable but must
+    # never exceed the policy's own maximum in production; defaults to
+    # it, same convention as `gmb_review_content_retention_days`.
+    gmb_profile_content_retention_days: int = Field(
+        default=30, le=30, alias="GMB_PROFILE_CONTENT_RETENTION_DAYS"
+    )
+    # How often the standalone retention worker wakes to sweep expired
+    # profile Content — see `app/workers/profile_retention_worker.py`.
+    # Mirrors `review-service`'s `retention_poll_interval_seconds` shape:
+    # cheap indexed check, so a short interval is fine.
+    gmb_profile_retention_poll_interval_seconds: float = Field(
+        default=3600.0, alias="GMB_PROFILE_RETENTION_POLL_INTERVAL_SECONDS"
+    )
+    # Bounded batch size per sweep call, same purpose as every other
+    # worker's batch cap in this file — never sweep unbounded rows in one
+    # transaction.
+    gmb_profile_retention_batch_size: int = Field(
+        default=500, alias="GMB_PROFILE_RETENTION_BATCH_SIZE"
+    )
+
     # --- Review sync (Phase 2) ---
     # Reviews remain on the LEGACY My Business API v4 — Google never
     # migrated review listing/reply to a dedicated API when it split the

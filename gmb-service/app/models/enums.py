@@ -30,6 +30,35 @@ class ReviewSyncStatus(str, Enum):
     FAILED = "FAILED"  # failed before any page synced this attempt
 
 
+class GmbProfileSyncStatus(str, Enum):
+    """Outcome of a location's most recent Google profile-sync attempt
+    (GMB-2 — `locations.get`, triggered at enable-time; see
+    `location_service.py`).
+
+    A small, stable, Sendlo-owned set — modeled as a native Postgres enum,
+    same reasoning as `ReviewSyncStatus`. No `PARTIAL` state: unlike
+    review-sync (which pages through many reviews per attempt), a profile
+    sync is exactly one Google request per attempt — it either fully
+    succeeds or fully fails, nothing in between.
+
+    `EXPIRED` (GMB-2 compliance fix): Google's Business Profile API
+    Content policy caps how long fetched Content may be stored — see
+    `GmbLocation`'s module docstring's "Google Business Profile API
+    Content retention" section. Once a location's `google_content_expires_at`
+    passes with no successful re-sync, its cached Google-derived fields
+    (and, per the locked policy decision, its Google resource
+    identifiers) are cleared and this status is set — distinct from
+    `FAILED` (a recent attempt errored, but the PREVIOUSLY-fetched
+    content may still be within its valid window) and from `PENDING`
+    (never attempted at all).
+    """
+
+    PENDING = "PENDING"  # never attempted yet
+    OK = "OK"  # the most recent attempt succeeded and content is still within its retention window
+    FAILED = "FAILED"  # the most recent attempt failed — see profile_sync_error
+    EXPIRED = "EXPIRED"  # cached Google Content exceeded its 30-day retention window and was cleared
+
+
 class GmbReplyGenerationStatus(str, Enum):
     """Outcome of one AI reply-generation attempt (AI-COMMON-3).
 

@@ -83,7 +83,11 @@ async def _setup(db_session, *, google_client=None, settings=None):
     account = await oauth_service.handle_callback(code="auth-code", state=state)
 
     location_service = LocationService(
-        gmb_account_repo=account_repo, gmb_location_repo=location_repo, google_client=client, oauth_service=oauth_service
+        settings=settings,
+        gmb_account_repo=account_repo,
+        gmb_location_repo=location_repo,
+        google_client=client,
+        oauth_service=oauth_service,
     )
     locations = await location_service.discover_locations(user_id=user_id, account_id=account.id)
     location = await location_service.enable_location(user_id=user_id, location_id=locations[0].id)

@@ -282,3 +282,125 @@ def test_response_never_carries_token_values(monkeypatch):
     assert "access_token" not in body
     assert "refresh_token" not in body
     assert "fake-access-token" not in body
+
+
+# ----------------------------------------------------------------------
+# GMB-2: enable triggers initial profile sync; response exposes only
+# domain-approved normalized fields, never raw Google structures/tokens.
+# ----------------------------------------------------------------------
+def test_enable_response_includes_normalized_profile_fields(monkeypatch):
+    user_id = uuid.uuid4()
+    location_id = _discover_one_location(user_id, FakeGoogleBusinessProfileClient(), monkeypatch)
+    with TestClient(app) as client:
+        resp = client.post(f"/api/v1/gmb/locations/{location_id}/enable", headers=_auth_header(user_id))
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["phone_number"] == "+1 555-0100"
+    assert data["website_uri"] == "https://fake-location.example.com"
+    assert data["primary_category_name"] == "Restaurant"
+    assert data["business_status"] == "OPEN"
+    assert data["place_id"] == "ChIJfake12345"
+    assert data["profile_sync_status"] == "OK"
+    assert data["profile_sync_error"] is None
+    assert data["last_profile_synced_at"] is not None
+    assert data["regular_hours"]["periods"][0]["openDay"] == "MONDAY"
+
+
+def test_enable_response_never_exposes_raw_google_account_resource(monkeypatch):
+    """Same existing GMB-1 ownership-safety invariant, re-verified against
+    the now-larger response payload — `google_account_resource` (the
+    Business Profile account, distinct from the location) must still
+    never appear."""
+    user_id = uuid.uuid4()
+    location_id = _discover_one_location(user_id, FakeGoogleBusinessProfileClient(), monkeypatch)
+    with TestClient(app) as client:
+        resp = client.post(f"/api/v1/gmb/locations/{location_id}/enable", headers=_auth_header(user_id))
+    assert "google_account_resource" not in resp.json()["data"]
+
+
+def test_discover_response_shows_pending_profile_sync_before_enable(monkeypatch):
+    fake_client = FakeGoogleBusinessProfileClient()
+    _use_fake_google_client(monkeypatch, fake_client)
+    user_id = uuid.uuid4()
+    account_id = _connect_account(user_id, fake_client)
+    with TestClient(app) as client:
+        resp = client.get(f"/api/v1/gmb/accounts/{account_id}/locations", headers=_auth_header(user_id))
+    _neutralize_review_sync_for_account(account_id)
+
+    data = resp.json()["data"][0]
+    assert data["profile_sync_status"] == "PENDING"
+    assert data["last_profile_synced_at"] is None
+    assert data["phone_number"] is None
+
+
+# ----------------------------------------------------------------------
+# GMB-2 compliance: expired Business Profile API Content must never be
+# returned as current over HTTP — see `GmbLocation`'s module docstring and
+# `GmbLocationRepository._apply_content_expiry`.
+# ----------------------------------------------------------------------
+def _expire_location_content_in_db(location_id: str) -> None:
+    async def _impl() -> None:
+        async with database.session_scope() as session:
+            await session.execute(
+                update(GmbLocation)
+                .where(GmbLocation.id == uuid.UUID(location_id))
+                .values(google_content_expires_at=datetime(2000, 1, 1, tzinfo=timezone.utc))
+            )
+            await session.commit()
+        await database.dispose()
+
+    asyncio.run(_impl())
+
+
+def test_expired_profile_fields_are_not_returned_as_current(monkeypatch):
+    user_id = uuid.uuid4()
+    location_id = _discover_one_location(user_id, FakeGoogleBusinessProfileClient(), monkeypatch)
+    with TestClient(app) as client:
+        client.post(f"/api/v1/gmb/locations/{location_id}/enable", headers=_auth_header(user_id))
+    _expire_location_content_in_db(location_id)
+
+    with TestClient(app) as client:
+        resp = client.post(f"/api/v1/gmb/locations/{location_id}/disable", headers=_auth_header(user_id))
+
+    assert resp.status_code == 200, resp.text  # schema must accept a NULL google_location_resource
+    data = resp.json()["data"]
+    assert data["profile_sync_status"] == "EXPIRED"
+    assert data["phone_number"] is None
+    assert data["website_uri"] is None
+    assert data["primary_category_name"] is None
+    assert data["business_status"] is None
+    assert data["place_id"] is None
+    assert data["display_name"] is None
+    assert data["address"] is None
+
+
+def test_expired_resource_identifiers_are_not_exposed(monkeypatch):
+    user_id = uuid.uuid4()
+    location_id = _discover_one_location(user_id, FakeGoogleBusinessProfileClient(), monkeypatch)
+    with TestClient(app) as client:
+        client.post(f"/api/v1/gmb/locations/{location_id}/enable", headers=_auth_header(user_id))
+    _expire_location_content_in_db(location_id)
+
+    with TestClient(app) as client:
+        resp = client.post(f"/api/v1/gmb/locations/{location_id}/disable", headers=_auth_header(user_id))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["google_location_resource"] is None
+    assert "google_account_resource" not in resp.json()["data"]
+
+
+def test_expired_content_response_never_carries_token_values(monkeypatch):
+    user_id = uuid.uuid4()
+    location_id = _discover_one_location(user_id, FakeGoogleBusinessProfileClient(), monkeypatch)
+    with TestClient(app) as client:
+        client.post(f"/api/v1/gmb/locations/{location_id}/enable", headers=_auth_header(user_id))
+    _expire_location_content_in_db(location_id)
+
+    with TestClient(app) as client:
+        resp = client.post(f"/api/v1/gmb/locations/{location_id}/disable", headers=_auth_header(user_id))
+
+    body = resp.text
+    assert "access_token" not in body
+    assert "refresh_token" not in body
+    assert "fake-access-token" not in body

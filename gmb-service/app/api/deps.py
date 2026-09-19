@@ -46,6 +46,7 @@ def get_oauth_service(db: AsyncSession = Depends(get_db)) -> GmbOAuthService:
 
 def get_location_service(db: AsyncSession = Depends(get_db)) -> LocationService:
     return LocationService(
+        settings=settings,
         gmb_account_repo=GmbAccountRepository(db),
         gmb_location_repo=GmbLocationRepository(db),
         google_client=google_client,

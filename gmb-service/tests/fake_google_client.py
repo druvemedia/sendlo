@@ -20,6 +20,7 @@ class FakeGoogleBusinessProfileClient:
         refresh_token: str | None = "fake-refresh-token",
         business_accounts: list[dict] | None = None,
         locations_by_account: dict[str, list[dict]] | None = None,
+        profile_by_resource: dict[str, dict] | None = None,
     ) -> None:
         self.google_user_id = google_user_id or f"google-user-{uuid.uuid4().hex[:8]}"
         self.email = email
@@ -41,6 +42,42 @@ class FakeGoogleBusinessProfileClient:
         # Set True to simulate a refresh_token that Google has revoked —
         # `refresh_access_token` raises instead of returning a new token.
         self.refresh_should_fail = False
+
+        # --- Profile sync (GMB-2) ---
+        # Keyed by the BARE `locations/{id}` form `get_location` receives
+        # (not the fully-qualified stored form) — a sensible default so
+        # tests that don't care about profile-sync specifics (e.g.
+        # `test_enable_then_disable_location`) get a clean success with no
+        # extra setup.
+        self.profile_by_resource: dict[str, dict] = profile_by_resource or {
+            "locations/67890": {
+                "name": "locations/67890",
+                "title": "Fake Location",
+                "storefrontAddress": {"addressLines": ["123 Main St"], "locality": "Faketown"},
+                "phoneNumbers": {"primaryPhone": "+1 555-0100"},
+                "websiteUri": "https://fake-location.example.com",
+                "categories": {"primaryCategory": {"name": "gcid:restaurant", "displayName": "Restaurant"}},
+                "regularHours": {
+                    "periods": [
+                        {
+                            "openDay": "MONDAY",
+                            "openTime": {"hours": 9},
+                            "closeDay": "MONDAY",
+                            "closeTime": {"hours": 17},
+                        }
+                    ]
+                },
+                "openInfo": {"status": "OPEN"},
+                "metadata": {"placeId": "ChIJfake12345"},
+            }
+        }
+        # location_resource (bare form) -> queue of (dict | Exception),
+        # consumed one per `get_location` call for that resource — same
+        # shape as `review_pages` below. Empty/missing queue falls back to
+        # `profile_by_resource`.
+        self.get_location_queue: dict[str, list] = {}
+        self.get_location_calls = 0
+        self.get_location_call_log: list[str] = []
 
         # --- Review sync (Phase 2) ---
         # location_resource -> queue of (dict page | Exception), consumed
@@ -83,6 +120,17 @@ class FakeGoogleBusinessProfileClient:
 
     async def list_locations(self, *, access_token: str, account_resource: str) -> list[dict]:
         return self.locations_by_account.get(account_resource, [])
+
+    async def get_location(self, *, access_token: str, location_resource: str) -> dict:
+        self.get_location_calls += 1
+        self.get_location_call_log.append(location_resource)
+        queue = self.get_location_queue.get(location_resource)
+        if queue:
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        return self.profile_by_resource.get(location_resource, {})
 
     async def list_reviews_page(
         self, *, access_token: str, location_resource: str, page_token: str | None = None, page_size: int = 50

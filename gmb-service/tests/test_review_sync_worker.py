@@ -74,6 +74,7 @@ async def _create_location(*, enabled: bool, account_connected: bool) -> tuple[u
         )
         if not account_connected:
             await account_repo.disconnect(account)
+        now = datetime.now(timezone.utc)
         location = await location_repo.upsert(
             gmb_account_id=account.id,
             google_account_resource="accounts/1",
@@ -81,7 +82,8 @@ async def _create_location(*, enabled: bool, account_connected: bool) -> tuple[u
             display_name="Test Location",
             address=None,
             is_verified=None,
-            synced_at=datetime.now(timezone.utc),
+            synced_at=now,
+            content_expires_at=now + timedelta(days=30),
         )
         if enabled:
             await location_repo.set_enabled(location, enabled=True)

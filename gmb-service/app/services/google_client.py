@@ -14,6 +14,12 @@ Findings"), not older tutorials:
     (`accounts.list`)
   - Location discovery: My Business Business Information API v1
     (`accounts.locations.list`)
+  - Location profile retrieval (GMB-2): My Business Business Information
+    API v1 (`locations.get`) — verified live against Google's current
+    reference docs this phase: `GET {base}/{name=locations/*}`, `readMask`
+    required, resource `name` is the BARE `locations/{locationId}` form
+    (no `accounts/` prefix) — see `get_location`'s own docstring for why
+    that differs from what `GmbLocation.google_location_resource` stores.
   - Review listing (Phase 2): the LEGACY My Business API v4
     (`accounts.locations.reviews.list`) — reviews never migrated to a
     dedicated API when the rest of the old My Business API was split into
@@ -212,7 +218,19 @@ class GoogleBusinessProfileClient:
             raise ExternalServiceException(f"Google API request to {url} failed: {exc}") from exc
         if response.status_code == 204 or not response.content:
             return {}
-        return response.json()
+        try:
+            return response.json()
+        except ValueError as exc:
+            # GMB-2: a 200 with an unparsable body is a genuinely distinct
+            # failure mode from an HTTP error status — httpx never raises
+            # for it on its own, so without this it would propagate as a
+            # raw, unclassified `json.JSONDecodeError` instead of the
+            # controlled domain error every other failure path here
+            # produces. Deliberately generic (not status-classified —
+            # there is no status to classify), same as any other
+            # transport-shape failure `_request` already maps.
+            logger.error("google_api.malformed_response", extra={"url": _redact_url(url)})
+            raise ExternalServiceException(f"Google API response from {url} was not valid JSON") from exc
 
     def _raise_classified(self, *, url: str, response: httpx.Response) -> None:
         """Shared status-code classification for discovery calls — mirrors
@@ -383,6 +401,45 @@ class GoogleBusinessProfileClient:
             if not page_token:
                 break
         return locations
+
+    # ------------------------------------------------------------------
+    # GMB-2: single-location profile retrieval (Business Information API v1
+    # `locations.get`) — deliberately separate from `list_locations`
+    # (`accounts.locations.list`): discovery sweeps every location under an
+    # account with a minimal readMask, this fetches ONE already-selected
+    # location's fuller profile on demand (at enable-time — see
+    # `location_service.py`), so the two calls carry different, independently
+    # justified readMasks rather than widening discovery's for every location
+    # whether or not the business ever selects it.
+    # ------------------------------------------------------------------
+    _PROFILE_READ_MASK = "name,title,storefrontAddress,phoneNumbers,websiteUri,categories,regularHours,openInfo,metadata"
+
+    async def get_location(self, *, access_token: str, location_resource: str) -> dict:
+        """`GET {business_information_base_url}/{location_resource}` —
+        `location_resource` MUST be the BARE `locations/{locationId}` form
+        `locations.get` documents (verified against Google's current
+        reference docs — same bare naming `list_locations` already returns
+        per-item, distinct from the fully-qualified `accounts/{a}/locations/{l}`
+        form this project stores in `GmbLocation.google_location_resource`
+        for the legacy v4 Reviews API's benefit). Callers convert; see
+        `location_service._bare_location_resource`. This method does not
+        know or care where the value came from — it just calls the URL it's
+        given, mirroring how `list_locations` doesn't know where
+        `account_resource` came from either.
+
+        `readMask` is required by this endpoint (confirmed against Google's
+        current docs, same requirement as `list_locations`) — deliberately
+        NOT a wildcard: only the fields GMB-2 actually persists (see
+        `GmbLocation`'s profile columns).
+        """
+        url = f"{self._settings.gmb_business_information_base_url}/{location_resource}"
+        return await self._request(
+            "GET",
+            url,
+            params={"readMask": self._PROFILE_READ_MASK},
+            headers=self._auth_headers(access_token),
+            classify_errors=True,
+        )
 
     # ------------------------------------------------------------------
     # Reviews (Phase 2, legacy My Business API v4)

@@ -116,6 +116,7 @@ async def _enabled_location_with_review(db_session, user_id, *, star_rating=5, c
     account = await oauth_service.handle_callback(code="auth-code", state=state)
 
     location_service = LocationService(
+        settings=settings,
         gmb_account_repo=GmbAccountRepository(db_session),
         gmb_location_repo=GmbLocationRepository(db_session),
         google_client=client,

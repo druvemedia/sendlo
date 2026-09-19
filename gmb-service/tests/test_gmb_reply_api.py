@@ -91,6 +91,7 @@ def _seed_enabled_location_with_review(user_id: uuid.UUID) -> dict:
             account = await oauth_service.handle_callback(code="auth-code", state=state)
 
             location_service = LocationService(
+                settings=settings,
                 gmb_account_repo=GmbAccountRepository(session),
                 gmb_location_repo=GmbLocationRepository(session),
                 google_client=client,

@@ -1,12 +1,12 @@
 """Persistence for `GmbLocation`."""
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.enums import ReviewSyncStatus
+from app.models.enums import GmbProfileSyncStatus, ReviewSyncStatus
 from app.models.gmb_account import GmbAccount
 from app.models.gmb_location import GmbLocation
 
@@ -27,7 +27,16 @@ class GmbLocationRepository:
         address: str | None,
         is_verified: bool | None,
         synced_at: datetime,
+        content_expires_at: datetime,
     ) -> GmbLocation:
+        """`content_expires_at` (GMB-2 compliance fix): discovery writes
+        Business Profile API Content too (`display_name`/`address`/
+        `is_verified`, plus the resource identifiers themselves) — every
+        successful discovery pass extends the SAME shared
+        `google_content_expires_at` clock a full profile sync uses (see
+        `GmbLocation`'s module docstring: one shared timestamp governs
+        every Content column on this row, by design, not per-field).
+        """
         stmt = select(GmbLocation).where(
             GmbLocation.gmb_account_id == gmb_account_id,
             GmbLocation.google_location_resource == google_location_resource,
@@ -41,6 +50,8 @@ class GmbLocationRepository:
             )
             self._session.add(location)
 
+        location.google_account_resource = google_account_resource
+        location.google_location_resource = google_location_resource
         location.display_name = display_name
         location.address = address
         # Never downgrade a previously-confirmed verification signal to
@@ -49,29 +60,52 @@ class GmbLocationRepository:
         if is_verified is not None:
             location.is_verified = is_verified
         location.last_synced_at = synced_at
+        location.google_content_expires_at = content_expires_at
+        # A fresh, successful discovery pass just proved this row's
+        # Content is current again — it can no longer be "EXPIRED"
+        # (whether or not a full profile sync has ever run for it).
+        if location.profile_sync_status == GmbProfileSyncStatus.EXPIRED:
+            location.profile_sync_status = GmbProfileSyncStatus.PENDING
 
         await self._session.flush()
         return location
 
-    async def get_by_id(self, location_id: uuid.UUID) -> GmbLocation | None:
-        return await self._session.get(GmbLocation, location_id)
+    async def get_by_id(self, location_id: uuid.UUID, *, now: datetime | None = None) -> GmbLocation | None:
+        location = await self._session.get(GmbLocation, location_id)
+        if location is not None and now is not None:
+            await self._apply_content_expiry(location, now=now)
+        return location
 
-    async def get_owned_by_user(self, *, location_id: uuid.UUID, user_id: uuid.UUID) -> GmbLocation | None:
+    async def get_owned_by_user(
+        self, *, location_id: uuid.UUID, user_id: uuid.UUID, now: datetime | None = None
+    ) -> GmbLocation | None:
         """A location "owned by" `user_id` means it belongs to one of that
         user's connected `GmbAccount` rows — there is no `user_id` column
         directly on `GmbLocation` (see the model's docstring reasoning:
         ownership is anchored on the account, not denormalized further).
+
+        `now` (GMB-2 compliance fix): when given, applies the same
+        opportunistic expiry-clearing every read path applies — a caller
+        must never see expired Business Profile API Content presented as
+        current (see `_apply_content_expiry`).
         """
         stmt = (
             select(GmbLocation)
             .join(GmbAccount, GmbAccount.id == GmbLocation.gmb_account_id)
             .where(GmbLocation.id == location_id, GmbAccount.user_id == user_id)
         )
-        return await self._session.scalar(stmt)
+        location = await self._session.scalar(stmt)
+        if location is not None and now is not None:
+            await self._apply_content_expiry(location, now=now)
+        return location
 
-    async def list_for_account(self, gmb_account_id: uuid.UUID) -> list[GmbLocation]:
+    async def list_for_account(self, gmb_account_id: uuid.UUID, *, now: datetime | None = None) -> list[GmbLocation]:
         stmt = select(GmbLocation).where(GmbLocation.gmb_account_id == gmb_account_id)
-        return list(await self._session.scalars(stmt))
+        locations = list(await self._session.scalars(stmt))
+        if now is not None:
+            for location in locations:
+                await self._apply_content_expiry(location, now=now)
+        return locations
 
     async def set_enabled(self, location: GmbLocation, *, enabled: bool) -> None:
         location.enabled = enabled
@@ -87,6 +121,16 @@ class GmbLocationRepository:
         a verified location, only replying to them does, which is a later
         phase's concern). Due = never synced (`next_review_sync_at IS
         NULL`) or the schedule has arrived.
+
+        GMB-2 compliance fix: also excludes any location whose
+        `google_location_resource` is currently NULL (expired Business
+        Profile API Content — see `GmbLocation`'s module docstring) —
+        `review_sync_service.py`/`review_sync_worker.py` are NOT modified
+        by this phase, but they'd build a broken Reviews API URL from a
+        NULL resource, so this repository-level filter (not a change to
+        either of those files) is the belt-and-suspenders defense
+        alongside `_apply_content_expiry` already pushing
+        `next_review_sync_at` far into the future on expiry.
         """
         stmt = (
             select(GmbLocation)
@@ -94,6 +138,7 @@ class GmbLocationRepository:
             .where(
                 GmbLocation.enabled.is_(True),
                 GmbAccount.connected.is_(True),
+                GmbLocation.google_location_resource.is_not(None),
                 or_(
                     GmbLocation.next_review_sync_at.is_(None),
                     GmbLocation.next_review_sync_at <= now,
@@ -131,3 +176,152 @@ class GmbLocationRepository:
 
     async def save(self, location: GmbLocation) -> None:
         await self._session.flush()
+
+    # ------------------------------------------------------------------
+    # Google profile sync (GMB-2)
+    # ------------------------------------------------------------------
+    async def save_profile_sync_success(
+        self,
+        location: GmbLocation,
+        *,
+        display_name: str | None,
+        address: str | None,
+        phone_number: str | None,
+        website_uri: str | None,
+        primary_category_name: str | None,
+        regular_hours: dict | None,
+        business_status: str | None,
+        place_id: str | None,
+        synced_at: datetime,
+        content_expires_at: datetime,
+    ) -> None:
+        """Anti-regression guard: if a NEWER successful sync has already
+        landed on this row (its `last_profile_synced_at` is already later
+        than this attempt's own `synced_at` — possible if two syncs for
+        the same location raced and this one was the slower of the two),
+        skip writing this attempt's results — a slower request must never
+        overwrite a newer one's data with older data (GMB-2 concurrency
+        requirement: timestamps/status must not move backward).
+
+        `content_expires_at` (compliance fix): a fresh successful fetch
+        always sets a brand-new expiry `synced_at + retention_days` — the
+        caller computes it (this repository has no `Settings` dependency,
+        matching `save_review_sync_result`'s existing convention of
+        taking `next_sync_at` as a parameter rather than reading config
+        itself). Never extended by a failed attempt — see
+        `save_profile_sync_failure`.
+        """
+        if location.last_profile_synced_at is not None and synced_at < location.last_profile_synced_at:
+            return
+        location.display_name = display_name
+        location.address = address
+        location.phone_number = phone_number
+        location.website_uri = website_uri
+        location.primary_category_name = primary_category_name
+        location.regular_hours = regular_hours
+        location.business_status = business_status
+        location.place_id = place_id
+        location.last_profile_synced_at = synced_at
+        location.google_content_expires_at = content_expires_at
+        location.profile_sync_status = GmbProfileSyncStatus.OK
+        location.profile_sync_error = None
+        await self._session.flush()
+
+    async def save_profile_sync_failure(self, location: GmbLocation, *, error: str, attempted_at: datetime) -> None:
+        """Records that the most recent attempt failed — deliberately
+        does NOT touch `last_profile_synced_at` or any profile field:
+        stale-but-valid last-known-good data must survive a transient
+        failure untouched (GMB-2 requirement). Same anti-regression guard
+        as the success path: a slow failing request must not clobber a
+        meanwhile-successful sync's OK status with a stale FAILED one.
+        """
+        if location.last_profile_synced_at is not None and attempted_at < location.last_profile_synced_at:
+            return
+        location.profile_sync_status = GmbProfileSyncStatus.FAILED
+        location.profile_sync_error = error
+        await self._session.flush()
+
+    # ------------------------------------------------------------------
+    # Google Business Profile API Content retention (GMB-2 compliance fix)
+    # ------------------------------------------------------------------
+    # Every column the locked policy decision treats as Content — see
+    # `GmbLocation`'s module docstring. Kept as one explicit list (not
+    # derived reflectively) so it's obvious at a glance exactly what gets
+    # cleared, and so a future new Content column must be added here
+    # deliberately, not silently retained forever by omission.
+    _CONTENT_FIELDS: tuple[str, ...] = (
+        "display_name",
+        "address",
+        "is_verified",
+        "phone_number",
+        "website_uri",
+        "primary_category_name",
+        "regular_hours",
+        "business_status",
+        "place_id",
+        "google_account_resource",
+        "google_location_resource",
+    )
+
+    async def _apply_content_expiry(self, location: GmbLocation, *, now: datetime) -> bool:
+        """Idempotent: a no-op unless `google_content_expires_at` is set
+        AND has passed. Clears every `_CONTENT_FIELDS` column to NULL
+        (never partial — retaining even one Content field under a
+        different name would still violate the policy, same reasoning
+        `gmb_reviews`' retention already established), sets
+        `profile_sync_status = EXPIRED`, and clears
+        `google_content_expires_at` itself (so re-running this against an
+        already-cleared row does nothing further — there's nothing left
+        to expire).
+
+        Also pushes `next_review_sync_at` far into the future — the
+        GMB-2-side mitigation for a real Phase-2 compatibility gap: once
+        `google_location_resource` is NULL, `review_sync_service.py`
+        cannot safely call Google for this location (see the module
+        docstring's "GMB-3 integration requirement" note). This only
+        writes a DATA FIELD `review_sync_worker.py`'s existing, UNMODIFIED
+        due-query already reads — no change to that worker's code.
+
+        Returns `True` iff this call actually cleared something (for the
+        retention worker's own logging/counting), `False` for a no-op
+        call (nothing expired, or already cleared).
+        """
+        if location.google_content_expires_at is None or location.google_content_expires_at > now:
+            return False
+
+        for field in self._CONTENT_FIELDS:
+            setattr(location, field, None)
+        location.google_content_expires_at = None
+        location.profile_sync_status = GmbProfileSyncStatus.EXPIRED
+        # Far enough that no ordinary review-sync cadence would reach it
+        # before a future rediscovery legitimately reschedules it sooner
+        # (plain `timedelta`, not `.replace(year=...)`, to avoid a
+        # Feb-29-on-a-non-leap-year `ValueError`).
+        location.next_review_sync_at = now + timedelta(days=365)
+        await self._session.flush()
+        return True
+
+    async def clear_expired_content(self, *, now: datetime, limit: int = 500) -> int:
+        """Periodic sweep (see `app/workers/profile_retention_worker.py`)
+        for rows nobody has happened to read (and therefore opportunistically
+        cleared via `_apply_content_expiry`) since they expired — the
+        actual, unconditional compliance guarantee that Content is never
+        left *stored* past its retention window, independent of whether
+        any caller ever looks at it again. `limit` bounds one pass the
+        same way `GmbReviewRepository.delete_expired_reviews` does, so a
+        large backlog doesn't become one giant transaction.
+        """
+        stmt = (
+            select(GmbLocation)
+            .where(
+                GmbLocation.google_content_expires_at.is_not(None),
+                GmbLocation.google_content_expires_at <= now,
+            )
+            .limit(limit)
+        )
+        expired = list(await self._session.scalars(stmt))
+        cleared = 0
+        for location in expired:
+            if await self._apply_content_expiry(location, now=now):
+                cleared += 1
+        return cleared
