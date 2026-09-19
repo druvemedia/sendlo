@@ -1,0 +1,1182 @@
+# GMB FRONTEND INTEGRATION CONTRACT
+
+## 1. Document purpose
+
+This document is the **single authoritative contract** for building a frontend against `gmb-service` (Google Business Profile / "GMB" review-reply and Local Post automation). It is written for frontend engineers who must implement OAuth connection, location management, review reply workflow, and Local Post workflow **without reading gmb-service's Python source**.
+
+- **Intended consumers**: web/mobile frontend engineers integrating the Sendlo dashboard's GMB module; QA writing integration tests against this API.
+- **Backend audited**: `gmb-service` at commit `7b811c82955c87448f99c353b9f9b37fc78fee65` ("gmb - structured local post cta").
+- **Scope**: every currently-implemented `/gmb/*` HTTP endpoint, its exact request/response shape, its state machines, its error behavior, and its rate limits — as they exist in code today, not as originally planned.
+- **This is an integration contract, not a design document.** Where this document and an older planning doc (e.g. `docs/GMB_REVIEW_AUTOMATION_ARCHITECTURE.md`) disagree, **this document and the current code are authoritative**; any conflict found during the audit is called out explicitly in §23.
+
+> **GMB backend HEAD: `7b811c82955c87448f99c353b9f9b37fc78fee65`**
+> **GMB backend is feature-frozen for frontend development.** No new backend endpoints, fields, or state transitions will be added while the frontend is built against this document. Any backend contract change requires a new, explicitly approved backend phase (see §24) and a corresponding update to this document — never a silent behavior change.
+
+Locked backend phases this contract reflects: GMB-1 (OAuth + onboarding) → GMB-2 (profile sync + retention) → GMB-3 (review sync) → GMB-4 (AI review reply workflow) → GMB-5 (review reply publishing) → GMB-6 (Local Post approval + publishing) → GMB-7 (Local Post content retention sweep) → GMB-8 (structured Local Post CTA).
+
+---
+
+## 2. Backend / frontend architecture
+
+**Base URL.** Every gmb-service route is served under one Nginx prefix, `/api/v1/gmb/*` (see `infra/nginx/conf.d/sendlo.conf`), proxied to the `gmb-service` container. A frontend should call:
+
+```
+https://<api-host>/api/v1/gmb/...
+```
+
+Every path in this document is written **without** the `/api/v1` prefix (e.g. `/gmb/accounts`) to match how the FastAPI routers themselves declare paths — prepend `/api/v1` for the real URL. `GET /gmb/oauth/callback` is the one route that must be publicly reachable (Google redirects a real browser to it directly) — it is not called via `fetch`/`axios` from frontend JS.
+
+**Authentication mechanism.** Bearer JWT in the `Authorization` header, issued by `auth-service` and verified locally by every other service (including gmb-service) via a shared HMAC secret:
+
+```
+Authorization: Bearer <access_token>
+```
+
+- No cookies are used for GMB API auth. There is no session cookie fallback.
+- The JWT must be an **access** token (not a refresh token) — `type` claim must be `"access"`.
+- The token's `sub` claim is the Sendlo `user_id` (UUID) — this is the ownership key for every GMB resource (accounts, locations, reviews, replies, posts).
+- Tokens carry `iss`/`aud` claims (`"sendlo"` / `"sendlo-api"` by default) that gmb-service validates; a token without these fails verification the same way an expired one does.
+- `GET /gmb/oauth/callback` is the **only** unauthenticated GMB endpoint — Google's browser redirect cannot carry an `Authorization` header, so identity is instead tied back to the user via the opaque `state` parameter minted by `POST /gmb/oauth/connect`.
+
+**Required headers for every authenticated call:**
+```
+Authorization: Bearer <access_token>
+Content-Type: application/json   (for any request with a JSON body)
+```
+
+**Response envelope.** Every endpoint (success or error) returns the same JSON shape:
+
+```jsonc
+{
+  "success": true,
+  "message": "Success",
+  "data": { /* endpoint-specific payload, or null */ },
+  "errors": [],
+  "metadata": null   // or { "request_id", "page", "page_size", "total" }
+}
+```
+
+- `success` — `false` on any error response (4xx/5xx from this service).
+- `data` — the payload described per-endpoint below. `null` on error, and `null` on a few specific success cases described inline (e.g. `GET /gmb/locations/{id}/context` with no context saved yet).
+- `errors` — a list of `{ "code"/"field", "message", ... }` objects (see §6 "Error response shape" and §16). Empty list on success.
+- `metadata` — `null` unless the endpoint paginates (`page`/`page_size`/`total`) or the framework attached a `request_id`.
+
+**Pagination convention.** List endpoints (`GET /gmb/locations/{id}/reviews`, `GET /gmb/locations/{id}/posts`) use 1-based page/page_size query params and return `metadata.total`:
+
+```
+GET /gmb/locations/{id}/reviews?page=1&page_size=20
+```
+- `page`: integer, default `1`, minimum `1` (values `< 1` → `422`).
+- `page_size`: integer, default `20`, minimum `1`, **maximum `100`** (values outside `[1,100]` → `422`).
+- Response `metadata`: `{ "page": 1, "page_size": 20, "total": 137 }`. `data` is the current page's array; use `total`/`page_size` to compute page count client-side — there is no `has_next`/`next_page` field.
+
+**Timestamps.** Every timestamp field is an ISO-8601 datetime string with timezone (Pydantic serializes `datetime` as e.g. `"2026-09-20T14:03:11.123456+00:00"`), always UTC-based. Treat every timestamp field as nullable unless a schema below marks it non-nullable.
+
+**ID formats.** Every resource id (`account_id`, `location_id`, `review_id`, `post_id`, etc.) is a UUID v4 string, used directly as FastAPI/Pydantic path parameters (an invalid UUID in a path segment produces FastAPI's own `422`, not a GMB-specific error).
+
+**Enum / string conventions.** Most enum-shaped fields (`workflow_status`, `post_type`, `cta_action_type`, sync-status fields) are transmitted as plain uppercase strings (e.g. `"APPROVED"`, `"UPDATE"`, `"BOOK"`). Request-body enum fields (`post_type`, `cta_action_type`, `AutomationSettingsUpdateRequest.status`) are structurally validated by FastAPI — an unrecognized value is rejected with `422` before any service code runs. Some response fields (documented per-field below) are typed as **plain strings**, not backend enums, specifically because they mirror Google's own growing enums (e.g. `google_reply_state`, `business_status`) — never build a frontend `switch` that assumes an exhaustive, closed set for those specific fields.
+
+**CORS.** gmb-service (via the shared `create_app` factory) enables CORS with `allow_credentials=True`, `allow_methods=["*"]`, `allow_headers=["*"]`, and `allow_origins` taken from the `CORS_ORIGINS` environment variable (empty list by default — i.e. **no origins are allowed until an environment explicitly configures them**). Confirm the deployed environment's `CORS_ORIGINS` includes the frontend's origin before assuming direct browser calls will work; this document cannot state the deployed value since it is environment-specific configuration, not code.
+
+---
+
+## 3. Authentication
+
+### Connect flow (Google account linking)
+
+1. **Frontend, already logged into Sendlo (has a Sendlo access token)**, calls `POST /gmb/oauth/connect` with an optional `platform`. The response's `data.authorization_url` is Google's OAuth consent URL — redirect/open the browser to it (web: full-page redirect or popup; mobile: system browser / in-app browser).
+2. The user approves (or denies) access on Google's consent screen.
+3. **Google redirects the browser** to `GET /gmb/oauth/callback?code=...&state=...` (or `?error=...` on denial) — this call is made by the browser itself, not by frontend JS, and requires no `Authorization` header.
+4. gmb-service completes the exchange server-side and **302-redirects the browser** to one of three fixed, backend-configured URLs (never client-supplied — cannot become an open redirect) based on the `platform` originally passed to `connect`:
+   - `GMB_CONNECT_WEB_REDIRECT_URL` (default `http://localhost:3000/gmb/callback`)
+   - `GMB_CONNECT_IOS_REDIRECT_URL` (default `sendlo://gmb/callback`)
+   - `GMB_CONNECT_ANDROID_REDIRECT_URL` (default `sendlo://gmb/callback`)
+
+   The redirect always carries a `?gmb=<status>` query param, plus `&reason=<reason>` on failure:
+   | `gmb` value | `reason` value | Meaning |
+   |---|---|---|
+   | `connected` | — | Account linked successfully |
+   | `failed` | `denied` | User declined consent on Google's screen |
+   | `failed` | `oauth_error` | Google returned a different `error` param, or an unclassified exception occurred |
+   | `failed` | `invalid_state` | Missing `code`/`state`, or the `state` was invalid/expired/already used |
+   | `failed` | `gmb_already_connected` | This Google identity is already connected to a **different** Sendlo user |
+   | `failed` | `token_exchange_failed` | Google's token exchange call itself failed |
+
+   **The redirect never carries the OAuth `code`, an access token, or any secret** — only this bare status/reason pair. The frontend's callback landing page should read `gmb`/`reason` from the URL and show success/failure UI accordingly, then route the user back into the app (e.g. to the location picker).
+5. Frontend then calls `GET /gmb/accounts` (authenticated) to confirm the new account and proceed to location discovery.
+
+### Authenticated API requests
+
+Every non-callback GMB endpoint requires `Authorization: Bearer <access_token>`. There is no separate "GMB session" — it is the same Sendlo access token used for every other service.
+
+### Expired / invalid JWT behavior
+
+- Missing `Authorization` header → `401` (`UNAUTHORIZED`, message `"Missing bearer token"`).
+- Expired token → `401` (message `"Token has expired"`).
+- Malformed/invalid signature/wrong issuer-audience → `401` (message `"Invalid authentication token"`).
+- A valid **refresh** token used where an access token is required → `401` (message `"Access token required"`).
+
+Frontend should treat any `401` from a GMB endpoint the same way it treats a `401` from any other Sendlo service: attempt the existing app-wide token refresh flow, then retry once; on a second `401`, force re-login. GMB endpoints do not have a bespoke 401-handling contract distinct from the rest of the platform.
+
+### Forbidden responses
+
+gmb-service **does not use `403`/`ForbiddenException` for cross-user resource access.** Every ownership check (a location/review/reply/post belonging to a *different* Sendlo user) returns a plain **`404`**, not `403` — see `LocationService`, `ReviewQueryService`, `GmbReplyGenerationService`, `GmbPostGenerationService`/`GmbPostPublishingService`'s repository-level `get_owned_by_user` queries, every one of which is scoped by `user_id` in the SQL `WHERE`/`JOIN` itself, so a mismatched owner is indistinguishable from a nonexistent id. **Do not build a "you don't have permission" UI branch keyed off a GMB `403`** — a resource that belongs to someone else looks exactly like a resource that doesn't exist.
+
+The one `403` you may see from this path is `UsageLimitExceededException` (`USAGE_LIMIT_EXCEEDED`), a platform-wide plan-limit error class — it is not currently wired into any GMB endpoint (no GMB route raises it as of this audit), but the frontend's generic error handling should still recognize the error code platform-wide.
+
+---
+
+## 4. Complete GMB endpoint catalog
+
+All paths below are relative to `/api/v1` (i.e. prepend `/api/v1` for the real URL). "Auth" = `Authorization: Bearer` required unless noted. Status codes shown are the **success** status; see §16 for the shared error-status table.
+
+| Method | Path | Purpose | Auth | Rate limit (scope) | Success |
+|---|---|---|---|---|---|
+| POST | `/gmb/oauth/connect` | Start Google OAuth flow, get authorization URL | ✅ | 10/60s (`gmb-oauth-connect`) | 200 |
+| GET | `/gmb/oauth/callback` | Google's redirect target (browser only) | ❌ public | 20/60s (`gmb-oauth-callback`) | 302 redirect |
+| GET | `/gmb/accounts` | List the user's connected Google accounts | ✅ | none | 200 |
+| POST | `/gmb/accounts/{account_id}/disconnect` | Disconnect a Google account | ✅ | none | 200 |
+| GET | `/gmb/accounts/{account_id}/locations` | Discover (live) + list locations under an account | ✅ | 10/60s (`gmb-locations-discover`) | 200 |
+| POST | `/gmb/locations/{location_id}/enable` | Opt a location into automation + trigger profile sync | ✅ | 30/60s (`gmb-locations-enable`) | 200 |
+| POST | `/gmb/locations/{location_id}/disable` | Opt a location out | ✅ | 30/60s (`gmb-locations-disable`) | 200 |
+| GET | `/gmb/locations/{location_id}/context` | Get admin-managed business context | ✅ | none | 200 |
+| PUT | `/gmb/locations/{location_id}/context` | Upsert business context (partial merge) | ✅ | none | 200 |
+| GET | `/gmb/locations/{location_id}/automation` | Get review-reply automation settings | ✅ | none | 200 |
+| PUT | `/gmb/locations/{location_id}/automation` | Update review-reply automation settings | ✅ | none | 200 |
+| GET | `/gmb/locations/{location_id}/reviews` | List reviews for a location (paginated) | ✅ | none | 200 |
+| GET | `/gmb/reviews/{review_id}` | Get one review | ✅ | none | 200 |
+| POST | `/gmb/locations/{location_id}/sync` | Queue a manual review sync (async, not inline) | ✅ | 30/60s (`gmb-reviews-sync`) | 200 |
+| POST | `/gmb/reviews/{review_id}/reply` | Generate an AI reply (idempotent — returns existing if present) | ✅ | 20/60s (`gmb-reply-generate`) | 200 |
+| POST | `/gmb/reviews/{review_id}/reply/regenerate` | Force a new AI reply attempt | ✅ | 20/60s (`gmb-reply-generate`, shared) | 200 |
+| GET | `/gmb/reviews/{review_id}/reply` | Get current reply draft/status | ✅ | none | 200 |
+| PUT | `/gmb/reviews/{review_id}/reply` | Owner edits the reply text | ✅ | 30/60s (`gmb-reply-edit`) | 200 |
+| POST | `/gmb/reviews/{review_id}/reply/approve` | Owner approves current reply text | ✅ | 30/60s (`gmb-reply-approve`) | 200 |
+| POST | `/gmb/reviews/{review_id}/reply/publish` | Publish approved reply to Google (no body) | ✅ | 10/60s (`gmb-reply-publish`) | 200 |
+| POST | `/gmb/locations/{location_id}/posts/generate` | Generate an AI Local Post draft | ✅ | 20/60s (`gmb-post-generate`) | 200 |
+| GET | `/gmb/locations/{location_id}/posts` | List Local Post drafts for a location (paginated) | ✅ | none | 200 |
+| GET | `/gmb/posts/{post_id}` | Get one Local Post draft | ✅ | none | 200 |
+| PUT | `/gmb/posts/{post_id}` | Owner edits the post (full replace) | ✅ | 30/60s (`gmb-post-edit`) | 200 |
+| POST | `/gmb/posts/{post_id}/approve` | Owner approves current post content | ✅ | 30/60s (`gmb-post-approve`) | 200 |
+| POST | `/gmb/posts/{post_id}/publish` | Publish approved post to Google (no body) | ✅ | 10/60s (`gmb-post-publish`) | 200 |
+
+**This is the complete, verified endpoint surface as of the audited commit.** The task brief's "known surface" list was accurate except it omitted `POST /gmb/reviews/{review_id}/reply/regenerate`, which exists and is listed above. There is **no** `PATCH` or `DELETE` verb anywhere in this API (see §23).
+
+Per-endpoint detail (request/response bodies, validation, conflict/not-found behavior) is in §5–§14 below, organized by resource rather than repeated 26 times.
+
+---
+
+## 5. Exact request schemas
+
+All request schemas use `extra: "forbid"` (Pydantic `model_config`) **except** `BusinessContextUpsertRequest` — an unrecognized field in any other request body is rejected with `422`.
+
+### `ConnectRequest` — `POST /gmb/oauth/connect`
+| field | type | required | nullable | default | allowed values |
+|---|---|---|---|---|---|
+| `platform` | string | no | no | `"web"` | `"web" \| "ios" \| "android"` |
+
+Body is optional entirely — `POST /gmb/oauth/connect` with no body at all defaults to `platform: "web"`.
+
+### `BusinessContextUpsertRequest` — `PUT /gmb/locations/{id}/context`
+Every field optional; **omitted fields are left unchanged** (server-side `exclude_unset`, not full-replace — the one exception to the "PUT is full replace" rule elsewhere in this API). Sending a field explicitly as `null` **does** clear it (it is "set", just to `null`) — this is different from omitting the key. `extra` is not forbidden on this one schema (unrecognized keys are silently ignored by Pydantic's default behavior, not rejected).
+
+| field | type | required | nullable | default | max length | notes |
+|---|---|---|---|---|---|---|
+| `business_name` | string | no | yes | unset | — | |
+| `category` | string | no | yes | unset | — | |
+| `description` | string | no | yes | unset | — | |
+| `brand_tone` | string | no | yes | unset | — | |
+| `language` | string | no | yes | unset | — | BCP-47-ish free text, e.g. `"en"` |
+| `brand_instructions` | string | no | yes | unset | — | |
+| `forbidden_topics` | string[] | no | yes | unset | — | |
+| `preferred_phrases` | string[] | no | yes | unset | — | |
+| `sign_off` | string | no | yes | unset | — | |
+| `escalation_contact` | string | no | yes | unset | — | |
+
+### `AutomationSettingsUpdateRequest` — `PUT /gmb/locations/{id}/automation`
+**Full replace** — every field has a default, so a bare `{}` body resets `status` to `AUTOMATION_ENABLED` and the rating range to `3–5` (this is a real behavior, not a hypothetical: sending only `{"status": "AUTOMATION_ENABLED"}` silently resets the rating range too if the caller intended to leave it alone).
+
+| field | type | required | nullable | default | allowed values |
+|---|---|---|---|---|---|
+| `status` | string | no | no | `"AUTOMATION_ENABLED"` | `"AUTOMATION_ENABLED" \| "AUTOMATION_DISABLED"` |
+| `auto_reply_min_rating` | int | no | no | `3` | integer 1–5, validated `min <= max` (else `422`) |
+| `auto_reply_max_rating` | int | no | no | `5` | integer 1–5 |
+
+### `GmbReplyEditRequest` — `PUT /gmb/reviews/{id}/reply`
+| field | type | required | nullable | max length | notes |
+|---|---|---|---|---|---|
+| `reply_text` | string | **yes** | no | `GMB_REPLY_AI_OUTPUT_MAX_CHARS` (default 1500) | min length 1 (Pydantic `Field(min_length=1)`); server also rejects <5 chars, control characters (see §6 validation semantics) |
+
+### `GmbPostGenerateRequest` — `POST /gmb/locations/{id}/posts/generate`
+| field | type | required | nullable | default | allowed values |
+|---|---|---|---|---|---|
+| `post_type` | string | **yes** | no | — | `"UPDATE" \| "OFFER" \| "EVENT"` (422 if anything else) |
+| `topic` | string | no | yes | `null` | free text |
+| `details` | string | no | yes | `null` | free text |
+| `cta_text` | string | no | yes | `null` | free display text — **independent of structured CTA**, see §10 |
+| `offer_details` | string | no | yes | `null` | **required (non-empty after `.strip()`) when `post_type == "OFFER"`** — else `422 ValidationException` |
+| `event_details` | string | no | yes | `null` | **required (non-empty after `.strip()`) when `post_type == "EVENT"`** — else `422 ValidationException` |
+
+### `GmbPostEditRequest` — `PUT /gmb/posts/{id}` — **CRITICAL: full replacement, see §11**
+| field | type | required | nullable | max length | notes |
+|---|---|---|---|---|---|
+| `title` | string | no | yes | 255 (owner-edit validation) | control characters rejected |
+| `body` | string | **yes** | no | `GMB_POST_AI_OUTPUT_MAX_CHARS` (default 1500) | min 10 chars, non-empty, no control chars (`ValidationException` → 422 on violation) |
+| `cta_text` | string | no | yes | 255 | free display text, **independent of `cta_action_type`/`cta_url`** |
+| `cta_action_type` | string | no | yes | — | `"BOOK" \| "ORDER" \| "SHOP" \| "LEARN_MORE" \| "SIGN_UP" \| "CALL"` (422 on any other value, including the deprecated `GET_OFFER`) |
+| `cta_url` | string | no | yes | 2048 | see exact per-type rule in §10; must start with `http://` or `https://` when present |
+
+**Every field on this request is evaluated together as one PUT.** Omitting `cta_action_type`/`cta_url` (or sending them as `null`) means **"no structured CTA"** — including **clearing** a previously-set one. See §11.
+
+---
+
+## 6. Exact response schemas
+
+### Error response shape (every non-2xx response body)
+
+```jsonc
+{
+  "success": false,
+  "message": "<human-readable summary>",
+  "data": null,
+  "errors": [
+    // AppException path (most errors):
+    { "code": "VALIDATION_ERROR", "message": "..." }
+    // RequestValidationError path (malformed request BODY / query / path — FastAPI-level 422):
+    // { "field": "body.cta_url", "message": "...", "type": "string_type" }
+  ],
+  "metadata": { "request_id": "..." } // or null
+}
+```
+Two distinct `422` shapes exist depending on *where* validation failed:
+- **FastAPI/Pydantic-level** (malformed JSON, wrong type, missing required field, unrecognized enum value, `extra: forbid` violation, path/query param out of range) → `errors[]` entries shaped `{ "field", "message", "type" }`.
+- **Service-level `ValidationException`** (raised from business logic, e.g. missing `offer_details`, invalid structured CTA, post body too short) → `errors[]` entries shaped `{ "code": "VALIDATION_ERROR", "message" }`.
+
+Frontend error handling should read `message` for display and treat `errors[]` as optional field-level detail, not assume one fixed shape across both cases.
+
+### `GmbAccountResponse` — `GET /gmb/accounts` (array), and the `connect`/`disconnect` flow
+
+| field | type | nullable | notes |
+|---|---|---|---|
+| `id` | UUID | no | |
+| `google_user_id` | string | no | Google's OIDC `sub` — opaque, treat as an id, not a display value |
+| `email` | string | **yes** | Google may omit this |
+| `connected` | bool | no | `false` after disconnect; disconnected accounts are **not** deleted, only flagged |
+| `token_expires_at` | datetime | **yes** | informational only — frontend should never gate UI on this; token refresh is entirely server-side |
+| `created_at` | datetime | no | |
+
+### `GmbLocationResponse` — discovery, enable, disable
+
+| field | type | nullable | notes |
+|---|---|---|---|
+| `id` | UUID | no | |
+| `gmb_account_id` | UUID | no | |
+| `google_location_resource` | string | **yes** | internal Google resource path; **`null` once Content retention expires** (see §15) — do not build UI logic that assumes this is always present |
+| `display_name` | string | yes | |
+| `address` | string | yes | single-line, best-effort formatted |
+| `is_verified` | bool | **yes** | **tri-state**: `null` = "not yet determined," **treat identically to `false`** for any "can this location act" gating — never treat `null` as verified |
+| `enabled` | bool | no | Sendlo's own selection state, never expires |
+| `last_synced_at` | datetime | yes | last discovery pass |
+| `created_at` | datetime | no | |
+| `phone_number` | string | yes | Google profile field (GMB-2), cleared at Content expiry |
+| `website_uri` | string | yes | " |
+| `primary_category_name` | string | yes | " |
+| `regular_hours` | object | yes | Google's raw `regularHours.periods` structure, not flattened |
+| `business_status` | string | yes | **plain string, Google's own growing enum** (e.g. `"OPEN"`, `"CLOSED_PERMANENTLY"`, `"CLOSED_TEMPORARILY"`) — never assume a closed set |
+| `place_id` | string | yes | |
+| `last_profile_synced_at` | datetime | yes | only updates on a *successful* profile sync |
+| `profile_sync_status` | string enum | no | `"PENDING" \| "OK" \| "FAILED" \| "EXPIRED"` |
+| `profile_sync_error` | string | yes | sanitized message, never raw Google response/token |
+| `review_sync_status` | string enum | no | `"PENDING" \| "OK" \| "PARTIAL" \| "FAILED"` |
+| `last_review_sync_at` | datetime | yes | |
+| `next_review_sync_at` | datetime | yes | when the worker will next attempt a sync — **not a promise reviews will change**, just scheduling info |
+| `last_review_sync_error` | string | yes | sanitized |
+
+**Explicitly hidden from this response** (never assume available): `google_account_resource` (internal, but note it's a *different* field from `google_location_resource`, which IS exposed).
+
+### `BusinessContextResponse` — `GET/PUT /gmb/locations/{id}/context`
+
+Same fields as the request (see §5) plus:
+| field | type | nullable | notes |
+|---|---|---|---|
+| `gmb_location_id` | UUID | no | |
+| `created_by_admin_id` | UUID | **yes** | always `null` in the current phase — admin-service integration for this field doesn't exist yet (route hardcodes `admin_id=None`) |
+| `updated_at` | datetime | no | |
+| `language` | string | no | **not nullable in the response** even though optional on the request — defaults to `"en"` server-side |
+
+`GET /gmb/locations/{id}/context` returns **`data: null`** (still `success: true`, `200`) if no context has ever been saved for this location — this is a valid "empty" state, not an error. Frontend must render an empty-state form, not treat `null` data as a failure.
+
+### `AutomationSettingsResponse` — `GET/PUT /gmb/locations/{id}/automation`
+
+| field | type | nullable |
+|---|---|---|
+| `gmb_location_id` | UUID | no |
+| `status` | string enum | no — `"AUTOMATION_ENABLED" \| "AUTOMATION_DISABLED"` |
+| `auto_reply_min_rating` | int | no |
+| `auto_reply_max_rating` | int | no |
+
+Unlike business context, `GET` here **never returns `null` data** — `GmbAutomationSettingsService.get` auto-creates a default row (`AUTOMATION_ENABLED`, 3–5) on first read via `get_or_create_default`.
+
+### `GmbReviewResponse` — `GET /gmb/locations/{id}/reviews`, `GET /gmb/reviews/{id}`
+
+| field | type | nullable | notes |
+|---|---|---|---|
+| `id` | UUID | no | |
+| `gmb_location_id` | UUID | no | |
+| `google_review_id` | string | no | Google's short review id |
+| `reviewer_display_name` | string | yes | |
+| `reviewer_anonymous` | bool | yes | |
+| `star_rating` | int | yes | 1–5; `null` if Google reported `STAR_RATING_UNSPECIFIED` |
+| `comment` | string | yes | the review text itself |
+| `google_create_time` | datetime | no | |
+| `google_update_time` | datetime | no | |
+| `google_reply_comment` | string | yes | **Google's own current reply state** (converges immediately after a successful `publish`, see §14) |
+| `google_reply_state` | string | yes | **plain string, Google's own enum** (`PENDING`/`REJECTED`/`APPROVED`/etc. per Google's 2026-04-01 API update) — never assume closed set |
+| `google_review_reply_url` | string | yes | |
+| `reply_state` | string | no | Sendlo's own lifecycle marker, currently always `"DISCOVERED"` in this phase — **not** the same thing as `GmbReplyResponse.workflow_status` (see below); do not conflate the two |
+| `last_synced_at` | datetime | no | |
+
+**Explicitly hidden**: `google_review_resource` (internal addressing detail), `google_policy_violation` (raw sub-object, inert pre-Phase-6). **No expiry field is exposed** because an expired review's entire row is hard-deleted — `GET /gmb/reviews/{id}` for an expired review simply **404s**, indistinguishable from "never existed" (see §15).
+
+### `GmbReplyStatusResponse` / `GmbReplyResponse` — every reply endpoint
+
+```jsonc
+{ "status": "ready" | "none" | "failed", "reply": GmbReplyResponse | null }
+```
+- `status: "none"` — no reply has ever been generated for this review (`reply: null`). Only possible from `GET .../reply`.
+- `status: "failed"` — the *generation call itself* raised an error and returned this shape inline; in practice `generate`/`regenerate`/`edit`/`approve`/`publish` raise an HTTP error instead of returning `"failed"` (see the service code's `_fail` methods, which raise `ExternalServiceException`) — `"failed"` is defensive/theoretical for the current code paths but the frontend TypeScript type should still model it.
+- `status: "ready"` — `reply` is populated.
+
+`GmbReplyResponse` fields:
+| field | type | nullable | notes |
+|---|---|---|---|
+| `attempt` | int | no | 1-based attempt counter for this review |
+| `reply_text` | string | yes | **the CURRENT effective draft** — the owner's edit if one exists, else the AI's original output. This is what an editor UI should show/prefill. |
+| `char_count` | int | yes | of `reply_text` |
+| `provider` | string | yes | AI provider name (`"template"` in dev/CI) |
+| `model` | string | yes | |
+| `created_at` | datetime | no | |
+| `workflow_status` | string | **yes** | `"GENERATED" \| "EDITED" \| "APPROVED" \| "PUBLISHED" \| "PUBLISH_FAILED" \| "CONFLICT"` — see §7 |
+| `edited_at` | datetime | yes | |
+| `approved_text` | string | yes | **frozen snapshot at last approval** — can differ from `reply_text` if edited again afterward (which reverts `workflow_status` to `EDITED`) |
+| `approved_at` | datetime | yes | |
+| `published_at` | datetime | yes | set **only** once Google's own state is confirmed to match `approved_text` exactly — never on a bare HTTP 200 alone |
+| `publish_error` | string | yes | sanitized message |
+
+**Explicitly hidden**: `input_hash`, `input_snapshot`, `error_kind` — internal diagnostics only.
+
+### `GmbPostResponse` — every post endpoint
+
+| field | type | nullable | notes |
+|---|---|---|---|
+| `id` | UUID | no | |
+| `gmb_location_id` | UUID | no | |
+| `post_type` | string enum | no | `"UPDATE" \| "OFFER" \| "EVENT"` |
+| `title` | string | yes | **original AI-generated title** — never mutated by edit/approve |
+| `body` | string | yes | **original AI-generated body** |
+| `cta_text` | string | yes | **original AI-generated CTA text** |
+| `provider` | string | yes | |
+| `model` | string | yes | |
+| `created_at` | datetime | no | |
+| `workflow_status` | string | **yes** | `"GENERATED" \| "EDITED" \| "APPROVED" \| "PUBLISHED" \| "PUBLISH_FAILED" \| "PUBLISH_UNKNOWN"` — see §8 |
+| `edited_title` | string | yes | owner's edit, or `null` if never edited |
+| `edited_body` | string | yes | " |
+| `edited_cta_text` | string | yes | " |
+| `edited_at` | datetime | yes | |
+| `approved_title` | string | yes | frozen at approval |
+| `approved_body` | string | yes | **the only field actually sent to Google as `summary`** |
+| `approved_cta_text` | string | yes | frozen at approval — **not currently sent to Google** (see §9) |
+| `approved_at` | datetime | yes | |
+| `published_at` | datetime | yes | set only on Google-confirmed success |
+| `publish_error` | string | yes | sanitized |
+| `edited_cta_action_type` | string | yes | GMB-8 — owner's structured CTA edit, one of the six action types or `null` |
+| `edited_cta_url` | string | yes | GMB-8 |
+| `approved_cta_action_type` | string | yes | GMB-8 — frozen at approval, sourced **directly from `edited_cta_action_type`** (no AI-generated fallback exists) |
+| `approved_cta_url` | string | yes | GMB-8 |
+
+**Explicitly hidden — confirmed NOT in the schema**: `google_post_resource_id` is **never exposed to the frontend** (internal Google resource addressing detail, same precedent as `google_review_resource`). Do not assume the frontend can reference or display it; also `input_hash`/`input_snapshot`/`error_kind` are hidden, same as replies.
+
+**Computing "what the owner is currently drafting"**: unlike replies (which expose a single current-effective `reply_text`), the post response gives you the three-layer stack (`title/body/cta_text` → `edited_*` → `approved_*`) directly — an editor UI should prefill from `edited_*` if non-null, else the original `title/body/cta_text`. There is no single pre-computed "effective" field like `GmbReplyResponse.reply_text`.
+
+---
+
+## 7. Review reply frontend state machine
+
+`workflow_status` on `GmbReplyResponse`, verified against `GmbReplyWorkflowStatus` and `GmbReplyGenerationService`:
+
+```
+GENERATED → EDITED → APPROVED → PUBLISHED
+                ↑         │  ↘ PUBLISH_FAILED
+                │         │  ↘ CONFLICT
+                └─────────┴──── (edit() from any of APPROVED/PUBLISHED/PUBLISH_FAILED/CONFLICT → EDITED)
+```
+
+| State | Meaning | Allowed frontend actions | Disallowed | Endpoint on action | Error if attempted incorrectly | UI recommendation |
+|---|---|---|---|---|---|---|
+| *(no reply yet)* | `GET .../reply` → `status: "none"` | Generate | Edit/Approve/Publish (no draft exists) | `POST .../reply` | `edit`/`approve`/`publish` → `404 NOT_FOUND` ("No reply draft exists for this review") | "Generate AI reply" CTA |
+| `GENERATED` | Fresh AI draft, untouched by the owner | Edit, Approve, Regenerate | Publish | `PUT .../reply`, `POST .../reply/approve` | Publish → `409 CONFLICT` ("This reply must be approved before it can be published") | Show AI draft with Edit/Approve actions |
+| `EDITED` | Owner has changed the text | Edit again, Approve, Regenerate | Publish | same as above | same | Show owner's text; "Approve" enabled |
+| `APPROVED` | Owner froze `approved_text` for publishing | Edit (reverts to `EDITED`), Publish | Regenerate | `POST .../reply/publish` | Regenerate → `409 CONFLICT` ("This reply has already been approved or published. Edit it explicitly before requesting a new AI draft.") | "Publish to Google" CTA; editing available but explicitly reverts approval |
+| `PUBLISHED` | Google confirmed the reply matches `approved_text` exactly | Edit (reverts to `EDITED`) | Publish again is a **no-op success** (idempotent short-circuit, no new Google call), Regenerate blocked | `PUT .../reply` to start a new round | Regenerate → `409` | Show "Published" with `published_at`; Publish button may be safely re-clicked but should be disabled/hidden once state is known |
+| `PUBLISH_FAILED` | A publish attempt definitively failed | Edit, **Retry publish** (safe) | Regenerate | `POST .../reply/publish` retries | Regenerate → `409` | Show `publish_error`; "Retry publish" CTA, always safe |
+| `CONFLICT` | Google already has a **different** reply Sendlo refuses to overwrite | Edit → re-Approve → Publish (the *only* path out) | Publish directly, Regenerate | `PUT .../reply` then `POST .../reply/approve` then `POST .../reply/publish` | Publish while still `CONFLICT` → the service raises the terminal `_mark_conflict` `409` again (never silently overwrites); Regenerate → `409` | **Never auto-retry.** Tell the owner Google already has a reply and they must review/edit before republishing (see §14) |
+
+Backend-verified invariants worth encoding in frontend guards (defense in depth, not a substitute for handling the actual HTTP error):
+- `generate` (non-regenerate) is **idempotent** — calling it when a draft already exists just returns the existing draft, no new attempt, no error.
+- `regenerate` is blocked (`409`) once the draft is `APPROVED`/`PUBLISHED`/`PUBLISH_FAILED`/`CONFLICT` — only `edit()` can move it back to `EDITED` first.
+- A maximum of `GMB_REPLY_AI_MAX_ATTEMPTS_PER_REVIEW` (default 5) generation attempts per review — exceeding it returns `429 RATE_LIMITED` ("You have reached the maximum number of generation attempts for this review"), **distinct from** the per-minute rate limit in §17.
+- `publish` never accepts a request body — it always publishes the exact `approved_text` frozen at approval time.
+
+---
+
+## 8. Local Post frontend state machine
+
+`workflow_status` on `GmbPostResponse`, verified against `GmbPostWorkflowStatus` and `GmbPostPublishingService`:
+
+```
+GENERATED → EDITED → APPROVED → PUBLISHED
+                ↑         │  ↘ PUBLISH_FAILED (retryable via publish)
+                │         │  ↘ PUBLISH_UNKNOWN (NOT retryable via publish — edit() only)
+                └─────────┴──── (edit() from APPROVED/PUBLISHED/PUBLISH_FAILED/PUBLISH_UNKNOWN → EDITED)
+```
+
+| State | Meaning | Allowed actions | Disallowed | Endpoint | Error if wrong | UI recommendation |
+|---|---|---|---|---|---|---|
+| `GENERATED` | Fresh AI draft | Edit, Approve | Publish | `PUT .../posts/{id}`, `POST .../posts/{id}/approve` | Publish → `409` ("This post must be approved before it can be published") | Show draft, Edit/Approve actions |
+| `EDITED` | Owner changed content | Edit again, Approve | Publish | same | same | |
+| `APPROVED` | Owner froze approved content | Edit (reverts to `EDITED`), Publish | — | `POST .../posts/{id}/publish` | — | "Publish" CTA enabled only for `post_type: "UPDATE"` (see §9) |
+| `PUBLISHED` | Google confirmed the post was created matching approved content | Edit (reverts to `EDITED`, **clears** the stored Google resource reference so a future publish creates a brand-new post) | Publish again is an idempotent no-op | `PUT .../posts/{id}` | — | Show "Published"; editing again means "create a new version," not "update the live post" — GMB-6 has no Google-side post editing |
+| `PUBLISH_FAILED` | A publish attempt **definitively** failed (Google explicitly rejected, or content mismatch after a confirmed create) | Edit, **Retry publish** (always safe — a resource id, if any, is reconciled first) | — | `POST .../posts/{id}/publish` | — | Show `publish_error`; "Retry publish" always safe |
+| `PUBLISH_UNKNOWN` | **Ambiguous** create outcome — Google *may* have created the post, Sendlo has no resource id to check | **Edit only** (the sole recovery path) | **Publish is blocked outright — do not offer a "retry" button** | `PUT .../posts/{id}` | Publish → `409` with a distinct message: *"This post's previous publish outcome could not be confirmed and requires manual verification (check Google Business Profile directly) before it can be edited and republished — it cannot be retried automatically."* | **Show a clear warning**: "We couldn't confirm whether this post was created on Google. Check Google Business Profile directly before editing and republishing. Editing creates a new attempt and does not fix or remove any post that may already exist." Never auto-retry, never silently offer "Publish" again. |
+
+**Why `PUBLISH_UNKNOWN` exists and why frontend must respect it**: this is the backend's primary duplicate-prevention invariant. A network failure/timeout/unclassified 5xx/malformed 200 during `create_local_post` means Google's own outcome is genuinely unknown — retrying blindly risks creating a second, duplicate Google post. The backend will not let `POST .../posts/{id}/publish` proceed from this state under any circumstance; **frontend must never implement a client-side workaround** (e.g. calling `edit()` then immediately auto-`approve()`+`publish()` again in a loop) — this is an explicit, accepted risk requiring the owner's informed decision, not something to automate away.
+
+---
+
+## 9. Local Post types
+
+| `post_type` | Generation | Edit | Approval | **Publishing** | Notes |
+|---|---|---|---|---|---|
+| `UPDATE` | ✅ | ✅ | ✅ | ✅ **supported** — maps to Google's `topicType: "STANDARD"` | Only type with a working publish path |
+| `OFFER` | ✅ | ✅ | ✅ | ❌ **unsupported** | `publish()` returns `PUBLISH_FAILED` with error: *"Publishing OFFER posts is not currently supported — Google requires structured offer data this product does not capture"* |
+| `EVENT` | ✅ | ✅ | ✅ | ❌ **unsupported** | Same shape, error mentions *"event scheduling"* |
+
+**Frontend must not show a "Publish" button/enable the publish action for `OFFER`/`EVENT` posts** — even though the backend *does* respond with a controlled `409`/`502`-class error rather than silently succeeding, the correct UX is to never invite the action in the first place. `offer_details`/`event_details` are free-text AI prompt hints only; they are never parsed into Google's structured `LocalPostOffer`/`LocalPostEvent` objects, so there is no near-term backend path that would make this work without a new backend phase.
+
+---
+
+## 10. Structured CTA frontend contract
+
+Two **entirely independent** CTA concepts exist on a Local Post — do not conflate them:
+- **`cta_text`** — free display text (e.g. "Call us today!"). Purely cosmetic string, sent nowhere structured.
+- **`cta_action_type` + `cta_url`** — Google's structured `callToAction` object (`actionType` + optional `url`), owner-input-only, **never derived from `cta_text`, and never inferred by the frontend**. The AI never generates a value for these — there is no generation-stage column to fall back to.
+
+Allowed `cta_action_type` values (exactly six, matching `GmbPostCtaActionType` — the deprecated `GET_OFFER` is deliberately excluded and will `422` if sent):
+```
+BOOK | ORDER | SHOP | LEARN_MORE | SIGN_UP | CALL
+```
+
+**URL rule per type** (`validate_structured_cta`):
+| `cta_action_type` | `cta_url` |
+|---|---|
+| `null` | must also be `null` (a URL with no action type is rejected: `"url_without_action_type"`) |
+| `BOOK` / `ORDER` / `SHOP` / `LEARN_MORE` / `SIGN_UP` | **required**, non-null (`"url_required_for_action_type"` if missing) |
+| `CALL` | **must be absent/`null`** (`"url_must_be_absent_for_call"` if present) — Google uses the location's own phone number instead |
+
+When present, `cta_url` must start with `http://` or `https://`, contain no control characters, and be ≤ 2048 characters — any violation is a `422 VALIDATION_ERROR`.
+
+### Example payloads (`PUT /gmb/posts/{id}` body — only the CTA-relevant fields shown; `body` is still required on every call)
+
+**No CTA:**
+```json
+{ "body": "...", "cta_action_type": null, "cta_url": null }
+```
+
+**BOOK:**
+```json
+{ "body": "...", "cta_action_type": "BOOK", "cta_url": "https://example.com/book" }
+```
+
+**CALL:**
+```json
+{ "body": "...", "cta_action_type": "CALL", "cta_url": null }
+```
+
+Sending `{"body": "...", "cta_action_type": "CALL", "cta_url": "https://example.com"}` is a `422` — CALL must never carry a URL.
+
+---
+
+## 11. Full edit semantics — CRITICAL
+
+**`PUT /gmb/posts/{id}` is a full replacement of every editable field, every time.** There is no partial-PATCH behavior anywhere in the post-editing path (contrast with `PUT /gmb/locations/{id}/context`, which *is* a partial merge — see §5, and do not assume the two PUT endpoints behave the same way).
+
+Concretely, for `GmbPostEditRequest`:
+- `title` — omitted or `null` → saved as `null` (**clears** a previously-edited title).
+- `cta_text` — omitted or `null` → saved as `null` (**clears** it).
+- `cta_action_type` / `cta_url` — omitted or `null` → saved as `null`/`null` (**clears** a previously-set structured CTA entirely).
+- `body` — required on every PUT; there is no way to "leave body unchanged" via this endpoint.
+
+**The frontend is responsible for sending the complete intended editable state on every single PUT call** — an editor component must always populate its outgoing payload from its current full local form state (pre-filled from `edited_*` if present, else the original `title`/`body`/`cta_text`, plus whatever CTA is currently selected in the UI), never a diff/delta of just the fields the user touched in this session. A naive "only send what changed" implementation **will silently wipe out the CTA, title, or CTA text** the moment a user edits just the body text and the frontend omits the other fields from that PUT.
+
+`GmbReplyEditRequest` (`PUT /gmb/reviews/{id}/reply`) has a simpler, single-field shape (`reply_text` only) so this risk doesn't apply there in the same way — but note it still fully replaces `reply_text` (there's only one field to replace).
+
+---
+
+## 12. Approval behavior
+
+- **What approval freezes**: for replies, `approved_text` = the current effective text (`edited_text` if set, else `generated_text`) at the moment of approval. For posts, **the complete content stack** — `approved_title`, `approved_body`, `approved_cta_text`, `approved_cta_action_type`, `approved_cta_url` — all frozen simultaneously, even though only `approved_body` (and, for `UPDATE` posts, the CTA pair) is actually sent to Google today; this future-proofs a later phase that publishes more fields.
+- **Approved fields cannot be changed directly** — there is no endpoint that edits `approved_*` fields in place. The only way to change what will be published is: `edit()` (which reverts `workflow_status` to `EDITED` and clears the previous approval's *effect*, though the old `approved_*` values remain visible on the row as history until the next approval overwrites them) → `approve()` again.
+- **Editing after approval**: calling `PUT .../reply` or `PUT .../posts/{id}` while `workflow_status` is `APPROVED` (or `PUBLISHED`/`PUBLISH_FAILED`/`CONFLICT`/`PUBLISH_UNKNOWN`) **succeeds** and moves `workflow_status` back to `EDITED` — this is the **only** sanctioned way out of those states. It is never an implicit side effect of anything else.
+- **Which endpoint**: `POST /gmb/reviews/{id}/reply/approve` and `POST /gmb/posts/{id}/approve`.
+- **Request body**: **neither approve endpoint takes a body.** Approval always operates on whatever is already the current draft server-side — there is nothing for the frontend to send.
+- **Approval never calls Google** — it is a pure local-state transition, safe to call as often as needed, no rate-limit-sensitive external dependency (though it is still rate-limited at 30/60s per the table in §4/§17, same as edit).
+
+---
+
+## 13. Publishing behavior
+
+```
+APPROVED (or PUBLISH_FAILED) → POST .../publish → PUBLISHED | PUBLISH_FAILED | PUBLISH_UNKNOWN (posts only) | CONFLICT (replies only)
+```
+
+- **Publish endpoints take no request body at all** — `POST /gmb/reviews/{id}/reply/publish` and `POST /gmb/posts/{id}/publish` are both bare `POST`s with an empty body. This is a deliberate, structural anti-bypass property: publishing can **never** consume text supplied outside the approve step. **Never send a JSON body to either publish endpoint** — there is nothing for it to do with one, and doing so provides no way to override the approved snapshot.
+- **Frontend must never send new content during publish** — if the user wants to change what gets published, they must `edit()` then `approve()` again first.
+- **Publish button state**: disable the Publish button whenever `workflow_status` is not in the publishable set for that resource type (replies: `APPROVED`/`PUBLISH_FAILED`/`PUBLISHED`; posts: `APPROVED`/`PUBLISH_FAILED`/`PUBLISHED` — **never** `PUBLISH_UNKNOWN`/`CONFLICT`/`GENERATED`/`EDITED`).
+- **Duplicate-click handling**: both services hold a per-resource Redis lock for the whole publish critical section (`gmb-reply-gen:{review_id}` / `gmb-post-publish:{post_id}`) — a second concurrent publish call while one is in flight gets `409 CONFLICT` ("A reply/post operation is already in progress for this ..."). **Still disable the button client-side on click** — the lock is a safety net, not a substitute for not spamming the button; it also protects edit/approve on the same resource, since they share the same lock key.
+- **Loading state**: publishing performs a real synchronous Google API call server-side (with internal retry-on-401), so it can take longer than a typical CRUD call — show a loading/spinner state and keep the button disabled until the response returns.
+- **Idempotent success**: calling publish again on an already-`PUBLISHED` resource is a safe no-op (returns the current state immediately, no new Google call) — safe to allow, though the UI should normally already have hidden/disabled the button by then.
+- **Conflict handling (replies only)**: see §14 — never silently retry.
+- **Retry behavior**:
+  - **`PUBLISH_FAILED`** (both resource types): **always safe to retry** via the same publish endpoint — this is a *definitive* failure (Google explicitly rejected, or a confirmed-created-but-mismatched result with a resource id to reconcile against). Show a "Retry" CTA.
+  - **`PUBLISH_UNKNOWN`** (posts only): **retry is blocked by the backend itself** (`409`) — do not offer a retry button; see §8.
+
+---
+
+## 14. Review reply publishing UI contract
+
+| State (after a publish attempt) | Display | Retry? |
+|---|---|---|
+| `APPROVED` (pre-publish) | "Ready to publish" | N/A — first attempt |
+| `PUBLISHED` | "Published to Google" + `published_at` | No action needed; button disabled/hidden |
+| `PUBLISH_FAILED` | Show `publish_error` (sanitized message, safe to display verbatim) + "Retry" | Yes, always safe |
+| `CONFLICT` | **"Google already has a different reply for this review."** Explain that Sendlo will not overwrite it. Prompt the owner to review Google's existing reply (visible via `GmbReviewResponse.google_reply_comment`/`google_reply_state` on `GET /gmb/reviews/{id}`) and, if they still want to publish Sendlo's draft, **explicitly edit the text first** (even a no-op edit — re-saving the same text — is enough to satisfy the state machine) and re-approve before publishing again. | **No** — never auto-retry; there is no "force overwrite" option anywhere in this API by design |
+
+**Do not build a "force publish" affordance for `CONFLICT` under any circumstance** — the backend has no endpoint that would accept it, and Google's reply-update semantics (a blind overwrite with no server-side conflict detection of its own) are exactly why Sendlo added this client-side conflict check in the first place.
+
+---
+
+## 15. Retention behavior
+
+Google Business Profile API policy caps how long Google-sourced ("Content") data may be stored (30 days, backend-enforced via `*_content_retention_days` settings, all capped at 30). Frontend implications:
+
+- **Reviews**: an expired review's **entire row is hard-deleted**, not partially nulled. `GET /gmb/reviews/{id}` for an expired review returns a plain **`404`**, indistinguishable from a review that never existed. A location that goes unsynced past its retention window loses its local review history entirely; the next successful sync re-discovers every review Google still returns as if brand-new (a fresh row, new id). **Never cache/persist a `review_id` client-side across long idle periods and expect it to remain resolvable** — always re-fetch the list rather than deep-linking to a stale id after an extended gap.
+- **Locations (profile content)**: `google_location_resource`, `google_account_resource`, and every Google-profile display field (`display_name`, `address`, `phone_number`, `website_uri`, `primary_category_name`, `regular_hours`, `business_status`, `place_id`, `is_verified`) are cleared to `null` **together** once `google_content_expires_at` passes — `GmbLocationResponse` rows are never deleted, just emptied of Google-derived fields, with `profile_sync_status` flipped to `"EXPIRED"`. **A location can legitimately show `enabled: true` with every profile field `null`** — the frontend must render this gracefully (e.g. "Profile data needs refreshing" rather than a broken/blank card) rather than assuming a `null` `display_name` means a data-loading bug.
+  - **Recovery**: the location row itself is never deleted and its `id`/`enabled`/business-context/automation-settings survive — but once `google_location_resource` is `null`, no further review sync or profile refresh can run against it automatically. The owner must **re-run discovery** (`GET /gmb/accounts/{account_id}/locations`) to get current data; because the identifiers themselves are cleared, this is *not* guaranteed to reconcile back onto the exact same row — treat it as "the owner may need to re-select/re-enable the location" rather than assuming a silent, automatic recovery.
+- **Local Posts**: `google_post_resource_id` is never exposed to the frontend anyway (§6), but be aware it too expires server-side and is cleared to `null` internally — this has no direct frontend-visible effect beyond: a `PUBLISHED` post whose Google reference has expired can no longer be safely reconciled by a retry, so if the owner `edit()`s a very old published post, publishing again will always create a **fresh** Google post (GMB-6 has no Google-side post editing in any case — see §8).
+- **General rule**: **never assume any Google-derived identifier or content field is permanent.** Always re-fetch (`GET`) before showing a "publish"/"sync" affordance if the cached client-side data could plausibly be more than a few weeks old (e.g. a user returning after a long absence, or a background tab reactivated after days).
+
+---
+
+## 16. Loading / empty / error UX contract
+
+| Scenario | HTTP status | Backend condition | Recommended UI state | Retry/action |
+|---|---|---|---|---|
+| In-flight request | — | — | Spinner/skeleton, disable the triggering control | — |
+| Empty locations list | 200 | `data: []` after `GET /gmb/accounts/{id}/locations` finds nothing (still calls Google live) | "No locations found for this Google account" empty state | Allow re-trigger (subject to 10/60s discover limit) |
+| Empty reviews list | 200 | `data: [], metadata.total: 0` | "No reviews yet" empty state | Offer manual sync trigger |
+| Empty posts list | 200 | `data: [], metadata.total: 0` | "No posts yet" empty state | Offer "Generate a post" CTA |
+| No business context saved | 200 | `data: null` from `GET .../context` | Render an empty context form, not an error | — |
+| `401` | 401 | Missing/expired/invalid JWT | Redirect to login / trigger app-wide token refresh | Refresh once, then force re-login on repeat |
+| `403` | 403 | `USAGE_LIMIT_EXCEEDED` only (not currently reachable from any GMB route; not used for ownership) | Plan-upgrade prompt | — |
+| `404` | 404 | Resource doesn't exist **or belongs to another user** (indistinguishable — see §3) | "Not found" — do not imply a permissions issue | Navigate back / refresh list |
+| `409` | 409 | State-machine violation (publish before approve, regenerate after approve, concurrent operation in flight, reply CONFLICT, post PUBLISH_UNKNOWN) | Contextual message per §7/§8/§14 — **never** a generic "try again" toast for `CONFLICT`/`PUBLISH_UNKNOWN` | Depends on specific case — see state-machine tables |
+| `422` | 422 | Request-shape or business-rule validation failure (see §6 for the two `errors[]` shapes) | Inline field-level error where mappable, else show `message` | Let the user correct input and resubmit |
+| `429` | 429 | Per-minute rate limit (§17) OR reply-generation attempt cap exceeded | "Too many requests — please wait a moment" / for the attempt cap, a distinct "You've reached the maximum number of AI attempts for this review" message | Backoff; do not auto-retry immediately |
+| `5xx` / network failure | 500/502 | Unhandled exception (500) or `ExternalServiceException` from a failed Google/AI call (502) | Generic error toast + manual retry affordance | User-initiated retry only, never automatic tight-loop retry |
+| `PUBLISH_FAILED` | 502 (raised as `ExternalServiceException` from the publish call itself) | Definitive publish failure | Show `publish_error`, offer Retry | Safe to retry |
+| `PUBLISH_UNKNOWN` | 502 (raised from the publish call) | Ambiguous create outcome | Show warning per §8, **no retry button** | Edit only |
+| `CONFLICT` (reply) | 409 (raised from the publish call) | Google already has a different reply | Show conflict message per §14 | Edit + re-approve only |
+
+Note: `PUBLISH_FAILED`/`PUBLISH_UNKNOWN`/reply-`CONFLICT` are all reached via the **publish endpoint's HTTP error response** (the service raises after persisting the new state) — the frontend should re-`GET` the resource (or read the error body, which reflects the same terminal state) after a failed publish call to pick up the new `workflow_status`/`publish_error`, rather than assuming the pre-publish state is still current.
+
+---
+
+## 17. Rate limiting
+
+Every limit below is **per client IP**, sliding-window, Redis-backed (`build_rate_limit_dependency`) — not per-user, per-resource, or per-account. A `429` includes `message: "Too many requests. Limit is <N> per <window>s."` and `errors: [{ "code": "RATE_LIMITED", "message": "..." }]`; **no `Retry-After` header or field is sent** — do not build logic that reads one.
+
+| Endpoint | Limit | Window | Scope key | Why |
+|---|---|---|---|---|
+| `POST /gmb/oauth/connect` | 10 | 60s | `gmb-oauth-connect` | |
+| `GET /gmb/oauth/callback` | 20 | 60s | `gmb-oauth-callback` | |
+| `GET /gmb/accounts/{id}/locations` | 10 | 60s | `gmb-locations-discover` | Live Google call chain (accounts.list + locations.list per account) |
+| `POST /gmb/locations/{id}/enable` | 30 | 60s | `gmb-locations-enable` | DB-only write, generous |
+| `POST /gmb/locations/{id}/disable` | 30 | 60s | `gmb-locations-disable` | " |
+| `POST /gmb/locations/{id}/sync` | 30 | 60s | `gmb-reviews-sync` | DB-only (queues, doesn't call Google inline) |
+| `POST /gmb/reviews/{id}/reply` | 20 | 60s | `gmb-reply-generate` | Real AI provider call |
+| `POST /gmb/reviews/{id}/reply/regenerate` | 20 | 60s | `gmb-reply-generate` (**shared with generate**) | " |
+| `PUT /gmb/reviews/{id}/reply` | 30 | 60s | `gmb-reply-edit` | DB-only |
+| `POST /gmb/reviews/{id}/reply/approve` | 30 | 60s | `gmb-reply-approve` | DB-only |
+| `POST /gmb/reviews/{id}/reply/publish` | **10** | 60s | `gmb-reply-publish` | Real Google **write** — most conservative limit of any reply action |
+| `POST /gmb/locations/{id}/posts/generate` | 20 | 60s | `gmb-post-generate` | Real AI provider call |
+| `PUT /gmb/posts/{id}` | 30 | 60s | `gmb-post-edit` | DB-only |
+| `POST /gmb/posts/{id}/approve` | 30 | 60s | `gmb-post-approve` | DB-only |
+| `POST /gmb/posts/{id}/publish` | **10** | 60s | `gmb-post-publish` | Real Google **write** |
+
+Endpoints **not** listed above (`GET /gmb/accounts`, `POST /gmb/accounts/{id}/disconnect`, context/automation GET+PUT, `GET /gmb/locations/{id}/reviews`, `GET /gmb/reviews/{id}`, `GET /gmb/locations/{id}/posts`, `GET /gmb/posts/{id}`) have **no GMB-specific rate limit** in the current code.
+
+Frontend implications:
+- **Disable buttons for the duration of an in-flight mutating request** — this is the primary defense; the server-side limit is a backstop, not something to rely on for UX.
+- **Never build automatic retry loops** against any of these endpoints, especially the two publish endpoints (limit 10/60s — a naive "retry every 2 seconds" loop exhausts the budget in one attempt-cluster and starts returning `429` instead of the real underlying error).
+- **`edit`/`approve` share the generation scope's generosity (30/60s) but are separate scopes from `generate`** — a burst of edits cannot exhaust the generate or approve budget and vice versa; no special frontend handling needed beyond standard debounce on rapid-fire edits (e.g. an autosave-on-blur editor).
+
+---
+
+## 18. Frontend data model recommendation
+
+TypeScript interfaces derived directly from the Pydantic schemas audited in §5/§6. `?:` = optional/omittable on write; `| null` = nullable value the API can return.
+
+```typescript
+// ---- Envelope ----
+interface ApiResponse<T> {
+  success: boolean;
+  message: string;
+  data: T | null;
+  errors: Array<{ code?: string; field?: string; message: string; type?: string }>;
+  metadata: { request_id?: string; page?: number; page_size?: number; total?: number } | null;
+}
+
+// ---- Accounts ----
+interface GmbAccount {
+  id: string;              // UUID
+  google_user_id: string;
+  email: string | null;
+  connected: boolean;
+  token_expires_at: string | null; // ISO datetime — informational only
+  created_at: string;
+}
+
+// ---- Locations ----
+type ProfileSyncStatus = "PENDING" | "OK" | "FAILED" | "EXPIRED";
+type ReviewSyncStatus = "PENDING" | "OK" | "PARTIAL" | "FAILED";
+
+interface GmbLocation {
+  id: string;
+  gmb_account_id: string;
+  google_location_resource: string | null;  // null once Content expires
+  display_name: string | null;
+  address: string | null;
+  is_verified: boolean | null;   // tri-state; treat null as unverified
+  enabled: boolean;
+  last_synced_at: string | null;
+  created_at: string;
+  phone_number: string | null;
+  website_uri: string | null;
+  primary_category_name: string | null;
+  regular_hours: Record<string, unknown> | null; // Google's raw structure
+  business_status: string | null;   // Google's own open enum — do not switch exhaustively
+  place_id: string | null;
+  last_profile_synced_at: string | null;
+  profile_sync_status: ProfileSyncStatus;
+  profile_sync_error: string | null;
+  review_sync_status: ReviewSyncStatus;
+  last_review_sync_at: string | null;
+  next_review_sync_at: string | null;
+  last_review_sync_error: string | null;
+}
+
+// ---- Business context ----
+interface GmbBusinessContext {
+  gmb_location_id: string;
+  business_name: string | null;
+  category: string | null;
+  description: string | null;
+  brand_tone: string | null;
+  language: string;          // never null in the response (defaults "en")
+  brand_instructions: string | null;
+  forbidden_topics: string[] | null;
+  preferred_phrases: string[] | null;
+  sign_off: string | null;
+  escalation_contact: string | null;
+  created_by_admin_id: string | null;  // always null in this phase
+  updated_at: string;
+}
+
+// Partial-merge write — every field optional, omitted = "leave unchanged"
+interface GmbBusinessContextUpsertRequest {
+  business_name?: string | null;
+  category?: string | null;
+  description?: string | null;
+  brand_tone?: string | null;
+  language?: string | null;
+  brand_instructions?: string | null;
+  forbidden_topics?: string[] | null;
+  preferred_phrases?: string[] | null;
+  sign_off?: string | null;
+  escalation_contact?: string | null;
+}
+
+// ---- Automation settings ----
+type AutomationStatus = "AUTOMATION_ENABLED" | "AUTOMATION_DISABLED";
+
+interface GmbAutomationSettings {
+  gmb_location_id: string;
+  status: AutomationStatus;
+  auto_reply_min_rating: number;
+  auto_reply_max_rating: number;
+}
+
+// Full-replace write — every field has a server default
+interface GmbAutomationSettingsUpdateRequest {
+  status?: AutomationStatus;             // default AUTOMATION_ENABLED
+  auto_reply_min_rating?: number;        // default 3
+  auto_reply_max_rating?: number;        // default 5
+}
+
+// ---- Reviews ----
+interface GmbReview {
+  id: string;
+  gmb_location_id: string;
+  google_review_id: string;
+  reviewer_display_name: string | null;
+  reviewer_anonymous: boolean | null;
+  star_rating: number | null;
+  comment: string | null;
+  google_create_time: string;
+  google_update_time: string;
+  google_reply_comment: string | null;
+  google_reply_state: string | null;   // Google's own open enum
+  google_review_reply_url: string | null;
+  reply_state: string;                  // Sendlo lifecycle marker; currently always "DISCOVERED"
+  last_synced_at: string;
+}
+
+// ---- Review reply workflow ----
+type ReplyWorkflowStatus =
+  | "GENERATED" | "EDITED" | "APPROVED" | "PUBLISHED" | "PUBLISH_FAILED" | "CONFLICT";
+
+interface GmbReply {
+  attempt: number;
+  reply_text: string | null;      // current effective draft
+  char_count: number | null;
+  provider: string | null;
+  model: string | null;
+  created_at: string;
+  workflow_status: ReplyWorkflowStatus | null;
+  edited_at: string | null;
+  approved_text: string | null;   // frozen at last approval
+  approved_at: string | null;
+  published_at: string | null;
+  publish_error: string | null;
+}
+
+interface GmbReplyStatus {
+  status: "ready" | "none" | "failed";
+  reply: GmbReply | null;
+}
+
+interface GmbReplyEditRequest {
+  reply_text: string; // required, min 1 char
+}
+
+// ---- Local Posts ----
+type GmbPostType = "UPDATE" | "OFFER" | "EVENT";
+type PostWorkflowStatus =
+  | "GENERATED" | "EDITED" | "APPROVED" | "PUBLISHED" | "PUBLISH_FAILED" | "PUBLISH_UNKNOWN";
+type GmbPostCtaActionType = "BOOK" | "ORDER" | "SHOP" | "LEARN_MORE" | "SIGN_UP" | "CALL";
+
+interface GmbPost {
+  id: string;
+  gmb_location_id: string;
+  post_type: GmbPostType;
+  title: string | null;      // original AI output, never mutated
+  body: string | null;
+  cta_text: string | null;
+  provider: string | null;
+  model: string | null;
+  created_at: string;
+  workflow_status: PostWorkflowStatus | null;
+  edited_title: string | null;
+  edited_body: string | null;
+  edited_cta_text: string | null;
+  edited_at: string | null;
+  approved_title: string | null;
+  approved_body: string | null;   // the only field actually sent to Google
+  approved_cta_text: string | null;
+  approved_at: string | null;
+  published_at: string | null;
+  publish_error: string | null;
+  edited_cta_action_type: GmbPostCtaActionType | null;
+  edited_cta_url: string | null;
+  approved_cta_action_type: GmbPostCtaActionType | null;
+  approved_cta_url: string | null;
+  // google_post_resource_id is deliberately NOT part of the API response
+}
+
+interface GmbPostGenerateRequest {
+  post_type: GmbPostType;
+  topic?: string | null;
+  details?: string | null;
+  cta_text?: string | null;
+  offer_details?: string | null;   // required (non-empty) if post_type === "OFFER"
+  event_details?: string | null;   // required (non-empty) if post_type === "EVENT"
+}
+
+// FULL REPLACEMENT on every call — see §11
+interface GmbPostEditRequest {
+  title?: string | null;
+  body: string;                          // required, min 10 chars
+  cta_text?: string | null;
+  cta_action_type?: GmbPostCtaActionType | null;
+  cta_url?: string | null;               // required iff cta_action_type set and not CALL
+}
+```
+
+---
+
+## 19. Frontend state-management guidance
+
+This repository has no existing frontend code (see §23) — the following is implementation-agnostic guidance, not a mandate for a specific library.
+
+Logical client state a GMB module needs to track:
+- **Selected Google account** (`GmbAccount.id`) — drives which locations are discoverable.
+- **Selected location** (`GmbLocation.id`) — drives every downstream reviews/posts/context/automation call; re-fetch this record after enable/disable/discovery so `profile_sync_status`/`review_sync_status` stay current.
+- **Reviews collection** — paginated list + a per-review "current reply" sub-state (`GmbReplyStatus`), since reply workflow is per-review, not embedded in the review list response itself (`GET .../reviews` does **not** include reply workflow data — fetch `GET /gmb/reviews/{id}/reply` separately per review, ideally lazily on expand rather than N+1 on list load).
+- **Posts collection** — paginated list of `GmbPost`, each already carrying its own full workflow state inline (no separate fetch needed, unlike reviews/replies).
+- **Current reply-in-progress / post-in-progress editor state** — local form state seeded from the server response's `edited_*` (or original) fields; see §11 for why this must always represent the *complete* editable state, not a diff.
+- **Loading states** — separate flags per mutating action (generate/edit/approve/publish) so, e.g., a slow AI generation call doesn't disable the unrelated "edit" button for a *different* review already on screen.
+- **Mutation states / optimistic UI**: given the strict state-machine and rate limits, prefer **pessimistic** updates (wait for the server response, then update local state from it) over optimistic UI for every workflow transition — especially publish, where the server is the sole source of truth for whether the operation actually reached Google.
+- **Errors**: keep the last error per-resource-per-action (not a single global error banner) so a failed publish on post A doesn't obscure an unrelated successful edit on post B.
+
+---
+
+## 20. Integration examples
+
+All examples omit the `/api/v1` prefix per §2's convention; add it for the real request. All success examples show `200` with the envelope's `data` field only (omitting the constant `success`/`errors`/`metadata` wrapper for brevity except where `metadata` matters).
+
+**1. Connect Google**
+```
+POST /gmb/oauth/connect
+Authorization: Bearer <token>
+{ "platform": "web" }
+
+→ 200 { "authorization_url": "https://accounts.google.com/o/oauth2/v2/auth?..." }
+```
+
+**2. List accounts**
+```
+GET /gmb/accounts
+Authorization: Bearer <token>
+
+→ 200 [ { "id": "...", "google_user_id": "...", "email": "owner@business.com",
+          "connected": true, "token_expires_at": "2026-09-20T15:00:00+00:00",
+          "created_at": "2026-09-01T10:00:00+00:00" } ]
+```
+
+**3. Discover locations**
+```
+GET /gmb/accounts/{account_id}/locations
+Authorization: Bearer <token>
+
+→ 200 [ { "id": "...", "gmb_account_id": "...", "google_location_resource": "accounts/123/locations/456",
+          "display_name": "Acme Coffee", "address": "1 Main St, Springfield",
+          "is_verified": true, "enabled": false, "last_synced_at": "...", "created_at": "...",
+          "phone_number": null, "website_uri": null, "primary_category_name": null,
+          "regular_hours": null, "business_status": null, "place_id": null,
+          "last_profile_synced_at": null, "profile_sync_status": "PENDING", "profile_sync_error": null,
+          "review_sync_status": "PENDING", "last_review_sync_at": null,
+          "next_review_sync_at": null, "last_review_sync_error": null } ]
+```
+
+**4. Enable location**
+```
+POST /gmb/locations/{location_id}/enable
+Authorization: Bearer <token>
+
+→ 200 { "id": "...", ..., "enabled": true, "profile_sync_status": "OK",
+        "phone_number": "+1-555-0100", "business_status": "OPEN", ... }
+```
+
+**5. List reviews**
+```
+GET /gmb/locations/{location_id}/reviews?page=1&page_size=20
+Authorization: Bearer <token>
+
+→ 200 data: [ { "id": "...", "google_review_id": "...", "star_rating": 5,
+                "comment": "Great service!", "reviewer_display_name": "Jane D.",
+                "google_reply_comment": null, "reply_state": "DISCOVERED", ... } ]
+      metadata: { "page": 1, "page_size": 20, "total": 3 }
+```
+
+**6. Generate reply**
+```
+POST /gmb/reviews/{review_id}/reply
+Authorization: Bearer <token>
+
+→ 200 { "status": "ready",
+        "reply": { "attempt": 1, "reply_text": "Thank you so much, Jane! ...",
+                   "char_count": 87, "provider": "template", "model": null,
+                   "created_at": "...", "workflow_status": "GENERATED",
+                   "edited_at": null, "approved_text": null, "approved_at": null,
+                   "published_at": null, "publish_error": null } }
+```
+
+**7. Edit reply**
+```
+PUT /gmb/reviews/{review_id}/reply
+Authorization: Bearer <token>
+{ "reply_text": "Thanks so much, Jane! We loved having you." }
+
+→ 200 { "status": "ready", "reply": { ..., "workflow_status": "EDITED", "edited_at": "..." } }
+```
+
+**8. Approve reply**
+```
+POST /gmb/reviews/{review_id}/reply/approve
+Authorization: Bearer <token>
+(no body)
+
+→ 200 { "status": "ready", "reply": { ..., "workflow_status": "APPROVED",
+        "approved_text": "Thanks so much, Jane! We loved having you.", "approved_at": "..." } }
+```
+
+**9. Publish reply**
+```
+POST /gmb/reviews/{review_id}/reply/publish
+Authorization: Bearer <token>
+(no body)
+
+→ 200 { "status": "ready", "reply": { ..., "workflow_status": "PUBLISHED",
+        "published_at": "...", "publish_error": null } }
+```
+
+**10. Generate UPDATE post**
+```
+POST /gmb/locations/{location_id}/posts/generate
+Authorization: Bearer <token>
+{ "post_type": "UPDATE", "topic": "New autumn menu", "cta_text": "Try it today" }
+
+→ 200 { "id": "...", "post_type": "UPDATE", "title": null,
+        "body": "Our new autumn menu just dropped! ...", "cta_text": "Try it today",
+        "workflow_status": "GENERATED", "edited_title": null, "edited_body": null,
+        "edited_cta_action_type": null, "edited_cta_url": null,
+        "approved_cta_action_type": null, "approved_cta_url": null, ... }
+```
+
+**11. Edit UPDATE post (no CTA)**
+```
+PUT /gmb/posts/{post_id}
+Authorization: Bearer <token>
+{ "title": null, "body": "Our new autumn menu is here — pumpkin spice everything!",
+  "cta_text": "Try it today", "cta_action_type": null, "cta_url": null }
+
+→ 200 { ..., "workflow_status": "EDITED", "edited_body": "Our new autumn menu is here...",
+        "edited_cta_action_type": null, "edited_cta_url": null }
+```
+
+**12. Edit UPDATE post with structured CTA**
+```
+PUT /gmb/posts/{post_id}
+Authorization: Bearer <token>
+{ "title": null, "body": "Our new autumn menu is here!",
+  "cta_text": "Order now", "cta_action_type": "ORDER", "cta_url": "https://acme.example/order" }
+
+→ 200 { ..., "edited_cta_action_type": "ORDER", "edited_cta_url": "https://acme.example/order" }
+```
+
+**13. Approve post**
+```
+POST /gmb/posts/{post_id}/approve
+Authorization: Bearer <token>
+(no body)
+
+→ 200 { ..., "workflow_status": "APPROVED",
+        "approved_body": "Our new autumn menu is here!",
+        "approved_cta_action_type": "ORDER", "approved_cta_url": "https://acme.example/order",
+        "approved_at": "..." }
+```
+
+**14. Publish post**
+```
+POST /gmb/posts/{post_id}/publish
+Authorization: Bearer <token>
+(no body)
+
+→ 200 { ..., "workflow_status": "PUBLISHED", "published_at": "...", "publish_error": null }
+```
+
+**15. PUBLISH_FAILED example**
+```
+POST /gmb/posts/{post_id}/publish   (Google rejected the request, e.g. policy violation)
+
+→ 502 {
+  "success": false,
+  "message": "Publishing the post failed: Google did not confirm the post as submitted (state='REJECTED')",
+  "data": null,
+  "errors": [{ "code": "EXTERNAL_SERVICE_ERROR", "message": "Publishing the post failed: ..." }]
+}
+// A subsequent GET /gmb/posts/{post_id} shows workflow_status: "PUBLISH_FAILED", publish_error set.
+// Retry via POST .../publish again is safe.
+```
+
+**16. PUBLISH_UNKNOWN example**
+```
+POST /gmb/posts/{post_id}/publish   (network failure mid-create, no resource id obtained)
+
+→ 502 {
+  "success": false,
+  "message": "Publishing the post failed: Publish outcome could not be confirmed after a network failure; a post may have been created — verify directly on Google Business Profile before editing and republishing",
+  "errors": [{ "code": "EXTERNAL_SERVICE_ERROR", "message": "..." }]
+}
+// GET /gmb/posts/{post_id} → workflow_status: "PUBLISH_UNKNOWN".
+// A subsequent POST .../publish → 409 CONFLICT, blocked. Only PUT .../posts/{id} (edit) can proceed.
+```
+
+**17. Clear a previously-set CTA**
+```
+PUT /gmb/posts/{post_id}
+Authorization: Bearer <token>
+{ "title": "...", "body": "...", "cta_text": "...", "cta_action_type": null, "cta_url": null }
+
+→ 200 { ..., "edited_cta_action_type": null, "edited_cta_url": null }
+// The previously-set structured CTA is gone — this is the correct, intended way to clear it,
+// and is also what happens ACCIDENTALLY if a client omits these fields from any PUT (see §11).
+```
+
+---
+
+## 21. Frontend page / component mapping
+
+Integration map only — not a UI design spec.
+
+| Backend capability | Likely frontend area |
+|---|---|
+| §3 OAuth connect/callback | GMB connection/onboarding flow (entry point before any location exists) |
+| `GET /gmb/accounts`, disconnect | Account management (settings) |
+| `GET .../locations`, enable/disable | Account/location picker (post-connect step) |
+| `GmbLocationResponse` fields | Location dashboard (profile summary, sync status indicators) |
+| Business context GET/PUT | Business context admin form |
+| Automation settings GET/PUT | Automation settings panel (per-location) |
+| Reviews list/detail | Reviews inbox |
+| Reply generate/edit/approve | Reply editor (per-review, likely inline/expand-in-list) |
+| Reply publish + state display | Reply approval/publishing action bar + status badge |
+| Posts generate | Local Posts creation flow |
+| Posts list/detail | Local Posts list/detail view |
+| Post edit + CTA fields | Post editor with a dedicated CTA sub-editor (action type selector + conditional URL field, per §10) |
+| Post approve | Approval state / confirmation step |
+| Post publish + state display | Publish result / status badge (with the `PUBLISH_UNKNOWN` warning treatment from §8) |
+
+---
+
+## 22. Testing contract for frontend
+
+Minimum test coverage per critical state, with a suggested MSW-mock vs. real-backend split:
+
+| Case | MSW (mocked) | Integration (real backend) |
+|---|---|---|
+| OAuth success/failure redirect handling | ✅ (mock the `?gmb=&reason=` landing states) | Optional smoke test only (real Google consent can't be automated easily) |
+| Location enable/disable | ✅ | ✅ |
+| Review list load + pagination | ✅ | ✅ |
+| Reply generation (idempotent re-call) | ✅ | ✅ |
+| Reply edit | ✅ | ✅ |
+| Reply approval | ✅ | ✅ |
+| Reply publish success | ✅ | ✅ (against a template/stub AI + fake Google client environment, never live Google) |
+| Reply publish → CONFLICT | ✅ | ✅ |
+| Post generation (all 3 types) | ✅ | ✅ |
+| Post edit (full-replace, including the CTA-clearing footgun from §11) | ✅ — this is the highest-value test to write, since it's the easiest correctness bug to introduce | ✅ |
+| CTA validation (all 6 action types + the CALL-no-url rule + missing-URL rejection) | ✅ | Optional — validation is deterministic and doesn't need a live backend |
+| Post approval | ✅ | ✅ |
+| Post publish success (UPDATE only) | ✅ | ✅ |
+| Post publish failure (OFFER/EVENT rejection, and a definitive Google rejection) | ✅ | ✅ |
+| `PUBLISH_UNKNOWN` lockout (publish blocked, only edit allowed) | ✅ | ✅ — this is a correctness-critical invariant, worth a real-backend regression test |
+| Legacy post with no structured CTA (both `edited_cta_*`/`approved_cta_*` null) | ✅ | — |
+| Expired Google content (location with nulled profile fields, deleted review → 404) | ✅ | Harder to set up against a real backend (requires waiting out or manipulating retention) — prefer MSW |
+| `401` | ✅ | ✅ (token-expiry smoke test) |
+| `403` (`USAGE_LIMIT_EXCEEDED`, platform-wide) | ✅ | — (no current GMB route triggers it) |
+| `404` (including the "belongs to another user" case) | ✅ | ✅ |
+| `409` (all four sources: concurrent-op lock, wrong-state action, reply CONFLICT, PUBLISH_UNKNOWN block) | ✅ | ✅ |
+| `422` (both error shapes from §6) | ✅ | ✅ |
+| `429` (per-minute limit AND the separate reply-attempt cap) | ✅ | Optional — real rate-limit testing is flaky in CI |
+| Network failure / `5xx` | ✅ | — |
+
+---
+
+## 23. Backend gaps relevant to frontend
+
+Verified against the actual repository, not the original plan:
+
+- **No frontend code exists in this repository** — this document is the starting point, not a description of an existing implementation.
+- **No `PATCH` or `DELETE` verb anywhere in this API.** Every mutation is `PUT` (full-replace, except business context) or `POST` (an action, or full-replace-by-convention for automation settings).
+- **`OFFER`/`EVENT` Local Post publishing is unsupported** — generation/edit/approval work for all three types, but only `UPDATE` can actually publish (§9).
+- **No Google-side Local Post editing** — GMB-6 never calls a Google "update post" API; every "edit after publish" produces a brand-new Google post on the next publish, never an in-place update of the live one.
+- **`PUBLISH_UNKNOWN` requires manual recovery** — there is no automated reconciliation path; the owner must check Google Business Profile directly and then explicitly edit (§8). This is a locked, accepted product risk (a possible orphaned Google post), not a bug to work around client-side.
+- **No admin analytics endpoints** exist in gmb-service itself.
+- **`created_by_admin_id` on business context is always `null`** in the current phase — admin-service integration for this specific field does not exist yet (the route hardcodes `admin_id=None`); do not build UI that expects this to ever be populated until a backend phase adds it.
+- **No `Retry-After` header/field on `429` responses** — frontend cannot algorithmically determine a safe retry delay from the response; use a fixed client-side backoff instead.
+- **`GET /gmb/locations/{id}/reviews` does not embed reply-workflow data** — reply state is a separate resource fetched per-review via `GET /gmb/reviews/{id}/reply`; there is no bulk/batch endpoint to fetch many reviews' reply states in one call.
+- **No webhook/real-time push for review sync completion, reply publish completion, or post publish completion** — `POST /gmb/locations/{id}/sync` only *queues* a sync (§4); the frontend must poll (re-`GET`) to observe results, there is no push notification for any of these async-adjacent operations within gmb-service itself.
+- **CORS origins are environment-configured, not visible in this audit** — confirm `CORS_ORIGINS` is set correctly in each deployed environment before assuming direct browser calls will succeed (§2).
+- **No conflict between this document and current code was found during this audit** — all discrepancies noted above are gaps/limitations, not documentation-vs-code contradictions; the task brief's own "known endpoint surface" list was the only pre-existing document checked against code, and it undercounted by exactly one endpoint (`POST /gmb/reviews/{review_id}/reply/regenerate`, corrected in §4).
+
+**Frontend must never compensate for any of the above with unsafe client-side behavior** — in particular, never simulate `PATCH` semantics by fetching-then-re-PUTting a merged object behind the scenes without the user's current full intended state (§11), and never build an automated recovery/retry path for `PUBLISH_UNKNOWN`.
+
+---
+
+## 24. Frontend Integration Freeze
+
+**GMB backend is frozen at commit `7b811c82955c87448f99c353b9f9b37fc78fee65`.**
+
+Frontend development may proceed against this contract as written. Any change to GMB backend behavior — a new endpoint, a changed field, a changed status code, a changed state-machine transition — must be treated as a new, explicitly approved backend phase (e.g. "GMB-9"), and this document must be updated as part of that phase before frontend code is expected to adapt to it. The backend must never change API behavior silently while frontend development is in progress against this contract.
+
+---
+
+## 25. Frontend implementation sequence
+
+Based only on current backend readiness (§4–§17) — no phase below requires backend work.
+
+**Phase 1 — Foundation**
+- Shared API client (base URL, `Authorization` header injection, envelope unwrapping, typed error handling per §6/§16)
+- Auth integration (reuse existing Sendlo JWT/refresh flow — no GMB-specific auth work)
+- OAuth connect/callback landing page (§3)
+- Account list + disconnect
+- Location discovery + enable/disable + location dashboard shell
+
+**Phase 2 — Reviews & reply workflow**
+- Reviews list (paginated) + detail
+- Reply generation, edit, approve UI (state machine per §7)
+- Reply publish + `CONFLICT` handling (§14) — build the conflict UX deliberately, don't defer it
+- Manual sync trigger + `review_sync_status`/`profile_sync_status` display
+
+**Phase 3 — Local Posts**
+- Post generation (all 3 types, with the `offer_details`/`event_details` required-field UX for OFFER/EVENT)
+- Post editor implementing full-replace correctly from day one (§11) — this is the highest-risk area for a subtle data-loss bug, prioritize a solid editor component + test coverage here
+- CTA sub-editor (§10) with the exact per-action-type URL rule enforced client-side (as a UX nicety; the backend is authoritative regardless)
+- Approval UI
+- Publish UI, including the `PUBLISH_UNKNOWN` lockout treatment (§8) and the `OFFER`/`EVENT` publish-button suppression (§9)
+
+**Phase 4 — Error handling, retention, edge cases, integration tests**
+- Full §16 error/empty-state matrix
+- Retention-aware rendering (§15): nulled profile fields, expired review 404s
+- Rate-limit UX (§17): button disabling, no auto-retry loops
+- Business context + automation settings admin forms
+- Full test suite per §22
+
+---
+
+## 26. Explicit backend non-goals
+
+Frontend development must **not** assume support for, or build UI that implies:
+
+- `OFFER` or `EVENT` Local Post publishing
+- Post/reply scheduling (publish-at-a-future-time)
+- Recurring posts
+- Bulk publishing (multiple reviews/posts in one call)
+- `PATCH` (partial post/reply edits) — every edit is full-replace (§11), except business context's `PUT` (§5)
+- `DELETE` of any GMB resource
+- Analytics/reporting endpoints
+- Google profile write-back (this API only ever *reads* Google's profile; it never edits business hours, description, etc. on Google)
+- Automatic `PUBLISH_UNKNOWN` recovery/reconciliation
+- A bulk/list-many "list_local_posts across locations" endpoint (posts are listed per-location only)
+- Content-based matching/reconciliation of any kind (explicitly forbidden by the backend's own design — see §8/§13)
+- Any new backend automation architecture beyond the locked GMB-1..GMB-8 scope described in this document
+
+If a product requirement needs any of the above, it requires a new backend phase and an updated version of this document — never a frontend-only workaround.
