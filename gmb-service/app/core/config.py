@@ -108,6 +108,12 @@ class Settings(BaseServiceSettings):
     # discovery — prevents a runaway loop if Google ever returned a
     # non-terminating `nextPageToken` sequence.
     location_discovery_max_pages: int = Field(default=20, alias="LOCATION_DISCOVERY_MAX_PAGES")
+    # GMB-1: same safety-cap purpose as `location_discovery_max_pages`, for
+    # the separate paginated `accounts.list` call — Google's documented
+    # `pageSize` default AND maximum for this specific endpoint is 20 (vs.
+    # 100 for locations), so this is deliberately its own setting rather
+    # than reusing `location_discovery_max_pages`.
+    account_discovery_max_pages: int = Field(default=20, alias="GMB_ACCOUNT_DISCOVERY_MAX_PAGES")
 
     # --- Review sync (Phase 2) ---
     # Reviews remain on the LEGACY My Business API v4 — Google never

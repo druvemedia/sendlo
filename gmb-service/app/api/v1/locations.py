@@ -5,14 +5,33 @@ import uuid
 from fastapi import APIRouter, Depends
 
 from app.api.deps import get_current_user_id, get_location_service
+from app.core.redis import redis_client
 from app.schemas.location import GmbLocationResponse
 from app.services.location_service import LocationService
+from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import success_response
 
 router = APIRouter()
 
+# GMB-1: `list_locations` makes live Google API calls (accounts.list, then
+# locations.list per account) — same rate-limit posture as
+# `oauth.py`'s `connect_rate_limit` for the same reason: cheap for a normal
+# user clicking "refresh," not free to call in a tight loop. `enable`/
+# `disable` are local DB-only writes, so a more generous limit is enough to
+# guard against accidental repeated calls without constraining legitimate
+# rapid toggling across several locations.
+discover_locations_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=10, window_seconds=60, scope="gmb-locations-discover"
+)
+enable_location_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=30, window_seconds=60, scope="gmb-locations-enable"
+)
+disable_location_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=30, window_seconds=60, scope="gmb-locations-disable"
+)
 
-@router.get("/gmb/accounts/{account_id}/locations")
+
+@router.get("/gmb/accounts/{account_id}/locations", dependencies=[Depends(discover_locations_rate_limit)])
 async def list_locations(
     account_id: uuid.UUID,
     user_id: uuid.UUID = Depends(get_current_user_id),
@@ -28,7 +47,7 @@ async def list_locations(
     )
 
 
-@router.post("/gmb/locations/{location_id}/enable")
+@router.post("/gmb/locations/{location_id}/enable", dependencies=[Depends(enable_location_rate_limit)])
 async def enable_location(
     location_id: uuid.UUID,
     user_id: uuid.UUID = Depends(get_current_user_id),
@@ -44,7 +63,7 @@ async def enable_location(
     )
 
 
-@router.post("/gmb/locations/{location_id}/disable")
+@router.post("/gmb/locations/{location_id}/disable", dependencies=[Depends(disable_location_rate_limit)])
 async def disable_location(
     location_id: uuid.UUID,
     user_id: uuid.UUID = Depends(get_current_user_id),

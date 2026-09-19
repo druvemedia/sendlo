@@ -125,6 +125,19 @@ class GoogleRateLimitedError(ExternalServiceException):
         self.retry_after_seconds = retry_after_seconds
 
 
+def _parse_retry_after(response: httpx.Response) -> float | None:
+    """Google's `Retry-After` header on a 429, if present and numeric —
+    shared by `_raise_classified` and `list_reviews_page`'s own inline
+    429 handling, which do the identical parse."""
+    header = response.headers.get("Retry-After")
+    if header is None:
+        return None
+    try:
+        return float(header)
+    except ValueError:
+        return None
+
+
 # Google's documented `starRating` enum (v4 Review resource) -> the 1-5
 # integer this project stores. STAR_RATING_UNSPECIFIED and anything
 # unrecognized map to None rather than guessing.
@@ -167,13 +180,29 @@ class GoogleBusinessProfileClient:
             },
         )
 
-    async def _request(self, method: str, url: str, **kwargs) -> dict:
+    async def _request(self, method: str, url: str, *, classify_errors: bool = False, **kwargs) -> dict:
+        """`classify_errors=True` raises the same typed exceptions
+        `list_reviews_page` already uses (`GoogleAuthExpiredError` etc.)
+        instead of a flat `ExternalServiceException` — opt-in, not the
+        default, because a 401/403 means something different depending on
+        the call: for account/location discovery (an access token already
+        obtained) it genuinely means "expired token"/"permission denied"
+        exactly as those classes describe; for the OAuth token-exchange
+        calls (`exchange_code_for_tokens`/`refresh_access_token`), there is
+        no access token yet at that point, so a 401/403 there means
+        "invalid client credentials/authorization code," a different
+        condition entirely — those calls deliberately keep the generic
+        `ExternalServiceException` (unchanged behavior, still mapped by
+        `oauth_service.py`/the callback router to `token_exchange_failed`).
+        """
         kwargs["headers"] = {**kwargs.get("headers", {})}
         try:
             response = await self._http.request(method, url, **kwargs)
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             self._log_error(url=url, response=exc.response)
+            if classify_errors:
+                self._raise_classified(url=url, response=exc.response)
             raise ExternalServiceException(
                 f"Google API request to {url} failed (status={exc.response.status_code}): "
                 f"{_safe_google_error_detail(exc.response)}"
@@ -184,6 +213,27 @@ class GoogleBusinessProfileClient:
         if response.status_code == 204 or not response.content:
             return {}
         return response.json()
+
+    def _raise_classified(self, *, url: str, response: httpx.Response) -> None:
+        """Shared status-code classification for discovery calls — mirrors
+        `list_reviews_page`'s own classification exactly (same exception
+        types, same 429 Retry-After parsing) so both code paths react the
+        same way to the same Google error, without duplicating the
+        try/except-per-status shape `list_reviews_page` uses (that method
+        bypasses `_request` entirely for other reasons — see its
+        docstring — but the classification logic itself is identical)."""
+        detail = _safe_google_error_detail(response)
+        if response.status_code == 401:
+            raise GoogleAuthExpiredError(f"Google rejected the access token (401) for {url}: {detail}")
+        if response.status_code == 403:
+            raise GooglePermissionDeniedError(f"Google denied access (403) for {url}: {detail}")
+        if response.status_code == 404:
+            raise GoogleResourceNotFoundError(f"Google resource not found (404) for {url}: {detail}")
+        if response.status_code == 429:
+            raise GoogleRateLimitedError(
+                f"Google rate limited (429) for {url}: {detail}",
+                retry_after_seconds=_parse_retry_after(response),
+            )
 
     def _auth_headers(self, access_token: str) -> dict:
         return {"Authorization": f"Bearer {access_token}"}
@@ -276,13 +326,34 @@ class GoogleBusinessProfileClient:
     # Account / location discovery
     # ------------------------------------------------------------------
     async def list_business_accounts(self, *, access_token: str) -> list[dict]:
-        """My Business Account Management API v1: every Business Profile
-        "account" resource (e.g. "accounts/12345") this Google identity can
-        access — distinct from, and a level above, individual locations.
+        """My Business Account Management API v1 `accounts.list`: every
+        Business Profile "account" resource (e.g. "accounts/12345") this
+        Google identity can access — distinct from, and a level above,
+        individual locations.
+
+        Paginated (verified against Google's current documented contract:
+        `pageSize` default AND MAXIMUM is 20 for this specific endpoint,
+        unlike `list_locations`'s 100) — a single unpaginated call would
+        silently truncate any identity with access to more than 20
+        Business Profile accounts (a real gap fixed here; the previous
+        implementation ignored `nextPageToken` entirely).
         """
+        accounts: list[dict] = []
+        page_token: str | None = None
         url = f"{self._settings.gmb_account_management_base_url}/accounts"
-        data = await self._request("GET", url, headers=self._auth_headers(access_token))
-        return data.get("accounts", [])
+
+        for _ in range(self._settings.account_discovery_max_pages):
+            params: dict = {}
+            if page_token:
+                params["pageToken"] = page_token
+            data = await self._request(
+                "GET", url, params=params, headers=self._auth_headers(access_token), classify_errors=True
+            )
+            accounts.extend(data.get("accounts", []))
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+        return accounts
 
     async def list_locations(self, *, access_token: str, account_resource: str) -> list[dict]:
         """My Business Business Information API v1: every location under
@@ -305,7 +376,7 @@ class GoogleBusinessProfileClient:
             if page_token:
                 params["pageToken"] = page_token
             data = await self._request(
-                "GET", base_url, params=params, headers=self._auth_headers(access_token)
+                "GET", base_url, params=params, headers=self._auth_headers(access_token), classify_errors=True
             )
             locations.extend(data.get("locations", []))
             page_token = data.get("nextPageToken")

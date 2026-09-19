@@ -39,7 +39,13 @@ class GmbLocation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     google_account_resource: Mapped[str] = mapped_column(String(255), nullable=False)
     # Full resource name, e.g. "accounts/12345/locations/67890" — what
     # every subsequent Business Information/Reviews API call is addressed
-    # to directly.
+    # to directly. GMB-1: Google's Business Information API v1 itself
+    # returns a location's bare `name` as just "locations/{id}" (no
+    # account prefix, verified against Google's current docs) — this
+    # column is deliberately always stored FULLY QUALIFIED regardless
+    # (see `location_service._qualified_location_resource`), because the
+    # legacy v4 Reviews API `review_sync_service.py` calls (Phase 2) needs
+    # the full path.
     google_location_resource: Mapped[str] = mapped_column(String(255), nullable=False)
 
     display_name: Mapped[str | None] = mapped_column(String(255), nullable=True)

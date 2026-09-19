@@ -8,9 +8,36 @@ from datetime import datetime, timezone
 from app.models.gmb_location import GmbLocation
 from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
-from app.services.google_client import GoogleBusinessProfileClient
+from app.services.google_client import (
+    GoogleBusinessProfileClient,
+    GooglePermissionDeniedError,
+    GoogleResourceNotFoundError,
+)
 from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.exceptions import NotFoundException
+from sendlo_shared.logging import get_logger
+
+logger = get_logger("gmb-service.location_service")
+
+
+def _qualified_location_resource(*, account_resource: str, raw_name: str) -> str:
+    """GMB-1: Google's Business Information API v1 documents a Location's
+    own `name` field as the BARE `locations/{locationId}` (no account
+    prefix) — confirmed against Google's current reference docs, not the
+    legacy My Business API v4's combined `accounts/{a}/locations/{l}`
+    naming this project's `GmbLocation.google_location_resource` docstring
+    and test fixtures assume. That prefixed form is NOT cosmetic: Phase
+    2's `review_sync_service.py` passes `google_location_resource`
+    directly into `list_reviews_page`, which needs the full
+    `accounts/{a}/locations/{l}` path because it calls the legacy v4 API.
+    Storing the bare form here would silently break that later, unrelated
+    code path. Defensive either way: if Google ever already returns the
+    fully-qualified form (e.g. a future API revision), this does not
+    double-prefix it.
+    """
+    if raw_name.startswith("accounts/"):
+        return raw_name
+    return f"{account_resource}/{raw_name}"
 
 
 def _format_address(storefront_address: dict | None) -> str | None:
@@ -64,13 +91,38 @@ class LocationService:
             account_resource = business_account.get("name")
             if not account_resource:
                 continue
-            raw_locations = await self._google.list_locations(
-                access_token=access_token, account_resource=account_resource
-            )
+            # GMB-1: one specific Business Profile account being
+            # inaccessible/gone must not abort discovery of the user's
+            # OTHER accessible accounts — isolated per-account, logged,
+            # and skipped. Deliberately NOT caught here:
+            # GoogleAuthExpiredError (the access token itself is bad —
+            # every remaining account would fail identically, so raising
+            # immediately is correct) and GoogleRateLimitedError (a
+            # project/quota-level condition, not specific to this one
+            # account) — both propagate to the caller as before.
+            try:
+                raw_locations = await self._google.list_locations(
+                    access_token=access_token, account_resource=account_resource
+                )
+            except GooglePermissionDeniedError:
+                logger.warning(
+                    "location_service.account_inaccessible",
+                    extra={"gmb_account_id": str(account.id)},
+                )
+                continue
+            except GoogleResourceNotFoundError:
+                logger.warning(
+                    "location_service.account_not_found",
+                    extra={"gmb_account_id": str(account.id)},
+                )
+                continue
             for raw_location in raw_locations:
-                location_resource = raw_location.get("name")
-                if not location_resource:
+                raw_name = raw_location.get("name")
+                if not raw_name:
                     continue
+                location_resource = _qualified_location_resource(
+                    account_resource=account_resource, raw_name=raw_name
+                )
                 metadata = raw_location.get("metadata") or {}
                 await self._locations.upsert(
                     gmb_account_id=account.id,
