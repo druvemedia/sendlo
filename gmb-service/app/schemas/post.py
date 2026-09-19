@@ -1,4 +1,5 @@
-"""Request/response schemas for AI-COMMON-4's post-generation endpoints.
+"""Request/response schemas for AI-COMMON-4's post-generation endpoints,
+plus GMB-6's owner edit/approve/publish endpoints.
 
 `GmbPostGenerateRequest.post_type` is typed as `GmbPostType` so FastAPI/
 Pydantic rejects an unknown post type with a 422 before the request ever
@@ -7,13 +8,19 @@ requirement structurally, not with hand-written code).
 
 `GmbPostResponse` never carries `input_hash`, `input_snapshot`, or
 `error_kind` — same principle as `GmbReplyResponse` (AI-COMMON-3):
-informational fields only, never internal diagnostics.
+informational fields only, never internal diagnostics. `title`/`body`/
+`cta_text` remain the ORIGINAL AI-generated content (unchanged contract);
+`edited_*`/`approved_*` are GMB-6 additions exposing the owner's own edit
+and the frozen approval separately, same shape as `GmbReplyResponse`'s
+`approved_text`. `google_post_resource_id` is deliberately NOT exposed —
+same "internal Google resource addressing detail, not user-facing"
+precedent already set for `google_review_resource`/`google_account_resource`.
 """
 
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.enums import GmbPostType
 
@@ -40,4 +47,25 @@ class GmbPostResponse(BaseModel):
     model: str | None
     created_at: datetime
 
+    # --- GMB-6: owner workflow ---
+    workflow_status: str | None  # GENERATED | EDITED | APPROVED | PUBLISHED | PUBLISH_FAILED | PUBLISH_UNKNOWN
+    edited_title: str | None
+    edited_body: str | None
+    edited_cta_text: str | None
+    edited_at: datetime | None
+    approved_title: str | None
+    approved_body: str | None
+    approved_cta_text: str | None
+    approved_at: datetime | None
+    published_at: datetime | None
+    publish_error: str | None
+
     model_config = ConfigDict(from_attributes=True)
+
+
+class GmbPostEditRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = None
+    body: str = Field(min_length=1)
+    cta_text: str | None = None

@@ -19,6 +19,37 @@ a retention schedule).
 `input_snapshot` is REDACTED — structure/counts only, never the verbatim
 owner-supplied topic/details/offer/event text (same discipline as
 `GmbReplyGenerationAttempt.input_snapshot`).
+
+--- GMB-6: owner workflow + publishing ---
+`workflow_status`/`edited_*`/`approved_*`/`publish_*`/`google_post_*`
+below are GMB-6 additions on top of the AI-COMMON-4 shape above. Unlike
+`GmbReplyGenerationAttempt` (workflow fields on the "current" attempt of
+many, selected via `is_current`), EVERY row here is its own independent
+post — the owner edits/approves/publishes THIS SPECIFIC row directly by
+its own id, no "current" pointer involved.
+
+`approved_title`/`approved_body`/`approved_cta_text` freeze the COMPLETE
+approved content at approval time (GMB-6 Step 7) — not just `body`,
+even though only `approved_body` is actually sent to Google as `summary`
+in this phase (see `GmbPostType`'s own docstring for why CTA/offer/event
+structured data can never be safely published yet): freezing the whole
+approved shape now means a future phase that DOES publish more fields
+never has to guess what "the approved CTA" was.
+
+`google_post_resource_id` is the fully-qualified LocalPost resource name
+Google returned on a successful create
+("accounts/{a}/locations/{l}/localPosts/{p}") — the ONLY Google-returned
+LocalPost data persisted (never a raw response body). Per the same "no
+identifier exemption" policy GMB-2 locked for review/location
+identifiers, this is treated as Business Profile API Content too, capped
+by `google_post_content_expires_at` and opportunistically cleared past
+that window (see `GmbPostGenerationAttemptRepository
+._apply_content_expiry`) — even though, unlike a review, Sendlo itself
+created this resource from the owner's own approved content, the
+identifier is still literally "returned by a Business Profile API call,"
+which is the plain-text trigger for the policy. `publish_error` mirrors
+`GmbLocation.profile_sync_error`'s convention: one sanitized message,
+never a raw Google response.
 """
 
 import uuid
@@ -80,6 +111,25 @@ class GmbPostGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     succeeded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # --- GMB-6: owner workflow — see module docstring ---
+    # Plain string, not a native Postgres enum — see `GmbPostWorkflowStatus`.
+    workflow_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    edited_title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    edited_body: Mapped[str | None] = mapped_column(Text, nullable=True)
+    edited_cta_text: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approved_body: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approved_cta_text: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # --- GMB-6: publishing — see module docstring ---
+    publish_attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    publish_error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    google_post_resource_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    google_post_content_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         Index(

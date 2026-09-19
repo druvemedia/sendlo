@@ -117,11 +117,35 @@ class GmbPostType(str, Enum):
     """Google Business Profile post categories generation supports
     (AI-COMMON-4). A deliberately small, closed set of the three
     long-standing GBP post categories — Sendlo's own operational
-    taxonomy for the GENERATION contract, not verified this session
-    against Google's current live API documentation (nothing here ever
-    calls Google's Posts API — see `gmb_post_generation_service.py`'s
-    module docstring). OFFER/EVENT require the caller to explicitly
-    supply offer/event details; generation never invents them.
+    taxonomy for the GENERATION contract.
+
+    GMB-6 verified this mapping against Google's current LocalPost
+    reference docs (`accounts.locations.localPosts`, legacy My Business
+    API v4) while adding publishing: Google's `topicType` enum is
+    `STANDARD`/`EVENT`/`OFFER`/`ALERT`. Per-topic-type structured
+    requirements (corrected in GMB-6 FIX-A — an earlier revision of this
+    docstring incorrectly claimed EVENT and OFFER share the identical
+    `LocalPostEvent.schedule` requirement):
+      - `EVENT` requires an `event` (`LocalPostEvent`) object carrying
+        `title` and `schedule` (start/end date AND time).
+      - `OFFER` uses an `offer` (`LocalPostOffer`) object —
+        `couponCode`/`redeemOnlineUrl`/`termsConditions`.
+      - Any topic type's `callToAction` needs a structured
+        `actionType` (an enum: BOOK/ORDER/SHOP/LEARN_MORE/SIGN_UP/CALL)
+        plus optionally a `url`.
+    Sendlo's current architecture captures NONE of this as structured
+    data: `offer_details`/`event_details` are free-text prompt hints only
+    (see `app/services/ai/post_input.py`), never parsed into dates/coupon
+    codes/URLs, and `cta_text` is free display text, never a Google
+    `actionType` enum value. Fabricating any of these to satisfy Google's
+    requirement would violate the explicit "never fabricate dates/offers/
+    CTA claims" policy, so GMB-6's publishing only ever maps `UPDATE` ->
+    Google's `STANDARD` topicType with no `callToAction`; `OFFER`/`EVENT`
+    remain generable/editable/approvable but are REJECTED at publish time
+    with a controlled validation error (see
+    `GmbPostPublishingService.publish`) — a deliberate, documented scope
+    boundary, not a bug. `ALERT` is not exposed to owners at all (not one
+    of Sendlo's three post types).
     """
 
     UPDATE = "UPDATE"
@@ -135,3 +159,65 @@ class GmbPostGenerationStatus(str, Enum):
 
     SUCCEEDED = "SUCCEEDED"
     FAILED = "FAILED"
+
+
+class GmbPostWorkflowStatus(str, Enum):
+    """GMB-6: the business owner's workflow state for one Google Business
+    Profile post draft — entirely separate from `GmbPostGenerationStatus`
+    above (the AI PROVIDER's own success/failure outcome for the
+    generation attempt) and from Google's OWN `LocalPostState` (LIVE/
+    REJECTED/PROCESSING/etc. — what GOOGLE reports about an already-
+    created post). Only ever set on a `SUCCEEDED` generation attempt.
+
+    Stored as a plain string column (see
+    `GmbPostGenerationAttempt.workflow_status`), not a native Postgres
+    enum — same reasoning as `GmbReplyWorkflowStatus`: no `ALTER TYPE ...
+    ADD VALUE` migration needed if a future phase adds more states.
+
+    GENERATED -> EDITED (owner explicitly changes the draft) -> APPROVED
+    (owner explicitly approves the current content, including every
+    structured field publishing will use — see
+    `GmbPostPublishingService.approve`) -> PUBLISHED (Google's own
+    returned state confirms the post was created and not rejected) or one
+    of two DISTINCT failure states (GMB-6 FIX-A):
+
+    - `PUBLISH_FAILED`: a DEFINITIVE outcome — Google explicitly rejected
+      the request (403/404/429, a classified validation/policy rejection,
+      or a 401 that still failed after exactly one refresh+retry), OR
+      Google confirmed a real LocalPost was created but with content that
+      doesn't match what was approved (state=REJECTED, or its returned
+      `summary` differs — the resource id is still persisted in this
+      case, so a retry safely reconciles against it rather than creating
+      a duplicate). Safe to retry via the normal publish endpoint.
+    - `PUBLISH_UNKNOWN`: an AMBIGUOUS outcome — `create_local_post` was
+      attempted, no definitive Google rejection was established, Sendlo
+      does NOT possess a returned Google post resource id, and Google may
+      have applied the write anyway before the failure (timeout, network
+      disconnect, an unclassified 5xx, or a malformed 200 body). THE
+      PRIMARY DUPLICATE-PREVENTION INVARIANT: the normal publish endpoint
+      MUST reject a current `PUBLISH_UNKNOWN` attempt outright — it is
+      never silently downgraded to `PUBLISH_FAILED` merely to make it
+      retryable, because retrying would risk a second, duplicate Google
+      post. The owner's own explicit `edit()` call (never an automatic
+      process) is the only recovery path — see
+      `GmbPostPublishingService.publish`'s own docstring for why no safe
+      automated reconciliation exists for this case, and the accepted,
+      documented risk of an orphaned Google post that choice carries.
+
+    No `CONFLICT` state: unlike a review's single reply slot, a Local
+    Post is a brand-new independent Google resource each time — once a
+    Google post resource ID is persisted, reconciliation is a direct
+    GET-and-compare, not a "who owns this slot" question (see
+    `GmbPostPublishingService.publish`'s own docstring). Editing an
+    APPROVED/PUBLISHED/PUBLISH_FAILED/PUBLISH_UNKNOWN draft moves it back
+    to EDITED — the owner's own edit action IS the required explicit
+    transition, never an implicit side effect of anything else; an
+    AI-generated draft is never auto-approved or auto-published.
+    """
+
+    GENERATED = "GENERATED"
+    EDITED = "EDITED"
+    APPROVED = "APPROVED"
+    PUBLISHED = "PUBLISHED"
+    PUBLISH_FAILED = "PUBLISH_FAILED"
+    PUBLISH_UNKNOWN = "PUBLISH_UNKNOWN"

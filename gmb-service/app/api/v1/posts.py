@@ -1,19 +1,27 @@
-"""`/gmb/locations/{id}/posts*` routes (AI-COMMON-4) — AI-assisted Google
-Business Profile post content generation. Generation + persistence only;
-nothing here calls a Google publishing API (see
-`gmb_post_generation_service.py`'s module docstring for the scope
-boundary — Google Business Profile posting has no integration anywhere
-in this codebase to connect to).
+"""`/gmb/locations/{id}/posts*` routes (AI-COMMON-4, extended by GMB-6) —
+AI-assisted Google Business Profile post content generation, plus the
+business owner's edit/approve/publish workflow. See
+`gmb_post_generation_service.py`'s module docstring for the generation
+scope boundary, and `gmb_post_publishing_service.py`'s for the GMB-6
+addition (a deliberately separate service).
+
+GMB-6's `POST .../posts/{id}/publish` takes NO request body at all —
+publishing always consumes whatever `approved_body`/`approved_title`/
+`approved_cta_text` the owner already committed to via
+`POST .../posts/{id}/approve`, never text supplied independently of that
+workflow (same structural anti-bypass property as GMB-5's review-reply
+publish endpoint).
 """
 
 import uuid
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import get_current_user_id, get_post_generation_service
+from app.api.deps import get_current_user_id, get_post_generation_service, get_post_publishing_service
 from app.core.redis import redis_client
-from app.schemas.post import GmbPostGenerateRequest, GmbPostResponse
+from app.schemas.post import GmbPostEditRequest, GmbPostGenerateRequest, GmbPostResponse
 from app.services.gmb_post_generation_service import GmbPostGenerationService
+from app.services.gmb_post_publishing_service import GmbPostPublishingService
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import ResponseMetadata, success_response
 
@@ -24,6 +32,23 @@ router = APIRouter()
 # docstring for why) — the rate limit is the anti-abuse control.
 post_generate_rate_limit = build_rate_limit_dependency(
     redis_client, limit=20, window_seconds=60, scope="gmb-post-generate"
+)
+# GMB-6: edit/approve are cheap DB-only writes — same generous limit/
+# window convention `reply.py`'s edit/approve dependencies already
+# establish, each its own scope (a burst of edits must not exhaust the
+# approve budget, mirroring reply.py's own reasoning).
+post_edit_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=30, window_seconds=60, scope="gmb-post-edit"
+)
+post_approve_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=30, window_seconds=60, scope="gmb-post-approve"
+)
+# Publishing is a real Google WRITE — the most conservative bound of any
+# post action, same posture as `reply.py`'s `reply_publish_rate_limit`.
+# The per-post Redis lock (reused from edit/approve) is the primary
+# safety net; this is defense in depth, not a substitute.
+post_publish_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=10, window_seconds=60, scope="gmb-post-publish"
 )
 
 
@@ -75,4 +100,47 @@ async def get_post(
     service: GmbPostGenerationService = Depends(get_post_generation_service),
 ) -> dict:
     row = await service.get(user_id=user_id, post_id=post_id)
+    return success_response(data=GmbPostResponse.model_validate(row).model_dump(mode="json"))
+
+
+@router.put("/gmb/posts/{post_id}", dependencies=[Depends(post_edit_rate_limit)])
+async def edit_post(
+    post_id: uuid.UUID,
+    body: GmbPostEditRequest,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: GmbPostPublishingService = Depends(get_post_publishing_service),
+) -> dict:
+    """GMB-6: the business owner edits the draft. Reverts a PUBLISHED/
+    PUBLISH_FAILED post back to EDITED — the only sanctioned way out of
+    those states (see `GmbPostWorkflowStatus`'s docstring)."""
+    row = await service.edit(
+        user_id=user_id, post_id=post_id, title=body.title, body=body.body, cta_text=body.cta_text
+    )
+    return success_response(data=GmbPostResponse.model_validate(row).model_dump(mode="json"))
+
+
+@router.post("/gmb/posts/{post_id}/approve", dependencies=[Depends(post_approve_rate_limit)])
+async def approve_post(
+    post_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: GmbPostPublishingService = Depends(get_post_publishing_service),
+) -> dict:
+    """GMB-6: the business owner approves the current draft's exact
+    content for a future Google-publishing operation. Never calls
+    Google."""
+    row = await service.approve(user_id=user_id, post_id=post_id)
+    return success_response(data=GmbPostResponse.model_validate(row).model_dump(mode="json"))
+
+
+@router.post("/gmb/posts/{post_id}/publish", dependencies=[Depends(post_publish_rate_limit)])
+async def publish_post(
+    post_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: GmbPostPublishingService = Depends(get_post_publishing_service),
+) -> dict:
+    """GMB-6: publishes the current APPROVED post's approved content to
+    Google's Local Posts API. Takes no request body — see this module's
+    own docstring for why that's a deliberate, structural anti-bypass
+    property, not an oversight."""
+    row = await service.publish(user_id=user_id, post_id=post_id)
     return success_response(data=GmbPostResponse.model_validate(row).model_dump(mode="json"))

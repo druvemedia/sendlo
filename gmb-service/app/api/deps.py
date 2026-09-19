@@ -26,6 +26,7 @@ from app.services.ai.post_factory import get_post_generator
 from app.services.automation_settings_service import AutomationSettingsService
 from app.services.business_context_service import BusinessContextService
 from app.services.gmb_post_generation_service import GmbPostGenerationService
+from app.services.gmb_post_publishing_service import GmbPostPublishingService
 from app.services.gmb_reply_generation_service import GmbReplyGenerationService
 from app.services.location_service import LocationService
 from app.services.oauth_service import GmbOAuthService
@@ -109,6 +110,22 @@ async def get_post_generation_service(
         context_repo=BusinessContextRepository(db),
         attempt_repo=GmbPostGenerationAttemptRepository(db),
         generator=await get_post_generator(settings),
+    )
+
+
+def get_post_publishing_service(db: AsyncSession = Depends(get_db)) -> GmbPostPublishingService:
+    # GMB-6: same OAuth/Google-client wiring `get_location_service`/
+    # `get_reply_generation_service` already use, no second instance.
+    return GmbPostPublishingService(
+        db=db,
+        settings=settings,
+        redis_client=redis_client,
+        location_repo=GmbLocationRepository(db),
+        context_repo=BusinessContextRepository(db),
+        account_repo=GmbAccountRepository(db),
+        attempt_repo=GmbPostGenerationAttemptRepository(db),
+        oauth_service=get_oauth_service(db),
+        google_client=google_client,
     )
 
 

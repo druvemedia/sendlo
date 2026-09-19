@@ -277,6 +277,25 @@ class Settings(BaseServiceSettings):
     # gmb_post_generation_service.py's module docstring).
     gmb_post_ai_output_max_chars: int = Field(default=1500, alias="GMB_POST_AI_OUTPUT_MAX_CHARS")
 
+    # --- GMB-6: Local Posts approval + publishing ---
+    # Same TTL-margin shape as `gmb_reply_ai_lock_ttl_margin_seconds` —
+    # the `gmb-post-publish:{post_id}` lock's TTL is this location's own
+    # AI chain timeout (reused; publishing itself is far faster than a
+    # generation call, but there's no separate "post publish timeout" to
+    # size against) plus this safety margin.
+    gmb_post_publish_lock_ttl_margin_seconds: int = Field(
+        default=40, alias="GMB_POST_PUBLISH_LOCK_TTL_MARGIN_SECONDS"
+    )
+    # Google Business Profile APIs policy (see `GmbLocation`'s module
+    # docstring's full analysis): a published LocalPost's OWN resource
+    # identifier is Business Profile API Content too — same "no
+    # identifier exemption" reasoning already locked for reviews/
+    # locations, see `GmbPostGenerationAttempt`'s own docstring. Defaults
+    # to, and is capped at, the policy's own maximum.
+    gmb_post_content_retention_days: int = Field(
+        default=30, le=30, alias="GMB_POST_CONTENT_RETENTION_DAYS"
+    )
+
     # --- AI-COMMON-5: cross-service provider-configuration read ---
     # Review Service remains the ONE persistent provider-config source of
     # truth (`review.ai_provider_configs`, admin-managed). GMB reads the

@@ -104,6 +104,23 @@ class FakeGoogleBusinessProfileClient:
         self.update_review_reply_calls = 0
         self.update_review_reply_call_log: list[tuple[str, str]] = []
 
+        # --- Local Posts create + get (GMB-6) ---
+        # location_resource -> queue of (dict | Exception), consumed one
+        # per `create_local_post` call for that location. Empty/missing
+        # queue echoes back a successful `LocalPost` (state LIVE, `name`
+        # synthesized as "{location_resource}/localPosts/fake-{n}")
+        # matching whatever `post` body was sent, so a test that doesn't
+        # care about the exact response still gets a realistic,
+        # self-consistent success.
+        self.create_local_post_queue: dict[str, list] = {}
+        self.create_local_post_calls = 0
+        self.create_local_post_call_log: list[tuple[str, dict]] = []
+        # post_resource -> queue of (dict | Exception), consumed one per
+        # `get_local_post` call for that resource.
+        self.get_local_post_queue: dict[str, list] = {}
+        self.get_local_post_calls = 0
+        self.get_local_post_call_log: list[str] = []
+
     async def close(self) -> None:
         pass
 
@@ -182,3 +199,32 @@ class FakeGoogleBusinessProfileClient:
                 raise item
             return item
         return {"comment": comment, "updateTime": "2026-08-01T00:00:00Z", "reviewReplyState": "PENDING"}
+
+    async def create_local_post(self, *, access_token: str, location_resource: str, post: dict) -> dict:
+        self.create_local_post_calls += 1
+        self.create_local_post_call_log.append((location_resource, post))
+        queue = self.create_local_post_queue.get(location_resource)
+        if queue:
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        name = f"{location_resource}/localPosts/fake-{self.create_local_post_calls}"
+        return {
+            "name": name,
+            "languageCode": post.get("languageCode"),
+            "summary": post.get("summary"),
+            "topicType": post.get("topicType"),
+            "state": "LIVE",
+        }
+
+    async def get_local_post(self, *, access_token: str, post_resource: str) -> dict:
+        self.get_local_post_calls += 1
+        self.get_local_post_call_log.append(post_resource)
+        queue = self.get_local_post_queue.get(post_resource)
+        if queue:
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        return {"name": post_resource, "state": "LIVE"}

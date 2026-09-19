@@ -46,6 +46,22 @@ def _grounded_corpus_text(inp: GMBPostGenerationInput) -> str:
     return " ".join(parts).lower()
 
 
+def _validate_basic_shape(body: str, *, max_chars: int) -> tuple[bool, str | None]:
+    """Structural checks shared by the AI-output validator and GMB-6's
+    owner-edit validator below — see `reply_validation.py`'s identically-
+    shaped `_validate_basic_shape` for why these (and only these) are
+    reused: none are AI-specific."""
+    if not body:
+        return False, "empty"
+    if len(body) < 10:
+        return False, "too_short"
+    if len(body) > max_chars:
+        return False, "too_long"
+    if any(ord(c) < 9 or (13 < ord(c) < 32) for c in body):
+        return False, "control_chars"
+    return True, None
+
+
 def validate_post_output(parsed: dict | None, inp: GMBPostGenerationInput) -> tuple[bool, str | None]:
     if not isinstance(parsed, dict):
         return False, "malformed_structured_output"
@@ -63,14 +79,9 @@ def validate_post_output(parsed: dict | None, inp: GMBPostGenerationInput) -> tu
     if cta_text is not None and not isinstance(cta_text, str):
         return False, "malformed_structured_output"
 
-    if not body:
-        return False, "empty"
-    if len(body) < 10:
-        return False, "too_short"
-    if len(body) > inp.max_chars:
-        return False, "too_long"
-    if any(ord(c) < 9 or (13 < ord(c) < 32) for c in body):
-        return False, "control_chars"
+    ok, reason = _validate_basic_shape(body, max_chars=inp.max_chars)
+    if not ok:
+        return ok, reason
 
     lowered = body.lower()
     if any(marker in lowered for marker in _AI_SELF_DISCLOSURE_MARKERS):
@@ -81,4 +92,30 @@ def validate_post_output(parsed: dict | None, inp: GMBPostGenerationInput) -> tu
         if offer_word in lowered and offer_word not in corpus:
             return False, "unsupported_offer"
 
+    return True, None
+
+
+def validate_edited_post_body(body: str, *, max_chars: int) -> tuple[bool, str | None]:
+    """GMB-6: validation for OWNER-typed post body text (an edit, about to
+    be saved or approved) — deliberately NOT `validate_post_output` above,
+    which carries AI-specific assumptions (grounding-checked "unsupported
+    offer" wording, AI self-disclosure markers) inappropriate for a human's
+    own words — same reasoning as `reply_validation.validate_edited_reply_
+    text`. Only the structural checks that apply to ANY post body are
+    reused (see `_validate_basic_shape`)."""
+    return _validate_basic_shape(body, max_chars=max_chars)
+
+
+def validate_edited_optional_field(value: str | None, *, max_chars: int) -> tuple[bool, str | None]:
+    """GMB-6: light validation for the optional `title`/`cta_text` fields
+    — absence is always fine (`None`), but a NON-empty value must not
+    contain control characters or exceed `max_chars`. Deliberately not the
+    stricter `_validate_basic_shape` (which requires a 10-char minimum) —
+    a short title or a two-word CTA like "Call now" is entirely normal."""
+    if value is None:
+        return True, None
+    if len(value) > max_chars:
+        return False, "too_long"
+    if any(ord(c) < 9 or (13 < ord(c) < 32) for c in value):
+        return False, "control_chars"
     return True, None

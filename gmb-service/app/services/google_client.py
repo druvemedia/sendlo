@@ -35,6 +35,22 @@ Findings"), not older tutorials:
     for why GMB-5 reconciles Google's current state before ever calling
     it). `update_review_reply` is this codebase's first and only Google
     WRITE call for review replies.
+  - Local Posts create + get (GMB-6): same LEGACY My Business API v4
+    (`accounts.locations.localPosts.create` / `.get`) — verified live
+    against Google's current reference docs this phase:
+    `POST {location_resource}/localPosts` and
+    `GET {name=accounts/*/locations/*/localPosts/*}`. `topicType` is
+    required; `EVENT` topic types additionally REQUIRE an `event` object
+    (`LocalPostEvent.schedule` — start/end date AND time), `OFFER` topic
+    types require an `offer` object (`couponCode`/`redeemOnlineUrl`/
+    `termsConditions`), and any topic type's `callToAction` needs a
+    structured `actionType` enum (GMB-6 FIX-A: corrected from an earlier,
+    inaccurate claim that EVENT and OFFER shared the identical schedule
+    requirement) — Sendlo's current architecture captures none of this as
+    structured data, so GMB-6 only ever publishes `topicType: STANDARD`
+    with no `callToAction` (see `GmbPostType`'s own docstring).
+    `create_local_post` is this codebase's only Google WRITE call for
+    Local Posts.
 
 Untested against real Google servers in this environment: no live Google
 Cloud OAuth client, no public HTTPS redirect URI to receive a real
@@ -596,4 +612,48 @@ class GoogleBusinessProfileClient:
             json={"comment": comment},
             headers=self._auth_headers(access_token),
             classify_errors=True,
+        )
+
+    # ------------------------------------------------------------------
+    # GMB-6: Local Posts create + get (legacy My Business API v4,
+    # `accounts.locations.localPosts`). `create_local_post` is this
+    # codebase's ONLY Google WRITE call for Local Posts — see
+    # `test_gmb_post_publishing_boundary.py`. No `list_local_posts`: GMB-6
+    # never matches a post by content (explicitly forbidden — see
+    # `GmbPostPublishingService`'s own module docstring), so a persisted
+    # `google_post_resource_id` plus `get_local_post` is the only
+    # reconciliation primitive genuinely needed.
+    # ------------------------------------------------------------------
+    async def create_local_post(self, *, access_token: str, location_resource: str, post: dict) -> dict:
+        """`POST {gmb_reviews_base_url}/{location_resource}/localPosts`
+        (`accounts.locations.localPosts.create`, verified against
+        Google's current reference docs) — `location_resource` in the
+        SAME fully-qualified "accounts/{a}/locations/{l}" form already
+        stored as `GmbLocation.google_location_resource`. `post` is the
+        exact, complete `LocalPost` request body the caller has already
+        built from approved content — this method neither inspects nor
+        modifies it. Returns the created `LocalPost` resource, including
+        its Google-assigned `name` (the fully-qualified
+        "accounts/{a}/locations/{l}/localPosts/{p}" resource id) and
+        `state` (LIVE/REJECTED/PROCESSING/etc.) — see
+        `GmbPostPublishingService.publish` for how those are interpreted.
+        """
+        url = f"{self._settings.gmb_reviews_base_url}/{location_resource}/localPosts"
+        return await self._request(
+            "POST", url, json=post, headers=self._auth_headers(access_token), classify_errors=True
+        )
+
+    async def get_local_post(self, *, access_token: str, post_resource: str) -> dict:
+        """`GET {gmb_reviews_base_url}/{post_resource}`
+        (`accounts.locations.localPosts.get`) — `post_resource` is the
+        fully-qualified "accounts/{a}/locations/{l}/localPosts/{p}" id a
+        prior `create_local_post` call returned. GMB-6 uses this to
+        reconcile a publish attempt whose outcome was left ambiguous by a
+        network/timeout failure, and to verify a `PUBLISH_FAILED` retry's
+        previously-persisted post resource still matches the approved
+        content before deciding whether a fresh create is needed.
+        """
+        url = f"{self._settings.gmb_reviews_base_url}/{post_resource}"
+        return await self._request(
+            "GET", url, headers=self._auth_headers(access_token), classify_errors=True
         )

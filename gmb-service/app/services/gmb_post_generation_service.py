@@ -41,7 +41,7 @@ from dataclasses import asdict
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.models.enums import GmbPostGenerationStatus, GmbPostType
+from app.models.enums import GmbPostGenerationStatus, GmbPostType, GmbPostWorkflowStatus
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 from app.repositories.business_context_repository import BusinessContextRepository
@@ -168,6 +168,13 @@ class GmbPostGenerationService:
             gmb_location_id=location.id,
             post_type=post_type,
             status=GmbPostGenerationStatus.SUCCEEDED,
+            # GMB-6: the initial owner-workflow state — see
+            # `GmbPostWorkflowStatus`'s own docstring. This is the ONLY
+            # GMB-6 touch to this file; edit/approve/publish live in the
+            # separate `GmbPostPublishingService` (this module still never
+            # imports `google_client` — see
+            # `test_gmb_post_no_google_publishing.py`).
+            workflow_status=GmbPostWorkflowStatus.GENERATED.value,
             title=result.title,
             body=result.body,
             body_char_count=len(result.body),
