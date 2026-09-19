@@ -52,6 +52,12 @@ class GmbReplyGenerationAttemptRepository:
         await self._session.flush()
         return row
 
+    async def save(self, row: GmbReplyGenerationAttempt) -> None:
+        """GMB-4: flushes in-place mutations to an already-loaded row
+        (owner edit/approve) — same minimal shape as
+        `GmbLocationRepository.save`."""
+        await self._session.flush()
+
     async def set_current(self, gmb_review_id: uuid.UUID, row: GmbReplyGenerationAttempt) -> None:
         """Make `row` the single current reply for the review, demoting
         whatever was current. A concurrent writer that also tries this

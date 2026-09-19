@@ -64,15 +64,26 @@ def _grounded_corpus_text(inp: GMBReplyGenerationInput) -> str:
     return " ".join(parts).lower()
 
 
-def validate_reply_output(text: str, inp: GMBReplyGenerationInput) -> tuple[bool, str | None]:
+def _validate_basic_shape(text: str, *, max_chars: int) -> tuple[bool, str | None]:
+    """Structural checks shared by the AI-output validator and GMB-4's
+    owner-edit validator below: emptiness, operational length bounds, and
+    control characters — none of these are AI-specific, so both callers
+    apply them identically."""
     if not text:
         return False, "empty"
     if len(text) < 5:
         return False, "too_short"
-    if len(text) > inp.max_chars:
+    if len(text) > max_chars:
         return False, "too_long"
     if any(ord(c) < 9 or (13 < ord(c) < 32) for c in text):
         return False, "control_chars"
+    return True, None
+
+
+def validate_reply_output(text: str, inp: GMBReplyGenerationInput) -> tuple[bool, str | None]:
+    ok, reason = _validate_basic_shape(text, max_chars=inp.max_chars)
+    if not ok:
+        return ok, reason
 
     stripped = text.strip()
     if stripped.startswith("{") or stripped.startswith("["):
@@ -91,3 +102,20 @@ def validate_reply_output(text: str, inp: GMBReplyGenerationInput) -> tuple[bool
             return False, "unsupported_offer"
 
     return True, None
+
+
+def validate_edited_reply_text(text: str, *, max_chars: int) -> tuple[bool, str | None]:
+    """GMB-4: validation for OWNER-typed text (an edit, about to be saved
+    or approved) — deliberately NOT `validate_reply_output` above, which
+    carries AI-specific assumptions inappropriate for a human's own words:
+    a business owner can legitimately write about a real discount they're
+    offering (the "unsupported offer" grounding check would wrongly reject
+    it), and "ai_self_disclosure"/"unexpected_structured_output" simply
+    don't apply to text a person typed. Only the structural checks that
+    apply to ANY reply text — emptiness, operational length, control
+    characters — are reused here (see `_validate_basic_shape`). A plain
+    Python `str` is always valid Unicode already (no separate UTF-8 check
+    is meaningful at this layer); FastAPI/Pydantic reject non-UTF-8 request
+    bodies before this function ever runs.
+    """
+    return _validate_basic_shape(text, max_chars=max_chars)

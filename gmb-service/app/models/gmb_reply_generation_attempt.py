@@ -16,6 +16,20 @@ the database, rather than needing its own separate retention sweep.
 `input_snapshot` is REDACTED — structure/counts only, never the verbatim
 review text (which is itself Content, same reasoning as
 `generated_reviews.input_snapshot` in review-service).
+
+--- GMB-4: owner workflow (edit/approve) ---
+`workflow_status`/`edited_text`/`edited_at`/`approved_text`/`approved_at`
+below are GMB-4 additions on top of the AI-COMMON-3 shape above — the
+business owner's own actions on the CURRENT attempt's draft, never
+touched by AI generation itself. See `GmbReplyWorkflowStatus`'s own
+docstring for the state machine and `GmbReplyGenerationService.edit`/
+`.approve` for the behavior. All nullable: a `FAILED` attempt, or a
+`SUCCEEDED` one the owner hasn't touched yet, simply has none of these.
+`approved_text` is a frozen snapshot — persisted separately from
+`edited_text` precisely so a later edit (which reverts `workflow_status`
+to `EDITED`) does not silently rewrite what was actually approved; it
+remains the historical record of "the exact text approved, and when"
+even after the row moves on.
 """
 
 import uuid
@@ -81,6 +95,15 @@ class GmbReplyGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     succeeded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # --- GMB-4: owner workflow — see module docstring ---
+    # Plain string, not a native Postgres enum — see `GmbReplyWorkflowStatus`'s
+    # own docstring for why (this set grows in GMB-5/6).
+    workflow_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    edited_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         Index(

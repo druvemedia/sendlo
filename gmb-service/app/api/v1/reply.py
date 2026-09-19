@@ -1,7 +1,10 @@
-"""`/gmb/reviews/{id}/reply` routes (AI-COMMON-3) — AI-generated Google
-review reply. Generation + persistence only; nothing here calls Google's
-reply-publishing API (see `docs/AI_COMMON_IMPLEMENTATION_PLAN.md`'s
-AI-COMMON-3 section for the scope boundary).
+"""`/gmb/reviews/{id}/reply` routes (AI-COMMON-3, extended by GMB-4) — AI-
+generated Google review reply plus the business owner's edit/approve
+workflow. Generation, editing, and approval all persist state ONLY;
+nothing here calls Google's reply-publishing API (see
+`docs/AI_COMMON_IMPLEMENTATION_PLAN.md`'s AI-COMMON-3 section, and
+`GmbReplyGenerationService`'s own module docstring for the GMB-4 addition)
+— publishing an approved reply to Google is GMB-5's job.
 """
 
 import uuid
@@ -10,16 +13,31 @@ from fastapi import APIRouter, Depends
 
 from app.api.deps import get_current_user_id, get_reply_generation_service
 from app.core.redis import redis_client
-from app.schemas.reply import GmbReplyStatusResponse
+from app.schemas.reply import GmbReplyEditRequest, GmbReplyStatusResponse
 from app.services.gmb_reply_generation_service import GmbReplyGenerationService
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import success_response
 
 router = APIRouter()
 
-# Mirrors oauth.py's per-scope rate-limit convention.
+# Mirrors oauth.py's per-scope rate-limit convention. AI generation keeps
+# its existing, tighter cap (real provider calls); GMB-4's edit/approve are
+# cheap DB-only writes, so they get the same, more generous limit/window
+# `locations.py`'s `enable_location_rate_limit`/`disable_location_rate_
+# limit` already establish for that class of action — no new rate-limiting
+# mechanism, no removal of the existing generation protection. Edit and
+# approve get their OWN scope each (same convention as locations.py's
+# enable/disable being two separate dependencies despite identical limit/
+# window) — sharing one scope would mean a burst of edits could exhaust an
+# owner's approve budget too, which isn't the intent.
 reply_generate_rate_limit = build_rate_limit_dependency(
     redis_client, limit=20, window_seconds=60, scope="gmb-reply-generate"
+)
+reply_edit_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=30, window_seconds=60, scope="gmb-reply-edit"
+)
+reply_approve_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=30, window_seconds=60, scope="gmb-reply-approve"
 )
 
 
@@ -53,4 +71,30 @@ async def get_reply(
     service: GmbReplyGenerationService = Depends(get_reply_generation_service),
 ) -> dict:
     outcome = await service.get_status(user_id=user_id, review_id=review_id)
+    return success_response(data=GmbReplyStatusResponse.model_validate(outcome).model_dump(mode="json"))
+
+
+@router.put("/gmb/reviews/{review_id}/reply", dependencies=[Depends(reply_edit_rate_limit)])
+async def edit_reply(
+    review_id: uuid.UUID,
+    body: GmbReplyEditRequest,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: GmbReplyGenerationService = Depends(get_reply_generation_service),
+) -> dict:
+    """GMB-4: the business owner edits the current draft's text. Reverts
+    an `APPROVED` draft back to `EDITED` — the only sanctioned way out of
+    approval (see `GmbReplyWorkflowStatus`'s docstring)."""
+    outcome = await service.edit(user_id=user_id, review_id=review_id, reply_text=body.reply_text)
+    return success_response(data=GmbReplyStatusResponse.model_validate(outcome).model_dump(mode="json"))
+
+
+@router.post("/gmb/reviews/{review_id}/reply/approve", dependencies=[Depends(reply_approve_rate_limit)])
+async def approve_reply(
+    review_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: GmbReplyGenerationService = Depends(get_reply_generation_service),
+) -> dict:
+    """GMB-4: the business owner approves the current draft's exact text
+    for a future Google-publishing operation (GMB-5). Never calls Google."""
+    outcome = await service.approve(user_id=user_id, review_id=review_id)
     return success_response(data=GmbReplyStatusResponse.model_validate(outcome).model_dump(mode="json"))

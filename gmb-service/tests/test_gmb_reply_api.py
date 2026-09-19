@@ -19,7 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.api.deps as deps
-from app.api.v1.reply import reply_generate_rate_limit
+from app.api.v1.reply import reply_approve_rate_limit, reply_edit_rate_limit, reply_generate_rate_limit
 from app.core.config import get_settings
 from app.db.session import database
 from app.main import app
@@ -58,8 +58,12 @@ def _reply_api_env(monkeypatch):
     # review-service's own API test fixtures).
     monkeypatch.setattr(deps, "redis_client", RedisClient(get_settings().redis_url))
     app.dependency_overrides[reply_generate_rate_limit] = lambda: None
+    app.dependency_overrides[reply_edit_rate_limit] = lambda: None
+    app.dependency_overrides[reply_approve_rate_limit] = lambda: None
     yield
     app.dependency_overrides.pop(reply_generate_rate_limit, None)
+    app.dependency_overrides.pop(reply_edit_rate_limit, None)
+    app.dependency_overrides.pop(reply_approve_rate_limit, None)
 
 
 def _auth_header(user_id: uuid.UUID) -> dict[str, str]:
@@ -201,3 +205,209 @@ def test_other_user_cannot_generate_for_someone_elses_review():
             f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(uuid.uuid4())
         )
     assert resp.status_code == 404
+
+
+def test_generation_is_rate_limited():
+    """GMB-4 Step 23/item 9: the existing AI-generation rate limit must be
+    RETAINED, not weakened by anything GMB-4 adds. Uses plain (non-
+    regenerate) `POST .../reply` repeatedly — idempotent-unless-regenerate,
+    so it never touches `gmb_reply_ai_max_attempts_per_review`'s cap
+    (default 5), which `/regenerate` would hit long before 20 requests."""
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id)
+    app.dependency_overrides.pop(reply_generate_rate_limit, None)
+    try:
+        with TestClient(app) as client:
+            responses = [
+                client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+                for _ in range(21)
+            ]
+        assert responses[-1].status_code == 429
+        assert all(r.status_code == 200 for r in responses[:20])
+    finally:
+        app.dependency_overrides[reply_generate_rate_limit] = lambda: None
+
+
+# ----------------------------------------------------------------------
+# GMB-4: owner editing.
+# ----------------------------------------------------------------------
+def test_edit_requires_authentication():
+    with TestClient(app) as client:
+        resp = client.put(f"/api/v1/gmb/reviews/{uuid.uuid4()}/reply", json={"reply_text": "hi"})
+    assert resp.status_code == 401
+
+
+def test_owner_can_edit_over_http():
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id)
+    with TestClient(app) as client:
+        client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+        resp = client.put(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply",
+            json={"reply_text": "My own carefully written reply."},
+            headers=_auth_header(owner_id),
+        )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]["reply"]
+    assert data["reply_text"] == "My own carefully written reply."
+    assert data["workflow_status"] == "EDITED"
+
+
+def test_non_owner_cannot_edit_over_http():
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id)
+    with TestClient(app) as client:
+        client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+        resp = client.put(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply",
+            json={"reply_text": "Hijack attempt"},
+            headers=_auth_header(uuid.uuid4()),
+        )
+    assert resp.status_code == 404
+
+
+def test_empty_edit_is_rejected_over_http():
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id)
+    with TestClient(app) as client:
+        client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+        resp = client.put(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply",
+            json={"reply_text": ""},
+            headers=_auth_header(owner_id),
+        )
+    assert resp.status_code == 422
+
+
+def test_oversized_edit_is_rejected_over_http():
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id)
+    max_chars = get_settings().gmb_reply_ai_output_max_chars
+    with TestClient(app) as client:
+        client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+        resp = client.put(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply",
+            json={"reply_text": "x" * (max_chars + 1)},
+            headers=_auth_header(owner_id),
+        )
+    assert resp.status_code == 422
+
+
+def test_edit_is_rate_limited():
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id)
+    app.dependency_overrides.pop(reply_edit_rate_limit, None)
+    try:
+        # Setup (generate) AND the edit loop share ONE TestClient block —
+        # crossing blocks would hand the monkeypatched Redis client's
+        # connection to a second, different event loop mid-test (each
+        # `with TestClient(...)` gets its own), which silently breaks the
+        # `gmb-reply-gen:{review_id}` lock's acquire/release pairing (see
+        # `_reply_api_env`'s own "Fresh Redis client per test" comment for
+        # the identical reasoning applied to test ISOLATION instead).
+        with TestClient(app) as client:
+            client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+            responses = [
+                client.put(
+                    f"/api/v1/gmb/reviews/{seeded['review_id']}/reply",
+                    json={"reply_text": f"Edit number {i}"},
+                    headers=_auth_header(owner_id),
+                )
+                for i in range(31)
+            ]
+        assert responses[-1].status_code == 429
+        assert all(r.status_code == 200 for r in responses[:30])
+    finally:
+        app.dependency_overrides[reply_edit_rate_limit] = lambda: None
+
+
+# ----------------------------------------------------------------------
+# GMB-4: approval.
+# ----------------------------------------------------------------------
+def test_approve_requires_authentication():
+    with TestClient(app) as client:
+        resp = client.post(f"/api/v1/gmb/reviews/{uuid.uuid4()}/reply/approve")
+    assert resp.status_code == 401
+
+
+def test_owner_can_approve_over_http():
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id)
+    with TestClient(app) as client:
+        client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+        resp = client.post(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/approve", headers=_auth_header(owner_id)
+        )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]["reply"]
+    assert data["workflow_status"] == "APPROVED"
+    assert data["approved_text"] == "Thank you so much for your kind review!"
+
+
+def test_non_owner_cannot_approve_over_http():
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id)
+    with TestClient(app) as client:
+        client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+        resp = client.post(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/approve", headers=_auth_header(uuid.uuid4())
+        )
+    assert resp.status_code == 404
+
+
+def test_regenerate_after_approval_is_conflict_over_http():
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id)
+    with TestClient(app) as client:
+        client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+        client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/approve", headers=_auth_header(owner_id))
+        resp = client.post(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/regenerate", headers=_auth_header(owner_id)
+        )
+    assert resp.status_code == 409
+
+
+def test_approve_is_rate_limited():
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id)
+    app.dependency_overrides.pop(reply_approve_rate_limit, None)
+    try:
+        # Same single-TestClient-block requirement as `test_edit_is_rate_
+        # limited` above — see its comment.
+        with TestClient(app) as client:
+            client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+            responses = [
+                client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/approve", headers=_auth_header(owner_id))
+                for _ in range(31)
+            ]
+        assert responses[-1].status_code == 429
+        assert all(r.status_code == 200 for r in responses[:30])
+    finally:
+        app.dependency_overrides[reply_approve_rate_limit] = lambda: None
+
+
+# ----------------------------------------------------------------------
+# GMB-4: response safety.
+# ----------------------------------------------------------------------
+def test_reply_responses_never_carry_tokens_or_raw_prompts():
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id)
+    with TestClient(app) as client:
+        gen = client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+        edit = client.put(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply",
+            json={"reply_text": "A safe edited reply."},
+            headers=_auth_header(owner_id),
+        )
+        approve = client.post(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/approve", headers=_auth_header(owner_id)
+        )
+    for resp in (gen, edit, approve):
+        body = resp.text
+        assert "access_token" not in body
+        assert "refresh_token" not in body
+        assert "fake-access-token" not in body
+        data = resp.json()["data"]["reply"]
+        assert "input_hash" not in data
+        assert "input_snapshot" not in data
+        assert "prompt" not in data

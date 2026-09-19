@@ -71,6 +71,36 @@ class GmbReplyGenerationStatus(str, Enum):
     FAILED = "FAILED"
 
 
+class GmbReplyWorkflowStatus(str, Enum):
+    """GMB-4: the business owner's workflow state for the CURRENT reply
+    draft on one review — entirely separate from `GmbReplyGenerationStatus`
+    above (the AI PROVIDER's own success/failure outcome for one attempt)
+    and from `GmbReview.google_reply_state` (what GOOGLE reports about an
+    already-published reply). Only ever set on a `SUCCEEDED` attempt (a
+    `FAILED` attempt has no text to have a workflow state for, so its
+    column stays NULL).
+
+    Stored as a plain string column (see `GmbReplyGenerationAttempt
+    .workflow_status`), not a native Postgres enum — same reasoning as
+    `GmbReview.reply_state`: this set is expected to grow in GMB-5/6
+    (PUBLISHED, PUBLISH_FAILED, REJECTED, SUPERSEDED), and a native enum
+    would need an `ALTER TYPE ... ADD VALUE` migration for every one of
+    those; a plain string needs none.
+
+    GENERATED -> EDITED (owner explicitly changes the text) -> APPROVED
+    (owner explicitly approves the current text for GMB-5 to eventually
+    publish). Editing an APPROVED draft moves it back to EDITED — the
+    owner's own edit action IS the required explicit transition out of
+    APPROVED (see `GmbReplyGenerationService.edit`); an AI regeneration
+    is never allowed to make that transition silently (see
+    `GmbReplyGenerationService._run_generation`'s approved-draft guard).
+    """
+
+    GENERATED = "GENERATED"
+    EDITED = "EDITED"
+    APPROVED = "APPROVED"
+
+
 class GmbPostType(str, Enum):
     """Google Business Profile post categories generation supports
     (AI-COMMON-4). A deliberately small, closed set of the three

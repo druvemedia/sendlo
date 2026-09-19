@@ -39,6 +39,7 @@ from sendlo_shared.exceptions import (
     ExternalServiceException,
     NotFoundException,
     RateLimitException,
+    ValidationException,
 )
 from sendlo_shared.redis import RedisClient
 from tests.fake_google_client import FakeGoogleBusinessProfileClient
@@ -475,3 +476,426 @@ async def test_deleting_the_review_cascades_to_reply_attempts(db_session):
         select(GmbReplyGenerationAttempt).where(GmbReplyGenerationAttempt.gmb_review_id == review.id)
     )
     assert list(remaining) == []
+
+
+# ----------------------------------------------------------------------
+# GMB-4: retention interaction — expired/deleted review, expired profile
+# Content, and confirmation generation never extends any retention clock.
+# ----------------------------------------------------------------------
+async def test_generation_rejected_for_a_review_that_no_longer_exists(db_session):
+    """An expired `GmbReview` is hard-DELETED (see that model's own
+    docstring) — there is no separate "expired" state to check; a missing
+    row already IS the controlled error GMB-4 Step 11 asks for."""
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    review_id = review.id
+    await db_session.delete(await db_session.get(GmbReview, review_id))
+    await db_session.flush()
+    service = _make_service(db_session, generator=RecordingGenerator())
+
+    with pytest.raises(NotFoundException):
+        await service.generate(user_id=owner_id, review_id=review_id, regenerate=False)
+
+
+async def test_expired_location_profile_content_is_not_sent_to_ai(db_session):
+    """GMB-4 fix: `_load_owned_review` now applies opportunistic Content-
+    expiry to the location lookup — an expired `display_name` must not
+    leak into the AI input as the `business_name` fallback; it must
+    degrade to the same "our business" fallback a never-synced location
+    already uses."""
+    owner_id = uuid.uuid4()
+    location, review = await _enabled_location_with_review(db_session, owner_id)
+    assert location.display_name is not None  # sanity: it WOULD leak without the fix
+    location.google_content_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    await db_session.flush()
+
+    generator = RecordingGenerator()
+    service = _make_service(db_session, generator=generator)
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    assert generator.last_input.business_name == "our business"
+
+
+async def test_business_context_name_still_used_even_with_expired_profile_content(db_session):
+    """The safe fallback only degrades the GOOGLE-derived name — a
+    Sendlo/admin-owned `GmbBusinessContext.business_name` is never
+    Content and must keep working regardless of profile expiry."""
+    owner_id = uuid.uuid4()
+    location, review = await _enabled_location_with_review(db_session, owner_id)
+    await BusinessContextRepository(db_session).upsert(
+        gmb_location_id=location.id, admin_id=uuid.uuid4(), business_name="The Real Cafe"
+    )
+    location.google_content_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    await db_session.flush()
+
+    generator = RecordingGenerator()
+    service = _make_service(db_session, generator=generator)
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    assert generator.last_input.business_name == "The Real Cafe"
+
+
+async def test_generation_does_not_extend_review_content_retention(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    original_expiry = review.content_retention_expires_at
+    service = _make_service(db_session, generator=RecordingGenerator())
+
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    reloaded = await db_session.get(GmbReview, review.id)
+    assert reloaded.content_retention_expires_at == original_expiry
+
+
+async def test_generation_does_not_touch_the_oauth_connection(db_session):
+    owner_id = uuid.uuid4()
+    location, review = await _enabled_location_with_review(db_session, owner_id)
+    account_id = location.gmb_account_id
+    service = _make_service(db_session, generator=RecordingGenerator())
+
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    from app.models.gmb_account import GmbAccount
+
+    account = await db_session.get(GmbAccount, account_id)
+    assert account.connected is True
+
+
+# ----------------------------------------------------------------------
+# GMB-4: Google reply state vs Sendlo workflow state stay independent.
+# ----------------------------------------------------------------------
+async def test_existing_google_reply_is_not_overwritten_by_generation(db_session):
+    owner_id = uuid.uuid4()
+    location, review = await _enabled_location_with_review(db_session, owner_id)
+    review_repo = GmbReviewRepository(db_session)
+    now = datetime.now(timezone.utc)
+    await review_repo.upsert_from_google(
+        gmb_location_id=location.id,
+        google_review_id=review.google_review_id,
+        google_review_resource=review.google_review_resource,
+        reviewer_display_name=review.reviewer_display_name,
+        reviewer_profile_photo_url=None,
+        reviewer_anonymous=False,
+        star_rating=review.star_rating,
+        comment=review.comment,
+        google_create_time=review.google_create_time,
+        google_update_time=now,
+        google_reply_comment="Thanks from the owner, via Google directly!",
+        google_reply_update_time=now,
+        google_reply_state="PENDING",
+        google_policy_violation=None,
+        google_review_reply_url="https://business.google.com/reply/x",
+        last_synced_at=now,
+        content_retention_expires_at=now + timedelta(days=30),
+    )
+    service = _make_service(db_session, generator=RecordingGenerator())
+
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    reloaded = await db_session.get(GmbReview, review.id)
+    assert reloaded.google_reply_comment == "Thanks from the owner, via Google directly!"
+    assert reloaded.google_reply_state == "PENDING"
+
+
+async def test_review_sync_does_not_destroy_a_generated_draft(db_session):
+    """A later GMB-3 sync pass for the SAME review (Google's `updateTime`
+    advanced) must never touch `GmbReplyGenerationAttempt` rows — sync only
+    ever writes `GmbReview`'s own columns."""
+    owner_id = uuid.uuid4()
+    location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    outcome = await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+    draft_text = outcome["reply"]["reply_text"]
+
+    review_repo = GmbReviewRepository(db_session)
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    await review_repo.upsert_from_google(
+        gmb_location_id=location.id,
+        google_review_id=review.google_review_id,
+        google_review_resource=review.google_review_resource,
+        reviewer_display_name=review.reviewer_display_name,
+        reviewer_profile_photo_url=None,
+        reviewer_anonymous=False,
+        star_rating=review.star_rating,
+        comment="Edited my review slightly.",
+        google_create_time=review.google_create_time,
+        google_update_time=later,
+        google_reply_comment=None,
+        google_reply_update_time=None,
+        google_reply_state=None,
+        google_policy_violation=None,
+        google_review_reply_url=None,
+        last_synced_at=later,
+        content_retention_expires_at=later + timedelta(days=30),
+    )
+
+    current = await GmbReplyGenerationAttemptRepository(db_session).get_current(review.id)
+    assert current is not None
+    assert (current.edited_text or current.generated_text) == draft_text
+
+
+async def test_review_sync_google_reply_state_change_does_not_corrupt_local_approval(db_session):
+    owner_id = uuid.uuid4()
+    location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+    await service.approve(user_id=owner_id, review_id=review.id)
+
+    review_repo = GmbReviewRepository(db_session)
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    await review_repo.upsert_from_google(
+        gmb_location_id=location.id,
+        google_review_id=review.google_review_id,
+        google_review_resource=review.google_review_resource,
+        reviewer_display_name=review.reviewer_display_name,
+        reviewer_profile_photo_url=None,
+        reviewer_anonymous=False,
+        star_rating=review.star_rating,
+        comment=review.comment,
+        google_create_time=review.google_create_time,
+        google_update_time=later,
+        google_reply_comment="A reply that appeared on Google",
+        google_reply_update_time=later,
+        google_reply_state="PENDING",
+        google_policy_violation=None,
+        google_review_reply_url=None,
+        last_synced_at=later,
+        content_retention_expires_at=later + timedelta(days=30),
+    )
+
+    current = await GmbReplyGenerationAttemptRepository(db_session).get_current(review.id)
+    assert current.workflow_status == "APPROVED"
+    assert current.approved_text is not None
+
+
+# ----------------------------------------------------------------------
+# GMB-4: owner editing.
+# ----------------------------------------------------------------------
+async def test_owner_can_edit_generated_draft(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    outcome = await service.edit(user_id=owner_id, review_id=review.id, reply_text="A custom owner reply.")
+
+    assert outcome["reply"]["reply_text"] == "A custom owner reply."
+    assert outcome["reply"]["workflow_status"] == "EDITED"
+    assert outcome["reply"]["edited_at"] is not None
+
+
+async def test_non_owner_cannot_edit(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    with pytest.raises(NotFoundException):
+        await service.edit(user_id=uuid.uuid4(), review_id=review.id, reply_text="Hijacked reply")
+
+
+async def test_editing_without_an_existing_draft_raises_not_found(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+
+    with pytest.raises(NotFoundException):
+        await service.edit(user_id=owner_id, review_id=review.id, reply_text="No draft yet")
+
+
+async def test_empty_edit_is_rejected(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    with pytest.raises(ValidationException):
+        await service.edit(user_id=owner_id, review_id=review.id, reply_text="   ")
+
+
+async def test_oversized_edit_is_rejected(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    with pytest.raises(ValidationException):
+        await service.edit(
+            user_id=owner_id, review_id=review.id, reply_text="x" * (service._settings.gmb_reply_ai_output_max_chars + 1)
+        )
+
+
+async def test_edit_with_control_characters_is_rejected(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    with pytest.raises(ValidationException):
+        await service.edit(user_id=owner_id, review_id=review.id, reply_text="Thanks!\x00\x01")
+
+
+async def test_edited_text_persists_and_is_returned_by_get_status(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+    await service.edit(user_id=owner_id, review_id=review.id, reply_text="Persisted edit text.")
+
+    status = await service.get_status(user_id=owner_id, review_id=review.id)
+
+    assert status["reply"]["reply_text"] == "Persisted edit text."
+
+
+# ----------------------------------------------------------------------
+# GMB-4: approval.
+# ----------------------------------------------------------------------
+async def test_owner_can_approve(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    outcome = await service.approve(user_id=owner_id, review_id=review.id)
+
+    assert outcome["reply"]["workflow_status"] == "APPROVED"
+    assert outcome["reply"]["approved_text"] == outcome["reply"]["reply_text"]
+    assert outcome["reply"]["approved_at"] is not None
+
+
+async def test_non_owner_cannot_approve(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    with pytest.raises(NotFoundException):
+        await service.approve(user_id=uuid.uuid4(), review_id=review.id)
+
+
+async def test_approving_without_a_draft_raises_not_found(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+
+    with pytest.raises(NotFoundException):
+        await service.approve(user_id=owner_id, review_id=review.id)
+
+
+async def test_approval_freezes_the_edited_text_exactly(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+    await service.edit(user_id=owner_id, review_id=review.id, reply_text="The exact approved wording.")
+
+    outcome = await service.approve(user_id=owner_id, review_id=review.id)
+
+    assert outcome["reply"]["approved_text"] == "The exact approved wording."
+
+
+async def test_approve_does_not_extend_location_content_expiry(db_session):
+    owner_id = uuid.uuid4()
+    location, review = await _enabled_location_with_review(db_session, owner_id)
+    original_expiry = location.google_content_expires_at
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    await service.approve(user_id=owner_id, review_id=review.id)
+
+    reloaded = await GmbLocationRepository(db_session).get_by_id(location.id)
+    assert reloaded.google_content_expires_at == original_expiry
+
+
+# ----------------------------------------------------------------------
+# GMB-4: regeneration-after-approval boundary.
+# ----------------------------------------------------------------------
+async def test_regenerate_is_blocked_after_approval(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    generator = RecordingGenerator()
+    service = _make_service(db_session, generator=generator)
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+    await service.approve(user_id=owner_id, review_id=review.id)
+
+    with pytest.raises(ConflictException):
+        await service.generate(user_id=owner_id, review_id=review.id, regenerate=True)
+    assert generator.calls == 1  # the blocked regenerate never reached the provider
+
+
+async def test_explicit_edit_after_approval_unblocks_regeneration(db_session):
+    """The owner's own `edit()` call is the ONLY sanctioned way out of
+    `APPROVED` — after it, regeneration works normally again."""
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    generator = RecordingGenerator()
+    service = _make_service(db_session, generator=generator)
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+    await service.approve(user_id=owner_id, review_id=review.id)
+
+    await service.edit(user_id=owner_id, review_id=review.id, reply_text="Changed my mind on the wording.")
+    outcome = await service.generate(user_id=owner_id, review_id=review.id, regenerate=True)
+
+    assert generator.calls == 2
+    assert outcome["reply"]["workflow_status"] == "GENERATED"
+    assert outcome["reply"]["attempt"] == 2
+
+
+async def test_approval_does_not_call_google(db_session):
+    """No Google write client method exists to call — `approve()`'s only
+    dependencies are the local repositories; asserting this directly
+    documents the boundary GMB-4 Step 20 requires."""
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    import inspect
+
+    assert "google" not in inspect.signature(service.approve).parameters
+    assert not hasattr(service, "_google")
+    await service.approve(user_id=owner_id, review_id=review.id)  # completes with no Google dependency at all
+
+
+# ----------------------------------------------------------------------
+# GMB-4: concurrency.
+# ----------------------------------------------------------------------
+async def test_concurrent_edit_one_succeeds_one_gets_conflict(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    redis = RedisClient(get_settings().redis_url)
+    lock_key = f"gmb-reply-gen:{review.id}"
+    held = await redis.acquire_idempotency_lock(lock_key, ttl_seconds=30)
+    assert held is True
+    try:
+        edit_service = _make_service(db_session, generator=RecordingGenerator(), redis=redis)
+        with pytest.raises(ConflictException):
+            await edit_service.edit(user_id=owner_id, review_id=review.id, reply_text="Racing edit")
+    finally:
+        await redis.release_idempotency_lock(lock_key)
+
+
+async def test_approve_races_with_an_in_flight_generation_and_gets_conflict(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    redis = RedisClient(get_settings().redis_url)
+    lock_key = f"gmb-reply-gen:{review.id}"
+    held = await redis.acquire_idempotency_lock(lock_key, ttl_seconds=30)
+    assert held is True
+    try:
+        approve_service = _make_service(db_session, generator=RecordingGenerator(), redis=redis)
+        with pytest.raises(ConflictException):
+            await approve_service.approve(user_id=owner_id, review_id=review.id)
+    finally:
+        await redis.release_idempotency_lock(lock_key)
+
+
+# ----------------------------------------------------------------------
+# GMB-4: Google publishing boundary — static guard.
+# ----------------------------------------------------------------------

@@ -21,6 +21,20 @@ Failure isolation: a FAILED row is persisted and explicitly COMMITTED
 before raising, so it survives the 502 (the request session's own later
 rollback becomes a no-op) — exactly review-service's documented pattern
 (see `ReviewGenerationService._fail`).
+
+--- GMB-4: owner edit/approve — still NO Google publishing ---
+`edit()`/`approve()` add the business-owner workflow on top of the
+AI-COMMON-3 generation flow above: inspect the AI draft, edit it, approve
+it. They mutate the CURRENT attempt row in place (never create a new one —
+only `generate(regenerate=True)` does that) and share its exact
+`gmb-reply-gen:{review_id}` lock, so an edit/approve can never race a
+regeneration into an inconsistent state (see `_locked_current_draft`).
+Neither method calls the AI generator, Google, or extends any Content-
+retention window. See `GmbReplyWorkflowStatus` for the state machine and
+`GmbReview`'s own module docstring for why an expired review's Content
+needs no separate check here (an expired row is already gone, so ownership
+lookups on it already 404) — publishing an approved reply to Google is
+GMB-5's job, not this file's.
 """
 
 from __future__ import annotations
@@ -35,7 +49,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.models.enums import AutomationStatus, GmbReplyGenerationStatus
+from app.models.enums import AutomationStatus, GmbReplyGenerationStatus, GmbReplyWorkflowStatus
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
 from app.models.gmb_review import GmbReview
@@ -48,12 +62,14 @@ from app.repositories.gmb_reply_generation_attempt_repository import (
 from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.services.ai.input import GMBReplyGenerationInput
 from app.services.ai.port import GMBReviewReplyGenerator
+from app.services.ai.reply_validation import validate_edited_reply_text
 from sendlo_ai import AIErrorKind, ProviderError, is_retryable_hint
 from sendlo_shared.exceptions import (
     ConflictException,
     ExternalServiceException,
     NotFoundException,
     RateLimitException,
+    ValidationException,
 )
 from sendlo_shared.logging import get_logger
 from sendlo_shared.redis import RedisClient
@@ -90,11 +106,28 @@ class GmbReplyGenerationService:
     async def _load_owned_review(
         self, *, user_id: uuid.UUID, review_id: uuid.UUID
     ) -> tuple[GmbReview, GmbLocation]:
+        """GMB-2/GMB-3 retention note: an expired `GmbReview` row is hard-
+        DELETED (not field-nulled — see that model's own docstring), so
+        `get_owned_by_user` returning `None` already IS the "review Content
+        expired" case GMB-4's own Step 11 asks for — no separate expiry
+        check is needed or possible here (there is nothing left to check).
+
+        `now=utcnow()` on the LOCATION lookup (GMB-4 fix): applies the same
+        opportunistic Business Profile Content-expiry clearing every other
+        GMB-2 read path applies (see `GmbLocationRepository
+        ._apply_content_expiry`) — without it, `_build_input` below could
+        still see a stale-but-not-yet-cleared `location.display_name` and
+        hand it to the AI generator after its retention window has already
+        passed. `location.display_name` is only ever a fallback (business
+        context's own `business_name` is preferred), so clearing it here
+        simply degrades to the existing "our business" fallback — see
+        `_build_input`.
+        """
         review = await self._reviews.get_owned_by_user(review_id=review_id, user_id=user_id)
         if review is None:
             raise NotFoundException("Review not found")
         location = await self._locations.get_owned_by_user(
-            location_id=review.gmb_location_id, user_id=user_id
+            location_id=review.gmb_location_id, user_id=user_id, now=utcnow()
         )
         if location is None:  # pragma: no cover - ownership already implies this exists
             raise NotFoundException("Review not found")
@@ -119,11 +152,13 @@ class GmbReplyGenerationService:
         if automation.status == AutomationStatus.AUTOMATION_DISABLED:
             raise ConflictException("AI reply generation is disabled for this location")
 
-        # Cheap gate — outside the lock.
+        # Cheap gates — outside the lock.
         if not regenerate:
             existing = await self._attempts.get_current(review.id)
             if existing is not None:
                 return self._outcome(existing)
+        else:
+            await self._reject_if_approved(review.id)
 
         # --- serialized critical section ---
         # TTL = chain deadline + an explicit safety margin, same formula as
@@ -139,20 +174,22 @@ class GmbReplyGenerationService:
             return await self._run_generation(review, location, regenerate=regenerate)
         finally:
             if backend_ok and acquired:
-                try:
-                    await self._redis.release_idempotency_lock(lock_key)
-                except Exception:  # noqa: BLE001 - lock release is best-effort
-                    pass
+                await self._release_lock(lock_key)
 
     async def _run_generation(
         self, review: GmbReview, location: GmbLocation, *, regenerate: bool
     ) -> dict:
         # Re-check inside the lock so two racing "generate" calls can't
-        # both create a first attempt.
+        # both create a first attempt, and so a regenerate racing against
+        # an in-flight `approve()` sees whichever finished first (both
+        # acquire the SAME `gmb-reply-gen:{review_id}` lock — see
+        # `edit`/`approve` below).
         if not regenerate:
             existing = await self._attempts.get_current(review.id)
             if existing is not None:
                 return self._outcome(existing)
+        else:
+            await self._reject_if_approved(review.id)
 
         total = await self._attempts.count_for_review(review.id)
         if total >= self._settings.gmb_reply_ai_max_attempts_per_review:
@@ -210,6 +247,7 @@ class GmbReplyGenerationService:
                 gmb_location_id=location.id,
                 attempt=attempt,
                 status=GmbReplyGenerationStatus.SUCCEEDED,
+                workflow_status=GmbReplyWorkflowStatus.GENERATED.value,
                 generated_text=text,
                 generated_text_char_count=len(text),
                 provider=result.provider,
@@ -273,6 +311,118 @@ class GmbReplyGenerationService:
         ) from cause
 
     # ------------------------------------------------------------------
+    # GMB-4: owner editing / approval — never calls the AI generator, never
+    # calls Google. Both share the SAME `gmb-reply-gen:{review_id}` lock
+    # `generate()` uses (see module docstring) so an edit/approve can never
+    # race a regeneration into an inconsistent `is_current` state (GMB-4
+    # Step 18's "approval cannot race with regeneration").
+    # ------------------------------------------------------------------
+    async def _reject_if_approved(self, gmb_review_id: uuid.UUID) -> None:
+        """A regeneration must never silently replace an owner-approved
+        draft (GMB-4 Step 9) — the only sanctioned way out of `APPROVED` is
+        the owner's own explicit `edit()` call. Checked both before AND
+        after lock acquisition (see `generate`/`_run_generation`), same
+        double-check shape already used for the `not regenerate` idempotent
+        gate above."""
+        current = await self._attempts.get_current(gmb_review_id)
+        if current is not None and current.workflow_status == GmbReplyWorkflowStatus.APPROVED.value:
+            raise ConflictException(
+                "This reply has already been approved. Edit it explicitly before requesting a new AI draft."
+            )
+
+    async def _locked_current_draft(self, review_id: uuid.UUID) -> tuple[GmbReplyGenerationAttempt, str, bool]:
+        """Shared acquire-lock-then-fetch-current-draft prelude for `edit`/
+        `approve`. Returns `(current_attempt, lock_key, lock_acquired)` —
+        caller is responsible for releasing the lock in a `finally:` block,
+        same convention `generate()` uses. Raises `ConflictException` if
+        the lock is held (a generation/edit/approve is already in flight)
+        and `NotFoundException` if there is no draft to act on."""
+        lock_key = f"gmb-reply-gen:{review_id}"
+        lock_ttl = int(self._settings.gmb_reply_ai_chain_timeout_seconds) + int(
+            self._settings.gmb_reply_ai_lock_ttl_margin_seconds
+        )
+        acquired, backend_ok = await self._acquire_lock(lock_key, lock_ttl)
+        if backend_ok and not acquired:
+            raise ConflictException("A reply operation is already in progress for this review")
+        try:
+            current = await self._attempts.get_current(review_id)
+        except Exception:
+            if backend_ok and acquired:
+                await self._release_lock(lock_key)
+            raise
+        if current is None or current.status != GmbReplyGenerationStatus.SUCCEEDED:
+            if backend_ok and acquired:
+                await self._release_lock(lock_key)
+            raise NotFoundException("No reply draft exists for this review")
+        return current, lock_key, (backend_ok and acquired)
+
+    async def _release_lock(self, lock_key: str) -> None:
+        try:
+            await self._redis.release_idempotency_lock(lock_key)
+        except Exception:  # noqa: BLE001 - lock release is best-effort
+            pass
+
+    async def edit(self, *, user_id: uuid.UUID, review_id: uuid.UUID, reply_text: str) -> dict:
+        """The business owner directly changes the current draft's text.
+        This is deliberately the ONLY way a draft moves back out of
+        `APPROVED` (see `GmbReplyWorkflowStatus`'s docstring) — an explicit
+        owner action, never an implicit side effect of anything else.
+        """
+        review, _location = await self._load_owned_review(user_id=user_id, review_id=review_id)
+        current, lock_key, should_release = await self._locked_current_draft(review.id)
+        try:
+            ok, reason = validate_edited_reply_text(
+                reply_text, max_chars=self._settings.gmb_reply_ai_output_max_chars
+            )
+            if not ok:
+                raise ValidationException(f"Invalid reply text ({reason})")
+
+            current.edited_text = reply_text
+            current.edited_at = utcnow()
+            current.workflow_status = GmbReplyWorkflowStatus.EDITED.value
+            await self._attempts.save(current)
+            await self._db.commit()
+            logger.info(
+                "gmb_reply_generation.edited",
+                extra={"review_id": str(review.id), "attempt": current.attempt},
+            )
+            return self._outcome(current)
+        finally:
+            if should_release:
+                await self._release_lock(lock_key)
+
+    async def approve(self, *, user_id: uuid.UUID, review_id: uuid.UUID) -> dict:
+        """Freezes the current effective text (the owner's own edit if one
+        exists, else the AI's original output) as `approved_text` — "the
+        business owner explicitly approved this exact text for the future
+        Google publishing operation" (GMB-4 Step 9). Does NOT call Google
+        and does NOT extend any Content-retention window — publishing is
+        GMB-5's job."""
+        review, _location = await self._load_owned_review(user_id=user_id, review_id=review_id)
+        current, lock_key, should_release = await self._locked_current_draft(review.id)
+        try:
+            effective_text = current.edited_text if current.edited_text is not None else current.generated_text
+            ok, reason = validate_edited_reply_text(
+                effective_text or "", max_chars=self._settings.gmb_reply_ai_output_max_chars
+            )
+            if not ok:  # pragma: no cover - defense in depth; generation/edit already enforce this
+                raise ValidationException(f"Cannot approve an invalid reply ({reason})")
+
+            current.approved_text = effective_text
+            current.approved_at = utcnow()
+            current.workflow_status = GmbReplyWorkflowStatus.APPROVED.value
+            await self._attempts.save(current)
+            await self._db.commit()
+            logger.info(
+                "gmb_reply_generation.approved",
+                extra={"review_id": str(review.id), "attempt": current.attempt},
+            )
+            return self._outcome(current)
+        finally:
+            if should_release:
+                await self._release_lock(lock_key)
+
+    # ------------------------------------------------------------------
     async def _build_input(
         self, review: GmbReview, location: GmbLocation
     ) -> GMBReplyGenerationInput:
@@ -300,15 +450,26 @@ class GmbReplyGenerationService:
 
     def _outcome(self, row: GmbReplyGenerationAttempt) -> dict:
         status = "ready" if row.status == GmbReplyGenerationStatus.SUCCEEDED else "failed"
+        # GMB-4: the "current" text is whatever the owner sees/would
+        # approve right now — their own edit if one exists, else the AI's
+        # original output. `approved_text`/`approved_at` are exposed
+        # separately as the frozen historical record of the last approval
+        # (see `GmbReplyGenerationAttempt`'s module docstring) — they can
+        # differ from `reply_text` if the owner edited again afterward.
+        effective_text = row.edited_text if row.edited_text is not None else row.generated_text
         return {
             "status": status,
             "reply": {
                 "attempt": row.attempt,
-                "reply_text": row.generated_text,
-                "char_count": row.generated_text_char_count,
+                "reply_text": effective_text,
+                "char_count": len(effective_text) if effective_text is not None else row.generated_text_char_count,
                 "provider": row.provider,
                 "model": row.model,
                 "created_at": row.created_at,
+                "workflow_status": row.workflow_status,
+                "edited_at": row.edited_at,
+                "approved_text": row.approved_text,
+                "approved_at": row.approved_at,
             }
             if status == "ready"
             else None,
