@@ -5,7 +5,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.business_context import GmbBusinessContext
+from app.models.business_context import DEFAULT_LANGUAGE, GmbBusinessContext
 
 
 class BusinessContextRepository:
@@ -25,8 +25,18 @@ class BusinessContextRepository:
             self._session.add(context)
 
         for field, value in fields.items():
+            if field == "language" and value is None:
+                # `language` is NOT NULL, and an explicit `null` is how a client says "clear it" (contract §5).
+                # A cleared language means the persisted default — never NULL, which the column rejects
+                # (on an existing row that was an IntegrityError → HTTP 500) and never "keep the old value".
+                value = DEFAULT_LANGUAGE
             setattr(context, field, value)
         context.created_by_admin_id = admin_id
 
         await self._session.flush()
+        # `updated_at` is `onupdate=func.now()` (a database-side value): after an UPDATE flush SQLAlchemy leaves it
+        # expired, and the response serialiser reading it would then lazy-load inside a non-async frame
+        # (MissingGreenlet → HTTP 500). Re-reading it here means the returned row is always fully loaded, so a
+        # successful update of an EXISTING row can be returned at all. (An INSERT already returns it.)
+        await self._session.refresh(context, attribute_names=["updated_at"])
         return context

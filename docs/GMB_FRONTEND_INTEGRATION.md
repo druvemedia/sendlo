@@ -181,16 +181,29 @@ Every field optional; **omitted fields are left unchanged** (server-side `exclud
 
 | field | type | required | nullable | default | max length | notes |
 |---|---|---|---|---|---|---|
-| `business_name` | string | no | yes | unset | — | |
-| `category` | string | no | yes | unset | — | |
-| `description` | string | no | yes | unset | — | |
-| `brand_tone` | string | no | yes | unset | — | |
-| `language` | string | no | yes | unset | — | BCP-47-ish free text, e.g. `"en"` |
-| `brand_instructions` | string | no | yes | unset | — | |
-| `forbidden_topics` | string[] | no | yes | unset | — | |
-| `preferred_phrases` | string[] | no | yes | unset | — | |
-| `sign_off` | string | no | yes | unset | — | |
-| `escalation_contact` | string | no | yes | unset | — | |
+| `business_name` | string | no | yes | unset | **255** | |
+| `category` | string | no | yes | unset | **255** | |
+| `description` | string | no | yes | unset | — (unlimited text) | |
+| `brand_tone` | string | no | yes | unset | **255** | |
+| `language` | string | no | yes | unset | **16** | BCP-47-ish free text, e.g. `"en"`. **`null` resets it to `"en"`** — see below; it is never stored as `null` |
+| `brand_instructions` | string | no | yes | unset | — (unlimited text) | |
+| `forbidden_topics` | string[] | no | yes | unset | **255 per element** | the array itself has no length limit; each element is validated individually |
+| `preferred_phrases` | string[] | no | yes | unset | **255 per element** | same as `forbidden_topics` |
+| `sign_off` | string | no | yes | unset | **255** | |
+| `escalation_contact` | string | no | yes | unset | **255** | |
+
+**`language: null` means "reset to `"en"`".** `language` is the one field that cannot be cleared to `null`, because the persisted value is never null (the response always carries a non-null string, see §6). An explicit `null` therefore resets it to the persisted default, `"en"` — it does **not** keep the previous language and does **not** return an error. Omitting the key still leaves the stored language unchanged. Every other nullable field clears to `null` exactly as described above. A frontend that lets the owner empty the language input can keep sending `null`; the response's `language` (`"en"`) is authoritative.
+
+**Length limits are enforced at request validation.** The maximums above count characters (not bytes) and equal the column widths. A value over its limit — including any single over-long element of `forbidden_topics` / `preferred_phrases` — is rejected with **HTTP 422** in the FastAPI/Pydantic-level shape (§6), before anything is written; nothing is truncated or normalised, and the stored context is left unchanged. For example:
+
+```jsonc
+// PUT .../context   { "business_name": "<256 characters>" }   →   422
+{ "success": false, "message": "Validation failed", "data": null,
+  "errors": [ { "field": "body.business_name", "message": "String should have at most 255 characters", "type": "string_too_long" } ],
+  "metadata": { "request_id": "..." } }
+// list element: "field": "body.forbidden_topics.2"  (the zero-based index of the offending element)
+// language:     "field": "body.language", "message": "String should have at most 16 characters"
+```
 
 ### `AutomationSettingsUpdateRequest` — `PUT /gmb/locations/{id}/automation`
 **Full replace** — every field has a default, so a bare `{}` body resets `status` to `AUTOMATION_ENABLED` and the rating range to `3–5` (this is a real behavior, not a hypothetical: sending only `{"status": "AUTOMATION_ENABLED"}` silently resets the rating range too if the caller intended to leave it alone).
@@ -301,7 +314,7 @@ Same fields as the request (see §5) plus:
 | `gmb_location_id` | UUID | no | |
 | `created_by_admin_id` | UUID | **yes** | always `null` in the current phase — admin-service integration for this field doesn't exist yet (route hardcodes `admin_id=None`) |
 | `updated_at` | datetime | no | |
-| `language` | string | no | **not nullable in the response** even though optional on the request — defaults to `"en"` server-side |
+| `language` | string | no | **not nullable in the response** even though optional on the request — defaults to `"en"` server-side, and a request `language: null` resets it to `"en"` (§5) |
 
 `GET /gmb/locations/{id}/context` returns **`data: null`** (still `success: true`, `200`) if no context has ever been saved for this location — this is a valid "empty" state, not an error. Frontend must render an empty-state form, not treat `null` data as a failure.
 
@@ -727,12 +740,14 @@ interface GmbBusinessContext {
 }
 
 // Partial-merge write — every field optional, omitted = "leave unchanged"
+// Max lengths (HTTP 422 if exceeded): business_name / category / brand_tone / sign_off / escalation_contact 255;
+// language 16; each forbidden_topics / preferred_phrases ELEMENT 255; description / brand_instructions unlimited.
 interface GmbBusinessContextUpsertRequest {
   business_name?: string | null;
   category?: string | null;
   description?: string | null;
   brand_tone?: string | null;
-  language?: string | null;
+  language?: string | null;   // null resets to "en" (never stored as null)
   brand_instructions?: string | null;
   forbidden_topics?: string[] | null;
   preferred_phrases?: string[] | null;

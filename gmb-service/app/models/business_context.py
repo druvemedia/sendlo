@@ -20,6 +20,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.models.base import Base
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
 
+# The persisted language default, and the column widths below, are named so the request schema
+# (`app/schemas/business_context.py`) and the repository share ONE definition with the table instead of
+# repeating literals. The VALUES are exactly what migration 0081fdd5e141 created — this is not a schema change.
+DEFAULT_LANGUAGE = "en"
+SHORT_TEXT_MAX_LENGTH = 255  # business_name, category, brand_tone, sign_off, escalation_contact, list elements
+LANGUAGE_MAX_LENGTH = 16
+
 
 class GmbBusinessContext(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     """Admin-managed business context for one `GmbLocation`. AI must never
@@ -35,16 +42,20 @@ class GmbBusinessContext(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         unique=True,
     )
 
-    business_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    category: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    business_name: Mapped[str | None] = mapped_column(String(SHORT_TEXT_MAX_LENGTH), nullable=True)
+    category: Mapped[str | None] = mapped_column(String(SHORT_TEXT_MAX_LENGTH), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    brand_tone: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    language: Mapped[str] = mapped_column(String(16), default="en", server_default="en")
+    brand_tone: Mapped[str | None] = mapped_column(String(SHORT_TEXT_MAX_LENGTH), nullable=True)
+    # NOT NULL, always: a client "clearing" the language resets it to `DEFAULT_LANGUAGE` (see
+    # `BusinessContextRepository.upsert`) — NULL is never stored.
+    language: Mapped[str] = mapped_column(
+        String(LANGUAGE_MAX_LENGTH), default=DEFAULT_LANGUAGE, server_default=DEFAULT_LANGUAGE
+    )
     brand_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
-    forbidden_topics: Mapped[list[str] | None] = mapped_column(ARRAY(String(255)), nullable=True)
-    preferred_phrases: Mapped[list[str] | None] = mapped_column(ARRAY(String(255)), nullable=True)
-    sign_off: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    escalation_contact: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    forbidden_topics: Mapped[list[str] | None] = mapped_column(ARRAY(String(SHORT_TEXT_MAX_LENGTH)), nullable=True)
+    preferred_phrases: Mapped[list[str] | None] = mapped_column(ARRAY(String(SHORT_TEXT_MAX_LENGTH)), nullable=True)
+    sign_off: Mapped[str | None] = mapped_column(String(SHORT_TEXT_MAX_LENGTH), nullable=True)
+    escalation_contact: Mapped[str | None] = mapped_column(String(SHORT_TEXT_MAX_LENGTH), nullable=True)
 
     # No FK to auth.users — same cross-schema convention as `user_id`
     # elsewhere; this is the admin-service admin user's id, not a creator's.
