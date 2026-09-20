@@ -193,11 +193,26 @@ class GmbReplyGenerationService:
     async def _load_owned_review(
         self, *, user_id: uuid.UUID, review_id: uuid.UUID
     ) -> tuple[GmbReview, GmbLocation]:
-        """GMB-2/GMB-3 retention note: an expired `GmbReview` row is hard-
+        """The single entry point every reply-workflow operation (get_status,
+        generate/regenerate, edit, approve, publish) uses to load its review,
+        so it is also the single place the review Content-retention boundary
+        is enforced.
+
+        GMB-2/GMB-3 retention note: an expired `GmbReview` row is hard-
         DELETED (not field-nulled — see that model's own docstring), so
         `get_owned_by_user` returning `None` already IS the "review Content
-        expired" case GMB-4's own Step 11 asks for — no separate expiry
-        check is needed or possible here (there is nothing left to check).
+        expired" case GMB-4's own Step 11 asks for.
+
+        GMB-9A FIX-A/B: the retention sweep deletes that row only on its next
+        pass, so between expiry and the sweep the row still exists. `now=` is
+        the repository's existing expiry filter (the same one the review
+        GET/LIST API paths use): a review whose `content_retention_expires_at`
+        has passed is treated as absent, raising the same "Review not found"
+        as a non-owned or already-deleted review — BEFORE any AI call, Google
+        call or token refresh can happen, so an expired review's Content and
+        Google resource identifier can never be used after their deadline.
+        Nothing is deleted or mutated here; physical deletion stays the
+        retention worker's job.
 
         `now=utcnow()` on the LOCATION lookup (GMB-4 fix): applies the same
         opportunistic Business Profile Content-expiry clearing every other
@@ -210,11 +225,12 @@ class GmbReplyGenerationService:
         simply degrades to the existing "our business" fallback — see
         `_build_input`.
         """
-        review = await self._reviews.get_owned_by_user(review_id=review_id, user_id=user_id)
+        now = utcnow()
+        review = await self._reviews.get_owned_by_user(review_id=review_id, user_id=user_id, now=now)
         if review is None:
             raise NotFoundException("Review not found")
         location = await self._locations.get_owned_by_user(
-            location_id=review.gmb_location_id, user_id=user_id, now=utcnow()
+            location_id=review.gmb_location_id, user_id=user_id, now=now
         )
         if location is None:  # pragma: no cover - ownership already implies this exists
             raise NotFoundException("Review not found")

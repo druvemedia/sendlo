@@ -32,7 +32,9 @@ from app.services.google_client import (
     GoogleRateLimitedError,
     GoogleResourceNotFoundError,
     GoogleBusinessProfileClient,
+    parse_review_media_items,
     parse_star_rating,
+    sanitize_google_url,
 )
 from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.event_bus import EventPublisher, GmbReviewDiscoveredEvent, GmbStatusChangedEvent
@@ -196,13 +198,21 @@ class ReviewSyncService:
         reply_update_time = _parse_rfc3339(reply.get("updateTime"))
         retention_expires_at = now + timedelta(days=self._settings.gmb_review_content_retention_days)
 
+        # GMB-9A: Google documents `profilePhotoUrl` as only populated for
+        # non-anonymous reviewers; an anonymous reviewer's photo is dropped
+        # here regardless, so it can never be stored or shown. Always
+        # overwritten (like every other field) so a reviewer who becomes
+        # anonymous loses a previously stored photo on the next sync.
+        is_anonymous = reviewer.get("isAnonymous")
+        profile_photo_url = None if is_anonymous is True else sanitize_google_url(reviewer.get("profilePhotoUrl"))
+
         return await self._reviews.upsert_from_google(
             gmb_location_id=location.id,
             google_review_id=google_review_id,
             google_review_resource=resource_name,
             reviewer_display_name=reviewer.get("displayName"),
-            reviewer_profile_photo_url=reviewer.get("profilePhotoUrl"),
-            reviewer_anonymous=reviewer.get("isAnonymous"),
+            reviewer_profile_photo_url=profile_photo_url,
+            reviewer_anonymous=is_anonymous,
             star_rating=parse_star_rating(raw.get("starRating")),
             comment=raw.get("comment"),
             google_create_time=create_time,
@@ -212,6 +222,9 @@ class ReviewSyncService:
             google_reply_state=reply.get("reviewReplyState"),
             google_policy_violation=reply.get("policyViolation"),
             google_review_reply_url=raw.get("reviewReplyUrl"),
+            # GMB-9A: overwritten on every sync — `[]` when Google returns
+            # none, so removed reviewer media disappears.
+            review_media_items=parse_review_media_items(raw.get("reviewMediaItems")),
             last_synced_at=now,
             content_retention_expires_at=retention_expires_at,
         )

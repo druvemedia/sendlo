@@ -916,3 +916,129 @@ async def test_approve_races_with_an_in_flight_generation_and_gets_conflict(db_s
 # ----------------------------------------------------------------------
 # GMB-4: Google publishing boundary — static guard.
 # ----------------------------------------------------------------------
+
+
+# ----------------------------------------------------------------------
+# GMB-9A FIX-A: generation obeys the review Content-expiry boundary
+# (`content_retention_expires_at <= now` => the review is unavailable),
+# the same boundary the review GET/LIST API paths already enforce. The
+# retention sweep deletes the row on its own schedule; until then an
+# expired-but-unswept row must not be usable for generation.
+# ----------------------------------------------------------------------
+async def _expire(db_session, review) -> None:
+    review.content_retention_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    await db_session.flush()
+
+
+async def test_unexpired_review_still_generates_after_expiry_guard(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    review.content_retention_expires_at = datetime.now(timezone.utc) + timedelta(seconds=30)  # about to expire, not yet
+    await db_session.flush()
+    generator = RecordingGenerator()
+    service = _make_service(db_session, generator=generator)
+
+    outcome = await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    assert outcome["status"] == "ready"
+    assert generator.calls == 1
+    assert len(await _rows(db_session, review.id)) == 1
+
+
+@pytest.mark.parametrize("regenerate", [False, True])
+async def test_expired_but_unswept_review_cannot_generate(db_session, regenerate):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    await _expire(db_session, review)
+    generator = RecordingGenerator()
+    service = _make_service(db_session, generator=generator)
+
+    with pytest.raises(NotFoundException, match="Review not found"):
+        await service.generate(user_id=owner_id, review_id=review.id, regenerate=regenerate)
+
+
+async def test_expired_review_never_invokes_the_ai_generator(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    await _expire(db_session, review)
+    generator = RecordingGenerator()
+    service = _make_service(db_session, generator=generator)
+
+    with pytest.raises(NotFoundException):
+        await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    assert generator.calls == 0
+    assert generator.last_input is None  # its Content was never even assembled into a prompt input
+
+
+async def test_expired_review_creates_no_attempt_and_leaves_the_row_untouched(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    await _expire(db_session, review)
+    comment_before, rating_before, expires_before = review.comment, review.star_rating, review.content_retention_expires_at
+    service = _make_service(db_session, generator=RecordingGenerator())
+
+    with pytest.raises(NotFoundException):
+        await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    assert await _rows(db_session, review.id) == []
+    still_there = await db_session.get(GmbReview, review.id)  # this path deletes nothing
+    assert still_there is not None
+    assert (still_there.comment, still_there.star_rating, still_there.content_retention_expires_at) == (
+        comment_before,
+        rating_before,
+        expires_before,
+    )
+
+
+async def test_review_expiring_after_a_draft_exists_blocks_further_generation_without_touching_the_draft(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    generator = RecordingGenerator()
+    service = _make_service(db_session, generator=generator)
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+    assert generator.calls == 1
+
+    await _expire(db_session, review)
+    for regenerate in (False, True):
+        with pytest.raises(NotFoundException, match="Review not found"):
+            await service.generate(user_id=owner_id, review_id=review.id, regenerate=regenerate)
+
+    assert generator.calls == 1  # no further AI call
+    rows = await _rows(db_session, review.id)
+    assert len(rows) == 1 and rows[0].is_current is True  # existing draft untouched, no new attempt
+
+
+async def test_expired_review_error_is_indistinguishable_from_a_non_owned_review(db_session):
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+
+    with pytest.raises(NotFoundException) as not_owned:
+        await service.generate(user_id=uuid.uuid4(), review_id=review.id, regenerate=False)
+    await _expire(db_session, review)
+    with pytest.raises(NotFoundException) as expired:
+        await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    assert str(expired.value) == str(not_owned.value)
+
+
+async def test_physically_deleted_review_still_behaves_as_before(db_session):
+    """After the retention sweep really deletes the row (attempts cascade
+    with it), generation raises the same not-found — unchanged behavior."""
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    generator = RecordingGenerator()
+    service = _make_service(db_session, generator=generator)
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+    await _expire(db_session, review)
+
+    deleted = await GmbReviewRepository(db_session).delete_expired_reviews(now=datetime.now(timezone.utc))
+    assert deleted == 1
+    review_id = review.id
+    db_session.expunge_all()
+
+    with pytest.raises(NotFoundException, match="Review not found"):
+        await service.generate(user_id=owner_id, review_id=review_id, regenerate=False)
+    assert await _rows(db_session, review_id) == []  # cascaded away with the review
+    assert generator.calls == 1

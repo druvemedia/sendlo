@@ -278,3 +278,120 @@ def test_location_response_exposes_review_sync_status_fields():
         assert data["review_sync_status"] == "PENDING"  # never synced by the worker yet
     finally:
         _cleanup(account_id)
+
+
+# ----------------------------------------------------------------------
+# GMB-9A: reviewer profile photo + media in the response
+# ----------------------------------------------------------------------
+def _update_review(review_id: str, **fields) -> None:
+    """Directly rewrites columns on a seeded review (committed), to stage
+    media / anonymous-reviewer / expiry states the seeding helper does not
+    parameterize."""
+
+    async def _impl() -> None:
+        from sqlalchemy import update
+
+        from app.models.gmb_review import GmbReview
+
+        async with database.session_scope() as session:
+            await session.execute(update(GmbReview).where(GmbReview.id == uuid.UUID(review_id)).values(**fields))
+        await database.dispose()
+
+    asyncio.run(_impl())
+
+
+_MEDIA = [
+    {"type": "IMAGE", "thumbnail_url": "https://lh3.googleusercontent.com/p/img1", "video_url": None, "label": "Dessert"},
+    {
+        "type": "VIDEO",
+        "thumbnail_url": "https://lh3.googleusercontent.com/p/vid-thumb",
+        "video_url": "https://video.googleusercontent.com/v/vid",
+        "label": None,
+    },
+]
+
+
+def test_review_response_without_media_has_empty_media_and_null_photo():
+    owner_id = uuid.uuid4()
+    location_id, review_id, account_id = _seed_location_with_review(owner_id)
+    try:
+        with TestClient(app) as client:
+            listed = client.get(f"/api/v1/gmb/locations/{location_id}/reviews", headers=_auth_header(owner_id))
+            single = client.get(f"/api/v1/gmb/reviews/{review_id}", headers=_auth_header(owner_id))
+        for review in (listed.json()["data"][0], single.json()["data"]):
+            assert review["media"] == []
+            assert review["reviewer_profile_photo_url"] is None
+    finally:
+        _cleanup(account_id)
+
+
+def test_review_response_exposes_media_and_photo_without_raw_google_fields():
+    owner_id = uuid.uuid4()
+    location_id, review_id, account_id = _seed_location_with_review(owner_id)
+    try:
+        _update_review(
+            review_id,
+            review_media_items=_MEDIA,
+            reviewer_profile_photo_url="https://lh3.googleusercontent.com/a/photo",
+            reviewer_anonymous=False,
+        )
+        with TestClient(app) as client:
+            listed = client.get(f"/api/v1/gmb/locations/{location_id}/reviews", headers=_auth_header(owner_id))
+            single = client.get(f"/api/v1/gmb/reviews/{review_id}", headers=_auth_header(owner_id))
+        for resp in (listed, single):
+            assert resp.status_code == 200, resp.text
+            for raw_key in ("thumbnailUrl", "thumbnailLabel", "videoUrl", "reviewMediaItems", "google_review_resource"):
+                assert raw_key not in resp.text
+        for review in (listed.json()["data"][0], single.json()["data"]):
+            assert review["reviewer_profile_photo_url"] == "https://lh3.googleusercontent.com/a/photo"
+            assert review["media"] == _MEDIA
+            assert [m["type"] for m in review["media"]] == ["IMAGE", "VIDEO"]
+            assert set(review["media"][0]) == {"type", "thumbnail_url", "video_url", "label"}
+            assert review["media"][0]["video_url"] is None  # nullable, present
+    finally:
+        _cleanup(account_id)
+
+
+def test_anonymous_reviewer_photo_is_never_exposed_even_if_a_stale_row_holds_one():
+    owner_id = uuid.uuid4()
+    location_id, review_id, account_id = _seed_location_with_review(owner_id)
+    try:
+        _update_review(
+            review_id,
+            reviewer_profile_photo_url="https://lh3.googleusercontent.com/a/stale-photo",
+            reviewer_anonymous=True,
+        )
+        with TestClient(app) as client:
+            listed = client.get(f"/api/v1/gmb/locations/{location_id}/reviews", headers=_auth_header(owner_id))
+            single = client.get(f"/api/v1/gmb/reviews/{review_id}", headers=_auth_header(owner_id))
+        assert listed.json()["data"][0]["reviewer_profile_photo_url"] is None
+        assert single.json()["data"]["reviewer_profile_photo_url"] is None
+        assert "stale-photo" not in listed.text and "stale-photo" not in single.text
+    finally:
+        _cleanup(account_id)
+
+
+def test_expired_review_api_does_not_expose_media():
+    """An expired review whose row the retention sweep has not deleted yet
+    must still 404 on get and vanish from the list (and its total) — its
+    media must not be served in that gap."""
+    from datetime import timedelta
+
+    owner_id = uuid.uuid4()
+    location_id, review_id, account_id = _seed_location_with_review(owner_id)
+    try:
+        _update_review(
+            review_id,
+            review_media_items=_MEDIA,
+            content_retention_expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+        )
+        with TestClient(app) as client:
+            listed = client.get(f"/api/v1/gmb/locations/{location_id}/reviews", headers=_auth_header(owner_id))
+            single = client.get(f"/api/v1/gmb/reviews/{review_id}", headers=_auth_header(owner_id))
+        assert single.status_code == 404
+        assert listed.status_code == 200
+        assert listed.json()["data"] == []
+        assert listed.json()["metadata"]["total"] == 0
+        assert "googleusercontent" not in single.text and "googleusercontent" not in listed.text
+    finally:
+        _cleanup(account_id)

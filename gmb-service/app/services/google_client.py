@@ -182,6 +182,94 @@ def parse_star_rating(value: str | None) -> int | None:
     return _STAR_RATING_VALUES.get(value)
 
 
+# --- GMB-9A: review media (v4 `reviewMediaItems[]`, added 2026-04-20) ---
+# Google documents exactly three fields per item — `thumbnailUrl` ("FIFE url
+# for the photo, or video thumbnail if `videoUrl` is present"),
+# `thumbnailLabel` (author-provided) and `videoUrl` (playable) — and NO
+# media id, format, attribution, or URL-lifetime guarantee, so none is
+# invented here. A `videoUrl` means VIDEO, otherwise IMAGE.
+#
+# Defensive bounds (Google documents no limit for any of these):
+#   - URLs: 2048 chars, the same bound this codebase already applies to
+#     every other Google URL column (`GmbReview.reviewer_profile_photo_url`,
+#     `google_review_reply_url`).
+#   - Label: 255 chars, this codebase's convention for short display strings
+#     (`reviewer_display_name`, `display_name`); it is cosmetic, so it is
+#     truncated rather than dropped.
+#   - Item count: 20 per review — a generous display bound; extra items are
+#     dropped (never the whole list) so one pathological review cannot bloat
+#     its row.
+# A URL is never truncated (a cut-off URL is a broken or different URL): an
+# item whose thumbnail or video URL is missing, non-http(s), or over-long is
+# dropped entirely instead, so an unplayable video is never mislabelled as an
+# IMAGE.
+MAX_REVIEW_MEDIA_ITEMS = 20
+MAX_REVIEW_MEDIA_URL_LENGTH = 2048
+MAX_REVIEW_MEDIA_LABEL_LENGTH = 255
+
+REVIEW_MEDIA_TYPE_IMAGE = "IMAGE"
+REVIEW_MEDIA_TYPE_VIDEO = "VIDEO"
+
+
+def sanitize_google_url(value: object) -> str | None:
+    """A trimmed `http(s)` URL within `MAX_REVIEW_MEDIA_URL_LENGTH`, else
+    `None`. Anything else — non-string, empty, another scheme (e.g.
+    `javascript:`), or over-long — is rejected rather than repaired.
+    """
+    if not isinstance(value, str):
+        return None
+    url = value.strip()
+    if not url or len(url) > MAX_REVIEW_MEDIA_URL_LENGTH:
+        return None
+    if not (url.startswith("https://") or url.startswith("http://")):
+        return None
+    return url
+
+
+def _sanitize_media_label(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    label = "".join(ch for ch in value if ch >= " " and ch != "\x7f").strip()
+    if not label:
+        return None
+    return label[:MAX_REVIEW_MEDIA_LABEL_LENGTH]
+
+
+def parse_review_media_items(raw_items: object) -> list[dict]:
+    """Normalize Google's `reviewMediaItems[]` into the shape stored on
+    `GmbReview.review_media_items` and served by the API:
+    `{"type": "IMAGE"|"VIDEO", "thumbnail_url": str, "video_url": str|None,
+    "label": str|None}`. Always returns a list — `[]` when the key is
+    absent, `null`, not a list, or every item was unusable — so the caller
+    can overwrite the stored value unconditionally on every sync.
+    """
+    if not isinstance(raw_items, list):
+        return []
+    items: list[dict] = []
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        thumbnail_url = sanitize_google_url(raw.get("thumbnailUrl"))
+        if thumbnail_url is None:
+            continue
+        raw_video_url = raw.get("videoUrl")
+        video_url = sanitize_google_url(raw_video_url)
+        has_video = isinstance(raw_video_url, str) and bool(raw_video_url.strip())
+        if has_video and video_url is None:
+            continue
+        items.append(
+            {
+                "type": REVIEW_MEDIA_TYPE_VIDEO if video_url else REVIEW_MEDIA_TYPE_IMAGE,
+                "thumbnail_url": thumbnail_url,
+                "video_url": video_url,
+                "label": _sanitize_media_label(raw.get("thumbnailLabel")),
+            }
+        )
+        if len(items) >= MAX_REVIEW_MEDIA_ITEMS:
+            break
+    return items
+
+
 class GoogleBusinessProfileClient:
     """Thin wrapper over Google's OAuth + Business Profile APIs for
     connecting a Google identity and discovering its locations.

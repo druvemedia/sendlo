@@ -13,6 +13,7 @@ from app.models.gmb_review import GmbReview
 from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_review_repository import GmbReviewRepository
 from sendlo_shared.exceptions import NotFoundException
+from sendlo_shared.utils import utcnow
 
 
 class ReviewQueryService:
@@ -26,10 +27,12 @@ class ReviewQueryService:
         location = await self._locations.get_owned_by_user(location_id=location_id, user_id=user_id)
         if location is None:
             raise NotFoundException("Google Business Profile location not found")
-        return await self._reviews.list_for_location(gmb_location_id=location_id, offset=offset, limit=limit)
+        return await self._reviews.list_for_location(
+            gmb_location_id=location_id, offset=offset, limit=limit, now=utcnow()
+        )
 
     async def get(self, *, user_id: uuid.UUID, review_id: uuid.UUID) -> GmbReview:
-        review = await self._reviews.get_owned_by_user(review_id=review_id, user_id=user_id)
+        review = await self._reviews.get_owned_by_user(review_id=review_id, user_id=user_id, now=utcnow())
         if review is None:
             raise NotFoundException("Review not found")
         return review

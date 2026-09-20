@@ -132,19 +132,36 @@ class GmbReviewRepository:
         review.google_review_reply_url = google_review_reply_url
         await self._session.flush()
 
-    async def get_owned_by_user(self, *, review_id: uuid.UUID, user_id: uuid.UUID) -> GmbReview | None:
+    async def get_owned_by_user(
+        self, *, review_id: uuid.UUID, user_id: uuid.UUID, now: datetime | None = None
+    ) -> GmbReview | None:
+        """`now` (GMB-9A) is opt-in, same convention as
+        `GmbLocationRepository.get_owned_by_user`: when given, a review whose
+        Content-retention window has already passed is treated as absent even
+        if the retention sweep has not physically deleted its row yet — so an
+        expired review's Content (including its media) is never served in the
+        gap between expiry and the sweep. Callers that omit it keep the
+        previous behavior exactly.
+        """
         stmt = (
             select(GmbReview)
             .join(GmbLocation, GmbLocation.id == GmbReview.gmb_location_id)
             .join(GmbAccount, GmbAccount.id == GmbLocation.gmb_account_id)
             .where(GmbReview.id == review_id, GmbAccount.user_id == user_id)
         )
+        if now is not None:
+            stmt = stmt.where(GmbReview.content_retention_expires_at > now)
         return await self._session.scalar(stmt)
 
     async def list_for_location(
-        self, *, gmb_location_id: uuid.UUID, offset: int, limit: int
+        self, *, gmb_location_id: uuid.UUID, offset: int, limit: int, now: datetime | None = None
     ) -> tuple[list[GmbReview], int]:
+        """`now` (GMB-9A): opt-in exclusion of reviews already past their
+        Content-retention window — applied to both the page and the total, so
+        pagination stays consistent. See `get_owned_by_user`."""
         filters = [GmbReview.gmb_location_id == gmb_location_id]
+        if now is not None:
+            filters.append(GmbReview.content_retention_expires_at > now)
         total = int(
             await self._session.scalar(select(func.count()).select_from(GmbReview).where(*filters)) or 0
         )

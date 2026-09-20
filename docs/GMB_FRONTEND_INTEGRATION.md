@@ -324,6 +324,7 @@ Unlike business context, `GET` here **never returns `null` data** — `GmbAutoma
 | `gmb_location_id` | UUID | no | |
 | `google_review_id` | string | no | Google's short review id |
 | `reviewer_display_name` | string | yes | |
+| `reviewer_profile_photo_url` | string | yes | **GMB-9A.** Google-hosted URL of the reviewer's profile photo. Always `null` when `reviewer_anonymous` is `true`, and `null` whenever Google supplied none (or a URL the backend rejected as unusable). See "Review media and reviewer photo" below. |
 | `reviewer_anonymous` | bool | yes | |
 | `star_rating` | int | yes | 1–5; `null` if Google reported `STAR_RATING_UNSPECIFIED` |
 | `comment` | string | yes | the review text itself |
@@ -332,10 +333,32 @@ Unlike business context, `GET` here **never returns `null` data** — `GmbAutoma
 | `google_reply_comment` | string | yes | **Google's own current reply state** (converges immediately after a successful `publish`, see §14) |
 | `google_reply_state` | string | yes | **plain string, Google's own enum** (`PENDING`/`REJECTED`/`APPROVED`/etc. per Google's 2026-04-01 API update) — never assume closed set |
 | `google_review_reply_url` | string | yes | |
+| `media` | `GmbReviewMediaItem[]` | **no** | **GMB-9A.** Photos/videos the reviewer attached. **Never `null`** — `[]` when the review has none. See below. |
 | `reply_state` | string | no | Sendlo's own lifecycle marker, currently always `"DISCOVERED"` in this phase — **not** the same thing as `GmbReplyResponse.workflow_status` (see below); do not conflate the two |
 | `last_synced_at` | datetime | no | |
 
 **Explicitly hidden**: `google_review_resource` (internal addressing detail), `google_policy_violation` (raw sub-object, inert pre-Phase-6). **No expiry field is exposed** because an expired review's entire row is hard-deleted — `GET /gmb/reviews/{id}` for an expired review simply **404s**, indistinguishable from "never existed" (see §15).
+
+#### Review media and reviewer photo (GMB-9A)
+
+`media` is the list of photos/videos the reviewer attached, in the order Google returned them. Each `GmbReviewMediaItem`:
+
+| field | type | nullable | notes |
+|---|---|---|---|
+| `type` | `"IMAGE"` \| `"VIDEO"` | no | `"VIDEO"` if and only if Google supplied a playable video URL; otherwise `"IMAGE"`. Do not infer the type from the URL. |
+| `thumbnail_url` | string | no | For an `IMAGE`, the photo itself. For a `VIDEO`, the video's poster frame — **not** playable. Always an `http(s)` URL. |
+| `video_url` | string | **yes** | Playable video URL. `null` for every `IMAGE`, non-`null` for every `VIDEO`. |
+| `label` | string | **yes** | Caption the reviewer gave the item. Often `null`; treat as optional, plain text (never HTML), at most 255 characters. |
+
+Behavior the frontend can rely on, and what it must not assume:
+
+- **Additive fields.** `reviewer_profile_photo_url` and `media` appear on both `GET /gmb/locations/{id}/reviews` (every item) and `GET /gmb/reviews/{id}`. Existing fields are unchanged. Render nothing extra when `media` is `[]`.
+- **No media identifier, format, or attribution field exists.** Google's review media carries none, so the API exposes none; do not key a list on anything but the array index (the list is replaced wholesale on every sync).
+- **At most 20 items per review.** The backend keeps the first 20 and drops the rest. It also drops any item without a usable `http(s)` thumbnail URL, so an item you receive always has a `thumbnail_url` you can try to render.
+- **Media changes on the next sync, not instantly.** The stored list is overwritten on every review sync (about every 30 minutes per location, or after `POST .../sync`). If the reviewer removes a photo, it disappears from `media` after the next sync — re-`GET` rather than caching a review's media for long.
+- **Anonymous reviewers** never have a profile photo (`reviewer_profile_photo_url` is `null` whenever `reviewer_anonymous` is `true`); show your own placeholder avatar.
+- **The backend never downloads, proxies, or stores the image/video bytes** — only Google's URLs. Load them directly from the URL in the response.
+- **Do not assume Google URLs are permanent.** Google documents no lifetime for these URLs, so an `<img>`/`<video>` that worked earlier may fail later. **Always handle load failure**: use the element's `onerror` (or equivalent) to swap in a neutral placeholder and never let a broken image break the review card's layout. Do not retry in a tight loop, and do not persist these URLs client-side (local storage, your own database, a CDN mirror) — re-fetch the review to get current ones. Mirroring the media would also fall outside Google's Business Profile content-retention rules.
 
 ### `GmbReplyStatusResponse` / `GmbReplyResponse` — every reply endpoint
 
@@ -568,6 +591,7 @@ APPROVED (or PUBLISH_FAILED) → POST .../publish → PUBLISHED | PUBLISH_FAILED
 
 Google Business Profile API policy caps how long Google-sourced ("Content") data may be stored (30 days, backend-enforced via `*_content_retention_days` settings, all capped at 30). Frontend implications:
 
+- **Review media and reviewer photo (GMB-9A)**: `media` and `reviewer_profile_photo_url` are part of the review row, so they follow the review's retention exactly — there is **no separate media retention clock**. When a review expires, its media and photo disappear with it (the review `404`s, below). From the moment a review passes its retention window the API stops returning it (`GET /gmb/reviews/{id}` → `404`, dropped from the list and from `metadata.total`), even if the background cleanup has not physically deleted the row yet.
 - **Reviews**: an expired review's **entire row is hard-deleted**, not partially nulled. `GET /gmb/reviews/{id}` for an expired review returns a plain **`404`**, indistinguishable from a review that never existed. A location that goes unsynced past its retention window loses its local review history entirely; the next successful sync re-discovers every review Google still returns as if brand-new (a fresh row, new id). **Never cache/persist a `review_id` client-side across long idle periods and expect it to remain resolvable** — always re-fetch the list rather than deep-linking to a stale id after an extended gap.
 - **Locations (profile content)**: `google_location_resource`, `google_account_resource`, and every Google-profile display field (`display_name`, `address`, `phone_number`, `website_uri`, `primary_category_name`, `regular_hours`, `business_status`, `place_id`, `is_verified`) are cleared to `null` **together** once `google_content_expires_at` passes — `GmbLocationResponse` rows are never deleted, just emptied of Google-derived fields, with `profile_sync_status` flipped to `"EXPIRED"`. **A location can legitimately show `enabled: true` with every profile field `null`** — the frontend must render this gracefully (e.g. "Profile data needs refreshing" rather than a broken/blank card) rather than assuming a `null` `display_name` means a data-loading bug.
   - **Recovery**: the location row itself is never deleted and its `id`/`enabled`/business-context/automation-settings survive — but once `google_location_resource` is `null`, no further review sync or profile refresh can run against it automatically. The owner must **re-run discovery** (`GET /gmb/accounts/{account_id}/locations`) to get current data; because the identifiers themselves are cleared, this is *not* guaranteed to reconcile back onto the exact same row — treat it as "the owner may need to re-select/re-enable the location" rather than assuming a silent, automatic recovery.
@@ -583,6 +607,7 @@ Google Business Profile API policy caps how long Google-sourced ("Content") data
 | In-flight request | — | — | Spinner/skeleton, disable the triggering control | — |
 | Empty locations list | 200 | `data: []` after `GET /gmb/accounts/{id}/locations` finds nothing (still calls Google live) | "No locations found for this Google account" empty state | Allow re-trigger (subject to 10/60s discover limit) |
 | Empty reviews list | 200 | `data: [], metadata.total: 0` | "No reviews yet" empty state | Offer manual sync trigger |
+| Review media / reviewer photo fails to load | — (browser-level failure of a Google-hosted URL) | The URL in `media[].thumbnail_url` / `video_url` / `reviewer_profile_photo_url` is unavailable or no longer valid (Google documents no URL lifetime) | Swap in a neutral placeholder via `onerror`; keep the card layout intact; no error toast | Re-`GET` the review to obtain current URLs; never retry in a tight loop |
 | Empty posts list | 200 | `data: [], metadata.total: 0` | "No posts yet" empty state | Offer "Generate a post" CTA |
 | No business context saved | 200 | `data: null` from `GET .../context` | Render an empty context form, not an error | — |
 | `401` | 401 | Missing/expired/invalid JWT | Redirect to login / trigger app-wide token refresh | Refresh once, then force re-login on repeat |
@@ -733,11 +758,19 @@ interface GmbAutomationSettingsUpdateRequest {
 }
 
 // ---- Reviews ----
+interface GmbReviewMediaItem {
+  type: "IMAGE" | "VIDEO";           // "VIDEO" iff video_url is present
+  thumbnail_url: string;             // the photo, or a video's poster frame — Google-hosted, not permanent
+  video_url: string | null;          // playable URL; null for IMAGE
+  label: string | null;              // reviewer's caption (≤255 chars)
+}
+
 interface GmbReview {
   id: string;
   gmb_location_id: string;
   google_review_id: string;
   reviewer_display_name: string | null;
+  reviewer_profile_photo_url: string | null;  // null when anonymous / none supplied
   reviewer_anonymous: boolean | null;
   star_rating: number | null;
   comment: string | null;
@@ -746,6 +779,7 @@ interface GmbReview {
   google_reply_comment: string | null;
   google_reply_state: string | null;   // Google's own open enum
   google_review_reply_url: string | null;
+  media: GmbReviewMediaItem[];          // never null; [] when the review has no media
   reply_state: string;                  // Sendlo lifecycle marker; currently always "DISCOVERED"
   last_synced_at: string;
 }
@@ -903,6 +937,13 @@ Authorization: Bearer <token>
 
 → 200 data: [ { "id": "...", "google_review_id": "...", "star_rating": 5,
                 "comment": "Great service!", "reviewer_display_name": "Jane D.",
+                "reviewer_profile_photo_url": "https://lh3.googleusercontent.com/a/...",
+                "media": [
+                  { "type": "IMAGE", "thumbnail_url": "https://lh3.googleusercontent.com/p/...",
+                    "video_url": null, "label": "The dessert" },
+                  { "type": "VIDEO", "thumbnail_url": "https://lh3.googleusercontent.com/p/...",
+                    "video_url": "https://video.googleusercontent.com/v/...", "label": null }
+                ],
                 "google_reply_comment": null, "reply_state": "DISCOVERED", ... } ]
       metadata: { "page": 1, "page_size": 20, "total": 3 }
 ```
