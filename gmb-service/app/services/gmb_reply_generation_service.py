@@ -948,13 +948,47 @@ class GmbReplyGenerationService:
 
     async def _acquire_lock(self, key: str, ttl: int) -> tuple[bool, bool]:
         """Returns (acquired, backend_ok). On backend error, proceed
-        unguarded — the partial-unique index is the backstop."""
+        unguarded — the partial-unique index is the backstop.
+
+        This fail-OPEN policy is deliberate and stays exactly as it is:
+        every caller of this method (`generate`/`edit`/`approve`/`publish`)
+        is a manual, owner-triggered HTTP request, where a human is right
+        there to notice and retry if two requests happen to race during a
+        Redis outage — see `_acquire_lock_fail_closed` below for why an
+        UNATTENDED caller must never get this same treatment."""
         try:
             got = await self._redis.acquire_idempotency_lock(key, ttl_seconds=ttl)
             return bool(got), True
         except Exception:  # noqa: BLE001
             logger.warning("gmb_reply_generation.lock_backend_unavailable", extra={"key": key})
             return True, False
+
+    async def _acquire_lock_fail_closed(self, key: str, ttl: int) -> bool:
+        """GMB-9E: NOT called anywhere in this codebase yet — this phase is
+        validation-only. Reserved for GMB-9F's automation path, which
+        `_acquire_lock` above is structurally unsafe for: that method
+        returns `(True, False)` on a Redis error, i.e. "proceed as if the
+        lock were acquired" — correct for a manual, human-initiated
+        request (see its own docstring), but exactly backwards for an
+        UNATTENDED one. A future automation worker/scanner that reused
+        `_acquire_lock` would treat "Redis is unreachable" as "safe to
+        auto-publish," letting a genuine backend outage silently defeat
+        the one thing standing between two racing automatic-publish
+        attempts.
+
+        This method fixes that by construction: it returns a single
+        `bool`, `True` only when the lock was actually, verifiably
+        acquired. Any failure to reach Redis — the exact same exception
+        `_acquire_lock` treats as "proceed" — is treated here as "did not
+        acquire," full stop; the caller must not proceed. No behavior of
+        any EXISTING manual endpoint changes by this method's mere
+        presence: nothing calls it, and `_acquire_lock` is untouched.
+        """
+        try:
+            return bool(await self._redis.acquire_idempotency_lock(key, ttl_seconds=ttl))
+        except Exception:  # noqa: BLE001
+            logger.warning("gmb_reply_generation.lock_backend_unavailable_fail_closed", extra={"key": key})
+            return False
 
 
 # ----------------------------------------------------------------------

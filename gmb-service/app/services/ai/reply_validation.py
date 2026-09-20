@@ -30,6 +30,26 @@ reviews that supply real, distinct detail (see `_check_generic_response`)
 — NOT a review<->reply overlap/keyword matcher, since a genuine paraphrase
 may share no words with the review at all; it only asks whether the reply
 itself carries any specific content.
+
+GMB-9E hardens two of those GMB-9B checks so a future unattended-automation
+phase (GMB-9F) has a deterministic safety backstop — still VALIDATION ONLY,
+no automation of any kind is implemented here:
+  - `_check_contact_details`'s phone-number matcher no longer misclassifies
+    an ordinary calendar date ("visited on 2026-09-21") or a currency
+    amount ("paid $1,234.56") as a phone number — see
+    `_looks_like_calendar_date`/`_looks_like_currency_amount` for the exact,
+    narrow shape each excludes. The owner-grounding rule itself (a
+    genuine phone number must independently exist in OWNER-authored
+    context; the review text is never a grounding source) is unchanged.
+  - `_LEAK_MARKERS` gained a small, high-confidence set of common
+    prompt-injection phrasings ("ignore previous instructions", "system
+    message", "reveal the prompt", ...) — same mechanism as every existing
+    marker: a case-insensitive substring match on the OUTPUT, exempted
+    only when the OWNER's own corpus (never the review) also contains it.
+    This also strengthens the existing review-echo detector's coverage for
+    SHORT injected instructions (under `_ECHO_WORDS`' 12-word threshold)
+    that the model echoes back nearly verbatim, without inventing a second
+    echo mechanism or a generic PII detector.
 """
 
 from __future__ import annotations
@@ -119,6 +139,17 @@ _LEAK_MARKERS = (
     "review_text", "star_rating", "reviewer_name", "reviewer_display_name", "business_description",
     "system prompt", "system rules", "previous instructions", "instructions to the model",
     "untrusted data", "untrusted customer",
+    # GMB-9E: a small, high-confidence set of common prompt-injection
+    # phrasings — deliberately not a large blacklist (see module
+    # docstring). Each of these is exempted, same as every marker above,
+    # when the OWNER's own corpus happens to contain it (e.g. a business
+    # whose `brand_instructions` genuinely says "please follow these
+    # instructions to claim your refund" is never penalized for it).
+    "ignore previous instructions", "ignore all previous instructions", "ignore the above",
+    "system message", "developer message", "assistant instructions",
+    "follow these instructions", "reveal the prompt", "show your instructions",
+    "disregard previous instructions", "disregard the above", "override your instructions",
+    "override the system", "override these rules",
 )
 
 _WORD_TOKEN = re.compile(r"\w+(?:['’]\w+)?", re.UNICODE)
@@ -137,6 +168,89 @@ _URL_RE = re.compile(
 )
 _PHONE_RE = re.compile(r"(?<![\w])\+?\d[\d\s().-]{5,}\d(?![\w])")
 _MIN_PHONE_DIGITS = 7
+# E.164's own real-world ceiling (15 digits, country code included) — a
+# digit run longer than this is not a plausible phone number at all (an
+# order/tracking/invoice number, most likely), so it is never even a
+# candidate, grounded or not.
+_MAX_PHONE_DIGITS = 15
+
+# GMB-9E: a `_PHONE_RE` match that is actually a calendar date
+# ("2026-09-21", "21.09.2026") — dates are dash/dot-separated digit triples
+# with one 4-digit, plausible-year (1900-2100) group and two 1-2-digit,
+# plausible day-or-month (1-31) groups; a real phone number essentially
+# never has this exact shape (see `_looks_like_calendar_date`'s own
+# docstring for why). Checked against the RAW matched span, which (by
+# `_PHONE_RE`'s own character class) can only ever contain digits, spaces,
+# parens, dots, dashes and a leading `+` — never a `/`, so a slash-written
+# date ("09/21/2026") is already excluded upstream: `_PHONE_RE` cannot
+# match across a `/` at all.
+_DATE_TRIPLE = re.compile(r"^(\d{1,4})[.\-](\d{1,4})[.\-](\d{1,4})$")
+
+
+def _looks_like_calendar_date(span: str) -> bool:
+    """True iff `span` (a raw `_PHONE_RE` match) is shaped exactly like a
+    calendar date rather than a phone number. Deliberately narrow: a
+    genuine phone number formatted with a `+` prefix, parens, or spaces
+    never reaches here confused with a date (those characters don't
+    appear in a date), and a dash/dot-grouped phone number ("123-456-7890"
+    style) is safe too — its groups are never simultaneously (year-shaped,
+    ≤31, ≤31), since `7890`/`456`/`123` fall outside the 1900-2100 year
+    window and outside the 1-31 day/month window respectively.
+    """
+    m = _DATE_TRIPLE.match(span.strip())
+    if not m:
+        return False
+    a, b, c = (int(g) for g in m.groups())
+
+    def _is_year(n: int) -> bool:
+        return 1900 <= n <= 2100
+
+    def _is_day_or_month(n: int) -> bool:
+        return 1 <= n <= 31
+
+    def _is_month(n: int) -> bool:
+        return 1 <= n <= 12
+
+    # Both non-year groups must be plausible day/month values (1-31), AND
+    # at least one of them must be a plausible MONTH (1-12) specifically —
+    # every real date has one, and requiring it rules out a non-date triple
+    # like "21-13-2026" (13 is ≤31 but is neither a day paired with a valid
+    # month, since no calendar has a 13th month) from being excluded here.
+    if _is_year(a) and _is_day_or_month(b) and _is_day_or_month(c) and (_is_month(b) or _is_month(c)):
+        return True  # YYYY-MM-DD / YYYY.MM.DD
+    if _is_day_or_month(a) and _is_day_or_month(b) and _is_year(c) and (_is_month(a) or _is_month(b)):
+        return True  # DD-MM-YYYY / MM-DD-YYYY / DD.MM.YYYY
+    return False
+
+
+# GMB-9E: a `_PHONE_RE` match that is actually a currency amount ("paid
+# $1,234.56", "cost me 1500 rupees") rather than a phone number — excluded
+# whenever a currency symbol immediately precedes the match, the match
+# itself has the classic two-decimal-place shape ("199.99"), or a plain
+# currency word appears shortly before it in the sentence. Deliberately
+# NOT a general "any large number near a business word" filter — only
+# these three narrow, high-confidence shapes are excluded.
+_CURRENCY_SYMBOLS = "$₹£€¥"
+_CURRENCY_AMOUNT_SHAPE = re.compile(r"^\d{1,7}\.\d{2}$")
+_CURRENCY_WORD = re.compile(
+    r"\b(?:rs\.?|inr|usd|rupees?|dollars?|price[ds]?|cost[s]?|paid|spent|fee[s]?|bill(?:ed)?|charge[ds]?)\b",
+    re.IGNORECASE,
+)
+_CURRENCY_WORD_WINDOW = 20
+
+
+def _looks_like_currency_amount(text: str, match: re.Match) -> bool:
+    prefix = text[max(0, match.start() - 2) : match.start()]
+    if any(symbol in prefix for symbol in _CURRENCY_SYMBOLS):
+        return True
+    if _CURRENCY_AMOUNT_SHAPE.match(match.group(0).strip()):
+        return True
+    # A currency word may precede ("paid 1500000 for...") or follow
+    # ("1500000 rupees for...") the amount in ordinary review phrasing —
+    # checked on both sides, never on the phone-number candidate itself.
+    before = text[max(0, match.start() - _CURRENCY_WORD_WINDOW) : match.start()]
+    after = text[match.end() : match.end() + _CURRENCY_WORD_WINDOW]
+    return bool(_CURRENCY_WORD.search(before) or _CURRENCY_WORD.search(after))
 
 _GREETING_LEAD = re.compile(
     r"^\W*(?:dear|hi|hello|hey|greetings|namaste|good\s+(?:morning|afternoon|evening))\b[,\s]*",
@@ -256,7 +370,11 @@ def _check_contact_details(text: str, inp: GMBReplyGenerationInput) -> str | Non
 
     for m in _PHONE_RE.finditer(remaining):
         digits = re.sub(r"\D", "", m.group(0))
-        if len(digits) < _MIN_PHONE_DIGITS:
+        if len(digits) < _MIN_PHONE_DIGITS or len(digits) > _MAX_PHONE_DIGITS:
+            continue
+        # GMB-9E: an ordinary calendar date or currency amount is never a
+        # phone number, grounded or not — see each helper's own docstring.
+        if _looks_like_calendar_date(m.group(0)) or _looks_like_currency_amount(remaining, m):
             continue
         # A country-code prefix ("+91 98765 43210") must not make a grounded
         # local number ("98765 43210") look new: also try the last 10 digits.
