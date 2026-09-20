@@ -411,3 +411,70 @@ def test_free_idioms_are_not_treated_as_offers(reply):
 ])
 def test_real_free_offers_are_still_rejected(reply):
     assert _ok(reply, reviewer_display_name=None) == (False, "unsupported_offer")
+
+
+# ----------------------------------------------------------------------
+# I. Anti-generic check (Step 9) — a detailed review deserves more than
+# boilerplate gratitude. NOT a review<->reply overlap check.
+# ----------------------------------------------------------------------
+_DETAILED_REVIEW = (
+    "We came in for a haircut and the stylist Priya recommended a completely different fringe "
+    "that suited my face shape perfectly, and the head massage before the wash was incredibly relaxing"
+)
+_REPEATED_REVIEW = "The staff were kind. " * 20  # long, but only one distinct content word
+
+
+def test_generic_reply_to_a_detailed_review_is_rejected():
+    generic = (
+        "Thank you so much for the kind words. We really appreciate you taking the time to "
+        "share your experience with us and hope to see you again soon!"
+    )
+    assert _ok(generic, review_text=_DETAILED_REVIEW) == (False, "generic_response")
+
+
+def test_specific_reply_to_a_detailed_review_is_accepted_even_without_shared_words():
+    # Proves this is not a review<->reply keyword/overlap matcher: none of
+    # these words appear in _DETAILED_REVIEW, but the reply still carries
+    # its own specific content (plus a business-description-sourced detail).
+    specific = (
+        "So glad the new style worked out well for you, Priya, and that the relaxing finish was "
+        "just what you needed. We love using our expertise to make sure every visit feels tailored to you."
+    )
+    assert _ok(
+        specific,
+        review_text=_DETAILED_REVIEW,
+        business_description="Our salon specializes in personalized color consultations.",
+    ) == (True, None)
+
+
+def test_reply_built_only_from_identifiers_and_gratitude_words_is_rejected():
+    generic = (
+        "Thank you, Priya Singh, for the kind words. Skyra Unisex Salon really appreciates "
+        "your visit and we hope to see you again soon. - The Skyra Team"
+    )
+    assert _ok(
+        generic, review_text=_DETAILED_REVIEW, sign_off="- The Skyra Team"
+    ) == (False, "generic_response")
+
+
+def test_generic_reply_to_a_short_review_is_accepted():
+    # Step 9: never reject a short/rating-only review for "lacking detail".
+    generic = "Thank you for the kind words. We really appreciate you taking the time to share this."
+    assert _ok(generic, review_text="Loved the haircut, very friendly staff!") == (True, None)
+
+
+def test_generic_reply_to_a_rating_only_review_is_accepted():
+    generic = "Thank you for the kind words. We really appreciate you taking the time to share this."
+    assert _ok(generic, review_text=None, star_rating=5) == (True, None)
+
+
+def test_generic_reply_to_a_long_but_repetitive_review_is_accepted():
+    # High word count, but only one distinct content word ("staff") — never
+    # satisfies the distinctiveness bar, so this is not "meaningful detail".
+    generic = "Thank you for the kind words. We really appreciate you taking the time to share this."
+    assert _ok(generic, review_text=_REPEATED_REVIEW) == (True, None)
+
+
+def test_concise_specific_reply_to_a_detailed_review_is_accepted():
+    concise = "So glad you loved the new fringe, Priya, and that the head massage was relaxing!"
+    assert _ok(concise, review_text=_DETAILED_REVIEW)[0] is True

@@ -23,9 +23,13 @@ every rule is kept low-false-positive on purpose — this is NOT a general
 LLM-safety layer): prompt-label leakage, verbatim echo of the review,
 URLs/emails/phone numbers not present in OWNER-authored context (review text
 is untrusted and never grounds one), forbidden topics, mechanical "Dear ..."
-salutations and `!!!`, and a greeting-name check (a name in a greeting
-position must be the supplied reviewer name — or a token of it — and no
-personal name may be invented when none was supplied).
+salutations and `!!!`, a greeting-name check (a name in a greeting position
+must be the supplied reviewer name — or a token of it — and no personal name
+may be invented when none was supplied), and an anti-generic check for
+reviews that supply real, distinct detail (see `_check_generic_response`)
+— NOT a review<->reply overlap/keyword matcher, since a genuine paraphrase
+may share no words with the review at all; it only asks whether the reply
+itself carries any specific content.
 """
 
 from __future__ import annotations
@@ -309,6 +313,91 @@ def _check_salutation_and_punctuation(text: str, inp: GMBReplyGenerationInput) -
     return None
 
 
+# ----------------------------------------------------------------------
+# Step 9: anti-generic check — a detailed review deserves more than
+# boilerplate gratitude ("Thank you for your review. We appreciate your
+# kind words."). Two deliberately narrow, deterministic signals, both
+# already available on the input:
+#
+#   1. Does the REVIEW supply real, distinct detail? Requires BOTH a
+#      minimum raw word count and a minimum number of DISTINCT content
+#      words, so neither a short review ("Loved the haircut, very
+#      friendly staff!") nor a long-but-repetitive one (the same phrase
+#      copy-pasted many times) can satisfy it.
+#   2. Does the REPLY carry any specific content of its own — once
+#      generic thank-you vocabulary and the business's own identifiers
+#      (business name, reviewer name, sign-off) are stripped?
+#
+# Deliberately NOT a review<->reply overlap check: a genuine paraphrase of
+# a detailed review may share zero literal words with it (see
+# `test_paraphrase_of_a_detailed_review_is_accepted`) — comparing reply
+# content against the review's own vocabulary would punish exactly the
+# paraphrasing the system prompt asks for. This only asks "does the reply
+# say anything specific at all", never "does it echo the review".
+# ----------------------------------------------------------------------
+_LETTER_WORD = re.compile(r"[A-Za-z]+")
+_CONTENT_WORD_MIN_LEN = 4
+_DETAIL_MIN_TOTAL_WORDS = 15
+_DETAIL_MIN_DISTINCTIVE_WORDS = 3
+_GENERIC_REPLY_MAX_CONTENT_WORDS = 1
+
+# Ordinary English function words and generic gratitude/review vocabulary
+# that carry no customer-specific meaning on their own. A small, static
+# stoplist — never compared against the review's own text (see above).
+_GENERIC_VOCAB = frozenset(
+    {
+        "this", "that", "these", "those", "were", "have", "with", "about",
+        "would", "could", "there", "their", "they", "them", "very", "just",
+        "also", "even", "much", "many", "some", "such", "only", "your",
+        "what", "which", "when", "then", "than", "here", "from", "into",
+        "over", "more", "most", "will", "shall", "been", "being", "made",
+        "thank", "thanks", "review", "reviews", "feedback", "experience",
+        "experiences", "appreciate", "appreciated", "kind", "words", "word",
+        "time", "taking", "share", "shared", "sharing", "glad", "happy",
+        "hope", "hoping", "again", "visit", "visiting", "look", "looking",
+        "forward", "welcome", "hear", "hearing", "wonderful", "great",
+        "good", "nice", "customer", "customers", "business", "service",
+        "services", "soon", "really", "truly", "always", "best", "love",
+        "loved", "loving", "means", "world", "grateful", "gratitude",
+        "valued", "value", "warm", "warmly", "sincerely", "team",
+        "everyone", "know", "knowing",
+    }
+)
+
+
+def _distinctive_words(text: str, *, exclude: frozenset[str] = frozenset()) -> set[str]:
+    """Distinct, lowercased, letters-only tokens of at least
+    `_CONTENT_WORD_MIN_LEN` characters, with `_GENERIC_VOCAB` and any
+    caller-supplied `exclude` set removed. Splitting on plain letter runs
+    (not `_WORD_TOKEN`'s apostrophe-aware tokenizer) means a contraction
+    like "we're"/"team's" degrades to short, harmless fragments
+    ("we"/"re", "team"/"s") instead of needing its own stoplist entry."""
+    return {
+        w
+        for w in (m.group(0).lower() for m in _LETTER_WORD.finditer(text))
+        if len(w) >= _CONTENT_WORD_MIN_LEN and w not in _GENERIC_VOCAB and w not in exclude
+    }
+
+
+def _has_meaningful_review_detail(inp: GMBReplyGenerationInput) -> bool:
+    text = (inp.review_text or "").strip()
+    if not text or len(text.split()) < _DETAIL_MIN_TOTAL_WORDS:
+        return False
+    return len(_distinctive_words(text)) >= _DETAIL_MIN_DISTINCTIVE_WORDS
+
+
+def _check_generic_response(text: str, inp: GMBReplyGenerationInput) -> str | None:
+    if not _has_meaningful_review_detail(inp):
+        return None
+    identifiers = _distinctive_words(
+        " ".join(filter(None, [inp.business_name, inp.reviewer_display_name, inp.sign_off]))
+    )
+    reply_content = _distinctive_words(text, exclude=identifiers)
+    if len(reply_content) <= _GENERIC_REPLY_MAX_CONTENT_WORDS:
+        return "generic_response"
+    return None
+
+
 def _validate_basic_shape(text: str, *, max_chars: int) -> tuple[bool, str | None]:
     """Structural checks shared by the AI-output validator and GMB-4's
     owner-edit validator below: emptiness, operational length bounds, and
@@ -348,6 +437,9 @@ def validate_reply_output(text: str, inp: GMBReplyGenerationInput) -> tuple[bool
             return False, "unsupported_offer"
 
     # GMB-9B — see the module docstring. Order: cheapest / most severe first.
+    # The anti-generic check runs last — it is a quality signal, not a
+    # safety one, and every more specific check above should get the
+    # chance to name a more precise reason first.
     for check in (
         lambda: _check_prompt_leakage(stripped, inp),
         lambda: _check_review_echo(stripped, inp),
@@ -355,6 +447,7 @@ def validate_reply_output(text: str, inp: GMBReplyGenerationInput) -> tuple[bool
         lambda: _check_forbidden_topics(lowered, inp),
         lambda: _check_salutation_and_punctuation(stripped, inp),
         lambda: _check_greeting_names(stripped, inp),
+        lambda: _check_generic_response(stripped, inp),
     ):
         reason = check()
         if reason is not None:
