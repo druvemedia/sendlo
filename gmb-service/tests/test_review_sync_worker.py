@@ -17,6 +17,7 @@ from sqlalchemy import delete
 
 from app.core.config import get_settings
 from app.db.session import database
+from app.models.enums import ReviewSyncStatus
 from app.models.gmb_account import GmbAccount
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_review import GmbReview
@@ -126,6 +127,55 @@ async def test_enabled_connected_location_is_synced(fake_google, fake_events):
             assert location.review_sync_status.value == "OK"
             assert location.last_review_sync_at is not None
             assert location.next_review_sync_at is not None
+    finally:
+        await _cleanup(location_id, account_id)
+
+
+async def test_manually_queued_pending_location_is_selected_and_transitions_to_a_terminal_status(fake_google, fake_events):
+    """GMB-HARDEN-I1 Phase 2, cases 13-14: a location put into `PENDING` via
+    `GmbLocationRepository.mark_queued` — the exact write `ReviewQueryService.request_sync` performs —
+    is selected by the UNMODIFIED `get_due_for_review_sync`/`_sync_one_location` exactly like any other
+    due location, and the worker's own UNMODIFIED completion logic still lands it on a real terminal
+    status (OK here), never leaving it stuck in PENDING."""
+    location_id, account_id, resource = await _create_location(enabled=True, account_connected=True)
+    fake_google.review_pages[resource] = [
+        {
+            "reviews": [
+                {
+                    "name": f"{resource}/reviews/rev-1",
+                    "reviewId": "rev-1",
+                    "reviewer": {"displayName": "Jane D.", "isAnonymous": False},
+                    "starRating": "FOUR",
+                    "comment": "Queued manually, then synced.",
+                    "createTime": "2026-08-01T00:00:00Z",
+                    "updateTime": "2026-08-01T00:00:00Z",
+                }
+            ]
+        }
+    ]
+    try:
+        async with database.session_scope() as session:
+            repo = GmbLocationRepository(session)
+            location = await repo.get_by_id(location_id)
+            # Simulate "already synced a while ago, not due again for a while" — exactly what
+            # `test_manual_sync_trigger_marks_location_due_now` above sets up for `mark_due_now`.
+            location.next_review_sync_at = datetime.now(timezone.utc) + timedelta(hours=1)
+            location.review_sync_status = ReviewSyncStatus.OK
+            await session.flush()
+        async with database.session_scope() as session:
+            repo = GmbLocationRepository(session)
+            location = await repo.get_by_id(location_id)
+            await repo.mark_queued(location)
+            assert location.review_sync_status == ReviewSyncStatus.PENDING  # arrange sanity check
+
+        processed = await review_sync_worker.run_once(settings=get_settings())
+
+        assert processed >= 1
+        assert fake_google.list_reviews_calls == 1
+        async with database.session_scope() as session:
+            location = await GmbLocationRepository(session).get_by_id(location_id)
+            assert location.review_sync_status.value == "OK"  # terminal, not stuck in PENDING
+            assert location.last_review_sync_at is not None
     finally:
         await _cleanup(location_id, account_id)
 

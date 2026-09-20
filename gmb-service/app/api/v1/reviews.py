@@ -15,8 +15,8 @@ from sendlo_shared.responses import ResponseMetadata, success_response
 
 router = APIRouter()
 
-# GMB-3: `request_sync` itself is cheap (a timestamp write — see
-# `ReviewQueryService.request_sync`/`mark_due_now`), but with no limit a
+# GMB-3: `request_sync` itself is cheap (a couple of ownership/eligibility reads plus a timestamp+status
+# write — see `ReviewQueryService.request_sync`/`GmbLocationRepository.mark_queued`), but with no limit a
 # caller could repeatedly mark a location "due now," bypassing the normal
 # `GMB_REVIEW_SYNC_INTERVAL_SECONDS` cadence and forcing the worker to hit
 # Google far more often than intended for that location (Step 13's "one
@@ -63,8 +63,12 @@ async def request_sync(
     review_service: ReviewQueryService = Depends(get_review_query_service),
 ) -> dict:
     """Marks the location due for the review-sync-worker's next poll pass
-    (within `GMB_REVIEW_SYNC_POLL_INTERVAL_SECONDS`) — does NOT call
-    Google inline in this request. See `ReviewQueryService.request_sync`.
+    (within `GMB_REVIEW_SYNC_POLL_INTERVAL_SECONDS`) and sets
+    `review_sync_status = PENDING` — does NOT call Google inline in this
+    request. Raises a 409 (via `ConflictException`) instead of queueing a
+    location the worker could never actually pick up — see
+    `ReviewQueryService.request_sync`'s own docstring for the exact
+    eligibility gate.
     """
     await review_service.request_sync(user_id=user_id, location_id=location_id)
     return success_response(message="Review sync queued")

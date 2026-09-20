@@ -170,8 +170,45 @@ class GmbLocationRepository:
         poll pass rather than performing any Google call inline in the
         HTTP request. Reuses the exact same due-scheduling mechanism as
         the regular interval, so no separate "manual sync queue" exists.
+
+        Retained UNCHANGED as its own method (GMB-HARDEN-I1 Phase 2): the
+        eligible path `ReviewQueryService.request_sync` actually takes now
+        is `mark_queued` below, which also sets `review_sync_status`. This
+        method still exists for anything that only ever wants the
+        scheduling half with no status implication.
         """
         location.next_review_sync_at = datetime.now(timezone.utc)
+        await self._session.flush()
+
+    async def mark_queued(self, location: GmbLocation) -> None:
+        """GMB-HARDEN-I1 Phase 2: the actual backing implementation of
+        `POST /gmb/locations/{id}/sync` for an ELIGIBLE location (see
+        `ReviewQueryService.request_sync`'s own eligibility gate — the
+        caller is responsible for confirming the location is actually
+        runnable by the worker before calling this; this method itself
+        performs no eligibility check and unconditionally writes both
+        fields).
+
+        Same due-scheduling write as `mark_due_now`, plus atomically
+        (one `flush`, both columns in the same UPDATE) setting
+        `review_sync_status = PENDING` — the SAME field the worker's own
+        terminal write (`ReviewSyncService.sync_location`) later
+        overwrites with OK/PARTIAL/FAILED. This is the one and only
+        change to `PENDING`'s contract meaning: it no longer means only
+        "never synced" — it now ALSO means "a sync is currently queued or
+        running for this location". No new enum value, no migration (see
+        `ReviewSyncStatus`'s own docstring, unchanged).
+
+        Deliberately NOT `save_review_sync_result`: that method's shape
+        (`status`, `error`, `synced_at`, `next_sync_at`) is the WORKER's
+        terminal write, made once a sync attempt has actually concluded —
+        reusing it here would require passing meaningless placeholder
+        values for `error`/`synced_at` for a request that has not run at
+        all yet. A clearly separate, narrowly-named method is safer than
+        overloading either existing one.
+        """
+        location.next_review_sync_at = datetime.now(timezone.utc)
+        location.review_sync_status = ReviewSyncStatus.PENDING
         await self._session.flush()
 
     async def save(self, location: GmbLocation) -> None:

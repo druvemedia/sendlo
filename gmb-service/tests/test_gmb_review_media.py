@@ -24,6 +24,7 @@ from app.services.google_client import (
     sanitize_google_url,
 )
 from app.services.review_query_service import ReviewQueryService
+from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
 from sendlo_shared.exceptions import NotFoundException
 from tests.fake_google_client import FakeGoogleBusinessProfileClient
@@ -324,7 +325,11 @@ async def test_expired_but_unswept_review_is_not_served(db_session):
     account_user_id = await db_session.scalar(
         text("select user_id from gmb.gmb_accounts where id = :id"), {"id": user_id}
     )
-    service = ReviewQueryService(location_repo=GmbLocationRepository(db_session), review_repo=review_repo)
+    service = ReviewQueryService(
+        location_repo=GmbLocationRepository(db_session),
+        review_repo=review_repo,
+        account_repo=GmbAccountRepository(db_session),
+    )
 
     assert (await service.get(user_id=account_user_id, review_id=stored.id)).review_media_items
     reviews, total = await service.list_for_location(

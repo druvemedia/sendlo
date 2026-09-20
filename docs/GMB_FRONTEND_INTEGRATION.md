@@ -145,7 +145,7 @@ All paths below are relative to `/api/v1` (i.e. prepend `/api/v1` for the real U
 | PUT | `/gmb/locations/{location_id}/automation` | Update review-reply automation settings | ✅ | none | 200 |
 | GET | `/gmb/locations/{location_id}/reviews` | List reviews for a location (paginated) | ✅ | none | 200 |
 | GET | `/gmb/reviews/{review_id}` | Get one review | ✅ | none | 200 |
-| POST | `/gmb/locations/{location_id}/sync` | Queue a manual review sync (async, not inline) | ✅ | 30/60s (`gmb-reviews-sync`) | 200 |
+| POST | `/gmb/locations/{location_id}/sync` | Queue a manual review sync (async, not inline) | ✅ | 30/60s (`gmb-reviews-sync`) | 200, or 409 if the location isn't currently runnable (disabled, account disconnected, or Content expired) — see the note right below this table |
 | POST | `/gmb/reviews/{review_id}/reply` | Generate an AI reply (idempotent — returns existing if present) | ✅ | 20/60s (`gmb-reply-generate`) | 200 |
 | POST | `/gmb/reviews/{review_id}/reply/regenerate` | Force a new AI reply attempt | ✅ | 20/60s (`gmb-reply-generate`, shared) | 200 |
 | GET | `/gmb/reviews/{review_id}/reply` | Get current reply draft/status | ✅ | none | 200 |
@@ -160,6 +160,8 @@ All paths below are relative to `/api/v1` (i.e. prepend `/api/v1` for the real U
 | POST | `/gmb/posts/{post_id}/publish` | Publish approved post to Google (no body) | ✅ | 10/60s (`gmb-post-publish`) | 200 |
 
 **This is the complete, verified endpoint surface as of the audited commit.** The task brief's "known surface" list was accurate except it omitted `POST /gmb/reviews/{review_id}/reply/regenerate`, which exists and is listed above. There is **no** `PATCH` or `DELETE` verb anywhere in this API (see §23).
+
+**`POST /gmb/locations/{id}/sync` eligibility gate.** Before queueing, the backend checks the SAME three conditions the review-sync worker itself requires to ever pick the location up: `enabled`, the owning Google account `connected`, and `google_location_resource` present (i.e. Business Profile Content not expired). A location failing any of them is refused outright — `409`, `{code:"CONFLICT", message:"This location can't be synced right now"}` — never silently queued into a `PENDING` the worker could never resolve. Deliberately **not** gated on `is_verified`: reading reviews has never required a verified location.
 
 Per-endpoint detail (request/response bodies, validation, conflict/not-found behavior) is in §5–§14 below, organized by resource rather than repeated 26 times.
 
@@ -299,10 +301,12 @@ Frontend error handling should read `message` for display and treat `errors[]` a
 | `last_profile_synced_at` | datetime | yes | only updates on a *successful* profile sync |
 | `profile_sync_status` | string enum | no | `"PENDING" \| "OK" \| "FAILED" \| "EXPIRED"` |
 | `profile_sync_error` | string | yes | sanitized message, never raw Google response/token |
-| `review_sync_status` | string enum | no | `"PENDING" \| "OK" \| "PARTIAL" \| "FAILED"` |
+| `review_sync_status` | string enum | no | `"PENDING" \| "OK" \| "PARTIAL" \| "FAILED"` — **`PENDING` means "never synced, OR a sync is currently queued/running"**, not only "never synced" (see the note below) |
 | `last_review_sync_at` | datetime | yes | |
-| `next_review_sync_at` | datetime | yes | when the worker will next attempt a sync — **not a promise reviews will change**, just scheduling info |
+| `next_review_sync_at` | datetime | yes | when the worker will next attempt a sync — **not a promise reviews will change, and not a reliable "just queued" signal either**: it is written both at queue time and at completion, so a naive "did this change" check cannot tell those two apart. Use `review_sync_status` for that instead (see below) |
 | `last_review_sync_error` | string | yes | sanitized |
+
+**Observing whether a queued sync has finished.** A successful `POST /gmb/locations/{id}/sync` atomically sets `review_sync_status = PENDING` (alongside `next_review_sync_at`). The review-sync worker later overwrites `review_sync_status` with a real terminal value — `OK`, `PARTIAL`, or `FAILED` — exactly as it already does for its own scheduled (non-manual) passes. The frontend's own polling pattern: after queueing, re-`GET` `/gmb/accounts/{account_id}/locations` (still the only read of this field; rate-limited 10/60s, so only on an explicit user action, never a timer) and treat the sync as finished the moment `review_sync_status` is anything other than `PENDING`. The worker wakes roughly every 60s (`GMB_REVIEW_SYNC_POLL_INTERVAL_SECONDS`, default) to look for due work, so a check immediately after queueing may still legitimately show `PENDING` for up to about a minute, plus however long the sync itself takes.
 
 **Explicitly hidden from this response** (never assume available): `google_account_resource` (internal, but note it's a *different* field from `google_location_resource`, which IS exposed).
 

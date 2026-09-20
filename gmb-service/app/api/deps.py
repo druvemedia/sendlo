@@ -73,6 +73,7 @@ def get_review_query_service(db: AsyncSession = Depends(get_db)) -> ReviewQueryS
     return ReviewQueryService(
         location_repo=GmbLocationRepository(db),
         review_repo=GmbReviewRepository(db),
+        account_repo=GmbAccountRepository(db),
     )
 
 

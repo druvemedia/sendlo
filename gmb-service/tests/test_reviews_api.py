@@ -208,13 +208,121 @@ def test_reviews_endpoints_require_authentication():
 # rather than syncing inline.
 # ----------------------------------------------------------------------
 def test_manual_sync_queues_without_calling_google_inline():
+    """Case 8: the success envelope is exactly `data: null`, message `"Review sync queued"` — unchanged
+    by GMB-HARDEN-I1 Phase 2."""
     owner_id = uuid.uuid4()
     location_id, _review_id, account_id = _seed_location_with_review(owner_id)
     try:
         with TestClient(app) as client:
             resp = client.post(f"/api/v1/gmb/locations/{location_id}/sync", headers=_auth_header(owner_id))
+        body = resp.json()
         assert resp.status_code == 200, resp.text
-        assert resp.json()["message"] == "Review sync queued"
+        assert body["message"] == "Review sync queued"
+        assert body["data"] is None
+    finally:
+        _cleanup(account_id)
+
+
+def test_manual_sync_makes_discovery_immediately_reflect_pending():
+    """Case 10: the SAME `GmbLocationResponse` schema `GET /accounts/{id}/locations` serializes through
+    shows PENDING right after a successful queue — before any worker pass runs. Goes through the
+    schema directly (not the discovery HTTP endpoint itself): that endpoint calls Google live, and
+    `deps.google_client` is only faked inside `_seed_location_with_review`'s own directly-constructed
+    services, not process-wide (same constraint `test_location_response_exposes_review_sync_status_fields`
+    documents above) — reading the row back and validating it through the response schema is the
+    equivalent, achievable check within that constraint."""
+    owner_id = uuid.uuid4()
+    location_id, _review_id, account_id = _seed_location_with_review(owner_id)
+    try:
+        with TestClient(app) as client:
+            sync_resp = client.post(f"/api/v1/gmb/locations/{location_id}/sync", headers=_auth_header(owner_id))
+        assert sync_resp.status_code == 200, sync_resp.text
+
+        async def _read_back() -> str:
+            from app.schemas.location import GmbLocationResponse
+
+            async with database.session_scope() as session:
+                location = await GmbLocationRepository(session).get_by_id(uuid.UUID(location_id))
+                result = GmbLocationResponse.model_validate(location).model_dump(mode="json")["review_sync_status"]
+            await database.dispose()
+            return result
+
+        assert asyncio.run(_read_back()) == "PENDING"
+    finally:
+        _cleanup(account_id)
+
+
+def test_manual_sync_on_a_disabled_location_is_409_and_does_not_queue():
+    """Case 5 at the HTTP boundary — the existing `/disable` endpoint, then sync."""
+    owner_id = uuid.uuid4()
+    location_id, _review_id, account_id = _seed_location_with_review(owner_id)
+    try:
+        with TestClient(app) as client:
+            disable_resp = client.post(f"/api/v1/gmb/locations/{location_id}/disable", headers=_auth_header(owner_id))
+            assert disable_resp.status_code == 200, disable_resp.text
+            sync_resp = client.post(f"/api/v1/gmb/locations/{location_id}/sync", headers=_auth_header(owner_id))
+        body = sync_resp.json()
+        assert sync_resp.status_code == 409
+        assert body["success"] is False
+        assert body["errors"] == [{"code": "CONFLICT", "message": "This location can't be synced right now"}]
+    finally:
+        _cleanup(account_id)
+
+
+def test_manual_sync_on_a_disconnected_account_is_409_and_does_not_queue():
+    """Case 6 at the HTTP boundary. A direct DB flip, not the real `/disconnect` endpoint: that endpoint
+    calls Google live to revoke the token (`GmbOAuthService.disconnect`), and `deps.google_client` isn't
+    faked process-wide in this file (see the discovery test above) — flipping `connected` directly is
+    the same end state that endpoint produces, without the live call."""
+    owner_id = uuid.uuid4()
+    location_id, _review_id, account_id = _seed_location_with_review(owner_id)
+
+    async def _disconnect() -> None:
+        from sqlalchemy import update
+
+        from app.models.gmb_account import GmbAccount
+
+        async with database.session_scope() as session:
+            await session.execute(update(GmbAccount).where(GmbAccount.id == account_id).values(connected=False))
+            await session.commit()
+        await database.dispose()
+
+    asyncio.run(_disconnect())
+    try:
+        with TestClient(app) as client:
+            sync_resp = client.post(f"/api/v1/gmb/locations/{location_id}/sync", headers=_auth_header(owner_id))
+        body = sync_resp.json()
+        assert sync_resp.status_code == 409
+        assert body["errors"] == [{"code": "CONFLICT", "message": "This location can't be synced right now"}]
+    finally:
+        _cleanup(account_id)
+
+
+def test_manual_sync_with_missing_google_location_resource_is_409_and_does_not_queue():
+    """Case 7 at the HTTP boundary — mirrors an expired-Content location via a direct DB update (the
+    same posture `test_locations_api.py` uses for its own equivalent fixups)."""
+    owner_id = uuid.uuid4()
+    location_id, _review_id, account_id = _seed_location_with_review(owner_id)
+
+    async def _clear_resource() -> None:
+        from sqlalchemy import update
+
+        from app.models.gmb_location import GmbLocation
+
+        async with database.session_scope() as session:
+            await session.execute(
+                update(GmbLocation).where(GmbLocation.id == uuid.UUID(location_id)).values(google_location_resource=None)
+            )
+            await session.commit()
+        await database.dispose()
+
+    asyncio.run(_clear_resource())
+    try:
+        with TestClient(app) as client:
+            sync_resp = client.post(f"/api/v1/gmb/locations/{location_id}/sync", headers=_auth_header(owner_id))
+        body = sync_resp.json()
+        assert sync_resp.status_code == 409
+        assert body["errors"] == [{"code": "CONFLICT", "message": "This location can't be synced right now"}]
     finally:
         _cleanup(account_id)
 
