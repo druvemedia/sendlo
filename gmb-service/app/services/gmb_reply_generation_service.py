@@ -106,9 +106,15 @@ from app.repositories.gmb_reply_generation_attempt_repository import (
     GmbReplyGenerationAttemptRepository,
 )
 from app.repositories.gmb_review_repository import GmbReviewRepository
-from app.services.ai.input import GMBReplyGenerationInput
+from app.services.ai.input import (
+    MAX_BUSINESS_DESCRIPTION_CHARS,
+    MAX_REVIEW_TEXT_CHARS,
+    GMBReplyGenerationInput,
+    truncate_text,
+)
 from app.services.ai.port import GMBReviewReplyGenerator
 from app.services.ai.reply_validation import validate_edited_reply_text
+from app.services.ai.reviewer_name import resolve_reviewer_name
 from app.services.google_client import (
     GoogleAuthExpiredError,
     GoogleBusinessProfileClient,
@@ -799,11 +805,23 @@ class GmbReplyGenerationService:
             or location.display_name
             or "our business"
         )
+        # GMB-9B: the reviewer name is vetted exactly ONCE, here. From this
+        # point on `reviewer_display_name` means "safe to address the
+        # reviewer by" (or None) for the prompt, the template provider, the
+        # validator and the redacted snapshot alike. Review text and the
+        # business description are bounded here too, so all of those see the
+        # same bounded text. Photo, media, timestamps and Google identifiers
+        # are deliberately never read into the input.
         return GMBReplyGenerationInput(
-            review_text=(review.comment or "").strip() or None,
+            review_text=truncate_text(review.comment, MAX_REVIEW_TEXT_CHARS),
             star_rating=review.star_rating,
-            reviewer_display_name=review.reviewer_display_name,
+            reviewer_display_name=resolve_reviewer_name(
+                review.reviewer_display_name, review.reviewer_anonymous
+            ),
             business_name=business_name,
+            business_description=truncate_text(
+                context.description if context else None, MAX_BUSINESS_DESCRIPTION_CHARS
+            ),
             category=context.category if context else None,
             brand_tone=context.brand_tone if context else None,
             brand_instructions=context.brand_instructions if context else None,
@@ -887,6 +905,11 @@ def _redacted_snapshot(inp: GMBReplyGenerationInput) -> dict:
         "has_review_text": bool(inp.review_text),
         "review_text_char_count": len(inp.review_text) if inp.review_text else 0,
         "has_reviewer_name": bool(inp.reviewer_display_name),
+        # GMB-9B: True iff a sanitized, usable reviewer name was supplied to
+        # the generator (never the name itself). Neither the review text,
+        # the reviewer name nor the business description is stored here.
+        "reviewer_name_used": bool(inp.reviewer_display_name),
+        "has_description": bool(inp.business_description),
         "forbidden_topics_count": len(inp.forbidden_topics),
         "preferred_phrases_count": len(inp.preferred_phrases),
         "has_sign_off": bool(inp.sign_off),

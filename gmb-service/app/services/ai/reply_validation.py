@@ -16,6 +16,16 @@ monetary offer/promise (discount, refund, free item, promo code) that
 does not trace back to anything in the grounded input. See
 `docs/AI_COMMON_ARCHITECTURE_AUDIT.md` §22/§24 for why a general
 fact-checking validator is not attempted.
+
+GMB-9B adds a few more narrow, deterministic checks (each rejection is one
+`reason` string; the router turns a rejection into its single fallback, so
+every rule is kept low-false-positive on purpose — this is NOT a general
+LLM-safety layer): prompt-label leakage, verbatim echo of the review,
+URLs/emails/phone numbers not present in OWNER-authored context (review text
+is untrusted and never grounds one), forbidden topics, mechanical "Dear ..."
+salutations and `!!!`, and a greeting-name check (a name in a greeting
+position must be the supplied reviewer name — or a token of it — and no
+personal name may be invented when none was supplied).
 """
 
 from __future__ import annotations
@@ -51,17 +61,252 @@ _OFFER_WORDS = (
     "free ", "voucher", "reimburse", "compensation", "gift card",
 )
 
+# GMB-9B: "free " is only an OFFER when it means "at no charge". These
+# everyday idioms contain it without offering anything ("please feel free to
+# reach out" is one of the most common sentences in an owner reply) and must
+# not trip the offer check; "a free coffee" / "free of charge" still do.
+_NON_OFFER_FREE = re.compile(
+    r"\bfeel free\b|\bfree to\b|\bfree of (?!charge)|\b(?:hassle|worry|stress|care|smoke|risk)[- ]free\b"
+)
+
 
 def _grounded_corpus_text(inp: GMBReplyGenerationInput) -> str:
     parts = [
         inp.review_text or "",
         inp.business_name,
         inp.category or "",
+        inp.business_description or "",
         inp.brand_instructions or "",
         inp.escalation_contact or "",
+        inp.sign_off or "",
         *inp.preferred_phrases,
     ]
     return " ".join(parts).lower()
+
+
+def _owner_corpus_text(inp: GMBReplyGenerationInput) -> str:
+    """Owner-authored grounding ONLY — deliberately WITHOUT the review text.
+    Used for URLs/emails/phone numbers, where an untrusted reviewer's own
+    "call me at ..." / "visit http://..." must never license repeating it.
+    """
+    parts = [
+        inp.business_name,
+        inp.category or "",
+        inp.business_description or "",
+        inp.brand_instructions or "",
+        inp.escalation_contact or "",
+        inp.sign_off or "",
+        *inp.preferred_phrases,
+    ]
+    return " ".join(parts).lower()
+
+
+# ----------------------------------------------------------------------
+# GMB-9B checks
+# ----------------------------------------------------------------------
+# Section labels / field names from the prompt. Uppercase labels are matched
+# case-SENSITIVELY (an ordinary sentence never shouts "BUSINESS CONTEXT");
+# the rest case-insensitively. A marker is ignored if the owner's own text
+# contains it.
+_LEAK_LABELS_CASE_SENSITIVE = (
+    "CUSTOMER REVIEW", "BUSINESS CONTEXT", "HARD RULES", "STYLE / RESPONSE RULES",
+)
+_LEAK_MARKERS = (
+    "review_text", "star_rating", "reviewer_name", "reviewer_display_name", "business_description",
+    "system prompt", "system rules", "previous instructions", "instructions to the model",
+    "untrusted data", "untrusted customer",
+)
+
+_WORD_TOKEN = re.compile(r"\w+(?:['’]\w+)?", re.UNICODE)
+_ECHO_WORDS = 12
+
+_EXCESS_PUNCTUATION = re.compile(r"[!?]{3,}")
+_DEAR_OPENER = re.compile(r"^\W*dear\b", re.IGNORECASE)
+_DEAR_WORD = re.compile(r"\bdear\b", re.IGNORECASE)
+
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", re.UNICODE)
+_URL_RE = re.compile(
+    r"(?:https?://|www\.)[^\s<>\"')\]]+"
+    r"|\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\."
+    r"(?:com|net|org|in|co|io|app|info|biz|me|uk|us|shop|store|online|site|xyz|link)\b(?:/[^\s<>\"')\]]*)?",
+    re.IGNORECASE,
+)
+_PHONE_RE = re.compile(r"(?<![\w])\+?\d[\d\s().-]{5,}\d(?![\w])")
+_MIN_PHONE_DIGITS = 7
+
+_GREETING_LEAD = re.compile(
+    r"^\W*(?:dear|hi|hello|hey|greetings|namaste|good\s+(?:morning|afternoon|evening))\b[,\s]*",
+    re.IGNORECASE,
+)
+_THANK_LEAD = re.compile(
+    r"(?:^|[.!?]\s+)(?:thank\s+you|thanks|many\s+thanks)(?:\s+(?:so|very)\s+much)?\s*,\s*",
+    re.IGNORECASE,
+)
+_ADDRESS_TOKEN = re.compile(r"([^\W\d_][\w'’\-]*)(\.?)", re.UNICODE)
+_MAX_ADDRESS_TOKENS = 3
+# Words that can follow a greeting/"Thank you," without being a name.
+_NOT_A_NAME = frozenset(
+    {
+        "there", "customer", "guest", "friend", "friends", "everyone", "all", "valued", "team", "folks",
+        "we", "our", "the", "it", "i", "you", "your", "this", "that", "what", "so", "and", "but", "for",
+        "thank", "thanks", "hope", "glad", "sorry", "please", "again", "wow", "such", "these", "those",
+    }
+)
+
+
+_NAME_WORD = re.compile(r"[^\W\d_][\w'’\-]*", re.UNICODE)
+
+
+def _name_tokens(text: str) -> set[str]:
+    """Case-folded word tokens, punctuation-free ("Anita," -> "anita",
+    "Jane D." -> {"jane", "d"})."""
+    return {m.group(0).strip("'’-").casefold() for m in _NAME_WORD.finditer(text)} - {""}
+
+
+def _addressee_after(text: str, start: int) -> list[str]:
+    """Up to `_MAX_ADDRESS_TOKENS` name-like tokens directly after a
+    greeting: consecutive capitalized (or uncased-script) words, stopping at
+    any punctuation except a single-letter initial's period. Lowercase words
+    ("there", "valued") and stop-words are not names."""
+    tokens: list[str] = []
+    pos = start
+    while len(tokens) < _MAX_ADDRESS_TOKENS:
+        m = _ADDRESS_TOKEN.match(text, pos)
+        if m is None:
+            break
+        word, dot = m.group(1), m.group(2)
+        first = word[0]
+        if first.islower() or word.casefold() in _NOT_A_NAME:
+            break
+        tokens.append(word)
+        end = m.end()
+        if dot and len(word) != 1:
+            break  # "Priya." — sentence end, not an initial
+        pos = end
+        if pos >= len(text) or not text[pos].isspace():
+            break
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+    return tokens
+
+
+def _greeting_addressees(text: str) -> list[list[str]]:
+    found: list[list[str]] = []
+    lead = _GREETING_LEAD.match(text)
+    if lead:
+        tokens = _addressee_after(text, lead.end())
+        if tokens:
+            found.append(tokens)
+    for m in _THANK_LEAD.finditer(text):
+        tokens = _addressee_after(text, m.end())
+        if tokens:
+            found.append(tokens)
+    return found
+
+
+def _check_greeting_names(text: str, inp: GMBReplyGenerationInput) -> str | None:
+    addressees = _greeting_addressees(text)
+    if not addressees:
+        return None
+    supplied = _name_tokens(inp.reviewer_display_name) if inp.reviewer_display_name else set()
+    # Business names / sign-offs are legitimate things to appear in a greeting
+    # or signature-like position ("Thank you, Skyra team"); never flag them.
+    owner_names = _name_tokens(" ".join([inp.business_name, inp.sign_off or ""]))
+    for tokens in addressees:
+        normalized = [t.strip(".'’-").casefold() for t in tokens]
+        if all(t in owner_names for t in normalized):
+            continue
+        if supplied:
+            if any(t not in supplied and t not in owner_names for t in normalized):
+                return "greeting_name_mismatch"
+        else:
+            return "invented_name"
+    return None
+
+
+def _norm_url(value: str) -> str:
+    text = value.lower()
+    text = re.sub(r"^https?://", "", text)
+    text = re.sub(r"^www\.", "", text)
+    return text.rstrip("/.,;:!?)")
+
+
+def _check_contact_details(text: str, inp: GMBReplyGenerationInput) -> str | None:
+    """URLs, emails and phone numbers must each already appear in
+    OWNER-authored context (escalation contact, sign-off, phrases,
+    instructions, description, business name). The review text is
+    untrusted and never grounds one."""
+    owner = _owner_corpus_text(inp)
+    owner_digits = re.sub(r"\D", "", owner)
+
+    remaining = text
+    for m in _EMAIL_RE.finditer(text):
+        if m.group(0).lower() not in owner:
+            return "ungrounded_email"
+    remaining = _EMAIL_RE.sub(" ", remaining)
+
+    for m in _URL_RE.finditer(remaining):
+        if _norm_url(m.group(0)) not in owner:
+            return "ungrounded_url"
+    remaining = _URL_RE.sub(" ", remaining)
+
+    for m in _PHONE_RE.finditer(remaining):
+        digits = re.sub(r"\D", "", m.group(0))
+        if len(digits) < _MIN_PHONE_DIGITS:
+            continue
+        # A country-code prefix ("+91 98765 43210") must not make a grounded
+        # local number ("98765 43210") look new: also try the last 10 digits.
+        candidates = {digits} | ({digits[-10:]} if len(digits) > 10 else set())
+        if not any(c in owner_digits for c in candidates):
+            return "ungrounded_phone"
+    return None
+
+
+def _check_forbidden_topics(lowered: str, inp: GMBReplyGenerationInput) -> str | None:
+    for topic in inp.forbidden_topics:
+        needle = (topic or "").strip().lower()
+        if needle and re.search(r"(?<!\w)" + re.escape(needle) + r"(?!\w)", lowered):
+            return "forbidden_topic"
+    return None
+
+
+def _check_prompt_leakage(text: str, inp: GMBReplyGenerationInput) -> str | None:
+    owner = _owner_corpus_text(inp)
+    lowered = text.lower()
+    for label in _LEAK_LABELS_CASE_SENSITIVE:
+        if label in text and label.lower() not in owner:
+            return "prompt_leakage"
+    for marker in _LEAK_MARKERS:
+        if marker in lowered and marker not in owner:
+            return "prompt_leakage"
+    return None
+
+
+def _check_review_echo(text: str, inp: GMBReplyGenerationInput) -> str | None:
+    """Rejects 12+ consecutive words copied from the (bounded) review text —
+    the prompt already forbids wholesale repetition, and this also catches a
+    model parroting an injected instruction back."""
+    if not inp.review_text:
+        return None
+    review_words = [w.lower() for w in _WORD_TOKEN.findall(inp.review_text)]
+    if len(review_words) < _ECHO_WORDS:
+        return None
+    grams = {tuple(review_words[i : i + _ECHO_WORDS]) for i in range(len(review_words) - _ECHO_WORDS + 1)}
+    reply_words = [w.lower() for w in _WORD_TOKEN.findall(text)]
+    for i in range(len(reply_words) - _ECHO_WORDS + 1):
+        if tuple(reply_words[i : i + _ECHO_WORDS]) in grams:
+            return "review_echo"
+    return None
+
+
+def _check_salutation_and_punctuation(text: str, inp: GMBReplyGenerationInput) -> str | None:
+    if _EXCESS_PUNCTUATION.search(text):
+        return "excessive_punctuation"
+    if _DEAR_OPENER.match(text):
+        owner_instructions = " ".join([inp.brand_instructions or "", *inp.preferred_phrases])
+        if not _DEAR_WORD.search(owner_instructions):
+            return "mechanical_salutation"
+    return None
 
 
 def _validate_basic_shape(text: str, *, max_chars: int) -> tuple[bool, str | None]:
@@ -97,9 +342,23 @@ def validate_reply_output(text: str, inp: GMBReplyGenerationInput) -> tuple[bool
         return False, "ai_self_disclosure"
 
     corpus = _grounded_corpus_text(inp)
+    offer_scan = _NON_OFFER_FREE.sub(" ", lowered)
     for offer_word in _OFFER_WORDS:
-        if offer_word in lowered and offer_word not in corpus:
+        if offer_word in offer_scan and offer_word not in corpus:
             return False, "unsupported_offer"
+
+    # GMB-9B — see the module docstring. Order: cheapest / most severe first.
+    for check in (
+        lambda: _check_prompt_leakage(stripped, inp),
+        lambda: _check_review_echo(stripped, inp),
+        lambda: _check_contact_details(stripped, inp),
+        lambda: _check_forbidden_topics(lowered, inp),
+        lambda: _check_salutation_and_punctuation(stripped, inp),
+        lambda: _check_greeting_names(stripped, inp),
+    ):
+        reason = check()
+        if reason is not None:
+            return False, reason
 
     return True, None
 
