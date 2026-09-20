@@ -113,6 +113,38 @@ class GmbReplyWorkflowStatus(str, Enum):
     CONFLICT = "CONFLICT"
 
 
+class GmbReplyOrigin(str, Enum):
+    """GMB-9C: who/what created a `GmbReplyGenerationAttempt` row — a
+    plain string column (`origin`), not a native Postgres enum, same
+    reasoning as `GmbReplyWorkflowStatus`: an automation phase is expected
+    to add a value here later, and a plain string needs no
+    `ALTER TYPE ... ADD VALUE` migration to gain one.
+
+    Every attempt this codebase creates today is `OWNER` — a business
+    owner (via `GmbReplyGenerationService.generate`/`.regenerate`, the
+    only way an attempt is ever created) triggered it themselves.
+    `AUTOMATION` exists only so the schema is ready for that later phase;
+    no code path in this phase ever creates one.
+    """
+
+    OWNER = "OWNER"
+    AUTOMATION = "AUTOMATION"
+
+
+class GmbReplyApprovedBy(str, Enum):
+    """GMB-9C: who/what approved a `GmbReplyGenerationAttempt`'s current
+    text — a plain string column (`approved_by`), same reasoning as
+    `GmbReplyOrigin`. `NULL` (no Python value — see that column's own
+    docstring) means the attempt has never been approved. `OWNER` is set
+    only by `GmbReplyGenerationService.approve`, the business owner's own
+    explicit action. `AUTOMATION_RULE` exists only so the schema is ready
+    for a later automation phase; no code path in this phase ever sets it.
+    """
+
+    OWNER = "OWNER"
+    AUTOMATION_RULE = "AUTOMATION_RULE"
+
+
 class GmbPostType(str, Enum):
     """Google Business Profile post categories generation supports
     (AI-COMMON-4). A deliberately small, closed set of the three

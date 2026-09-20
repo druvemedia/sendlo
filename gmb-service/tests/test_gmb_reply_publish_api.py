@@ -256,3 +256,50 @@ def test_publish_response_never_carries_tokens_or_raw_google_data(fake_client):
     data = resp.json()["data"]["reply"]
     assert "input_hash" not in data
     assert "input_snapshot" not in data
+
+
+# ----------------------------------------------------------------------
+# GMB-9C: published_text exposure + owner-replace over HTTP.
+# ----------------------------------------------------------------------
+def test_publish_response_exposes_published_text(fake_client):
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id, fake_client)
+    with TestClient(app) as client:
+        _approve_via_http(client, seeded["review_id"], owner_id)
+        resp = client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/publish", headers=_auth_header(owner_id))
+    data = resp.json()["data"]["reply"]
+    assert data["published_text"] == _APPROVED_TEXT
+    assert data["origin"] == "OWNER"
+    assert data["approved_by"] == "OWNER"
+
+
+def test_owner_can_replace_a_previously_published_reply_over_http(fake_client):
+    """`fake_client` does not remember what `update_review_reply` was
+    called with, so the pre-publish read Google would show is queued
+    explicitly for the second publish — see
+    `test_gmb_reply_provenance.py::_google_shows`."""
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id, fake_client)
+    resource = seeded["google_review_resource"]
+    with TestClient(app) as client:
+        _approve_via_http(client, seeded["review_id"], owner_id)
+        first = client.post(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/publish", headers=_auth_header(owner_id)
+        )
+        assert first.json()["data"]["reply"]["workflow_status"] == "PUBLISHED"
+
+        client.put(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply",
+            json={"reply_text": "Thank you again for visiting our salon!"},
+            headers=_auth_header(owner_id),
+        )
+        client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/approve", headers=_auth_header(owner_id))
+        fake_client.get_review_queue[resource] = [{"name": resource, "reviewReply": {"comment": _APPROVED_TEXT}}]
+        second = client.post(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/publish", headers=_auth_header(owner_id)
+        )
+    assert second.status_code == 200, second.text  # never a 409 CONFLICT
+    data = second.json()["data"]["reply"]
+    assert data["workflow_status"] == "PUBLISHED"
+    assert data["published_text"] == "Thank you again for visiting our salon!"
+    assert fake_client.update_review_reply_calls == 2

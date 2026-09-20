@@ -70,6 +70,49 @@ landed); a different reply -> `CONFLICT`. A classified 401(-after-retry)/
 rejected the request) and is recorded as a plain `PUBLISH_FAILED` without
 a follow-up read.
 
+--- GMB-9C: owner-replace publishing ---
+Editing and re-approving an already-`PUBLISHED` attempt (the same attempt
+row — only `generate(regenerate=True)` ever creates a new one) used to be
+a dead end: `publish()` could only recognize Google's current reply as
+either exactly the NEW `approved_text` (idempotent success) or anything
+else (unconditional `CONFLICT`) — so a re-approval could never actually
+replace what Sendlo itself had just published, since by definition the
+new text differs from the old.
+
+`GmbReplyGenerationAttempt.published_text` fixes this: it is the exact
+text last CONFIRMED as THIS attempt's own successful publication (see
+that column's own docstring), frozen until the next confirmed publish —
+untouched by `edit()`/`approve()`. Given Google's freshly-read current
+comment, `publish()` now distinguishes exactly four cases, checked in
+this order, all still inside the SAME pre-write read this method already
+performed (no new Google call, no new lock):
+  - **A** — equals the NEW `approved_text` -> idempotent success, no
+    write issued (unchanged from before GMB-9C).
+  - **B** — empty/absent -> proceed to the normal write (unchanged).
+  - **C** (GMB-9C) — differs from `approved_text` but exactly equals
+    `published_text` -> Google is still showing Sendlo's OWN previous
+    publication for this exact attempt; safe to overwrite with the newly
+    approved text via the normal write path below, never a `CONFLICT`.
+  - **D** — differs from BOTH `approved_text` AND `published_text` (or
+    `published_text` is `None`, i.e. never successfully published before)
+    -> unconditional `CONFLICT`, exactly as before GMB-9C — Google may be
+    showing a foreign, manually-typed, or otherwise external reply that
+    must never be silently overwritten.
+The comparison is EXACT string equality only — never substring,
+normalized, case-insensitive, whitespace-insensitive, token-overlap, or
+hash-based (see `published_text`'s own docstring for why: it is meant as
+literal proof of Sendlo's own prior write, and any looser comparison
+could let a coincidentally-similar foreign reply be overwritten).
+
+`published_text` itself only ever advances inside `_mark_published` — the
+single place every successful-publish path (A, B, C, and a `comment ==
+approved_text` result from `_reconcile_unknown_outcome`'s post-failure
+read) already converges on — set to `current.approved_text`, which is
+never mutated during a `publish()` call and is therefore, at every one of
+those call sites, exactly the text Google's own state was just confirmed
+to match. A failed, conflicted, or still-ambiguous outcome never touches
+it, so it always remains the last text actually confirmed published.
+
 `GmbReview`'s own `google_reply_*` columns (already owned by GMB-3's
 review-sync) are the single source of truth for "what Google currently
 shows" — `publish()` converges them from whatever it just observed (a
@@ -94,7 +137,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.models.enums import AutomationStatus, GmbReplyGenerationStatus, GmbReplyWorkflowStatus
+from app.models.enums import (
+    AutomationStatus,
+    GmbReplyApprovedBy,
+    GmbReplyGenerationStatus,
+    GmbReplyOrigin,
+    GmbReplyWorkflowStatus,
+)
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
 from app.models.gmb_review import GmbReview
@@ -357,6 +406,10 @@ class GmbReplyGenerationService:
                 attempt=attempt,
                 status=GmbReplyGenerationStatus.SUCCEEDED,
                 workflow_status=GmbReplyWorkflowStatus.GENERATED.value,
+                # GMB-9C: every attempt `generate()`/`regenerate()` creates
+                # is owner-triggered — this is the only creation path that
+                # exists in this phase (see `GmbReplyOrigin`'s own docstring).
+                origin=GmbReplyOrigin.OWNER.value,
                 generated_text=text,
                 generated_text_char_count=len(text),
                 provider=result.provider,
@@ -402,6 +455,9 @@ class GmbReplyGenerationService:
             gmb_location_id=location.id,
             attempt=attempt,
             status=GmbReplyGenerationStatus.FAILED,
+            # GMB-9C: same reasoning as the SUCCEEDED path above — a FAILED
+            # attempt is still an owner-triggered `generate()` call.
+            origin=GmbReplyOrigin.OWNER.value,
             error_kind=error_kind,
             provider=provider,
             model=model,
@@ -522,6 +578,10 @@ class GmbReplyGenerationService:
             current.approved_text = effective_text
             current.approved_at = utcnow()
             current.workflow_status = GmbReplyWorkflowStatus.APPROVED.value
+            # GMB-9C: the owner's own explicit action, same convention as
+            # `approved_text`/`approved_at` above — `origin`/`published_text`
+            # are deliberately untouched here (see their own docstrings).
+            current.approved_by = GmbReplyApprovedBy.OWNER.value
             await self._attempts.save(current)
             await self._db.commit()
             logger.info(
@@ -622,16 +682,27 @@ class GmbReplyGenerationService:
             existing_comment = existing_reply.get("comment")
 
             if existing_comment == approved_text:
-                # GMB-5 Step 3/4: Google already has exactly this text —
-                # idempotently satisfied, no write needed at all.
+                # CASE A / GMB-5 Step 3/4: Google already has exactly this
+                # text — idempotently satisfied, no write needed at all.
                 return await self._mark_published(current)
-            if existing_comment:
-                # GMB-5 Step 3: a DIFFERENT reply already exists — never
+            if existing_comment and existing_comment != current.published_text:
+                # CASE D / GMB-5 Step 3: a DIFFERENT reply exists that is
+                # NOT Sendlo's own last confirmed publication for THIS
+                # attempt (a foreign/manual/external reply — or
+                # `published_text` is still `None`, meaning no prior
+                # publication of this attempt is known at all) — never
                 # silently overwritten. The owner must edit + re-approve
                 # (the same explicit-transition mechanism that already
-                # governs leaving APPROVED) before retrying.
+                # governs leaving APPROVED) before retrying. See this
+                # class's own module docstring ("owner-replace publishing")
+                # for the full four-case design and why this is an EXACT
+                # string comparison.
                 return await self._mark_conflict(current)
-
+            # CASE B (`existing_comment` empty/absent) or CASE C
+            # (`existing_comment == current.published_text` — Google is
+            # still showing exactly what SENDLO itself last published for
+            # this attempt): safe to (over)write with the newly approved
+            # text below.
             try:
                 published_reply = await self._publish_to_google(
                     account, review.google_review_resource, approved_text
@@ -762,6 +833,14 @@ class GmbReplyGenerationService:
         current.workflow_status = GmbReplyWorkflowStatus.PUBLISHED.value
         current.published_at = utcnow()
         current.publish_error = None
+        # GMB-9C: `current.approved_text` is never mutated during a
+        # `publish()` call (see that method's own docstring), so at every
+        # call site of `_mark_published` it already IS the exact text
+        # Google's own state was just confirmed to match — see
+        # `published_text`'s own docstring on the model for why this must
+        # be an exact copy, not a reference to a value that could later
+        # change out from under it.
+        current.published_text = current.approved_text
         await self._attempts.save(current)
         await self._db.commit()
         logger.info(
@@ -857,6 +936,11 @@ class GmbReplyGenerationService:
                 "approved_at": row.approved_at,
                 "published_at": row.published_at,
                 "publish_error": row.publish_error,
+                # GMB-9C: provenance — see `GmbReplyGenerationAttempt`'s own
+                # module docstring.
+                "origin": row.origin,
+                "approved_by": row.approved_by,
+                "published_text": row.published_text,
             }
             if status == "ready"
             else None,

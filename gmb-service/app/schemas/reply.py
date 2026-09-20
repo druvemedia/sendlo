@@ -25,6 +25,16 @@ duplicated here — it already lives on `GmbReviewResponse`
 (`GET /gmb/reviews/{id}`), keeping "what Google shows" and "Sendlo's
 workflow state" in two clearly separate places (see
 `GmbReplyGenerationService`'s own module docstring).
+
+GMB-9C: `origin`/`approved_by`/`published_text` — provenance and
+owner-replace publishing (see `GmbReplyGenerationAttempt`'s own module
+docstring for the full design). `origin` is always `"OWNER"` today (no
+automation exists yet); `approved_by` is `null` until the current draft
+has been approved at least once; `published_text` is `null` until this
+attempt has been successfully published at least once, and afterward
+holds the exact text of Sendlo's own most recent confirmed publication
+for it (which can differ from `approved_text` after a later edit +
+re-approve that has not yet been re-published).
 """
 
 from datetime import datetime
@@ -45,6 +55,9 @@ class GmbReplyResponse(BaseModel):
     approved_at: datetime | None
     published_at: datetime | None
     publish_error: str | None
+    origin: str | None  # GMB-9C: "OWNER" | "AUTOMATION" (always "OWNER" in this phase)
+    approved_by: str | None  # GMB-9C: "OWNER" | "AUTOMATION_RULE" | null (never approved)
+    published_text: str | None  # GMB-9C: exact text of the last confirmed successful publish, or null
 
 
 class GmbReplyStatusResponse(BaseModel):

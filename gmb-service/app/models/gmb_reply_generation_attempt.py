@@ -45,6 +45,42 @@ convention: one sanitized, human-readable message, never a raw Google
 response. GMB-5 never publishes anything but `approved_text` itself — see
 `GmbReplyGenerationService.publish`'s own docstring for the immutability
 guarantee.
+
+--- GMB-9C: provenance / owner-replace publishing ---
+`origin`/`approved_by`/`published_text` below are GMB-9C additions, all
+plain strings (see `GmbReplyOrigin`/`GmbReplyApprovedBy`'s own docstrings
+for why, same reasoning as `workflow_status`).
+
+`origin` is set once, at attempt creation (`GmbReplyGenerationService
+._run_generation`/`._fail`), and never changes afterward — NOT NULL
+because every attempt this codebase creates has a knowable origin (today,
+always `OWNER`; see `GmbReplyOrigin`). `approved_by` is set only by
+`.approve()`, mirroring `approved_at`/`approved_text`'s own "frozen at
+approval time" semantics — nullable, `NULL` meaning "never approved."
+
+`published_text` is the exact text last CONFIRMED as this attempt's own
+successful Google publication (set only by `GmbReplyGenerationService
+._mark_published`, from `approved_text` at the moment Google's own state
+was confirmed to match it exactly — never on a bare HTTP 200, never on a
+failed/conflicted/ambiguous outcome). It is deliberately NOT the same
+field as `approved_text`: `approved_text` is overwritten by every
+`approve()` call (including a later one for different text), while
+`published_text` must survive an edit/re-approve untouched so `publish()`
+can still recognize "Google currently shows what *I* last put there."
+
+That is exactly the problem `published_text` solves. Before GMB-9C,
+`publish()` could only ever see two cases — Google's current reply
+exactly equals the NEW `approved_text` (idempotent success), or it does
+not (unconditionally `CONFLICT`) — so an owner who edited and re-approved
+an already-published reply could never actually replace it: Google's old
+reply differs from the new approved text by definition, and `publish()`
+had no way to tell "a stranger already replied here" apart from "that's
+just my own earlier reply, of course it differs, I just changed it."
+`published_text` makes that distinction possible with an EXACT string
+comparison (see `GmbReplyGenerationService.publish`'s own docstring for
+the four resulting cases) — never a substring, normalized, case- or
+whitespace-insensitive, or hashed comparison, since it stands as this
+attempt's own proof of what Sendlo itself actually put on Google.
 """
 
 import uuid
@@ -55,7 +91,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
-from app.models.enums import GmbReplyGenerationStatus
+from app.models.enums import GmbReplyGenerationStatus, GmbReplyOrigin
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
 
 
@@ -124,6 +160,13 @@ class GmbReplyGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     publish_attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     publish_error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+
+    # --- GMB-9C: provenance / owner-replace publishing — see module docstring ---
+    origin: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=GmbReplyOrigin.OWNER.value, server_default=GmbReplyOrigin.OWNER.value
+    )
+    approved_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    published_text: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
         Index(

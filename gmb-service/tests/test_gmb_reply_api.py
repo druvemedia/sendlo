@@ -411,3 +411,27 @@ def test_reply_responses_never_carry_tokens_or_raw_prompts():
         assert "input_hash" not in data
         assert "input_snapshot" not in data
         assert "prompt" not in data
+
+
+# ----------------------------------------------------------------------
+# GMB-9C: provenance fields exposed on the reply response (generate/edit/
+# approve; publish-path exposure is in test_gmb_reply_publish_api.py,
+# which is the file that correctly fakes `deps.google_client`).
+# ----------------------------------------------------------------------
+def test_reply_response_exposes_provenance_fields_through_generate_and_approve():
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id)
+    with TestClient(app) as client:
+        gen = client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+        gen_data = gen.json()["data"]["reply"]
+        assert gen_data["origin"] == "OWNER"
+        assert gen_data["approved_by"] is None
+        assert gen_data["published_text"] is None
+
+        approve = client.post(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/approve", headers=_auth_header(owner_id)
+        )
+    approve_data = approve.json()["data"]["reply"]
+    assert approve_data["origin"] == "OWNER"
+    assert approve_data["approved_by"] == "OWNER"
+    assert approve_data["published_text"] is None
