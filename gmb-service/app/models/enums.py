@@ -16,6 +16,42 @@ class AutomationStatus(str, Enum):
     AUTOMATION_DISABLED = "AUTOMATION_DISABLED"
 
 
+class GmbReplyMode(str, Enum):
+    """GMB-9D: `GmbAutomationSettings.reply_mode` — the future authority for
+    whether/how a location's reviews may be replied to automatically. A
+    plain string column, not a native Postgres enum (same reasoning as
+    `GmbReplyWorkflowStatus`/`GmbReplyOrigin`): a later phase is expected
+    to add another mode (e.g. a broader rating range), and a plain string
+    needs no `ALTER TYPE ... ADD VALUE` migration to gain one.
+
+    Deliberately separate from `AutomationStatus` above (kept unchanged for
+    backward compatibility — nothing existing reads `reply_mode` yet).
+    `AutomationStatus` is a coarse kill switch; `reply_mode` is the
+    explicit, three-way distinction GMB-9D's audit called for:
+
+    - `DISABLED` — automation must not run for this location, full stop.
+    - `APPROVAL_REQUIRED` — the location's product default; AI may draft a
+      reply (already true today via the plain manual flow), but nothing
+      may EVER be auto-approved or auto-published for it. This is NOT
+      consent — see `GmbReplyAutomationConsent`'s own docstring for why a
+      historically `AUTOMATION_ENABLED` row is backfilled to exactly this
+      value, never to `AUTO_4_5`.
+    - `AUTO_4_5` — automatic 4-5 star reply/publish MAY be eligible, and
+      even then only when an ACTIVE `GmbReplyAutomationConsent` row also
+      exists for the location (see that model's `is_active` for the exact
+      rule) — `reply_mode` alone is never sufficient authorization; the two
+      are meant to be kept in lockstep by `GmbReplyConsentService.grant`/
+      `.revoke`, the ONLY code that may ever set this value to `AUTO_4_5`.
+
+    No automation worker, scanner, or automatic generation/publish exists
+    yet in this phase — see `GmbReplyConsentService`'s own module docstring.
+    """
+
+    DISABLED = "DISABLED"
+    APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
+    AUTO_4_5 = "AUTO_4_5"
+
+
 class ReviewSyncStatus(str, Enum):
     """Outcome of a location's most recent review-sync attempt (Phase 2).
 

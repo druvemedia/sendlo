@@ -21,6 +21,7 @@ from app.repositories.gmb_reply_generation_attempt_repository import (
 )
 from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
+from app.repositories.reply_automation_consent_repository import GmbReplyAutomationConsentRepository
 from app.services.ai.factory import get_reply_generator
 from app.services.ai.post_factory import get_post_generator
 from app.services.automation_settings_service import AutomationSettingsService
@@ -30,6 +31,7 @@ from app.services.gmb_post_publishing_service import GmbPostPublishingService
 from app.services.gmb_reply_generation_service import GmbReplyGenerationService
 from app.services.location_service import LocationService
 from app.services.oauth_service import GmbOAuthService
+from app.services.reply_automation_consent_service import GmbReplyConsentService
 from app.services.review_query_service import ReviewQueryService
 from sendlo_shared.security import build_current_user_id_dependency
 
@@ -66,6 +68,14 @@ def get_automation_settings_service(db: AsyncSession = Depends(get_db)) -> Autom
     return AutomationSettingsService(
         location_repo=GmbLocationRepository(db),
         settings_repo=AutomationSettingsRepository(db),
+    )
+
+
+def get_reply_consent_service(db: AsyncSession = Depends(get_db)) -> GmbReplyConsentService:
+    return GmbReplyConsentService(
+        location_repo=GmbLocationRepository(db),
+        settings_repo=AutomationSettingsRepository(db),
+        consent_repo=GmbReplyAutomationConsentRepository(db),
     )
 
 

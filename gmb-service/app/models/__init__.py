@@ -14,6 +14,7 @@ from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
 from app.models.gmb_review import GmbReview
 from app.models.oauth_state import OAuthState
+from app.models.reply_automation_consent import GmbReplyAutomationConsent
 
 __all__ = [
     "AutomationStatus",
@@ -25,6 +26,7 @@ __all__ = [
     "GmbPostGenerationAttempt",
     "GmbPostGenerationStatus",
     "GmbPostType",
+    "GmbReplyAutomationConsent",
     "GmbReplyGenerationAttempt",
     "GmbReplyGenerationStatus",
     "GmbReview",

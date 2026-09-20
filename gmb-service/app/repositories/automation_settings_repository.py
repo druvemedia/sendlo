@@ -39,10 +39,28 @@ class AutomationSettingsRepository:
         status: AutomationStatus,
         auto_reply_min_rating: int,
         auto_reply_max_rating: int,
+        reply_mode: str,
     ) -> GmbAutomationSettings:
+        """`reply_mode` (GMB-9D) is computed by the SERVICE, from `status`
+        and the row's own current value — see
+        `AutomationSettingsService._reply_mode_after_status_update`'s own
+        docstring for why this method never derives it itself (never
+        `AUTO_4_5`: this is the generic PUT path, which must never be able
+        to grant it — see that function's docstring for the exact rule)."""
         settings = await self.get_or_create_default(gmb_location_id)
         settings.status = status
         settings.auto_reply_min_rating = auto_reply_min_rating
         settings.auto_reply_max_rating = auto_reply_max_rating
+        settings.reply_mode = reply_mode
+        await self._session.flush()
+        return settings
+
+    async def set_reply_mode(self, gmb_location_id: uuid.UUID, reply_mode: str) -> GmbAutomationSettings:
+        """GMB-9D: the ONLY method `GmbReplyConsentService.grant`/`.revoke`
+        ever calls — touches `reply_mode` alone, never `status` or the
+        rating range, so granting/revoking consent can never silently
+        change unrelated settings a caller of the generic PUT owns."""
+        settings = await self.get_or_create_default(gmb_location_id)
+        settings.reply_mode = reply_mode
         await self._session.flush()
         return settings

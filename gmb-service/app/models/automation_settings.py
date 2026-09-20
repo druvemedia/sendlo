@@ -3,16 +3,30 @@ automation configuration. Product default is 3-5 star AUTO / 1-2 star FLAG
 — enforced by `GmbAutomationSettingsService`, not by these column defaults
 alone (the min/max-rating defaults below encode it, but nothing here stops
 a location from being *disabled* entirely).
+
+--- GMB-9D: `reply_mode` ---
+Additive, alongside the original `status` (kept unchanged for backward
+compatibility — nothing existing reads `reply_mode`). See
+`GmbReplyMode`'s own docstring for the three values and why this is a
+plain string, not a native Postgres enum.
+
+Backfill (in the GMB-9D migration): every row that existed before this
+column was added is backfilled from its OWN `status` — `AUTOMATION_
+DISABLED -> DISABLED`, `AUTOMATION_ENABLED -> APPROVAL_REQUIRED`. NEVER
+`AUTO_4_5`: a location must never end up authorized for automatic
+publishing merely because it historically had the old kill switch turned
+on — explicit consent (`GmbReplyAutomationConsent`) is the only path to
+`AUTO_4_5`, see `GmbReplyConsentService`.
 """
 
 import uuid
 
-from sqlalchemy import Enum, ForeignKey, SmallInteger
+from sqlalchemy import Enum, ForeignKey, SmallInteger, String
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
-from app.models.enums import AutomationStatus
+from app.models.enums import AutomationStatus, GmbReplyMode
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
 
 
@@ -49,3 +63,11 @@ class GmbAutomationSettings(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # architecture, §E).
     auto_reply_min_rating: Mapped[int] = mapped_column(SmallInteger, default=3, server_default="3")
     auto_reply_max_rating: Mapped[int] = mapped_column(SmallInteger, default=5, server_default="5")
+
+    # --- GMB-9D: see module docstring ---
+    reply_mode: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=GmbReplyMode.APPROVAL_REQUIRED.value,
+        server_default=GmbReplyMode.APPROVAL_REQUIRED.value,
+    )

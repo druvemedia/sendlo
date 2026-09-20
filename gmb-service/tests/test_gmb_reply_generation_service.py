@@ -381,6 +381,11 @@ async def test_disabled_automation_blocks_generation(db_session):
     await AutomationSettingsRepository(db_session).update(
         location.id, status=AutomationStatus.AUTOMATION_DISABLED,
         auto_reply_min_rating=3, auto_reply_max_rating=5,
+        # GMB-9D: `reply_mode` is now a required kwarg on this repository
+        # method (the caller decides it, never the repository) — "DISABLED"
+        # is the correct value for the same status transition the
+        # service's own `_reply_mode_after_status_update` would compute.
+        reply_mode="DISABLED",
     )
     service = _make_service(db_session, generator=RecordingGenerator())
 
