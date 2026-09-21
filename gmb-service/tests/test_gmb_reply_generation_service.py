@@ -32,7 +32,10 @@ from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
 from app.services.ai.input import GMBReplyGenerationInput, GMBReplyGenerationResult
 from app.services.ai.prompts import build_reply_messages
-from app.services.gmb_reply_generation_service import GmbReplyGenerationService
+from app.services.gmb_reply_generation_service import (
+    GmbReplyGenerationService,
+    _APPROVE_ALREADY_PAST_DRAFT_MESSAGE,
+)
 from app.services.location_service import LocationService
 from app.services.oauth_service import GmbOAuthService
 from sendlo_ai import AIErrorKind, ProviderError
@@ -827,6 +830,70 @@ async def test_approve_does_not_extend_location_content_expiry(db_session):
 
     reloaded = await GmbLocationRepository(db_session).get_by_id(location.id)
     assert reloaded.google_content_expires_at == original_expiry
+
+
+# ----------------------------------------------------------------------
+# GMB-I3-PHASE-2: approve() state enforcement — `_APPROVABLE_WORKFLOW_
+# STATES = {GENERATED, EDITED}`. Only the two draft-stage states covered
+# here; PUBLISHED/PUBLISH_FAILED/CONFLICT need `publish()` to reach and are
+# covered in `test_gmb_reply_publishing_service.py` instead, alongside its
+# own existing publish-state-arrangement helpers.
+# ----------------------------------------------------------------------
+async def test_approve_from_generated_still_succeeds(db_session):
+    """Regression: the normal, intended path is unaffected — same
+    assertions as `test_owner_can_approve` above, plus an explicit
+    zero-Google-calls check (approve never touches Google, before or
+    after this phase)."""
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator(), google_client=client)
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+
+    outcome = await service.approve(user_id=owner_id, review_id=review.id)
+
+    assert outcome["reply"]["workflow_status"] == "APPROVED"
+    assert client.get_review_calls == 0
+    assert client.update_review_reply_calls == 0
+
+
+async def test_approve_from_edited_still_succeeds(db_session):
+    """Regression: editing first, then approving, is unaffected."""
+    owner_id = uuid.uuid4()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator())
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+    edited = await service.edit(user_id=owner_id, review_id=review.id, reply_text="My own edited wording.")
+    assert edited["reply"]["workflow_status"] == "EDITED"
+
+    outcome = await service.approve(user_id=owner_id, review_id=review.id)
+
+    assert outcome["reply"]["workflow_status"] == "APPROVED"
+    assert outcome["reply"]["approved_text"] == "My own edited wording."
+
+
+async def test_approve_from_approved_is_rejected(db_session):
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    _location, review = await _enabled_location_with_review(db_session, owner_id)
+    service = _make_service(db_session, generator=RecordingGenerator(), google_client=client)
+    await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+    first = await service.approve(user_id=owner_id, review_id=review.id)
+    before_approved_at = first["reply"]["approved_at"]
+    before_approved_by = first["reply"]["approved_by"]
+    before_text = first["reply"]["reply_text"]  # effective text: edited_text ?? generated_text
+
+    with pytest.raises(ConflictException) as exc_info:
+        await service.approve(user_id=owner_id, review_id=review.id)
+
+    assert str(exc_info.value) == _APPROVE_ALREADY_PAST_DRAFT_MESSAGE
+    status = await service.get_status(user_id=owner_id, review_id=review.id)
+    assert status["reply"]["workflow_status"] == "APPROVED"  # unchanged
+    assert status["reply"]["approved_at"] == before_approved_at  # untouched, not re-frozen
+    assert status["reply"]["approved_by"] == before_approved_by  # untouched
+    assert status["reply"]["reply_text"] == before_text  # generated_text/edited_text untouched
+    assert client.get_review_calls == 0  # zero Google calls from the rejected approve
+    assert client.update_review_reply_calls == 0
 
 
 # ----------------------------------------------------------------------

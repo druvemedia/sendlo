@@ -207,6 +207,39 @@ _REGENERATION_LOCKED_WORKFLOW_STATES = {
     GmbReplyWorkflowStatus.CONFLICT.value,
 }
 
+# GMB-I3-PHASE-2: a reply may be approved ONLY from a fresh, unapproved
+# draft — GENERATED (never touched) or EDITED (the owner's own change).
+# This is the state-machine gate `approve()` was previously missing
+# entirely (it only ever checked, via the SHARED `_locked_current_draft`
+# it uses with `edit()`, that SOME current draft existed — never which
+# `workflow_status` it was in). Unlike the post-side sibling bug, a reply
+# gap here can never lead to a blind/duplicate Google write on its own
+# (`publish()`'s reconciliation-before-write is unconditional regardless
+# of how the row got to `APPROVED`), but it still let a direct caller
+# silently flip `PUBLISHED`/`PUBLISH_FAILED`/`CONFLICT` back to `APPROVED`
+# without the owner's own explicit `edit()` — the only sanctioned
+# transition out of those states per `GmbReplyWorkflowStatus`'s own
+# docstring. `edit()` itself is deliberately left unrestricted (unchanged)
+# — see `_locked_current_draft`, still shared by both, untouched here.
+_APPROVABLE_WORKFLOW_STATES = {
+    GmbReplyWorkflowStatus.GENERATED.value,
+    GmbReplyWorkflowStatus.EDITED.value,
+}
+
+# The generic "already past the draft stage" approve rejection — deliberately
+# distinct from any publish-specific wording (there is none to accidentally
+# reuse here — `_locked_publishable_draft`'s own message is about publish
+# eligibility, not approval, and would be equally misleading if reused for
+# a rejected APPROVE call on a reply that may already be published).
+_APPROVE_ALREADY_PAST_DRAFT_MESSAGE = "This reply has already been approved. Edit it to approve a new version."
+
+# GMB-5: the ONE wording `_mark_conflict` already raises when a publish
+# attempt finds Google holds a different reply — reused verbatim (not a new
+# error code, not new copy) as the CONFLICT-specific approve rejection too,
+# so the owner sees identical, already-established recovery guidance no
+# matter which button (or which stale client) triggered it.
+_REPLY_CONFLICT_MESSAGE = "Google already has a different reply for this review. Edit and re-approve to publish a new one."
+
 
 def _parse_rfc3339(value: str | None) -> datetime | None:
     if not value:
@@ -564,10 +597,24 @@ class GmbReplyGenerationService:
         business owner explicitly approved this exact text for the future
         Google publishing operation" (GMB-4 Step 9). Does NOT call Google
         and does NOT extend any Content-retention window — publishing is
-        GMB-5's job."""
+        GMB-5's job.
+
+        GMB-I3-PHASE-2: only callable from `GENERATED`/`EDITED` (see
+        `_APPROVABLE_WORKFLOW_STATES`) — reaching this method at all from
+        `APPROVED`/`PUBLISHED`/`PUBLISH_FAILED`/`CONFLICT` now requires the
+        owner's own explicit `edit()` call first, exactly as documented.
+        `_locked_current_draft` above is SHARED with `edit()` and is
+        deliberately left untouched (still "any status with a draft") —
+        this check is `approve()`'s own, applied after that shared prelude
+        returns, so `edit()`'s semantics cannot be affected by it."""
         review, _location = await self._load_owned_review(user_id=user_id, review_id=review_id)
         current, lock_key, should_release = await self._locked_current_draft(review.id)
         try:
+            if current.workflow_status not in _APPROVABLE_WORKFLOW_STATES:
+                if current.workflow_status == GmbReplyWorkflowStatus.CONFLICT.value:
+                    raise ConflictException(_REPLY_CONFLICT_MESSAGE)
+                raise ConflictException(_APPROVE_ALREADY_PAST_DRAFT_MESSAGE)
+
             effective_text = current.edited_text if current.edited_text is not None else current.generated_text
             ok, reason = validate_edited_reply_text(
                 effective_text or "", max_chars=self._settings.gmb_reply_ai_output_max_chars
@@ -858,10 +905,7 @@ class GmbReplyGenerationService:
             "gmb_reply_publish.conflict",
             extra={"gmb_review_id": str(current.gmb_review_id), "attempt": current.attempt},
         )
-        raise ConflictException(
-            "Google already has a different reply for this review. "
-            "Edit and re-approve to publish a new one."
-        )
+        raise ConflictException(_REPLY_CONFLICT_MESSAGE)
 
     async def _fail_publish(self, current: GmbReplyGenerationAttempt, *, error: str) -> dict:
         current.workflow_status = GmbReplyWorkflowStatus.PUBLISH_FAILED.value

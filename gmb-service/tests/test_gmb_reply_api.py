@@ -355,6 +355,26 @@ def test_non_owner_cannot_approve_over_http():
     assert resp.status_code == 404
 
 
+def test_reapproving_an_already_approved_reply_is_rejected_over_http():
+    """GMB-I3-PHASE-2, over the real HTTP/app stack: `POST .../reply/
+    approve` from an already-`APPROVED` reply (an invalid state per
+    `_APPROVABLE_WORKFLOW_STATES = {GENERATED, EDITED}`) must be rejected
+    with `409 CONFLICT`, never silently re-freeze the approval."""
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id)
+    with TestClient(app) as client:
+        client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+        client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/approve", headers=_auth_header(owner_id))
+
+        resp = client.post(
+            f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/approve", headers=_auth_header(owner_id)
+        )
+    assert resp.status_code == 409
+    body = resp.json()
+    assert body["errors"][0]["code"] == "CONFLICT"  # no new error code introduced
+    assert "already been approved" in body["message"]
+
+
 def test_regenerate_after_approval_is_conflict_over_http():
     owner_id = uuid.uuid4()
     seeded = _seed_enabled_location_with_review(owner_id)
@@ -376,10 +396,27 @@ def test_approve_is_rate_limited():
         # limited` above — see its comment.
         with TestClient(app) as client:
             client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
-            responses = [
-                client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/approve", headers=_auth_header(owner_id))
-                for _ in range(31)
-            ]
+            responses = []
+            for i in range(31):
+                if i > 0:
+                    # GMB-I3-PHASE-2: a second bare approve on an already-
+                    # `APPROVED` reply now correctly gets 409, not 200 — so
+                    # keep the reply in an approvable state (EDITED) before
+                    # every subsequent call. `reply_edit_rate_limit` stays
+                    # bypassed by the autouse fixture for this whole test
+                    # (only `reply_approve_rate_limit` is restored above),
+                    # so this never competes with the approve rate limit
+                    # under test.
+                    client.put(
+                        f"/api/v1/gmb/reviews/{seeded['review_id']}/reply",
+                        json={"reply_text": f"Edited draft #{i}."},
+                        headers=_auth_header(owner_id),
+                    )
+                responses.append(
+                    client.post(
+                        f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/approve", headers=_auth_header(owner_id)
+                    )
+                )
         assert responses[-1].status_code == 429
         assert all(r.status_code == 200 for r in responses[:30])
     finally:

@@ -25,7 +25,11 @@ from app.repositories.gmb_reply_generation_attempt_repository import (
 )
 from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
-from app.services.gmb_reply_generation_service import GmbReplyGenerationService
+from app.services.gmb_reply_generation_service import (
+    GmbReplyGenerationService,
+    _APPROVE_ALREADY_PAST_DRAFT_MESSAGE,
+    _REPLY_CONFLICT_MESSAGE,
+)
 from app.services.google_client import (
     GoogleAuthExpiredError,
     GooglePermissionDeniedError,
@@ -131,6 +135,44 @@ async def _approved_review(db_session, owner_id, *, client: FakeGoogleBusinessPr
     service = _make_service(db_session, client=client)
     await service.generate(user_id=owner_id, review_id=review.id, regenerate=False)
     await service.approve(user_id=owner_id, review_id=review.id)
+    return service, review, client
+
+
+async def _published_reply(db_session, owner_id, *, client: FakeGoogleBusinessProfileClient | None = None):
+    """A reply that has gone all the way to `PUBLISHED` via a real
+    (fake) Google write."""
+    client = client or FakeGoogleBusinessProfileClient()
+    service, review, client = await _approved_review(db_session, owner_id, client=client)
+    await service.publish(user_id=owner_id, review_id=review.id)
+    return service, review, client
+
+
+async def _publish_failed_reply(db_session, owner_id, *, client: FakeGoogleBusinessProfileClient | None = None):
+    """A reply whose publish attempt DEFINITIVELY failed (same shape as
+    `test_403_on_write_is_a_controlled_failure`)."""
+    client = client or FakeGoogleBusinessProfileClient()
+    service, review, client = await _approved_review(db_session, owner_id, client=client)
+    client.update_review_reply_queue[review.google_review_resource] = [GooglePermissionDeniedError("denied")]
+    with pytest.raises(ExternalServiceException):
+        await service.publish(user_id=owner_id, review_id=review.id)
+    status = await service.get_status(user_id=owner_id, review_id=review.id)
+    assert status["reply"]["workflow_status"] == "PUBLISH_FAILED"  # sanity: the helper built what it claims to
+    return service, review, client
+
+
+async def _conflict_reply(db_session, owner_id, *, client: FakeGoogleBusinessProfileClient | None = None):
+    """A reply that landed in `CONFLICT` — Google already holds a
+    different reply (same shape as
+    `test_conflict_never_overwrites_the_existing_google_reply`)."""
+    client = client or FakeGoogleBusinessProfileClient()
+    service, review, client = await _approved_review(db_session, owner_id, client=client)
+    client.get_review_queue[review.google_review_resource] = [
+        {"name": review.google_review_resource, "reviewReply": {"comment": "A totally different, pre-existing reply"}}
+    ]
+    with pytest.raises(ConflictException):
+        await service.publish(user_id=owner_id, review_id=review.id)
+    status = await service.get_status(user_id=owner_id, review_id=review.id)
+    assert status["reply"]["workflow_status"] == "CONFLICT"  # sanity: the helper built what it claims to
     return service, review, client
 
 
@@ -793,3 +835,134 @@ async def test_publish_does_not_accept_an_arbitrary_comment_argument(db_session)
 
     assert "comment" not in inspect.signature(GmbReplyGenerationService.publish).parameters
     assert "text" not in inspect.signature(GmbReplyGenerationService.publish).parameters
+
+
+# ----------------------------------------------------------------------
+# GMB-I3-PHASE-2: approve() state enforcement for the three states only
+# reachable via `publish()` — PUBLISHED, PUBLISH_FAILED, CONFLICT. See
+# `test_gmb_reply_generation_service.py` for GENERATED/EDITED/APPROVED
+# coverage of the same `_APPROVABLE_WORKFLOW_STATES` gate.
+# ----------------------------------------------------------------------
+async def test_approve_from_published_is_rejected_and_unchanged(db_session):
+    owner_id = uuid.uuid4()
+    service, review, client = await _published_reply(db_session, owner_id)
+    before = await service.get_status(user_id=owner_id, review_id=review.id)
+    # `_published_reply` already drove one real publish (one `get_review`
+    # reconciliation read + one `update_review_reply` write) — captured
+    # AFTER setup, so these track only what the rejected approve itself does.
+    get_calls_before = client.get_review_calls
+    update_calls_before = client.update_review_reply_calls
+
+    with pytest.raises(ConflictException) as exc_info:
+        await service.approve(user_id=owner_id, review_id=review.id)
+
+    assert str(exc_info.value) == _APPROVE_ALREADY_PAST_DRAFT_MESSAGE
+    after = await service.get_status(user_id=owner_id, review_id=review.id)
+    assert after["reply"]["workflow_status"] == "PUBLISHED"
+    assert after["reply"]["approved_at"] == before["reply"]["approved_at"]
+    assert after["reply"]["approved_by"] == before["reply"]["approved_by"]
+    assert after["reply"]["published_at"] == before["reply"]["published_at"]
+    assert after["reply"]["reply_text"] == before["reply"]["reply_text"]
+    # Zero ADDITIONAL Google calls from the rejected approve itself.
+    assert client.update_review_reply_calls == update_calls_before
+    assert client.get_review_calls == get_calls_before
+
+
+async def test_approve_from_publish_failed_is_rejected_and_unchanged(db_session):
+    owner_id = uuid.uuid4()
+    service, review, client = await _publish_failed_reply(db_session, owner_id)
+    before = await service.get_status(user_id=owner_id, review_id=review.id)
+    # `_publish_failed_reply` already drove one `get_review` reconciliation
+    # read as part of the definitive-failure publish attempt.
+    get_calls_before = client.get_review_calls
+
+    with pytest.raises(ConflictException) as exc_info:
+        await service.approve(user_id=owner_id, review_id=review.id)
+
+    assert str(exc_info.value) == _APPROVE_ALREADY_PAST_DRAFT_MESSAGE
+    after = await service.get_status(user_id=owner_id, review_id=review.id)
+    assert after["reply"]["workflow_status"] == "PUBLISH_FAILED"
+    assert after["reply"]["publish_error"] == before["reply"]["publish_error"]
+    assert after["reply"]["approved_at"] == before["reply"]["approved_at"]
+    assert client.get_review_calls == get_calls_before  # no ADDITIONAL Google call from the rejected approve
+
+
+async def test_approve_from_conflict_is_rejected_with_the_existing_conflict_guidance(db_session):
+    owner_id = uuid.uuid4()
+    service, review, client = await _conflict_reply(db_session, owner_id)
+    before = await service.get_status(user_id=owner_id, review_id=review.id)
+    get_calls_before = client.get_review_calls
+
+    with pytest.raises(ConflictException) as exc_info:
+        await service.approve(user_id=owner_id, review_id=review.id)
+
+    # Distinct from the generic already-past-draft message — this is the
+    # SAME wording `_mark_conflict` already uses (single source of truth,
+    # `_REPLY_CONFLICT_MESSAGE`), not a new error code.
+    assert str(exc_info.value) == _REPLY_CONFLICT_MESSAGE
+    assert str(exc_info.value) != _APPROVE_ALREADY_PAST_DRAFT_MESSAGE
+    after = await service.get_status(user_id=owner_id, review_id=review.id)
+    assert after["reply"]["workflow_status"] == "CONFLICT"
+    assert after["reply"]["publish_error"] == before["reply"]["publish_error"]
+    assert after["reply"]["approved_at"] == before["reply"]["approved_at"]
+    # The rejected approve performed no Google call of its own (the
+    # CONFLICT-arranging publish() above is the only prior read).
+    assert client.get_review_calls == get_calls_before
+    assert client.update_review_reply_calls == 0
+
+
+async def test_safety_rejected_approve_never_reaches_any_downstream_operation(db_session):
+    """Even though `approve()` itself never calls Google today, prove the
+    state check runs FIRST — before the lock's own critical-section body,
+    before any effective-text computation, before any `save`/`commit` —
+    by asserting the ENTIRE `reply` snapshot is byte-identical before and
+    after the rejected call, across all three publish-reachable invalid
+    states, plus zero Google calls in every case. A future regression that
+    moved the state check to run AFTER some part of the mutation logic
+    would fail this test even if it never got as far as an actual Google
+    call."""
+    for state_helper in (_published_reply, _publish_failed_reply, _conflict_reply):
+        owner_id = uuid.uuid4()
+        service, review, client = await state_helper(db_session, owner_id)
+        before = await service.get_status(user_id=owner_id, review_id=review.id)
+        get_calls_before = client.get_review_calls
+        update_calls_before = client.update_review_reply_calls
+
+        with pytest.raises(ConflictException):
+            await service.approve(user_id=owner_id, review_id=review.id)
+
+        after = await service.get_status(user_id=owner_id, review_id=review.id)
+        assert after == before, f"{state_helper.__name__}: rejected approve mutated the reply snapshot"
+        assert client.get_review_calls == get_calls_before, f"{state_helper.__name__}: leaked a get_review call"
+        assert client.update_review_reply_calls == update_calls_before, f"{state_helper.__name__}: leaked a write"
+
+
+async def test_stale_client_approve_after_concurrent_publish_is_rejected(db_session):
+    """Two independent `GmbReplyGenerationService` instances stand in for
+    two browser tabs on the same review — neither shares any in-process
+    state, only the same underlying (rollback) `db_session`. 'Tab A'
+    drives the reply to `PUBLISHED`; 'Tab B' — which never re-fetched
+    after Tab A's action, exactly like a stale second tab or a direct API
+    caller believing the reply is still `GENERATED`/`EDITED` — then sends
+    `approve()` and must be rejected based on the CURRENT persisted state,
+    not whatever Tab B last knew."""
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    _location, review = await _enabled_location_with_review(db_session, owner_id, client=client)
+    tab_a = _make_service(db_session, client=client)
+    tab_b = _make_service(db_session, client=client)  # a second, independent service instance
+
+    # Tab A: the normal flow, all the way to a real publish.
+    await tab_a.generate(user_id=owner_id, review_id=review.id, regenerate=False)
+    await tab_a.approve(user_id=owner_id, review_id=review.id)
+    await tab_a.publish(user_id=owner_id, review_id=review.id)
+
+    # Tab B never saw any of that — it still believes (from whenever it
+    # last loaded) that the reply is approvable, and sends approve() blind.
+    with pytest.raises(ConflictException) as exc_info:
+        await tab_b.approve(user_id=owner_id, review_id=review.id)
+    assert str(exc_info.value) == _APPROVE_ALREADY_PAST_DRAFT_MESSAGE
+
+    status = await tab_a.get_status(user_id=owner_id, review_id=review.id)
+    assert status["reply"]["workflow_status"] == "PUBLISHED"  # Tab B's rejected call changed nothing
+    assert client.update_review_reply_calls == 1  # Tab A's one publish only — Tab B wrote nothing
