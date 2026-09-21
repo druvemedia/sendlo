@@ -141,6 +141,7 @@ from app.models.enums import (
     AutomationStatus,
     GmbReplyApprovedBy,
     GmbReplyGenerationStatus,
+    GmbReplyMode,
     GmbReplyOrigin,
     GmbReplyWorkflowStatus,
 )
@@ -155,6 +156,7 @@ from app.repositories.gmb_reply_generation_attempt_repository import (
     GmbReplyGenerationAttemptRepository,
 )
 from app.repositories.gmb_review_repository import GmbReviewRepository
+from app.repositories.reply_automation_consent_repository import GmbReplyAutomationConsentRepository
 from app.services.ai.input import (
     MAX_BUSINESS_DESCRIPTION_CHARS,
     MAX_REVIEW_TEXT_CHARS,
@@ -162,7 +164,11 @@ from app.services.ai.input import (
     truncate_text,
 )
 from app.services.ai.port import GMBReviewReplyGenerator
-from app.services.ai.reply_validation import validate_edited_reply_text
+from app.services.ai.reply_validation import (
+    validate_edited_reply_text,
+    validate_reply_output,
+    validate_reply_output_for_automation,
+)
 from app.services.ai.reviewer_name import resolve_reviewer_name
 from app.services.google_client import (
     GoogleAuthExpiredError,
@@ -240,6 +246,40 @@ _APPROVE_ALREADY_PAST_DRAFT_MESSAGE = "This reply has already been approved. Edi
 # matter which button (or which stale client) triggered it.
 _REPLY_CONFLICT_MESSAGE = "Google already has a different reply for this review. Edit and re-approve to publish a new one."
 
+# GMB-9F: the exact, locked rating eligibility for AUTOMATIC publishing —
+# `star_rating IN (4, 5)`, never `>= 4`, never derived from
+# `GmbAutomationSettings.auto_reply_min_rating`/`auto_reply_max_rating`
+# (that legacy pair stays exactly what it always was: a display-only range
+# with no automation meaning at all — see `GmbAutomationSettings`'s own
+# module docstring), and never any rating automation was never explicitly
+# told to trust. Checked against every fresh review read (`automate_review`
+# re-checks this from scratch each time, never caching a rating across
+# calls) — see `GmbReviewRepository.list_eligible_for_automation`'s own
+# `.in_((4, 5))` filter for the DB-level mirror of this exact same rule.
+_AUTOMATION_ELIGIBLE_RATINGS = (4, 5)
+
+# GMB-9F FIX-1: 1-3 star reviews are ALSO eligible for automation — not
+# for auto-publish (that stays `_AUTOMATION_ELIGIBLE_RATINGS` above,
+# untouched, still the ONLY set `_automated_publish`'s final recheck and
+# the auto-publish dispatch below ever consult), but for an automatically
+# GENERATED, never-approved, never-published suggestion left for the
+# owner's own manual review — see `_generate_suggestion_automated`.
+_AUTOMATION_SUGGESTION_RATINGS = (1, 2, 3)
+# The broader "is this rating eligible for automation AT ALL" gate used
+# only by `_automation_pre_generation_check`'s initial filter — which of
+# the two paths above actually runs is decided separately, per fresh
+# review read, in `_automate_review_inner`.
+_AUTOMATION_GENERATION_ELIGIBLE_RATINGS = _AUTOMATION_ELIGIBLE_RATINGS + _AUTOMATION_SUGGESTION_RATINGS
+
+# `_automation_pre_generation_check`'s sentinel for "there is nothing to
+# do" (already published, already conflicted, or owned by the owner) —
+# distinct from `None` ("proceed") and from an actual `hold_reason` string
+# ("blocked, and here's why") because this case is not an error or a block
+# at all; it simply means automation has nothing left to contribute for
+# this review right now, so no attempt row and no hold reason should be
+# recorded for it.
+_AUTOMATION_NOTHING_TO_DO = "__automation_nothing_to_do__"
+
 
 def _parse_rfc3339(value: str | None) -> datetime | None:
     if not value:
@@ -263,6 +303,7 @@ class GmbReplyGenerationService:
         oauth_service: GmbOAuthService,
         google_client: GoogleBusinessProfileClient,
         generator: GMBReviewReplyGenerator,
+        consent_repo: GmbReplyAutomationConsentRepository,
     ) -> None:
         self._db = db
         self._settings = settings
@@ -276,6 +317,14 @@ class GmbReplyGenerationService:
         self._oauth = oauth_service
         self._google = google_client
         self._generator = generator
+        # GMB-9F: the ONLY new constructor dependency this phase adds —
+        # required (not defaulted to `None`) so every construction site is
+        # forced to wire it explicitly; see `automate_review` below, the
+        # only method that reads it. Every existing call site
+        # (`app/api/deps.py`, and each test file's own `_make_service`
+        # helper) was updated to pass it — see this phase's compatibility
+        # notes for the full list.
+        self._consents = consent_repo
 
     # ------------------------------------------------------------------
     async def _load_owned_review(
@@ -382,7 +431,17 @@ class GmbReplyGenerationService:
         else:
             await self._reject_if_approved(review.id)
 
-        total = await self._attempts.count_for_review(review.id)
+        # GMB-9F: counts only OWNER-origin attempts against the OWNER's own
+        # manual cap — previously `count_for_review()` counted every
+        # attempt regardless of origin, which (once automation exists)
+        # would let a run of AUTOMATION attempts silently exhaust the
+        # owner's own manual budget. Behaviorally IDENTICAL for every
+        # review that has no automation attempts (every review before this
+        # phase, and every review automation never touches) — this is a
+        # required, backward-compatible refinement per GMB-9F's explicit
+        # "automation must not consume the owner's budget" requirement,
+        # not a manual-flow feature change.
+        total = await self._attempts.count_for_review_by_origin(review.id, GmbReplyOrigin.OWNER.value)
         if total >= self._settings.gmb_reply_ai_max_attempts_per_review:
             raise RateLimitException(
                 "You have reached the maximum number of generation attempts for this review"
@@ -479,6 +538,13 @@ class GmbReplyGenerationService:
         provider: str | None,
         model: str | None,
         cause: Exception,
+        # GMB-9F: both default to the exact pre-existing behavior — every
+        # call site before this phase (`_run_generation`'s own, the only
+        # one that existed) omits both and gets `OWNER`/`None` exactly as
+        # before. `automate_review` below is the only caller that ever
+        # passes `origin=AUTOMATION`/a non-`None` `hold_reason`.
+        origin: str = GmbReplyOrigin.OWNER.value,
+        hold_reason: str | None = None,
     ) -> dict:
         """Persist a FAILED attempt row, COMMIT it (so the failure survives
         the 502), then raise. Mirrors review-service's `_fail`."""
@@ -489,14 +555,17 @@ class GmbReplyGenerationService:
             attempt=attempt,
             status=GmbReplyGenerationStatus.FAILED,
             # GMB-9C: same reasoning as the SUCCEEDED path above — a FAILED
-            # attempt is still an owner-triggered `generate()` call.
-            origin=GmbReplyOrigin.OWNER.value,
+            # attempt is still an owner-triggered `generate()` call, UNLESS
+            # `origin` was explicitly overridden (GMB-9F: `automate_review`).
+            origin=origin,
             error_kind=error_kind,
             provider=provider,
             model=model,
             input_hash=_hash_input(inp),
             input_snapshot=_redacted_snapshot(inp),
             failed_at=now,
+            # GMB-9F: only ever non-None when `automate_review` passed one.
+            hold_reason=hold_reason,
         )
         await self._db.commit()
         logger.warning(
@@ -919,6 +988,685 @@ class GmbReplyGenerationService:
         raise ExternalServiceException(f"Publishing the reply failed: {error}")
 
     # ------------------------------------------------------------------
+    # GMB-9F: unattended automatic review-reply generation, validation,
+    # approval and publishing — locked product/architecture decision: this
+    # project continues to use Sendlo's own single, existing Google Cloud
+    # OAuth project/client for every workspace (no per-customer projects,
+    # no OAuth architecture change — see the GMB-9F preflight note in the
+    # phase report). Explicit per-location consent (GMB-9D,
+    # `GmbReplyAutomationConsent`) is the sole authorization source; OAuth
+    # authorization alone is never treated as automation consent.
+    #
+    # `automate_review` is the ONLY code path in this codebase that may
+    # create an `origin=AUTOMATION` attempt or set
+    # `approved_by=AUTOMATION_RULE` — it is triggered EXCLUSIVELY by
+    # `app/workers/reply_automation_worker.py`'s periodic DB-backed
+    # scanner, never by an HTTP route, never by a RabbitMQ event (this
+    # project deliberately does not use `gmb.review.discovered` for
+    # automation — see the worker's own module docstring). It NEVER calls
+    # `generate`/`edit`/`approve`/`publish` (all owner-consent, HTTP-
+    # triggered, and fail-OPEN on a Redis outage by design — see their own
+    # docstrings) and never fakes an owner HTTP action; it reuses their
+    # shared PRIMITIVES (`_build_input`, `_fetch_google_review_with_retry`,
+    # `_publish_to_google`, `_reconcile_*`, `_mark_published`,
+    # `_mark_conflict`, `_fail_publish`, `_fail`) with its OWN control
+    # flow, its OWN fail-CLOSED lock (`_acquire_lock_fail_closed` — never
+    # the fail-open `_acquire_lock` every owner-triggered method above
+    # uses, see that method's own docstring for exactly why an unattended
+    # caller must never get fail-open treatment), and its OWN, STRICTER
+    # safety validation (`validate_reply_output_for_automation`).
+    #
+    # Eligibility (re-verified from a FRESH database read, never a
+    # caller-supplied object, both before generating and again immediately
+    # before the Google write — see `_automation_final_prepublish_recheck`
+    # below):
+    #   1. The location's `GmbAutomationSettings.reply_mode == 'AUTO_4_5'`.
+    #   2. An ACTIVE `GmbReplyAutomationConsent` exists for the location
+    #      (`GmbReplyAutomationConsent.is_active`) — revoked or
+    #      not-yet-effective consent means automation must not act, full
+    #      stop.
+    #   3. `review.star_rating in (4, 5)` exactly — see
+    #      `_AUTOMATION_ELIGIBLE_RATINGS`'s own docstring.
+    #   4. The review has not exceeded its Content-retention window.
+    #   5. The review's CURRENT attempt (if any) is not OWNER-owned, not
+    #      `PUBLISHED`, and not `CONFLICT` — see
+    #      `_automation_pre_generation_check`.
+    # A 4/5-star review with NO comment (rating-only) is fully eligible —
+    # `_build_input`/the existing generator/validator already treat an
+    # absent `review_text` correctly (never inventing detail for it; see
+    # `_check_generic_response`'s own "no meaningful review detail ->
+    # never flagged generic" rule) — no rating-only special case was
+    # needed anywhere in this phase. A review that existed before consent
+    # was granted is equally eligible — eligibility never compares
+    # `review.google_create_time`/`content_retention_expires_at` against
+    # `consent.effective_from` in any way; the EXISTING backlog is
+    # intentionally processed (see the phase report's product-decisions
+    # section), bounded per cycle by
+    # `Settings.gmb_reply_automation_per_location_max_per_cycle`.
+    #
+    # No grace period: on success, generation, the stricter automation
+    # safety check, automatic approval, and the actual Google publish
+    # write all happen inside ONE continuous hold of the SAME
+    # `gmb-reply-gen:{review_id}` lock every owner-triggered method uses —
+    # there is no window in which a merely-approved-but-unpublished
+    # automation attempt is left sitting, and no separate "automation
+    # approve" step an owner (or a second automation pass) could observe
+    # or interleave with.
+    #
+    # GMB-9F FIX-1: 1-3 star reviews ARE selected by the scanner and DO
+    # reach this class (`GmbReviewRepository.list_eligible_for_automation`
+    # now includes them) — but never this specific method. `automate_review`
+    # dispatches a 1-3★ review to `_generate_suggestion_automated` instead
+    # (generate + validate only), which has no call anywhere in it to
+    # `_automated_publish`, no `approved_by=AUTOMATION_RULE`, and no
+    # `workflow_status=APPROVED`. Nothing in this codebase EVER
+    # auto-publishes a 1-3 star reply, and `_automated_publish`'s own
+    # rating re-check (`_AUTOMATION_ELIGIBLE_RATINGS`, still exactly
+    # `(4, 5)`, unchanged) remains a defensive backstop even though the
+    # dispatch above already makes it unreachable for a 1-3★ review in
+    # practice. A 1-3★ draft — whether from the owner's own manual
+    # `generate()` or from `_generate_suggestion_automated` — is an
+    # ordinary `GENERATED` draft awaiting the owner's own `approve()` +
+    # `publish()`, exactly like any other draft.
+    async def automate_review(self, *, review_id: uuid.UUID, location_id: uuid.UUID) -> dict:
+        """The scanner's entry point for exactly one candidate review.
+        Never raises — every exception this call's own machinery can
+        produce (including the ones `_mark_conflict`/`_fail_publish`/
+        `_fail` themselves raise, by design, for the owner-facing HTTP
+        callers) is caught here and converted into a plain result dict, so
+        one review's failure can never crash the worker's batch (the
+        worker's own `return_exceptions=True` gather is a second,
+        redundant safety net for a genuinely unexpected bug — this is the
+        primary one)."""
+        try:
+            return await self._automate_review_inner(review_id=review_id, location_id=location_id)
+        except RateLimitException as exc:
+            # Only ever raised BEFORE any row is created (the attempt-cap
+            # check) — never read from a persisted row, since there is
+            # none for this specific rejection.
+            logger.info(
+                "gmb_reply_automation.held_rate_limited", extra={"gmb_review_id": str(review_id), "detail": str(exc)}
+            )
+            return {"status": "held", "hold_reason": "MAX_ATTEMPTS_EXCEEDED", "review_id": str(review_id)}
+        except (ConflictException, ExternalServiceException) as exc:
+            # `_mark_conflict`/`_fail_publish`/`_fail` (all reused as-is
+            # from the manual flow) already persisted the SPECIFIC
+            # `hold_reason` on the attempt row before raising this
+            # exception — read it back rather than re-guessing a generic
+            # one here, so the reported reason is always exactly what the
+            # database itself records.
+            hold_reason = await self._read_back_hold_reason(review_id, default="PUBLISH_FAILED")
+            logger.info(
+                "gmb_reply_automation.held", extra={"gmb_review_id": str(review_id), "hold_reason": hold_reason, "detail": str(exc)}
+            )
+            return {"status": "held", "hold_reason": hold_reason, "review_id": str(review_id)}
+        except Exception:  # noqa: BLE001 - automation must never crash the scanner
+            logger.exception("gmb_reply_automation.unexpected_error", extra={"gmb_review_id": str(review_id)})
+            hold_reason = await self._read_back_hold_reason(review_id, default="GENERATION_FAILED")
+            return {"status": "held", "hold_reason": hold_reason, "review_id": str(review_id)}
+
+    async def _read_back_hold_reason(self, review_id: uuid.UUID, *, default: str) -> str:
+        """Best-effort: the just-persisted attempt's own `hold_reason`,
+        already set by whichever of `_fail`/`_fail_publish`/
+        `_mark_conflict` raised — falling back to `default` only when
+        there is no row to read at all (a pre-generation rejection).
+        `get_latest` (by attempt NUMBER), not `get_current` — a `_fail`-
+        created FAILED row is never made current (see that method's own
+        docstring), so `get_current` would miss it entirely and silently
+        fall through to `default` for exactly the case that most needs
+        the specific reason."""
+        try:
+            latest = await self._attempts.get_latest(review_id)
+        except Exception:  # noqa: BLE001 - never let the fallback read itself crash the handler
+            return default
+        if latest is not None and latest.hold_reason:
+            return latest.hold_reason
+        return default
+
+    async def _automate_review_inner(self, *, review_id: uuid.UUID, location_id: uuid.UUID) -> dict:
+        now = utcnow()
+        review = await self._reviews.get_by_id(review_id, now=now)
+        if review is None:
+            return {"status": "held", "hold_reason": "REVIEW_EXPIRED", "review_id": str(review_id)}
+        location = await self._locations.get_by_id(location_id, now=now)
+        if location is None:
+            return {"status": "held", "hold_reason": "LOCATION_UNAVAILABLE", "review_id": str(review_id)}
+
+        hold = await self._automation_pre_generation_check(review=review, location=location, now=now)
+        if hold == _AUTOMATION_NOTHING_TO_DO:
+            return {"status": "skipped", "review_id": str(review_id)}
+        if hold is not None:
+            return {"status": "held", "hold_reason": hold, "review_id": str(review_id)}
+
+        # GMB-9E/9F: fail-CLOSED — an unattended caller must never treat a
+        # Redis outage as "safe to proceed" (see `_acquire_lock_fail_closed`'s
+        # own docstring for the exact contrast with `_acquire_lock`).
+        lock_key = f"gmb-reply-gen:{review.id}"
+        lock_ttl = int(self._settings.gmb_reply_ai_chain_timeout_seconds) + int(
+            self._settings.gmb_reply_ai_lock_ttl_margin_seconds
+        )
+        if not await self._acquire_lock_fail_closed(lock_key, lock_ttl):
+            logger.warning("gmb_reply_automation.lock_unavailable", extra={"gmb_review_id": str(review.id)})
+            return {"status": "held", "hold_reason": "REDIS_UNAVAILABLE", "review_id": str(review_id)}
+        try:
+            # Re-check inside the lock — same double-check convention
+            # `_run_generation` already uses for the manual flow.
+            now = utcnow()
+            hold = await self._automation_pre_generation_check(review=review, location=location, now=now)
+            if hold == _AUTOMATION_NOTHING_TO_DO:
+                return {"status": "skipped", "review_id": str(review_id)}
+            if hold is not None:
+                return {"status": "held", "hold_reason": hold, "review_id": str(review_id)}
+            # GMB-9F FIX-1: dispatch on the review's CURRENT (just re-read,
+            # inside the lock) rating — 4-5★ takes the existing, UNCHANGED
+            # generate->validate->auto-approve->publish path;
+            # 1-3★ takes the NEW generate->validate-only suggestion path
+            # (never approved, never published — see
+            # `_generate_suggestion_automated`'s own docstring). Nothing
+            # else about either path's own internals changes based on this
+            # dispatch — it is purely "which of the two existing/new
+            # methods to call."
+            if review.star_rating in _AUTOMATION_ELIGIBLE_RATINGS:
+                return await self._generate_validate_approve_publish_automated(review=review, location=location)
+            return await self._generate_suggestion_automated(review=review, location=location)
+        finally:
+            await self._release_lock(lock_key)
+
+    async def _automation_pre_generation_check(
+        self, *, review: GmbReview, location: GmbLocation, now: datetime
+    ) -> str | None:
+        """Cheap gates evaluated BEFORE any generation attempt (and again,
+        identically, immediately after lock acquisition). Returns a
+        `hold_reason` to report — no attempt row is created for a
+        pre-generation hold, since there is nothing generated yet to
+        attach one to; the review simply falls out of the scanner's own
+        live eligibility query on its own the moment the underlying
+        condition changes (consent re-granted, rating corrected, etc.), so
+        no separate audit row is needed for this category — the
+        sentinel `_AUTOMATION_NOTHING_TO_DO` (see its own docstring), or
+        `None` to proceed."""
+        if not location.enabled or location.google_location_resource is None:
+            return "LOCATION_UNAVAILABLE"
+        account = await self._accounts.get_by_id(location.gmb_account_id)
+        if account is None or not account.connected:
+            return "LOCATION_UNAVAILABLE"
+
+        automation_settings = await self._automation.get_or_create_default(location.id)
+        if automation_settings.reply_mode != GmbReplyMode.AUTO_4_5.value:
+            return "CONSENT_NOT_EFFECTIVE"
+        consent = await self._consents.get_active(location.id, now=now)
+        if consent is None:
+            return "CONSENT_REVOKED"
+
+        # GMB-9F FIX-1: broadened to (1,2,3,4,5) — 1-3★ is now ALSO
+        # generation-eligible (suggestion-only, see
+        # `_generate_suggestion_automated`); which of the two paths
+        # actually runs is decided separately, in `_automate_review_inner`,
+        # against `_AUTOMATION_ELIGIBLE_RATINGS` specifically (still
+        # exactly `(4, 5)`, untouched) — this gate only asks "is
+        # automation allowed to do ANYTHING at all with this rating."
+        if review.star_rating not in _AUTOMATION_GENERATION_ELIGIBLE_RATINGS:
+            return "RATING_CHANGED"
+        if review.content_retention_expires_at <= now:
+            return "REVIEW_EXPIRED"
+
+        current = await self._attempts.get_current(review.id)
+        if current is not None:
+            if current.origin != GmbReplyOrigin.AUTOMATION.value:
+                # Owner-owned — automation must NEVER touch a review the
+                # owner has already started working on manually (edited,
+                # approved, published, or even just regenerated), see the
+                # phase's "owner edit race" protection.
+                return _AUTOMATION_NOTHING_TO_DO
+            if review.star_rating in _AUTOMATION_ELIGIBLE_RATINGS:
+                # 4-5★ auto-publish path — UNCHANGED from before this fix.
+                if current.workflow_status in (
+                    GmbReplyWorkflowStatus.PUBLISHED.value,
+                    GmbReplyWorkflowStatus.CONFLICT.value,
+                ):
+                    # PUBLISHED: already done. CONFLICT: Google-side
+                    # conflict from an earlier automation attempt —
+                    # requires the owner's own explicit edit + re-approve
+                    # to resolve (exactly the same recovery path GMB-5
+                    # already established for a manual CONFLICT), never
+                    # silently retried by automation itself.
+                    return _AUTOMATION_NOTHING_TO_DO
+                # Otherwise (GENERATED — possibly held, APPROVED,
+                # PUBLISH_FAILED, or a FAILED attempt with no
+                # workflow_status at all): a prior AUTOMATION attempt that
+                # did not reach a terminal success/conflict state —
+                # eligible for a fresh retry attempt, bounded by
+                # `gmb_reply_automation_max_attempts_per_review` below.
+            else:
+                # GMB-9F FIX-1: 1-3★ suggestion path — there is no
+                # "PUBLISHED"/"CONFLICT" to reach here at all (this path
+                # never publishes), so "already done" instead means "a
+                # draft already exists" — a SUCCEEDED attempt (whether or
+                # not it passed the validator; see
+                # `_generate_suggestion_automated`'s own `hold_reason`
+                # handling) is a real, owner-visible suggestion already
+                # sitting for review and is never silently regenerated.
+                # Only a FAILED attempt (nothing was ever produced) is
+                # retried.
+                if current.status == GmbReplyGenerationStatus.SUCCEEDED:
+                    return _AUTOMATION_NOTHING_TO_DO
+        return None
+
+    async def _generate_validate_approve_publish_automated(
+        self, *, review: GmbReview, location: GmbLocation
+    ) -> dict:
+        """Runs entirely inside the caller's lock hold. Mirrors
+        `_run_generation`'s generation shape, but: `origin=AUTOMATION`,
+        its OWN attempt-cap (`gmb_reply_automation_max_attempts_per_review`,
+        counted via `count_for_review_by_origin` so it never shares a
+        budget with the owner's manual cap), a snapshot of the review's
+        OWN rating/revision at generation time (for the final recheck),
+        the STRICTER automation-only safety validator, automatic approval,
+        then an immediate publish — no separate step, no gap the owner (or
+        another worker pass) could observe."""
+        automation_total = await self._attempts.count_for_review_by_origin(
+            review.id, GmbReplyOrigin.AUTOMATION.value
+        )
+        if automation_total >= self._settings.gmb_reply_automation_max_attempts_per_review:
+            raise RateLimitException("Automation attempt limit reached for this review")
+
+        attempt_number = await self._attempts.next_attempt(review.id)
+        inp = await self._build_input(review, location)
+        # GMB-9F: captured as plain values BEFORE the (potentially slow)
+        # AI call below — never re-read from `review` afterward, so a
+        # concurrent update to the SAME in-memory row (this session's own
+        # identity map reflecting a fresh read done elsewhere) can never
+        # retroactively change what this attempt believes it was
+        # generated against. The final pre-publish recheck compares these
+        # frozen values against a genuinely FRESH re-read of the review.
+        review_revision_snapshot = review.google_update_time
+        star_rating_snapshot = review.star_rating
+
+        try:
+            result = await asyncio.wait_for(
+                self._generator.generate(inp),
+                timeout=self._settings.gmb_reply_ai_chain_timeout_seconds + 5.0,
+            )
+        except NotImplementedError as exc:
+            logger.warning("gmb_reply_automation.provider_unconfigured", extra={"gmb_review_id": str(review.id)})
+            raise ExternalServiceException("AI reply generation is not available") from exc
+        except ProviderError as exc:
+            if exc.kind is AIErrorKind.NO_PROVIDER:
+                logger.warning("gmb_reply_automation.no_provider", extra={"gmb_review_id": str(review.id)})
+                raise ExternalServiceException("AI reply generation is not available") from exc
+            return await self._fail(
+                review, location, inp, attempt_number,
+                error_kind=exc.kind.value, provider=exc.provider, model=exc.model, cause=exc,
+                origin=GmbReplyOrigin.AUTOMATION.value, hold_reason="GENERATION_FAILED",
+            )
+        except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - explicit for clarity
+            return await self._fail(
+                review, location, inp, attempt_number,
+                error_kind="TIMEOUT", provider=None, model=None, cause=exc,
+                origin=GmbReplyOrigin.AUTOMATION.value, hold_reason="GENERATION_FAILED",
+            )
+        except Exception as exc:  # noqa: BLE001 - any other failure -> FAILED row, held
+            kind = _classify_provider_error(exc)
+            return await self._fail(
+                review, location, inp, attempt_number,
+                error_kind=kind, provider=None, model=None, cause=exc,
+                origin=GmbReplyOrigin.AUTOMATION.value, hold_reason="GENERATION_FAILED",
+            )
+
+        # GMB-9F owner-edit race, closed at its narrowest point: the AI call
+        # above is the one genuinely slow step in this whole method, so it
+        # is the real window in which an owner action (or, in a Redis-
+        # outage window, a second worker pass) could claim this review
+        # while we were generating. Re-checking here, BEFORE this
+        # attempt is ever created or made current, means the owner's own
+        # row is never demoted by `set_current` below no matter what —
+        # this attempt is abandoned outright (nothing persisted, no
+        # attempt number consumed in the database) rather than risking a
+        # duplicate-attempt-number collision or silently overwriting the
+        # owner's work.
+        guard = await self._attempts.get_current(review.id)
+        if guard is not None and guard.origin != GmbReplyOrigin.AUTOMATION.value:
+            logger.info(
+                "gmb_reply_automation.abandoned_owner_claimed_mid_generation",
+                extra={"gmb_review_id": str(review.id)},
+            )
+            return {"status": "skipped", "review_id": str(review.id)}
+
+        text = (result.text or "").strip()
+        # GMB-9F: the STRICTER, automation-only safety check — layered on
+        # top of the SAME standard validation every manual generation
+        # already ran through inside `self._generator.generate()` (the
+        # router's own `validate` callback, `validate_reply_output`
+        # itself — a rejection there already surfaced as a `ProviderError`
+        # above, before reaching here at all). See `validate_reply_output_
+        # for_automation`'s own docstring.
+        safety_ok, safety_reason = validate_reply_output_for_automation(text, inp)
+        now = utcnow()
+        row = await self._attempts.create(
+            gmb_review_id=review.id,
+            gmb_location_id=location.id,
+            attempt=attempt_number,
+            status=GmbReplyGenerationStatus.SUCCEEDED,
+            workflow_status=GmbReplyWorkflowStatus.GENERATED.value,
+            origin=GmbReplyOrigin.AUTOMATION.value,
+            generated_text=text,
+            generated_text_char_count=len(text),
+            provider=result.provider,
+            model=result.model,
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            input_hash=_hash_input(inp),
+            input_snapshot=_redacted_snapshot(inp),
+            succeeded_at=now,
+            # GMB-9F: frozen at generation time — the final pre-publish
+            # recheck compares these against a FRESH read of the review to
+            # detect the rating-change/review-content-change races.
+            review_revision_snapshot=review_revision_snapshot,
+            star_rating_snapshot=star_rating_snapshot,
+            hold_reason=None if safety_ok else "VALIDATION_FAILED",
+        )
+        await self._attempts.set_current(review.id, row)
+        await self._db.commit()
+
+        if not safety_ok:
+            logger.info(
+                "gmb_reply_automation.validation_blocked",
+                extra={"gmb_review_id": str(review.id), "attempt": attempt_number, "reason": safety_reason},
+            )
+            return self._outcome(row) | {"status": "held", "hold_reason": "VALIDATION_FAILED"}
+
+        # --- automatic approval — no owner action, never `approve()` ---
+        row.approved_text = text
+        row.approved_at = utcnow()
+        row.workflow_status = GmbReplyWorkflowStatus.APPROVED.value
+        row.approved_by = GmbReplyApprovedBy.AUTOMATION_RULE.value
+        await self._attempts.save(row)
+        await self._db.commit()
+        logger.info(
+            "gmb_reply_automation.approved", extra={"gmb_review_id": str(review.id), "attempt": attempt_number}
+        )
+
+        # --- immediate publish — no grace period ---
+        return await self._automated_publish(review=review, location=location, current=row)
+
+    # ------------------------------------------------------------------
+    # GMB-9F FIX-1: the 1-3★ suggestion path. Generate + validate ONLY —
+    # by construction, there is no call to `_automated_publish` (or
+    # anything that calls Google) anywhere in this method, and no code
+    # path that sets `approved_text`/`approved_by`/`workflow_status=
+    # APPROVED` either. A 1-3★ review is drafted for the owner's own
+    # manual review exactly like any other AI-generated draft — the only
+    # difference from a plain owner-triggered `generate()` draft is
+    # `origin=AUTOMATION` (so it is auditable as automation's own work and
+    # counted against automation's own attempt cap, never the owner's).
+    #
+    # Validation: `validate_reply_output` (the STANDARD/manual-path
+    # validator — the same one the router's own `validate` callback
+    # already applies inside `self._generator.generate()` for a real
+    # provider) is applied explicitly here too, as an extra, independently
+    # testable layer — NOT `validate_reply_output_for_automation` (the
+    # STRICTER, automation-only gate used by the 4-5★ path above), which
+    # exists specifically to protect an UNATTENDED Google write this
+    # method never performs; applying it here would reject perfectly
+    # legitimate owner-grounded suggestions for no protective reason (see
+    # that validator's own docstring). A validation failure still leaves a
+    # real `GENERATED` draft (with `hold_reason="VALIDATION_FAILED"`) for
+    # the owner to see and edit — never silently discarded.
+    # ------------------------------------------------------------------
+    async def _generate_suggestion_automated(self, *, review: GmbReview, location: GmbLocation) -> dict:
+        automation_total = await self._attempts.count_for_review_by_origin(
+            review.id, GmbReplyOrigin.AUTOMATION.value
+        )
+        if automation_total >= self._settings.gmb_reply_automation_max_attempts_per_review:
+            raise RateLimitException("Automation attempt limit reached for this review")
+
+        attempt_number = await self._attempts.next_attempt(review.id)
+        inp = await self._build_input(review, location)
+        # Same "capture before the AI call, never re-read from `review`
+        # afterward" convention as the 4-5★ path above.
+        review_revision_snapshot = review.google_update_time
+        star_rating_snapshot = review.star_rating
+
+        try:
+            result = await asyncio.wait_for(
+                self._generator.generate(inp),
+                timeout=self._settings.gmb_reply_ai_chain_timeout_seconds + 5.0,
+            )
+        except NotImplementedError as exc:
+            logger.warning(
+                "gmb_reply_automation.provider_unconfigured", extra={"gmb_review_id": str(review.id)}
+            )
+            raise ExternalServiceException("AI reply generation is not available") from exc
+        except ProviderError as exc:
+            if exc.kind is AIErrorKind.NO_PROVIDER:
+                logger.warning("gmb_reply_automation.no_provider", extra={"gmb_review_id": str(review.id)})
+                raise ExternalServiceException("AI reply generation is not available") from exc
+            return await self._fail(
+                review, location, inp, attempt_number,
+                error_kind=exc.kind.value, provider=exc.provider, model=exc.model, cause=exc,
+                origin=GmbReplyOrigin.AUTOMATION.value, hold_reason="GENERATION_FAILED",
+            )
+        except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - explicit for clarity
+            return await self._fail(
+                review, location, inp, attempt_number,
+                error_kind="TIMEOUT", provider=None, model=None, cause=exc,
+                origin=GmbReplyOrigin.AUTOMATION.value, hold_reason="GENERATION_FAILED",
+            )
+        except Exception as exc:  # noqa: BLE001 - any other failure -> FAILED row, held
+            kind = _classify_provider_error(exc)
+            return await self._fail(
+                review, location, inp, attempt_number,
+                error_kind=kind, provider=None, model=None, cause=exc,
+                origin=GmbReplyOrigin.AUTOMATION.value, hold_reason="GENERATION_FAILED",
+            )
+
+        # Same owner-edit-race guard as the 4-5★ path — never demote an
+        # owner's own concurrent attempt, whatever this review's rating.
+        guard = await self._attempts.get_current(review.id)
+        if guard is not None and guard.origin != GmbReplyOrigin.AUTOMATION.value:
+            logger.info(
+                "gmb_reply_automation.abandoned_owner_claimed_mid_generation",
+                extra={"gmb_review_id": str(review.id)},
+            )
+            return {"status": "skipped", "review_id": str(review.id)}
+
+        text = (result.text or "").strip()
+        # The STANDARD validator only — see this method's own docstring
+        # for why the stricter automation-only one does not apply here.
+        ok, reason = validate_reply_output(text, inp)
+        row = await self._attempts.create(
+            gmb_review_id=review.id,
+            gmb_location_id=location.id,
+            attempt=attempt_number,
+            status=GmbReplyGenerationStatus.SUCCEEDED,
+            workflow_status=GmbReplyWorkflowStatus.GENERATED.value,
+            origin=GmbReplyOrigin.AUTOMATION.value,
+            generated_text=text,
+            generated_text_char_count=len(text),
+            provider=result.provider,
+            model=result.model,
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            input_hash=_hash_input(inp),
+            input_snapshot=_redacted_snapshot(inp),
+            succeeded_at=utcnow(),
+            review_revision_snapshot=review_revision_snapshot,
+            star_rating_snapshot=star_rating_snapshot,
+            hold_reason=None if ok else "VALIDATION_FAILED",
+            # NEVER approved, NEVER published — no `approved_text`,
+            # `approved_at`, `approved_by`, or `publish_*` field is ever
+            # set anywhere in this method.
+        )
+        await self._attempts.set_current(review.id, row)
+        await self._db.commit()
+
+        if not ok:
+            logger.info(
+                "gmb_reply_automation.suggestion_validation_blocked",
+                extra={"gmb_review_id": str(review.id), "attempt": attempt_number, "reason": reason},
+            )
+            return self._outcome(row) | {"status": "held", "hold_reason": "VALIDATION_FAILED"}
+
+        logger.info(
+            "gmb_reply_automation.suggestion_generated",
+            extra={"gmb_review_id": str(review.id), "attempt": attempt_number, "star_rating": star_rating_snapshot},
+        )
+        return self._outcome(row) | {"status": "suggested"}
+
+    async def _automated_publish(
+        self, *, review: GmbReview, location: GmbLocation, current: GmbReplyGenerationAttempt
+    ) -> dict:
+        """The mandatory FINAL PRE-PUBLISH RECHECK, immediately followed by
+        the SAME reconciliation-before-write logic `publish()` uses (CASE
+        A/B/C/D — see that method's own docstring; unchanged, reused
+        as-is). Every one of the ten items GMB-9F requires is checked here
+        against a FRESH database/Google read, not the (possibly stale by
+        now — an AI generation call can take real wall-clock time) objects
+        this call was handed:
+
+          1. Active consent (re-fetched).                    -> #1 below
+          2. `reply_mode == AUTO_4_5` (re-fetched).           -> #2 below
+          3. Rating still 4/5 (re-fetched review).            -> #3 below
+          4. Review not expired (re-fetched review).          -> #3 below
+          5. Current attempt still valid (still `is_current`, -> #4 below
+             still this exact row).
+          6. Approval content not replaced by owner (still
+             `origin=AUTOMATION`/`approved_by=AUTOMATION_RULE`
+             on the CURRENT row).                             -> #4 below
+          7. Review revision unchanged since generation
+             (`google_update_time` snapshot comparison).      -> #3 below
+          8. No foreign Google reply (the pre-write read +
+             CASE A/B/C/D, unchanged from `publish()`).       -> #5 below
+          9. Google account/location usable (re-fetched).     -> #2 below
+         10. Redis lock genuinely held — satisfied structurally: this
+             method only ever runs inside `_automate_review_inner`'s
+             continuous hold of the fail-CLOSED lock (`_acquire_lock_
+             fail_closed`) that call already verified was ACTUALLY
+             acquired (not merely "proceed unguarded" — contrast
+             `_acquire_lock`'s fail-open contract) before ever reaching
+             here; nothing releases it early.
+
+        A failure of ANY item below means ZERO Google writes — the
+        Google-reaching call (`_publish_to_google`) is the LAST statement
+        in this method, after every other check.
+        """
+        approved_text = current.approved_text
+        now = utcnow()
+
+        # #1 — consent revocation race: generate -> revoke -> publish
+        # attempt must be zero writes.
+        consent = await self._consents.get_active(location.id, now=now)
+        if consent is None:
+            return await self._hold_automated_attempt(current, "CONSENT_REVOKED")
+
+        # #2 — reply_mode + account/location usability, all fresh.
+        automation_settings = await self._automation.get_or_create_default(location.id)
+        if automation_settings.reply_mode != GmbReplyMode.AUTO_4_5.value:
+            return await self._hold_automated_attempt(current, "CONSENT_NOT_EFFECTIVE")
+        account = await self._accounts.get_by_id(location.gmb_account_id)
+        if account is None or not account.connected or location.google_location_resource is None:
+            return await self._hold_automated_attempt(current, "LOCATION_UNAVAILABLE")
+
+        # #3 — rating-change race, review-expiry, and review-content-change
+        # race, all against a FRESH review read (never the one this call
+        # was handed, which may now be stale).
+        fresh_review = await self._reviews.get_by_id(review.id, now=now)
+        if fresh_review is None:
+            return await self._hold_automated_attempt(current, "REVIEW_EXPIRED")
+        if fresh_review.star_rating not in _AUTOMATION_ELIGIBLE_RATINGS:
+            return await self._hold_automated_attempt(current, "RATING_CHANGED")
+        if fresh_review.google_update_time != current.review_revision_snapshot:
+            return await self._hold_automated_attempt(current, "REVIEW_CHANGED")
+
+        # #4 — owner-edit race / current-attempt-still-valid: nobody
+        # (owner or a second automation pass) replaced this exact
+        # approved attempt while generation/validation were running.
+        latest_current = await self._attempts.get_current(review.id)
+        if (
+            latest_current is None
+            or latest_current.id != current.id
+            or latest_current.workflow_status != GmbReplyWorkflowStatus.APPROVED.value
+            or latest_current.approved_by != GmbReplyApprovedBy.AUTOMATION_RULE.value
+        ):
+            return await self._hold_automated_attempt(current, "REVIEW_CHANGED")
+
+        # #8 — no foreign Google reply: the exact SAME pre-write read +
+        # CASE A/B/C/D reconciliation `publish()` uses, unchanged.
+        current.publish_attempted_at = utcnow()
+        await self._attempts.save(current)
+        await self._db.commit()
+
+        try:
+            pre_publish_state = await self._fetch_google_review_with_retry(account, review.google_review_resource)
+        except (
+            GoogleAuthExpiredError,
+            GooglePermissionDeniedError,
+            GoogleResourceNotFoundError,
+            GoogleRateLimitedError,
+        ) as exc:
+            current.hold_reason = "PUBLISH_FAILED"
+            await self._attempts.save(current)
+            return await self._fail_publish(current, error=str(exc)[:1000])
+        except ExternalServiceException as exc:
+            current.hold_reason = "PUBLISH_FAILED"
+            await self._attempts.save(current)
+            return await self._fail_publish(
+                current, error=f"Could not verify current Google review state: {exc}"[:1000]
+            )
+
+        existing_reply = await self._reconcile_from_review_get(review, pre_publish_state)
+        existing_comment = existing_reply.get("comment")
+
+        if existing_comment == approved_text:
+            return await self._mark_published(current)  # CASE A
+        if existing_comment and existing_comment != current.published_text:
+            current.hold_reason = "GOOGLE_REPLY_EXISTS"
+            await self._attempts.save(current)
+            return await self._mark_conflict(current)  # CASE D — raises ConflictException
+        # CASE B (empty) / CASE C (== published_text): safe to write.
+        try:
+            published_reply = await self._publish_to_google(account, review.google_review_resource, approved_text)
+        except (
+            GoogleAuthExpiredError,
+            GooglePermissionDeniedError,
+            GoogleResourceNotFoundError,
+            GoogleRateLimitedError,
+        ) as exc:
+            current.hold_reason = "PUBLISH_FAILED"
+            await self._attempts.save(current)
+            return await self._fail_publish(current, error=str(exc)[:1000])
+        except ExternalServiceException:
+            return await self._reconcile_unknown_outcome(current, review, account, approved_text)
+
+        await self._reconcile_from_reply_put(review, published_reply)
+        published_comment = published_reply.get("comment")
+        reply_state = published_reply.get("reviewReplyState")
+        policy_violation = published_reply.get("policyViolation")
+        if published_comment != approved_text or policy_violation or reply_state == "REJECTED":
+            detail = "policy violation" if policy_violation else f"reviewReplyState={reply_state!r}"
+            current.hold_reason = "PUBLISH_FAILED"
+            await self._attempts.save(current)
+            return await self._fail_publish(current, error=f"Google did not confirm the reply as submitted ({detail})")
+
+        return await self._mark_published(current)
+
+    async def _hold_automated_attempt(self, current: GmbReplyGenerationAttempt, hold_reason: str) -> dict:
+        """Records a final-recheck hold on the already-created (GENERATED/
+        APPROVED) automation attempt WITHOUT any Google write and WITHOUT
+        changing `workflow_status` — the attempt is left exactly as it
+        was (an ordinary owner-reviewable draft, or an approved-but-
+        unpublished one) with `hold_reason` set, never silently
+        discarded."""
+        current.hold_reason = hold_reason
+        await self._attempts.save(current)
+        await self._db.commit()
+        logger.info(
+            "gmb_reply_automation.final_recheck_held",
+            extra={"gmb_review_id": str(current.gmb_review_id), "attempt": current.attempt, "hold_reason": hold_reason},
+        )
+        return self._outcome(current) | {"status": "held", "hold_reason": hold_reason}
+
+    # ------------------------------------------------------------------
     async def _build_input(
         self, review: GmbReview, location: GmbLocation
     ) -> GMBReplyGenerationInput:
@@ -985,6 +1733,11 @@ class GmbReplyGenerationService:
                 "origin": row.origin,
                 "approved_by": row.approved_by,
                 "published_text": row.published_text,
+                # GMB-9F: why an AUTOMATION attempt did not reach
+                # PUBLISHED — always `None` for an OWNER attempt or a
+                # fully-succeeded one (see `hold_reason`'s own docstring
+                # on the model).
+                "hold_reason": row.hold_reason,
             }
             if status == "ready"
             else None,

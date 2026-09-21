@@ -30,6 +30,7 @@ from app.repositories.gmb_reply_generation_attempt_repository import (
 )
 from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
+from app.repositories.reply_automation_consent_repository import GmbReplyAutomationConsentRepository
 from app.services.ai.input import GMBReplyGenerationInput, GMBReplyGenerationResult
 from app.services.ai.prompts import build_reply_messages
 from app.services.gmb_reply_generation_service import (
@@ -183,6 +184,7 @@ def _make_service(db, *, generator, redis=None, google_client=None) -> GmbReplyG
         oauth_service=oauth_service,
         google_client=client,
         generator=generator,
+        consent_repo=GmbReplyAutomationConsentRepository(db),
     )
 
 

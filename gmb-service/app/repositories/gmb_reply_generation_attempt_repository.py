@@ -28,12 +28,55 @@ class GmbReplyGenerationAttemptRepository:
             )
         )
 
+    async def get_latest(self, gmb_review_id: uuid.UUID) -> GmbReplyGenerationAttempt | None:
+        """GMB-9F: the most recent attempt by attempt NUMBER, regardless of
+        `is_current` — unlike `get_current`, this also finds a `FAILED`
+        row (never made current — see `GmbReplyGenerationService._fail`,
+        unchanged), which is exactly what `automate_review`'s own
+        exception handler needs to read back a just-persisted
+        `hold_reason` after a GENERATION failure specifically (a
+        publish-stage hold/failure/conflict IS always on the current row,
+        since only a SUCCEEDED, already-current attempt ever reaches
+        publishing — `get_current` remains the right, and cheaper, choice
+        for that case)."""
+        stmt = (
+            select(GmbReplyGenerationAttempt)
+            .where(GmbReplyGenerationAttempt.gmb_review_id == gmb_review_id)
+            .order_by(GmbReplyGenerationAttempt.attempt.desc())
+            .limit(1)
+        )
+        return await self._session.scalar(stmt)
+
     async def count_for_review(self, gmb_review_id: uuid.UUID) -> int:
         return int(
             await self._session.scalar(
                 select(func.count())
                 .select_from(GmbReplyGenerationAttempt)
                 .where(GmbReplyGenerationAttempt.gmb_review_id == gmb_review_id)
+            )
+            or 0
+        )
+
+    async def count_for_review_by_origin(self, gmb_review_id: uuid.UUID, origin: str) -> int:
+        """GMB-9F: the origin-aware counterpart to `count_for_review` —
+        counts only attempts with the given `origin` (`OWNER`/
+        `AUTOMATION`, see `GmbReplyOrigin`). Lets the OWNER's manual
+        attempt cap (`GmbReplyGenerationService._run_generation`) and the
+        AUTOMATION attempt cap (`GmbReplyGenerationService
+        .automate_review`) each count only their own attempts against
+        their own, independently configured budget — an automation
+        failure must never consume the owner's manual attempts, and vice
+        versa, even though both kinds of attempt share the same
+        `gmb_reply_generation_attempts` table and the same per-review
+        `attempt` number sequence (see `next_attempt`, unchanged)."""
+        return int(
+            await self._session.scalar(
+                select(func.count())
+                .select_from(GmbReplyGenerationAttempt)
+                .where(
+                    GmbReplyGenerationAttempt.gmb_review_id == gmb_review_id,
+                    GmbReplyGenerationAttempt.origin == origin,
+                )
             )
             or 0
         )

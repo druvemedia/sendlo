@@ -10,12 +10,14 @@ columns from a source other than a full review-sync pass.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.enums import GmbReplyGenerationStatus, GmbReplyOrigin, GmbReplyWorkflowStatus
 from app.models.gmb_account import GmbAccount
 from app.models.gmb_location import GmbLocation
+from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
 from app.models.gmb_review import GmbReview
 
 
@@ -131,6 +133,99 @@ class GmbReviewRepository:
         review.google_policy_violation = google_policy_violation
         review.google_review_reply_url = google_review_reply_url
         await self._session.flush()
+
+    async def get_by_id(self, review_id: uuid.UUID, *, now: datetime | None = None) -> GmbReview | None:
+        """GMB-9F: an UNSCOPED-by-user lookup — the automation worker acts
+        on a review by id directly (it is not an HTTP request on behalf of
+        a specific user), so `get_owned_by_user`'s ownership join doesn't
+        apply here. Mirrors `GmbLocationRepository.get_by_id`'s own
+        `now=` convention: when given, a review whose Content-retention
+        window has already passed is treated as absent, same reasoning as
+        `get_owned_by_user`."""
+        review = await self._session.get(GmbReview, review_id)
+        if review is not None and now is not None and review.content_retention_expires_at <= now:
+            return None
+        return review
+
+    async def list_eligible_for_automation(
+        self, gmb_location_id: uuid.UUID, *, now: datetime, limit: int
+    ) -> list[GmbReview]:
+        """GMB-9F (FIX-1 broadened this to two rating bands): candidate
+        reviews for the automation scanner within ONE already-eligible
+        location (consent/`reply_mode` are checked by the CALLER — see
+        `GmbLocationRepository.list_enabled_for_reply_automation` — this
+        query only narrows by the review's OWN state), not past its
+        Content-retention window, with no CURRENT attempt that is
+        OWNER-owned (automation must never touch a review the owner has
+        already started working on) — and:
+
+          - 4 or 5 stars (never `>=`, never a legacy rating-range setting
+            — see `GmbReplyGenerationService.automate_review`'s own
+            docstring): eligible unless the current attempt is already
+            `PUBLISHED` (done) or `CONFLICT` (requires the owner's own
+            explicit edit + re-approve) — a prior `GENERATED`/`APPROVED`/
+            `PUBLISH_FAILED` automation attempt is safe to retry with a
+            fresh one. Auto-PUBLISHED once eligible — see
+            `GmbReplyGenerationService._generate_validate_approve_publish_automated`.
+          - 1, 2 or 3 stars (GMB-9F FIX-1): eligible unless a current
+            AUTOMATION attempt already SUCCEEDED — that already IS the
+            owner-facing suggestion (this path never reaches PUBLISHED/
+            CONFLICT at all, so those two states are not meaningful
+            "done" markers here); only a FAILED attempt (nothing was ever
+            produced) is retried. Generates a suggestion ONLY — never
+            approved, never published — see
+            `GmbReplyGenerationService._generate_suggestion_automated`.
+
+        This is a cheap SCAN-TIME pre-filter, not the sole authority —
+        `GmbReplyGenerationService.automate_review` re-verifies every one
+        of these conditions again itself, both before generating and
+        again immediately before the Google write (4-5★ path only), against
+        a fresh read (see that method's own docstring for why a scan-time
+        snapshot can never be fully trusted by the time processing
+        actually happens).
+        """
+        auto_publish_retryable = (
+            GmbReview.star_rating.in_((4, 5))
+            & or_(
+                # NULL `workflow_status` (a FAILED attempt with no draft —
+                # only a SUCCEEDED one ever gets a workflow_status, see
+                # that column's own docstring) must count as "not
+                # terminal" too: plain SQL `NOT IN` against a NULL column
+                # evaluates to NULL (excluded), not TRUE, so this is
+                # spelled out explicitly rather than relying on
+                # `.not_in(...)` alone.
+                GmbReplyGenerationAttempt.workflow_status.is_(None),
+                GmbReplyGenerationAttempt.workflow_status.not_in(
+                    [GmbReplyWorkflowStatus.PUBLISHED.value, GmbReplyWorkflowStatus.CONFLICT.value]
+                ),
+            )
+        )
+        suggestion_retryable = GmbReview.star_rating.in_((1, 2, 3)) & (
+            GmbReplyGenerationAttempt.status == GmbReplyGenerationStatus.FAILED
+        )
+        stmt = (
+            select(GmbReview)
+            .outerjoin(
+                GmbReplyGenerationAttempt,
+                (GmbReplyGenerationAttempt.gmb_review_id == GmbReview.id)
+                & GmbReplyGenerationAttempt.is_current.is_(True),
+            )
+            .where(
+                GmbReview.gmb_location_id == gmb_location_id,
+                GmbReview.star_rating.in_((1, 2, 3, 4, 5)),
+                GmbReview.content_retention_expires_at > now,
+                or_(
+                    GmbReplyGenerationAttempt.id.is_(None),
+                    (
+                        (GmbReplyGenerationAttempt.origin == GmbReplyOrigin.AUTOMATION.value)
+                        & (auto_publish_retryable | suggestion_retryable)
+                    ),
+                ),
+            )
+            .order_by(GmbReview.google_create_time.asc())
+            .limit(limit)
+        )
+        return list(await self._session.scalars(stmt))
 
     async def get_owned_by_user(
         self, *, review_id: uuid.UUID, user_id: uuid.UUID, now: datetime | None = None

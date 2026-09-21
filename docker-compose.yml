@@ -253,6 +253,23 @@ services:
       - ./gmb-service/.env
     healthcheck: *worker-healthcheck
 
+  # GMB-9F: periodic DB-backed scanner for unattended (explicit-consent,
+  # 4-5 star only) review-reply generation/validation/approval/publishing
+  # — see gmb-service/app/workers/reply_automation_worker.py and
+  # GmbReplyGenerationService.automate_review. Separate process from the
+  # API, gmb-review-sync-worker, and every retention worker, same
+  # isolation reasoning as every other worker above.
+  gmb-reply-automation-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: gmb-service/Dockerfile
+    container_name: sendlo-gmb-reply-automation-worker
+    command: ["python", "-m", "app.workers.reply_automation_worker"]
+    env_file:
+      - ./gmb-service/.env
+    healthcheck: *worker-healthcheck
+
   # GMB-7 compliance: sweeps GmbPostGenerationAttempt rows whose Local Post
   # `google_post_resource_id` has exceeded its Business Profile API Content
   # retention window — see

@@ -25,6 +25,7 @@ from app.repositories.gmb_reply_generation_attempt_repository import (
 )
 from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
+from app.repositories.reply_automation_consent_repository import GmbReplyAutomationConsentRepository
 from app.services.gmb_reply_generation_service import (
     GmbReplyGenerationService,
     _APPROVE_ALREADY_PAST_DRAFT_MESSAGE,
@@ -123,6 +124,7 @@ def _make_service(db, *, client: FakeGoogleBusinessProfileClient, redis=None) ->
         oauth_service=oauth_service,
         google_client=client,
         generator=_FixedTextGenerator(),
+        consent_repo=GmbReplyAutomationConsentRepository(db),
     )
 
 

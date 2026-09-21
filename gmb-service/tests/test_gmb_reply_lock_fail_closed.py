@@ -1,12 +1,14 @@
 """GMB-9E, item G: `GmbReplyGenerationService._acquire_lock_fail_closed` —
-the fail-closed lock primitive reserved for a FUTURE automation phase
-(GMB-9F). Not called by any manual endpoint in this codebase — these tests
-exercise the method directly, proving its contract in isolation.
+the fail-closed lock primitive GMB-9F's automation path
+(`automate_review`) now uses. Not called by any manual/owner-triggered
+endpoint in this codebase — these tests exercise the method directly, in
+isolation from `automate_review` itself (see `test_gmb_reply_automation.py`
+for the end-to-end automation tests, including ones that exercise this
+exact lock through `automate_review`).
 
 Also proves, by contrast, that the EXISTING manual lock (`_acquire_lock`)
-still fails OPEN exactly as before — GMB-9E does not alter manual
-semantics. No automation worker, scanner, or automatic generation/publish
-is introduced or exercised anywhere in this file.
+still fails OPEN exactly as before — GMB-9E/9F do not alter manual
+semantics.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from app.repositories.gmb_reply_generation_attempt_repository import (
     GmbReplyGenerationAttemptRepository,
 )
 from app.repositories.gmb_review_repository import GmbReviewRepository
+from app.repositories.reply_automation_consent_repository import GmbReplyAutomationConsentRepository
 from app.services.gmb_reply_generation_service import GmbReplyGenerationService
 from app.services.oauth_service import GmbOAuthService
 from tests.fake_google_client import FakeGoogleBusinessProfileClient
@@ -81,6 +84,7 @@ def _make_service(db, *, redis) -> GmbReplyGenerationService:
         oauth_service=oauth_service,
         google_client=client,
         generator=None,  # not exercised by any test in this file
+        consent_repo=GmbReplyAutomationConsentRepository(db),
     )
 
 

@@ -81,12 +81,38 @@ comparison (see `GmbReplyGenerationService.publish`'s own docstring for
 the four resulting cases) — never a substring, normalized, case- or
 whitespace-insensitive, or hashed comparison, since it stands as this
 attempt's own proof of what Sendlo itself actually put on Google.
+
+--- GMB-9F: automation snapshots / hold reason ---
+`review_revision_snapshot`/`star_rating_snapshot`/`hold_reason` below are
+GMB-9F additions supporting the automation worker
+(`GmbReplyGenerationService.automate_review`) — all nullable, never set
+by the manual owner flow (`generate`/`edit`/`approve`/`publish`, all
+unchanged by this phase).
+
+`review_revision_snapshot`/`star_rating_snapshot` freeze the review's own
+`google_update_time`/`star_rating` at the moment THIS attempt was
+generated, so the mandatory pre-publish recheck can detect "the review
+changed since we drafted this" (content or rating) without re-diffing the
+review text itself — see `automate_review`'s own docstring for the full
+race-condition list this defends.
+
+`hold_reason` is why an automation attempt did NOT reach `PUBLISHED` — a
+plain string, same reasoning as `origin`/`approved_by`/`workflow_status`
+(this set is expected to grow; a plain string needs no `ALTER TYPE ...
+ADD VALUE` migration to gain a value). It is layered ON TOP OF the
+EXISTING `workflow_status` values, never a new state of its own: a held
+automation attempt is most often left at `GENERATED` (visible to the
+owner as an ordinary reviewable draft) with a non-NULL `hold_reason`
+explaining why automation stopped short of approving/publishing it; a
+Google-side conflict or a definitive publish failure still uses the
+EXISTING `CONFLICT`/`PUBLISH_FAILED` values, with `hold_reason` set
+alongside purely for a clearer audit trail.
 """
 
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Index, Integer, SmallInteger, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -167,6 +193,11 @@ class GmbReplyGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
     approved_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
     published_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # --- GMB-9F: automation snapshots / hold reason — see module docstring ---
+    review_revision_snapshot: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    star_rating_snapshot: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    hold_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     __table_args__ = (
         Index(

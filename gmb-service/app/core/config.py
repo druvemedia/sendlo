@@ -258,6 +258,46 @@ class Settings(BaseServiceSettings):
         default=5, alias="GMB_REPLY_AI_MAX_ATTEMPTS_PER_REVIEW"
     )
 
+    # --- GMB-9F: automatic (unattended) review-reply generation + publish ---
+    # Narrowly scoped additions only, following the existing GMB config
+    # conventions above (`gmb_review_sync_*`) — never a shared/reused
+    # value, per docs/AI_COMMON_ARCHITECTURE_AUDIT.md §20's "each consumer
+    # owns its own deadline/cap" rule, applied here to the automation
+    # worker's own knobs.
+    #
+    # How often the worker WAKES to scan for eligible locations/reviews —
+    # same "cheap indexed check, short interval is fine" reasoning as
+    # `gmb_review_sync_poll_interval_seconds`.
+    gmb_reply_automation_poll_interval_seconds: float = Field(
+        default=60.0, alias="GMB_REPLY_AUTOMATION_POLL_INTERVAL_SECONDS"
+    )
+    # How many consented (`reply_mode == AUTO_4_5` + active consent)
+    # locations one scan pass considers at all — mirrors
+    # `gmb_review_sync_batch_size`'s exact purpose.
+    gmb_reply_automation_batch_size: int = Field(default=50, alias="GMB_REPLY_AUTOMATION_BATCH_SIZE")
+    # Max review AUTOMATIONS run concurrently in one worker pass, each on
+    # its own DB session — mirrors `gmb_review_sync_concurrency`'s exact
+    # reasoning (an `AsyncSession` is not safe for concurrent use).
+    gmb_reply_automation_concurrency: int = Field(default=5, alias="GMB_REPLY_AUTOMATION_CONCURRENCY")
+    # Per-location cap PER SCAN CYCLE — bounds how many reviews at any one
+    # location are automated in a single pass, so a location with a large
+    # eligible backlog (GMB-9F's explicit backlog-processing requirement)
+    # is worked through over several cycles rather than one cycle
+    # attempting an unbounded number of Google writes for one location.
+    gmb_reply_automation_per_location_max_per_cycle: int = Field(
+        default=10, alias="GMB_REPLY_AUTOMATION_PER_LOCATION_MAX_PER_CYCLE"
+    )
+    # Bounded retries for automation, per review — deliberately SEPARATE
+    # from `gmb_reply_ai_max_attempts_per_review` (the OWNER's own manual
+    # budget): an automation attempt is `origin=AUTOMATION`, counted only
+    # against THIS cap (see
+    # `GmbReplyGenerationAttemptRepository.count_for_review_by_origin`),
+    # so a run of automation failures can never exhaust the owner's manual
+    # attempts, and vice versa.
+    gmb_reply_automation_max_attempts_per_review: int = Field(
+        default=3, alias="GMB_REPLY_AUTOMATION_MAX_ATTEMPTS_PER_REVIEW"
+    )
+
     # --- AI-COMMON-4/5: Google Business Profile post generation ---
     # Same seam shape as AI-COMMON-3/5's review-reply settings above (own
     # `template`/`none`/"remote" provider selection, same shared

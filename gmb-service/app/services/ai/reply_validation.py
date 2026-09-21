@@ -574,6 +574,82 @@ def validate_reply_output(text: str, inp: GMBReplyGenerationInput) -> tuple[bool
     return True, None
 
 
+# ----------------------------------------------------------------------
+# GMB-9F: automation-only safety gate — STRICTER than `validate_reply_
+# output` above, never used by the manual generate/edit/approve/publish
+# flow. See `GmbReplyGenerationService.automate_review`'s own docstring
+# for where this is called (immediately before an unattended Google
+# publish, never before). No manual behavior changes: `validate_reply_
+# output` itself, and every one of its existing checks, is untouched.
+# ----------------------------------------------------------------------
+def _check_contact_details_unconditional(text: str) -> str | None:
+    """Same URL/email/phone matchers `_check_contact_details` uses (same
+    calendar-date/currency-amount exclusions too — those exclude things
+    that are NOT phone numbers at all, not a grounding judgment, so they
+    still apply here), but with NO owner-grounding exemption whatsoever:
+    a URL/email/phone-shaped match blocks an automated publish even when
+    it would be perfectly legitimate, owner-authored contact information
+    for the manual path. No human reviews an automated publish before it
+    reaches Google, so this path does not trust ANY grounding, including
+    the owner's own, for this narrow, high-risk category — see this
+    module's own docstring."""
+    for _m in _EMAIL_RE.finditer(text):
+        return "automation_contact_detail_blocked"
+    remaining = _EMAIL_RE.sub(" ", text)
+    for _m in _URL_RE.finditer(remaining):
+        return "automation_contact_detail_blocked"
+    remaining = _URL_RE.sub(" ", remaining)
+    for m in _PHONE_RE.finditer(remaining):
+        digits = re.sub(r"\D", "", m.group(0))
+        if len(digits) < _MIN_PHONE_DIGITS or len(digits) > _MAX_PHONE_DIGITS:
+            continue
+        if _looks_like_calendar_date(m.group(0)) or _looks_like_currency_amount(remaining, m):
+            continue
+        return "automation_contact_detail_blocked"
+    return None
+
+
+def _check_prompt_leakage_unconditional(text: str) -> str | None:
+    """Same label/marker sets `_check_prompt_leakage` uses, but with NO
+    owner-corpus exemption — a prompt-injection-shaped phrase blocks an
+    automated publish even if the owner's own `brand_instructions`
+    happens to contain the same words (see this module's own docstring:
+    unattended publishing gets no benefit of the doubt here either)."""
+    for label in _LEAK_LABELS_CASE_SENSITIVE:
+        if label in text:
+            return "automation_prompt_injection_blocked"
+    lowered = text.lower()
+    for marker in _LEAK_MARKERS:
+        if marker in lowered:
+            return "automation_prompt_injection_blocked"
+    return None
+
+
+def validate_reply_output_for_automation(text: str, inp: GMBReplyGenerationInput) -> tuple[bool, str | None]:
+    """GMB-9F: the ONLY validator `GmbReplyGenerationService.automate_review`
+    ever calls before an unattended Google publish. Always runs
+    `validate_reply_output` FIRST — every existing manual-path check still
+    applies in full — then adds two UNCONDITIONAL blocks that path
+    deliberately does not apply (see each helper's own docstring for why):
+    any URL/email/phone-shaped text, and any prompt-injection-shaped
+    phrase, blocks automatic publishing even when the manual path would
+    have accepted the same output as owner-grounded. A rejection here
+    never touches `validate_reply_output`'s own behavior or its callers —
+    this function is additive, called from nowhere else."""
+    ok, reason = validate_reply_output(text, inp)
+    if not ok:
+        return ok, reason
+
+    stripped = text.strip()
+    reason = _check_contact_details_unconditional(stripped)
+    if reason is not None:
+        return False, reason
+    reason = _check_prompt_leakage_unconditional(stripped)
+    if reason is not None:
+        return False, reason
+    return True, None
+
+
 def validate_edited_reply_text(text: str, *, max_chars: int) -> tuple[bool, str | None]:
     """GMB-4: validation for OWNER-typed text (an edit, about to be saved
     or approved) — deliberately NOT `validate_reply_output` above, which

@@ -108,6 +108,10 @@ async def get_reply_generation_service(
         oauth_service=get_oauth_service(db),
         google_client=google_client,
         generator=await get_reply_generator(settings),
+        # GMB-9F: read-only for the owner-facing HTTP flow (`get_status`
+        # never reads it either) — required by the constructor because
+        # `automate_review` (never invoked over HTTP) needs it.
+        consent_repo=GmbReplyAutomationConsentRepository(db),
     )
 
 

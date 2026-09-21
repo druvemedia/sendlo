@@ -6,9 +6,11 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.enums import GmbProfileSyncStatus, ReviewSyncStatus
+from app.models.automation_settings import GmbAutomationSettings
+from app.models.enums import GmbProfileSyncStatus, GmbReplyMode, ReviewSyncStatus
 from app.models.gmb_account import GmbAccount
 from app.models.gmb_location import GmbLocation
+from app.models.reply_automation_consent import GmbReplyAutomationConsent
 
 
 class GmbLocationRepository:
@@ -145,6 +147,46 @@ class GmbLocationRepository:
                 ),
             )
             .order_by(GmbLocation.next_review_sync_at.asc().nulls_first())
+            .limit(limit)
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def list_enabled_for_reply_automation(self, *, now: datetime, limit: int) -> list[GmbLocation]:
+        """GMB-9F: locations where automatic review-reply generation and
+        publishing MAY be eligible right now — enabled, belongs to a
+        still-connected account, has a resolvable
+        `google_location_resource` (same three gates
+        `get_due_for_review_sync` already applies, for the same reasons),
+        PLUS the two automation-specific authorizations neither that query
+        nor any other existing one needs: `gmb_automation_settings
+        .reply_mode == 'AUTO_4_5'` AND an ACTIVE (unrevoked, already
+        in-effect) `GmbReplyAutomationConsent` row — see
+        `GmbReplyAutomationConsent.is_active` for the exact rule this
+        mirrors via the join's own `revoked_at IS NULL` +
+        `effective_from <= now` conditions.
+
+        A cheap SCAN-TIME pre-filter, not the sole authority —
+        `GmbReplyGenerationService.automate_review` re-verifies both
+        `reply_mode` and consent again itself, against a fresh read,
+        immediately before ever generating or publishing anything (see
+        that method's own docstring)."""
+        stmt = (
+            select(GmbLocation)
+            .join(GmbAccount, GmbAccount.id == GmbLocation.gmb_account_id)
+            .join(GmbAutomationSettings, GmbAutomationSettings.gmb_location_id == GmbLocation.id)
+            .join(
+                GmbReplyAutomationConsent,
+                (GmbReplyAutomationConsent.gmb_location_id == GmbLocation.id)
+                & GmbReplyAutomationConsent.revoked_at.is_(None),
+            )
+            .where(
+                GmbLocation.enabled.is_(True),
+                GmbAccount.connected.is_(True),
+                GmbLocation.google_location_resource.is_not(None),
+                GmbAutomationSettings.reply_mode == GmbReplyMode.AUTO_4_5.value,
+                GmbReplyAutomationConsent.effective_from <= now,
+            )
+            .order_by(GmbLocation.id)
             .limit(limit)
         )
         return list(await self._session.scalars(stmt))
