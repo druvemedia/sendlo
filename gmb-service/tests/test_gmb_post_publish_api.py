@@ -231,6 +231,80 @@ def test_non_owner_cannot_approve_over_http(fake_client):
 
 
 # ----------------------------------------------------------------------
+# GMB-I3-PHASE-1: approve() state enforcement, over real HTTP + the app's
+# own routing/exception-handler stack (not just the service layer).
+# ----------------------------------------------------------------------
+def test_reapproving_an_already_approved_post_is_rejected_over_http(fake_client):
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location(owner_id, fake_client)
+    with TestClient(app) as client:
+        gen = client.post(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/posts/generate",
+            json={"post_type": "UPDATE"},
+            headers=_auth_header(owner_id),
+        )
+        post_id = gen.json()["data"]["id"]
+        client.post(f"/api/v1/gmb/posts/{post_id}/approve", headers=_auth_header(owner_id))
+
+        resp = client.post(f"/api/v1/gmb/posts/{post_id}/approve", headers=_auth_header(owner_id))
+    assert resp.status_code == 409
+    body = resp.json()
+    assert body["errors"][0]["code"] == "CONFLICT"  # no new error code introduced
+    assert "already been approved" in body["message"]
+
+
+def test_critical_regression_publish_unknown_approve_then_publish_over_http(fake_client):
+    """THE primary security/data-integrity regression test for
+    GMB-I3-PHASE-1, exercised over the real app/HTTP stack — extends
+    `test_ambiguous_publish_outcome_blocks_retry_over_http` (which already
+    proves `publish()` alone is blocked from `PUBLISH_UNKNOWN`) with the
+    `approve()` bypass step that, before this phase, would have let a
+    caller silently walk back out of `PUBLISH_UNKNOWN` and trigger a
+    SECOND, blind `create_local_post` call via the very next `publish()`.
+    """
+    from sendlo_shared.exceptions import ExternalServiceException as _ExternalServiceException
+
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location(owner_id, fake_client)
+    location = asyncio.run(_location_resource_for(seeded["location_id"]))
+    fake_client.create_local_post_queue[location] = [
+        _ExternalServiceException("Google localPosts.create failed: timed out")
+    ]
+    with TestClient(app) as client:
+        post_id = _generate_and_approve_via_http(client, seeded["location_id"], owner_id)
+
+        # Step 1: the one ambiguous publish attempt -> PUBLISH_UNKNOWN.
+        first_publish = client.post(f"/api/v1/gmb/posts/{post_id}/publish", headers=_auth_header(owner_id))
+        assert first_publish.status_code == 502
+        get_resp = client.get(f"/api/v1/gmb/posts/{post_id}", headers=_auth_header(owner_id))
+        assert get_resp.json()["data"]["workflow_status"] == "PUBLISH_UNKNOWN"
+
+        # Step 2/3: POST /approve -> 409, not the silent APPROVED flip the
+        # old, unguarded behavior would have produced.
+        approve_resp = client.post(f"/api/v1/gmb/posts/{post_id}/approve", headers=_auth_header(owner_id))
+        assert approve_resp.status_code == 409
+        assert "manual verification" in approve_resp.json()["message"]
+
+        # Step 4/5: state is still PUBLISH_UNKNOWN; no resource id exists
+        # (the response schema deliberately never exposes
+        # `google_post_resource_id` directly — its ABSENCE from creating a
+        # new post is what the next assertion below proves instead).
+        get_resp_2 = client.get(f"/api/v1/gmb/posts/{post_id}", headers=_auth_header(owner_id))
+        assert get_resp_2.json()["data"]["workflow_status"] == "PUBLISH_UNKNOWN"
+
+        # Step 7/8: POST /publish is STILL rejected — the rejected approve
+        # never advanced the state machine.
+        second_publish = client.post(f"/api/v1/gmb/posts/{post_id}/publish", headers=_auth_header(owner_id))
+        assert second_publish.status_code == 409
+        assert "manual verification" in second_publish.json()["message"]
+
+    # Step 9: `create_local_post` was called exactly ONCE across the whole
+    # generate -> approve -> publish -> approve(rejected) -> publish(rejected)
+    # sequence — never a second, duplicate create.
+    assert fake_client.create_local_post_calls == 1
+
+
+# ----------------------------------------------------------------------
 # Publishing.
 # ----------------------------------------------------------------------
 def test_publish_requires_authentication():

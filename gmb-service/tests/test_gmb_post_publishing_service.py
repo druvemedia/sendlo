@@ -24,7 +24,11 @@ from app.repositories.gmb_post_generation_attempt_repository import (
 from app.repositories.oauth_state_repository import OAuthStateRepository
 from app.services.ai.post_input import GMBPostGenerationInput, GMBPostGenerationResult
 from app.services.gmb_post_generation_service import GmbPostGenerationService
-from app.services.gmb_post_publishing_service import GmbPostPublishingService
+from app.services.gmb_post_publishing_service import (
+    GmbPostPublishingService,
+    _APPROVE_ALREADY_PAST_DRAFT_MESSAGE,
+    _PUBLISH_UNKNOWN_MESSAGE,
+)
 from app.services.google_client import (
     GoogleAuthExpiredError,
     GooglePermissionDeniedError,
@@ -117,6 +121,50 @@ async def _approved_post(db_session, owner_id, *, client: FakeGoogleBusinessProf
     pub_service = _make_publishing_service(db_session, client=client)
     await pub_service.approve(user_id=owner_id, post_id=post.id)
     return pub_service, post, client
+
+
+async def _published_post(db_session, owner_id, *, client: FakeGoogleBusinessProfileClient | None = None):
+    """A post that has gone all the way to `PUBLISHED` — a real resource id
+    is persisted (see `_mark_published`'s precondition: it only runs after
+    `name` was obtained from Google)."""
+    client = client or FakeGoogleBusinessProfileClient()
+    pub_service, post, client = await _approved_post(db_session, owner_id, client=client)
+    published = await pub_service.publish(user_id=owner_id, post_id=post.id)
+    return pub_service, published, client
+
+
+async def _publish_failed_post(db_session, owner_id, *, client: FakeGoogleBusinessProfileClient | None = None):
+    """A post whose publish attempt DEFINITIVELY failed (no resource id —
+    Google rejected the request outright, same shape as
+    `test_403_is_a_controlled_failure`)."""
+    client = client or FakeGoogleBusinessProfileClient()
+    pub_service, post, client = await _approved_post(db_session, owner_id, client=client)
+    location = await GmbLocationRepository(db_session).get_by_id(post.gmb_location_id)
+    client.create_local_post_queue[location.google_location_resource] = [GooglePermissionDeniedError("unverified")]
+    with pytest.raises(ExternalServiceException):
+        await pub_service.publish(user_id=owner_id, post_id=post.id)
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.workflow_status == "PUBLISH_FAILED"  # sanity: the helper built what it claims to
+    return pub_service, reloaded, client
+
+
+async def _publish_unknown_post(db_session, owner_id, *, client: FakeGoogleBusinessProfileClient | None = None):
+    """A post whose publish attempt had an AMBIGUOUS outcome — no resource
+    id was ever obtained (same shape as
+    `test_unknown_create_outcome_is_reconciled_safely`). This is the exact
+    precondition the confirmed vulnerability starts from."""
+    client = client or FakeGoogleBusinessProfileClient()
+    pub_service, post, client = await _approved_post(db_session, owner_id, client=client)
+    location = await GmbLocationRepository(db_session).get_by_id(post.gmb_location_id)
+    client.create_local_post_queue[location.google_location_resource] = [
+        ExternalServiceException("Google localPosts.create failed: timed out")
+    ]
+    with pytest.raises(ExternalServiceException):
+        await pub_service.publish(user_id=owner_id, post_id=post.id)
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.workflow_status == "PUBLISH_UNKNOWN"  # sanity: the helper built what it claims to
+    assert reloaded.google_post_resource_id is None
+    return pub_service, reloaded, client
 
 
 # ----------------------------------------------------------------------
@@ -1127,3 +1175,278 @@ async def test_legacy_post_with_cta_text_only_publishes_with_no_call_to_action(d
     assert published.workflow_status == "PUBLISHED"
     _location_resource, payload = client.create_local_post_call_log[-1]
     assert "callToAction" not in payload
+
+
+# ----------------------------------------------------------------------
+# GMB-I3-PHASE-1: approve() state enforcement — closes the confirmed
+# `PUBLISH_UNKNOWN -> approve -> publish -> blind Google create` bypass.
+# `_APPROVABLE_WORKFLOW_STATES = {GENERATED, EDITED}`; every other state
+# must now reject `approve()` with a 409, leaving the row and Google
+# untouched. `edit()`/`publish()` are deliberately NOT under test for new
+# behavior here (unchanged) — only regression coverage for them below.
+# ----------------------------------------------------------------------
+async def test_approve_from_generated_still_succeeds(db_session):
+    """Regression: the normal, intended path is unaffected."""
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _enabled_location(db_session, owner_id, client=client)
+    post = await _make_generation_service(db_session).generate(
+        user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+        topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
+    )
+    assert post.workflow_status == "GENERATED"
+    pub_service = _make_publishing_service(db_session, client=client)
+
+    approved = await pub_service.approve(user_id=owner_id, post_id=post.id)
+
+    assert approved.workflow_status == "APPROVED"
+    assert client.create_local_post_calls == 0
+    assert client.get_local_post_calls == 0
+
+
+async def test_approve_from_edited_still_succeeds(db_session):
+    """Regression: editing first, then approving, is unaffected."""
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _enabled_location(db_session, owner_id, client=client)
+    post = await _make_generation_service(db_session).generate(
+        user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+        topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
+    )
+    pub_service = _make_publishing_service(db_session, client=client)
+    edited = await pub_service.edit(user_id=owner_id, post_id=post.id, title=None, body="My own edited body.", cta_text=None)
+    assert edited.workflow_status == "EDITED"
+
+    approved = await pub_service.approve(user_id=owner_id, post_id=post.id)
+
+    assert approved.workflow_status == "APPROVED"
+    assert approved.approved_body == "My own edited body."
+
+
+async def test_approve_from_approved_is_rejected(db_session):
+    owner_id = uuid.uuid4()
+    pub_service, post, client = await _approved_post(db_session, owner_id)
+    before_approved_at = post.approved_at
+
+    with pytest.raises(ConflictException) as exc_info:
+        await pub_service.approve(user_id=owner_id, post_id=post.id)
+
+    assert str(exc_info.value) == _APPROVE_ALREADY_PAST_DRAFT_MESSAGE
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.workflow_status == "APPROVED"
+    assert reloaded.approved_at == before_approved_at  # untouched, not re-frozen
+    assert client.create_local_post_calls == 0
+    assert client.get_local_post_calls == 0
+
+
+async def test_approve_from_published_is_rejected_and_resource_id_preserved(db_session):
+    owner_id = uuid.uuid4()
+    pub_service, post, client = await _published_post(db_session, owner_id)
+    resource_id_before = post.google_post_resource_id
+    published_at_before = post.published_at
+    assert resource_id_before is not None  # sanity: a real create happened
+
+    with pytest.raises(ConflictException) as exc_info:
+        await pub_service.approve(user_id=owner_id, post_id=post.id)
+
+    assert str(exc_info.value) == _APPROVE_ALREADY_PAST_DRAFT_MESSAGE
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.workflow_status == "PUBLISHED"
+    assert reloaded.google_post_resource_id == resource_id_before
+    assert reloaded.published_at == published_at_before
+    assert client.create_local_post_calls == 1  # only the original publish — none from the rejected approve
+    assert client.get_local_post_calls == 0
+
+
+async def test_approve_from_publish_failed_is_rejected_and_resource_id_preserved(db_session):
+    owner_id = uuid.uuid4()
+    pub_service, post, client = await _publish_failed_post(db_session, owner_id)
+    resource_id_before = post.google_post_resource_id  # None for a definitive create-time rejection
+    error_before = post.publish_error
+    calls_before = client.create_local_post_calls
+
+    with pytest.raises(ConflictException) as exc_info:
+        await pub_service.approve(user_id=owner_id, post_id=post.id)
+
+    assert str(exc_info.value) == _APPROVE_ALREADY_PAST_DRAFT_MESSAGE
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.workflow_status == "PUBLISH_FAILED"
+    assert reloaded.google_post_resource_id == resource_id_before
+    assert reloaded.publish_error == error_before  # untouched
+    assert client.create_local_post_calls == calls_before  # no new Google call from the rejected approve
+    assert client.get_local_post_calls == 0
+
+
+async def test_approve_from_publish_unknown_is_rejected_with_distinct_message_and_zero_google_calls(db_session):
+    owner_id = uuid.uuid4()
+    pub_service, post, client = await _publish_unknown_post(db_session, owner_id)
+    calls_before = client.create_local_post_calls
+    assert post.google_post_resource_id is None
+
+    with pytest.raises(ConflictException) as exc_info:
+        await pub_service.approve(user_id=owner_id, post_id=post.id)
+
+    # Distinct from `_APPROVE_ALREADY_PAST_DRAFT_MESSAGE` — this is the
+    # SAME wording `publish()` already uses for this state, not a new
+    # error code, per GMB-I3-PHASE-1's explicit instruction.
+    assert str(exc_info.value) == _PUBLISH_UNKNOWN_MESSAGE
+    assert str(exc_info.value) != _APPROVE_ALREADY_PAST_DRAFT_MESSAGE
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.workflow_status == "PUBLISH_UNKNOWN"
+    assert reloaded.google_post_resource_id is None  # never fabricated by the rejected approve
+    assert reloaded.approved_at is not None  # the ORIGINAL approval (before publish went unknown) is untouched
+    assert client.create_local_post_calls == calls_before  # zero Google calls from the rejected approve itself
+    assert client.get_local_post_calls == 0
+
+
+async def test_critical_regression_publish_unknown_approve_then_publish_never_creates_a_duplicate(db_session):
+    """THE primary security/data-integrity regression test for
+    GMB-I3-PHASE-1. Before this phase, this exact sequence would: (1)
+    silently succeed at `approve()`, flipping `workflow_status` to
+    `APPROVED` without clearing `google_post_resource_id` (only `edit()`
+    does that); (2) `publish()` would then see `google_post_resource_id is
+    None`, treat it as a first attempt, and issue a SECOND, blind
+    `create_local_post` call — a real, duplicate Google Local Post, with no
+    way to know whether the original ambiguous attempt also succeeded.
+    """
+    owner_id = uuid.uuid4()
+    pub_service, post, client = await _publish_unknown_post(db_session, owner_id)
+    assert client.create_local_post_calls == 1  # the one ambiguous attempt that produced PUBLISH_UNKNOWN
+
+    # Step 2/3: POST /approve -> 409.
+    with pytest.raises(ConflictException):
+        await pub_service.approve(user_id=owner_id, post_id=post.id)
+
+    # Step 4/5: state and resource id are exactly as they were.
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.workflow_status == "PUBLISH_UNKNOWN"
+    assert reloaded.google_post_resource_id is None
+
+    # Step 6: zero Google calls from the rejected approve.
+    assert client.create_local_post_calls == 1
+    assert client.get_local_post_calls == 0
+
+    # Step 7/8: POST /publish is STILL rejected with the existing
+    # PUBLISH_UNKNOWN publish error — the approve rejection did not
+    # silently move the state machine forward.
+    with pytest.raises(ConflictException) as exc_info:
+        await pub_service.publish(user_id=owner_id, post_id=post.id)
+    assert str(exc_info.value) == _PUBLISH_UNKNOWN_MESSAGE
+
+    # Step 9: `create_local_post` was called exactly once across the WHOLE
+    # sequence (the original ambiguous attempt) — never a second, duplicate
+    # create.
+    assert client.create_local_post_calls == 1
+    final = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert final.workflow_status == "PUBLISH_UNKNOWN"
+    assert final.google_post_resource_id is None
+
+
+async def test_stale_client_approve_after_concurrent_publish_is_rejected(db_session):
+    """Two independent `GmbPostPublishingService` instances stand in for
+    two browser tabs on the same post — neither shares any in-process
+    state, only the same underlying (rollback) `db_session`, so this
+    exercises the backend's OWN re-check of current persisted state, not
+    any frontend guard. 'Tab A' publishes the post to an ambiguous outcome;
+    'Tab B' — which never re-fetched after Tab A's action, exactly like a
+    stale second tab or a direct API caller — then sends `approve()`
+    against the same `post_id` and must be rejected based on the CURRENT
+    persisted state, not whatever Tab B last knew."""
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _enabled_location(db_session, owner_id, client=client)
+    gen_service = _make_generation_service(db_session)
+    post = await gen_service.generate(
+        user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+        topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
+    )
+    tab_a = _make_publishing_service(db_session, client=client)
+    tab_b = _make_publishing_service(db_session, client=client)  # a second, independent service instance
+
+    # Tab A: the normal flow, up to and including an ambiguous publish.
+    await tab_a.approve(user_id=owner_id, post_id=post.id)
+    client.create_local_post_queue[location.google_location_resource] = [
+        ExternalServiceException("Google localPosts.create failed: timed out")
+    ]
+    with pytest.raises(ExternalServiceException):
+        await tab_a.publish(user_id=owner_id, post_id=post.id)
+
+    # Tab B never saw any of that — it still believes (from whenever it
+    # last loaded) that the post is approvable, and sends approve() blind.
+    with pytest.raises(ConflictException) as exc_info:
+        await tab_b.approve(user_id=owner_id, post_id=post.id)
+    assert str(exc_info.value) == _PUBLISH_UNKNOWN_MESSAGE
+
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.workflow_status == "PUBLISH_UNKNOWN"
+    assert reloaded.google_post_resource_id is None
+    assert client.create_local_post_calls == 1  # Tab A's one ambiguous attempt only — Tab B created nothing
+
+
+# ----------------------------------------------------------------------
+# GMB-I3-PHASE-1: legitimate-transition regressions — edit()/publish()
+# are UNCHANGED and must keep working exactly as before this phase.
+# ----------------------------------------------------------------------
+async def test_edit_from_published_still_works_and_clears_resource_id(db_session):
+    owner_id = uuid.uuid4()
+    pub_service, post, client = await _published_post(db_session, owner_id)
+    assert post.google_post_resource_id is not None
+
+    edited = await pub_service.edit(user_id=owner_id, post_id=post.id, title=None, body="A brand-new version.", cta_text=None)
+
+    assert edited.workflow_status == "EDITED"
+    assert edited.google_post_resource_id is None
+    assert edited.google_post_content_expires_at is None
+
+
+async def test_edit_from_publish_unknown_still_works_and_clears_resource_id(db_session):
+    owner_id = uuid.uuid4()
+    pub_service, post, client = await _publish_unknown_post(db_session, owner_id)
+    assert post.google_post_resource_id is None  # already None, but edit() must still succeed and reset cleanly
+
+    edited = await pub_service.edit(
+        user_id=owner_id, post_id=post.id, title=None, body="Revised after manual verification.", cta_text=None,
+    )
+
+    assert edited.workflow_status == "EDITED"
+    assert edited.google_post_resource_id is None
+
+    # The only sanctioned recovery: a fresh approve + publish now succeeds
+    # and creates exactly one new post.
+    await pub_service.approve(user_id=owner_id, post_id=post.id)
+    recovered = await pub_service.publish(user_id=owner_id, post_id=post.id)
+    assert recovered.workflow_status == "PUBLISHED"
+    assert client.create_local_post_calls == 2  # the original ambiguous attempt + this one recovery create
+
+
+async def test_publish_from_approved_still_works(db_session):
+    owner_id = uuid.uuid4()
+    pub_service, post, client = await _approved_post(db_session, owner_id)
+
+    published = await pub_service.publish(user_id=owner_id, post_id=post.id)
+
+    assert published.workflow_status == "PUBLISHED"
+    assert client.create_local_post_calls == 1
+
+
+async def test_publish_from_publish_failed_still_works_as_a_retry(db_session):
+    owner_id = uuid.uuid4()
+    pub_service, post, client = await _publish_failed_post(db_session, owner_id)
+    calls_before = client.create_local_post_calls  # 1: the original definitive-failure attempt
+
+    retried = await pub_service.publish(user_id=owner_id, post_id=post.id)
+
+    assert retried.workflow_status == "PUBLISHED"
+    assert client.create_local_post_calls == calls_before + 1  # the retry's own, separate create call
+
+
+async def test_publish_from_publish_unknown_remains_blocked(db_session):
+    owner_id = uuid.uuid4()
+    pub_service, post, client = await _publish_unknown_post(db_session, owner_id)
+    calls_before = client.create_local_post_calls
+
+    with pytest.raises(ConflictException) as exc_info:
+        await pub_service.publish(user_id=owner_id, post_id=post.id)
+
+    assert str(exc_info.value) == _PUBLISH_UNKNOWN_MESSAGE
+    assert client.create_local_post_calls == calls_before

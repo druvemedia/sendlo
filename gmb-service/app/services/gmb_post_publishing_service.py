@@ -137,6 +137,48 @@ _PUBLISHABLE_WORKFLOW_STATES = {
     GmbPostWorkflowStatus.PUBLISH_FAILED.value,
 }
 
+# GMB-I3-PHASE-1: a post may be approved ONLY from a fresh, unapproved draft
+# — GENERATED (never touched) or EDITED (the owner's own change). This is
+# the state-machine gate `approve()` was previously missing entirely (it
+# used to call `_locked_post` with `allowed_statuses=None`, same as
+# `edit()` — but unlike `edit()`, "approve from anywhere" was never the
+# documented/intended contract, see `GmbPostWorkflowStatus`'s own
+# docstring's linear GENERATED -> EDITED -> APPROVED -> PUBLISHED chain).
+#
+# Closing this gate is the fix for the confirmed duplicate-post
+# vulnerability: without it, `PUBLISH_UNKNOWN -> approve() -> publish()`
+# let a caller silently flip `workflow_status` to `APPROVED` without ever
+# going through `edit()` (the only method that clears
+# `google_post_resource_id`) — so the immediately following `publish()`
+# call would see `google_post_resource_id is None` and issue a second,
+# blind `create_local_post`, exactly the duplicate the `PUBLISH_UNKNOWN`
+# state exists to prevent. `APPROVED`/`PUBLISHED`/`PUBLISH_FAILED` are
+# excluded too, for full conformance with the documented table (their own
+# re-approve bypass was lower severity — `publish()`'s reconciliation-
+# before-write made it self-healing rather than duplicate-creating — but
+# it was never a documented/intended transition either).
+_APPROVABLE_WORKFLOW_STATES = {
+    GmbPostWorkflowStatus.GENERATED.value,
+    GmbPostWorkflowStatus.EDITED.value,
+}
+
+# The generic "already past the draft stage" approve rejection — deliberately
+# NOT the publish-specific "must be approved before it can be published"
+# message (reusing that one here would be actively misleading: the post in
+# question HAS already been approved, possibly published, at least once).
+_APPROVE_ALREADY_PAST_DRAFT_MESSAGE = "This post has already been approved. Edit it to approve a new version."
+
+# GMB-6 FIX-A / GMB-I3-PHASE-1: the ONE wording `_locked_post` raises
+# whenever `workflow_status == PUBLISH_UNKNOWN`, regardless of which
+# operation (`publish()` originally, now `approve()` too) triggered it —
+# a single source of truth so the owner sees identical recovery guidance
+# no matter which button (or which stale client) they hit.
+_PUBLISH_UNKNOWN_MESSAGE = (
+    "This post's previous publish outcome could not be confirmed and requires "
+    "manual verification (check Google Business Profile directly) before it can "
+    "be edited and republished — it cannot be retried automatically"
+)
+
 _TITLE_MAX_CHARS = 255
 _CTA_MAX_CHARS = 255
 
@@ -202,7 +244,23 @@ class GmbPostPublishingService:
 
     # ------------------------------------------------------------------
     async def _locked_post(
-        self, *, user_id: uuid.UUID, post_id: uuid.UUID, allowed_statuses: set[str] | None
+        self,
+        *,
+        user_id: uuid.UUID,
+        post_id: uuid.UUID,
+        allowed_statuses: set[str] | None,
+        # GMB-I3-PHASE-1: `invalid_status_message` defaults to `publish()`'s
+        # own original wording, so `publish()`'s own call site (unchanged)
+        # is byte-for-byte unaffected. `approve()` passes its own distinct
+        # message instead (`_APPROVE_ALREADY_PAST_DRAFT_MESSAGE`) — reusing
+        # publish's "must be approved before it can be published" for a
+        # REJECTED APPROVE call would be actively misleading (the post may
+        # already have been approved, or even published, at least once).
+        # `publish_unknown_message` defaults to `_PUBLISH_UNKNOWN_MESSAGE`
+        # and both callers currently use that same default — a single
+        # source of truth, never overridden today.
+        invalid_status_message: str = "This post must be approved before it can be published",
+        publish_unknown_message: str = _PUBLISH_UNKNOWN_MESSAGE,
     ) -> tuple[GmbPostGenerationAttempt, str, bool]:
         """Acquire-lock-then-fetch prelude shared by `edit`/`approve`/
         `publish`. `allowed_statuses=None` means "any status" (edit is
@@ -233,12 +291,8 @@ class GmbPostPublishingService:
                 # GMB-6 FIX-A: a distinct, more informative message — this
                 # is not "not yet approved," it's "the previous attempt's
                 # outcome is unknown and must not be retried automatically."
-                raise ConflictException(
-                    "This post's previous publish outcome could not be confirmed and requires "
-                    "manual verification (check Google Business Profile directly) before it can "
-                    "be edited and republished — it cannot be retried automatically"
-                )
-            raise ConflictException("This post must be approved before it can be published")
+                raise ConflictException(publish_unknown_message)
+            raise ConflictException(invalid_status_message)
         return post, lock_key, (backend_ok and acquired)
 
     async def _acquire_lock(self, key: str, ttl: int) -> tuple[bool, bool]:
@@ -330,9 +384,20 @@ class GmbPostPublishingService:
         `edited_cta_action_type`/`edited_cta_url` — there is NO
         generation-stage fallback (the AI never produces one; see
         `GmbPostGenerationAttempt`'s own docstring). Re-validated here as
-        defense-in-depth even though `edit()` already validated it."""
+        defense-in-depth even though `edit()` already validated it.
+
+        GMB-I3-PHASE-1: only callable from `GENERATED`/`EDITED` (see
+        `_APPROVABLE_WORKFLOW_STATES`) — this is the state-machine gate
+        that closes the confirmed `PUBLISH_UNKNOWN -> approve -> publish ->
+        blind Google create` vulnerability. `edit()` above is deliberately
+        left unrestricted (unchanged) — reaching this method at all from a
+        terminal state now requires the owner's own explicit `edit()` call
+        first, exactly as documented."""
         post, lock_key, should_release = await self._locked_post(
-            user_id=user_id, post_id=post_id, allowed_statuses=None
+            user_id=user_id,
+            post_id=post_id,
+            allowed_statuses=_APPROVABLE_WORKFLOW_STATES,
+            invalid_status_message=_APPROVE_ALREADY_PAST_DRAFT_MESSAGE,
         )
         try:
             effective_title = post.edited_title if post.edited_body is not None else post.title
