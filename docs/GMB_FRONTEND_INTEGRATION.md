@@ -9,10 +9,9 @@ This document is the **single authoritative contract** for building a frontend a
 - **Scope**: every currently-implemented `/gmb/*` HTTP endpoint, its exact request/response shape, its state machines, its error behavior, and its rate limits — as they exist in code today, not as originally planned.
 - **This is an integration contract, not a design document.** Where this document and an older planning doc (e.g. `docs/GMB_REVIEW_AUTOMATION_ARCHITECTURE.md`) disagree, **this document and the current code are authoritative**; any conflict found during the audit is called out explicitly in §23.
 
-> **GMB backend HEAD: `7b811c82955c87448f99c353b9f9b37fc78fee65`**
-> **GMB backend is feature-frozen for frontend development.** No new backend endpoints, fields, or state transitions will be added while the frontend is built against this document. Any backend contract change requires a new, explicitly approved backend phase (see §24) and a corresponding update to this document — never a silent behavior change.
+> **GMB backend HEAD: `7b811c82955c87448f99c353b9f9b37fc78fee65`** — sections 1-26 below reflect this commit and are otherwise UNCHANGED and still accurate for everything they describe (OAuth, accounts, locations, business context, the legacy automation kill switch, the core review/reply/publish endpoints, Local Posts). The backend has since shipped GMB-9A through GMB-9F — additive only, nothing in sections 1-26 was removed or changed — see **§27** for exactly what's new and how the frontend (GMB-9G) integrates it. The "feature-frozen" line above no longer holds; §27 is the current freeze point.
 
-Locked backend phases this contract reflects: GMB-1 (OAuth + onboarding) → GMB-2 (profile sync + retention) → GMB-3 (review sync) → GMB-4 (AI review reply workflow) → GMB-5 (review reply publishing) → GMB-6 (Local Post approval + publishing) → GMB-7 (Local Post content retention sweep) → GMB-8 (structured Local Post CTA).
+Locked backend phases this contract reflects: GMB-1 (OAuth + onboarding) → GMB-2 (profile sync + retention) → GMB-3 (review sync) → GMB-4 (AI review reply workflow) → GMB-5 (review reply publishing) → GMB-6 (Local Post approval + publishing) → GMB-7 (Local Post content retention sweep) → GMB-8 (structured Local Post CTA). §27 adds GMB-9A (review media/reviewer photo) → GMB-9C (reply provenance/owner-replace) → GMB-9D (explicit automation consent) → GMB-9F (the automation worker) → GMB-9G (this frontend integration) → GMB-9H (backend-only: closes 3 of §27.2/§27's own previously-documented contract gaps — see §27.6; the frontend has not yet integrated these fields).
 
 > **2026-09-21 — GMB-I3, approve() state enforcement is now server-side for both resource types.** `POST .../posts/{id}/approve` (commit `b540f1190d13f3ca9482f9c4c994ea9cbdba7310`, "gmb - enforce post approve state") and `POST .../reviews/{id}/reply/approve` (commit `cbf75bb8ba7a915578df326416f5d78f745c18e9`, "gmb - enforce reply approve state") now each independently reject an approve call from any non-draft state with `409 CONFLICT`, regardless of what the frontend does — see §7/§8/§12 for the exact per-state contract and messages. This closes a previously-real gap where the backend accepted `approve()` from any state and relied entirely on the frontend hiding the button.
 
@@ -906,7 +905,7 @@ This repository has no existing frontend code (see §23) — the following is im
 Logical client state a GMB module needs to track:
 - **Selected Google account** (`GmbAccount.id`) — drives which locations are discoverable.
 - **Selected location** (`GmbLocation.id`) — drives every downstream reviews/posts/context/automation call; re-fetch this record after enable/disable/discovery so `profile_sync_status`/`review_sync_status` stay current.
-- **Reviews collection** — paginated list + a per-review "current reply" sub-state (`GmbReplyStatus`), since reply workflow is per-review, not embedded in the review list response itself (`GET .../reviews` does **not** include reply workflow data — fetch `GET /gmb/reviews/{id}/reply` separately per review, ideally lazily on expand rather than N+1 on list load).
+- **Reviews collection** — paginated list, each row now carrying a `reply` summary (`workflow_status`/`origin`/`approved_by`/`published_text`/`published_at`/`publish_error`/`hold_reason`, or `null`) as of GMB-9H — see §27.6 — so the list itself no longer needs an N+1 fetch to show per-row Sendlo reply/automation state. `GET /gmb/reviews/{id}/reply` (`GmbReplyStatus`) is still the source for a review's full detail (reply text, attempt number, provider/model, timestamps) when the owner actually opens one.
 - **Posts collection** — paginated list of `GmbPost`, each already carrying its own full workflow state inline (no separate fetch needed, unlike reviews/replies).
 - **Current reply-in-progress / post-in-progress editor state** — local form state seeded from the server response's `edited_*` (or original) fields; see §11 for why this must always represent the *complete* editable state, not a diff.
 - **Loading states** — separate flags per mutating action (generate/edit/approve/publish) so, e.g., a slow AI generation call doesn't disable the unrelated "edit" button for a *different* review already on screen.
@@ -1253,3 +1252,172 @@ Frontend development must **not** assume support for, or build UI that implies:
 - Any new backend automation architecture beyond the locked GMB-1..GMB-8 scope described in this document
 
 If a product requirement needs any of the above, it requires a new backend phase and an updated version of this document — never a frontend-only workaround.
+
+---
+
+## 27. GMB-9G frontend integration update (review media, provenance, explicit automation consent)
+
+This section documents what changed since §1-26's `7b811c8` baseline, and how the Sendlo owner console (`products/Sendlo`) integrates it. It is additive documentation only — nothing in §1-26 was invalidated; read this section as a diff on top of them, not a replacement.
+
+### 27.1 New/changed response fields
+
+**`GmbReviewResponse` (`GET /gmb/locations/{id}/reviews`, `GET /gmb/reviews/{id}`) — GMB-9A:**
+
+```jsonc
+{
+  // ...every field already documented in §6, plus:
+  "reviewer_profile_photo_url": "https://lh3.googleusercontent.com/...",  // null for an anonymous reviewer, or when Google supplied none
+  "media": [
+    { "type": "IMAGE", "thumbnail_url": "https://...", "video_url": null, "label": null },
+    { "type": "VIDEO", "thumbnail_url": "https://...", "video_url": "https://...", "label": null }
+  ]  // always an array; [] when the review has no attached media
+}
+```
+
+`media`/`reviewer_profile_photo_url` are Google-hosted URLs of **undocumented lifetime** — the frontend must render a load-failure fallback (never a broken image) and must never download, cache, or re-host them. Both are Content: they disappear (the whole review row is deleted) at the review's existing retention boundary — no separate retention clock.
+
+**`GmbReplyResponse` (every `/gmb/reviews/{id}/reply*` endpoint) — GMB-9C:**
+
+```jsonc
+{
+  // ...every field already documented in §6/§7, plus:
+  "origin": "OWNER",           // "OWNER" | "AUTOMATION" | null — who/what created this attempt, set once, never changes
+  "approved_by": null,         // "OWNER" | "AUTOMATION_RULE" | null — null means never approved
+  "published_text": null       // exact text of this attempt's own last CONFIRMED publish, or null; survives a later edit/re-approve untouched until the NEXT confirmed publish
+}
+```
+
+Manual/owner replies always have `origin: "OWNER"`. `origin: "AUTOMATION"` only appears on a review the automation worker (GMB-9F) generated. The existing `approved_text`/`published_at` semantics (§7/§13) are unchanged; `published_text` is a NEW, separate field — it is what makes the existing owner-replace flow (edit → re-approve → publish over an already-`PUBLISHED` reply) work without a false `CONFLICT` (see §13's reconciliation rule, unchanged: Google's current comment equal to `approved_text` → idempotent success; equal to `published_text` but not `approved_text` → this attempt's own prior publication, safe to overwrite; anything else non-empty → `CONFLICT`).
+
+**`AutomationSettingsResponse` (`GET`/`PUT` `/gmb/locations/{id}/automation`) — GMB-9D:**
+
+```jsonc
+{
+  "gmb_location_id": "...",
+  "status": "AUTOMATION_ENABLED",         // unchanged — the legacy kill switch, §5/§6
+  "auto_reply_min_rating": 3,              // unchanged — display-only range, no automation meaning
+  "auto_reply_max_rating": 5,
+  "reply_mode": "APPROVAL_REQUIRED",       // NEW — "DISABLED" | "APPROVAL_REQUIRED" | "AUTO_4_5"
+  "automation_consent": null                // NEW — null, or the object below
+}
+```
+
+`reply_mode` is entirely separate from `status` — both exist, both are real, neither implies the other. `PUT /gmb/locations/{id}/automation`'s request body is **unchanged** and still has no `reply_mode` key; the endpoint rejects one with a 422 (`extra: "forbid"`, same mechanism as every other unknown field on this request). `reply_mode` can only become `"AUTO_4_5"` through §27.2's dedicated consent endpoint.
+
+### 27.2 New endpoints — explicit automation consent (GMB-9D)
+
+```
+POST /gmb/locations/{id}/automation/consent          — grant
+POST /gmb/locations/{id}/automation/consent/revoke    — revoke
+```
+
+Same auth/envelope/rate-limit conventions as every other endpoint in this document (§3/§2/§17; both are rate-limited 20/60s per scope, matching `enable`/`disable`'s pattern). Both return the **same shape** as `GET /gmb/locations/{id}/automation` (§27.1).
+
+**Grant** — request body:
+
+```jsonc
+{ "consent_text_version": "gmb-reply-automation-consent-2026-09-21-v1" }
+```
+
+`consent_text_version` is required and must match the backend's current constant **exactly**, or the request is rejected (422). A duplicate grant while one is already active is rejected with `409 CONFLICT`. Success sets `reply_mode: "AUTO_4_5"` and populates `automation_consent`:
+
+```jsonc
+{
+  "granted_at": "2026-09-21T10:00:00+00:00",
+  "granted_by_user_id": "...",
+  "effective_from": "2026-09-21T10:00:00+00:00",
+  "revoked_at": null,
+  "consent_text_version": "gmb-reply-automation-consent-2026-09-21-v1"
+}
+```
+
+**Revoke** — no request body. 404s if no consent is currently active. Success sets `reply_mode` back to `"APPROVAL_REQUIRED"` and sets `automation_consent.revoked_at`.
+
+> **RESOLVED by GMB-9H** (backend-only; frontend not yet updated to use it — see §27.6): there is now an endpoint field that returns the currently-required `consent_text_version` (`AutomationSettingsResponse.current_consent_text_version`, on `GET /gmb/locations/{id}/automation`), so a frontend no longer has to hand-sync a literal copy of the backend's constant. `src/lib/gmbConsent.ts::GMB_CONSENT_TEXT_VERSION` in `products/Sendlo` still hand-syncs it as of this writing — that is a **frontend integration gap**, not a backend one, until GMB-9I or later picks it up.
+>
+> **RESOLVED by GMB-9H** (backend-only; frontend not yet updated to use it — see §27.6): the review list (`GET /gmb/locations/{id}/reviews`) now embeds each review's current reply-workflow state (`reply.workflow_status`/`origin`/`approved_by`/`published_text`/`published_at`/`publish_error`/`hold_reason`, or `null`) via ONE batched query for the whole page — never one query per review. The frontend review list has not yet been updated to read this field; it still shows only what §6's baseline response contained (Google's own reply presence via `google_reply_comment`) plus a per-review detail fetch on expand.
+>
+> **RESOLVED by GMB-9H** (backend-only; frontend not yet updated to use it — see §27.6): `GmbReplyResponse` now includes `hold_reason` (why an automated attempt didn't auto-publish — e.g. consent revoked, rating changed, Google reply already exists — or `null`). The frontend has no `hold_reason` display yet (`src/types/gmb.ts` predates this field) — a frontend phase can now add one.
+
+### 27.3 1-3★ vs. 4-5★ vs. rating-only automation behavior (GMB-9F, as presented to the owner)
+
+The frontend never decides eligibility — it only presents `reply_mode`/`automation_consent` and explains, in `src/components/gmb/automation-status.tsx`, what an active `AUTO_4_5` + consent combination means:
+
+- **4-5★ reviews** (with or without written text) may be automatically generated, validated and published — no owner review step, no grace period once validation passes.
+- **Rating-only 4-5★ reviews** (a star rating with no comment) are equally eligible — the AI never invents review content to fill the gap.
+- **1-3★ reviews** are never auto-published, regardless of `reply_mode`/consent — automation may still prepare a suggested draft, which is left exactly like an ordinary owner-generated draft (`GENERATED`, `origin: "AUTOMATION"`) awaiting the owner's own `approve()`/`publish()` through the existing manual workflow (§7/§12/§13, unchanged).
+
+### 27.4 Frontend routes actually used
+
+The console does **not** use per-resource static routes for the GMB module — everything is one query-param-driven workspace page:
+
+```
+/gmb?account=<id>&section=locations|reviews|posts&location=<id>&review=<id>&post=<id>
+/gmb/callback?gmb=connected|failed&reason=...   — public, OAuth browser-redirect target (§3)
+```
+
+`section` selects the tab; `location`/`review`/`post` drill into the workspace without a page navigation. Automation status/consent lives inside the `locations` section's location-detail drill-down (`AutomationStatus`, rendered alongside the existing `AutomationForm`), not a separate route.
+
+### 27.5 Frontend implementation inventory (for reference, not a new contract)
+
+- `src/types/gmb.ts` — `GmbReviewMediaItem`, `reviewer_profile_photo_url`/`media` on `GmbReview`; `origin`/`approved_by`/`published_text` on `GmbReply`; `GmbReplyMode`, `GmbAutomationConsent`, `reply_mode`/`automation_consent` on `GmbAutomationSettings`; `GrantAutomationConsentInput`.
+- `src/api/gmb.ts` — `grantAutomationConsent`, `revokeAutomationConsent`.
+- `src/hooks/gmb/useGmbAutomation.ts` — `useGrantGmbConsent`, `useRevokeGmbConsent`.
+- `src/lib/gmbConsent.ts` — the consent text/version constant (see the gap noted in §27.2) and reply-mode copy helpers.
+- `src/components/gmb/automation-status.tsx` — the automation status + consent grant/revoke UI (§27.3).
+- `src/components/gmb/reviewer-avatar.tsx`, `src/components/gmb/review-media.tsx` — reviewer photo and review media rendering, both with load-failure fallbacks.
+- `src/components/gmb/reply-workflow-panel.tsx`, `src/components/gmb/review-detail.tsx` — extended (not replaced) to show provenance and media alongside the existing, unchanged manual reply workflow.
+
+### 27.6 GMB-9H — backend contract gap closure (backend-only; not yet integrated into the frontend)
+
+This closes 3 of the 4 gaps a forensic audit confirmed after GMB-9G (a 4th, `revoked_by_user_id`, was never documented as a frontend-facing gap in this file but is included below for completeness). **Purely additive** — every field below is new; nothing existing changed meaning, and no endpoint path, status code, or existing field changed. `products/Sendlo` has not been updated to read any of these fields yet.
+
+**`AutomationSettingsResponse` (`GET`/`PUT` `/gmb/locations/{id}/automation`, and both consent endpoints in §27.2) — NEW field:**
+
+```jsonc
+{
+  // ...every field already documented in §27.1, plus:
+  "current_consent_text_version": "gmb-reply-automation-consent-2026-09-21-v1"  // NEW — the LIVE value a grant must match right now; always present, even before any consent has ever been granted for this location
+}
+```
+
+Not the same thing as `automation_consent.consent_text_version` (§27.2) — that field is a **frozen, historical** record of whatever version a *specific* grant acknowledged at the time it was made, and never changes afterward even if the backend later bumps the live constant. `current_consent_text_version` is always the live value, on every response, for every location. A frontend can now read this instead of hand-syncing a literal copy of the backend's constant (see §27.2's now-resolved gap note).
+
+**`AutomationConsentResponse` (the `automation_consent` object, §27.2) — NEW field:**
+
+```jsonc
+{
+  // ...every field already documented in §27.2, plus:
+  "revoked_by_user_id": null  // NEW — UUID string once revoked (always equal to the same user who owns the location — this backend has no multi-user collaboration model), null while active/never-revoked
+}
+```
+
+**`GmbReplyResponse` (every `/gmb/reviews/{id}/reply*` endpoint, and now also nested inside each review-list row — see below) — NEW field:**
+
+```jsonc
+{
+  // ...every field already documented in §6/§7/§27.1, plus:
+  "hold_reason": null  // NEW — a closed set of sanitized strings (e.g. "CONSENT_REVOKED", "RATING_CHANGED", "REVIEW_EXPIRED", "GOOGLE_REPLY_EXISTS", "VALIDATION_FAILED", "PUBLISH_FAILED") or null
+}
+```
+
+`hold_reason` is `null` for every manually-created (`origin: "OWNER"`) reply and for a successfully `PUBLISHED` automation reply. It is **never** set for a pre-generation hold the automation worker can return before any attempt row even exists (e.g. consent revoked or the rating changed before generation started) — those are worker-log-only and have no database row to persist onto; this field only ever reflects a value actually written to an existing attempt row. Not a raw exception, stack trace, or internal diagnostic — see `GmbReplyGenerationAttempt.hold_reason`'s own docstring in the backend source for the exhaustive value list and exactly when each is written.
+
+**`GmbReviewResponse` (`GET /gmb/locations/{id}/reviews`, `GET /gmb/reviews/{id}`) — NEW field:**
+
+```jsonc
+{
+  // ...every field already documented in §6/§27.1, plus:
+  "reply": {              // NEW — summary of the review's CURRENT reply attempt, or null if none has ever been generated
+    "workflow_status": "PUBLISHED",
+    "origin": "AUTOMATION",
+    "approved_by": "AUTOMATION_RULE",
+    "published_text": "Thank you so much for your kind review!",
+    "published_at": "2026-09-21T10:00:00+00:00",
+    "publish_error": null,
+    "hold_reason": null
+  }
+}
+```
+
+`reply` is a **subset** of `GmbReplyResponse` above — it deliberately excludes the draft/approved text itself and attempt/provider/model/timestamp metadata (available in full via `GET /gmb/reviews/{id}/reply` for a review the owner actually opens), keeping every list response bounded regardless of page size. It reflects the exact same `is_current` attempt that endpoint already exposes — never a second, competing definition of "current." On the list endpoint it is populated via **one batched query for the whole page** (never one query per review — this was the whole point of closing this gap; see the backend's own `GmbReplyGenerationAttemptRepository.get_current_by_review_ids` for the mechanism). It deliberately does **not** expose `review_revision_snapshot`/`star_rating_snapshot` (internal race-detection bookkeeping used only inside the automation worker) — those remain backend-internal.

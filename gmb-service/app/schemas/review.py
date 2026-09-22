@@ -15,6 +15,19 @@ deleted (see `GmbReviewRepository.delete_expired_reviews`), not partially
 nulled — so `GET /gmb/reviews/{id}` for an expired review simply 404s like
 any other nonexistent review, rather than returning a still-existing but
 emptied-out row.
+
+GMB-9H adds `reply` — a summary of the review's CURRENT reply attempt,
+attached to BOTH `GET /gmb/locations/{id}/reviews` (batched — see
+`ReviewQueryService.list_for_location` / `GmbReplyGenerationAttemptRepository
+.get_current_by_review_ids`, never one query per row) and
+`GET /gmb/reviews/{id}` (a single unbatched lookup, since there is only
+ever one review). Both read the exact same `is_current` attempt
+`GET /gmb/reviews/{id}/reply` (`GmbReplyStatusResponse.reply`) already
+exposes in full — `reply` here is a SUMMARY of that same row (a subset of
+`GmbReplyResponse`'s own fields), never a second, competing computation
+of "what is the current reply state." `null` means no attempt has ever
+been generated for this review yet, mirroring that endpoint's own
+`status: "none"` case.
 """
 
 from datetime import datetime
@@ -40,6 +53,29 @@ class GmbReviewMediaItem(BaseModel):
     label: str | None = None
 
 
+class GmbReviewReplySummary(BaseModel):
+    """GMB-9H: a summary of the review's CURRENT reply attempt — the exact
+    same `is_current` row and the exact same field semantics as
+    `GmbReplyResponse` (see that schema's own docstring for each field's
+    full meaning); this is a narrower SUBSET of it, not a redefinition.
+    Deliberately excludes `reply_text`/`approved_text` (attempt content,
+    not workflow state — keeps every list response bounded regardless of
+    how many rows it returns) and `attempt`/`provider`/`model`/
+    `created_at`/`edited_at`/`approved_at` (available in full via
+    `GET /gmb/reviews/{id}/reply` for a review the owner actually opens).
+    """
+
+    workflow_status: str | None
+    origin: str | None
+    approved_by: str | None
+    published_text: str | None
+    published_at: datetime | None
+    publish_error: str | None
+    hold_reason: str | None
+
+    model_config = {"from_attributes": True}
+
+
 class GmbReviewResponse(BaseModel):
     id: UUID
     gmb_location_id: UUID
@@ -63,6 +99,13 @@ class GmbReviewResponse(BaseModel):
     )
     reply_state: str
     last_synced_at: datetime
+    # GMB-9H: see this module's own docstring. NOT populated by a bare
+    # `GmbReviewResponse.model_validate(review)` (a `GmbReview` ORM object
+    # has no `reply` attribute) — always set explicitly by the router
+    # after validation, same convention `AutomationSettingsResponse
+    # .automation_consent` already established for an analogous
+    # "assembled from a second query, not a relationship" field.
+    reply: GmbReviewReplySummary | None = None
 
     model_config = {"from_attributes": True}
 

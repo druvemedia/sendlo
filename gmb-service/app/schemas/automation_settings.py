@@ -18,7 +18,7 @@ from uuid import UUID
 from pydantic import BaseModel
 
 from app.models.enums import AutomationStatus
-from app.schemas.automation_consent import AutomationConsentResponse
+from app.schemas.automation_consent import CONSENT_TEXT_VERSION, AutomationConsentResponse
 
 
 class AutomationSettingsUpdateRequest(BaseModel):
@@ -47,5 +47,27 @@ class AutomationSettingsResponse(BaseModel):
     # re-granted — see `GmbReplyAutomationConsentRepository.get_current`.
     reply_mode: str
     automation_consent: AutomationConsentResponse | None = None
+    # GMB-9H: the CURRENTLY REQUIRED consent-text version — always the
+    # live `CONSENT_TEXT_VERSION` constant (the exact same value
+    # `GmbReplyConsentService.grant` checks a submission against), so a
+    # frontend can discover it before ever attempting a first grant.
+    #
+    # Deliberately NOT the same thing as `automation_consent
+    # .consent_text_version` above: that field is a FROZEN historical
+    # record of whatever version THAT PARTICULAR grant acknowledged at
+    # the time it was made (never changes after the fact, even if this
+    # constant is later bumped); this field is always the live, current
+    # value, for every location, every response, whether or not any
+    # consent has ever been granted. The two fields coincidentally read
+    # the same only for a location whose most recent grant happened to
+    # use the still-current version.
+    #
+    # A plain field default (not injected per-request) is correct and
+    # sufficient here: this is a single source of truth (the same
+    # imported constant, never a duplicated copy — see
+    # `app/schemas/automation_consent.py::CONSENT_TEXT_VERSION`'s own
+    # docstring) that changes only on a code deploy, never per-request,
+    # so it needs no DB column and no extra query.
+    current_consent_text_version: str = CONSENT_TEXT_VERSION
 
     model_config = {"from_attributes": True}

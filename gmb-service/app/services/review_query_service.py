@@ -4,14 +4,28 @@ queries only. Never calls Google, never writes review content; that's
 (`POST /gmb/locations/{id}/sync`), which only marks a location due for the
 review-sync-worker's next pass rather than performing any Google call
 inline in the HTTP request — see `GmbLocationRepository.mark_queued`.
+
+GMB-9H: `list_for_location`/`get` also return each review's CURRENT reply
+attempt (or `None`) alongside the review itself — the exact same
+`is_current` row `GmbReplyGenerationService.get_status` already exposes in
+full via `GET /gmb/reviews/{id}/reply`; this service computes no new
+definition of "current," it only ATTACHES the existing one. `list_for_location`
+uses `GmbReplyGenerationAttemptRepository.get_current_by_review_ids` — ONE
+batched query for the whole page, never one query per review (see that
+method's own docstring). `get` uses the existing single-review `get_current`
+(there is only one review, so no batching question arises).
 """
 
 import uuid
 
 from app.models.gmb_location import GmbLocation
+from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
 from app.models.gmb_review import GmbReview
 from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_reply_generation_attempt_repository import (
+    GmbReplyGenerationAttemptRepository,
+)
 from app.repositories.gmb_review_repository import GmbReviewRepository
 from sendlo_shared.exceptions import ConflictException, NotFoundException
 from sendlo_shared.utils import utcnow
@@ -24,26 +38,37 @@ class ReviewQueryService:
         location_repo: GmbLocationRepository,
         review_repo: GmbReviewRepository,
         account_repo: GmbAccountRepository,
+        attempt_repo: GmbReplyGenerationAttemptRepository,
     ) -> None:
         self._locations = location_repo
         self._reviews = review_repo
         self._accounts = account_repo
+        self._attempts = attempt_repo
 
     async def list_for_location(
         self, *, user_id: uuid.UUID, location_id: uuid.UUID, offset: int, limit: int
-    ) -> tuple[list[GmbReview], int]:
+    ) -> tuple[list[GmbReview], int, dict[uuid.UUID, GmbReplyGenerationAttempt]]:
         location = await self._locations.get_owned_by_user(location_id=location_id, user_id=user_id)
         if location is None:
             raise NotFoundException("Google Business Profile location not found")
-        return await self._reviews.list_for_location(
+        reviews, total = await self._reviews.list_for_location(
             gmb_location_id=location_id, offset=offset, limit=limit, now=utcnow()
         )
+        # GMB-9H: ONE batched query for the whole page — never one
+        # `get_current` call per review (see the repository method's own
+        # N+1 note). An empty page short-circuits to `{}` inside the
+        # repository method itself without issuing a query at all.
+        current_attempts = await self._attempts.get_current_by_review_ids([r.id for r in reviews])
+        return reviews, total, current_attempts
 
-    async def get(self, *, user_id: uuid.UUID, review_id: uuid.UUID) -> GmbReview:
+    async def get(
+        self, *, user_id: uuid.UUID, review_id: uuid.UUID
+    ) -> tuple[GmbReview, GmbReplyGenerationAttempt | None]:
         review = await self._reviews.get_owned_by_user(review_id=review_id, user_id=user_id, now=utcnow())
         if review is None:
             raise NotFoundException("Review not found")
-        return review
+        current_attempt = await self._attempts.get_current(review.id)
+        return review, current_attempt
 
     async def request_sync(self, *, user_id: uuid.UUID, location_id: uuid.UUID) -> GmbLocation:
         """GMB-HARDEN-I1 Phase 2: before queueing, the location must actually be runnable by the

@@ -39,6 +39,15 @@ class AutomationConsentResponse(BaseModel):
     granted_by_user_id: UUID
     effective_from: datetime
     revoked_at: datetime | None
+    # GMB-9H: symmetric with `granted_by_user_id` above — already stored
+    # and correctly populated by `GmbReplyConsentService.revoke` (see that
+    # method's own docstring), just not previously serialized here. `null`
+    # until revoked, same convention as `revoked_at`. This project's
+    # consent ownership stays single-owner-per-location (see
+    # `GmbReplyConsentService._owned_location_id`) — this field is not,
+    # and does not introduce, multi-user collaboration; it is exposed
+    # purely because it is already part of the owned consent record.
+    revoked_by_user_id: UUID | None
     consent_text_version: str
 
     model_config = {"from_attributes": True}

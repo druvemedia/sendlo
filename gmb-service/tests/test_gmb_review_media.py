@@ -26,6 +26,9 @@ from app.services.google_client import (
 from app.services.review_query_service import ReviewQueryService
 from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_reply_generation_attempt_repository import (
+    GmbReplyGenerationAttemptRepository,
+)
 from sendlo_shared.exceptions import NotFoundException
 from tests.fake_google_client import FakeGoogleBusinessProfileClient
 from tests.test_review_sync_service import _LOCATION_RESOURCE, _review, _setup
@@ -329,10 +332,12 @@ async def test_expired_but_unswept_review_is_not_served(db_session):
         location_repo=GmbLocationRepository(db_session),
         review_repo=review_repo,
         account_repo=GmbAccountRepository(db_session),
+        attempt_repo=GmbReplyGenerationAttemptRepository(db_session),
     )
 
-    assert (await service.get(user_id=account_user_id, review_id=stored.id)).review_media_items
-    reviews, total = await service.list_for_location(
+    fetched, _current_attempt = await service.get(user_id=account_user_id, review_id=stored.id)
+    assert fetched.review_media_items
+    reviews, total, _current_attempts = await service.list_for_location(
         user_id=account_user_id, location_id=location.id, offset=0, limit=10
     )
     assert total == 1 and reviews[0].review_media_items
@@ -342,7 +347,7 @@ async def test_expired_but_unswept_review_is_not_served(db_session):
 
     with pytest.raises(NotFoundException):
         await service.get(user_id=account_user_id, review_id=stored.id)
-    reviews, total = await service.list_for_location(
+    reviews, total, _current_attempts = await service.list_for_location(
         user_id=account_user_id, location_id=location.id, offset=0, limit=10
     )
     assert reviews == [] and total == 0

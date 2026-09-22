@@ -8,12 +8,30 @@ from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import get_current_user_id, get_review_query_service
 from app.core.redis import redis_client
-from app.schemas.review import GmbReviewResponse
+from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
+from app.schemas.review import GmbReviewReplySummary, GmbReviewResponse
 from app.services.review_query_service import ReviewQueryService
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import ResponseMetadata, success_response
 
 router = APIRouter()
+
+
+def _reply_summary(attempt: GmbReplyGenerationAttempt | None) -> dict | None:
+    if attempt is None:
+        return None
+    return GmbReviewReplySummary.model_validate(attempt).model_dump(mode="json")
+
+
+def _review_response(review, attempt: GmbReplyGenerationAttempt | None) -> dict:
+    """GMB-9H: same "validate the base object, then inject the second-query
+    field" convention `automation_settings.py::_settings_response` already
+    established for `automation_consent` — `reply` isn't an ORM attribute
+    of `GmbReview`, so it's attached here rather than expecting
+    `GmbReviewResponse.model_validate` to find it on the review object."""
+    data = GmbReviewResponse.model_validate(review).model_dump(mode="json")
+    data["reply"] = _reply_summary(attempt)
+    return data
 
 # GMB-3: `request_sync` itself is cheap (a couple of ownership/eligibility reads plus a timestamp+status
 # write — see `ReviewQueryService.request_sync`/`GmbLocationRepository.mark_queued`), but with no limit a
@@ -37,11 +55,11 @@ async def list_reviews(
     review_service: ReviewQueryService = Depends(get_review_query_service),
 ) -> dict:
     offset = (page - 1) * page_size
-    reviews, total = await review_service.list_for_location(
+    reviews, total, current_attempts = await review_service.list_for_location(
         user_id=user_id, location_id=location_id, offset=offset, limit=page_size
     )
     return success_response(
-        data=[GmbReviewResponse.model_validate(r).model_dump(mode="json") for r in reviews],
+        data=[_review_response(r, current_attempts.get(r.id)) for r in reviews],
         metadata=ResponseMetadata(page=page, page_size=page_size, total=total),
     )
 
@@ -52,8 +70,8 @@ async def get_review(
     user_id: uuid.UUID = Depends(get_current_user_id),
     review_service: ReviewQueryService = Depends(get_review_query_service),
 ) -> dict:
-    review = await review_service.get(user_id=user_id, review_id=review_id)
-    return success_response(data=GmbReviewResponse.model_validate(review).model_dump(mode="json"))
+    review, current_attempt = await review_service.get(user_id=user_id, review_id=review_id)
+    return success_response(data=_review_response(review, current_attempt))
 
 
 @router.post("/gmb/locations/{location_id}/sync", dependencies=[Depends(manual_sync_rate_limit)])

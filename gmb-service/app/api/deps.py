@@ -84,6 +84,9 @@ def get_review_query_service(db: AsyncSession = Depends(get_db)) -> ReviewQueryS
         location_repo=GmbLocationRepository(db),
         review_repo=GmbReviewRepository(db),
         account_repo=GmbAccountRepository(db),
+        # GMB-9H: batched current-reply-attempt lookups for the list/detail
+        # review endpoints — see `ReviewQueryService`'s own module docstring.
+        attempt_repo=GmbReplyGenerationAttemptRepository(db),
     )
 
 

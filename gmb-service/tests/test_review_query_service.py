@@ -11,6 +11,9 @@ from app.core.config import get_settings
 from app.models.enums import ReviewSyncStatus
 from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_reply_generation_attempt_repository import (
+    GmbReplyGenerationAttemptRepository,
+)
 from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
 from app.services.location_service import LocationService
@@ -74,6 +77,7 @@ def _make_service(db_session) -> ReviewQueryService:
         location_repo=GmbLocationRepository(db_session),
         review_repo=GmbReviewRepository(db_session),
         account_repo=GmbAccountRepository(db_session),
+        attempt_repo=GmbReplyGenerationAttemptRepository(db_session),
     )
 
 
@@ -82,10 +86,13 @@ async def test_owner_can_list_own_location_reviews(db_session):
     location, review = await _enabled_location_with_review(db_session, owner_id)
     service = _make_service(db_session)
 
-    reviews, total = await service.list_for_location(user_id=owner_id, location_id=location.id, offset=0, limit=20)
+    reviews, total, current_attempts = await service.list_for_location(
+        user_id=owner_id, location_id=location.id, offset=0, limit=20
+    )
 
     assert total == 1
     assert reviews[0].id == review.id
+    assert current_attempts == {}  # no reply generated yet for this review
 
 
 async def test_other_user_cannot_list_reviews_for_someone_elses_location(db_session):
@@ -102,9 +109,10 @@ async def test_owner_can_get_own_review(db_session):
     _location, review = await _enabled_location_with_review(db_session, owner_id)
     service = _make_service(db_session)
 
-    fetched = await service.get(user_id=owner_id, review_id=review.id)
+    fetched, current_attempt = await service.get(user_id=owner_id, review_id=review.id)
 
     assert fetched.id == review.id
+    assert current_attempt is None  # no reply generated yet for this review
 
 
 async def test_other_user_cannot_get_someone_elses_review(db_session):

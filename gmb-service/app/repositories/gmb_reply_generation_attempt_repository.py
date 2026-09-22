@@ -28,6 +28,31 @@ class GmbReplyGenerationAttemptRepository:
             )
         )
 
+    async def get_current_by_review_ids(
+        self, gmb_review_ids: list[uuid.UUID]
+    ) -> dict[uuid.UUID, GmbReplyGenerationAttempt]:
+        """GMB-9H: the BATCHED counterpart to `get_current` — one query for
+        N reviews (an `IN (...)` on `gmb_review_id`), keyed by review id.
+        Exists so the review LIST endpoint can attach each review's
+        current reply attempt without one query per row (N+1) — see
+        `ReviewQueryService.list_for_location`, its only caller.
+
+        Uses the EXACT SAME selection rule as `get_current` (`is_current
+        IS TRUE`) — never a second, competing definition of "the current
+        attempt for a review." A review with no row in the returned dict
+        has no current attempt (mirrors `get_current` returning `None`).
+        `[]` in, `{}` out — no query issued for an empty page.
+        """
+        if not gmb_review_ids:
+            return {}
+        rows = await self._session.scalars(
+            select(GmbReplyGenerationAttempt).where(
+                GmbReplyGenerationAttempt.gmb_review_id.in_(gmb_review_ids),
+                GmbReplyGenerationAttempt.is_current.is_(True),
+            )
+        )
+        return {row.gmb_review_id: row for row in rows}
+
     async def get_latest(self, gmb_review_id: uuid.UUID) -> GmbReplyGenerationAttempt | None:
         """GMB-9F: the most recent attempt by attempt NUMBER, regardless of
         `is_current` — unlike `get_current`, this also finds a `FAILED`

@@ -710,4 +710,212 @@ def test_consent_response_contains_no_secrets_or_internal_fields():
     for forbidden in ("access_token", "refresh_token", "fake-access-token", "password", "secret"):
         assert forbidden not in body
     data = resp.json()["data"]["automation_consent"]
-    assert set(data) == {"granted_at", "granted_by_user_id", "effective_from", "revoked_at", "consent_text_version"}
+    # GMB-9H: `revoked_by_user_id` is now intentionally exposed (Gap #4) —
+    # symmetric with `granted_by_user_id`, already part of the owned
+    # record. Still asserting the exact set (not just "contains") so any
+    # FUTURE field addition is caught here too, not just secrets.
+    assert set(data) == {
+        "granted_at",
+        "granted_by_user_id",
+        "effective_from",
+        "revoked_at",
+        "revoked_by_user_id",
+        "consent_text_version",
+    }
+
+
+# ----------------------------------------------------------------------
+# GMB-9H Gap #1: `current_consent_text_version` discovery on the
+# automation-settings response.
+# ----------------------------------------------------------------------
+async def test_settings_response_exposes_the_current_consent_text_version(db_session):
+    from app.schemas.automation_settings import AutomationSettingsResponse
+
+    owner_id = uuid.uuid4()
+    location = await _enabled_location(db_session, owner_id)
+    service = _make_settings_service(db_session)
+
+    settings = await service.get(user_id=owner_id, location_id=location.id)
+    response = AutomationSettingsResponse.model_validate(settings)
+
+    assert response.current_consent_text_version == CONSENT_TEXT_VERSION
+
+
+def test_get_automation_over_http_exposes_the_current_consent_text_version_before_any_grant():
+    """The whole point of Gap #1: a frontend must be able to discover the
+    required version BEFORE ever attempting a first grant — no consent
+    needs to exist yet."""
+    from app.main import app
+
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location(owner_id)
+    with TestClient(app) as client:
+        resp = client.get(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/automation", headers=_auth_header(owner_id)
+        )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["current_consent_text_version"] == CONSENT_TEXT_VERSION
+    assert data["automation_consent"] is None  # no grant yet — the version is still discoverable
+
+
+def test_a_grant_using_the_discovered_version_succeeds_over_http():
+    from app.main import app
+
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location(owner_id)
+    with TestClient(app) as client:
+        discovered = client.get(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/automation", headers=_auth_header(owner_id)
+        ).json()["data"]["current_consent_text_version"]
+
+        grant = client.post(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/automation/consent",
+            json={"consent_text_version": discovered},
+            headers=_auth_header(owner_id),
+        )
+    assert grant.status_code == 200, grant.text
+
+
+def test_a_stale_version_is_still_rejected_even_though_the_current_one_is_now_discoverable(db_session):
+    """Gap #1 only ADDS a discovery path — it must not loosen the existing
+    exact-match validation `test_grant_requires_the_current_consent_text_version`
+    already covers at the service layer; this is the HTTP-level twin."""
+    from app.main import app
+
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location(owner_id)
+    with TestClient(app) as client:
+        resp = client.post(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/automation/consent",
+            json={"consent_text_version": "some-stale-version"},
+            headers=_auth_header(owner_id),
+        )
+    assert resp.status_code in (400, 422)
+
+
+async def test_grant_freezes_its_own_consent_text_version_independent_of_the_live_field(db_session):
+    """`automation_consent.consent_text_version` is per-grant, historical,
+    stored data; `current_consent_text_version` is a plain live default on
+    the response schema. Proven here two ways: (1) at grant time both
+    naturally coincide (both read the same live constant), and (2) the two
+    schema fields are structurally independent — the response schema
+    accepts them set to two DIFFERENT values with no cross-validation or
+    derivation between them, which is what lets the historical field stay
+    frozen after a future deploy bumps the live one."""
+    owner_id = uuid.uuid4()
+    location = await _enabled_location(db_session, owner_id)
+    consent_service = _make_consent_service(db_session)
+    settings_service = _make_settings_service(db_session)
+
+    from app.schemas.automation_consent import AutomationConsentResponse
+    from app.schemas.automation_settings import AutomationSettingsResponse
+
+    granted = await consent_service.grant(
+        user_id=owner_id, location_id=location.id, consent_text_version=CONSENT_TEXT_VERSION
+    )
+    settings = await settings_service.get(user_id=owner_id, location_id=location.id)
+    response = AutomationSettingsResponse.model_validate(settings)
+    assert response.current_consent_text_version == CONSENT_TEXT_VERSION
+    assert granted.consent_text_version == CONSENT_TEXT_VERSION
+
+    # Structural independence: nothing derives one field from the other.
+
+    response = AutomationSettingsResponse(
+        gmb_location_id=location.id,
+        status=AutomationStatus.AUTOMATION_ENABLED,
+        auto_reply_min_rating=3,
+        auto_reply_max_rating=5,
+        reply_mode="AUTO_4_5",
+        automation_consent=AutomationConsentResponse(
+            granted_at=granted.granted_at,
+            granted_by_user_id=owner_id,
+            effective_from=granted.effective_from,
+            revoked_at=None,
+            revoked_by_user_id=None,
+            consent_text_version="a-frozen-historical-version",
+        ),
+        current_consent_text_version="a-different-live-version",
+    )
+    assert response.current_consent_text_version == "a-different-live-version"
+    assert response.automation_consent.consent_text_version == "a-frozen-historical-version"
+
+
+# ----------------------------------------------------------------------
+# GMB-9H Gap #4: `revoked_by_user_id` exposure on `AutomationConsentResponse`.
+# ----------------------------------------------------------------------
+def test_active_consent_exposes_a_null_revoked_by_user_id_over_http():
+    from app.main import app
+
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location(owner_id)
+    with TestClient(app) as client:
+        grant = client.post(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/automation/consent",
+            json={"consent_text_version": CONSENT_TEXT_VERSION},
+            headers=_auth_header(owner_id),
+        )
+    assert grant.json()["data"]["automation_consent"]["revoked_by_user_id"] is None
+
+
+def test_revoke_exposes_the_correct_revoked_by_user_id_over_http():
+    from app.main import app
+
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location(owner_id)
+    with TestClient(app) as client:
+        client.post(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/automation/consent",
+            json={"consent_text_version": CONSENT_TEXT_VERSION},
+            headers=_auth_header(owner_id),
+        )
+        revoke = client.post(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/automation/consent/revoke",
+            headers=_auth_header(owner_id),
+        )
+    assert revoke.json()["data"]["automation_consent"]["revoked_by_user_id"] == str(owner_id)
+
+
+async def test_revoked_by_user_id_persists_on_the_stored_row(db_session):
+    """The value must survive on the persisted row itself, not just be
+    present in the revoke response's transient return value. (A plain
+    `GET .../automation` after revocation reports `automation_consent:
+    null` by existing, unchanged design — `get_current` only ever returns
+    an UNREVOKED row, see its own docstring — so the row-level DB read
+    mirrors `test_historical_revoked_consent_remains_stored`'s approach
+    rather than a second GET.)"""
+    from app.models.reply_automation_consent import GmbReplyAutomationConsent
+
+    owner_id = uuid.uuid4()
+    location = await _enabled_location(db_session, owner_id)
+    service = _make_consent_service(db_session)
+    granted = await service.grant(
+        user_id=owner_id, location_id=location.id, consent_text_version=CONSENT_TEXT_VERSION
+    )
+    await service.revoke(user_id=owner_id, location_id=location.id)
+
+    row = await db_session.get(GmbReplyAutomationConsent, granted.id)
+    assert row.revoked_by_user_id == owner_id
+
+
+def test_unrelated_user_still_cannot_revoke_now_that_revoked_by_user_id_is_exposed():
+    """Gap #4 is exposure-only — it must not weaken the existing
+    ownership protection `test_non_owner_cannot_revoke_consent_over_http`
+    already covers; this is a belt-and-suspenders re-check tied
+    specifically to the new field's presence."""
+    from app.main import app
+
+    owner_id = uuid.uuid4()
+    intruder_id = uuid.uuid4()
+    seeded = _seed_enabled_location(owner_id)
+    with TestClient(app) as client:
+        client.post(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/automation/consent",
+            json={"consent_text_version": CONSENT_TEXT_VERSION},
+            headers=_auth_header(owner_id),
+        )
+        resp = client.post(
+            f"/api/v1/gmb/locations/{seeded['location_id']}/automation/consent/revoke",
+            headers=_auth_header(intruder_id),
+        )
+    assert resp.status_code == 404
