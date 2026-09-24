@@ -61,7 +61,14 @@ async def fake_google(monkeypatch):
     return fake
 
 
-async def _create_consented_location(*, star_rating: int = 5, comment: str = "Wonderful, truly excellent service!"):
+async def _create_consented_location(
+    *,
+    star_rating: int = 5,
+    comment: str = "Wonderful, truly excellent service!",
+    # GMB-9K: `None` (default) matches every existing caller unchanged —
+    # pass a string to seed a review Google already has a reply on.
+    google_reply_comment: str | None = None,
+):
     google_location_resource = f"accounts/1/locations/{uuid.uuid4().hex[:8]}"
     async with database.session_scope() as session:
         account_repo = GmbAccountRepository(session)
@@ -112,7 +119,7 @@ async def _create_consented_location(*, star_rating: int = 5, comment: str = "Wo
             comment=comment,
             google_create_time=now,
             google_update_time=now,
-            google_reply_comment=None,
+            google_reply_comment=google_reply_comment,
             google_reply_update_time=None,
             google_reply_state=None,
             google_policy_violation=None,
@@ -164,6 +171,54 @@ async def test_run_once_returns_zero_when_nothing_is_eligible(fake_google):
     an error."""
     processed = await reply_automation_worker.run_once(settings=get_settings())
     assert processed == 0
+
+
+async def test_run_once_skips_a_review_that_already_has_a_google_reply(fake_google):
+    """GMB-9K, full worker-level proof: a review whose SYNCED
+    `google_reply_comment` is already populated never even becomes a
+    scanner candidate — `processed` (the candidate count, per `run_once`'s
+    own `return len(candidates)`) is 0, not merely "processed but held" —
+    zero generation, zero writes, zero attempt rows, at the real
+    production entry point the deployed worker actually calls."""
+    from app.repositories.gmb_reply_generation_attempt_repository import (
+        GmbReplyGenerationAttemptRepository,
+    )
+
+    location_id, account_id, review_id, resource = await _create_consented_location(
+        star_rating=5, google_reply_comment="Already replied on Google directly."
+    )
+    try:
+        processed = await reply_automation_worker.run_once(settings=get_settings())
+
+        assert processed == 0
+        assert fake_google.update_review_reply_calls == 0
+        assert fake_google.get_review_calls == 0
+        async with database.session_scope() as session:
+            attempt = await GmbReplyGenerationAttemptRepository(session).get_current(review_id)
+            assert attempt is None
+    finally:
+        await _cleanup(location_id, account_id)
+
+
+async def test_run_once_skips_a_1_to_3_star_review_that_already_has_a_google_reply(fake_google):
+    """The same GMB-9K rule applies identically to the 1-3★ suggestion
+    path — no suggestion is generated for an already-replied review."""
+    from app.repositories.gmb_reply_generation_attempt_repository import (
+        GmbReplyGenerationAttemptRepository,
+    )
+
+    location_id, account_id, review_id, resource = await _create_consented_location(
+        star_rating=2, google_reply_comment="Already replied on Google directly."
+    )
+    try:
+        processed = await reply_automation_worker.run_once(settings=get_settings())
+
+        assert processed == 0
+        async with database.session_scope() as session:
+            attempt = await GmbReplyGenerationAttemptRepository(session).get_current(review_id)
+            assert attempt is None
+    finally:
+        await _cleanup(location_id, account_id)
 
 
 async def test_run_once_generates_a_suggestion_for_a_1_to_3_star_review_but_never_publishes(fake_google):

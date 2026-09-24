@@ -272,12 +272,13 @@ _AUTOMATION_SUGGESTION_RATINGS = (1, 2, 3)
 _AUTOMATION_GENERATION_ELIGIBLE_RATINGS = _AUTOMATION_ELIGIBLE_RATINGS + _AUTOMATION_SUGGESTION_RATINGS
 
 # `_automation_pre_generation_check`'s sentinel for "there is nothing to
-# do" (already published, already conflicted, or owned by the owner) —
-# distinct from `None` ("proceed") and from an actual `hold_reason` string
-# ("blocked, and here's why") because this case is not an error or a block
-# at all; it simply means automation has nothing left to contribute for
-# this review right now, so no attempt row and no hold reason should be
-# recorded for it.
+# do" (already published, already conflicted, owned by the owner, or —
+# GMB-9K — Google already has a reply on this review from before automation
+# ever looked at it) — distinct from `None` ("proceed") and from an actual
+# `hold_reason` string ("blocked, and here's why") because this case is not
+# an error or a block at all; it simply means automation has nothing left
+# to contribute for this review right now, so no attempt row and no hold
+# reason should be recorded for it.
 _AUTOMATION_NOTHING_TO_DO = "__automation_nothing_to_do__"
 
 
@@ -1184,7 +1185,30 @@ class GmbReplyGenerationService:
         condition changes (consent re-granted, rating corrected, etc.), so
         no separate audit row is needed for this category — the
         sentinel `_AUTOMATION_NOTHING_TO_DO` (see its own docstring), or
-        `None` to proceed."""
+        `None` to proceed.
+
+        GMB-9K: this method (called BOTH before lock acquisition and again,
+        identically, immediately after — see `_automate_review_inner`) is
+        the second, in-lock-hold layer of the Google-reply-exists exclusion
+        `GmbReviewRepository.list_eligible_for_automation` already applies
+        at scan time. It exists here for the exact same reason every other
+        condition in this method is re-checked twice: the scanner's read is
+        a snapshot that can go stale in the window between selection and
+        this call actually running (e.g. a second worker pass, or simple
+        wall-clock delay under load) — never because the DB-synced signal
+        itself is more trustworthy than the scanner's.
+
+        This is DELIBERATELY NOT the same thing as the live pre-publish
+        `GOOGLE_REPLY_EXISTS` check inside `_automated_publish` (4-5★ path
+        only, CASE D of the existing owner-replace reconciliation — see
+        that method's own docstring). That check reads Google directly, at
+        the last possible moment, and exists specifically to catch a reply
+        that appears AFTER this exact check already passed — a case this
+        DB-only guard structurally cannot see (`review.google_reply_comment`
+        only advances on the next review-sync pass, or the next publish
+        attempt's own reconciliation read). Both checks are required, each
+        for a different failure window; neither replaces the other.
+        """
         if not location.enabled or location.google_location_resource is None:
             return "LOCATION_UNAVAILABLE"
         account = await self._accounts.get_by_id(location.gmb_account_id)
@@ -1209,6 +1233,25 @@ class GmbReplyGenerationService:
             return "RATING_CHANGED"
         if review.content_retention_expires_at <= now:
             return "REVIEW_EXPIRED"
+
+        # GMB-9K: Google already has a reply on this review, per the last
+        # review-sync (or last publish-reconciliation) read — applies to
+        # BOTH the 4-5★ auto-publish path and the 1-3★ suggestion path
+        # identically (one automation-level rule, not two competing
+        # implementations — see this method's own docstring above). No
+        # extra query: `review` is already loaded by the caller, this is a
+        # plain in-memory attribute read. `_AUTOMATION_NOTHING_TO_DO`
+        # (never a `hold_reason` string) is deliberate: this is not a
+        # failure, a hold, or the existing publish-time `GOOGLE_REPLY_EXISTS`
+        # conflict — no attempt row is created for it, so there is nothing
+        # to attach a persisted hold reason to, exactly like the
+        # owner-owned/already-terminal cases below.
+        if review.google_reply_comment is not None:
+            logger.info(
+                "gmb_reply_automation.skipped_existing_google_reply",
+                extra={"gmb_review_id": str(review.id), "gmb_location_id": str(location.id)},
+            )
+            return _AUTOMATION_NOTHING_TO_DO
 
         current = await self._attempts.get_current(review.id)
         if current is not None:

@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.core.config import get_settings
-from app.models.enums import GmbReplyGenerationStatus
+from app.models.enums import GmbReplyGenerationStatus, GmbReplyOrigin
 from app.models.gmb_review import GmbReview
 from app.repositories.automation_settings_repository import AutomationSettingsRepository
 from app.repositories.business_context_repository import BusinessContextRepository
@@ -242,6 +242,12 @@ async def _seed_review(
     google_create_time: datetime | None = None,
     google_update_time: datetime | None = None,
     content_retention_expires_at: datetime | None = None,
+    # GMB-9K: `None` (the default, matching every existing caller's
+    # behavior byte-for-byte) means "no Google reply yet" — the ordinary
+    # case every other test in this file relies on. Pass an actual string
+    # to seed a review that already has a SYNCED Google reply, for the
+    # new skip-eligibility tests below.
+    google_reply_comment: str | None = None,
 ):
     now = datetime.now(timezone.utc)
     review, _, _ = await GmbReviewRepository(db_session).upsert_from_google(
@@ -255,7 +261,7 @@ async def _seed_review(
         comment=comment,
         google_create_time=google_create_time or now,
         google_update_time=google_update_time or now,
-        google_reply_comment=None,
+        google_reply_comment=google_reply_comment,
         google_reply_update_time=None,
         google_reply_state=None,
         google_policy_violation=None,
@@ -1514,3 +1520,196 @@ async def test_review_repository_includes_retryable_publish_failed_automation_at
     )
 
     assert review.id in {r.id for r in candidates}
+
+
+# ----------------------------------------------------------------------
+# GMB-9K: scanner-level exclusion — Google already has a reply
+#
+# `google_reply_comment` (see `_seed_review`'s own GMB-9K docstring) is the
+# review's SYNCED signal — populated by the ordinary review-sync pass, or by
+# a prior publish attempt's own reconciliation read. This is deliberately a
+# plain column check, no extra query, no Google call — see
+# `GmbReviewRepository.list_eligible_for_automation`'s own GMB-9K docstring.
+# ----------------------------------------------------------------------
+async def test_review_repository_includes_a_review_with_no_google_reply(db_session):
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _consented_location(db_session, owner_id, client=client)
+    review = await _seed_review(db_session, location, star_rating=5, google_reply_comment=None)
+
+    candidates = await GmbReviewRepository(db_session).list_eligible_for_automation(
+        location.id, now=utcnow(), limit=50
+    )
+
+    assert review.id in {r.id for r in candidates}
+
+
+@pytest.mark.parametrize("rating", [1, 3, 4, 5])
+async def test_review_repository_excludes_a_review_with_an_existing_google_reply(db_session, rating):
+    """Applies identically across BOTH rating bands (1-3★ suggestion and
+    4-5★ auto-publish) — one automation-level rule, not two."""
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _consented_location(db_session, owner_id, client=client)
+    review = await _seed_review(
+        db_session, location, star_rating=rating, google_reply_comment="Already replied on Google directly."
+    )
+
+    candidates = await GmbReviewRepository(db_session).list_eligible_for_automation(
+        location.id, now=utcnow(), limit=50
+    )
+
+    assert review.id not in {r.id for r in candidates}
+
+
+async def test_review_repository_excludes_a_backlog_review_with_an_existing_google_reply(db_session):
+    """A review created long before consent was ever granted (the exact
+    backlog scenario `reply_automation_worker.py`'s own module docstring
+    describes) is excluded identically to a freshly-synced one — the
+    exclusion is about the review's OWN current state, never its age."""
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _consented_location(db_session, owner_id, client=client)
+    old = datetime.now(timezone.utc) - timedelta(days=180)
+    review = await _seed_review(
+        db_session, location, star_rating=5, google_create_time=old, google_update_time=old,
+        google_reply_comment="A reply the owner posted on Google months before Sendlo automation existed.",
+    )
+
+    candidates = await GmbReviewRepository(db_session).list_eligible_for_automation(
+        location.id, now=utcnow(), limit=50
+    )
+
+    assert review.id not in {r.id for r in candidates}
+
+
+async def test_review_repository_google_reply_exclusion_applies_alongside_every_other_existing_rule(db_session):
+    """Regression: the new exclusion is purely additive — every
+    pre-existing eligibility rule (owner-owned, already-published,
+    unrated) still behaves exactly as before, alongside a newly-excluded
+    already-replied review, all in the same scan."""
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _consented_location(db_session, owner_id, client=client)
+    owner_owned = await _seed_review(db_session, location, google_review_id="rev-owner", star_rating=5)
+    already_published = await _seed_review(db_session, location, google_review_id="rev-pub", star_rating=5)
+    unrated = await _seed_review(db_session, location, google_review_id="rev-unrated", star_rating=None)
+    already_replied = await _seed_review(
+        db_session, location, google_review_id="rev-replied", star_rating=5,
+        google_reply_comment="Someone already replied.",
+    )
+    still_eligible = await _seed_review(db_session, location, google_review_id="rev-fresh", star_rating=5)
+
+    manual_service = _make_service(db_session, client=client)
+    await manual_service.generate(user_id=owner_id, review_id=owner_owned.id, regenerate=False)
+
+    automation_service = _make_service(db_session, client=client)
+    await automation_service.automate_review(review_id=already_published.id, location_id=location.id)
+
+    candidates = await GmbReviewRepository(db_session).list_eligible_for_automation(
+        location.id, now=utcnow(), limit=50
+    )
+    ids = {r.id for r in candidates}
+
+    assert owner_owned.id not in ids
+    assert already_published.id not in ids
+    assert unrated.id not in ids
+    assert already_replied.id not in ids
+    assert still_eligible.id in ids
+
+
+# ----------------------------------------------------------------------
+# GMB-9K: pre-generation guard — Google already has a reply
+#
+# The second, in-lock-hold layer of the same rule — see
+# `GmbReplyGenerationService._automation_pre_generation_check`'s own
+# GMB-9K docstring for why this exists ALONGSIDE the scanner exclusion
+# above, not instead of it.
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize("rating", [1, 3, 4, 5])
+async def test_automate_review_skips_an_already_replied_review_with_zero_generation_and_zero_attempts(
+    db_session, rating
+):
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _consented_location(db_session, owner_id, client=client)
+    review = await _seed_review(
+        db_session, location, star_rating=rating, google_reply_comment="Already replied on Google directly."
+    )
+    generator = _ControllableGenerator()
+    service = _make_service(db_session, client=client, generator=generator)
+
+    result = await service.automate_review(review_id=review.id, location_id=location.id)
+
+    assert result == {"status": "skipped", "review_id": str(review.id)}
+    assert generator.calls == 0
+    assert await GmbReplyGenerationAttemptRepository(db_session).count_for_review(review.id) == 0
+    assert client.update_review_reply_calls == 0
+    # Not even a live Google read happens — the synced DB signal alone was
+    # sufficient, so this never reaches the (separate, still-intact) live
+    # pre-publish check at all.
+    assert client.get_review_calls == 0
+
+
+async def test_automate_review_skips_a_replied_backlog_review_with_zero_generation_and_zero_attempts(db_session):
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _consented_location(db_session, owner_id, client=client)
+    old = datetime.now(timezone.utc) - timedelta(days=180)
+    review = await _seed_review(
+        db_session, location, star_rating=4, google_create_time=old, google_update_time=old,
+        google_reply_comment="A reply the owner posted on Google before Sendlo automation existed.",
+    )
+    generator = _ControllableGenerator()
+    service = _make_service(db_session, client=client, generator=generator)
+
+    result = await service.automate_review(review_id=review.id, location_id=location.id)
+
+    assert result == {"status": "skipped", "review_id": str(review.id)}
+    assert generator.calls == 0
+    assert await GmbReplyGenerationAttemptRepository(db_session).count_for_review(review.id) == 0
+
+
+async def test_automate_review_with_no_google_reply_still_generates_normally(db_session):
+    """Contrast case: confirms the new guard is additive, not a
+    regression on the ordinary no-reply 4-5★ path."""
+    service, location, review, client = await _happy_path(db_session, uuid.uuid4())
+
+    result = await service.automate_review(review_id=review.id, location_id=location.id)
+
+    assert result["status"] == "ready"
+    assert result["reply"]["workflow_status"] == "PUBLISHED"
+
+
+async def test_1_to_3_star_suggestion_with_no_google_reply_still_generates_normally(db_session):
+    """Contrast case for the 1-3★ path specifically."""
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _consented_location(db_session, owner_id, client=client)
+    review = await _seed_review(db_session, location, star_rating=2, google_reply_comment=None)
+    service = _make_service(db_session, client=client)
+
+    result = await service.automate_review(review_id=review.id, location_id=location.id)
+
+    assert result["status"] == "suggested"
+    assert result["reply"]["workflow_status"] == "GENERATED"
+    assert result["reply"]["origin"] == "AUTOMATION"
+
+
+async def test_skipped_already_replied_review_never_consumes_an_automation_attempt_cap_slot(db_session):
+    """The attempt-cap is counted via `count_for_review_by_origin` — a
+    skip that creates no row at all must leave that count at zero across
+    repeated scan passes, never silently pre-exhausting the cap."""
+    owner_id = uuid.uuid4()
+    client = FakeGoogleBusinessProfileClient()
+    location = await _consented_location(db_session, owner_id, client=client)
+    review = await _seed_review(db_session, location, star_rating=5, google_reply_comment="Already replied.")
+    service = _make_service(db_session, client=client)
+
+    await service.automate_review(review_id=review.id, location_id=location.id)
+    await service.automate_review(review_id=review.id, location_id=location.id)  # a second scan pass
+
+    count = await GmbReplyGenerationAttemptRepository(db_session).count_for_review_by_origin(
+        review.id, GmbReplyOrigin.AUTOMATION.value
+    )
+    assert count == 0

@@ -176,6 +176,19 @@ class GmbReviewRepository:
             approved, never published — see
             `GmbReplyGenerationService._generate_suggestion_automated`.
 
+        GMB-9K: also excludes any review whose SYNCED `google_reply_comment`
+        is already non-`NULL` — Google already has a reply, from before this
+        review was ever selected as an automation candidate, so automation
+        must not touch it at all (no generation, no attempt row, no
+        attempt-cap consumption — see `GmbReplyGenerationService
+        ._automation_pre_generation_check`'s own GMB-9K docstring for the
+        full "why a DB-synced check here is necessarily a snapshot, not the
+        final word" reasoning, and why the live pre-publish Google read
+        remains the separate, still-necessary safety net for a reply that
+        appears AFTER this scan). This is intentionally a plain `IS NULL`
+        column check — no join, no subquery, no per-review Google call —
+        so this exclusion costs nothing beyond what the query already scans.
+
         This is a cheap SCAN-TIME pre-filter, not the sole authority —
         `GmbReplyGenerationService.automate_review` re-verifies every one
         of these conditions again itself, both before generating and
@@ -214,6 +227,9 @@ class GmbReviewRepository:
                 GmbReview.gmb_location_id == gmb_location_id,
                 GmbReview.star_rating.in_((1, 2, 3, 4, 5)),
                 GmbReview.content_retention_expires_at > now,
+                # GMB-9K: Google already has a reply — never a candidate,
+                # regardless of rating band or any current-attempt state.
+                GmbReview.google_reply_comment.is_(None),
                 or_(
                     GmbReplyGenerationAttempt.id.is_(None),
                     (
