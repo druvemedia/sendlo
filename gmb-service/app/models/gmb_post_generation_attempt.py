@@ -67,6 +67,45 @@ enum), matching `GmbReview.reply_state`'s own reasoning: this is
 Google's own growing enum (`GmbPostCtaActionType` only mirrors it for
 request-schema validation), so no `ALTER TYPE ... ADD VALUE` migration
 is ever needed if Google adds a new action type later.
+
+--- GMB-10B-2: topic identity (structured, for rotation history) ---
+`topic_kind`/`topic_key`/`topic_label` record WHAT REAL TOPIC actually
+drove this generation — distinct from `title`/`body` (the model's own,
+possibly-paraphrased wording) and from `input_snapshot` (redacted
+structure/counts only, never the topic text). See
+`app.services.post_topic_selection` for the selection algorithm and the
+exact `topic_kind` values. All three are nullable and NEVER backfilled
+for rows created before this migration — a pre-GMB-10B-2 row simply has
+no recorded topic identity (`NULL` means "unclassified/historical," never
+"no topic was used").
+
+  - `topic_kind`: a plain string (not a native Postgres enum — same
+    growth reasoning as `workflow_status`/`error_kind` above): one of
+    `"MANUAL"`, `"GOOGLE_SERVICE_STRUCTURED"`, `"GOOGLE_SERVICE_FREE_FORM"`,
+    `"GOOGLE_PRIMARY_CATEGORY"`, `"NONE"` (the existing safe "no topic at
+    all" fallback, still explicitly recorded, not left ambiguous with a
+    historical/unclassified row).
+  - `topic_key`: the STABLE identity used for least-recently-used
+    rotation history — `structuredServiceItem.serviceTypeId` for
+    `GOOGLE_SERVICE_STRUCTURED`, a stable `category`+`display_name`
+    composite for `GOOGLE_SERVICE_FREE_FORM` (Google gives free-form
+    services no id of their own — see
+    `post_topic_selection.free_form_topic_key`), the category name
+    itself for `GOOGLE_PRIMARY_CATEGORY`, and `NULL` for `MANUAL`/`NONE`
+    (a manual topic's own text is never treated as a rotation candidate —
+    §14 of the GMB-10B-2 brief).
+  - `topic_label`: the human-readable text actually fed to
+    `GMBPostGenerationInput.topic` for this attempt — the manual topic
+    text itself, or the Google service/category display name at
+    selection time. Historical/reproducibility only; rotation history
+    keys off `topic_key`, never this field (a re-synced service's
+    `display_name` can legitimately change without losing its identity).
+
+Indexed by `(gmb_location_id, topic_key, created_at)` — the exact shape
+`GmbPostGenerationAttemptRepository.get_last_used_at_for_topic_keys`
+needs for its one bounded, location-scoped `DISTINCT ON` query (never one
+query per candidate service, never one per historical post — see that
+method's own docstring).
 """
 
 import uuid
@@ -153,10 +192,21 @@ class GmbPostGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     google_post_resource_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     google_post_content_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # --- GMB-10B-2: topic identity — see module docstring ---
+    topic_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    topic_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    topic_label: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     __table_args__ = (
         Index(
             "ix_gmb_gmb_post_generation_attempts_location_created",
             "gmb_location_id",
+            "created_at",
+        ),
+        Index(
+            "ix_gmb_post_generation_attempts_location_topic_key_created",
+            "gmb_location_id",
+            "topic_key",
             "created_at",
         ),
     )

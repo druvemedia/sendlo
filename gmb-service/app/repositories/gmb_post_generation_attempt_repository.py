@@ -13,6 +13,7 @@ from datetime import datetime
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.enums import GmbPostGenerationStatus
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 
 
@@ -68,6 +69,50 @@ class GmbPostGenerationAttemptRepository:
         )
         items = list(await self._session.scalars(stmt))
         return items, total
+
+    # ------------------------------------------------------------------
+    # GMB-10B-2: topic rotation history
+    # ------------------------------------------------------------------
+    async def get_last_used_at_for_topic_keys(
+        self, *, gmb_location_id: uuid.UUID, topic_keys: list[str]
+    ) -> dict[str, datetime]:
+        """One bounded, location-scoped `DISTINCT ON` query returning the
+        most recent `created_at` of a SUCCEEDED attempt for each of
+        `topic_keys` — the minimum data GMB-10B-2's least-recently-used
+        rotation needs (`post_topic_selection.select_least_recently_used_service`).
+
+        Bounded by `len(topic_keys)` (the location's own current, usually
+        small, set of eligible Google services) — NOT by how many posts
+        this location has ever generated, so this stays a single cheap
+        query regardless of history size. Never one query per candidate
+        service, never one per historical post (see the model's own
+        `ix_gmb_post_generation_attempts_location_topic_key_created`
+        index, built for exactly this filter+order shape).
+
+        Only `SUCCEEDED` attempts count as "used" — a FAILED attempt
+        never actually produced a post, so it must not make an otherwise
+        never-used service look recently used. A topic key with no
+        SUCCEEDED attempt at all is simply absent from the returned dict
+        (the caller/`post_topic_selection` treats that as "never used").
+
+        Empty `topic_keys` short-circuits to `{}` with no query — mirrors
+        the same no-op-on-empty-input convention `get_categories`/
+        `get_current_by_review_ids` already established.
+        """
+        if not topic_keys:
+            return {}
+        stmt = (
+            select(GmbPostGenerationAttempt.topic_key, GmbPostGenerationAttempt.created_at)
+            .distinct(GmbPostGenerationAttempt.topic_key)
+            .where(
+                GmbPostGenerationAttempt.gmb_location_id == gmb_location_id,
+                GmbPostGenerationAttempt.topic_key.in_(topic_keys),
+                GmbPostGenerationAttempt.status == GmbPostGenerationStatus.SUCCEEDED,
+            )
+            .order_by(GmbPostGenerationAttempt.topic_key, GmbPostGenerationAttempt.created_at.desc())
+        )
+        rows = (await self._session.execute(stmt)).all()
+        return {topic_key: created_at for topic_key, created_at in rows}
 
     # ------------------------------------------------------------------
     # GMB-6 compliance: `google_post_resource_id` Content retention — see

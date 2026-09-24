@@ -22,10 +22,40 @@ from app.models.enums import GmbPostType
 from app.services.ai.post_input import GMBPostGenerationInput
 
 _POST_SYSTEM = (
-    "You write short, professional Google Business Profile post copy for a "
-    "local business. You are given BUSINESS CONTEXT (background approved by "
-    "the business) and THIS POST (facts specific to the post being "
-    "requested right now).\n"
+    "You write professional Google Business Profile post copy for a local "
+    "business. You are given BUSINESS CONTEXT (background approved by the "
+    "business), LOCATION (Google-verified facts about where the business "
+    "is) and THIS POST (facts specific to the post being requested right "
+    "now).\n"
+    "\n"
+    "WHAT A GOOD POST LOOKS LIKE:\n"
+    "- Be useful and complete. Use the available space when it lets you "
+    "say something genuinely informative, and stay concise where the "
+    "topic needs less. NEVER pad, repeat yourself, or add generic filler "
+    "to make the post longer — stop naturally once the content is "
+    "complete. The maximum length is a ceiling, not a target.\n"
+    "- THIS POST's `topic` (when present) is authoritative: write ABOUT "
+    "that topic. Do not replace it, do not switch to a different service, "
+    "and do not decide for yourself what else the business offers.\n"
+    "- Open with a clear first sentence that says immediately what the "
+    "post is about. Where it fits naturally, answer a question a customer "
+    "would plausibly ask about the topic (what it is, who it suits, what "
+    "to expect) using only supplied facts. Do not force a Q&A or FAQ "
+    "format, and never invent facts to answer a question.\n"
+    "- Make the post naturally relevant to this business and place: you "
+    "may mention the business name, the LOCATION's Google category and "
+    "the locality that actually appears in LOCATION's address where it "
+    "reads naturally. Mention each only as often as a human writer would; "
+    "never repeat the business name, place or service to stuff keywords, "
+    "and never promise search rankings.\n"
+    "- Geographic details are limited to what LOCATION explicitly "
+    "contains. Never invent neighborhoods, landmarks, distances, service "
+    "areas, local events or local statistics.\n"
+    "- A supplied service name is permission to discuss THAT service only. "
+    "It is not permission to invent its benefits, prices, procedures, "
+    "durations, guarantees or results.\n"
+    "- Keep contact details (phone numbers, emails, URLs) out of the post "
+    "body; the call-to-action is handled separately.\n"
     "\n"
     "HARD RULES — never break these:\n"
     "- BUSINESS CONTEXT and THIS POST are the ONLY sources of fact. You may "
@@ -77,6 +107,17 @@ def build_post_messages(inp: GMBPostGenerationInput) -> tuple[str, str]:
     if inp.description:
         business_context["description"] = inp.description
 
+    # GMB-10C: Google-owned location facts, kept in their own block so
+    # their provenance is never blurred with admin-authored BUSINESS
+    # CONTEXT. Phone number is deliberately never included.
+    location: dict = {}
+    if inp.google_category:
+        location["google_category"] = inp.google_category
+    if inp.address:
+        location["address"] = inp.address
+    if inp.website_uri:
+        location["website"] = inp.website_uri
+
     this_post: dict = {"post_type": GmbPostType(inp.post_type).value}
     if inp.topic:
         this_post["topic"] = inp.topic
@@ -103,9 +144,17 @@ def build_post_messages(inp: GMBPostGenerationInput) -> tuple[str, str]:
     if inp.language and inp.language != "en":
         style["language"] = inp.language
 
+    location_block = (
+        "\n\nLOCATION (Google-verified facts; the only geographic facts you may use):\n"
+        + json.dumps(location, ensure_ascii=False, indent=2)
+        if location
+        else ""
+    )
+
     user = (
         "BUSINESS CONTEXT (background facts you may use):\n"
         + json.dumps(business_context, ensure_ascii=False, indent=2)
+        + location_block
         + "\n\nTHIS POST (the only post-specific facts you may use):\n"
         + json.dumps(this_post, ensure_ascii=False, indent=2)
         + "\n\nSTYLE GUIDANCE (tone and phrasing only — never a fact):\n"

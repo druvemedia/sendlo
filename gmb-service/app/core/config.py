@@ -311,7 +311,15 @@ class Settings(BaseServiceSettings):
     gmb_post_ai_chain_timeout_seconds: float = Field(
         default=45.0, alias="GMB_POST_AI_CHAIN_TIMEOUT_SECONDS"
     )
-    gmb_post_ai_max_output_tokens: int = Field(default=400, alias="GMB_POST_AI_MAX_OUTPUT_TOKENS")
+    # GMB-10C: raised from 400. The provider budget covers the WHOLE
+    # structured JSON response (title + body + cta_text + JSON overhead),
+    # not just the body. A 1500-char body is ~375 tokens at ~4 chars/token
+    # (English) and up to ~500 at a pessimistic ~3 chars/token (other
+    # languages/tokenizers); title (~20) + cta_text (~15) + JSON scaffolding
+    # (~40) brings the worst case to ~575. 700 leaves bounded headroom
+    # without being open-ended. 1500 chars stays Sendlo's own operational
+    # ceiling (enforced by the validator, never by truncation).
+    gmb_post_ai_max_output_tokens: int = Field(default=700, alias="GMB_POST_AI_MAX_OUTPUT_TOKENS")
     # Sendlo's own operational cap — not asserted as Google's exact post
     # body length limit (unverified this session; see
     # gmb_post_generation_service.py's module docstring).

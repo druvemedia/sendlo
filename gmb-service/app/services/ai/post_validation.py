@@ -37,9 +37,94 @@ _OFFER_WORDS = (
 )
 
 
+# --- GMB-10C: lightweight mechanical safeguards for longer posts ---
+# Deliberately conservative heuristics, NOT an SEO/ranking system and NOT
+# a fact-checker: they only catch OBVIOUS failure modes (keyword stuffing,
+# copy-paste loops, contact details in the body). Legitimate prose that
+# mentions the service a few times must pass.
+_REPETITION_MIN_OCCURRENCES = 4
+# A single repeated phrase may not occupy more than this share of the body.
+_REPETITION_MAX_COVERAGE = 0.30
+_MIN_REPEAT_PHRASE_CHARS = 3
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+# A phone-like span: digit, 6+ digit/separator chars, digit. Counted by
+# real digits below so ordinary numbers ("since 1998", "24/7", "5 stars")
+# never match. Intentionally simple — not a phone-detection engine.
+_PHONE_RE = re.compile(r"\+?\d[\d\-\.\s()]{6,}\d")
+_MIN_PHONE_DIGITS = 7
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _is_excessively_repeated(lowered_body: str, phrase: str | None) -> bool:
+    needle = (phrase or "").strip().lower()
+    if len(needle) < _MIN_REPEAT_PHRASE_CHARS:
+        return False
+    count = lowered_body.count(needle)
+    if count < _REPETITION_MIN_OCCURRENCES:
+        return False
+    return (count * len(needle)) / max(len(lowered_body), 1) > _REPETITION_MAX_COVERAGE
+
+
+def _has_repeated_sentence(body: str) -> bool:
+    """Same sentence twice in a row (case/whitespace-insensitive) —
+    the classic generation loop."""
+    sentences = [_SENTENCE_SPLIT_RE.sub(" ", s).strip().lower() for s in _SENTENCE_SPLIT_RE.split(body)]
+    sentences = [s for s in sentences if len(s) >= 10]
+    return any(a == b for a, b in zip(sentences, sentences[1:]))
+
+
+def _check_unnatural_repetition(body: str, inp: GMBPostGenerationInput) -> str | None:
+    lowered = body.lower()
+    if _is_excessively_repeated(lowered, inp.business_name):
+        return "excessive_business_name_repetition"
+    if _is_excessively_repeated(lowered, inp.topic):
+        return "excessive_topic_repetition"
+    if _is_excessively_repeated(lowered, inp.address):
+        return "excessive_location_repetition"
+    if _has_repeated_sentence(body):
+        return "repeated_sentences"
+    return None
+
+
+def _check_contact_info_in_body(body: str) -> str | None:
+    """Applies to the generated BODY only. `cta_text`/the structured CTA
+    URL are separate contracts (`validate_structured_cta`) and are never
+    passed through here, so a valid CTA is never rejected by this."""
+    if _EMAIL_RE.search(body):
+        return "email_in_body"
+    if _URL_RE.search(body):
+        return "url_in_body"
+    for match in _PHONE_RE.finditer(body):
+        if sum(ch.isdigit() for ch in match.group()) >= _MIN_PHONE_DIGITS:
+            return "phone_number_in_body"
+    return None
+
+
+# GMB-10C: a few more narrowly-checkable fabrication categories, using the
+# same "grounded iff the exact text already appears in the supplied input"
+# rule as _OFFER_WORDS. Small on purpose — not a fact-checker.
+_UNSUPPORTED_CLAIM_PHRASES = (
+    "guarantee", "award", "certified", "accredited", "clinically proven",
+    "doctor recommended", "cures ", "best in ", "#1", "number one",
+    # invented proximity/landmark claims
+    "minutes from", "steps from", "blocks from", "walking distance",
+    "across from", "next to the",
+)
+_PRICE_RE = re.compile(r"[$€£₹]\s?\d|\b\d+(?:[.,]\d+)?\s?(?:usd|eur|gbp|inr|rs\.?|rupees|dollars)\b", re.IGNORECASE)
+_HOURS_RE = re.compile(r"\b\d{1,2}(?::\d{2})?\s?(?:am|pm)\b|\bopen\s+(?:daily|24/7|until|from)\b", re.IGNORECASE)
+_STATISTIC_RE = re.compile(r"\b\d+(?:[.,]\d+)?\s?%")
+
+
+def _regex_hit_is_ungrounded(pattern: re.Pattern, body: str, corpus: str) -> bool:
+    return any(m.group().lower() not in corpus for m in pattern.finditer(body))
+
+
 def _grounded_corpus_text(inp: GMBPostGenerationInput) -> str:
     parts = [
         inp.business_name, inp.category or "", inp.description or "",
+        inp.google_category or "", inp.address or "",
         inp.topic or "", inp.details or "", inp.offer_details or "", inp.event_details or "",
         *inp.preferred_phrases,
     ]
@@ -91,6 +176,24 @@ def validate_post_output(parsed: dict | None, inp: GMBPostGenerationInput) -> tu
     for offer_word in _OFFER_WORDS:
         if offer_word in lowered and offer_word not in corpus:
             return False, "unsupported_offer"
+
+    for phrase in _UNSUPPORTED_CLAIM_PHRASES:
+        if phrase in lowered and phrase not in corpus:
+            return False, "unsupported_claim"
+    if _regex_hit_is_ungrounded(_PRICE_RE, body, corpus):
+        return False, "unsupported_price"
+    if _regex_hit_is_ungrounded(_HOURS_RE, body, corpus):
+        return False, "unsupported_hours"
+    if _regex_hit_is_ungrounded(_STATISTIC_RE, body, corpus):
+        return False, "unsupported_statistic"
+
+    contact_reason = _check_contact_info_in_body(body)
+    if contact_reason:
+        return False, contact_reason
+
+    repetition_reason = _check_unnatural_repetition(body, inp)
+    if repetition_reason:
+        return False, repetition_reason
 
     return True, None
 

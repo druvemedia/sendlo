@@ -28,6 +28,20 @@ configuration" — a reply-specific kill switch. Post generation is
 deliberately NOT gated by it; repurposing a reply-scoped switch for an
 unrelated content type would be a scope overreach this phase avoids.
 Ownership (only the location's own owner may generate) is still enforced.
+
+--- GMB-10B-2: automatic topic selection ---
+`generate()` no longer passes the raw request `topic` straight into
+`_build_input` — it first resolves the FINAL topic via
+`_resolve_selected_topic` (manual > least-recently-used Google service >
+Google primary category > the existing safe "no topic" fallback; see
+`app.services.post_topic_selection`'s own module docstring for the full
+algorithm). The resolved `SelectedTopic.text` is what `_build_input`
+receives as `topic` — `build_post_messages`/the AI provider/the template
+provider are all completely unaware anything changed; they still just
+read `inp.topic` exactly as before. `SelectedTopic.kind`/`key`/`label`
+are persisted onto the resulting `GmbPostGenerationAttempt` row (on both
+the success and the `_fail` path) as a reproducible identity record —
+see that model's own module docstring.
 """
 
 from __future__ import annotations
@@ -51,6 +65,12 @@ from app.repositories.gmb_post_generation_attempt_repository import (
 )
 from app.services.ai.post_input import GMBPostGenerationInput
 from app.services.ai.post_port import GMBPostGenerator
+from app.services.post_topic_selection import (
+    TOPIC_KIND_MANUAL,
+    SelectedTopic,
+    eligible_service_candidates,
+    resolve_selected_topic,
+)
 from sendlo_ai import AIErrorKind, ProviderError, is_retryable_hint
 from sendlo_shared.exceptions import ExternalServiceException, NotFoundException, ValidationException
 from sendlo_shared.logging import get_logger
@@ -121,10 +141,12 @@ class GmbPostGenerationService:
         if post_type is GmbPostType.EVENT and not (event_details or "").strip():
             raise ValidationException("event_details is required when post_type is EVENT")
 
+        selected_topic = await self._resolve_selected_topic(location, manual_topic=topic)
+
         inp = await self._build_input(
             location,
             post_type=post_type,
-            topic=topic,
+            topic=selected_topic.text,
             details=details,
             cta_text=cta_text,
             offer_details=offer_details,
@@ -148,17 +170,17 @@ class GmbPostGenerationService:
                 )
                 raise ExternalServiceException("AI post generation is not available") from exc
             return await self._fail(
-                location, inp,
+                location, inp, selected_topic,
                 error_kind=exc.kind.value, provider=exc.provider, model=exc.model, cause=exc,
             )
         except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - explicit for clarity
             return await self._fail(
-                location, inp, error_kind="TIMEOUT", provider=None, model=None, cause=exc,
+                location, inp, selected_topic, error_kind="TIMEOUT", provider=None, model=None, cause=exc,
             )
         except Exception as exc:  # noqa: BLE001 - any other failure -> FAILED row + 502
             kind = _classify_provider_error(exc)
             return await self._fail(
-                location, inp, error_kind=kind, provider=None, model=None, cause=exc,
+                location, inp, selected_topic, error_kind=kind, provider=None, model=None, cause=exc,
             )
 
         # Validation already ran inside `sendlo_ai.ProviderRouter.run()` via
@@ -185,6 +207,9 @@ class GmbPostGenerationService:
             completion_tokens=result.completion_tokens,
             input_hash=_hash_input(inp),
             input_snapshot=_redacted_snapshot(inp),
+            topic_kind=selected_topic.kind,
+            topic_key=selected_topic.key,
+            topic_label=selected_topic.label,
             succeeded_at=now,
         )
         await self._db.commit()
@@ -198,6 +223,7 @@ class GmbPostGenerationService:
         self,
         location: GmbLocation,
         inp: GMBPostGenerationInput,
+        selected_topic: SelectedTopic,
         *,
         error_kind: str,
         provider: str | None,
@@ -205,7 +231,14 @@ class GmbPostGenerationService:
         cause: Exception,
     ) -> GmbPostGenerationAttempt:
         """Persist a FAILED attempt row, COMMIT it (so the failure survives
-        the 502), then raise. Mirrors `GmbReplyGenerationService._fail`."""
+        the 502), then raise. Mirrors `GmbReplyGenerationService._fail`.
+
+        Still records `selected_topic`'s identity (GMB-10B-2) — the
+        attempt genuinely WAS for that topic even though generation
+        itself failed; `get_last_used_at_for_topic_keys` only counts
+        `SUCCEEDED` rows, so a FAILED attempt never makes a service look
+        falsely "recently used."
+        """
         now = utcnow()
         await self._attempts.create(
             gmb_location_id=location.id,
@@ -216,6 +249,9 @@ class GmbPostGenerationService:
             model=model,
             input_hash=_hash_input(inp),
             input_snapshot=_redacted_snapshot(inp),
+            topic_kind=selected_topic.kind,
+            topic_key=selected_topic.key,
+            topic_label=selected_topic.label,
             failed_at=now,
         )
         await self._db.commit()
@@ -227,6 +263,46 @@ class GmbPostGenerationService:
         raise ExternalServiceException(
             "Post generation failed" + (" — you can try again" if retryable else "")
         ) from cause
+
+    # ------------------------------------------------------------------
+    async def _resolve_selected_topic(
+        self, location: GmbLocation, *, manual_topic: str | None
+    ) -> SelectedTopic:
+        """GMB-10B-2: the one call site for automatic topic selection —
+        see `app.services.post_topic_selection`'s module docstring for
+        the full priority chain and algorithm. This method's only job is
+        the one bounded, location-scoped DB lookup that algorithm needs
+        for least-recently-used rotation; the selection logic itself is
+        entirely pure functions, independently unit-tested.
+
+        No Google API call happens here, ever — `location.service_items`/
+        `location.primary_category_name` are already-persisted snapshots
+        (GMB-10B-1/GMB-2's existing profile-sync pipeline).
+
+        When an explicit, non-whitespace-only manual topic is supplied,
+        this skips the service/history lookup entirely — §3 of the
+        GMB-10B-2 brief requires automatic selection not run at all in
+        that case, and this also avoids an unnecessary DB round-trip on
+        the overwhelmingly common "owner typed a topic" path.
+        """
+        stripped_manual = (manual_topic or "").strip()
+        if stripped_manual:
+            return SelectedTopic(
+                text=stripped_manual, kind=TOPIC_KIND_MANUAL, key=None, label=stripped_manual
+            )
+
+        candidates = eligible_service_candidates(location.service_items)
+        last_used_at: dict = {}
+        if candidates:
+            last_used_at = await self._attempts.get_last_used_at_for_topic_keys(
+                gmb_location_id=location.id, topic_keys=[c.key for c in candidates]
+            )
+        return resolve_selected_topic(
+            manual_topic=manual_topic,
+            service_items=location.service_items,
+            primary_category_name=location.primary_category_name,
+            last_used_at=last_used_at,
+        )
 
     # ------------------------------------------------------------------
     async def _build_input(
@@ -260,6 +336,11 @@ class GmbPostGenerationService:
             cta_text=cta_text,
             offer_details=offer_details,
             event_details=event_details,
+            # GMB-10C: Google-owned location facts, straight from the
+            # already-loaded `GmbLocation` row — no extra query/Google call.
+            google_category=location.primary_category_name,
+            address=location.address,
+            website_uri=location.website_uri,
             max_chars=self._settings.gmb_post_ai_output_max_chars,
         )
 
@@ -292,6 +373,11 @@ def _redacted_snapshot(inp: GMBPostGenerationInput) -> dict:
         "post_type": GmbPostType(inp.post_type).value,
         "business_name": inp.business_name,
         "category": inp.category,
+        # GMB-10C: Google-owned location facts, not owner-supplied
+        # per-post text — presence flags only, same discipline as topic.
+        "has_google_category": bool(inp.google_category),
+        "has_address": bool(inp.address),
+        "has_website_uri": bool(inp.website_uri),
         "has_description": bool(inp.description),
         "has_topic": bool(inp.topic),
         "has_details": bool(inp.details),

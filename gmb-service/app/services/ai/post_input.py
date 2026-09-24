@@ -8,6 +8,18 @@ HARD RULES: (1) admin-managed business context (`GmbBusinessContext`),
 `event_details` are required by the domain contract when `post_type` is
 `OFFER`/`EVENT` respectively (enforced in `GmbPostGenerationService`, not
 here — this module is a plain data carrier).
+
+GMB-10C adds a fourth, narrowly-scoped tier: Google-owned LOCATION facts
+(`google_category`/`address`/`website_uri`), sourced from `GmbLocation`
+itself (the same GMB-2/GMB-10B-1 profile-sync snapshot GMB-10B-2's topic
+selection already reads — no new Google call). Deliberately kept
+SEPARATE from `category` above (which stays `GmbBusinessContext.category`,
+admin-authored) rather than merged into it — same "never silently combine
+these two provenances" principle GMB-10B-2 §15 established for topic
+selection, applied here to prompt grounding too. `phone_number` is
+deliberately NOT included — no current product requirement asks the model
+to reference it, and Google's own post-content policy disfavors contact
+details in the post body (see `post_validation.py`'s contact-info guard).
 """
 
 from __future__ import annotations
@@ -38,6 +50,11 @@ class GMBPostGenerationInput:
     cta_text: str | None = None
     offer_details: str | None = None
     event_details: str | None = None
+
+    # --- GMB-10C: Google-owned location facts (from `GmbLocation`) ---
+    google_category: str | None = None
+    address: str | None = None
+    website_uri: str | None = None
 
     max_chars: int = 1500
 

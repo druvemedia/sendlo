@@ -1,0 +1,189 @@
+"""GMB-10B-2: deterministic GMB post topic selection.
+
+Priority: explicit owner topic > least-recently-used eligible Google
+service item (from GMB-10B-1's persisted `GmbLocation.service_items`
+snapshot) > Google primary category (`GmbLocation.primary_category_name`)
+> no topic at all (the existing safe fallback AI-COMMON-4 already has —
+unchanged).
+
+No Google API calls happen anywhere in this module — every function here
+is a pure, synchronous transformation of already-persisted data
+(`service_items`/`primary_category_name`, both synced by the existing
+GMB-2/GMB-10B-1 profile-sync pipeline) plus one already-queried topic-
+history map the caller supplies. See
+`GmbPostGenerationService._resolve_selected_topic` for the one call site,
+and `GmbPostGenerationAttemptRepository.get_last_used_at_for_topic_keys`
+for the one bounded DB lookup this needs.
+
+Never invents a service, a display name, or a category — an ineligible
+structured item (an unresolved `serviceTypeId` — GMB-10B-1 already marks
+these `resolved: False`) is simply excluded from selection, never passed
+to generation as an opaque id and never assigned a guessed name.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+TOPIC_KIND_MANUAL = "MANUAL"
+TOPIC_KIND_GOOGLE_SERVICE_STRUCTURED = "GOOGLE_SERVICE_STRUCTURED"
+TOPIC_KIND_GOOGLE_SERVICE_FREE_FORM = "GOOGLE_SERVICE_FREE_FORM"
+TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY = "GOOGLE_PRIMARY_CATEGORY"
+TOPIC_KIND_NONE = "NONE"
+
+# ASCII Unit Separator — never legitimately typed into a Google category
+# id or a business-owner-authored service label, so this cannot collide
+# the way a printable delimiter (e.g. "::") theoretically could.
+_FREE_FORM_KEY_SEP = "\x1f"
+
+# Sorts before every real, tz-aware `created_at` a Postgres timestamptz
+# column can hold — used so a candidate that has NEVER been used at this
+# location sorts first in the least-recently-used comparison, without a
+# separate "never used" branch in the sort key.
+_NEVER_USED = datetime.min.replace(tzinfo=timezone.utc)
+
+
+@dataclass(frozen=True)
+class SelectedTopic:
+    """The result of one topic-selection decision — everything
+    `GmbPostGenerationService` needs to both drive generation (`text`)
+    and persist a reproducible identity record (`kind`/`key`/`label`) on
+    the resulting `GmbPostGenerationAttempt` row."""
+
+    text: str | None
+    kind: str
+    key: str | None
+    label: str | None
+
+
+@dataclass(frozen=True)
+class ServiceCandidate:
+    """One eligible Google service item, reduced to exactly what
+    selection needs: a stable rotation identity (`key`), a human-readable
+    label to actually use as the topic (`label`), and which `topic_kind`
+    it represents."""
+
+    key: str
+    label: str
+    kind: str
+
+
+def free_form_topic_key(category: str, display_name: str) -> str:
+    """A free-form Google service item has no stable id of its own
+    (unlike `structuredServiceItem.serviceTypeId`) — this reuses the
+    exact `(category, display_name)` identity GMB-10B-1's own dedup
+    already treats as "this service's identity"
+    (`location_service._parse_service_items`'s `dedup_key`), so rotation
+    history stays correctly attributed across re-syncs that return the
+    same service."""
+    return f"{category}{_FREE_FORM_KEY_SEP}{display_name}"
+
+
+def eligible_service_candidates(service_items: list[dict] | None) -> list[ServiceCandidate]:
+    """Reads ONLY the shape GMB-10B-1 actually persists on
+    `GmbLocation.service_items` — never re-derives anything from raw
+    Google data, never calls Google.
+
+    A `"structured"` item is eligible only when GMB-10B-1 already
+    resolved it (`resolved: True` with a non-empty `display_name`) — an
+    unresolved `serviceTypeId` is never passed to generation as a topic,
+    and its opaque id is never used as a fake display name.
+
+    A `"free_form"` item is eligible whenever it has both a
+    `display_name` and a `category` (GMB-10B-1 never persists a
+    free-form item without a usable label — see
+    `location_service._parse_service_items` — this is a defensive
+    re-check, not a new rule).
+
+    Order mirrors `service_items`' own persisted order (itself
+    deterministic per sync) — the caller uses this as the final,
+    never-used tie-breaker, never randomness.
+    """
+    candidates: list[ServiceCandidate] = []
+    for item in service_items or []:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        display_name = item.get("display_name")
+        if kind == "structured":
+            service_type_id = item.get("service_type_id")
+            if item.get("resolved") is True and display_name and service_type_id:
+                candidates.append(
+                    ServiceCandidate(
+                        key=service_type_id, label=display_name, kind=TOPIC_KIND_GOOGLE_SERVICE_STRUCTURED
+                    )
+                )
+        elif kind == "free_form":
+            category = item.get("category")
+            if display_name and category:
+                candidates.append(
+                    ServiceCandidate(
+                        key=free_form_topic_key(category, display_name),
+                        label=display_name,
+                        kind=TOPIC_KIND_GOOGLE_SERVICE_FREE_FORM,
+                    )
+                )
+        # else: missing/unknown "kind", or a malformed entry -> ignored.
+        # Never a fabricated candidate.
+    return candidates
+
+
+def select_least_recently_used_service(
+    candidates: list[ServiceCandidate], last_used_at: dict[str, datetime]
+) -> ServiceCandidate | None:
+    """Deterministic least-recently-used selection: the candidate used
+    longest ago wins; a candidate never used at all sorts before every
+    used one (treated as used at the beginning of time — `_NEVER_USED`).
+    Ties (including "multiple candidates never used") break on the
+    candidate's own stable `key`, in the order `eligible_service_candidates`
+    already returned (itself `service_items`' own persisted order) —
+    never randomness, never a model choice, never an SEO/relevance score.
+    """
+    if not candidates:
+        return None
+    return min(candidates, key=lambda c: (last_used_at.get(c.key, _NEVER_USED), c.key))
+
+
+def resolve_selected_topic(
+    *,
+    manual_topic: str | None,
+    service_items: list[dict] | None,
+    primary_category_name: str | None,
+    last_used_at: dict[str, datetime],
+) -> SelectedTopic:
+    """The full 4-tier priority chain, pure and synchronous:
+
+    1. An explicit owner-supplied topic (whitespace-only counts as
+       absent — matches this exact function's/`generate()`'s own
+       `.strip()` convention for `offer_details`/`event_details`).
+       Automatic service/category selection does not run at all.
+    2. The least-recently-used eligible Google service item.
+    3. `location.primary_category_name`, the Google-owned category
+       synced from the GMB Location — never combined with
+       `GmbBusinessContext.category` (that field remains ordinary
+       business context fed separately into `GMBPostGenerationInput
+       .category`; see `GmbPostGenerationService._build_input`, which
+       this function never touches).
+    4. The existing safe "no topic" fallback (AI-COMMON-4, unchanged) —
+       never a fabricated service/category/location/offer/promotion.
+    """
+    stripped_manual = (manual_topic or "").strip()
+    if stripped_manual:
+        return SelectedTopic(text=stripped_manual, kind=TOPIC_KIND_MANUAL, key=None, label=stripped_manual)
+
+    candidates = eligible_service_candidates(service_items)
+    chosen = select_least_recently_used_service(candidates, last_used_at)
+    if chosen is not None:
+        return SelectedTopic(text=chosen.label, kind=chosen.kind, key=chosen.key, label=chosen.label)
+
+    stripped_category = (primary_category_name or "").strip()
+    if stripped_category:
+        return SelectedTopic(
+            text=stripped_category,
+            kind=TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY,
+            key=stripped_category,
+            label=stripped_category,
+        )
+
+    return SelectedTopic(text=None, kind=TOPIC_KIND_NONE, key=None, label=None)
