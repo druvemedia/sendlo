@@ -87,6 +87,12 @@ class GmbPostResponse(BaseModel):
     image_status: str | None = None
     image_object_key: str | None = Field(default=None, exclude=True)
 
+    # --- GMB-10E: what happened to the thumbnail at publication (additive) ---
+    # NULL until a publish outcome is recorded; then ATTACHED |
+    # UNCONFIRMED | TEXT_ONLY_NO_IMAGE | TEXT_ONLY_INELIGIBLE |
+    # TEXT_ONLY_OBJECT_MISSING | TEXT_ONLY_MEDIA_REJECTED. Never carries a URL, key or bucket.
+    google_media_status: str | None = None
+
     @computed_field  # type: ignore[prop-decorator]
     @property
     def image_url(self) -> str | None:

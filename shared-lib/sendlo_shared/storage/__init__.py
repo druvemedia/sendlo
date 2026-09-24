@@ -17,6 +17,7 @@ imported by auth-service.
 import asyncio
 import io
 import json
+from dataclasses import dataclass
 
 from minio import Minio
 from minio.deleteobjects import DeleteObject
@@ -44,6 +45,14 @@ def bucket_read_only_policy(bucket: str) -> str:
             ],
         }
     )
+
+
+@dataclass(frozen=True)
+class ObjectInfo:
+    """What `MinioObjectStorage.stat` learns about one stored object."""
+
+    size: int
+    content_type: str | None
 
 
 class MinioObjectStorage:
@@ -119,6 +128,17 @@ class MinioObjectStorage:
         await self.ensure_bucket()
         await asyncio.to_thread(self._upload_sync, key, data, content_type)
         return f"{self._public_base_url}/{key}"
+
+    async def stat(self, *, key: str) -> ObjectInfo | None:
+        """Existence + size + stored content type of one object, without
+        reading it. `None` if the object is absent or the lookup fails —
+        never raises, so a caller deciding "is this object usable?" gets a
+        plain answer and no storage internals."""
+        try:
+            info = await asyncio.to_thread(self._client.stat_object, self._bucket, key)
+        except Exception:  # noqa: BLE001 - missing/unreadable => "not there"
+            return None
+        return ObjectInfo(size=int(info.size), content_type=getattr(info, "content_type", None))
 
     async def store(self, *, key: str, data: bytes, content_type: str) -> None:
         """Uploads without returning any URL — the write path for a PRIVATE

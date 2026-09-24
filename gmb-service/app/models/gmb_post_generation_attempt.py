@@ -117,6 +117,34 @@ whether a verified brand logo was composited on. NO provider secret, prompt
 text, or raw provider response is stored. Google publication of this image
 is NOT part of this model yet (GMB-10E).
 
+--- GMB-10E: Google media publication + crash-window marker ---
+Two nullable columns; everything else 10E needs already exists (`image_*` for
+the source thumbnail, `google_post_resource_id`/`published_at`/`publish_error`
+for the publication).
+  - `google_media_status`: what happened to the thumbnail at the Google
+    publish (NULL = not published yet / published before 10E):
+      `ATTACHED`  — a `media[]` PHOTO item was sent AND Google's response
+                    carries a PHOTO media item;
+      `UNCONFIRMED` — sent, but Google's response carried no PHOTO media item
+                    (the text post exists; Google may process media later);
+      `TEXT_ONLY_NO_IMAGE` — the post had no eligible image (image_status
+                    not SUCCEEDED: none/SKIPPED/FAILED/PENDING/EXPIRED);
+      `TEXT_ONLY_OBJECT_MISSING` — image_status SUCCEEDED but the stored
+                    object is gone/mismatched;
+      `TEXT_ONLY_INELIGIBLE` — the image failed a Google requirement or its
+                    public URL is not fetchable (key not this attempt's,
+                    non-JPEG, too small/large, no public base URL);
+      `TEXT_ONLY_MEDIA_REJECTED` — Google definitively rejected the media
+                    (400/422), so the text-only post was published instead.
+    The submitted `sourceUrl` is never stored: it is derived from
+    `image_object_key` at publish time (10D's dynamic-URL design).
+  - `google_create_started_at`: set and COMMITTED immediately before every
+    Google create call and cleared once an outcome is recorded. If it is
+    still set (with no resource id) when a publish starts, a previous attempt
+    crashed between "Google may have created the post" and "we recorded it" —
+    the outcome is AMBIGUOUS, so the post is moved to `PUBLISH_UNKNOWN`
+    instead of blindly creating a second Google post. Only `edit()` clears it.
+
 Indexed by `(gmb_location_id, topic_key, created_at)` — the exact shape
 `GmbPostGenerationAttemptRepository.get_last_used_at_for_topic_keys`
 needs for its one bounded, location-scoped `DISTINCT ON` query (never one
@@ -221,6 +249,10 @@ class GmbPostGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     image_logo_applied: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     image_error_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
     image_generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # --- GMB-10E: Google media publication — see module docstring ---
+    google_media_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    google_create_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # --- GMB-10B-2: topic identity — see module docstring ---
     topic_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)

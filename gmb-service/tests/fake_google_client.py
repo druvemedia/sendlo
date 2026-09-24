@@ -250,6 +250,17 @@ class FakeGoogleBusinessProfileClient:
         # one, matching Google's own "field omitted means no CTA" shape.
         if "callToAction" in post:
             response["callToAction"] = post["callToAction"]
+        # GMB-10E: like Google, echo an accepted photo as a Google-hosted
+        # MediaItem (its own `googleUrl`, NOT the `sourceUrl` we sent).
+        if post.get("media"):
+            response["media"] = [
+                {
+                    "name": f"{name}/media/fake-media-{self.create_local_post_calls}",
+                    "mediaFormat": m.get("mediaFormat"),
+                    "googleUrl": "https://lh3.googleusercontent.com/fake-hosted-copy",
+                }
+                for m in post["media"]
+            ]
         return response
 
     async def get_local_post(self, *, access_token: str, post_resource: str) -> dict:
@@ -262,3 +273,17 @@ class FakeGoogleBusinessProfileClient:
                 raise item
             return item
         return {"name": post_resource, "state": "LIVE"}
+
+
+def invalid_request(*, status: int = 400, fields: tuple[str, ...] = (), message: str = "Invalid request"):
+    """GMB-10E-FIX-1: the exception the REAL client raises for a 400/422 —
+    `fields` are the `google.rpc.BadRequest` field paths Google named (empty
+    = a generic rejection with no field information)."""
+    from app.services.google_client import GoogleInvalidRequestError
+
+    return GoogleInvalidRequestError(
+        f"Google rejected the request ({status}): {message}",
+        status_code=status,
+        google_status="INVALID_ARGUMENT",
+        field_paths=tuple(fields),
+    )

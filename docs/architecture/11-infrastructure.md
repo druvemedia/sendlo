@@ -21,6 +21,11 @@
   storage — two existing docs (`docs/frontend-integration/00-overview.md`,
   `07-env-vars-best-practices-checklist.md`) incorrectly claim none
   exists; see `13-compatibility-rules.md`.
+  *(Update, GMB-10E: MinIO also holds `business-images`, the public
+  `gmb-post-images` bucket and the PRIVATE `gmb-logos` bucket. Nginx exposes
+  only `gmb-post-images/thumbnails/<40 hex>.jpg` (GET/HEAD) so Google can
+  fetch a Local Post's generated thumbnail as `media[].sourceUrl`; the logo
+  bucket has no route. See `docs/GMB_FRONTEND_INTEGRATION.md` §27.13.)*
 - **Nginx**: process-wide hardening (`server_tokens off`, gzip, a
   10-second DNS `resolver` pointed at Docker's embedded DNS so container
   IPs are re-resolved rather than cached for the worker's lifetime — fixed

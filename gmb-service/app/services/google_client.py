@@ -140,6 +140,86 @@ class GooglePermissionDeniedError(ExternalServiceException):
     """
 
 
+class GoogleInvalidRequestError(ExternalServiceException):
+    """400/422 — Google DEFINITIVELY rejected the request body. Nothing was
+    created, so it is never "ambiguous". Only raised where a caller opts in
+    (`create_local_post`), so no other endpoint's behaviour changes. Retrying
+    the identical request would fail identically — callers must not loop on it.
+
+    GMB-10E-FIX-1: carries just enough STRUCTURED detail for a caller to tell
+    whether the rejection was caused by the `media` field, without keeping the
+    raw provider payload: the HTTP status, Google's canonical status string
+    (e.g. `INVALID_ARGUMENT`) and the bare field paths from the standard
+    `google.rpc.BadRequest` detail (`error.details[].fieldViolations[].field`).
+    Violation descriptions and the rest of the body are deliberately dropped.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        google_status: str | None = None,
+        field_paths: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.google_status = google_status
+        self.field_paths = field_paths
+
+    @property
+    def is_media_rejection(self) -> bool:
+        """True ONLY with concrete structured evidence: Google named at least
+        one offending field and EVERY named field is `media` (or beneath it).
+        Never inferred from the status code, the message text, or the mere
+        presence of media in the request. A rejection that also names another
+        field (summary, callToAction, ...) is not media-caused — dropping the
+        image would not make the post valid."""
+        return bool(self.field_paths) and all(_is_media_field(path) for path in self.field_paths)
+
+
+_FIELD_WRAPPERS = frozenset({"localpost", "local_post", "post", "request", "body"})
+_MAX_FIELD_PATHS = 20
+_MAX_FIELD_PATH_LENGTH = 200
+
+
+def _is_media_field(path: str) -> bool:
+    """`media`, `media[0]`, `media[0].source_url`, `localPost.media[0].sourceUrl`
+    ... — the first real path segment must be exactly `media`. A field such as
+    `summary` or `callToAction.url` never qualifies, whatever else it says."""
+    segments = [seg for seg in re.split(r"[.\[\]]+", path.strip().lower()) if seg]
+    while segments and segments[0] in _FIELD_WRAPPERS:
+        segments = segments[1:]
+    return bool(segments) and segments[0] == "media"
+
+
+def _extract_invalid_request_detail(response: httpx.Response) -> tuple[str | None, tuple[str, ...]]:
+    """`(google_status, field_paths)` from Google's standard error envelope
+    (`{"error": {"status": ..., "details": [{"fieldViolations": [{"field":
+    ...}]}]}}`, i.e. `google.rpc.BadRequest`). Anything absent or malformed
+    yields `(None, ())` — never a guess."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None, ()
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return None, ()
+    status = error.get("status")
+    google_status = status[:64] if isinstance(status, str) else None
+    paths: list[str] = []
+    details = error.get("details")
+    for detail in details if isinstance(details, list) else ():
+        if not isinstance(detail, dict):
+            continue
+        violations = detail.get("fieldViolations", detail.get("field_violations"))
+        for violation in violations if isinstance(violations, list) else ():
+            field = violation.get("field") if isinstance(violation, dict) else None
+            if isinstance(field, str) and field.strip() and len(paths) < _MAX_FIELD_PATHS:
+                paths.append(field.strip()[:_MAX_FIELD_PATH_LENGTH])
+    return google_status, tuple(paths)
+
+
 class GoogleResourceNotFoundError(ExternalServiceException):
     """404 — the location or review resource no longer exists on Google's
     side. Never retried; the location's sync attempt is marked failed for
@@ -300,7 +380,15 @@ class GoogleBusinessProfileClient:
             },
         )
 
-    async def _request(self, method: str, url: str, *, classify_errors: bool = False, **kwargs) -> dict:
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        classify_errors: bool = False,
+        classify_invalid_request: bool = False,
+        **kwargs,
+    ) -> dict:
         """`classify_errors=True` raises the same typed exceptions
         `list_reviews_page` already uses (`GoogleAuthExpiredError` etc.)
         instead of a flat `ExternalServiceException` — opt-in, not the
@@ -322,7 +410,9 @@ class GoogleBusinessProfileClient:
         except httpx.HTTPStatusError as exc:
             self._log_error(url=url, response=exc.response)
             if classify_errors:
-                self._raise_classified(url=url, response=exc.response)
+                self._raise_classified(
+                    url=url, response=exc.response, classify_invalid_request=classify_invalid_request
+                )
             raise ExternalServiceException(
                 f"Google API request to {url} failed (status={exc.response.status_code}): "
                 f"{_safe_google_error_detail(exc.response)}"
@@ -346,7 +436,9 @@ class GoogleBusinessProfileClient:
             logger.error("google_api.malformed_response", extra={"url": _redact_url(url)})
             raise ExternalServiceException(f"Google API response from {url} was not valid JSON") from exc
 
-    def _raise_classified(self, *, url: str, response: httpx.Response) -> None:
+    def _raise_classified(
+        self, *, url: str, response: httpx.Response, classify_invalid_request: bool = False
+    ) -> None:
         """Shared status-code classification for discovery calls — mirrors
         `list_reviews_page`'s own classification exactly (same exception
         types, same 429 Retry-After parsing) so both code paths react the
@@ -365,6 +457,14 @@ class GoogleBusinessProfileClient:
             raise GoogleRateLimitedError(
                 f"Google rate limited (429) for {url}: {detail}",
                 retry_after_seconds=_parse_retry_after(response),
+            )
+        if classify_invalid_request and response.status_code in (400, 422):
+            google_status, field_paths = _extract_invalid_request_detail(response)
+            raise GoogleInvalidRequestError(
+                f"Google rejected the request ({response.status_code}) for {url}: {detail}",
+                status_code=response.status_code,
+                google_status=google_status,
+                field_paths=field_paths,
             )
 
     def _auth_headers(self, access_token: str) -> dict:
@@ -778,7 +878,15 @@ class GoogleBusinessProfileClient:
         """
         url = f"{self._settings.gmb_reviews_base_url}/{location_resource}/localPosts"
         return await self._request(
-            "POST", url, json=post, headers=self._auth_headers(access_token), classify_errors=True
+            "POST",
+            url,
+            json=post,
+            headers=self._auth_headers(access_token),
+            classify_errors=True,
+            # GMB-10E: a 400/422 (e.g. rejected `media[].sourceUrl`) is a
+            # DEFINITIVE rejection — typed so the publisher never treats it
+            # as an ambiguous outcome.
+            classify_invalid_request=True,
         )
 
     async def get_local_post(self, *, access_token: str, post_resource: str) -> dict:

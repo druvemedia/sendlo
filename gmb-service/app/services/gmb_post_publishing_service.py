@@ -72,6 +72,34 @@ description):
     `PUBLISH_UNKNOWN` is an accepted, informed risk of leaving an orphaned
     Google post behind, not a technical guarantee against it.
 
+--- Media (GMB-10E) ---
+A post whose generated thumbnail (GMB-10D) is eligible is published with
+`media: [{"mediaFormat": "PHOTO", "sourceUrl": <public thumbnail URL>}]`
+(`sourceUrl` is the only supported LocalPost MediaItem data field). Eligibility
+is decided in ONE place, `app.services.image.media_eligibility`; a post without
+an eligible image is published text-only exactly as before (an image problem
+never fails an otherwise valid post). The image is NEVER regenerated here: it is
+a stored, reusable asset, so a retry re-sends the same source URL. If Google
+DEFINITIVELY rejects the request with a 400/422 whose structured error names
+ONLY the `media` field (nothing was created), the same publish call retries once
+WITHOUT media and, if that succeeds, records
+`google_media_status = TEXT_ONLY_MEDIA_REJECTED`. Any other 400/422 (a text/CTA
+problem, or no field information) keeps the image and fails normally.
+
+--- Crash-window guard (GMB-10E) ---
+Google's create call has no idempotency key. Everything above already covers an
+ambiguous RESPONSE (an exception -> `PUBLISH_UNKNOWN`) and a persisted resource
+id (reconcile by GET). What it did not cover is a PROCESS CRASH after Google
+accepted the create but before any outcome was recorded: the row would still say
+APPROVED/PUBLISH_FAILED with no resource id and a retry would create a second
+post. `google_create_started_at` closes that: it is committed immediately before
+each create call and cleared when an outcome is recorded; finding it still set
+(with no resource id) at the start of a publish means the previous attempt's
+outcome is unknown, so the post moves to `PUBLISH_UNKNOWN` and is not retried
+automatically. Recovery is the same as for every other ambiguous outcome: the
+owner verifies on Google and explicitly `edit()`s. There is deliberately no
+content- or list-based matching against Google's posts.
+
 --- Retention ---
 `google_post_resource_id` is treated as Business Profile API Content, same
 "no identifier exemption" policy already locked for review/location
@@ -104,9 +132,19 @@ from app.services.ai.post_validation import (
 from app.services.google_client import (
     GoogleAuthExpiredError,
     GoogleBusinessProfileClient,
+    GoogleInvalidRequestError,
     GooglePermissionDeniedError,
     GoogleRateLimitedError,
     GoogleResourceNotFoundError,
+)
+from app.services.image.image_storage import PostImageStore
+from app.services.image.media_eligibility import (
+    MEDIA_ATTACHED,
+    MEDIA_UNCONFIRMED,
+    TEXT_ONLY_MEDIA_REJECTED,
+    TEXT_ONLY_NO_IMAGE,
+    media_confirmed_by_google,
+    resolve_thumbnail_media,
 )
 from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.exceptions import (
@@ -231,6 +269,7 @@ class GmbPostPublishingService:
         attempt_repo: GmbPostGenerationAttemptRepository,
         oauth_service: GmbOAuthService,
         google_client: GoogleBusinessProfileClient,
+        image_store: PostImageStore | None = None,
     ) -> None:
         self._db = db
         self._settings = settings
@@ -241,6 +280,8 @@ class GmbPostPublishingService:
         self._attempts = attempt_repo
         self._oauth = oauth_service
         self._google = google_client
+        # GMB-10E: optional — `None` (every pre-10E caller) means text-only.
+        self._image_store = image_store
 
     # ------------------------------------------------------------------
     async def _locked_post(
@@ -365,6 +406,11 @@ class GmbPostPublishingService:
             post.workflow_status = GmbPostWorkflowStatus.EDITED.value
             post.google_post_resource_id = None
             post.google_post_content_expires_at = None
+            # GMB-10E: the owner's explicit edit is the sanctioned recovery
+            # from an unknown outcome, so it also clears the crash-window
+            # marker and the previous publication's media result.
+            post.google_create_started_at = None
+            post.google_media_status = None
             await self._attempts.save(post)
             await self._db.commit()
             logger.info("gmb_post_publishing.edited", extra={"post_id": str(post.id)})
@@ -472,6 +518,18 @@ class GmbPostPublishingService:
                     post, error="Google account is not connected; reconnect before publishing"
                 )
 
+            if post.google_create_started_at is not None and not post.google_post_resource_id:
+                # GMB-10E crash-window guard (see the module docstring): a
+                # previous attempt committed "about to create" but never
+                # recorded an outcome. Google may or may not have created the
+                # post — never create a second one blindly.
+                return await self._mark_unknown(
+                    post,
+                    error="A previous publish attempt started but its outcome was never recorded; "
+                    "a post may have been created — verify directly on Google Business Profile "
+                    "before editing and republishing",
+                )
+
             # GMB-6 Step 8 immutability (GMB-8: extended to the structured
             # CTA pair) — the ONLY content this call will ever send to
             # Google, captured once, before any Google call.
@@ -497,8 +555,28 @@ class GmbPostPublishingService:
             if cta_payload is not None:
                 payload["callToAction"] = cta_payload
 
+            # GMB-10E: attach the post's own generated thumbnail when (and only
+            # when) it is eligible; otherwise publish text-only, exactly as
+            # before, recording why. See `media_eligibility`.
+            media_decision = await resolve_thumbnail_media(
+                post, store=self._image_store, settings=self._settings
+            )
+            if media_decision.media:
+                payload["media"] = media_decision.media
+            elif media_decision.text_only_status != TEXT_ONLY_NO_IMAGE:
+                logger.info(
+                    "gmb_post_publishing.publishing_text_only",
+                    extra={"post_id": str(post.id), "reason": media_decision.text_only_status},
+                )
+
+            # GMB-10E crash-window marker: committed BEFORE Google is called,
+            # cleared when an outcome is recorded (see the module docstring).
+            post.google_create_started_at = utcnow()
+            await self._attempts.save(post)
+            await self._db.commit()
+
             try:
-                result = await self._create_local_post_with_retry(
+                result, media_dropped = await self._create_with_media_fallback(
                     account, location.google_location_resource, payload
                 )
             except (
@@ -506,10 +584,13 @@ class GmbPostPublishingService:
                 GooglePermissionDeniedError,
                 GoogleResourceNotFoundError,
                 GoogleRateLimitedError,
+                GoogleInvalidRequestError,
             ) as exc:
                 # DEFINITIVE: Google explicitly rejected the request (or a
                 # 401 still failed after exactly one refresh+retry) —
-                # never ambiguous, always safe to retry.
+                # never ambiguous, always safe to retry. (GMB-10E: a 400/422
+                # is included — for a payload WITH media it was already
+                # retried once text-only inside `_create_with_media_fallback`.)
                 return await self._fail_publish(post, error=str(exc)[:1000])
             except ExternalServiceException:
                 # GMB-6 FIX-A: genuinely AMBIGUOUS create outcome (network
@@ -530,6 +611,15 @@ class GmbPostPublishingService:
             name = result.get("name")
             state = result.get("state")
             summary = result.get("summary")
+
+            if name and not name.startswith(f"{location.google_location_resource}/localPosts/"):
+                # GMB-10E: Google returned a resource that is not a Local Post
+                # of THIS location — never persist/trust a foreign reference.
+                # Ambiguous (something may have been created elsewhere), so it
+                # is treated like a malformed success, not a definitive failure.
+                return await self._mark_unknown(
+                    post, error="Google's response referenced an unexpected resource for this location"
+                )
 
             if not name:
                 # GMB-6 FIX-A: a 200-shaped response with no resource id
@@ -570,7 +660,16 @@ class GmbPostPublishingService:
                     error="Google did not confirm the requested call-to-action as submitted",
                 )
 
-            return await self._mark_published(post)
+            # GMB-10E: what happened to the thumbnail. Google's own media
+            # metadata is checked for a PHOTO item; its URL is NOT compared with
+            # ours (Google hosts/normalises its own copy).
+            if media_dropped:
+                media_status = TEXT_ONLY_MEDIA_REJECTED
+            elif "media" in payload:
+                media_status = MEDIA_ATTACHED if media_confirmed_by_google(result.get("media")) else MEDIA_UNCONFIRMED
+            else:
+                media_status = media_decision.text_only_status
+            return await self._mark_published(post, media_status=media_status)
         finally:
             if should_release:
                 await self._release_lock(lock_key)
@@ -609,7 +708,13 @@ class GmbPostPublishingService:
             )
 
         if existing.get("summary") == approved_body and existing.get("state") != "REJECTED":
-            return await self._mark_published(post)
+            if media_confirmed_by_google(existing.get("media")):
+                media_status = MEDIA_ATTACHED
+            elif post.image_status == "SUCCEEDED":
+                media_status = MEDIA_UNCONFIRMED
+            else:
+                media_status = TEXT_ONLY_NO_IMAGE
+            return await self._mark_published(post, media_status=media_status)
         # Materially different (or rejected) — never silently create a
         # duplicate; the owner must edit + re-approve to try again.
         return await self._fail_publish(
@@ -617,6 +722,50 @@ class GmbPostPublishingService:
             error="A previously created Google post no longer matches the approved content; "
             "edit and re-approve to publish a new version",
         )
+
+    async def _create_with_media_fallback(
+        self, account, location_resource: str, payload: dict
+    ) -> tuple[dict, bool]:
+        """Create the post; returns `(result, media_dropped)`.
+
+        GMB-10E-FIX-1: a 400/422 for a payload WITH media triggers the single
+        text-only retry ONLY when Google's own structured error shows the
+        rejection was caused by the `media` field
+        (`GoogleInvalidRequestError.is_media_rejection`). Google created nothing
+        in that case, so retrying without the image is safe, and it is done at
+        most once. Any other 400/422 — a summary/CTA/topicType/languageCode
+        problem, or one with no field information at all — is a normal definitive
+        failure that keeps the image: removing it would not fix the post, and
+        the same stored thumbnail is reused on the owner's retry. Every other
+        error (timeout/5xx -> ambiguous, 401/403/404/429) propagates untouched;
+        media is never dropped for those."""
+        try:
+            return await self._create_local_post_with_retry(account, location_resource, payload), False
+        except GoogleInvalidRequestError as exc:
+            if "media" not in payload:
+                raise
+            if not exc.is_media_rejection:
+                logger.warning(
+                    "gmb_post_publishing.invalid_request_not_media_related",
+                    extra={
+                        "gmb_account_id": str(account.id),
+                        "http_status": exc.status_code,
+                        "google_status": exc.google_status,
+                        "field_paths": list(exc.field_paths),
+                    },
+                )
+                raise
+            logger.warning(
+                "gmb_post_publishing.media_rejected_retrying_text_only",
+                extra={
+                    "gmb_account_id": str(account.id),
+                    "http_status": exc.status_code,
+                    "google_status": exc.google_status,
+                    "field_paths": list(exc.field_paths),
+                },
+            )
+            text_only = {k: v for k, v in payload.items() if k != "media"}
+            return await self._create_local_post_with_retry(account, location_resource, text_only), True
 
     async def _create_local_post_with_retry(self, account, location_resource: str, payload: dict) -> dict:
         """One 401-triggered forced-refresh-and-retry, exactly mirroring
@@ -647,10 +796,14 @@ class GmbPostPublishingService:
         access_token = await self._oauth.force_refresh_access_token(account)
         return await self._google.get_local_post(access_token=access_token, post_resource=post_resource)
 
-    async def _mark_published(self, post: GmbPostGenerationAttempt) -> GmbPostGenerationAttempt:
+    async def _mark_published(
+        self, post: GmbPostGenerationAttempt, *, media_status: str | None = None
+    ) -> GmbPostGenerationAttempt:
         post.workflow_status = GmbPostWorkflowStatus.PUBLISHED.value
         post.published_at = utcnow()
         post.publish_error = None
+        post.google_media_status = media_status
+        post.google_create_started_at = None  # outcome recorded
         await self._attempts.save(post)
         await self._db.commit()
         logger.info("gmb_post_publishing.published", extra={"post_id": str(post.id)})
@@ -662,6 +815,7 @@ class GmbPostPublishingService:
         Always safe to retry via the normal publish endpoint."""
         post.workflow_status = GmbPostWorkflowStatus.PUBLISH_FAILED.value
         post.publish_error = error
+        post.google_create_started_at = None  # a definitive outcome is recorded
         await self._attempts.save(post)
         await self._db.commit()
         logger.warning("gmb_post_publishing.failed", extra={"post_id": str(post.id), "error": error})

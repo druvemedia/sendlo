@@ -183,6 +183,8 @@ def get_post_publishing_service(db: AsyncSession = Depends(get_db)) -> GmbPostPu
         attempt_repo=GmbPostGenerationAttemptRepository(db),
         oauth_service=get_oauth_service(db),
         google_client=google_client,
+        # GMB-10E: same singleton store the image service uses.
+        image_store=_get_post_image_store(),
     )
 
 

@@ -31,7 +31,7 @@ import uuid
 from typing import Protocol
 
 from app.core.config import Settings
-from sendlo_shared.storage import MinioObjectStorage
+from sendlo_shared.storage import MinioObjectStorage, ObjectInfo
 
 THUMBNAIL_PREFIX = "thumbnails/"
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -47,6 +47,7 @@ class PostImageStore(Protocol):
     def key_for(self, attempt_id: uuid.UUID) -> str: ...
     def public_url(self, key: str) -> str: ...
     async def upload_thumbnail(self, *, key: str, data: bytes) -> None: ...
+    async def stat_thumbnail(self, *, key: str) -> ObjectInfo | None: ...
     def logo_key_for(self, location_id: uuid.UUID) -> str: ...
     async def upload_logo(self, *, key: str, data: bytes) -> None: ...
     async def download_logo(self, *, key: str, max_bytes: int) -> bytes | None: ...
@@ -96,6 +97,14 @@ class MinioPostImageStore:
         if not key.startswith(THUMBNAIL_PREFIX):
             raise ValueError("thumbnail key outside its prefix")
         await self._storage.upload(key=key, data=data, content_type="image/jpeg")
+
+    async def stat_thumbnail(self, *, key: str) -> ObjectInfo | None:
+        """GMB-10E: existence/size/content-type of a stored thumbnail without
+        reading it (the publish pre-flight). Confined to the thumbnail prefix
+        of the PUBLIC bucket — it can never look at a private logo."""
+        if not key.startswith(THUMBNAIL_PREFIX):
+            return None
+        return await self._storage.stat(key=key)
 
     async def delete(self, *, key: str) -> None:
         if key.startswith(THUMBNAIL_PREFIX):

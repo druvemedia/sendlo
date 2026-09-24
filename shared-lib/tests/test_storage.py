@@ -301,3 +301,22 @@ async def test_private_bucket_object_keys_are_not_written_to_logs_but_public_beh
     assert not any(secret_key in str(vars(r)) for r in caplog.records)
     public_logs = [r for r in caplog.records if getattr(r, "key", None) == "business/logo.webp"]
     assert len(public_logs) == 1  # existing public-bucket logging is unchanged
+
+
+# --- GMB-10E: stat -------------------------------------------------------
+@pytest.mark.asyncio
+async def test_stat_reports_size_and_content_type_and_never_raises():
+    from types import SimpleNamespace
+
+    storage = _storage()
+
+    class _C:
+        def stat_object(self, bucket, key):
+            if key == "boom":
+                raise RuntimeError("NoSuchKey: secret internals")
+            return SimpleNamespace(size=1234, content_type="image/jpeg")
+
+    storage._client = _C()
+    info = await storage.stat(key="thumbnails/x.jpg")
+    assert (info.size, info.content_type) == (1234, "image/jpeg")
+    assert await storage.stat(key="boom") is None  # absent/unreadable => None, nothing leaked

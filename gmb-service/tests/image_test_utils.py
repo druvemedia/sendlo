@@ -60,6 +60,15 @@ class FakeMinio:
         data = self.objects.get(key)
         return data if data is not None and len(data) <= max_bytes else None
 
+    async def stat(self, *, key):
+        """GMB-10E: mirrors `MinioObjectStorage.stat` (None when absent)."""
+        from sendlo_shared.storage import ObjectInfo
+
+        data = self.objects.get(key)
+        if data is None:
+            return None
+        return ObjectInfo(size=len(data), content_type=self.content_types.get(key))
+
     async def delete(self, *, key):
         self.deleted.append(key)
         self.objects.pop(key, None)
