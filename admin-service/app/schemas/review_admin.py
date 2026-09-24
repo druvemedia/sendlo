@@ -14,7 +14,7 @@ schemas (`feature.py`, `plan.py`).
 
 from enum import StrEnum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 
 
 # ---------------------------------------------------------------- AI providers
@@ -47,6 +47,30 @@ class ReviewAIProvidersReplaceRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
     providers: list[ReviewAIProviderIn] = Field(default_factory=list, max_length=16)
+
+
+# ------------------------------------------------------------ AI image providers
+# GMB-10D.3: GET/PUT /api/v1/internal/review/ai/image-providers — review-service
+# app/schemas/ai_provider.py `AIImageProviderConfigEntry`/`...ReplaceRequest`. A
+# SEPARATE chain from the text one above. `extra="forbid"` here too so an
+# `api_key` 422s before any upstream call. `provider`/`model` validity (an
+# image-capable provider, a model from the static image catalog) is
+# review-service's authoritative rule — deliberately NOT re-validated here (its
+# 422 reaches the caller unchanged, same convention as the text chain). Strict
+# bool/int so admin-service never coerces a value review-service would reject.
+class ReviewAIImageProviderIn(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    provider: str = Field(min_length=1, max_length=16)
+    model: str = Field(min_length=1, max_length=100)
+    enabled: StrictBool = True
+    priority: StrictInt = Field(ge=0)
+
+
+class ReviewAIImageProvidersReplaceRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    providers: list[ReviewAIImageProviderIn] = Field(default_factory=list, max_length=8)
 
 
 # -------------------------------------------------------------------- Catalog

@@ -24,6 +24,8 @@ proxying to `/api/v1/internal/review/*` on review-service via the existing
 |---|---|---|---|---|---|---|---|
 | `/ai/providers` | `/ai/providers` | GET | `review_ai.read` | `admin_service_credential` | — | `AIProviderConfigListResponse` | standard `ServiceClient` mapping |
 | `/ai/providers` | `/ai/providers` | PUT | `review_ai.manage` | `admin_service_credential` | `ReviewAIProvidersReplaceRequest` | `AIProviderConfigListResponse` | 422 on unknown `provider` enum value passes through unchanged |
+| `/ai/image-providers` | `/ai/image-providers` | GET | `review_ai.read` | `admin_service_credential` | — | `AIImageProviderConfigListResponse` (`providers` + supported-model `catalog`) | standard `ServiceClient` mapping |
+| `/ai/image-providers` | `/ai/image-providers` | PUT | `review_ai.manage` | `admin_service_credential` | `ReviewAIImageProvidersReplaceRequest` | `AIImageProviderConfigListResponse` | 422 on a non-image provider, a model outside the catalog, a duplicate provider/priority, or any secret field passes through unchanged |
 | `/catalog` | `/catalog` | PUT | `review_catalog.manage` | `admin_service_credential` | `ReviewCatalogUpsertRequest` | upsert result | standard mapping |
 | `/catalog/services/{service_id}/questionnaire-drafts` | same | POST (generate) | `review_catalog.manage` | `admin_service_credential` | `ReviewGenerateDraftRequest` | draft version | 60s timeout (see below), not the shared 10s default |
 | `/catalog/services/{service_id}/questionnaire-drafts` | same | GET (list) | `review_catalog.read` | `admin_service_credential` | — | list of DRAFT-status versions | standard mapping |
@@ -169,3 +171,25 @@ models, no duplicated business logic (GAP-4 reuses the exact
 collector already uses to pin a session's questionnaire; GAP-5's ids are
 exactly what the pre-existing `niche_id` / `enabled_service_ids` inputs
 already accept, proven by a live HTTP test, not merely asserted).
+
+## GMB-10D.3 — Global AI IMAGE provider chain
+
+A second, independent chain that Super Admin manages through the same Admin → Review proxy pattern. It configures which provider and model generate the thumbnail image for GMB posts; it does NOT touch the text chain (`review.ai_provider_configs`, `/ai/providers`), which behaves exactly as before.
+
+**Ownership.** Review Service remains the platform's central AI-configuration authority (see `AI_COMMON_ARCHITECTURE_AUDIT.md` §9), but stores image configuration in its OWN table, `review.ai_image_provider_configs` (migration `b5d8f2a91c47`): `provider`, `model`, `enabled`, `priority`, timestamps; `UNIQUE(provider)` (one configured image model per provider) and `UNIQUE(priority)` (one global order). It starts empty — nothing is enabled by the migration, and no text row is copied (a text model is not an image model). Review itself does not generate images; GMB does.
+
+**Routes.**
+- Admin (proxied, `review_ai.read` / `review_ai.manage`, audited as `review.ai_image_providers.replaced` with requested + resulting `provider/model/enabled/priority` only): `GET|PUT /api/v1/admin/review/ai/image-providers`. The existing `review_ai.*` permissions are reused — same "global AI provider configuration" domain, SUPER_ADMIN-only via the existing seed, no permission migration.
+- Review internal (`ADMIN_SERVICE_CREDENTIAL`, no public Nginx location): `GET|PUT /api/v1/internal/review/ai/image-providers`. `PUT` is an atomic full replacement of the chain.
+- Review peer read for GMB (plain service credential): `GET /api/v1/internal/review/ai/image-providers/effective` — enabled rows only, priority-ascending, exactly `{provider, model, enabled, priority}`. Never an id or a secret.
+
+**GET/PUT response** (admin view): `{"providers": [{provider, model, enabled, priority}], "catalog": [{provider, models: [{model, label}]}]}`. The `catalog` is the static supported-model list the admin UI renders its provider → model dropdowns from, so the UI never hard-codes or offers a model the backend rejects.
+
+**Validation** (server-side, on every write): `provider` must be an image-capable provider with catalog models (`OPENAI`, `GEMINI` today — `XAI` is text-only and rejected); `model` must be EXACTLY an id in that provider's catalog (no free text, no trimming or case-folding, so never a text-only model, another provider's model or a malformed id); no duplicate provider or priority; `priority` a non-negative integer; strict `enabled`/`priority` types; `extra="forbid"` plus a service-level check rejecting `api_key`/`key`/`secret`/`token`. API keys are never accepted, stored or returned.
+
+**Model catalog** (`sendlo_ai.image_catalog`, pure static data — no provider API discovery). Verified against provider documentation at implementation time:
+- OPENAI: `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare`
+- GEMINI: `gemini-3.1-flash-image`, `gemini-3.1-flash-lite-image`, `gemini-3-pro-image`
+Legacy/retiring models (`gpt-image-1`, `dall-e-*`, `gemini-2.5-flash-image`) are intentionally not listed. Adding a model is a code change in ai-lib plus adapter/test support for its request family.
+
+**Secret boundary.** Only `provider/model/enabled/priority` cross services. Provider API keys stay in the environment of the service that runs generation (GMB: `GMB_OPENAI_API_KEY`, `GMB_GEMINI_API_KEY`).

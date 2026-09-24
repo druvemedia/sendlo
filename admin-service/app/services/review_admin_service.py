@@ -65,6 +65,43 @@ class ReviewAdminService:
         )
         return result
 
+    # ------------------------------------------------------ AI image providers
+    async def get_ai_image_providers(self, *, admin_id: uuid.UUID) -> dict:
+        # Read-only — no audit entry.
+        return await self._client.get_ai_image_providers(
+            admin_user_id=str(admin_id), action_id=str(uuid.uuid4())
+        )
+
+    async def replace_ai_image_providers(self, *, admin_id: uuid.UUID, providers: list[dict]) -> dict:
+        """Audited like the text chain. The audit payload holds only
+        provider/model/enabled/priority (requested and resulting) — the request
+        schema forbids any credential field, so none can reach it."""
+        action_id = str(uuid.uuid4())
+        try:
+            result = await self._client.replace_ai_image_providers(
+                admin_user_id=str(admin_id), action_id=action_id, providers=providers
+            )
+        except AppException as exc:
+            await self._audit(
+                admin_id=admin_id,
+                action="review.ai_image_providers.replaced",
+                target_id=None,
+                payload={"action_id": action_id, "requested": providers, "success": False, "error": exc.message},
+            )
+            raise
+        await self._audit(
+            admin_id=admin_id,
+            action="review.ai_image_providers.replaced",
+            target_id=None,
+            payload={
+                "action_id": action_id,
+                "requested": providers,
+                "after": (result.get("data") or {}).get("providers"),
+                "success": True,
+            },
+        )
+        return result
+
     # ------------------------------------------------------------------ Catalog
     async def upsert_catalog(self, *, admin_id: uuid.UUID, niche: dict, services: list[dict]) -> dict:
         action_id = str(uuid.uuid4())

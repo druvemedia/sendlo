@@ -15,7 +15,7 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, computed_field
 
 from app.models.business_context import LANGUAGE_MAX_LENGTH, SHORT_TEXT_MAX_LENGTH
 
@@ -55,5 +55,16 @@ class BusinessContextResponse(BaseModel):
     escalation_contact: str | None
     created_by_admin_id: UUID | None
     updated_at: datetime
+
+    # GMB-10D.2 (additive, read-only): whether this location has an owner logo.
+    # The storage key is an INTERNAL field: it is loaded to derive `has_logo`
+    # but excluded from every serialisation, and no logo URL exists (the raw
+    # logo sits in a private bucket and is never served).
+    logo_object_key: str | None = Field(default=None, exclude=True)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def has_logo(self) -> bool:
+        return bool(self.logo_object_key)
 
     model_config = {"from_attributes": True}

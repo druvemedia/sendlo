@@ -142,6 +142,8 @@ All paths below are relative to `/api/v1` (i.e. prepend `/api/v1` for the real U
 | POST | `/gmb/locations/{location_id}/disable` | Opt a location out | ✅ | 30/60s (`gmb-locations-disable`) | 200 |
 | GET | `/gmb/locations/{location_id}/context` | Get admin-managed business context | ✅ | none | 200 |
 | PUT | `/gmb/locations/{location_id}/context` | Upsert business context (partial merge) | ✅ | none | 200 |
+| POST | `/gmb/locations/{location_id}/logo` | GMB-10D.2 — upload the location's owner logo (`multipart/form-data`, field `file`); backend-only so far, no UI yet (§27.11) | ✅ | multipart | 200 |
+| DELETE | `/gmb/locations/{location_id}/logo` | GMB-10D.2 — remove the location's owner logo (idempotent) | ✅ | none | 200 |
 | GET | `/gmb/locations/{location_id}/automation` | Get review-reply automation settings | ✅ | none | 200 |
 | PUT | `/gmb/locations/{location_id}/automation` | Update review-reply automation settings | ✅ | none | 200 |
 | GET | `/gmb/locations/{location_id}/reviews` | List reviews for a location (paginated) | ✅ | none | 200 |
@@ -319,6 +321,7 @@ Same fields as the request (see §5) plus:
 | `gmb_location_id` | UUID | no | |
 | `created_by_admin_id` | UUID | **yes** | always `null` in the current phase — admin-service integration for this field doesn't exist yet (route hardcodes `admin_id=None`) |
 | `updated_at` | datetime | no | |
+| `has_logo` | boolean | no | GMB-10D.2 (additive, read-only) — whether the location has an owner logo. **Not settable via `PUT .../context`** (`extra: forbid` still applies; use the logo endpoints, §27.11). The logo's storage key/URL is never returned |
 | `language` | string | no | **not nullable in the response** even though optional on the request — defaults to `"en"` server-side, and a request `language: null` resets it to `"en"` (§5) |
 
 `GET /gmb/locations/{id}/context` returns **`data: null`** (still `success: true`, `200`) if no context has ever been saved for this location — this is a valid "empty" state, not an error. Frontend must render an empty-state form, not treat `null` data as a failure.
@@ -433,8 +436,10 @@ Behavior the frontend can rely on, and what it must not assume:
 | `edited_cta_url` | string | yes | GMB-8 |
 | `approved_cta_action_type` | string | yes | GMB-8 — frozen at approval, sourced **directly from `edited_cta_action_type`** (no AI-generated fallback exists) |
 | `approved_cta_url` | string | yes | GMB-8 |
+| `image_status` | string | yes | GMB-10D (additive) — `null` when no thumbnail was requested (feature off, or a pre-10D post); otherwise `"SKIPPED" \| "PENDING" \| "SUCCEEDED" \| "FAILED" \| "EXPIRED"`. A failed/skipped image never affects the post text. Not yet consumed by any client (§27.10) |
+| `image_url` | string | yes | GMB-10D (additive) — public URL of the generated thumbnail; non-null only when `image_status` is `"SUCCEEDED"` |
 
-**Explicitly hidden — confirmed NOT in the schema**: `google_post_resource_id` is **never exposed to the frontend** (internal Google resource addressing detail, same precedent as `google_review_resource`). Do not assume the frontend can reference or display it; also `input_hash`/`input_snapshot`/`error_kind` are hidden, same as replies.
+**Explicitly hidden — confirmed NOT in the schema**: `google_post_resource_id` is **never exposed to the frontend** (internal Google resource addressing detail, same precedent as `google_review_resource`). Do not assume the frontend can reference or display it; also `input_hash`/`input_snapshot`/`error_kind` are hidden, same as replies (GMB-10D likewise hides `image_object_key`, `image_provider`, `image_model` and `image_error_kind`).
 
 **Computing "what the owner is currently drafting"**: unlike replies (which expose a single current-effective `reply_text`), the post response gives you the three-layer stack (`title/body/cta_text` → `edited_*` → `approved_*`) directly — an editor UI should prefill from `edited_*` if non-null, else the original `title/body/cta_text`. There is no single pre-computed "effective" field like `GmbReplyResponse.reply_text`.
 
@@ -1454,3 +1459,61 @@ For completeness (backend source is authoritative — see `GmbLocation.service_i
 - **Grounding.** The model additionally receives the location's Google-owned category, address and website (from the already-synced `GmbLocation` row — no Google call during generation), alongside the selected topic (§27.8), which it must write *about* and may not replace. The phone number is never sent to the model.
 - **Local SEO / AEO / GEO** are prompt guidance only (natural mentions, a clear opening, answering a likely customer question, geography limited to the supplied address) — no keyword quotas, and no ranking claims.
 - **Mechanical output checks** on the generated body: obvious phone numbers, emails and URLs are rejected (the CTA is a separate, unchanged contract); conservative keyword-stuffing checks (business name / topic / address repeated excessively, or the same sentence twice in a row); and a small set of ungrounded-claim checks (discounts, prices, hours, awards/guarantees/"clinically proven", statistics, proximity claims) that pass only if the same text appears in the supplied input. Owner-typed edits are not subject to these AI-only checks.
+
+
+### 27.10 GMB-10D — automatic post thumbnail generation (backend-only; NOT published to Google)
+
+**Scope.** After a post's text is generated, validated and committed, the backend can generate ONE thumbnail image for it and store it. **Nothing is sent to Google in this phase** — no LocalPost media payload changes, no media endpoint is called, and publishing/approval behave exactly as before. Delivery to Google is GMB-10E. The only public contract change is the two additive, read-only fields `image_status` / `image_url` on `GmbPostResponse` (§6); `products/Sendlo` needs no changes and does not read them yet. Default is **off** (`GMB_POST_IMAGE_MODE=off`): no image, no provider call, no added latency, `image_status: null`.
+
+**Lifecycle** (`GmbPostImageService`, per post attempt): lock (`gmb-post-image:{id}`, the same Redis idempotency-lock pattern as publishing) → resolve an image provider (else `SKIPPED`) → commit `PENDING` → build the text-free prompt → provider chain → validate → optional logo → deterministic composition → validate → upload → commit `SUCCEEDED` with provenance. It runs in-request (bounded by `GMB_POST_IMAGE_CHAIN_TIMEOUT_SECONDS`, default 90s) and never raises into the caller.
+
+**Failure policy.** TEXT SUCCESS + IMAGE FAILURE = the post stays fully usable; the failure is recorded on the same row (`image_status: "FAILED"`, internal `image_error_kind`: e.g. `TIMEOUT`, `RATE_LIMITED`, `SAFETY_REFUSAL`, `UNSUPPORTED_CAPABILITY`, `INVALID_IMAGE`, `STORAGE_ERROR`, `UNEXPECTED`). `SKIPPED` means it was not attempted: `NO_PROVIDER`, `CONFIG_UNAVAILABLE`, or `NO_SUBJECT` (no topic and no Google category to depict). There is no automatic retry loop: the provider fallback chain is the only retry (one attempt per provider, plus one extra provider when an output is rejected). Re-invoking the service for a `FAILED`/`SKIPPED`/`PENDING`/`EXPIRED` row is the explicit, bounded retry; a `SUCCEEDED` row is never regenerated or replaced, and a later failure never deletes a good image.
+
+**Prompt and text exclusion.** The prompt is built only from the selected topic (GMB-10B-2), the Google primary category and a sanitized mood word from the brand tone — always JSON-quoted and introduced as data, never as instructions. It explicitly forbids any text, signage, phone numbers, URLs, QR codes, prices, fake badges/awards/certifications, UI screenshots, before/after or medical-style claims, political content and identifiable private people. Business name, address, phone, website, description, CTA, offer/event text, review text, ids and credentials are never sent. There is no OCR: the prompt, provider configuration and programmatic composition are the text-exclusion controls; deterministic checks only cover format, decodability, size, dimensions and blank/flat images.
+
+**Provider capability model.** `sendlo_ai` provides a provider-neutral image contract (`ImageAdapter`, `ImageRouter`, typed `UNSUPPORTED_CAPABILITY` error): OpenAI (`images.generate`) and Gemini (`generate_content` with the IMAGE modality) are supported; xAI and unknown providers are explicitly unsupported and skipped, never faked. Since GMB-10D.3 the provider chain and the MODEL per provider come from Super Admin's central IMAGE configuration — see §27.12. Only the API keys are GMB-local. `GMB_POST_IMAGE_MODE=template` produces a deterministic text-free gradient for dev/CI, labelled `template`, never presented as AI.
+
+**Logo.** Composed programmatically, never requested from the model and never recreated: the clean image is cropped to 3:2, then the location's owner logo is placed bottom-right (at most 22% of width/height, aspect preserved, never upscaled, on a translucent plate) and a bounded JPEG is encoded. A missing, oversized, undecodable or unsupported logo is treated as "no logo", never substituted. Composition always restarts from the clean source, so a retry cannot stack a second logo. The logo source is the owner-uploaded, per-location logo described in §27.11 (GMB-10D.1 audited the alternatives; 10D shipped only the compositor side).
+
+**Storage and provenance.** Objects go through the shared `MinioObjectStorage` wrapper into a dedicated public-read bucket (`MINIO_GMB_POST_IMAGES_BUCKET`, default `gmb-post-images`; readable so GMB-10E can hand Google a URL). Keys are opaque and deterministic per attempt (`thumbnails/<hmac>.jpg`): the attempt id is never in a public URL, and a retry — or a crash between upload and the DB commit — overwrites the same object instead of orphaning a new one. `GmbPostGenerationAttempt.image_*` records status, origin (`AI_GENERATED`), provider/model, key, content type, dimensions, size, whether a logo was applied, error kind and time. No secrets, prompts or raw provider responses are stored. Legacy rows keep `image_status = NULL`.
+
+**Retention.** Thumbnails are Sendlo-generated (not Google Content), so they follow their own lifecycle: the existing post retention worker also deletes objects older than `GMB_POST_IMAGE_RETENTION_DAYS` (default 90) and stale `PENDING` uploads, then marks the row `EXPIRED` (post text and provenance untouched; an expired image can be regenerated). Deletion is best-effort and idempotent. The 10F scheduling phase must account for this window.
+
+**Deployment note (for 10E).** `GMB_POST_IMAGE_PUBLIC_BASE_URL` is expected to be served through an Nginx proxy location for the new bucket, like `/business-images/`; that infra location was not added in this phase.
+
+
+### 27.11 GMB-10D.2 — owner logo upload + private logo storage (backend-only; no frontend UI yet)
+
+**What it is.** A per-location, owner-controlled brand logo that the GMB-10D thumbnail compositor watermarks onto generated post thumbnails (§27.10). **Source logo: PRIVATE. Final thumbnail: PUBLIC.** The raw logo is never served, never linked, and never appears in any response; only the final composited JPEG is publicly readable (which is what a future Google publication step, GMB-10E, will fetch — 10E is not part of this phase and nothing is sent to Google here).
+
+**Ownership.** The logo belongs to one `GmbLocation` (stored as `gmb_business_context.logo_object_key`), authorised by the same `user_id` → account → location check every other location endpoint uses (someone else's location is a `404`, never a `403`). One active logo per location; two locations of the same owner have independent logos even if visually identical. There is no shared "brand" entity. **The Review Service business logo is a separate asset and is not consumed at runtime** — no GMB↔Review mapping, import or call exists; a future owner-initiated import could be considered later.
+
+**Endpoints** (both authenticated, per-user rate-limited):
+- `POST /gmb/locations/{location_id}/logo` — `multipart/form-data`, field `file`. Returns the business-context response (`has_logo: true`). Creates the (otherwise empty) context row if the location has none yet.
+- `DELETE /gmb/locations/{location_id}/logo` — idempotent (removing a logo that is not set succeeds). Returns the context response (`has_logo: false`), or `data: null` when the location has no context. Thumbnails already generated with the logo keep their pixels.
+
+**Response.** `has_logo: boolean` is added (additively) to the business-context response (§6). The storage key, bucket and any URL are never returned, and `PUT .../context` cannot set the key.
+
+**Upload validation.** The request body is read in 1 MB chunks and rejected past `GMB_LOGO_UPLOAD_MAX_BYTES` (5 MB) before it is buffered. Validation is by content, never by filename or declared type: payloads that look like markup (SVG, HTML, XML, script) are refused before any image library sees them; only genuinely decodable JPEG/PNG/WEBP pass (GIF/BMP/TIFF and everything else are refused); dimensions are bounded from the image header before any pixel decode (max 4096 px per side in, 16 px minimum; Pillow's decompression-bomb limit is left enabled and its warning is treated as an error); animated input deterministically uses its first frame; EXIF orientation is applied. The upload is then **re-encoded into a brand-new PNG** (transparency preserved, no EXIF/ICC/text metadata, longest side shrunk to at most 512 px, never upscaled), and that is what is stored — the uploaded bytes never are, which also defeats polyglot/appended-payload files. There is no OCR and no attempt to judge whether the pixels "look like a logo"; the owner is trusted with their own logo.
+
+**Storage.** A dedicated bucket, `MINIO_GMB_LOGOS_BUCKET` (default `gmb-logos`), configured **private**: no anonymous policy (the shared storage wrapper now takes an explicit `public_read` option and, for a private bucket, actively removes any existing policy) and no public URL. Object keys are `{location_id}/{uuid}.png` — location-scoped, immutable, never derived from a filename, and every logo read/write/delete is confined to exactly that shape. This was verified against a real (disposable) MinIO: an anonymous request for a stored logo — and for the bucket listing — is refused with `403`, the credentialed server-side read works, and the public thumbnail bucket remains anonymously readable. Existing buckets (avatars, Review business images, GMB thumbnails) are unchanged.
+
+**Replacement and removal.** Order: authorise → validate/normalise → write the new private object → point `logo_object_key` at it and **commit** → only then best-effort delete the previous object. If the commit fails the just-written object is cleaned up and the old logo stays. Removal clears the reference, commits, then best-effort deletes the object. Every replacement gets a fresh key; nothing is overwritten in place.
+
+**Retention.** The logo is owner-provided (not Google Content), so no age-based expiry applies: it lives until replaced or removed. Generated thumbnails follow their own 90-day lifecycle (§27.10). Deleting the logo does not alter old thumbnails; new generations simply carry no logo.
+
+**Not done here.** Frontend upload UI, Review-logo import, any Google media publication (10E), scheduling.
+
+### 27.12 GMB-10D.3 — central image provider + model (backend-only)
+
+**Who controls what.** Super Admin chooses the image provider(s) and model(s) in the Admin Panel ("AI Image Generation", `review_ai.*` permissions) → Admin Service → Review Service table `review.ai_image_provider_configs` → GMB. It is independent of the text AI chain. No GMB `.env` edit, code change or restart is needed to switch provider or model.
+
+**In GMB.** In `remote` mode, `get_image_generator` reads the central chain through `shared_image_provider_config_cache` (a second instance of the same cache class as the text chain: 60 s TTL, up to 300 s stale-but-served if Review Service is unreachable, single-flight refresh, 5 s failure cooldown, 10 s call timeout) via `ReviewServiceClient.get_effective_image_providers()` and builds `models = {provider: model}` from it. An admin change reaches GMB within about a minute; a generation already in flight finishes on the configuration it started with. If the configuration cannot be retrieved (never fetched, or older than the stale bound) the post records `image_status: SKIPPED / CONFIG_UNAVAILABLE`; the post text is unaffected and text generation is never touched.
+
+**Credentials.** Central configuration carries only `provider/model/enabled/priority`. Keys stay local: `GMB_OPENAI_API_KEY`, `GMB_GEMINI_API_KEY`. A centrally enabled provider with no local key is skipped before any adapter is constructed (zero network calls); if nothing usable remains the post records `SKIPPED / NO_PROVIDER`. An empty or all-disabled central chain also gives `NO_PROVIDER`.
+
+**Defensive filtering.** GMB drops any central row whose provider is not image-capable or whose (provider, model) pair is not in the static catalog (`sendlo_ai.image_catalog`) before building a router — a stale or malformed row can never reach an adapter or a request path.
+
+**Fallback** (unchanged `ImageRouter` semantics): enabled providers only, ascending priority, one model per provider; transient failure → next provider; auth/config/model-unavailable/unsupported → skip that provider; rejected output → exactly one further provider; safety refusal → stop.
+
+**Local settings.** `GMB_POST_IMAGE_MODE` (`off` default / `template` / `remote`) stays as the deployment-level switch — image generation remains off unless explicitly enabled, and creating central config does not turn it on. **Removed:** `GMB_POST_IMAGE_OPENAI_MODEL` and `GMB_POST_IMAGE_GEMINI_MODEL` (the local image-model settings); setting them has no effect, and no replacement model variable exists. **Cutover:** the central table starts empty and no local values are copied — until Super Admin saves an image chain, `remote` mode records `SKIPPED / NO_PROVIDER`. Timeouts, size limits and retention settings from §27.10 are unchanged.

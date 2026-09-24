@@ -31,6 +31,7 @@ from fastapi import APIRouter, Depends
 
 from app.api.deps import get_review_admin_service, require_permission
 from app.schemas.review_admin import (
+    ReviewAIImageProvidersReplaceRequest,
     ReviewAIProvidersReplaceRequest,
     ReviewCatalogUpsertRequest,
     ReviewBusinessContextIn,
@@ -64,6 +65,34 @@ async def replace_ai_providers(
         admin_id=admin_id, providers=[p.model_dump() for p in payload.providers]
     )
     return success_response(data=result.get("data"), message="AI provider configuration updated")
+
+
+# --------------------------------------------------------------- AI image providers
+# GMB-10D.3. Verified: GET/PUT /api/v1/internal/review/ai/image-providers
+# (review-service app/api/v1/internal/ai_image_providers.py). A separate chain
+# from the text providers above; the same review_ai.* permissions guard it
+# (the same "global AI provider configuration" domain). The GET response also
+# carries the static supported-model `catalog` the admin UI renders its
+# provider -> model dropdowns from.
+@router.get("/ai/image-providers")
+async def get_ai_image_providers(
+    admin_id: uuid.UUID = Depends(require_permission("review_ai.read")),
+    service: ReviewAdminService = Depends(get_review_admin_service),
+) -> dict:
+    result = await service.get_ai_image_providers(admin_id=admin_id)
+    return success_response(data=result.get("data"))
+
+
+@router.put("/ai/image-providers")
+async def replace_ai_image_providers(
+    payload: ReviewAIImageProvidersReplaceRequest,
+    admin_id: uuid.UUID = Depends(require_permission("review_ai.manage")),
+    service: ReviewAdminService = Depends(get_review_admin_service),
+) -> dict:
+    result = await service.replace_ai_image_providers(
+        admin_id=admin_id, providers=[p.model_dump() for p in payload.providers]
+    )
+    return success_response(data=result.get("data"), message="AI image provider configuration updated")
 
 
 # ------------------------------------------------------------------------ Catalog

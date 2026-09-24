@@ -14,6 +14,16 @@ python-json-logger>=2.0.7
 orjson>=3.10.7
 cryptography>=43.0.0
 
+# GMB-10D: deterministic thumbnail validation + logo composition.
+Pillow>=10.4
+
+# GMB-10D: object storage client for generated thumbnails (also pulled in
+# by shared-lib's storage wrapper).
+minio>=7.2
+
+# GMB-10D.2: FastAPI needs this to accept multipart/form-data (logo upload).
+python-multipart>=0.0.12
+
 # AI-COMMON-3: provider-neutral AI infrastructure (adapters, fallback
 # router, error taxonomy) — see ../ai-lib. Brings openai/google-genai in
 # transitively via ai-lib's own pyproject.toml; gmb-service had no prior

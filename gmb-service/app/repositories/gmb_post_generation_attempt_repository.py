@@ -115,6 +115,40 @@ class GmbPostGenerationAttemptRepository:
         return {topic_key: created_at for topic_key, created_at in rows}
 
     # ------------------------------------------------------------------
+    # GMB-10D: generated-thumbnail lifecycle
+    # ------------------------------------------------------------------
+    async def list_expired_images(
+        self, *, cutoff: datetime, limit: int
+    ) -> list[GmbPostGenerationAttempt]:
+        """Rows whose stored thumbnail (or an abandoned in-flight upload)
+        is older than `cutoff`: `SUCCEEDED` by `image_generated_at`, a stale
+        `PENDING` (crash between upload and DB update) by `created_at`. Uses
+        the `(image_status, image_generated_at)` index. Bounded by `limit`."""
+        age = func.coalesce(GmbPostGenerationAttempt.image_generated_at, GmbPostGenerationAttempt.created_at)
+        stmt = (
+            select(GmbPostGenerationAttempt)
+            .where(
+                GmbPostGenerationAttempt.image_status.in_(("SUCCEEDED", "PENDING")),
+                age < cutoff,
+            )
+            .order_by(age)
+            .limit(limit)
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def mark_image_expired(self, row: GmbPostGenerationAttempt, *, abandoned: bool) -> None:
+        """Clears ONLY the image reference/dimensions; the post text, workflow
+        state and the provenance of what generated it (provider/model/origin)
+        are untouched. An `EXPIRED` image can be regenerated later."""
+        row.image_status = "EXPIRED"
+        row.image_object_key = None
+        row.image_content_type = None
+        row.image_width = row.image_height = row.image_size_bytes = None
+        row.image_logo_applied = None
+        row.image_error_kind = "ABANDONED_PENDING" if abandoned else None
+        await self._session.flush()
+
+    # ------------------------------------------------------------------
     # GMB-6 compliance: `google_post_resource_id` Content retention — see
     # `GmbPostGenerationAttempt`'s own module docstring for the policy
     # analysis (same "no identifier exemption" reasoning already locked

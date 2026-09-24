@@ -23,12 +23,14 @@ from app.repositories.review_handoff_repository import ReviewHandoffRepository
 from app.repositories.review_inbox_repository import ReviewInboxRepository
 from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from app.repositories.review_session_repository import ReviewSessionRepository
+from app.repositories.ai_image_provider_config_repository import AIImageProviderConfigRepository
 from app.repositories.ai_provider_config_repository import AIProviderConfigRepository
 from app.repositories.questionnaire_generation_attempt_repository import (
     QuestionnaireGenerationAttemptRepository,
 )
 from app.repositories.session_questionnaire_repository import SessionQuestionnaireRepository
 from app.services.ai.factory import get_questionnaire_generator, get_review_generator
+from app.services.ai_image_provider_config_service import AIImageProviderConfigService
 from app.services.ai_provider_config_service import AIProviderConfigService
 from app.services.analytics_service import AnalyticsService
 from app.services.business_context_service import BusinessContextService
@@ -214,6 +216,12 @@ def get_ai_provider_config_service(
     db: AsyncSession = Depends(get_db),
 ) -> AIProviderConfigService:
     return AIProviderConfigService(config_repo=AIProviderConfigRepository(db))
+
+
+def get_ai_image_provider_config_service(
+    db: AsyncSession = Depends(get_db),
+) -> AIImageProviderConfigService:
+    return AIImageProviderConfigService(config_repo=AIImageProviderConfigRepository(db))
 
 
 def get_analytics_service(db: AsyncSession = Depends(get_db)) -> AnalyticsService:

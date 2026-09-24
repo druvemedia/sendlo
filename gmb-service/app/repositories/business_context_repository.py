@@ -40,3 +40,23 @@ class BusinessContextRepository:
         # successful update of an EXISTING row can be returned at all. (An INSERT already returns it.)
         await self._session.refresh(context, attribute_names=["updated_at"])
         return context
+
+    async def set_logo_object_key(
+        self, *, gmb_location_id: uuid.UUID, key: str | None
+    ) -> tuple[GmbBusinessContext, str | None]:
+        """GMB-10D.2: sets/clears ONLY `logo_object_key` (creating the context
+        row if the location has none yet) and returns `(context, previous_key)`.
+        Deliberately not routed through `upsert()`: that helper stamps
+        `created_by_admin_id` and treats every kwarg as an owner-editable
+        field, neither of which applies to a storage reference. Flushes only —
+        the caller owns the commit (the object of the previous key must not be
+        deleted until this state is durable)."""
+        context = await self.get_by_location_id(gmb_location_id)
+        if context is None:
+            context = GmbBusinessContext(gmb_location_id=gmb_location_id)
+            self._session.add(context)
+        previous = context.logo_object_key
+        context.logo_object_key = key
+        await self._session.flush()
+        await self._session.refresh(context, attribute_names=["updated_at"])
+        return context, previous

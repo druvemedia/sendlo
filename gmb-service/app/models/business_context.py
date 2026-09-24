@@ -56,6 +56,13 @@ class GmbBusinessContext(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     preferred_phrases: Mapped[list[str] | None] = mapped_column(ARRAY(String(SHORT_TEXT_MAX_LENGTH)), nullable=True)
     sign_off: Mapped[str | None] = mapped_column(String(SHORT_TEXT_MAX_LENGTH), nullable=True)
     escalation_contact: Mapped[str | None] = mapped_column(String(SHORT_TEXT_MAX_LENGTH), nullable=True)
+    # GMB-10D: object key (inside the GMB post-images bucket's logo prefix)
+    # of this location's VERIFIED brand logo, used only to composite the logo
+    # onto generated thumbnails. Admin-managed like every column here; NO
+    # write path exists yet (no API sets it) and it is never exposed in any
+    # response schema. `NULL` (the only value today) means "no verified logo"
+    # — thumbnails are then generated without one; a logo is never invented.
+    logo_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
     # No FK to auth.users — same cross-schema convention as `user_id`
     # elsewhere; this is the admin-service admin user's id, not a creator's.

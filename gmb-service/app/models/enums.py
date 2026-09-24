@@ -233,6 +233,32 @@ class GmbPostGenerationStatus(str, Enum):
     FAILED = "FAILED"
 
 
+class GmbPostImageStatus(str, Enum):
+    """GMB-10D: lifecycle of a post attempt's AI-generated thumbnail.
+    Stored as a PLAIN STRING (not a native Postgres enum) — same growth
+    reasoning as `GmbPostWorkflowStatus`. `NULL` on the column means "a row
+    from before GMB-10D": image generation was never considered for it, and
+    it is never retroactively classified.
+
+      - `SKIPPED`   generation was not attempted (feature off, or no
+                    image-capable provider configured); reason in
+                    `image_error_kind`.
+      - `PENDING`   committed just BEFORE the provider call, so a crash
+                    mid-generation is visible and retryable.
+      - `SUCCEEDED` a validated thumbnail is stored at `image_object_key`.
+      - `FAILED`    generation/validation/storage failed; the post text is
+                    unaffected and remains fully usable.
+      - `EXPIRED`   the stored object was removed by the retention sweep
+                    (`GMB_POST_IMAGE_RETENTION_DAYS`); can be regenerated.
+    """
+
+    SKIPPED = "SKIPPED"
+    PENDING = "PENDING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    EXPIRED = "EXPIRED"
+
+
 class GmbPostWorkflowStatus(str, Enum):
     """GMB-6: the business owner's workflow state for one Google Business
     Profile post draft — entirely separate from `GmbPostGenerationStatus`

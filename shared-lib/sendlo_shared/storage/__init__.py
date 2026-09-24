@@ -47,10 +47,18 @@ def bucket_read_only_policy(bucket: str) -> str:
 
 
 class MinioObjectStorage:
-    """One bucket's worth of public-read object storage. Construct one
-    instance per bucket — same shape as `MinioAvatarStorage`, generalized
-    to take its bucket/public-base-URL/credentials as plain arguments
-    instead of reading a specific service's `Settings` object.
+    """One bucket's worth of object storage. Construct one instance per
+    bucket — same shape as `MinioAvatarStorage`, generalized to take its
+    bucket/public-base-URL/credentials as plain arguments instead of reading
+    a specific service's `Settings` object.
+
+    `public_read=True` (the default — every pre-existing consumer, unchanged)
+    applies the bucket-scoped anonymous `GetObject` policy and serves objects
+    through `public_base_url`. `public_read=False` makes the bucket PRIVATE:
+    no anonymous access, no public URL — objects are reachable only with this
+    service's own credentials (`store`/`download`/`delete`). A private bucket
+    must be constructed without a `public_base_url`; `upload()` (which returns
+    a public URL) refuses to run on it.
     """
 
     def __init__(
@@ -61,12 +69,22 @@ class MinioObjectStorage:
         secret_key: str,
         secure: bool,
         bucket: str,
-        public_base_url: str,
+        public_base_url: str | None = None,
+        public_read: bool = True,
     ) -> None:
+        if public_read and not public_base_url:
+            raise ValueError("a public-read bucket needs a public_base_url")
+        if not public_read and public_base_url:
+            raise ValueError("a private bucket must not be given a public_base_url")
         self._bucket = bucket
-        self._public_base_url = public_base_url.rstrip("/")
+        self._public_read = public_read
+        self._public_base_url = (public_base_url or "").rstrip("/")
         self._client = Minio(endpoint, access_key=access_key, secret_key=secret_key, secure=secure)
         self._bucket_ready = False
+
+    @property
+    def public_read(self) -> bool:
+        return self._public_read
 
     async def ensure_bucket(self) -> None:
         """Idempotent: creates the bucket + applies its scoped read-only
@@ -81,27 +99,74 @@ class MinioObjectStorage:
         if not self._client.bucket_exists(self._bucket):
             self._client.make_bucket(self._bucket)
             logger.info("storage.bucket_created", extra={"bucket": self._bucket})
-        self._client.set_bucket_policy(self._bucket, bucket_read_only_policy(self._bucket))
+        if self._public_read:
+            self._client.set_bucket_policy(self._bucket, bucket_read_only_policy(self._bucket))
+        else:
+            # Private: actively REMOVE any bucket policy rather than merely
+            # not setting one, so a bucket that was ever made public (a
+            # mistaken pre-provision, a copied config) is corrected — MinIO's
+            # default with no policy is "no anonymous access".
+            self._client.delete_bucket_policy(self._bucket)
 
     async def upload(self, *, key: str, data: bytes, content_type: str) -> str:
         """Uploads and returns the public URL (via this bucket's Nginx
         proxy location — see `public_base_url`), never a raw MinIO/S3 URL.
+        Public-read buckets only: a private bucket has no public URL, so it
+        refuses here (use `store()`).
         """
+        if not self._public_read:
+            raise RuntimeError("upload() returns a public URL; use store() for a private bucket")
         await self.ensure_bucket()
         await asyncio.to_thread(self._upload_sync, key, data, content_type)
         return f"{self._public_base_url}/{key}"
+
+    async def store(self, *, key: str, data: bytes, content_type: str) -> None:
+        """Uploads without returning any URL — the write path for a PRIVATE
+        bucket (works on a public one too). Callers keep the key; the bytes
+        are readable only through this service's credentials."""
+        await self.ensure_bucket()
+        await asyncio.to_thread(self._upload_sync, key, data, content_type)
+
+    def _log_context(self, key: str) -> dict:
+        """A private bucket's object keys are not logged (they address
+        non-public assets); public-bucket behaviour is unchanged."""
+        return {"key": key} if self._public_read else {"bucket": self._bucket}
 
     def _upload_sync(self, key: str, data: bytes, content_type: str) -> None:
         self._client.put_object(
             self._bucket, key, io.BytesIO(data), length=len(data), content_type=content_type
         )
 
+    async def download(self, *, key: str, max_bytes: int) -> bytes | None:
+        """Reads one object, refusing to buffer more than `max_bytes`
+        (checked via `stat_object` first, then again on the bytes actually
+        read). Returns `None` for a missing/oversized/unreadable object —
+        never raises, so an optional asset (e.g. a brand logo) can never
+        fail the caller's request."""
+        try:
+            return await asyncio.to_thread(self._download_sync, key, max_bytes)
+        except Exception:  # noqa: BLE001 - optional read, never surfaced
+            logger.warning("storage.download_failed", extra=self._log_context(key))
+            return None
+
+    def _download_sync(self, key: str, max_bytes: int) -> bytes | None:
+        stat = self._client.stat_object(self._bucket, key)
+        if stat.size is not None and stat.size > max_bytes:
+            return None
+        response = self._client.get_object(self._bucket, key)
+        try:
+            data = response.read(max_bytes + 1)
+        finally:
+            response.close()
+            response.release_conn()
+        return data if len(data) <= max_bytes else None
+
     async def delete(self, *, key: str) -> None:
         """Best-effort: callers must never fail a request over cleanup."""
         try:
             await asyncio.to_thread(self._client.remove_object, self._bucket, key)
         except Exception:  # noqa: BLE001 - best-effort cleanup, never surfaced to the caller
-            logger.warning("storage.delete_failed", extra={"key": key})
+            logger.warning("storage.delete_failed", extra=self._log_context(key))
 
     async def delete_many(self, *, keys: list[str]) -> None:
         if not keys:
@@ -116,6 +181,28 @@ class MinioObjectStorage:
                 logger.warning("storage.delete_failed", extra={"error": str(error)})
         except Exception:  # noqa: BLE001 - best-effort cleanup, never surfaced to the caller
             logger.warning("storage.delete_many_failed", extra={"keys": keys})
+
+    async def is_publicly_readable(self) -> bool:
+        """True iff the bucket currently carries any policy granting
+        anonymous access. A verification hook (used by deployment checks and
+        tests), not a code path any request depends on. Never raises: an
+        unreadable/absent policy means "not public"."""
+        try:
+            policy = await asyncio.to_thread(self._client.get_bucket_policy, self._bucket)
+        except Exception:  # noqa: BLE001 - no policy configured => private
+            return False
+        try:
+            doc = json.loads(policy)
+        except (TypeError, ValueError):
+            return False
+        for statement in doc.get("Statement", []):
+            principal = statement.get("Principal", {})
+            anonymous = principal == "*" or (
+                isinstance(principal, dict) and "*" in (principal.get("AWS") or [])
+            )
+            if statement.get("Effect") == "Allow" and anonymous:
+                return True
+        return False
 
     def key_from_url(self, url: str | None) -> str | None:
         """Recovers the object key from a previously-stored public URL, so

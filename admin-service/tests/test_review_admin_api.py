@@ -77,6 +77,9 @@ def _creator_token() -> str:
 REVIEW_ROUTES_AND_PERMISSIONS = [
     ("GET", "/api/v1/admin/review/ai/providers", "review_ai.read"),
     ("PUT", "/api/v1/admin/review/ai/providers", "review_ai.manage"),
+    # GMB-10D.3: the separate IMAGE provider chain, same permissions.
+    ("GET", "/api/v1/admin/review/ai/image-providers", "review_ai.read"),
+    ("PUT", "/api/v1/admin/review/ai/image-providers", "review_ai.manage"),
     ("PUT", "/api/v1/admin/review/catalog", "review_catalog.manage"),
     (
         "GET",

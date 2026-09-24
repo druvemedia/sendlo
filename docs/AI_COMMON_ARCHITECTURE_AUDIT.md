@@ -263,6 +263,10 @@ Requirements confirmed as already met by the existing schema: `provider, model, 
 
 This keeps `AIProviderConfig`'s model/repository/service *code* generalizable into `ai-lib` (so a future service that legitimately needs its own local chain isn't blocked from having one), while keeping today's actual *data* single-owned.
 
+### 9.1 Addendum (GMB-10D.3) — image configuration ownership
+
+The single-owner decision above is extended, not changed, for IMAGE generation. Review Service remains the one central AI-configuration authority, but image configuration is a SEPARATE table, `review.ai_image_provider_configs` (one row per image-capable provider, unique priority), rather than a capability column on `ai_provider_configs`: the text table is one-row-per-provider with a global unique priority and is read whole by Review's own text router, so sharing it would have required dropping both constraints and filtering every text reader. Admin manages it through `GET|PUT /api/v1/admin/review/ai/image-providers` (existing `review_ai.*` permissions); GMB reads `GET /api/v1/internal/review/ai/image-providers/effective` through a second instance of the same cache class (identical 60 s TTL / 300 s bounded-stale / single-flight / cooldown behaviour), so an image-config outage cannot affect text generation and vice versa. Provider secrets stay service-local. The supported image models live in a pure static catalog in `sendlo_ai.image_catalog` (no provider API discovery), used by Review to validate writes, by the admin UI for its dropdowns, and defensively by GMB before any adapter is built.
+
 ## 10. Secret Management
 
 Current state: `REVIEW_OPENAI_API_KEY`, `REVIEW_GEMINI_API_KEY`, `REVIEW_XAI_API_KEY` live only in `review-service/.env` (and `.env.example`), sourced by `core/config.py`, never accepted through any API (the config API explicitly rejects `api_key`/`key`/`secret`/`token` fields), never stored in Postgres.

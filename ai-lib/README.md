@@ -104,3 +104,18 @@ fake SDK client or a bare (non-network-constructed) SDK exception instance.
 equivalence proof against review-service's current provider-selection
 behavior (see that file's module docstring for why it doesn't literally
 import review-service's code).
+
+## Image generation (GMB-10D)
+
+A separate, provider-neutral capability — a provider is never assumed to offer both text and images.
+
+- `ImageAdapter` / `ImageResult` (`providers/image_base.py`): one `generate(model, prompt, aspect, timeout)` call, `aspect` is `"square"` or `"landscape"` (3:2), adapters map it to their provider's nearest size. Never retries; every SDK failure/refusal becomes a `ProviderError`.
+- `OpenAIImageAdapter` (`images.generate`; GPT image models return base64 and take `output_format`, DALL-E takes `response_format="b64_json"`) and `GeminiImageAdapter` (`generate_content` with `response_modalities=["IMAGE"]`; Imagen is shut down upstream).
+- `ImageRouter`: the same fallback matrix as `ProviderRouter` (transient -> next provider, config/auth/unsupported-capability -> skip, rejected output -> exactly one more provider, safety refusal -> stop).
+- `build_image_router(entries, models=...)` / `has_usable_image_provider`: reuse the caller's `ProviderConfigEntry` chain (enabled/priority/api_key) but keep only image-capable providers (`IMAGE_CAPABLE_PROVIDERS`) that have an image model in `models`; the entry's own `model` is a text model and is never used. Unsupported providers raise/skipped as `AIErrorKind.UNSUPPORTED_CAPABILITY`.
+
+No prompts, storage, logo handling or business rules live here.
+
+### Image model catalog (GMB-10D.3)
+
+`sendlo_ai.image_catalog` is a pure, static provider → supported-image-models list (`IMAGE_MODEL_CATALOG`, `is_supported_image_model`, `image_models_for`, `image_catalog_as_dicts`). No network, no DB, no credentials, no knowledge of any consumer — it never queries a provider's model-list API. It exists because image adapters build model-family-specific requests and Gemini places the model id in the request path, so an arbitrary string is unsafe. Consumers share it: Review Service validates an admin's choice, the admin UI renders its dropdown from it, GMB re-checks before building a router. Listed models (verified against provider docs when added): OpenAI `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare`; Gemini `gemini-3.1-flash-image`, `gemini-3.1-flash-lite-image`, `gemini-3-pro-image`. Legacy models are not listed. Adapter guards: the OpenAI image adapter refuses (before any network call) a model whose family it cannot build a request for, and the Gemini adapter refuses any id that is not a short plain `gemini-…` token.

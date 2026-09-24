@@ -30,17 +30,49 @@ from sendlo_ai.errors import (
     is_terminal,
     is_transport_fallback,
 )
-from sendlo_ai.provider_config import (
-    ProviderConfigEntry,
-    build_router,
-    has_usable_provider,
+from sendlo_ai.image_catalog import (
+    IMAGE_MODEL_CATALOG,
+    ImageModelSpec,
+    image_catalog_as_dicts,
+    image_model_spec,
+    image_models_for,
+    image_providers_in_catalog,
+    is_supported_image_model,
 )
+from sendlo_ai.image_router import ImagePlan, ImageRouter, ImageRouterResult
+from sendlo_ai.provider_config import (
+    IMAGE_CAPABLE_PROVIDERS,
+    ProviderConfigEntry,
+    build_image_router,
+    build_router,
+    has_usable_image_provider,
+    has_usable_provider,
+    provider_supports_images,
+)
+from sendlo_ai.providers.image_base import ImageAdapter, ImageAspect, ImageResult
 from sendlo_ai.providers.base import AdapterResult, ProviderAdapter
 from sendlo_ai.providers.gemini_adapter import GeminiAdapter
 from sendlo_ai.providers.openai_adapter import OpenAIAdapter, XAIAdapter
 from sendlo_ai.router import ProviderPlan, ProviderRouter, RouterResult
 
 __all__ = [
+    "IMAGE_MODEL_CATALOG",
+    "ImageModelSpec",
+    "image_catalog_as_dicts",
+    "image_model_spec",
+    "image_models_for",
+    "image_providers_in_catalog",
+    "is_supported_image_model",
+    "IMAGE_CAPABLE_PROVIDERS",
+    "ImageAdapter",
+    "ImageAspect",
+    "ImagePlan",
+    "ImageResult",
+    "ImageRouter",
+    "ImageRouterResult",
+    "build_image_router",
+    "has_usable_image_provider",
+    "provider_supports_images",
     "AIErrorKind",
     "AIOutputRejected",
     "AdapterResult",

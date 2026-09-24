@@ -84,10 +84,11 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 
 from app.clients.review_service_client import ReviewServiceClient
 from app.core.config import Settings, get_settings
-from sendlo_ai import ProviderConfigEntry
+from sendlo_ai import IMAGE_CAPABLE_PROVIDERS, ProviderConfigEntry, is_supported_image_model
 from sendlo_ai import has_usable_provider as _sendlo_has_usable_provider
 from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.logging import get_logger
@@ -169,6 +170,28 @@ def _entries_from_raw(settings: Settings, raw: list[dict]) -> list[ProviderConfi
     return entries
 
 
+def _image_entries_from_raw(settings: Settings, raw: list[dict]) -> list[ProviderConfigEntry]:
+    """GMB-10D.3: maps Review Service's effective IMAGE chain onto
+    `ProviderConfigEntry`. Same strict per-row validation as the text mapper
+    (`_entries_from_raw`), then two IMAGE-specific defensive filters so a row
+    that could never be called safely is dropped here, before any adapter or
+    network is involved:
+      - the provider must be image-capable (never xAI/unknown), and
+      - the (provider, model) pair must be in the static image catalog — the
+        model is what a Gemini adapter puts in a request path and what selects
+        an OpenAI request family, so an id outside the catalog (a row saved
+        before a catalog change, a malformed/hostile response) is never used.
+    The `model` is taken ONLY from the central row — there is no local model
+    setting. The credential comes only from GMB's own local key
+    (`api_key_for`); a provider with no local key resolves to an empty key and
+    `sendlo_ai` skips it with zero network calls."""
+    return [
+        e
+        for e in _entries_from_raw(settings, raw)
+        if e.provider in IMAGE_CAPABLE_PROVIDERS and is_supported_image_model(e.provider, e.model)
+    ]
+
+
 class RemoteProviderConfigCache:
     """One shared instance for both GMB Review-Reply AI and GMB Post AI
     (Step 10) — there is exactly one config source, not two.
@@ -189,12 +212,27 @@ class RemoteProviderConfigCache:
     def __init__(
         self,
         *,
-        client: ReviewServiceClient,
+        client: ReviewServiceClient | None = None,
         ttl_seconds: float,
         max_stale_seconds: float,
         failure_cooldown_seconds: float,
+        fetch: Callable[[], Awaitable[list[dict] | None]] | None = None,
+        entries_builder: Callable[[Settings, list[dict]], list[ProviderConfigEntry]] | None = None,
     ) -> None:
+        """`fetch` is the one network call this cache wraps (returns the raw
+        chain or `None` on failure). It defaults to `client.get_effective_providers`
+        — the text chain, exactly as before GMB-10D.3 — so existing callers are
+        unchanged. GMB-10D.3 passes `client.get_effective_image_providers` (and
+        an image-aware `entries_builder`) to get a second, fully independent
+        cache instance with IDENTICAL TTL / bounded-stale / single-flight /
+        cooldown behaviour — one implementation, two chains."""
+        if fetch is None:
+            if client is None:
+                raise ValueError("RemoteProviderConfigCache needs a client or a fetch callable")
+            fetch = client.get_effective_providers
         self._client = client
+        self._fetch = fetch
+        self._entries_builder = entries_builder or _entries_from_raw
         self._ttl = ttl_seconds
         self._max_stale = max_stale_seconds
         self._failure_cooldown = failure_cooldown_seconds
@@ -279,7 +317,7 @@ class RemoteProviderConfigCache:
 
             fresh = None
             if not self._in_failure_cooldown():
-                fresh = await self._client.get_effective_providers()
+                fresh = await self._fetch()
                 if fresh is not None:
                     self._cached_raw = fresh
                     self._cached_at = time.monotonic()
@@ -303,7 +341,7 @@ class RemoteProviderConfigCache:
 
     async def get_entries(self, settings: Settings) -> list[ProviderConfigEntry]:
         raw = await self.get_raw_chain()
-        return _entries_from_raw(settings, raw)
+        return self._entries_builder(settings, raw)
 
     def has_any_cached_chain(self) -> bool:
         """Pure, zero-network-call inspection — true iff at least one
@@ -326,7 +364,7 @@ class RemoteProviderConfigCache:
         "ready" right up until the next request unexpectedly 502s."""
         if self._cached_raw is None or self._is_too_stale():
             return False
-        return _sendlo_has_usable_provider(_entries_from_raw(settings, self._cached_raw))
+        return _sendlo_has_usable_provider(self._entries_builder(settings, self._cached_raw))
 
 
 def get_review_service_client(settings: Settings) -> ReviewServiceClient:
@@ -342,6 +380,20 @@ def get_review_service_client(settings: Settings) -> ReviewServiceClient:
 _settings = get_settings()
 shared_provider_config_cache = RemoteProviderConfigCache(
     client=get_review_service_client(_settings),
+    ttl_seconds=_settings.review_service_config_cache_ttl_seconds,
+    max_stale_seconds=_settings.review_service_config_max_stale_seconds,
+    failure_cooldown_seconds=_settings.review_service_config_refresh_failure_cooldown_seconds,
+)
+
+
+# GMB-10D.3: the IMAGE chain's own cache — a second instance of the SAME class
+# (same TTL / max-stale / cooldown settings, same single-flight lock), backed by
+# Review Service's separate image-providers/effective endpoint. Independent of
+# `shared_provider_config_cache`: an image-config outage or change never touches
+# text generation, and a text outage never touches image generation.
+shared_image_provider_config_cache = RemoteProviderConfigCache(
+    fetch=shared_provider_config_cache._client.get_effective_image_providers,
+    entries_builder=_image_entries_from_raw,
     ttl_seconds=_settings.review_service_config_cache_ttl_seconds,
     max_stale_seconds=_settings.review_service_config_max_stale_seconds,
     failure_cooldown_seconds=_settings.review_service_config_refresh_failure_cooldown_seconds,

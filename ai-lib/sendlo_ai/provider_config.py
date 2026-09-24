@@ -25,7 +25,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
+from sendlo_ai.image_router import ImagePlan, ImageRouter
 from sendlo_ai.providers.base import ProviderAdapter
+from sendlo_ai.providers.image_base import ImageAdapter
 from sendlo_ai.router import ProviderPlan, ProviderRouter
 from sendlo_shared.logging import get_logger
 
@@ -138,3 +140,91 @@ def build_router(
         per_provider_seconds=per_provider_seconds,
         chain_seconds=chain_seconds,
     )
+
+
+# ----------------------------------------------------------------------
+# GMB-10D: image-capability provider selection
+# ----------------------------------------------------------------------
+#: Providers with a real image adapter in this package. XAI (text-only here)
+#: and anything unknown are deliberately absent — never faked.
+IMAGE_CAPABLE_PROVIDERS = frozenset({AIProvider.OPENAI.value, AIProvider.GEMINI.value})
+
+ImageAdapterFactory = Callable[[str, str], "ImageAdapter | None"]
+
+
+def provider_supports_images(provider: str) -> bool:
+    return provider in IMAGE_CAPABLE_PROVIDERS
+
+
+def _default_image_adapter_factory(provider: str, api_key: str) -> "ImageAdapter | None":
+    """Raises `ProviderError(UNSUPPORTED_CAPABILITY)` for a provider without
+    an image adapter; returns None if its optional SDK is missing."""
+    from sendlo_ai.errors import AIErrorKind, ProviderError
+
+    try:
+        if provider == AIProvider.OPENAI.value:
+            from sendlo_ai.providers.openai_image_adapter import OpenAIImageAdapter
+
+            return OpenAIImageAdapter(api_key=api_key)
+        if provider == AIProvider.GEMINI.value:
+            from sendlo_ai.providers.gemini_image_adapter import GeminiImageAdapter
+
+            return GeminiImageAdapter(api_key=api_key)
+    except ImportError as exc:
+        logger.warning(
+            "ai_provider_config.sdk_missing",
+            extra={"provider": provider, "error_type": type(exc).__name__},
+        )
+        return None
+    raise ProviderError(AIErrorKind.UNSUPPORTED_CAPABILITY, provider=provider, detail="image generation")
+
+
+default_image_adapter_factory: ImageAdapterFactory = _default_image_adapter_factory
+
+
+def has_usable_image_provider(entries: list[ProviderConfigEntry], models: dict[str, str]) -> bool:
+    """True iff some enabled, keyed entry is image-capable AND has an image
+    model configured for it. Pure — no SDK import, no network."""
+    return any(
+        e.enabled and e.api_key.strip() and provider_supports_images(e.provider) and models.get(e.provider, "").strip()
+        for e in entries
+    )
+
+
+def build_image_router(
+    entries: list[ProviderConfigEntry],
+    *,
+    models: dict[str, str],
+    per_provider_seconds: float,
+    chain_seconds: float,
+    adapter_factory: ImageAdapterFactory = default_image_adapter_factory,
+) -> ImageRouter:
+    """Build an `ImageRouter` from the same fallback chain the text router
+    uses (same enabled/priority/api_key semantics), keeping only providers
+    that support images AND have an image model in `models` ({PROVIDER:
+    model}). The chain entry's own `model` is a TEXT model and is never used
+    for images. Unsupported/unconfigured providers are skipped, never
+    raised; an empty result yields a router whose `.run()` raises
+    `ProviderError(NO_PROVIDER)`."""
+    from sendlo_ai.errors import AIErrorKind, ProviderError
+
+    usable = sorted(
+        (e for e in entries if e.enabled and e.api_key.strip()), key=lambda e: e.priority
+    )
+    plans: list[ImagePlan] = []
+    for entry in usable:
+        model = (models.get(entry.provider) or "").strip()
+        if not model:
+            logger.info("ai_provider_config.no_image_model", extra={"provider": entry.provider})
+            continue
+        try:
+            adapter = adapter_factory(entry.provider, entry.api_key)
+        except ProviderError as pe:
+            if pe.kind is AIErrorKind.UNSUPPORTED_CAPABILITY:
+                logger.info("ai_provider_config.image_unsupported", extra={"provider": entry.provider})
+                continue
+            raise
+        if adapter is None:
+            continue
+        plans.append(ImagePlan(adapter=adapter, model=model))
+    return ImageRouter(plans=plans, per_provider_seconds=per_provider_seconds, chain_seconds=chain_seconds)

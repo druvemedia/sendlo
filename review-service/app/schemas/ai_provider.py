@@ -6,7 +6,7 @@ the service — API keys are environment secrets and are never accepted,
 stored, or returned here.
 """
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 
 class AIProviderConfigEntry(BaseModel):
@@ -54,3 +54,56 @@ class EffectiveAIProviderEntry(BaseModel):
 
 class EffectiveAIProviderChainResponse(BaseModel):
     providers: list[EffectiveAIProviderEntry]
+
+
+# ----------------------------------------------------------------------
+# GMB-10D.3: IMAGE provider chain (separate from the text chain above).
+# Same posture: `extra="forbid"` means an `api_key` is a 422 before it reaches
+# the service; nothing here ever carries a credential or a row id.
+# ----------------------------------------------------------------------
+class AIImageProviderConfigEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1, max_length=16)
+    # Must be an id from the static image catalog (validated in the service).
+    model: str = Field(min_length=1, max_length=100)
+    # Strict types: no "yes"/1 -> True and no True -> priority 1 coercion.
+    enabled: StrictBool = True
+    priority: StrictInt = Field(ge=0)
+
+
+class AIImageProviderConfigReplaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    providers: list[AIImageProviderConfigEntry] = Field(default_factory=list, max_length=8)
+
+
+class AIImageCatalogModel(BaseModel):
+    model: str
+    label: str
+
+
+class AIImageCatalogProvider(BaseModel):
+    provider: str
+    models: list[AIImageCatalogModel]
+
+
+class AIImageProviderConfigItem(BaseModel):
+    provider: str
+    model: str
+    enabled: bool
+    priority: int
+
+
+class AIImageProviderConfigListResponse(BaseModel):
+    """Admin view: every configured row (enabled or not) plus the supported
+    catalog the UI renders its provider -> model dropdowns from."""
+
+    providers: list[AIImageProviderConfigItem]
+    catalog: list[AIImageCatalogProvider]
+
+
+class EffectiveAIImageProviderChainResponse(BaseModel):
+    """Peer read for GMB: enabled rows only, priority-ascending, four fields."""
+
+    providers: list[AIImageProviderConfigItem]

@@ -1,3 +1,4 @@
+from app.models.ai_image_provider_config import AIImageProviderConfig
 from app.models.ai_provider_config import AIProvider, AIProviderConfig
 from app.models.base import Base
 from app.models.business import Business
@@ -32,6 +33,7 @@ from app.models.session_questionnaire import SessionAnswer, SessionSelectedServi
 
 __all__ = [
     "GOOGLE_ROUTE_MIN_RATING",
+    "AIImageProviderConfig",
     "AIProvider",
     "AIProviderConfig",
     "AnswerOption",

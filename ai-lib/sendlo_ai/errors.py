@@ -32,6 +32,10 @@ class AIErrorKind(StrEnum):
     MODEL_UNAVAILABLE = "MODEL_UNAVAILABLE"
     AUTHENTICATION_ERROR = "AUTHENTICATION_ERROR"
     CONFIGURATION_ERROR = "CONFIGURATION_ERROR"
+    # The provider exists but does not offer the requested capability
+    # (e.g. image generation on a text-only provider). Same handling as a
+    # provider-config problem: skip it, never retry it. 22 chars (<= 32).
+    UNSUPPORTED_CAPABILITY = "UNSUPPORTED_CAPABILITY"
 
     # --- output problems: exactly ONE fallback, then stop ---
     MALFORMED_OUTPUT = "MALFORMED_OUTPUT"
@@ -65,6 +69,7 @@ _PROVIDER_SKIP_FALLBACK = frozenset(
         AIErrorKind.MODEL_UNAVAILABLE,
         AIErrorKind.AUTHENTICATION_ERROR,
         AIErrorKind.CONFIGURATION_ERROR,
+        AIErrorKind.UNSUPPORTED_CAPABILITY,
     }
 )
 

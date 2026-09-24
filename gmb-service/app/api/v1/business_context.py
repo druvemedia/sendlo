@@ -4,14 +4,43 @@ context (Phase 1 constraint, see `GmbBusinessContext`'s model docstring).
 
 import uuid
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, File, UploadFile
 
-from app.api.deps import get_business_context_service, get_current_user_id
+from app.api.deps import get_business_context_service, get_current_user_id, get_logo_service
+from app.core.config import get_settings
+from app.core.redis import redis_client
 from app.schemas.business_context import BusinessContextResponse, BusinessContextUpsertRequest
 from app.services.business_context_service import BusinessContextService
+from app.services.gmb_logo_service import GmbLogoService
+from sendlo_shared.exceptions import ValidationException
+from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import success_response
 
 router = APIRouter()
+settings = get_settings()
+
+# GMB-10D.2: per-user cap on logo writes (image decode is the expensive part),
+# same `build_rate_limit_dependency` convention as the post/reply routes.
+logo_upload_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=settings.gmb_logo_upload_rate_limit_per_hour, window_seconds=3600, scope="gmb-logo-upload"
+)
+
+
+async def _read_capped(file: UploadFile, *, max_bytes: int) -> bytes:
+    """Streams the upload in 1 MB chunks so an oversized (or size-lying) body
+    is rejected before it is fully buffered — same pattern as review-service's
+    and auth-service's image upload routes."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValidationException("Image exceeds the size limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @router.get("/gmb/locations/{location_id}/context")
@@ -47,4 +76,41 @@ async def upsert_context(
     return success_response(
         message="Business context saved",
         data=BusinessContextResponse.model_validate(context).model_dump(mode="json"),
+    )
+
+
+@router.post(
+    "/gmb/locations/{location_id}/logo",
+    dependencies=[Depends(logo_upload_rate_limit)],
+)
+async def upload_logo(
+    location_id: uuid.UUID,
+    file: UploadFile = File(...),
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    logo_service: GmbLogoService = Depends(get_logo_service),
+) -> dict:
+    """Owner-scoped, `multipart/form-data`. The stored logo is a freshly
+    re-encoded, metadata-free PNG in a PRIVATE bucket — never the uploaded
+    bytes, and never served (the response only says `has_logo: true`). It is
+    used server-side to watermark generated post thumbnails (GMB-10D)."""
+    raw = await _read_capped(file, max_bytes=settings.gmb_logo_upload_max_bytes)
+    context = await logo_service.upload(user_id=user_id, location_id=location_id, raw=raw)
+    return success_response(
+        message="Logo updated",
+        data=BusinessContextResponse.model_validate(context).model_dump(mode="json"),
+    )
+
+
+@router.delete("/gmb/locations/{location_id}/logo")
+async def delete_logo(
+    location_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    logo_service: GmbLogoService = Depends(get_logo_service),
+) -> dict:
+    """Idempotent. Generated thumbnails that already carry the logo are not
+    touched. Returns the context (or `null` if the location has none yet)."""
+    context = await logo_service.remove(user_id=user_id, location_id=location_id)
+    return success_response(
+        message="Logo removed",
+        data=BusinessContextResponse.model_validate(context).model_dump(mode="json") if context else None,
     )

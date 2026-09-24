@@ -31,8 +31,9 @@ one — never a silent "leave unchanged."
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
+from app.core.config import get_settings
 from app.models.enums import GmbPostCtaActionType, GmbPostType
 
 
@@ -76,6 +77,22 @@ class GmbPostResponse(BaseModel):
     edited_cta_url: str | None
     approved_cta_action_type: str | None
     approved_cta_url: str | None
+
+    # --- GMB-10D: AI-generated thumbnail (additive, read-only) ---
+    # `image_status` is NULL for a post with no image requested (feature off
+    # or created before GMB-10D); otherwise SKIPPED | PENDING | SUCCEEDED |
+    # FAILED | EXPIRED. `image_url` is the public URL of the stored thumbnail,
+    # present only when SUCCEEDED. The storage key itself is never serialised
+    # (it is an internal field, excluded), nor is any provider/model detail.
+    image_status: str | None = None
+    image_object_key: str | None = Field(default=None, exclude=True)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def image_url(self) -> str | None:
+        if self.image_status != "SUCCEEDED" or not self.image_object_key:
+            return None
+        return f"{get_settings().gmb_post_image_public_base_url.rstrip('/')}/{self.image_object_key}"
 
     model_config = ConfigDict(from_attributes=True)
 

@@ -40,6 +40,7 @@ Same `run_once` / `run_forever` shape as every other worker in this repo.
 import asyncio
 import contextlib
 import signal
+from datetime import timedelta
 
 from app.core.config import Settings, get_settings
 from app.db.session import database
@@ -88,6 +89,48 @@ async def run_once(*, settings: Settings | None = None) -> int:
     return total_cleared
 
 
+async def run_image_sweep_once(*, settings: Settings | None = None, store=None) -> int:
+    """GMB-10D: object-storage lifecycle for generated thumbnails. Deletes the
+    stored object of every image older than `GMB_POST_IMAGE_RETENTION_DAYS`
+    (and of a stale `PENDING` one — a crash between upload and the DB update),
+    then marks the row `EXPIRED`. Independent of the Google-Content sweep
+    above: thumbnails are Sendlo-generated, not Google Content. Bounded
+    batches, one transaction per batch; the storage client is only built when
+    there is actually something to delete. Object deletion is best-effort
+    (the shared wrapper never raises), and deleting an already-absent object
+    is a no-op, so a partial failure is simply retried cleanly next tick.
+    Returns how many images were expired."""
+    settings = settings or get_settings()
+    cutoff = utcnow() - timedelta(days=settings.gmb_post_image_retention_days)
+    total = 0
+    while True:
+        try:
+            async with database.session_scope() as session:
+                repo = GmbPostGenerationAttemptRepository(session)
+                rows = await repo.list_expired_images(
+                    cutoff=cutoff, limit=settings.gmb_post_retention_batch_size
+                )
+                if not rows:
+                    break
+                if store is None:
+                    from app.services.image.image_storage import MinioPostImageStore
+
+                    store = MinioPostImageStore(settings)
+                for row in rows:
+                    abandoned = row.image_status == "PENDING"
+                    await store.delete(key=row.image_object_key or store.key_for(row.id))
+                    await repo.mark_image_expired(row, abandoned=abandoned)
+                total += len(rows)
+        except Exception:  # noqa: BLE001 - isolate a bad batch; retried next tick
+            logger.exception("gmb_post_image_retention.sweep_batch_failed")
+            break
+        if len(rows) < settings.gmb_post_retention_batch_size:
+            break
+    if total:
+        logger.info("gmb_post_image_retention.sweep_complete", extra={"images_expired": total})
+    return total
+
+
 async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.post-retention-worker", settings.log_level)
@@ -114,6 +157,7 @@ async def run_forever() -> None:
         while not shutdown.is_set():
             try:
                 await run_once(settings=settings)
+                await run_image_sweep_once(settings=settings)
             except Exception:  # noqa: BLE001 - a failed tick must not kill the worker
                 logger.exception("gmb_post_retention.tick_failed")
             with contextlib.suppress(TimeoutError, asyncio.TimeoutError):  # noqa: UP041 - explicit for clarity

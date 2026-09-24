@@ -325,6 +325,70 @@ class Settings(BaseServiceSettings):
     # gmb_post_generation_service.py's module docstring).
     gmb_post_ai_output_max_chars: int = Field(default=1500, alias="GMB_POST_AI_OUTPUT_MAX_CHARS")
 
+    # --- GMB-10D: automatic post thumbnail image generation ---
+    # `GMB_POST_IMAGE_MODE` is the DEPLOYMENT-level switch and stays local.
+    # "off" (default): nothing changes — no image, no provider call, no
+    # latency. "template": a deterministic, text-free placeholder visual for
+    # dev/CI (never production truth). "remote": real image providers.
+    # In "remote" mode the provider chain (enabled/priority) AND the model per
+    # provider come from Super Admin's central IMAGE configuration (Review
+    # Service `ai_image_provider_configs`, read via
+    # `shared_image_provider_config_cache`) — there is deliberately NO local
+    # image-model setting (GMB-10D.3 retired GMB_POST_IMAGE_OPENAI_MODEL /
+    # GMB_POST_IMAGE_GEMINI_MODEL). Only the API keys are GMB-local
+    # (`GMB_OPENAI_API_KEY` / `GMB_GEMINI_API_KEY`, above).
+    gmb_post_image_mode: str = Field(default="off", alias="GMB_POST_IMAGE_MODE")
+    gmb_post_image_provider_timeout_seconds: float = Field(
+        default=60.0, alias="GMB_POST_IMAGE_PROVIDER_TIMEOUT_SECONDS"
+    )
+    gmb_post_image_chain_timeout_seconds: float = Field(
+        default=90.0, alias="GMB_POST_IMAGE_CHAIN_TIMEOUT_SECONDS"
+    )
+    # Raw provider output ceiling / final stored-file ceiling (bytes).
+    gmb_post_image_max_source_bytes: int = Field(default=10_485_760, alias="GMB_POST_IMAGE_MAX_SOURCE_BYTES")
+    gmb_post_image_max_bytes: int = Field(default=5_242_880, alias="GMB_POST_IMAGE_MAX_BYTES")
+    # Sane dimension window for what a provider may return (pixels per side).
+    gmb_post_image_min_dimension: int = Field(default=400, alias="GMB_POST_IMAGE_MIN_DIMENSION")
+    gmb_post_image_max_dimension: int = Field(default=4096, alias="GMB_POST_IMAGE_MAX_DIMENSION")
+    # Final stored thumbnail: landscape 3:2, this many pixels wide.
+    gmb_post_image_target_width: int = Field(default=1200, alias="GMB_POST_IMAGE_TARGET_WIDTH")
+    gmb_post_image_jpeg_quality: int = Field(default=88, alias="GMB_POST_IMAGE_JPEG_QUALITY")
+    gmb_post_image_logo_max_bytes: int = Field(default=2_097_152, alias="GMB_POST_IMAGE_LOGO_MAX_BYTES")
+    # Generated thumbnails are Sendlo-produced (not Google Content); this is
+    # the object-storage lifecycle, swept by the existing post retention worker.
+    gmb_post_image_retention_days: int = Field(default=90, alias="GMB_POST_IMAGE_RETENTION_DAYS")
+
+    # --- GMB-10D: object storage for generated thumbnails (service-local
+    # credentials, same shared MinIO instance as review-service/auth-service,
+    # its own bucket; public URL served through an Nginx proxy location). ---
+    minio_endpoint: str = Field(default="minio:9000", alias="MINIO_ENDPOINT")
+    minio_access_key: str = Field(default="sendlo", alias="MINIO_ACCESS_KEY")
+    minio_secret_key: str = Field(default="change-me-minio-secret", alias="MINIO_SECRET_KEY")
+    minio_secure: bool = Field(default=False, alias="MINIO_SECURE")
+    minio_gmb_post_images_bucket: str = Field(default="gmb-post-images", alias="MINIO_GMB_POST_IMAGES_BUCKET")
+    gmb_post_image_public_base_url: str = Field(
+        default="http://localhost/gmb-post-images", alias="GMB_POST_IMAGE_PUBLIC_BASE_URL"
+    )
+
+    # --- GMB-10D.2: owner-uploaded, per-location brand logo ---
+    # A PRIVATE bucket (no anonymous access, no public URL): the raw logo is
+    # only ever read server-side by GMB, to composite onto a thumbnail; only
+    # the final composite is public (the bucket above). Same shared MinIO
+    # credentials as every other service; its own bucket so the two lifecycles
+    # and privacy models never entangle.
+    minio_gmb_logos_bucket: str = Field(default="gmb-logos", alias="MINIO_GMB_LOGOS_BUCKET")
+    # Raw upload ceiling (bytes) — enforced while streaming the request body.
+    gmb_logo_upload_max_bytes: int = Field(default=5 * 1024 * 1024, alias="GMB_LOGO_UPLOAD_MAX_BYTES")
+    # Longest side accepted on input (checked from the header, before any
+    # pixel decode) and the longest side stored (shrink-only). 512px is ~2x
+    # the largest size the compositor ever draws (22% of a 1200px canvas).
+    gmb_logo_max_input_dimension: int = Field(default=4096, alias="GMB_LOGO_MAX_INPUT_DIMENSION")
+    gmb_logo_max_dimension: int = Field(default=512, alias="GMB_LOGO_MAX_DIMENSION")
+    gmb_logo_min_dimension: int = Field(default=16, alias="GMB_LOGO_MIN_DIMENSION")
+    gmb_logo_upload_rate_limit_per_hour: int = Field(
+        default=20, alias="GMB_LOGO_UPLOAD_RATE_LIMIT_PER_HOUR"
+    )
+
     # --- GMB-6: Local Posts approval + publishing ---
     # Same TTL-margin shape as `gmb_reply_ai_lock_ttl_margin_seconds` —
     # the `gmb-post-publish:{post_id}` lock's TTL is this location's own

@@ -26,7 +26,10 @@ from app.services.ai.factory import get_reply_generator
 from app.services.ai.post_factory import get_post_generator
 from app.services.automation_settings_service import AutomationSettingsService
 from app.services.business_context_service import BusinessContextService
+from app.services.gmb_logo_service import GmbLogoService
 from app.services.gmb_post_generation_service import GmbPostGenerationService
+from app.services.gmb_post_image_service import GmbPostImageService
+from app.services.image.image_storage import MinioPostImageStore
 from app.services.gmb_post_publishing_service import GmbPostPublishingService
 from app.services.gmb_reply_generation_service import GmbReplyGenerationService
 from app.services.location_service import LocationService
@@ -118,6 +121,41 @@ async def get_reply_generation_service(
     )
 
 
+_post_image_store: MinioPostImageStore | None = None
+
+
+def _get_post_image_store() -> MinioPostImageStore:
+    """Lazily-created process singleton (the MinIO client constructor only
+    builds an HTTP pool; it does not connect). Shared by post-image generation
+    and logo upload — one client for both buckets."""
+    global _post_image_store
+    if _post_image_store is None:
+        _post_image_store = MinioPostImageStore(settings)
+    return _post_image_store
+
+
+def _get_post_image_service(db: AsyncSession) -> GmbPostImageService | None:
+    """GMB-10D: `None` while `GMB_POST_IMAGE_MODE=off` (the default) — no
+    storage client is even constructed and nothing about generation changes."""
+    if settings.gmb_post_image_mode == "off":
+        return None
+    return GmbPostImageService(
+        db=db, settings=settings, store=_get_post_image_store(), redis_client=redis_client
+    )
+
+
+def get_logo_service(db: AsyncSession = Depends(get_db)) -> GmbLogoService:
+    """GMB-10D.2: available regardless of `GMB_POST_IMAGE_MODE` — an owner can
+    upload a logo before image generation is ever enabled."""
+    return GmbLogoService(
+        db=db,
+        settings=settings,
+        location_repo=GmbLocationRepository(db),
+        context_repo=BusinessContextRepository(db),
+        store=_get_post_image_store(),
+    )
+
+
 async def get_post_generation_service(
     db: AsyncSession = Depends(get_db),
 ) -> GmbPostGenerationService:
@@ -128,6 +166,7 @@ async def get_post_generation_service(
         context_repo=BusinessContextRepository(db),
         attempt_repo=GmbPostGenerationAttemptRepository(db),
         generator=await get_post_generator(settings),
+        image_service=_get_post_image_service(db),
     )
 
 

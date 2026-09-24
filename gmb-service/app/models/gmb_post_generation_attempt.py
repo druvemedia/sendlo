@@ -101,6 +101,22 @@ no recorded topic identity (`NULL` means "unclassified/historical," never
     keys off `topic_key`, never this field (a re-synced service's
     `display_name` can legitimately change without losing its identity).
 
+--- GMB-10D: AI-generated thumbnail (provenance + storage reference) ---
+`image_*` columns describe at most ONE generated thumbnail per attempt, kept
+entirely separate from `title`/`body`/`cta_text` (image generation never
+alters post text). All nullable and additive: `image_status IS NULL` means a
+pre-GMB-10D row (never considered), see `GmbPostImageStatus` for the values.
+`image_object_key` is the key inside the GMB post-images bucket — an OPAQUE,
+HMAC-derived name (never the raw attempt id), deterministic per attempt so a
+retry or a crash between upload and DB update overwrites the same object
+instead of orphaning a new one. The public URL is derived from the key at
+read time (never stored, so a base-URL change cannot leave stale URLs).
+`image_origin` is always `"AI_GENERATED"` today (the field exists so a later
+owner-uploaded image is distinguishable). `image_logo_applied` records
+whether a verified brand logo was composited on. NO provider secret, prompt
+text, or raw provider response is stored. Google publication of this image
+is NOT part of this model yet (GMB-10E).
+
 Indexed by `(gmb_location_id, topic_key, created_at)` — the exact shape
 `GmbPostGenerationAttemptRepository.get_last_used_at_for_topic_keys`
 needs for its one bounded, location-scoped `DISTINCT ON` query (never one
@@ -111,7 +127,7 @@ method's own docstring).
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -192,6 +208,20 @@ class GmbPostGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     google_post_resource_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     google_post_content_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # --- GMB-10D: AI-generated thumbnail — see module docstring ---
+    image_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    image_origin: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    image_provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    image_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    image_object_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    image_content_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    image_width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    image_height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    image_size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    image_logo_applied: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    image_error_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    image_generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     # --- GMB-10B-2: topic identity — see module docstring ---
     topic_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
     topic_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -209,4 +239,5 @@ class GmbPostGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             "topic_key",
             "created_at",
         ),
+        Index("ix_gmb_post_generation_attempts_image_retention", "image_status", "image_generated_at"),
     )

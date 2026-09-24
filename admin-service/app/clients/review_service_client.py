@@ -56,6 +56,23 @@ class ReviewServiceClient:
             json={"providers": providers},
         )
 
+    # ------------------------------------------------------ AI image providers
+    async def get_ai_image_providers(self, *, admin_user_id: str, action_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", f"{_BASE}/ai/image-providers", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    async def replace_ai_image_providers(
+        self, *, admin_user_id: str, action_id: str, providers: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "PUT",
+            f"{_BASE}/ai/image-providers",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            json={"providers": providers},
+        )
+
     # ------------------------------------------------------------------ Catalog
     async def upsert_catalog(
         self, *, admin_user_id: str, action_id: str, niche: dict[str, Any], services: list[dict[str, Any]]

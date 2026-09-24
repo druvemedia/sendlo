@@ -65,6 +65,7 @@ from app.repositories.gmb_post_generation_attempt_repository import (
 )
 from app.services.ai.post_input import GMBPostGenerationInput
 from app.services.ai.post_port import GMBPostGenerator
+from app.services.gmb_post_image_service import GmbPostImageService
 from app.services.post_topic_selection import (
     TOPIC_KIND_MANUAL,
     SelectedTopic,
@@ -89,6 +90,7 @@ class GmbPostGenerationService:
         context_repo: BusinessContextRepository,
         attempt_repo: GmbPostGenerationAttemptRepository,
         generator: GMBPostGenerator,
+        image_service: GmbPostImageService | None = None,
     ) -> None:
         self._db = db
         self._settings = settings
@@ -96,6 +98,9 @@ class GmbPostGenerationService:
         self._contexts = context_repo
         self._attempts = attempt_repo
         self._generator = generator
+        # GMB-10D: optional — `None` (the default, and every pre-10D caller)
+        # means no thumbnail is ever considered. See `GmbPostImageService`.
+        self._image_service = image_service
 
     async def _load_owned_location(self, *, user_id: uuid.UUID, location_id: uuid.UUID) -> GmbLocation:
         location = await self._locations.get_owned_by_user(location_id=location_id, user_id=user_id)
@@ -142,9 +147,13 @@ class GmbPostGenerationService:
             raise ValidationException("event_details is required when post_type is EVENT")
 
         selected_topic = await self._resolve_selected_topic(location, manual_topic=topic)
+        # Loaded once and reused by `_build_input` AND (GMB-10D) the image
+        # step — no second query for the same row.
+        context = await self._contexts.get_by_location_id(location.id)
 
         inp = await self._build_input(
             location,
+            context=context,
             post_type=post_type,
             topic=selected_topic.text,
             details=details,
@@ -217,6 +226,12 @@ class GmbPostGenerationService:
             "gmb_post_generation.succeeded",
             extra={"location_id": str(location.id), "post_type": post_type.value, "provider": result.provider},
         )
+        # GMB-10D: the text attempt is committed and valid BEFORE any image
+        # work. `generate_for_attempt` never raises and only ever writes the
+        # `image_*` columns, so a failed/skipped thumbnail cannot affect the
+        # text or the response. `None`/mode-off -> no image considered.
+        if self._image_service is not None:
+            await self._image_service.generate_for_attempt(row, location=location, context=context)
         return row
 
     async def _fail(
@@ -309,6 +324,7 @@ class GmbPostGenerationService:
         self,
         location: GmbLocation,
         *,
+        context,
         post_type: GmbPostType,
         topic: str | None,
         details: str | None,
@@ -316,7 +332,6 @@ class GmbPostGenerationService:
         offer_details: str | None,
         event_details: str | None,
     ) -> GMBPostGenerationInput:
-        context = await self._contexts.get_by_location_id(location.id)
         business_name = (
             (context.business_name if context else None) or location.display_name or "our business"
         )
