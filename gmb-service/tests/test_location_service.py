@@ -482,6 +482,7 @@ async def test_concurrent_sync_final_state_is_deterministic_slower_failure_does_
         regular_hours=None,
         business_status=None,
         place_id=None,
+        service_items=None,
         synced_at=faster_attempt_synced,
         content_expires_at=faster_attempt_synced + timedelta(days=30),
     )
@@ -517,6 +518,7 @@ async def test_concurrent_sync_a_newer_failure_can_still_be_recorded_after_an_ol
         regular_hours=None,
         business_status=None,
         place_id=None,
+        service_items=None,
         synced_at=first_success_at,
         content_expires_at=first_success_at + timedelta(days=30),
     )

@@ -21,6 +21,7 @@ class FakeGoogleBusinessProfileClient:
         business_accounts: list[dict] | None = None,
         locations_by_account: dict[str, list[dict]] | None = None,
         profile_by_resource: dict[str, dict] | None = None,
+        categories_by_name: dict[str, dict] | None = None,
     ) -> None:
         self.google_user_id = google_user_id or f"google-user-{uuid.uuid4().hex[:8]}"
         self.email = email
@@ -78,6 +79,21 @@ class FakeGoogleBusinessProfileClient:
         self.get_location_queue: dict[str, list] = {}
         self.get_location_calls = 0
         self.get_location_call_log: list[str] = []
+
+        # --- Categories (GMB-10B-1) ---
+        # category `name` id -> a `Category` dict (typically carrying
+        # `serviceTypes: [{serviceTypeId, displayName}, ...]`). Default
+        # `{}` -> `get_categories` always returns nothing resolved
+        # (structured service items stay `resolved: false`), matching
+        # tests that don't care about service-item resolution.
+        self.categories_by_name: dict[str, dict] = categories_by_name or {}
+        self.get_categories_calls = 0
+        self.get_categories_call_log: list[list[str]] = []
+        # Set to an Exception instance to simulate `categories.batchGet`
+        # itself failing (permission/rate-limit/transport) — consumed
+        # once, then cleared, mirroring the other "next call raises"
+        # queues below.
+        self.get_categories_should_raise: Exception | None = None
 
         # --- Review sync (Phase 2) ---
         # location_resource -> queue of (dict page | Exception), consumed
@@ -164,6 +180,17 @@ class FakeGoogleBusinessProfileClient:
                 raise item
             return item
         return self.profile_by_resource.get(location_resource, {})
+
+    async def get_categories(
+        self, *, access_token: str, category_names: list[str], language_code: str = "en"
+    ) -> list[dict]:
+        self.get_categories_calls += 1
+        self.get_categories_call_log.append(list(category_names))
+        if self.get_categories_should_raise is not None:
+            exc = self.get_categories_should_raise
+            self.get_categories_should_raise = None
+            raise exc
+        return [self.categories_by_name[name] for name in category_names if name in self.categories_by_name]
 
     async def list_reviews_page(
         self, *, access_token: str, location_resource: str, page_token: str | None = None, page_size: int = 50

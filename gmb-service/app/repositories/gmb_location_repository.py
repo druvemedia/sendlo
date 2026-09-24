@@ -271,6 +271,7 @@ class GmbLocationRepository:
         regular_hours: dict | None,
         business_status: str | None,
         place_id: str | None,
+        service_items: list | None,
         synced_at: datetime,
         content_expires_at: datetime,
     ) -> None:
@@ -289,6 +290,13 @@ class GmbLocationRepository:
         taking `next_sync_at` as a parameter rather than reading config
         itself). Never extended by a failed attempt — see
         `save_profile_sync_failure`.
+
+        `service_items` (GMB-10B-1): the caller's already-normalized
+        snapshot (see `location_service._parse_service_items`) — this
+        method does no parsing of its own, same as every other field
+        here. Listed in `_CONTENT_FIELDS` below, so it is cleared by the
+        existing Content-retention sweep exactly like every other
+        Google-Content-derived field.
         """
         if location.last_profile_synced_at is not None and synced_at < location.last_profile_synced_at:
             return
@@ -300,6 +308,7 @@ class GmbLocationRepository:
         location.regular_hours = regular_hours
         location.business_status = business_status
         location.place_id = place_id
+        location.service_items = service_items
         location.last_profile_synced_at = synced_at
         location.google_content_expires_at = content_expires_at
         location.profile_sync_status = GmbProfileSyncStatus.OK
@@ -338,6 +347,7 @@ class GmbLocationRepository:
         "regular_hours",
         "business_status",
         "place_id",
+        "service_items",
         "google_account_resource",
         "google_location_resource",
     )

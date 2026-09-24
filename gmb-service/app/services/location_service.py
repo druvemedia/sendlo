@@ -2,6 +2,7 @@
 locations under a connected `GmbAccount`.
 """
 
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -121,6 +122,140 @@ def _place_id(metadata: dict | None) -> str | None:
     if not metadata:
         return None
     return metadata.get("placeId")
+
+
+def _category_ids(categories: dict | None) -> list[str]:
+    """GMB-10B-1: Google's stable category `name` ids (e.g.
+    `categories/gcid:hair_salon`) from `primaryCategory` +
+    `additionalCategories` — needed ONLY as bounded input to
+    `categories.batchGet` (resolving `structuredServiceItem.serviceTypeId`
+    -> a display name, see `_resolve_service_type_names`). Deliberately
+    NOT persisted on `GmbLocation` itself — same "no current product
+    need for the stable id" reasoning as `_primary_category_name`'s own
+    comment and `GmbLocation.primary_category_name`'s model comment.
+    Order: primary first, then additional, de-duplicated, missing/falsy
+    entries skipped.
+    """
+    if not categories:
+        return []
+    ids: list[str] = []
+    primary = categories.get("primaryCategory")
+    if isinstance(primary, dict):
+        name = primary.get("name")
+        if name:
+            ids.append(name)
+    for extra in categories.get("additionalCategories") or []:
+        if isinstance(extra, dict):
+            name = extra.get("name")
+            if name and name not in ids:
+                ids.append(name)
+    return ids
+
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_WHITESPACE_RUN_RE = re.compile(r"\s+")
+
+
+def _normalize_label(text: str | None) -> str | None:
+    """GMB-10B-1: whitespace/control-character normalization ONLY, for
+    `freeFormServiceItem.label.displayName`/`label.description` — strips
+    stray control characters, collapses internal whitespace runs, and
+    trims surrounding whitespace. Deliberately does NOT change casing,
+    wording, or otherwise "clean up" the business owner's own service
+    name (explicit product requirement: never rewrite a business's
+    service names — "Hair Colour" and "Hair Coloring" must never be
+    conflated or rewritten into each other). Empty/whitespace-only/`None`
+    collapses to `None` so callers can treat it uniformly as "no usable
+    label."
+    """
+    if not text:
+        return None
+    cleaned = _CONTROL_CHARS_RE.sub("", text)
+    cleaned = _WHITESPACE_RUN_RE.sub(" ", cleaned).strip()
+    return cleaned or None
+
+
+def _parse_service_items(raw_items: list | None, resolved_names: dict[str, str]) -> list[dict] | None:
+    """GMB-10B-1: normalizes Google's raw `serviceItems` array into
+    `GmbLocation.service_items`'s stored shape (see that column's own
+    docstring for the exact per-item keys). `resolved_names` maps
+    `serviceTypeId -> displayName`, pre-resolved via a single bounded
+    `categories.batchGet` call (see `_resolve_service_type_names`) — this
+    function performs no Google I/O of its own.
+
+    Each raw item is `structuredServiceItem` XOR `freeFormServiceItem`
+    per Google's documented `oneof`. Deliberately permissive per item:
+    Google's schema marks `serviceTypeId`/`label`/`label.displayName`/
+    `category` as "Required", but a single malformed or partially
+    populated item must not corrupt the rest of a location's profile sync
+    (see `_sync_profile`'s docstring) — an item this function cannot make
+    sense of is silently skipped, never guessed at or fabricated.
+
+    Dedup is a minimal, EXACT-identity backstop only — Google already
+    dedupes server-side (`Location.serviceItems`'s own doc: "Duplicated
+    service items will be removed automatically"). Never a semantic
+    merge: two differently-worded free-form services are always kept as
+    distinct entries.
+
+    `raw_items is None` -> `None` (nothing to parse — the caller
+    distinguishes this from "synced, Google reported zero services",
+    which is `[]`).
+    """
+    if raw_items is None:
+        return None
+    items: list[dict] = []
+    seen: set[tuple] = set()
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
+            continue
+        structured = raw_item.get("structuredServiceItem")
+        free_form = raw_item.get("freeFormServiceItem")
+        if isinstance(structured, dict):
+            service_type_id = structured.get("serviceTypeId")
+            if not service_type_id:
+                # "Required" per Google's schema but absent here ->
+                # malformed; nothing to key an identity on. Skip this one
+                # item, keep processing the rest.
+                continue
+            dedup_key = ("structured", service_type_id)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            display_name = resolved_names.get(service_type_id)
+            entry: dict = {
+                "kind": "structured",
+                "service_type_id": service_type_id,
+                "display_name": display_name,
+                "resolved": display_name is not None,
+            }
+            description = structured.get("description")
+            if description:
+                entry["description"] = description
+            items.append(entry)
+        elif isinstance(free_form, dict):
+            label = free_form.get("label")
+            label = label if isinstance(label, dict) else {}
+            display_name = _normalize_label(label.get("displayName"))
+            category = free_form.get("category")
+            if not display_name or not category:
+                # `category`/`label.displayName` are both "Required" per
+                # Google's schema; without a usable label there is
+                # nothing safe to persist as a future topic candidate.
+                continue
+            dedup_key = ("free_form", category, display_name)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            entry = {"kind": "free_form", "category": category, "display_name": display_name}
+            description = _normalize_label(label.get("description"))
+            if description:
+                entry["description"] = description
+            language_code = label.get("languageCode")
+            if language_code:
+                entry["language_code"] = language_code
+            items.append(entry)
+        # else: neither variant present -> malformed oneof, skip.
+    return items
 
 
 class LocationService:
@@ -313,6 +448,18 @@ class LocationService:
             await self._locations.save_profile_sync_failure(location, error=str(exc), attempted_at=attempted_at)
             return
 
+        # GMB-10B-1: resolve `structuredServiceItem.serviceTypeId` ->
+        # display name via ONE bounded `categories.batchGet` call, scoped
+        # to this location's own categories (never one call per service
+        # item). Intentionally isolated from the try/except above: this
+        # is a second, independent Google call resolving an optional
+        # enhancement, not core profile Content — see
+        # `_resolve_service_type_names`'s own docstring for why its
+        # failure must not fail this entire sync.
+        resolved_names = await self._resolve_service_type_names(
+            account=account, category_ids=_category_ids(raw.get("categories"))
+        )
+
         await self._locations.save_profile_sync_success(
             location,
             display_name=raw.get("title") or location.display_name,
@@ -323,10 +470,61 @@ class LocationService:
             regular_hours=raw.get("regularHours"),
             business_status=_business_status(raw.get("openInfo")),
             place_id=_place_id(raw.get("metadata")),
+            service_items=_parse_service_items(raw.get("serviceItems"), resolved_names),
             synced_at=attempted_at,
             content_expires_at=self._new_content_expiry(attempted_at),
         )
         logger.info("location_service.profile_synced", extra={"gmb_location_id": str(location.id)})
+
+    async def _resolve_service_type_names(self, *, account: GmbAccount, category_ids: list[str]) -> dict[str, str]:
+        """GMB-10B-1: resolves `structuredServiceItem.serviceTypeId` ->
+        human-readable name via one bounded `categories.batchGet` call
+        scoped to `category_ids` (this location's own primary + additional
+        categories — see `_category_ids`), never one call per service
+        item (forbidden — see `GoogleBusinessProfileClient.get_categories`'s
+        own docstring).
+
+        Deliberately isolated from `_sync_profile`'s all-or-nothing
+        `locations.get` failure handling: this is a second, independent
+        Google call resolving an optional enhancement (a display name),
+        not the location's core profile Content. On ANY failure
+        (permission, rate limit, transport, malformed response), every
+        structured service item simply stays unresolved (`resolved:
+        false`, `display_name: None` — see `_parse_service_items`) rather
+        than failing the entire profile sync. This is the chosen,
+        documented behavior for GMB-10B-1: existing `_sync_profile` only
+        requires the ONE `locations.get` call to be atomic, not every
+        subsequent enhancement on top of it.
+
+        Uses a fresh `get_valid_access_token` call rather than reusing
+        whatever token `_fetch_profile_with_retry` last succeeded with,
+        since that call may have force-refreshed internally without
+        returning the new token here — cheap and idempotent (no network
+        call unless the stored token is actually near expiry).
+        """
+        if not category_ids:
+            return {}
+        try:
+            access_token = await self._oauth.get_valid_access_token(account)
+            categories = await self._google.get_categories(access_token=access_token, category_names=category_ids)
+        except ExternalServiceException as exc:
+            logger.warning(
+                "location_service.category_resolution_failed",
+                extra={"gmb_account_id": str(account.id), "error_type": type(exc).__name__},
+            )
+            return {}
+        names: dict[str, str] = {}
+        for category in categories:
+            if not isinstance(category, dict):
+                continue
+            for service_type in category.get("serviceTypes") or []:
+                if not isinstance(service_type, dict):
+                    continue
+                service_type_id = service_type.get("serviceTypeId")
+                display_name = service_type.get("displayName")
+                if service_type_id and display_name:
+                    names[service_type_id] = display_name
+        return names
 
     async def _fetch_profile_with_retry(
         self, account: GmbAccount, access_token: str, location: GmbLocation

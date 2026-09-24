@@ -526,7 +526,15 @@ class GoogleBusinessProfileClient:
     # justified readMasks rather than widening discovery's for every location
     # whether or not the business ever selects it.
     # ------------------------------------------------------------------
-    _PROFILE_READ_MASK = "name,title,storefrontAddress,phoneNumbers,websiteUri,categories,regularHours,openInfo,metadata"
+    # GMB-10B-1: `serviceItems` added to the SAME profile readMask — no
+    # separate Google call for services (verified against Google's current
+    # reference docs: `Location.serviceItems`, "Optional. List of services
+    # supported by merchants... Duplicated service items will be removed
+    # automatically."). Every other field here is unchanged.
+    _PROFILE_READ_MASK = (
+        "name,title,storefrontAddress,phoneNumbers,websiteUri,categories,regularHours,openInfo,metadata,"
+        "serviceItems"
+    )
 
     async def get_location(self, *, access_token: str, location_resource: str) -> dict:
         """`GET {business_information_base_url}/{location_resource}` —
@@ -554,6 +562,48 @@ class GoogleBusinessProfileClient:
             headers=self._auth_headers(access_token),
             classify_errors=True,
         )
+
+    async def get_categories(
+        self, *, access_token: str, category_names: list[str], language_code: str = "en"
+    ) -> list[dict]:
+        """`GET {business_information_base_url}/categories:batchGet` — resolves
+        a bounded set of Google category stable ids (e.g.
+        `categories/gcid:hair_salon`, taken from the location's OWN
+        `categories.primaryCategory.name`/`additionalCategories[].name`,
+        already present in the same `locations.get` response `get_location`
+        fetches) to `Category` objects, each carrying `serviceTypes[]`
+        (`{serviceTypeId, displayName}`). GMB-10B-1 uses this ONLY to
+        resolve `structuredServiceItem.serviceTypeId` -> a human-readable
+        name at profile-sync time (see `location_service._resolve_service_type_names`).
+
+        `view=FULL` is REQUIRED (confirmed against Google's current
+        reference docs) — `BASIC` (the default) omits `serviceTypes`
+        entirely, which would defeat the purpose of this call.
+
+        ONE call per location per sync, bounded by that location's own
+        (typically 1-10) categories — NEVER one call per service item.
+        `names` is a repeated query parameter, so it is passed as a list
+        of tuples (a plain dict cannot represent a repeated key).
+
+        Empty input short-circuits to an empty list with NO Google call,
+        mirroring the established no-op-on-empty-input convention used
+        elsewhere in this project (e.g. review lookups keyed by an empty
+        id list).
+        """
+        if not category_names:
+            return []
+        params: list[tuple[str, str]] = [("names", name) for name in category_names]
+        params.append(("languageCode", language_code))
+        params.append(("view", "FULL"))
+        url = f"{self._settings.gmb_business_information_base_url}/categories:batchGet"
+        data = await self._request(
+            "GET",
+            url,
+            params=params,
+            headers=self._auth_headers(access_token),
+            classify_errors=True,
+        )
+        return data.get("categories", [])
 
     # ------------------------------------------------------------------
     # Reviews (Phase 2, legacy My Business API v4)

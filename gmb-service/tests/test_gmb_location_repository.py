@@ -66,6 +66,7 @@ async def _create_account_and_location(
         regular_hours={"periods": []},
         business_status="OPEN",
         place_id="ChIJfake12345",
+        service_items=None,
         synced_at=now,
         content_expires_at=content_expires_at or (now + timedelta(days=30)),
     )
@@ -116,6 +117,7 @@ async def test_refresh_resets_expiry_only_after_a_new_success(db_session):
         regular_hours={"periods": []},
         business_status="OPEN",
         place_id="ChIJfake12345",
+        service_items=None,
         synced_at=later,
         content_expires_at=new_expiry,
     )

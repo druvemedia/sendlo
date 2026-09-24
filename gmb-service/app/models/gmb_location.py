@@ -231,6 +231,26 @@ class GmbLocation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # Google's `metadata.placeId` — only ever set when Google actually
     # returns one for this location.
     place_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # GMB-10B-1: Google's `serviceItems`, one row per location — the
+    # services actually configured on THIS Google Business Profile
+    # location (never a cross-service or account-global list). Stored as
+    # JSONB, same structured-data precedent as `regular_hours` above, but
+    # NORMALIZED rather than verbatim: unlike `regular_hours`, this is not
+    # a straight passthrough of Google's response shape. Each list entry
+    # is one of:
+    #   {"kind": "structured", "service_type_id": str, "display_name":
+    #    str | None, "resolved": bool, "description": str | None}
+    #   {"kind": "free_form", "category": str, "display_name": str,
+    #    "description": str | None, "language_code": str | None}
+    # `display_name` for a structured item is resolved via a bounded
+    # `categories.batchGet` call (see `location_service.py`); when
+    # resolution is unavailable or the id is unknown, `resolved` is False
+    # and `display_name` is None — never a fabricated name. `price` is
+    # deliberately NOT persisted (no current consumer needs it; see
+    # GMB-10B-1 audit). NULL means "never synced since this field was
+    # added" (existing locations remain NULL until their next enable/
+    # refresh); `[]` means "synced, Google reported no services."
+    service_items: Mapped[list | None] = mapped_column(JSONB, nullable=True)
 
     # Last time a profile sync attempt SUCCEEDED (never updated on
     # failure — a failed attempt must not make stale-but-valid data look
