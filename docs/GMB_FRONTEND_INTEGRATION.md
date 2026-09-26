@@ -160,7 +160,10 @@ All paths below are relative to `/api/v1` (i.e. prepend `/api/v1` for the real U
 | GET | `/gmb/posts/{post_id}` | Get one Local Post draft | ✅ | none | 200 |
 | PUT | `/gmb/posts/{post_id}` | Owner edits the post (full replace) | ✅ | 30/60s (`gmb-post-edit`) | 200 |
 | POST | `/gmb/posts/{post_id}/approve` | Owner approves current post content | ✅ | 30/60s (`gmb-post-approve`) | 200 |
-| POST | `/gmb/posts/{post_id}/publish` | Publish approved post to Google (no body) | ✅ | 10/60s (`gmb-post-publish`) | 200 |
+| POST | `/gmb/posts/{post_id}/publish` | Publish approved post to Google (no body). GMB-10F: also supersedes an active schedule (§27.14) | ✅ | 10/60s (`gmb-post-publish`) | 200 |
+| POST | `/gmb/posts/{post_id}/schedule` | GMB-10F — schedule an APPROVED Update post once, for a future local time (§27.14) | ✅ | `{scheduled_for_local, time_zone?}` · 10/60s (`gmb-post-schedule`) | 200 |
+| PUT | `/gmb/posts/{post_id}/schedule` | GMB-10F — reschedule (same row, optimistic `version`) | ✅ | `{scheduled_for_local, time_zone?, version}` · 10/60s (`gmb-post-reschedule`) | 200 |
+| DELETE | `/gmb/posts/{post_id}/schedule` | GMB-10F — cancel a SCHEDULED schedule (idempotent) | ✅ | none · 20/60s (`gmb-post-schedule-cancel`) | 200 |
 
 **This is the complete, verified endpoint surface as of the audited commit.** The task brief's "known surface" list was accurate except it omitted `POST /gmb/reviews/{review_id}/reply/regenerate`, which exists and is listed above. There is **no** `PATCH` or `DELETE` verb anywhere in this API (see §23).
 
@@ -196,6 +199,7 @@ Every field optional; **omitted fields are left unchanged** (server-side `exclud
 | `preferred_phrases` | string[] | no | yes | unset | **255 per element** | same as `forbidden_topics` |
 | `sign_off` | string | no | yes | unset | **255** | |
 | `escalation_contact` | string | no | yes | unset | **255** | |
+| `time_zone` | string | no | yes | unset | **64** | GMB-10F — the owner's default **IANA** timezone for this location (e.g. `"Asia/Kolkata"`); `null` clears it. Only real tz-database names are accepted (`422` for `"+05:30"`, `"IST"`, unknown names). It is the default for new schedules and is **never guessed** from the address, an offset or the browser |
 
 **`language: null` means "reset to `"en"`".** `language` is the one field that cannot be cleared to `null`, because the persisted value is never null (the response always carries a non-null string, see §6). An explicit `null` therefore resets it to the persisted default, `"en"` — it does **not** keep the previous language and does **not** return an error. Omitting the key still leaves the stored language unchanged. Every other nullable field clears to `null` exactly as described above. A frontend that lets the owner empty the language input can keep sending `null`; the response's `language` (`"en"`) is authoritative.
 
@@ -321,6 +325,7 @@ Same fields as the request (see §5) plus:
 | `gmb_location_id` | UUID | no | |
 | `created_by_admin_id` | UUID | **yes** | always `null` in the current phase — admin-service integration for this field doesn't exist yet (route hardcodes `admin_id=None`) |
 | `updated_at` | datetime | no | |
+| `time_zone` | string | **yes** | GMB-10F (additive) — the owner's default IANA timezone, `null` until set (§27.14) |
 | `has_logo` | boolean | no | GMB-10D.2 (additive, read-only) — whether the location has an owner logo. **Not settable via `PUT .../context`** (`extra: forbid` still applies; use the logo endpoints, §27.11). The logo's storage key/URL is never returned |
 | `language` | string | no | **not nullable in the response** even though optional on the request — defaults to `"en"` server-side, and a request `language: null` resets it to `"en"` (§5) |
 
@@ -439,6 +444,8 @@ Behavior the frontend can rely on, and what it must not assume:
 | `image_status` | string | yes | GMB-10D (additive) — `null` when no thumbnail was requested (feature off, or a pre-10D post); otherwise `"SKIPPED" \| "PENDING" \| "SUCCEEDED" \| "FAILED" \| "EXPIRED"`. A failed/skipped image never affects the post text. Not yet consumed by any client (§27.10) |
 | `image_url` | string | yes | GMB-10D (additive) — public URL of the generated thumbnail; non-null only when `image_status` is `"SUCCEEDED"` |
 | `google_media_status` | string | yes | GMB-10E (additive, read-only) — what happened to the thumbnail when the post was published: `null` until a publish outcome is recorded; `"ATTACHED"` (sent to Google, Google returned a photo item), `"UNCONFIRMED"` (sent, but Google's response carried no media item), `"TEXT_ONLY_NO_IMAGE"` / `"TEXT_ONLY_INELIGIBLE"` / `"TEXT_ONLY_OBJECT_MISSING"` (published text-only, image not usable), `"TEXT_ONLY_MEDIA_REJECTED"` (Google rejected the image, post published text-only). Never a URL, key or bucket. See §27.13 |
+
+| `schedule` | object | yes | GMB-10F (additive, read-only) — the post's latest one-time schedule (§27.14), or `null` when the post was never scheduled **or** its latest schedule was `CANCELLED`. Present on GET/list/edit/approve/publish responses (always `null` on generate) |
 
 **Explicitly hidden — confirmed NOT in the schema**: `google_post_resource_id` is **never exposed to the frontend** (internal Google resource addressing detail, same precedent as `google_review_resource`). Do not assume the frontend can reference or display it; also `input_hash`/`input_snapshot`/`error_kind` are hidden, same as replies (GMB-10D likewise hides `image_object_key`, `image_provider`, `image_model` and `image_error_kind`).
 
@@ -1547,4 +1554,61 @@ For completeness (backend source is authoritative — see `GmbLocation.service_i
 
 **Migration.** `c6e1b8d40a35` — additive, nullable `google_media_status` and `google_create_started_at` on `gmb.gmb_post_generation_attempts`; downgrade drops them. Neither is a Google-derived identifier; `google_create_started_at` is internal and never serialised.
 
-**Not done here.** Scheduling (`scheduledTime`), customer/admin UI, auto-generation/auto-publishing, image-generation changes.
+**Not done here.** Customer/admin UI, auto-generation/auto-publishing, image-generation changes. (One-time scheduling was delivered separately in GMB-10F, §27.14 — Sendlo-owned; `scheduledTime` is still never sent to Google.)
+
+### 27.14 GMB-10F — one-time post scheduling (backend-only; no frontend yet)
+
+**What it is.** The owner can publish an **already approved** Update post **once**, at a future local time. Sendlo owns the schedule: nothing is sent to Google until the due time, and `LocalPost.scheduledTime` is **never used** (Google documents no scheduling window, edit or cancel behaviour, a `SCHEDULED` create response would be mis-recorded as published, and a Google-held post's resource id would expire — 30-day Content retention — before it could be cancelled). At the due time a dedicated worker claims the schedule atomically and calls the **existing** publish path, so OAuth, token refresh, 10E media, the 10E-FIX-1 fallback, Google verification and `PUBLISH_FAILED` / `PUBLISH_UNKNOWN` are all unchanged. A post with no schedule behaves exactly as before (publish-now, §13). **One-time only** — no recurrence.
+
+**Endpoints** (`§4`): `POST|PUT|DELETE /gmb/posts/{post_id}/schedule`. The location is derived from the post — a `location_id` (or any extra field) in the body is a `422`. Ownership: another user's post is a `404`.
+
+```jsonc
+// POST /gmb/posts/{id}/schedule      (time_zone optional -> the location's default, else 422)
+{ "scheduled_for_local": "2026-10-05T14:30", "time_zone": "Asia/Kolkata" }
+// PUT  /gmb/posts/{id}/schedule      (same + the version the client last saw)
+{ "scheduled_for_local": "2026-10-06T09:00", "time_zone": "Asia/Kolkata", "version": 1 }
+// DELETE has no body. Every response:
+{ "success": true, "message": "Post scheduled", "data": {
+    "id": "…", "post_id": "…", "status": "SCHEDULED", "version": 1,
+    "scheduled_for": "2026-10-05T09:00:00Z",        // the ONLY execution time (UTC)
+    "time_zone": "Asia/Kolkata", "scheduled_for_local": "2026-10-05T14:30", "utc_offset": "+05:30",
+    "created_at": "…", "cancelled_at": null, "published_at": null,
+    "failure_reason": null, "failure_message": null } }
+```
+The response never carries the claim token, attempt counters, worker/lock state, the image key or any Google/storage detail.
+
+**Schedule states** (`status`; separate from the post's `workflow_status`, which stays `APPROVED` until it is really published):
+
+| status | meaning | terminal |
+|---|---|---|
+| `SCHEDULED` | waiting for `scheduled_for`; editable, cancellable, reschedulable | no |
+| `PUBLISHING` | claimed by the worker; **every** owner mutation (edit / cancel / reschedule / publish-now) is refused with `409` | no |
+| `PUBLISHED` | the existing publish path created the post (`published_at` set) | yes |
+| `FAILED` | a definitive failure — Google rejected the publish (`failure_reason: PUBLISH_FAILED`) or a fire-time precondition failed (`IMAGE_UNAVAILABLE`, `LOCATION_CONTENT_EXPIRED`, `LOCATION_DISABLED`, `ACCOUNT_DISCONNECTED`, `POST_NOT_APPROVED`, `POST_TYPE_UNSUPPORTED`, `SCHEDULE_INTEGRITY`, `CLAIM_ABANDONED`, `CONCURRENT_OPERATION`). **Never auto-retried** | yes |
+| `UNKNOWN` | the Google create outcome is ambiguous (mirrors `PUBLISH_UNKNOWN`). **Never auto-retried**; the owner verifies on Google, then edits | yes |
+| `CANCELLED` | owner cancel (`OWNER_CANCELLED`), publish-now (`SUPERSEDED`), post edited (`POST_EDITED`), or already published (`POST_ALREADY_PUBLISHED`) | yes |
+| `MISSED` | the due time passed by more than the grace window (default 15 min — e.g. worker outage): **not published late** (`failure_reason: OVERDUE`) | yes |
+
+**Approval.** Only an `APPROVED` `UPDATE` post can be scheduled (`409` for GENERATED / EDITED / PUBLISH_FAILED / PUBLISH_UNKNOWN / PUBLISHED, `422` for OFFER / EVENT). Scheduling **never implies approval** and never changes the post. Generation happens at draft creation, as today — nothing is generated at scheduling or fire time, so the approved text and the stored thumbnail are exactly what publishes.
+
+**Edit / cancel / reschedule / publish-now.**
+- **Edit** (`PUT /gmb/posts/{id}`) of a post with a `SCHEDULED` schedule cancels it (`POST_EDITED`) in the same transaction and reverts the post to `EDITED`: re-approve, then schedule again — the old time is **not** preserved. If the schedule is already `PUBLISHING`: `409`.
+- **Cancel** (`DELETE`): `SCHEDULED → CANCELLED`; repeating it is safe (`200`, same object). `409` if `PUBLISHING` ("already being published") or already finished; `404` if the post never had a schedule.
+- **Reschedule** (`PUT`): only while `SCHEDULED`; the **same row** is updated and `version` incremented (never a second active schedule). A stale `version` is `409` (reload and retry). It is re-validated exactly like a create.
+- **Publish-now** (`POST …/publish`): atomically supersedes a `SCHEDULED` schedule (`SUPERSEDED`), then publishes through the unchanged path; `409` if the scheduler already claimed it. Whichever of publish-now and the worker's claim commits first wins; the loser gets `409`/nothing — a scheduled post can never be published twice.
+
+**Timezone.** Neither Sendlo nor Google's Business Information API stores a location timezone, so the owner supplies an **IANA** name (never an offset, abbreviation, address guess or browser default). The optional default lives on the location's business context (`time_zone`, above); each schedule **copies** the zone it was created under, so changing the default later never moves an existing schedule. The server resolves the owner's local wall time to a UTC instant with Python `zoneinfo` (`tzdata` is a declared dependency): a **nonexistent** local time (DST spring-forward gap) is `422` and never shifted; an **ambiguous** one (fall-back overlap) resolves to the **first occurrence**, persisted as UTC, and `utc_offset` echoes the resolved offset. `scheduled_for` (UTC) alone drives execution; `scheduled_for_local` + `time_zone` are a display snapshot.
+
+**Windows and retention bounds** (all against **database** time): at least **5 minutes** ahead (`GMB_POST_SCHEDULE_MIN_LEAD_SECONDS`), at most **30 days** (`GMB_POST_SCHEDULE_MAX_WINDOW_DAYS`), and never at or after `min(location Google-content expiry − 1 h, expected image expiry − 1 h)`. The location's Google identifier is cleared 30 days after the last discovery/enable and nothing renews it, so the effective window can be much shorter than 30 days; the `422` says the latest allowed time. Scheduling does not extend any retention and never triggers discovery. At fire time a cleared/expired location identifier fails the schedule (`LOCATION_CONTENT_EXPIRED`) — the owner re-runs discovery, then publishes or schedules again.
+
+**Images.** If the post has a `SUCCEEDED` thumbnail when scheduled it must be currently publishable (the 10E pre-flight), and the schedule snapshots `expects_image` + the image key. At fire time the same image must still be exactly that one (same key, still `SUCCEEDED`, object present, JPEG, recorded size, eligible) or the schedule fails with `IMAGE_UNAVAILABLE` — it **never silently publishes text-only and never regenerates**. A post with no image stays text-only, as in 10E.
+
+**Worker & claim.** `gmb-post-schedule-worker` (`app/workers/post_schedule_worker.py`, own compose service, same image) is a DB-scan worker — no RabbitMQ. Every pass: (1) `SCHEDULED` rows more than the grace window overdue → `MISSED`; (2) stale `PUBLISHING` claims (older than the claim TTL) are taken over and resolved from the post's own 10E state; (3) due rows (`scheduled_for <= DB now()`, oldest first) are claimed with a **conditional UPDATE** (`WHERE status='SCHEDULED' AND …`) — exactly one worker/owner-operation wins — bounded by batch size, a per-location cap (fairness) and a global concurrency limit. Settings (`GMB_POST_SCHEDULE_*`): poll interval 20 s, batch 50, concurrency 5, 2 per location per pass, claim TTL 600 s, overdue grace 900 s, max claim attempts 3. Several replicas may run safely. SIGTERM shuts down gracefully.
+
+**Idempotency / ambiguity (honest).** Three layers: one active schedule per post (partial unique index), the atomic claim, and the existing 10E crash marker / persisted resource id / `PUBLISH_UNKNOWN`. Google's create has **no idempotency key**, so this is **not exactly-once**: it is *at most one automatic create attempt per approved post, with owner-mediated recovery*. Publish outcome mapping: `PUBLISHED → PUBLISHED`; `PUBLISH_FAILED → FAILED`; `PUBLISH_UNKNOWN → UNKNOWN` (never retried, never re-scheduled automatically). A worker that dies mid-publish leaves `PUBLISHING`; recovery inspects the post — resource id present → reconcile by the existing Google `GET` (no new create); create marker present without a resource id → `UNKNOWN`; neither → the claim died before publishing began, so a **bounded** re-queue; never a blind retry.
+
+**Migration.** `d5f2a8c1e703` — additive: table `gmb.gmb_post_schedules` (+ partial unique index `uq_gmb_post_schedules_active_per_post`, `(status, scheduled_for)`, `(gmb_location_id, status)`, `(post_id, created_at)`) and nullable `gmb.gmb_business_context.time_zone`. Downgrade drops exactly those.
+
+**What 10H (the customer UI) will need to change** — `products/Sendlo`, **not** touched by 10F: `src/types/gmb.ts` (schedule + status types, the `schedule` field, the still-missing 10D/10E `image_*`/`google_media_status` fields, context `time_zone`), `src/api/gmb.ts` (schedule/reschedule/cancel calls), `src/hooks/gmb/useGmbPosts.ts` (mutations + invalidation), `src/lib/gmbPost.ts` (`postGuards`: cancel/reschedule while `SCHEDULED`; edit cancels), `src/components/gmb/post-workflow-actions.tsx` (Schedule beside Publish now), `post-detail.tsx` and `posts-panel.tsx` (scheduled state, time shown in the schedule's zone), `workflow-status-badge.tsx`, the context form (timezone selector), and the `src/test/gmb-contract/` fixtures.
+
+**Not done here.** Recurrence (daily / weekly / custom), scheduling UI, bulk scheduling / calendars, Google `scheduledTime`.

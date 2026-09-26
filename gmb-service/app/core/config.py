@@ -421,6 +421,43 @@ class Settings(BaseServiceSettings):
         default=500, alias="GMB_POST_RETENTION_BATCH_SIZE"
     )
 
+    # --- GMB-10F: one-time post scheduling (Sendlo-owned; no Google scheduledTime) ---
+    # Owner-facing window: a schedule must be at least `min_lead` and at most
+    # `max_window_days` ahead of DATABASE time, and additionally never later
+    # than the earlier of (location Google-content expiry - margin) and
+    # (expected image expiry - margin). See `GmbPostScheduleService`.
+    gmb_post_schedule_min_lead_seconds: int = Field(default=300, alias="GMB_POST_SCHEDULE_MIN_LEAD_SECONDS")
+    gmb_post_schedule_max_window_days: int = Field(default=30, alias="GMB_POST_SCHEDULE_MAX_WINDOW_DAYS")
+    gmb_post_schedule_location_expiry_margin_seconds: int = Field(
+        default=3600, alias="GMB_POST_SCHEDULE_LOCATION_EXPIRY_MARGIN_SECONDS"
+    )
+    gmb_post_schedule_image_expiry_margin_seconds: int = Field(
+        default=3600, alias="GMB_POST_SCHEDULE_IMAGE_EXPIRY_MARGIN_SECONDS"
+    )
+    # Worker (`app/workers/post_schedule_worker.py`): a DB-scan worker — no
+    # RabbitMQ — same shape as the reply-automation worker.
+    gmb_post_schedule_poll_interval_seconds: float = Field(
+        default=20.0, alias="GMB_POST_SCHEDULE_POLL_INTERVAL_SECONDS"
+    )
+    gmb_post_schedule_batch_size: int = Field(default=50, alias="GMB_POST_SCHEDULE_BATCH_SIZE")
+    gmb_post_schedule_concurrency: int = Field(default=5, alias="GMB_POST_SCHEDULE_CONCURRENCY")
+    # Fairness: at most this many due schedules PER LOCATION per pass.
+    gmb_post_schedule_per_location_max_per_cycle: int = Field(
+        default=2, alias="GMB_POST_SCHEDULE_PER_LOCATION_MAX_PER_CYCLE"
+    )
+    # A PUBLISHING row older than this is considered abandoned by a dead
+    # worker and goes through stale-claim recovery. Must comfortably exceed the
+    # post publish lock TTL + Google call budget.
+    gmb_post_schedule_claim_ttl_seconds: int = Field(default=600, alias="GMB_POST_SCHEDULE_CLAIM_TTL_SECONDS")
+    # Overdue grace: a SCHEDULED row more than this far past `scheduled_for`
+    # becomes MISSED instead of being published late.
+    gmb_post_schedule_overdue_grace_seconds: int = Field(
+        default=900, alias="GMB_POST_SCHEDULE_OVERDUE_GRACE_SECONDS"
+    )
+    # Bounded scheduler attempts: how many times a schedule may be claimed
+    # (initial claim + safe re-queues where publishing provably never began).
+    gmb_post_schedule_max_claim_attempts: int = Field(default=3, alias="GMB_POST_SCHEDULE_MAX_CLAIM_ATTEMPTS")
+
     # --- AI-COMMON-5: cross-service provider-configuration read ---
     # Review Service remains the ONE persistent provider-config source of
     # truth (`review.ai_provider_configs`, admin-managed). GMB reads the

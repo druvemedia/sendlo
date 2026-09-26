@@ -15,9 +15,11 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, Field, StringConstraints, computed_field
+from pydantic import BaseModel, Field, StringConstraints, computed_field, field_validator
 
 from app.models.business_context import LANGUAGE_MAX_LENGTH, SHORT_TEXT_MAX_LENGTH
+from app.services.schedule_time import validate_time_zone
+from sendlo_shared.exceptions import ValidationException
 
 # `max_length` counts characters (code points), which is what PostgreSQL `varchar(n)` counts too.
 ShortText = Annotated[str, StringConstraints(max_length=SHORT_TEXT_MAX_LENGTH)]
@@ -39,6 +41,23 @@ class BusinessContextUpsertRequest(BaseModel):
     preferred_phrases: list[ShortText] | None = None
     sign_off: ShortText | None = None
     escalation_contact: ShortText | None = None
+    # GMB-10F: the owner's default IANA timezone for this location (e.g.
+    # "Asia/Kolkata"); `null` clears it. Only a real tz-database name is
+    # accepted — never an offset, an abbreviation, or a value guessed from the
+    # address. It is the default for new schedules; existing schedules keep the
+    # zone they were created under.
+    time_zone: str | None = Field(default=None, max_length=64)
+
+    @field_validator("time_zone")
+    @classmethod
+    def _valid_iana_zone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            validate_time_zone(value)
+        except ValidationException as exc:
+            raise ValueError(str(exc.message)) from None
+        return value
 
 
 class BusinessContextResponse(BaseModel):
@@ -53,6 +72,8 @@ class BusinessContextResponse(BaseModel):
     preferred_phrases: list[str] | None
     sign_off: str | None
     escalation_contact: str | None
+    # GMB-10F (additive): the owner's default IANA timezone, or null if never set.
+    time_zone: str | None = None
     created_by_admin_id: UUID | None
     updated_at: datetime
 

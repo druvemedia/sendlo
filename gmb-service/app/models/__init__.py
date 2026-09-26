@@ -11,6 +11,7 @@ from app.models.enums import (
 from app.models.gmb_account import GmbAccount
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
+from app.models.gmb_post_schedule import GmbPostSchedule
 from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
 from app.models.gmb_review import GmbReview
 from app.models.oauth_state import OAuthState
@@ -25,6 +26,7 @@ __all__ = [
     "GmbLocation",
     "GmbPostGenerationAttempt",
     "GmbPostGenerationStatus",
+    "GmbPostSchedule",
     "GmbPostType",
     "GmbReplyAutomationConsent",
     "GmbReplyGenerationAttempt",

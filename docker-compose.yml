@@ -287,6 +287,24 @@ services:
       - ./gmb-service/.env
     healthcheck: *worker-healthcheck
 
+  # GMB-10F: one-time Local Post scheduling. A periodic DB-scan worker (no
+  # RabbitMQ): marks overdue schedules MISSED, recovers abandoned claims, and
+  # atomically claims due schedules, delegating to the existing post publish
+  # path — see gmb-service/app/workers/post_schedule_worker.py. Separate
+  # process (same image) so a slow Google call never affects the API or any
+  # other worker; safe to run more than one replica (the claim is a
+  # conditional DB update).
+  gmb-post-schedule-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: gmb-service/Dockerfile
+    container_name: sendlo-gmb-post-schedule-worker
+    command: ["python", "-m", "app.workers.post_schedule_worker"]
+    env_file:
+      - ./gmb-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- WhatsApp Channel (Phase 1A) ---
   # Manual connection only (System User access token + WABA id +
   # phone_number_id, pasted in directly) — no Embedded Signup, no webhook

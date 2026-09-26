@@ -34,6 +34,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from app.core.config import get_settings
+from app.schemas.post_schedule import GmbPostScheduleResponse
 from app.models.enums import GmbPostCtaActionType, GmbPostType
 
 
@@ -92,6 +93,13 @@ class GmbPostResponse(BaseModel):
     # UNCONFIRMED | TEXT_ONLY_NO_IMAGE | TEXT_ONLY_INELIGIBLE |
     # TEXT_ONLY_OBJECT_MISSING | TEXT_ONLY_MEDIA_REJECTED. Never carries a URL, key or bucket.
     google_media_status: str | None = None
+
+    # --- GMB-10F (additive, read-only): the post's most recent one-time schedule ---
+    # `null` for a never-scheduled post, and also when the latest schedule was
+    # CANCELLED (the post is then effectively unscheduled; the cancel/edit/
+    # publish-now response that cancelled it already told the client). Filled by
+    # the route layer (`app/api/v1/posts.py`), never a database column here.
+    schedule: GmbPostScheduleResponse | None = None
 
     @computed_field  # type: ignore[prop-decorator]
     @property

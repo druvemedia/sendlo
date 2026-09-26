@@ -50,6 +50,29 @@ class GmbPostGenerationAttemptRepository:
             await self._apply_content_expiry(row, now=now)
         return row
 
+    async def get_by_id(self, post_id: uuid.UUID) -> GmbPostGenerationAttempt | None:
+        """GMB-10F: worker-side read by id (no owner scoping — the schedule
+        row already names the post), always refreshed from the database."""
+        stmt = (
+            select(GmbPostGenerationAttempt)
+            .where(GmbPostGenerationAttempt.id == post_id)
+            .execution_options(populate_existing=True)
+        )
+        return await self._session.scalar(stmt)
+
+    async def lock_for_update(self, post_id: uuid.UUID) -> GmbPostGenerationAttempt | None:
+        """GMB-10F: `SELECT ... FOR UPDATE` on the post row, refreshing the
+        in-memory copy (`populate_existing`). Serialises schedule-create /
+        edit / publish-now decisions about ONE post at the database level (the
+        Redis lock guarding those operations fails open)."""
+        stmt = (
+            select(GmbPostGenerationAttempt)
+            .where(GmbPostGenerationAttempt.id == post_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return await self._session.scalar(stmt)
+
     async def list_for_location(
         self, *, gmb_location_id: uuid.UUID, offset: int, limit: int
     ) -> tuple[list[GmbPostGenerationAttempt], int]:

@@ -243,4 +243,5 @@ async def test_existing_context_response_shape_is_only_extended_never_changed(db
         "gmb_location_id", "business_name", "category", "description", "brand_tone", "language",
         "brand_instructions", "forbidden_topics", "preferred_phrases", "sign_off", "escalation_contact",
         "created_by_admin_id", "updated_at", "has_logo",
+        "time_zone",  # GMB-10F: one additive, nullable field; no existing field changed or removed
     }

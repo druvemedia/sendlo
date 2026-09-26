@@ -64,6 +64,14 @@ class GmbBusinessContext(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # — thumbnails are then generated without one; a logo is never invented.
     logo_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
+    # GMB-10F: the owner's default IANA timezone for this location (e.g.
+    # "Asia/Kolkata"). Neither Sendlo nor Google's Business Information API
+    # stores one, and it is never guessed from the address, a UTC offset or the
+    # browser — only an explicit owner value. Sendlo-owned (not Google Content,
+    # so never cleared by the retention sweep). Each schedule COPIES the zone it
+    # was created under, so editing this never moves an existing schedule.
+    time_zone: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
     # No FK to auth.users — same cross-schema convention as `user_id`
     # elsewhere; this is the admin-service admin user's id, not a creator's.
     created_by_admin_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)

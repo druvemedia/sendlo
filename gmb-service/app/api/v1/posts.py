@@ -17,11 +17,18 @@ import uuid
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import get_current_user_id, get_post_generation_service, get_post_publishing_service
+from app.api.deps import (
+    get_current_user_id,
+    get_post_generation_service,
+    get_post_publishing_service,
+    get_post_schedule_service,
+)
 from app.core.redis import redis_client
 from app.schemas.post import GmbPostEditRequest, GmbPostGenerateRequest, GmbPostResponse
+from app.schemas.post_schedule import GmbPostRescheduleRequest, GmbPostScheduleRequest, GmbPostScheduleResponse
 from app.services.gmb_post_generation_service import GmbPostGenerationService
 from app.services.gmb_post_publishing_service import GmbPostPublishingService
+from app.services.gmb_post_schedule_service import GmbPostScheduleService
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import ResponseMetadata, success_response
 
@@ -50,6 +57,28 @@ post_approve_rate_limit = build_rate_limit_dependency(
 post_publish_rate_limit = build_rate_limit_dependency(
     redis_client, limit=10, window_seconds=60, scope="gmb-post-publish"
 )
+
+
+# GMB-10F: scheduling writes — DB-only (no Google call), each its own scope so a
+# burst of one cannot exhaust another; same `build_rate_limit_dependency`.
+post_schedule_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=10, window_seconds=60, scope="gmb-post-schedule"
+)
+post_reschedule_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=10, window_seconds=60, scope="gmb-post-reschedule"
+)
+post_schedule_cancel_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=20, window_seconds=60, scope="gmb-post-schedule-cancel"
+)
+
+
+async def _post_payload(row, schedules: GmbPostScheduleService) -> dict:
+    """`GmbPostResponse` plus the additive GMB-10F `schedule` (the post's latest
+    schedule, `null` if none or CANCELLED)."""
+    dto = GmbPostResponse.model_validate(row)
+    schedule = await schedules.latest_for_post(row.id)
+    dto.schedule = GmbPostScheduleResponse.model_validate(schedule) if schedule is not None else None
+    return dto.model_dump(mode="json")
 
 
 @router.post(
@@ -82,13 +111,21 @@ async def list_posts(
     page_size: int = Query(default=20, ge=1, le=100),
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: GmbPostGenerationService = Depends(get_post_generation_service),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
 ) -> dict:
     offset = (page - 1) * page_size
     posts, total = await service.list_for_location(
         user_id=user_id, location_id=location_id, offset=offset, limit=page_size
     )
+    latest = await schedules.latest_for_posts([p.id for p in posts])
+    items = []
+    for p in posts:
+        dto = GmbPostResponse.model_validate(p)
+        sched = latest.get(p.id)
+        dto.schedule = GmbPostScheduleResponse.model_validate(sched) if sched is not None else None
+        items.append(dto.model_dump(mode="json"))
     return success_response(
-        data=[GmbPostResponse.model_validate(p).model_dump(mode="json") for p in posts],
+        data=items,
         metadata=ResponseMetadata(page=page, page_size=page_size, total=total),
     )
 
@@ -98,9 +135,10 @@ async def get_post(
     post_id: uuid.UUID,
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: GmbPostGenerationService = Depends(get_post_generation_service),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
 ) -> dict:
     row = await service.get(user_id=user_id, post_id=post_id)
-    return success_response(data=GmbPostResponse.model_validate(row).model_dump(mode="json"))
+    return success_response(data=await _post_payload(row, schedules))
 
 
 @router.put("/gmb/posts/{post_id}", dependencies=[Depends(post_edit_rate_limit)])
@@ -109,6 +147,7 @@ async def edit_post(
     body: GmbPostEditRequest,
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: GmbPostPublishingService = Depends(get_post_publishing_service),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
 ) -> dict:
     """GMB-6: the business owner edits the draft. Reverts a PUBLISHED/
     PUBLISH_FAILED post back to EDITED — the only sanctioned way out of
@@ -127,7 +166,7 @@ async def edit_post(
         cta_action_type=body.cta_action_type.value if body.cta_action_type else None,
         cta_url=body.cta_url,
     )
-    return success_response(data=GmbPostResponse.model_validate(row).model_dump(mode="json"))
+    return success_response(data=await _post_payload(row, schedules))
 
 
 @router.post("/gmb/posts/{post_id}/approve", dependencies=[Depends(post_approve_rate_limit)])
@@ -135,12 +174,13 @@ async def approve_post(
     post_id: uuid.UUID,
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: GmbPostPublishingService = Depends(get_post_publishing_service),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
 ) -> dict:
     """GMB-6: the business owner approves the current draft's exact
     content for a future Google-publishing operation. Never calls
     Google."""
     row = await service.approve(user_id=user_id, post_id=post_id)
-    return success_response(data=GmbPostResponse.model_validate(row).model_dump(mode="json"))
+    return success_response(data=await _post_payload(row, schedules))
 
 
 @router.post("/gmb/posts/{post_id}/publish", dependencies=[Depends(post_publish_rate_limit)])
@@ -148,10 +188,74 @@ async def publish_post(
     post_id: uuid.UUID,
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: GmbPostPublishingService = Depends(get_post_publishing_service),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
 ) -> dict:
     """GMB-6: publishes the current APPROVED post's approved content to
     Google's Local Posts API. Takes no request body — see this module's
     own docstring for why that's a deliberate, structural anti-bypass
-    property, not an oversight."""
+    property, not an oversight.
+
+    GMB-10F: publish-now atomically supersedes a SCHEDULED schedule of the post
+    (and is refused with a 409 if the scheduler is already publishing it)."""
     row = await service.publish(user_id=user_id, post_id=post_id)
-    return success_response(data=GmbPostResponse.model_validate(row).model_dump(mode="json"))
+    return success_response(data=await _post_payload(row, schedules))
+
+
+# ---------------------------------------------------------------------------
+# GMB-10F: one-time scheduling (Sendlo-owned; nothing is sent to Google until
+# the worker publishes at the due time). The location is always derived from
+# the post — the request bodies forbid extra fields such as `location_id`.
+# ---------------------------------------------------------------------------
+@router.post("/gmb/posts/{post_id}/schedule", dependencies=[Depends(post_schedule_rate_limit)])
+async def schedule_post(
+    post_id: uuid.UUID,
+    body: GmbPostScheduleRequest,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+) -> dict:
+    """Schedule an APPROVED Update post for a future local time. Scheduling never
+    implies approval."""
+    row = await schedules.create(
+        user_id=user_id,
+        post_id=post_id,
+        scheduled_for_local=body.scheduled_for_local,
+        time_zone=body.time_zone,
+    )
+    return success_response(
+        message="Post scheduled", data=GmbPostScheduleResponse.model_validate(row).model_dump(mode="json")
+    )
+
+
+@router.put("/gmb/posts/{post_id}/schedule", dependencies=[Depends(post_reschedule_rate_limit)])
+async def reschedule_post(
+    post_id: uuid.UUID,
+    body: GmbPostRescheduleRequest,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+) -> dict:
+    """Move a SCHEDULED schedule (same row, `version` bumped). A stale `version`
+    is a 409."""
+    row = await schedules.reschedule(
+        user_id=user_id,
+        post_id=post_id,
+        scheduled_for_local=body.scheduled_for_local,
+        time_zone=body.time_zone,
+        version=body.version,
+    )
+    return success_response(
+        message="Schedule updated", data=GmbPostScheduleResponse.model_validate(row).model_dump(mode="json")
+    )
+
+
+@router.delete("/gmb/posts/{post_id}/schedule", dependencies=[Depends(post_schedule_cancel_rate_limit)])
+async def cancel_post_schedule(
+    post_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+) -> dict:
+    """Cancel a SCHEDULED schedule. Idempotent when already cancelled; a 409 once
+    the scheduler is publishing it or it has finished."""
+    row = await schedules.cancel(user_id=user_id, post_id=post_id)
+    return success_response(
+        message="Schedule cancelled", data=GmbPostScheduleResponse.model_validate(row).model_dump(mode="json")
+    )

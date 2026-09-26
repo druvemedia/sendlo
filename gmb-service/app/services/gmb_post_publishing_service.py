@@ -100,6 +100,23 @@ automatically. Recovery is the same as for every other ambiguous outcome: the
 owner verifies on Google and explicitly `edit()`s. There is deliberately no
 content- or list-based matching against Google's posts.
 
+--- Scheduling interaction (GMB-10F) ---
+A one-time schedule (`GmbPostSchedule`, see `gmb_post_schedule_service`) is a
+separate entity; this service stays the ONLY code path that creates a Google
+post. Two owner operations interact with an ACTIVE schedule, both through the
+schedule repository's conditional updates (never a blind write):
+  * `edit()` of a post with a SCHEDULED schedule cancels it (`POST_EDITED`) in
+    the same transaction and reverts the post to EDITED (content changed, so
+    re-approval and a NEW schedule are required); if the schedule is already
+    PUBLISHING the edit is refused with a 409;
+  * `publish()` (publish-now) supersedes a SCHEDULED schedule (`SUPERSEDED`)
+    and then publishes exactly as before; if the schedule is already
+    PUBLISHING the request is refused with a 409. The scheduler worker calls
+    `publish_scheduled()` after its own atomic claim, which skips
+    that supersede step and nothing else.
+A post with no schedule (or a service built without a schedule repository)
+behaves exactly as it did before 10F.
+
 --- Retention ---
 `google_post_resource_id` is treated as Business Profile API Content, same
 "no identifier exemption" policy already locked for review/location
@@ -121,6 +138,7 @@ from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_post_schedule_repository import GmbPostScheduleRepository
 from app.repositories.gmb_post_generation_attempt_repository import (
     GmbPostGenerationAttemptRepository,
 )
@@ -217,6 +235,14 @@ _PUBLISH_UNKNOWN_MESSAGE = (
     "be edited and republished — it cannot be retried automatically"
 )
 
+_SCHEDULE_PUBLISHING_EDIT_MESSAGE = (
+    "This post is being published by its schedule right now and cannot be edited; "
+    "check its status again in a moment"
+)
+_SCHEDULE_PUBLISHING_NOW_MESSAGE = (
+    "This post is already being published by its schedule; check its status again in a moment"
+)
+
 _TITLE_MAX_CHARS = 255
 _CTA_MAX_CHARS = 255
 
@@ -270,6 +296,7 @@ class GmbPostPublishingService:
         oauth_service: GmbOAuthService,
         google_client: GoogleBusinessProfileClient,
         image_store: PostImageStore | None = None,
+        schedule_repo: GmbPostScheduleRepository | None = None,
     ) -> None:
         self._db = db
         self._settings = settings
@@ -282,6 +309,9 @@ class GmbPostPublishingService:
         self._google = google_client
         # GMB-10E: optional — `None` (every pre-10E caller) means text-only.
         self._image_store = image_store
+        # GMB-10F: optional — `None` (every pre-10F caller) means "no schedule
+        # interaction", i.e. exactly the previous behaviour.
+        self._schedules = schedule_repo
 
     # ------------------------------------------------------------------
     async def _locked_post(
@@ -397,6 +427,20 @@ class GmbPostPublishingService:
             if not ok:
                 raise ValidationException(f"Invalid structured CTA ({reason})")
 
+            if self._schedules is not None:
+                # GMB-10F: serialise with schedule create/claim on the post row,
+                # then cancel an ACTIVE schedule (the approved content is about
+                # to change, so the old approval and its time no longer apply).
+                # Refused while the scheduler is publishing.
+                await self._attempts.lock_for_update(post.id)
+                outcome = await self._schedules.cancel_scheduled_for_post(
+                    post.id,
+                    reason="POST_EDITED",
+                    message="The post was edited, so its schedule was cancelled; approve it again and schedule a new time",
+                )
+                if outcome == "publishing":
+                    raise ConflictException(_SCHEDULE_PUBLISHING_EDIT_MESSAGE)
+
             post.edited_title = title
             post.edited_body = body
             post.edited_cta_text = cta_text
@@ -481,6 +525,18 @@ class GmbPostPublishingService:
     # `GoogleBusinessProfileClient.create_local_post`.
     # ------------------------------------------------------------------
     async def publish(self, *, user_id: uuid.UUID, post_id: uuid.UUID) -> GmbPostGenerationAttempt:
+        """Publish-now (unchanged signature: no free-text parameter)."""
+        return await self._publish_impl(user_id=user_id, post_id=post_id, from_schedule=False)
+
+    async def publish_scheduled(self, *, user_id: uuid.UUID, post_id: uuid.UUID) -> GmbPostGenerationAttempt:
+        """GMB-10F: used ONLY by the schedule worker, after its own atomic claim
+        of the schedule row. Identical to `publish` except it skips the
+        publish-now supersede step."""
+        return await self._publish_impl(user_id=user_id, post_id=post_id, from_schedule=True)
+
+    async def _publish_impl(
+        self, *, user_id: uuid.UUID, post_id: uuid.UUID, from_schedule: bool
+    ) -> GmbPostGenerationAttempt:
         post, lock_key, should_release = await self._locked_post(
             user_id=user_id, post_id=post_id, allowed_statuses=_PUBLISHABLE_WORKFLOW_STATES
         )
@@ -488,6 +544,22 @@ class GmbPostPublishingService:
             if post.workflow_status == GmbPostWorkflowStatus.PUBLISHED.value:
                 # Idempotent short-circuit — no further Google call.
                 return post
+
+            if self._schedules is not None and not from_schedule:
+                # GMB-10F publish-now: atomically supersede a SCHEDULED schedule
+                # (whichever of this and the worker's claim commits first wins;
+                # the loser gets zero rows / a 409). Refuse if the worker already
+                # claimed it — the post is being published by the schedule.
+                await self._attempts.lock_for_update(post.id)
+                if post.workflow_status not in _PUBLISHABLE_WORKFLOW_STATES:  # changed since the first read
+                    raise ConflictException("This post must be approved before it can be published")
+                outcome = await self._schedules.cancel_scheduled_for_post(
+                    post.id,
+                    reason="SUPERSEDED",
+                    message="The post was published immediately, replacing its schedule",
+                )
+                if outcome == "publishing":
+                    raise ConflictException(_SCHEDULE_PUBLISHING_NOW_MESSAGE)
 
             if post.post_type != GmbPostType.UPDATE:
                 # GMB-6 FIX-A: accurate per-type reasoning — EVENT needs a

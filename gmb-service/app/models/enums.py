@@ -353,3 +353,39 @@ class GmbPostCtaActionType(str, Enum):
     LEARN_MORE = "LEARN_MORE"
     SIGN_UP = "SIGN_UP"
     CALL = "CALL"
+
+
+class GmbPostScheduleStatus(str, Enum):
+    """GMB-10F: lifecycle of ONE one-time schedule (`GmbPostSchedule`) — the
+    owner's intention to publish an APPROVED post at a future instant. Stored
+    as a plain string (same growth reasoning as `GmbPostWorkflowStatus`).
+    Entirely separate from the post's own `workflow_status`: a scheduled post
+    stays `APPROVED` until the worker actually publishes it.
+
+      SCHEDULED  waiting for `scheduled_for`; editable/cancellable.
+      PUBLISHING claimed by the worker (atomic DB claim); no owner mutation
+                 (edit / cancel / reschedule / publish-now) can succeed.
+      PUBLISHED  terminal — the existing 10E publish path created the post.
+      FAILED     terminal — a definitive failure (publish rejected, or a
+                 fire-time precondition such as IMAGE_UNAVAILABLE /
+                 LOCATION_CONTENT_EXPIRED failed). Never auto-retried.
+      UNKNOWN    terminal — the Google create outcome is ambiguous
+                 (mirrors the post's `PUBLISH_UNKNOWN`); never auto-retried.
+      CANCELLED  terminal — owner cancel, superseded by publish-now, or the
+                 post was edited.
+      MISSED     terminal — the due time passed by more than the grace window
+                 without a claim (worker outage); never published late.
+    """
+
+    SCHEDULED = "SCHEDULED"
+    PUBLISHING = "PUBLISHING"
+    PUBLISHED = "PUBLISHED"
+    FAILED = "FAILED"
+    UNKNOWN = "UNKNOWN"
+    CANCELLED = "CANCELLED"
+    MISSED = "MISSED"
+
+
+#: The two statuses that count as an "active" schedule — the partial unique
+#: index `uq_gmb_post_schedules_active_per_post` is defined over exactly these.
+ACTIVE_SCHEDULE_STATUSES = (GmbPostScheduleStatus.SCHEDULED.value, GmbPostScheduleStatus.PUBLISHING.value)

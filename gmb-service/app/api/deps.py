@@ -16,6 +16,7 @@ from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_post_generation_attempt_repository import (
     GmbPostGenerationAttemptRepository,
 )
+from app.repositories.gmb_post_schedule_repository import GmbPostScheduleRepository
 from app.repositories.gmb_reply_generation_attempt_repository import (
     GmbReplyGenerationAttemptRepository,
 )
@@ -31,6 +32,7 @@ from app.services.gmb_post_generation_service import GmbPostGenerationService
 from app.services.gmb_post_image_service import GmbPostImageService
 from app.services.image.image_storage import MinioPostImageStore
 from app.services.gmb_post_publishing_service import GmbPostPublishingService
+from app.services.gmb_post_schedule_service import GmbPostScheduleService
 from app.services.gmb_reply_generation_service import GmbReplyGenerationService
 from app.services.location_service import LocationService
 from app.services.oauth_service import GmbOAuthService
@@ -184,6 +186,24 @@ def get_post_publishing_service(db: AsyncSession = Depends(get_db)) -> GmbPostPu
         oauth_service=get_oauth_service(db),
         google_client=google_client,
         # GMB-10E: same singleton store the image service uses.
+        image_store=_get_post_image_store(),
+        # GMB-10F: edit / publish-now interact with an active schedule.
+        schedule_repo=GmbPostScheduleRepository(db),
+    )
+
+
+def get_post_schedule_service(db: AsyncSession = Depends(get_db)) -> GmbPostScheduleService:
+    """GMB-10F: owner-facing schedule create/reschedule/cancel + reads. No
+    publishing service here — only the worker executes schedules."""
+    return GmbPostScheduleService(
+        db=db,
+        settings=settings,
+        redis_client=redis_client,
+        schedule_repo=GmbPostScheduleRepository(db),
+        attempt_repo=GmbPostGenerationAttemptRepository(db),
+        location_repo=GmbLocationRepository(db),
+        account_repo=GmbAccountRepository(db),
+        context_repo=BusinessContextRepository(db),
         image_store=_get_post_image_store(),
     )
 

@@ -26,6 +26,13 @@
   only `gmb-post-images/thumbnails/<40 hex>.jpg` (GET/HEAD) so Google can
   fetch a Local Post's generated thumbnail as `media[].sourceUrl`; the logo
   bucket has no route. See `docs/GMB_FRONTEND_INTEGRATION.md` §27.13.)*
+  *(Update, GMB-10F: a new worker process `gmb-post-schedule-worker` (same
+  `gmb-service` image, `python -m app.workers.post_schedule_worker`) publishes
+  one-time scheduled Local Posts. It is a Postgres + Redis + Google DB-scan
+  worker — no RabbitMQ — that claims due rows with a conditional UPDATE, so
+  several replicas may run. Requires `tzdata` (in `gmb-service/requirements.txt`)
+  because the slim image ships no zone database. Details and settings:
+  `docs/GMB_FRONTEND_INTEGRATION.md` §27.14.)*
 - **Nginx**: process-wide hardening (`server_tokens off`, gzip, a
   10-second DNS `resolver` pointed at Docker's embedded DNS so container
   IPs are re-resolved rather than cached for the worker's lifetime — fixed
