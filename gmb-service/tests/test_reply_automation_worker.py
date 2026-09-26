@@ -317,3 +317,214 @@ async def test_per_location_cap_bounds_one_cycle(fake_google):
         assert processed == 1  # bounded to the per-location cap, not all 3
     finally:
         await _cleanup(location_id, account_id)
+
+
+# ----------------------------------------------------------------------
+# Hot-loop fix: cap-exhausted reviews are not candidates; the loop sleeps
+# when nothing made progress.
+# ----------------------------------------------------------------------
+async def _exhaust_automation_attempts(review_id: uuid.UUID, location_id: uuid.UUID) -> None:
+    from app.models.enums import GmbReplyGenerationStatus
+    from app.repositories.gmb_reply_generation_attempt_repository import (
+        GmbReplyGenerationAttemptRepository,
+    )
+
+    async with database.session_scope() as session:
+        attempts = GmbReplyGenerationAttemptRepository(session)
+        for _ in range(get_settings().gmb_reply_automation_max_attempts_per_review):
+            await attempts.create(
+                gmb_review_id=review_id,
+                gmb_location_id=location_id,
+                attempt=await attempts.next_attempt(review_id),
+                status=GmbReplyGenerationStatus.FAILED,
+                origin="AUTOMATION",
+                hold_reason="GENERATION_FAILED",
+                error_kind="TIMEOUT",
+                failed_at=datetime.now(timezone.utc),
+            )
+
+
+async def _add_review(location_id: uuid.UUID, google_review_id: str, *, created: datetime) -> uuid.UUID:
+    async with database.session_scope() as session:
+        location = await GmbLocationRepository(session).get_by_id(location_id)
+        review, _, _ = await GmbReviewRepository(session).upsert_from_google(
+            gmb_location_id=location_id,
+            google_review_id=google_review_id,
+            google_review_resource=f"{location.google_location_resource}/reviews/{google_review_id}",
+            reviewer_display_name="Second Reviewer", reviewer_profile_photo_url=None, reviewer_anonymous=False,
+            star_rating=5, comment="Lovely staff and a wonderful atmosphere, thank you!",
+            google_create_time=created, google_update_time=created, google_reply_comment=None,
+            google_reply_update_time=None, google_reply_state=None, google_policy_violation=None,
+            google_review_reply_url=None, last_synced_at=created,
+            content_retention_expires_at=datetime.now(timezone.utc) + timedelta(days=30),
+        )
+        return review.id
+
+
+async def test_a_cap_exhausted_review_is_not_selected_locked_or_processed(fake_google, monkeypatch, caplog):
+    import logging
+
+    from app.services.gmb_reply_generation_service import GmbReplyGenerationService
+
+    caplog.set_level(logging.INFO)
+    location_id, account_id, review_id, _resource = await _create_consented_location()
+    try:
+        await _exhaust_automation_attempts(review_id, location_id)
+        entered: list[uuid.UUID] = []
+        real = GmbReplyGenerationService.automate_review
+
+        async def _spy(self, *, review_id, location_id):  # noqa: ANN001
+            entered.append(review_id)
+            return await real(self, review_id=review_id, location_id=location_id)
+
+        monkeypatch.setattr(GmbReplyGenerationService, "automate_review", _spy)
+
+        attempted, progressed = await reply_automation_worker.run_pass(settings=get_settings())
+
+        assert (attempted, progressed) == (0, 0)  # 24: never entered automation / acquired its lock
+        assert entered == []
+        assert not [r for r in caplog.records if "held_rate_limited" in r.getMessage()]  # 25
+        assert fake_google.get_review_calls == 0 and fake_google.update_review_reply_calls == 0
+    finally:
+        await _cleanup(location_id, account_id)
+
+
+async def test_an_exhausted_review_does_not_starve_a_fresh_one_at_the_same_location(fake_google):
+    settings = get_settings().model_copy(update={"gmb_reply_automation_per_location_max_per_cycle": 1})
+    location_id, account_id, old_review_id, _old = await _create_consented_location()
+    try:
+        # The seeded review is the OLDEST (created "now"); make the new one strictly newer.
+        await _exhaust_automation_attempts(old_review_id, location_id)
+        new_review_id = await _add_review(
+            location_id, "rev-fresh", created=datetime.now(timezone.utc) + timedelta(minutes=1)
+        )
+
+        attempted, progressed = await reply_automation_worker.run_pass(settings=settings)
+
+        assert (attempted, progressed) == (1, 1)  # 28: the per-location slot went to the fresh review
+        assert fake_google.update_review_reply_calls == 1
+        assert fake_google.update_review_reply_call_log[0][0].endswith("/reviews/rev-fresh")
+        async with database.session_scope() as session:
+            from app.repositories.gmb_reply_generation_attempt_repository import (
+                GmbReplyGenerationAttemptRepository,
+            )
+
+            current = await GmbReplyGenerationAttemptRepository(session).get_current(new_review_id)
+            assert current is not None and current.workflow_status == "PUBLISHED"
+    finally:
+        await _cleanup(location_id, account_id)
+
+
+async def test_run_pass_reports_progress_for_real_work(fake_google):
+    location_id, account_id, _review_id, _resource = await _create_consented_location()
+    try:
+        assert await reply_automation_worker.run_pass(settings=get_settings()) == (1, 1)  # 27
+    finally:
+        await _cleanup(location_id, account_id)
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ({"status": "skipped", "review_id": "x"}, False),
+        ({"status": "held", "hold_reason": "MAX_ATTEMPTS_EXCEEDED", "review_id": "x"}, False),
+        ({"status": "held", "hold_reason": "REDIS_UNAVAILABLE", "review_id": "x"}, False),
+        ({"status": "held", "hold_reason": "LOCATION_UNAVAILABLE", "review_id": "x"}, False),
+        ({"status": "held", "hold_reason": "GOOGLE_REVIEW_READ_NOT_FOUND", "review_id": "x"}, True),
+        ({"status": "held", "hold_reason": "PUBLISH_FAILED", "review_id": "x"}, True),
+        ({"status": "held", "hold_reason": "CONSENT_REVOKED", "reply": {"attempt": 1}}, True),  # persisted on an attempt
+        ({"status": "ready", "reply": {"workflow_status": "PUBLISHED"}}, True),
+        (RuntimeError("crash"), False),
+    ],
+)
+async def test_made_progress_classification(result, expected):
+    assert reply_automation_worker._made_progress(result) is expected
+
+
+async def test_the_loop_sleeps_between_passes_when_nothing_makes_progress(monkeypatch):
+    import asyncio
+
+    calls = 0
+
+    async def _idle_pass(*, settings):  # noqa: ARG001
+        nonlocal calls
+        calls += 1
+        return 3, 0  # candidates exist but none changed anything (the old hot loop)
+
+    monkeypatch.setattr(reply_automation_worker, "run_pass", _idle_pass)
+    settings = get_settings().model_copy(update={"gmb_reply_automation_poll_interval_seconds": 0.25})
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(reply_automation_worker.run_loop(settings=settings, shutdown=shutdown))
+    await asyncio.sleep(0.9)
+    shutdown.set()
+    await asyncio.wait_for(task, timeout=2)
+
+    assert 2 <= calls <= 6  # 26: ~1 pass per poll interval, not thousands
+
+
+async def test_the_loop_keeps_draining_a_backlog_without_sleeping_while_progress_is_made(monkeypatch):
+    import asyncio
+
+    calls = 0
+
+    async def _busy_pass(*, settings):  # noqa: ARG001
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0)
+        return 2, 2
+
+    monkeypatch.setattr(reply_automation_worker, "run_pass", _busy_pass)
+    settings = get_settings().model_copy(update={"gmb_reply_automation_poll_interval_seconds": 5.0})
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(reply_automation_worker.run_loop(settings=settings, shutdown=shutdown))
+    await asyncio.sleep(0.2)
+    shutdown.set()
+    await asyncio.wait_for(task, timeout=2)
+
+    assert calls > 20  # normal-work cadence unchanged: back-to-back while there is progress
+
+
+class _UnreachableRedis:
+    """Fail-closed lock backend is down: `automate_review` must hold `REDIS_UNAVAILABLE`
+    (persisting nothing) — the archetypal 'candidate exists but nothing can progress' case."""
+
+    async def acquire_idempotency_lock(self, key, ttl_seconds):  # noqa: ARG002
+        raise ConnectionError("redis down")
+
+    async def release_idempotency_lock(self, key):  # noqa: ARG002
+        return None
+
+    async def close(self):
+        return None
+
+
+async def test_a_real_candidate_that_changes_nothing_reports_no_progress_and_the_real_loop_sleeps(
+    fake_google, monkeypatch
+):
+    import asyncio
+
+    monkeypatch.setattr(reply_automation_worker, "redis_client", _UnreachableRedis())
+    location_id, account_id, review_id, _resource = await _create_consented_location()
+    try:
+        assert await reply_automation_worker.run_pass(settings=get_settings()) == (1, 0)  # selected, no progress
+        assert fake_google.get_review_calls == 0 and fake_google.update_review_reply_calls == 0
+
+        passes = 0
+        real_pass = reply_automation_worker.run_pass
+
+        async def _counting_pass(*, settings):
+            nonlocal passes
+            passes += 1
+            return await real_pass(settings=settings)
+
+        monkeypatch.setattr(reply_automation_worker, "run_pass", _counting_pass)
+        settings = get_settings().model_copy(update={"gmb_reply_automation_poll_interval_seconds": 0.3})
+        shutdown = asyncio.Event()
+        task = asyncio.create_task(reply_automation_worker.run_loop(settings=settings, shutdown=shutdown))
+        await asyncio.sleep(1.0)
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=3)
+
+        assert 2 <= passes <= 6  # ~one pass per poll interval; before the fix this spun continuously
+    finally:
+        await _cleanup(location_id, account_id)

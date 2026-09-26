@@ -181,6 +181,40 @@ class GmbReplyApprovedBy(str, Enum):
     AUTOMATION_RULE = "AUTOMATION_RULE"
 
 
+class GmbReviewNotFoundHold(str, Enum):
+    """`GmbReplyGenerationAttempt.hold_reason` values written when Google
+    answers a review-resource request with HTTP 404. Plain strings on a
+    plain `String(64)` column (see that column's docstring) — no migration.
+
+    A 404 on `reviews.get` / `reviews.updateReply` is NOT proof the review
+    is gone: production showed reviews that the LATEST review-sync returned
+    but whose exact resource 404'd on GET, and one that 404'd on
+    `updateReply` after GET succeeded. So none of these values mean
+    "deleted" — they mean "Google would not resolve this review resource
+    right now" and never trigger deletion, a retention change or a new AI
+    generation. The `workflow_status` stays `PUBLISH_FAILED` (unchanged
+    owner-facing contract); this is layered on top of it.
+
+    - `READ`  — `reviews.get` (the pre-publish read) returned 404.
+    - `REPLY` — `reviews.updateReply` returned 404 after the read succeeded.
+    - `PERSISTENT` — automation already made its one recovery publish (after
+      a later successful review sync) and Google still returned 404. Final
+      for automation; only the owner's manual publish can act on it.
+
+    `READ`/`REPLY` are RECOVERABLE: after a later successful sync that
+    returned the review again, the scanner may re-run the publish of the
+    SAME approved attempt exactly once (no AI, no new attempt).
+    """
+
+    READ = "GOOGLE_REVIEW_READ_NOT_FOUND"
+    REPLY = "GOOGLE_REVIEW_REPLY_NOT_FOUND"
+    PERSISTENT = "GOOGLE_REVIEW_NOT_FOUND_PERSISTENT"
+
+
+REVIEW_404_RECOVERABLE_HOLDS = frozenset({GmbReviewNotFoundHold.READ.value, GmbReviewNotFoundHold.REPLY.value})
+REVIEW_404_HOLDS = REVIEW_404_RECOVERABLE_HOLDS | {GmbReviewNotFoundHold.PERSISTENT.value}
+
+
 class GmbPostType(str, Enum):
     """Google Business Profile post categories generation supports
     (AI-COMMON-4). A deliberately small, closed set of the three

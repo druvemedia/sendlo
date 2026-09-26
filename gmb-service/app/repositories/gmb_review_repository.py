@@ -13,8 +13,16 @@ from datetime import datetime
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
-from app.models.enums import GmbReplyGenerationStatus, GmbReplyOrigin, GmbReplyWorkflowStatus
+from app.models.enums import (
+    REVIEW_404_HOLDS,
+    REVIEW_404_RECOVERABLE_HOLDS,
+    GmbReplyApprovedBy,
+    GmbReplyGenerationStatus,
+    GmbReplyOrigin,
+    GmbReplyWorkflowStatus,
+)
 from app.models.gmb_account import GmbAccount
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
@@ -148,7 +156,12 @@ class GmbReviewRepository:
         return review
 
     async def list_eligible_for_automation(
-        self, gmb_location_id: uuid.UUID, *, now: datetime, limit: int
+        self,
+        gmb_location_id: uuid.UUID,
+        *,
+        now: datetime,
+        limit: int,
+        max_automation_attempts: int | None = None,
     ) -> list[GmbReview]:
         """GMB-9F (FIX-1 broadened this to two rating bands): candidate
         reviews for the automation scanner within ONE already-eligible
@@ -189,6 +202,27 @@ class GmbReviewRepository:
         column check — no join, no subquery, no per-review Google call —
         so this exclusion costs nothing beyond what the query already scans.
 
+        Attempt cap (`max_automation_attempts`, the worker passes
+        `gmb_reply_automation_max_attempts_per_review`): a review that
+        already has that many AUTOMATION attempts would only be rejected by
+        the service's own cap check (`RateLimitException` ->
+        `MAX_ATTEMPTS_EXCEEDED`) after being selected, locked and processed —
+        and, since nothing about it ever changes, selected again on the very
+        next pass (a hot loop). So it is excluded here, before any work.
+        `None` (the default) keeps the old, uncapped behaviour for any other
+        caller.
+
+        Review-resource 404 holds (`GmbReviewNotFoundHold`): an attempt held
+        because Google 404'd the review's `get`/`updateReply` is NEVER a
+        candidate for a NEW attempt (that would regenerate the AI reply for
+        an already-approved one). The single exception is the first-stage
+        hold (`READ`/`REPLY`) of a 4-5★ AUTOMATION attempt whose review a
+        LATER successful sync has returned (`last_synced_at` after the
+        failed publish): that one is selected so the service can re-run the
+        publish of the SAME approved attempt once — it creates no attempt,
+        so the cap does not apply to it. A `PERSISTENT` hold is never
+        selected again.
+
         This is a cheap SCAN-TIME pre-filter, not the sole authority —
         `GmbReplyGenerationService.automate_review` re-verifies every one
         of these conditions again itself, both before generating and
@@ -197,6 +231,10 @@ class GmbReviewRepository:
         snapshot can never be fully trusted by the time processing
         actually happens).
         """
+        not_review_404_held = or_(
+            GmbReplyGenerationAttempt.hold_reason.is_(None),
+            GmbReplyGenerationAttempt.hold_reason.not_in(list(REVIEW_404_HOLDS)),
+        )
         auto_publish_retryable = (
             GmbReview.star_rating.in_((4, 5))
             & or_(
@@ -216,6 +254,41 @@ class GmbReviewRepository:
         suggestion_retryable = GmbReview.star_rating.in_((1, 2, 3)) & (
             GmbReplyGenerationAttempt.status == GmbReplyGenerationStatus.FAILED
         )
+        # Review-404 recovery: same-attempt re-publish after a later sync
+        # returned the review — see the docstring above.
+        review_404_recoverable = (
+            (GmbReplyGenerationAttempt.origin == GmbReplyOrigin.AUTOMATION.value)
+            & GmbReview.star_rating.in_((4, 5))
+            & GmbReplyGenerationAttempt.hold_reason.in_(list(REVIEW_404_RECOVERABLE_HOLDS))
+            & GmbReplyGenerationAttempt.workflow_status.in_(
+                [GmbReplyWorkflowStatus.PUBLISH_FAILED.value, GmbReplyWorkflowStatus.APPROVED.value]
+            )
+            & (GmbReplyGenerationAttempt.approved_by == GmbReplyApprovedBy.AUTOMATION_RULE.value)
+            & GmbReplyGenerationAttempt.approved_text.is_not(None)
+            & GmbReplyGenerationAttempt.publish_attempted_at.is_not(None)
+            & (GmbReview.last_synced_at > GmbReplyGenerationAttempt.publish_attempted_at)
+        )
+        new_attempt_candidate = or_(
+            GmbReplyGenerationAttempt.id.is_(None),
+            (
+                (GmbReplyGenerationAttempt.origin == GmbReplyOrigin.AUTOMATION.value)
+                & not_review_404_held
+                & (auto_publish_retryable | suggestion_retryable)
+            ),
+        )
+        if max_automation_attempts is not None:
+            earlier_attempts = aliased(GmbReplyGenerationAttempt)
+            automation_attempt_count = (
+                select(func.count())
+                .select_from(earlier_attempts)
+                .where(
+                    earlier_attempts.gmb_review_id == GmbReview.id,
+                    earlier_attempts.origin == GmbReplyOrigin.AUTOMATION.value,
+                )
+                .correlate(GmbReview)
+                .scalar_subquery()
+            )
+            new_attempt_candidate = new_attempt_candidate & (automation_attempt_count < max_automation_attempts)
         stmt = (
             select(GmbReview)
             .outerjoin(
@@ -230,13 +303,7 @@ class GmbReviewRepository:
                 # GMB-9K: Google already has a reply — never a candidate,
                 # regardless of rating band or any current-attempt state.
                 GmbReview.google_reply_comment.is_(None),
-                or_(
-                    GmbReplyGenerationAttempt.id.is_(None),
-                    (
-                        (GmbReplyGenerationAttempt.origin == GmbReplyOrigin.AUTOMATION.value)
-                        & (auto_publish_retryable | suggestion_retryable)
-                    ),
-                ),
+                or_(new_attempt_candidate, review_404_recoverable),
             )
             .order_by(GmbReview.google_create_time.asc())
             .limit(limit)

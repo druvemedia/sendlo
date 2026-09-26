@@ -226,6 +226,30 @@ class GoogleResourceNotFoundError(ExternalServiceException):
     this pass and picked up again next cycle in case it was transient."""
 
 
+class GoogleReviewNotFoundError(GoogleResourceNotFoundError):
+    """404 on a specific REVIEW resource (`reviews.get` / `reviews.updateReply`).
+    A subclass, so every existing `except GoogleResourceNotFoundError` keeps
+    matching; location/account/localPost 404s are NOT this type. Typed by the
+    call site that made the request, never by message text. Google's 404 here
+    is not proof the review was deleted (see `GmbReviewNotFoundHold`), so
+    callers must not treat it as such. The message carries only the operation
+    and Google's own sanitized error detail — never the request URL."""
+
+    operation: str = "REVIEW"
+
+
+class GoogleReviewReadNotFoundError(GoogleReviewNotFoundError):
+    """404 from `reviews.get` (the read done before publishing)."""
+
+    operation = "GET_REVIEW"
+
+
+class GoogleReviewReplyNotFoundError(GoogleReviewNotFoundError):
+    """404 from `reviews.updateReply` (the reply write)."""
+
+    operation = "UPDATE_REPLY"
+
+
 class GoogleRateLimitedError(ExternalServiceException):
     """429 — project-level or per-minute quota exceeded. Carries
     `retry_after_seconds` parsed from Google's `Retry-After` header when
@@ -387,6 +411,7 @@ class GoogleBusinessProfileClient:
         *,
         classify_errors: bool = False,
         classify_invalid_request: bool = False,
+        not_found_error: type[GoogleResourceNotFoundError] = GoogleResourceNotFoundError,
         **kwargs,
     ) -> dict:
         """`classify_errors=True` raises the same typed exceptions
@@ -408,10 +433,17 @@ class GoogleBusinessProfileClient:
             response = await self._http.request(method, url, **kwargs)
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            self._log_error(url=url, response=exc.response)
+            # A review-resource 404 (typed by the calling operation) is logged
+            # WITHOUT the request URL: it would carry the Google account,
+            # location and review ids. The caller logs the internal review id.
+            review_404 = exc.response.status_code == 404 and issubclass(not_found_error, GoogleReviewNotFoundError)
+            self._log_error(url="<review-resource>" if review_404 else url, response=exc.response)
             if classify_errors:
                 self._raise_classified(
-                    url=url, response=exc.response, classify_invalid_request=classify_invalid_request
+                    url=url,
+                    response=exc.response,
+                    classify_invalid_request=classify_invalid_request,
+                    not_found_error=not_found_error,
                 )
             raise ExternalServiceException(
                 f"Google API request to {url} failed (status={exc.response.status_code}): "
@@ -437,7 +469,12 @@ class GoogleBusinessProfileClient:
             raise ExternalServiceException(f"Google API response from {url} was not valid JSON") from exc
 
     def _raise_classified(
-        self, *, url: str, response: httpx.Response, classify_invalid_request: bool = False
+        self,
+        *,
+        url: str,
+        response: httpx.Response,
+        classify_invalid_request: bool = False,
+        not_found_error: type[GoogleResourceNotFoundError] = GoogleResourceNotFoundError,
     ) -> None:
         """Shared status-code classification for discovery calls — mirrors
         `list_reviews_page`'s own classification exactly (same exception
@@ -452,7 +489,13 @@ class GoogleBusinessProfileClient:
         if response.status_code == 403:
             raise GooglePermissionDeniedError(f"Google denied access (403) for {url}: {detail}")
         if response.status_code == 404:
-            raise GoogleResourceNotFoundError(f"Google resource not found (404) for {url}: {detail}")
+            if issubclass(not_found_error, GoogleReviewNotFoundError):
+                # Review-resource 404 (typed by the calling operation, see
+                # `get_review`/`update_review_reply`): URL-free message.
+                raise not_found_error(
+                    f"Google review resource not found (404) during {not_found_error.operation}: {detail}"
+                )
+            raise not_found_error(f"Google resource not found (404) for {url}: {detail}")
         if response.status_code == 429:
             raise GoogleRateLimitedError(
                 f"Google rate limited (429) for {url}: {detail}",
@@ -825,7 +868,11 @@ class GoogleBusinessProfileClient:
         """
         url = f"{self._settings.gmb_reviews_base_url}/{review_resource}"
         return await self._request(
-            "GET", url, headers=self._auth_headers(access_token), classify_errors=True
+            "GET",
+            url,
+            headers=self._auth_headers(access_token),
+            classify_errors=True,
+            not_found_error=GoogleReviewReadNotFoundError,
         )
 
     async def update_review_reply(self, *, access_token: str, review_resource: str, comment: str) -> dict:
@@ -850,6 +897,7 @@ class GoogleBusinessProfileClient:
             json={"comment": comment},
             headers=self._auth_headers(access_token),
             classify_errors=True,
+            not_found_error=GoogleReviewReplyNotFoundError,
         )
 
     # ------------------------------------------------------------------

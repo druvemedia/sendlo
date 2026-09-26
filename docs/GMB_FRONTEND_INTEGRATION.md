@@ -660,6 +660,7 @@ Google Business Profile API policy caps how long Google-sourced ("Content") data
 | `429` | 429 | Per-minute rate limit (§17) OR reply-generation attempt cap exceeded | "Too many requests — please wait a moment" / for the attempt cap, a distinct "You've reached the maximum number of AI attempts for this review" message | Backoff; do not auto-retry immediately |
 | `5xx` / network failure | 500/502 | Unhandled exception (500) or `ExternalServiceException` from a failed Google/AI call (502) | Generic error toast + manual retry affordance | User-initiated retry only, never automatic tight-loop retry |
 | `PUBLISH_FAILED` | 502 (raised as `ExternalServiceException` from the publish call itself) | Definitive publish failure | Show `publish_error`, offer Retry | Safe to retry |
+| `PUBLISH_FAILED` + `errors[0].code = "GOOGLE_REVIEW_NOT_FOUND"` (reply only) | 502 | Google 404'd the review's read/reply endpoint (see §27.6 — `hold_reason` `GOOGLE_REVIEW_READ_NOT_FOUND` / `GOOGLE_REVIEW_REPLY_NOT_FOUND`). Not proof the review is gone | Show `publish_error`, offer Retry; do **not** hide the review or imply it was deleted | Safe to retry, user-initiated only |
 | `PUBLISH_UNKNOWN` | 502 (raised from the publish call) | Ambiguous create outcome | Show warning per §8, **no retry button** | Edit only |
 | `CONFLICT` (reply) | 409 (raised from the publish call) | Google already has a different reply | Show conflict message per §14 | Edit + re-approve only |
 
@@ -1411,11 +1412,23 @@ Not the same thing as `automation_consent.consent_text_version` (§27.2) — tha
 ```jsonc
 {
   // ...every field already documented in §6/§7/§27.1, plus:
-  "hold_reason": null  // NEW — a closed set of sanitized strings (e.g. "CONSENT_REVOKED", "RATING_CHANGED", "REVIEW_EXPIRED", "GOOGLE_REPLY_EXISTS", "VALIDATION_FAILED", "PUBLISH_FAILED") or null
+  "hold_reason": null  // NEW — a set of sanitized strings (e.g. "CONSENT_REVOKED", "RATING_CHANGED", "REVIEW_EXPIRED", "GOOGLE_REPLY_EXISTS", "VALIDATION_FAILED", "PUBLISH_FAILED", and — additive, see below — "GOOGLE_REVIEW_READ_NOT_FOUND", "GOOGLE_REVIEW_REPLY_NOT_FOUND", "GOOGLE_REVIEW_NOT_FOUND_PERSISTENT") or null. New values are added over time: treat an unrecognised value as a generic "on hold" state, never crash on it.
 }
 ```
 
 `hold_reason` is `null` for every manually-created (`origin: "OWNER"`) reply and for a successfully `PUBLISHED` automation reply. It is **never** set for a pre-generation hold the automation worker can return before any attempt row even exists (e.g. consent revoked or the rating changed before generation started) — those are worker-log-only and have no database row to persist onto; this field only ever reflects a value actually written to an existing attempt row. Not a raw exception, stack trace, or internal diagnostic — see `GmbReplyGenerationAttempt.hold_reason`'s own docstring in the backend source for the exhaustive value list and exactly when each is written.
+
+**Review-resource 404 — new `hold_reason` values and `error_code` (additive; no existing field, status code or enum value changed).** Google's `reviews.get` / `reviews.updateReply` sometimes answers `404 Requested entity was not found` for a review that its own review list still returns. A 404 is **not** proof the review was deleted: Sendlo never deletes or hides the review because of it, and never regenerates the AI reply because of it. The reply stays `workflow_status: "PUBLISH_FAILED"` (unchanged) with the same approved text, and `hold_reason` says why:
+
+| `hold_reason` | Meaning | Owner action |
+|---|---|---|
+| `GOOGLE_REVIEW_READ_NOT_FOUND` | Google 404'd the read Sendlo does just before publishing | "Retry publish" is still safe and still offered |
+| `GOOGLE_REVIEW_REPLY_NOT_FOUND` | The read succeeded but Google 404'd the reply write | Same |
+| `GOOGLE_REVIEW_NOT_FOUND_PERSISTENT` | *(automation attempts only)* automation already made its one automatic re-try after a later review sync and Google still 404'd. A manual "Retry publish" never causes this value and never counts as automation's re-try | Only a manual "Retry publish" acts on it now |
+
+These are also written on **owner** attempts (`origin: "OWNER"`) so the owner sees why a manual publish failed — the earlier statement that `hold_reason` is always `null` for `origin: "OWNER"` now has this one exception. The value is cleared (`null`) once the reply is `PUBLISHED`.
+
+`POST /gmb/reviews/{id}/reply/publish` on such a 404 returns **`502`** (same status and envelope as any failed publish) but with `errors[0].code = "GOOGLE_REVIEW_NOT_FOUND"` instead of `"EXTERNAL_SERVICE_ERROR"`, and a message that names the operation without any URL or ids. A client that switches on `errors[0].code` should treat the new code like any other failed publish (show `publish_error`, offer Retry). Automation never retries this on a schedule: at most one automatic re-publish of the *same* approved text, and only after a later successful review sync returned the review.
 
 **`GmbReviewResponse` (`GET /gmb/locations/{id}/reviews`, `GET /gmb/reviews/{id}`) — NEW field:**
 

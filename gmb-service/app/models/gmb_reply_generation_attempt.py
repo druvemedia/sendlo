@@ -107,6 +107,17 @@ explaining why automation stopped short of approving/publishing it; a
 Google-side conflict or a definitive publish failure still uses the
 EXISTING `CONFLICT`/`PUBLISH_FAILED` values, with `hold_reason` set
 alongside purely for a clearer audit trail.
+
+Review-resource 404 values (additive, no migration — see
+`GmbReviewNotFoundHold`): `GOOGLE_REVIEW_READ_NOT_FOUND` (Google's
+`reviews.get` returned 404), `GOOGLE_REVIEW_REPLY_NOT_FOUND`
+(`reviews.updateReply` returned 404 after a successful read) and
+`GOOGLE_REVIEW_NOT_FOUND_PERSISTENT` (automation's single recovery publish
+404'd again). They ride on `workflow_status=PUBLISH_FAILED`, are written for
+OWNER attempts too (so the owner sees WHY the publish failed), never mean the
+review was deleted, and never cause another AI generation or attempt row —
+the same approved text is simply re-published once after a later successful
+review sync, or by the owner's own retry.
 """
 
 import uuid

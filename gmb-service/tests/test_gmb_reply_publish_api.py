@@ -303,3 +303,60 @@ def test_owner_can_replace_a_previously_published_reply_over_http(fake_client):
     assert data["workflow_status"] == "PUBLISHED"
     assert data["published_text"] == "Thank you again for visiting our salon!"
     assert fake_client.update_review_reply_calls == 2
+
+
+async def _pull_and_park_next_review_sync(review_id: str) -> datetime:
+    from app.models.gmb_location import GmbLocation
+    from app.models.gmb_review import GmbReview
+
+    async with database.session_scope() as session:
+        review = await session.get(GmbReview, uuid.UUID(review_id))
+        location = await session.get(GmbLocation, review.gmb_location_id)
+        requested_for = location.next_review_sync_at
+        location.next_review_sync_at = _FAR_FUTURE
+    await database.dispose()
+    return requested_for
+
+
+# ----------------------------------------------------------------------
+# Review-resource 404 (`reviews.get` / `reviews.updateReply`): same 502 status and
+# envelope as any failed publish, distinguished by `errors[0].code` and `hold_reason`.
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("queue_name", "error_cls_name", "hold_reason", "writes"),
+    [
+        ("get_review_queue", "GoogleReviewReadNotFoundError", "GOOGLE_REVIEW_READ_NOT_FOUND", 0),
+        ("update_review_reply_queue", "GoogleReviewReplyNotFoundError", "GOOGLE_REVIEW_REPLY_NOT_FOUND", 1),
+    ],
+)
+def test_publish_review_404_is_a_controlled_502_with_a_distinct_code_and_no_regeneration(
+    fake_client, queue_name, error_cls_name, hold_reason, writes
+):
+    import app.services.google_client as google_client_module
+
+    error = getattr(google_client_module, error_cls_name)("not found")
+    owner_id = uuid.uuid4()
+    seeded = _seed_enabled_location_with_review(owner_id, fake_client)
+    getattr(fake_client, queue_name)[seeded["google_review_resource"]] = [error]
+    with TestClient(app) as client:
+        _approve_via_http(client, seeded["review_id"], owner_id)
+        resp = client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/publish", headers=_auth_header(owner_id))
+        status_resp = client.get(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply", headers=_auth_header(owner_id))
+
+    assert resp.status_code == 502  # unchanged status class for a failed publish
+    body = resp.json()
+    assert set(body) >= {"success", "message", "data", "errors", "metadata"}  # unchanged envelope
+    assert body["success"] is False
+    assert body["errors"][0]["code"] == "GOOGLE_REVIEW_NOT_FOUND"
+    assert "http" not in resp.text and "accounts/" not in resp.text and "access_token" not in resp.text
+    reply = status_resp.json()["data"]["reply"]
+    assert reply["workflow_status"] == "PUBLISH_FAILED"  # existing owner-facing state, unchanged
+    assert reply["hold_reason"] == hold_reason
+    assert reply["approved_text"] == _APPROVED_TEXT  # approved text preserved
+    assert reply["attempt"] == 1  # no regeneration / no second attempt
+    assert fake_client.update_review_reply_calls == writes
+
+    # A review 404 asks the existing sync worker for an early resync (the review was never
+    # confirmed in a sync). This test COMMITS its rows, so park the location again afterwards —
+    # otherwise it would be "due" for whichever later test runs the sync worker.
+    assert asyncio.run(_pull_and_park_next_review_sync(seeded["review_id"])) <= datetime.now(timezone.utc)

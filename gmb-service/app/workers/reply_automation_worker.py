@@ -95,15 +95,57 @@ async def _process_one_review(review_id: uuid.UUID, location_id: uuid.UUID, *, s
         return await service.automate_review(review_id=review_id, location_id=location_id)
 
 
+# Holds `automate_review` returns WITHOUT persisting anything (no attempt row
+# is created or changed — see `_automate_review_inner`/`automate_review`).
+_NON_PERSISTING_HOLDS = frozenset(
+    {
+        "MAX_ATTEMPTS_EXCEEDED",
+        "REVIEW_EXPIRED",
+        "LOCATION_UNAVAILABLE",
+        "CONSENT_NOT_EFFECTIVE",
+        "CONSENT_REVOKED",
+        "RATING_CHANGED",
+        "REDIS_UNAVAILABLE",
+    }
+)
+
+
+def _made_progress(result: object) -> bool:
+    """False for a candidate whose processing changed nothing: a crash, a
+    `skipped`, or a `held` that persisted no attempt state. The loop must not
+    spin on those — the next pass would select the same candidate and change
+    nothing again. (`held` results that DID persist an attempt — validation
+    holds, publish failures, conflicts, review-404 holds — carry a `reply`
+    or one of the persisting hold reasons and count as progress.)"""
+    if not isinstance(result, dict):
+        return False
+    status = result.get("status")
+    if status == "skipped":
+        return False
+    if status == "held" and result.get("reply") is None and result.get("hold_reason") in _NON_PERSISTING_HOLDS:
+        return False
+    return True
+
+
 async def run_once(*, settings: Settings | None = None) -> int:
+    """One scan pass — see `run_pass`. Returns how many reviews were
+    attempted (the candidate count). Split out from `run_forever` so tests
+    can drive exactly one pass deterministically — same reasoning as every
+    other worker's `run_once` in this codebase.
+    """
+    attempted, _progressed = await run_pass(settings=settings)
+    return attempted
+
+
+async def run_pass(*, settings: Settings | None = None) -> tuple[int, int]:
     """One scan pass: finds every consented, `AUTO_4_5` location due for
     consideration, collects its eligible reviews (bounded per location by
     `gmb_reply_automation_per_location_max_per_cycle`), then processes all
     of them with a global concurrency cap
-    (`gmb_reply_automation_concurrency`). Returns how many reviews were
-    attempted. Split out from `run_forever` so tests can drive exactly one
-    pass deterministically — same reasoning as every other worker's
-    `run_once` in this codebase.
+    (`gmb_reply_automation_concurrency`). Returns `(attempted, progressed)`:
+    how many reviews were attempted, and how many of those actually changed
+    state (see `_made_progress`). `run_forever` sleeps whenever `progressed`
+    is 0.
     """
     settings = settings or get_settings()
     now = utcnow()
@@ -115,12 +157,18 @@ async def run_once(*, settings: Settings | None = None) -> int:
         candidates: list[tuple[uuid.UUID, uuid.UUID]] = []
         for location in locations:
             reviews = await GmbReviewRepository(session).list_eligible_for_automation(
-                location.id, now=now, limit=settings.gmb_reply_automation_per_location_max_per_cycle
+                location.id,
+                now=now,
+                limit=settings.gmb_reply_automation_per_location_max_per_cycle,
+                # Cap-exhausted reviews are excluded IN the query — selecting
+                # them only to have `automate_review` reject them was a hot
+                # loop (see the repository method's docstring).
+                max_automation_attempts=settings.gmb_reply_automation_max_attempts_per_review,
             )
             candidates.extend((review.id, location.id) for review in reviews)
 
     if not candidates:
-        return 0
+        return 0, 0
 
     semaphore = asyncio.Semaphore(settings.gmb_reply_automation_concurrency)
 
@@ -134,7 +182,10 @@ async def run_once(*, settings: Settings | None = None) -> int:
     # session error), so one candidate's crash can never cancel every
     # OTHER candidate already in flight in the same pass.
     results = await asyncio.gather(*(_bounded(r, loc) for r, loc in candidates), return_exceptions=True)
+    progressed = 0
     for (review_id, location_id), result in zip(candidates, results):
+        if _made_progress(result):
+            progressed += 1
         if isinstance(result, BaseException):
             logger.exception(
                 "gmb_reply_automation.review_processing_crashed",
@@ -146,7 +197,24 @@ async def run_once(*, settings: Settings | None = None) -> int:
                 "gmb_reply_automation.review_processed",
                 extra={"gmb_review_id": str(review_id), "gmb_location_id": str(location_id), **result},
             )
-    return len(candidates)
+    return len(candidates), progressed
+
+
+async def run_loop(*, settings: Settings, shutdown: asyncio.Event) -> None:
+    """Scan until `shutdown` is set. Continues immediately only while a pass
+    made real progress (so a genuine backlog is still drained back-to-back);
+    otherwise — nothing eligible, or only candidates that changed nothing —
+    waits one poll interval. Split out of `run_forever` so tests can drive
+    the loop without signal handlers/heartbeat/pool teardown."""
+    while not shutdown.is_set():
+        try:
+            _attempted, progressed = await run_pass(settings=settings)
+        except Exception:  # noqa: BLE001 - a failed pass must not kill the worker
+            logger.exception("gmb_reply_automation.pass_failed")
+            progressed = 0
+        if progressed == 0:
+            with contextlib.suppress(TimeoutError, asyncio.TimeoutError):  # noqa: UP041 - explicit for clarity
+                await asyncio.wait_for(shutdown.wait(), timeout=settings.gmb_reply_automation_poll_interval_seconds)
 
 
 async def run_forever() -> None:
@@ -177,17 +245,7 @@ async def run_forever() -> None:
     loop.add_signal_handler(signal.SIGTERM, _handle_sigterm)
 
     try:
-        while not shutdown.is_set():
-            try:
-                processed = await run_once(settings=settings)
-            except Exception:  # noqa: BLE001 - a failed pass must not kill the worker
-                logger.exception("gmb_reply_automation.pass_failed")
-                processed = 0
-            if processed == 0:
-                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):  # noqa: UP041 - explicit for clarity
-                    await asyncio.wait_for(
-                        shutdown.wait(), timeout=settings.gmb_reply_automation_poll_interval_seconds
-                    )
+        await run_loop(settings=settings, shutdown=shutdown)
     finally:
         loop.remove_signal_handler(signal.SIGTERM)
         heartbeat_task.cancel()
