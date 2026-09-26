@@ -326,7 +326,7 @@ async def _pull_and_park_next_review_sync(review_id: str) -> datetime:
     ("queue_name", "error_cls_name", "hold_reason", "writes"),
     [
         ("get_review_queue", "GoogleReviewReadNotFoundError", "GOOGLE_REVIEW_READ_NOT_FOUND", 0),
-        ("update_review_reply_queue", "GoogleReviewReplyNotFoundError", "GOOGLE_REVIEW_REPLY_NOT_FOUND", 1),
+        ("update_review_reply_queue", "GoogleReviewReplyNotFoundError", "GOOGLE_REVIEW_REPLY_NOT_FOUND", 2),
     ],
 )
 def test_publish_review_404_is_a_controlled_502_with_a_distinct_code_and_no_regeneration(
@@ -337,7 +337,10 @@ def test_publish_review_404_is_a_controlled_502_with_a_distinct_code_and_no_rege
     error = getattr(google_client_module, error_cls_name)("not found")
     owner_id = uuid.uuid4()
     seeded = _seed_enabled_location_with_review(owner_id, fake_client)
-    getattr(fake_client, queue_name)[seeded["google_review_resource"]] = [error]
+    # a write 404 gets one immediate retry, so both writes must 404 to reach the hold
+    getattr(fake_client, queue_name)[seeded["google_review_resource"]] = [error] * (
+        2 if queue_name == "update_review_reply_queue" else 1
+    )
     with TestClient(app) as client:
         _approve_via_http(client, seeded["review_id"], owner_id)
         resp = client.post(f"/api/v1/gmb/reviews/{seeded['review_id']}/reply/publish", headers=_auth_header(owner_id))

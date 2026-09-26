@@ -1412,7 +1412,7 @@ Not the same thing as `automation_consent.consent_text_version` (§27.2) — tha
 ```jsonc
 {
   // ...every field already documented in §6/§7/§27.1, plus:
-  "hold_reason": null  // NEW — a set of sanitized strings (e.g. "CONSENT_REVOKED", "RATING_CHANGED", "REVIEW_EXPIRED", "GOOGLE_REPLY_EXISTS", "VALIDATION_FAILED", "PUBLISH_FAILED", and — additive, see below — "GOOGLE_REVIEW_READ_NOT_FOUND", "GOOGLE_REVIEW_REPLY_NOT_FOUND", "GOOGLE_REVIEW_NOT_FOUND_PERSISTENT") or null. New values are added over time: treat an unrecognised value as a generic "on hold" state, never crash on it.
+  "hold_reason": null  // NEW — a set of sanitized strings (e.g. "CONSENT_REVOKED", "RATING_CHANGED", "REVIEW_EXPIRED", "GOOGLE_REPLY_EXISTS", "VALIDATION_FAILED", "PUBLISH_FAILED", and — additive, see below — "GOOGLE_REVIEW_READ_NOT_FOUND", "GOOGLE_REVIEW_REPLY_NOT_FOUND", "GOOGLE_REVIEW_REPLY_NOT_FOUND_RETRY_1", "GOOGLE_REVIEW_REPLY_NOT_FOUND_RETRY_2", "GOOGLE_REVIEW_NOT_FOUND_PERSISTENT", "GOOGLE_REPLY_REJECTED") or null. New values are added over time: treat an unrecognised value as a generic "on hold" state, never crash on it.
 }
 ```
 
@@ -1423,12 +1423,14 @@ Not the same thing as `automation_consent.consent_text_version` (§27.2) — tha
 | `hold_reason` | Meaning | Owner action |
 |---|---|---|
 | `GOOGLE_REVIEW_READ_NOT_FOUND` | Google 404'd the read Sendlo does just before publishing | "Retry publish" is still safe and still offered |
-| `GOOGLE_REVIEW_REPLY_NOT_FOUND` | The read succeeded but Google 404'd the reply write | Same |
-| `GOOGLE_REVIEW_NOT_FOUND_PERSISTENT` | *(automation attempts only)* automation already made its one automatic re-try after a later review sync and Google still 404'd. A manual "Retry publish" never causes this value and never counts as automation's re-try | Only a manual "Retry publish" acts on it now |
+| `GOOGLE_REVIEW_REPLY_NOT_FOUND` | The read succeeded but Google 404'd the reply write — and so did Sendlo's one immediate retry (after a ~3 s pause it re-reads the review and re-sends the *same* text, or marks it published if Google already shows it). Sendlo has also asked for a fresh review sync and will re-try when that returns the review | Same |
+| `GOOGLE_REVIEW_REPLY_NOT_FOUND_RETRY_1` / `_RETRY_2` | *(automation attempts only)* the first / second automatic re-try of that write also failed with a 404 (on the read or the write). Still recoverable: each further re-try waits for a later review sync | Same |
+| `GOOGLE_REPLY_REJECTED` | Google reports the approved reply as `REJECTED` / policy-violating (the reply that landed despite a 404, or the retried write's response). The same text would be rejected again, so nothing is retried or regenerated automatically | Edit the reply, approve, and publish again |
+| `GOOGLE_REVIEW_NOT_FOUND_PERSISTENT` | *(automation attempts only)* automation's bounded re-tries are used up (one for a read 404; three for a reply-write 404) and Google still 404'd. A manual "Retry publish" never causes this value and never counts as automation's re-try | Only a manual "Retry publish" acts on it now |
 
 These are also written on **owner** attempts (`origin: "OWNER"`) so the owner sees why a manual publish failed — the earlier statement that `hold_reason` is always `null` for `origin: "OWNER"` now has this one exception. The value is cleared (`null`) once the reply is `PUBLISHED`.
 
-`POST /gmb/reviews/{id}/reply/publish` on such a 404 returns **`502`** (same status and envelope as any failed publish) but with `errors[0].code = "GOOGLE_REVIEW_NOT_FOUND"` instead of `"EXTERNAL_SERVICE_ERROR"`, and a message that names the operation without any URL or ids. A client that switches on `errors[0].code` should treat the new code like any other failed publish (show `publish_error`, offer Retry). Automation never retries this on a schedule: at most one automatic re-publish of the *same* approved text, and only after a later successful review sync returned the review.
+A publish that hits a reply-write 404 may take a few seconds longer than usual (the one immediate retry above). `POST /gmb/reviews/{id}/reply/publish` on such a 404 returns **`502`** (same status and envelope as any failed publish) but with `errors[0].code = "GOOGLE_REVIEW_NOT_FOUND"` instead of `"EXTERNAL_SERVICE_ERROR"`, and a message that names the operation without any URL or ids. A client that switches on `errors[0].code` should treat the new code like any other failed publish (show `publish_error`, offer Retry). Automation never retries this on a schedule: it re-publishes the *same* approved text a small, fixed number of times (once after a read 404; up to three times after a reply-write 404), each time only after a later successful review sync returned the review, and never regenerates the reply.
 
 **`GmbReviewResponse` (`GET /gmb/locations/{id}/reviews`, `GET /gmb/reviews/{id}`) — NEW field:**
 

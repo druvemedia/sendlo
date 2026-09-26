@@ -49,7 +49,7 @@ Do this only **after** the fix is deployed (so a repeat 404 is handled safely) a
 
 What the route does with a legacy row (each point is covered by `tests/test_gmb_review_404_publish.py::test_legacy_rows_are_excluded_from_the_scanner_and_recover_through_the_owner_publish_route` and `...::test_legacy_row_recovery_still_runs_the_google_reply_conflict_check`):
 
-* **Reuses the approved text.** No AI call, no new attempt row.
+* **Reuses the approved text.** No AI call, no new attempt row. If the reply write 404s it gets one immediate retry (short pause, re-read of the review, same text) before falling back to the sync-driven ladder. A successful recovery also clears the stale `hold_reason=PUBLISH_FAILED`.
 * **Re-runs the current Google checks first.** It reads the review from Google and only writes if Google has no reply. A different reply already on Google becomes `CONFLICT` and is never overwritten.
 * **Preserves provenance.** `origin` stays `AUTOMATION` and `approved_by` stays `AUTOMATION_RULE`. On success `published_text` and `published_at` are set.
 * **No duplicate review.** It acts on the existing review row only.
@@ -61,7 +61,7 @@ Possible outcomes:
 |---|---|---|
 | `200`, `workflow_status: PUBLISHED` | Recovered | none |
 | `409` `CONFLICT` | Google already has a different reply | none; leave Google's reply in place |
-| `502`, `errors[0].code = GOOGLE_REVIEW_NOT_FOUND` | Google still cannot resolve the review | the attempt now carries `hold_reason` `GOOGLE_REVIEW_READ_NOT_FOUND` / `..._REPLY_NOT_FOUND`. After a later successful review sync returns the review, automation makes exactly one more publish of the same text (no AI). Otherwise the owner can reply directly on Google; the next sync records it and the review leaves the candidate set. |
+| `502`, `errors[0].code = GOOGLE_REVIEW_NOT_FOUND` | Google still cannot resolve the review | the attempt now carries `hold_reason` `GOOGLE_REVIEW_READ_NOT_FOUND` / `..._REPLY_NOT_FOUND`. Automation then re-publishes the same text (no AI) after a later successful review sync: once for a read 404, up to three times for a reply-write 404. Otherwise the owner can reply directly on Google; the next sync records it and the review leaves the candidate set. |
 
 ## 3. What not to do
 

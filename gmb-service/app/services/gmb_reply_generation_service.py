@@ -147,6 +147,8 @@ from app.models.enums import (
     GmbReviewNotFoundHold,
     REVIEW_404_HOLDS,
     REVIEW_404_RECOVERABLE_HOLDS,
+    next_review_404_hold,
+    review_404_recoveries_spent,
 )
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
@@ -180,6 +182,7 @@ from app.services.google_client import (
     GoogleRateLimitedError,
     GoogleResourceNotFoundError,
     GoogleReviewNotFoundError,
+    GoogleReviewReplyNotFoundError,
 )
 from app.services.oauth_service import GmbOAuthService
 from sendlo_ai import AIErrorKind, ProviderError, is_retryable_hint
@@ -286,6 +289,12 @@ _AUTOMATION_SUGGESTION_RATINGS = (1, 2, 3)
 # the two paths above actually runs is decided separately, per fresh
 # review read, in `_automate_review_inner`.
 _AUTOMATION_GENERATION_ELIGIBLE_RATINGS = _AUTOMATION_ELIGIBLE_RATINGS + _AUTOMATION_SUGGESTION_RATINGS
+
+# A `reviews.updateReply` 404 gets ONE immediate recovery (short pause, re-read
+# the review, re-send the SAME approved reply) before falling back to the
+# sync-driven recovery ladder. A fixed constant, not a setting: this is a hard
+# bound on Google traffic per publish, not a tunable.
+_IMMEDIATE_WRITE_RECOVERY_RETRIES = 1
 
 # `_automation_pre_generation_check`'s sentinel for "there is nothing to
 # do" (already published, already conflicted, owned by the owner, or —
@@ -814,64 +823,18 @@ class GmbReplyGenerationService:
                 )
 
             existing_reply = await self._reconcile_from_review_get(review, pre_publish_state)
-            existing_comment = existing_reply.get("comment")
-
-            if existing_comment == approved_text:
-                # CASE A / GMB-5 Step 3/4: Google already has exactly this
-                # text — idempotently satisfied, no write needed at all.
-                return await self._mark_published(current)
-            if existing_comment and existing_comment != current.published_text:
-                # CASE D / GMB-5 Step 3: a DIFFERENT reply exists that is
-                # NOT Sendlo's own last confirmed publication for THIS
-                # attempt (a foreign/manual/external reply — or
-                # `published_text` is still `None`, meaning no prior
-                # publication of this attempt is known at all) — never
-                # silently overwritten. The owner must edit + re-approve
-                # (the same explicit-transition mechanism that already
-                # governs leaving APPROVED) before retrying. See this
-                # class's own module docstring ("owner-replace publishing")
-                # for the full four-case design and why this is an EXACT
-                # string comparison.
-                return await self._mark_conflict(current)
-            # CASE B (`existing_comment` empty/absent) or CASE C
-            # (`existing_comment == current.published_text` — Google is
-            # still showing exactly what SENDLO itself last published for
-            # this attempt): safe to (over)write with the newly approved
-            # text below.
-            try:
-                published_reply = await self._publish_to_google(
-                    account, review.google_review_resource, approved_text
-                )
-            except GoogleReviewNotFoundError as exc:
-                return await self._hold_review_not_found(current, review, location, exc, automated=False)
-            except (
-                GoogleAuthExpiredError,
-                GooglePermissionDeniedError,
-                GoogleResourceNotFoundError,
-                GoogleRateLimitedError,
-            ) as exc:
-                return await self._fail_publish(current, error=str(exc)[:1000])
-            except ExternalServiceException:
-                # GMB-5 Step 10: genuinely ambiguous outcome (transport
-                # error, timeout, unclassified 5xx, or malformed 200) —
-                # reconcile via a read rather than blindly retrying the
-                # write.
-                return await self._reconcile_unknown_outcome(current, review, location, account, approved_text, automated=False)
-
-            await self._reconcile_from_reply_put(review, published_reply)
-            published_comment = published_reply.get("comment")
-            reply_state = published_reply.get("reviewReplyState")
-            policy_violation = published_reply.get("policyViolation")
-            if published_comment != approved_text or policy_violation or reply_state == "REJECTED":
-                # GMB-5 Step 11: an HTTP 200 alone is never sufficient —
-                # Google's own returned state must actually confirm the
-                # exact approved text was accepted, unmodified, un-rejected.
-                detail = "policy violation" if policy_violation else f"reviewReplyState={reply_state!r}"
-                return await self._fail_publish(
-                    current, error=f"Google did not confirm the reply as submitted ({detail})"
-                )
-
-            return await self._mark_published(current)
+            # CASE A/D + rejected-reply handling: see `_resolve_existing_reply` (the
+            # four-case design in this class's module docstring, unchanged).
+            resolved = await self._resolve_existing_reply(
+                current, review, existing_reply, approved_text, automated=False
+            )
+            if resolved is not None:
+                return resolved
+            # CASE B/C: safe to (over)write with the newly approved text.
+            return await self._write_approved_reply(
+                current=current, review=review, location=location, account=account,
+                approved_text=approved_text, automated=False, stage="initial",
+            )
         finally:
             if should_release:
                 await self._release_lock(lock_key)
@@ -979,8 +942,10 @@ class GmbReplyGenerationService:
         current.workflow_status = GmbReplyWorkflowStatus.PUBLISHED.value
         current.published_at = utcnow()
         current.publish_error = None
-        if current.hold_reason in REVIEW_404_HOLDS:
-            # A recovered review-404 hold is no longer a hold.
+        if current.hold_reason in REVIEW_404_HOLDS or current.hold_reason == "PUBLISH_FAILED":
+            # A recovered publish-failure hold (a review-404 rung, or the generic
+            # `PUBLISH_FAILED` a pre-fix row still carries) is no longer a hold: it
+            # would otherwise label a PUBLISHED reply as "Google didn't confirm".
             current.hold_reason = None
         # GMB-9C: `current.approved_text` is never mutated during a
         # `publish()` call (see that method's own docstring), so at every
@@ -1010,6 +975,232 @@ class GmbReplyGenerationService:
         raise ConflictException(_REPLY_CONFLICT_MESSAGE)
 
     # ------------------------------------------------------------------
+    # Shared publish steps: decide from the review Google currently shows, then
+    # write — used by BOTH `publish()` (owner) and `_automated_publish` (scanner),
+    # and by the immediate `updateReply`-404 recovery below.
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _reply_is_rejected(reply: dict) -> bool:
+        """Google itself reports this reply as rejected: `reviewReplyState ==
+        "REJECTED"` or a `policyViolation` on the `ReviewReply`. Only those two
+        documented fields count — a merely non-empty reply is not evidence."""
+        return reply.get("reviewReplyState") == "REJECTED" or bool(reply.get("policyViolation"))
+
+    async def _resolve_existing_reply(
+        self,
+        current: GmbReplyGenerationAttempt,
+        review: GmbReview,
+        existing_reply: dict,
+        approved_text: str,
+        *,
+        automated: bool,
+    ) -> dict | None:
+        """The pre-write decision from the reply Google currently shows (the
+        CASE A/B/C/D design in this class's module docstring). Returns the
+        outcome when the attempt is now `PUBLISHED`; raises for a conflict or a
+        rejected reply; returns `None` when it is safe to write.
+
+        - CASE A (exact text match): idempotently satisfied — NO write — unless
+          Google reports that reply as REJECTED / policy-violating, in which case
+          it is NOT published: `GOOGLE_REPLY_REJECTED`, an owner-action hold that
+          is never retried and never regenerated.
+        - CASE D (a different reply that is not Sendlo's own last publication):
+          never overwritten -> `CONFLICT` (an owner replacing their own text may
+          proceed past a reply Google reports as REJECTED: it is not shown).
+        """
+        existing_comment = existing_reply.get("comment")
+        if existing_comment == approved_text:
+            if self._reply_is_rejected(existing_reply):
+                current.hold_reason = GmbReviewNotFoundHold.REJECTED.value
+                await self._attempts.save(current)
+                return await self._fail_publish(
+                    current,
+                    error="Google reports this reply as rejected (policy). Edit the reply and publish again.",
+                )
+            return await self._mark_published(current)
+        if existing_comment and existing_comment != current.published_text:
+            if not automated and self._reply_is_rejected(existing_reply):
+                return None
+            if automated:
+                current.hold_reason = "GOOGLE_REPLY_EXISTS"
+                await self._attempts.save(current)
+            return await self._mark_conflict(current)
+        return None
+
+    async def _write_approved_reply(
+        self,
+        *,
+        current: GmbReplyGenerationAttempt,
+        review: GmbReview,
+        location: GmbLocation,
+        account,
+        approved_text: str,
+        automated: bool,
+        stage: str,
+    ) -> dict:
+        """`updateReply` with the SAME approved text, then Google's own response
+        must confirm it (an HTTP 200 alone never suffices — GMB-5 Step 11).
+
+        `stage` is `"initial"` or `"immediate_retry"` (the one write of the
+        immediate recovery). A `reviews.updateReply` 404 on an `"initial"` write
+        gets ONE immediate recovery unless this is an automation run that is
+        already on the sync-driven ladder (that run IS the recovery; it must not
+        multiply Google traffic). Everything else is unchanged from before this
+        was factored out of `publish()`/`_automated_publish`."""
+        try:
+            published_reply = await self._publish_to_google(account, review.google_review_resource, approved_text)
+        except GoogleReviewReplyNotFoundError as exc:
+            on_ladder = current.hold_reason in REVIEW_404_RECOVERABLE_HOLDS
+            if stage == "initial" and _IMMEDIATE_WRITE_RECOVERY_RETRIES > 0 and not (automated and on_ladder):
+                return await self._recover_reply_write_404(
+                    current=current, review=review, location=location, account=account,
+                    approved_text=approved_text, automated=automated, write_exc=exc,
+                )
+            return await self._hold_review_not_found(
+                current, review, location, exc, automated=automated,
+                recovery_stage="immediate_retry_failed" if stage == "immediate_retry" else None,
+            )
+        except GoogleReviewNotFoundError as exc:
+            return await self._hold_review_not_found(current, review, location, exc, automated=automated)
+        except (
+            GoogleAuthExpiredError,
+            GooglePermissionDeniedError,
+            GoogleResourceNotFoundError,
+            GoogleRateLimitedError,
+        ) as exc:
+            if automated:
+                current.hold_reason = "PUBLISH_FAILED"
+                await self._attempts.save(current)
+            return await self._fail_publish(current, error=str(exc)[:1000])
+        except ExternalServiceException:
+            # GMB-5 Step 10: genuinely ambiguous outcome (transport error,
+            # timeout, unclassified 5xx, or malformed 200) — reconcile via a read
+            # rather than blindly retrying the write.
+            return await self._reconcile_unknown_outcome(
+                current, review, location, account, approved_text, automated=automated
+            )
+
+        await self._reconcile_from_reply_put(review, published_reply)
+        published_comment = published_reply.get("comment")
+        reply_state = published_reply.get("reviewReplyState")
+        policy_violation = published_reply.get("policyViolation")
+        if published_comment != approved_text or policy_violation or reply_state == "REJECTED":
+            # GMB-5 Step 11: Google's own returned state must confirm the exact
+            # approved text was accepted, unmodified, un-rejected.
+            detail = "policy violation" if policy_violation else f"reviewReplyState={reply_state!r}"
+            rejected = bool(policy_violation) or reply_state == "REJECTED"
+            in_recovery_chain = stage == "immediate_retry" or current.hold_reason in REVIEW_404_RECOVERABLE_HOLDS
+            if rejected and in_recovery_chain:
+                # The recovered write was itself rejected: the same text would be
+                # rejected again — owner-action, never retried/regenerated.
+                current.hold_reason = GmbReviewNotFoundHold.REJECTED.value
+                await self._attempts.save(current)
+            elif automated:
+                current.hold_reason = "PUBLISH_FAILED"
+                await self._attempts.save(current)
+            return await self._fail_publish(current, error=f"Google did not confirm the reply as submitted ({detail})")
+
+        return await self._mark_published(current)
+
+    async def _recovery_backoff(self, seconds: float) -> None:
+        if seconds > 0:
+            await asyncio.sleep(seconds)
+
+    async def _recover_reply_write_404(
+        self,
+        *,
+        current: GmbReplyGenerationAttempt,
+        review: GmbReview,
+        location: GmbLocation,
+        account,
+        approved_text: str,
+        automated: bool,
+        write_exc: GoogleReviewReplyNotFoundError,
+    ) -> dict:
+        """The ONE immediate recovery of `reviews.get` = 200 -> `reviews.updateReply`
+        = 404 (Google lists and lets Sendlo read the review, yet refused the write):
+
+            short pause -> re-read the review (CURRENT canonical resource) ->
+              same approved text already shown  -> PUBLISHED, NO second write
+              a different business reply        -> CONFLICT (never overwritten)
+              reply reported REJECTED           -> owner-action hold, no retry
+              no reply                          -> re-send the SAME approved text once
+
+        Runs inside the lock the caller already holds (the fail-closed automation
+        lock / the manual publish lock), so two workers cannot both recover the
+        same attempt; the pause is short and fixed (`gmb_reply_write_404_recovery_
+        delay_seconds`). No AI, no new attempt, no approval change. If the re-read
+        fails or the retried write 404s again, the attempt falls back to the
+        existing sync-driven ladder (`_hold_review_not_found`, which also requests
+        the fresh review sync)."""
+        log_extra = {
+            "gmb_review_id": str(review.id),
+            "gmb_location_id": str(location.id),
+            "attempt": current.attempt,
+            "operation": "UPDATE_REPLY",
+            "recovery_stage": "immediate",
+        }
+        logger.info("gmb_reply_publish.reply_write_recovery_started", extra=log_extra)
+        await self._recovery_backoff(self._settings.gmb_reply_write_404_recovery_delay_seconds)
+        # The sync worker may have refreshed the canonical resource meanwhile.
+        await self._db.refresh(review)
+        try:
+            state = await self._fetch_google_review_with_retry(account, review.google_review_resource)
+        except GoogleReviewNotFoundError:
+            logger.info("gmb_reply_publish.reply_write_recovery_finished", extra={**log_extra, "outcome": "read_404"})
+            return await self._hold_review_not_found(
+                current, review, location, write_exc, automated=automated, recovery_stage="immediate_read_failed"
+            )
+        except ExternalServiceException:
+            logger.info(
+                "gmb_reply_publish.reply_write_recovery_finished", extra={**log_extra, "outcome": "read_failed"}
+            )
+            return await self._hold_review_not_found(
+                current, review, location, write_exc, automated=automated, recovery_stage="immediate_read_failed"
+            )
+
+        existing_reply = await self._reconcile_from_review_get(review, state)
+        existing_comment = existing_reply.get("comment")
+        read_extra = {
+            **log_extra,
+            "operation": "GET_REVIEW",
+            "google_reply_present": bool(existing_comment),
+            "google_reply_matches_approved": existing_comment == approved_text,
+            "google_reply_state": existing_reply.get("reviewReplyState"),
+            "google_policy_violation_present": bool(existing_reply.get("policyViolation")),
+        }
+        logger.info("gmb_reply_publish.reply_write_recovery_read", extra=read_extra)
+        try:
+            resolved = await self._resolve_existing_reply(
+                current, review, existing_reply, approved_text, automated=automated
+            )
+        except ConflictException:
+            logger.info("gmb_reply_publish.reply_write_recovery_finished", extra={**log_extra, "outcome": "conflict"})
+            raise
+        except ExternalServiceException:
+            logger.info("gmb_reply_publish.reply_write_recovery_finished", extra={**log_extra, "outcome": "rejected"})
+            raise
+        if resolved is not None:
+            logger.info(
+                "gmb_reply_publish.reply_write_recovery_finished",
+                extra={**log_extra, "outcome": "published_existing_reply"},
+            )
+            return resolved
+        try:
+            result = await self._write_approved_reply(
+                current=current, review=review, location=location, account=account,
+                approved_text=approved_text, automated=automated, stage="immediate_retry",
+            )
+        except ExternalServiceException:
+            logger.info(
+                "gmb_reply_publish.reply_write_recovery_finished",
+                extra={**log_extra, "outcome": "held", "hold_reason": current.hold_reason},
+            )
+            raise
+        logger.info("gmb_reply_publish.reply_write_recovery_finished", extra={**log_extra, "outcome": "published"})
+        return result
+
+    # ------------------------------------------------------------------
     # Review-resource 404 (GET review / updateReply) — see
     # `GmbReviewNotFoundHold`. A 404 here is NOT proof the review is gone,
     # so this never deletes, never touches retention or the review's
@@ -1024,21 +1215,29 @@ class GmbReplyGenerationService:
         exc: GoogleReviewNotFoundError,
         *,
         automated: bool,
+        recovery_stage: str | None = None,
     ) -> dict:
         # `automated` comes from the CALL SITE (the scanner's `_automated_publish`
         # vs. the owner's `publish()`), never from `current.origin`: an owner
         # retrying an AUTOMATION-origin attempt (e.g. a pre-fix `PUBLISH_FAILED`
-        # row) is a manual action and must neither consume nor escalate
-        # automation's single recovery.
+        # row) is a manual action and must neither consume nor advance
+        # automation's recovery ladder.
+        prior = current.hold_reason
+        on_ladder = prior in REVIEW_404_RECOVERABLE_HOLDS
         first_stage = (
             GmbReviewNotFoundHold.READ.value if exc.operation == "GET_REVIEW" else GmbReviewNotFoundHold.REPLY.value
         )
-        # An automation run that finds the attempt ALREADY held once (its
-        # single recovery publish, run after a later successful sync) and 404s
-        # again is final for automation. A manual retry is never escalated —
-        # the owner may keep retrying.
-        recovery_failed = automated and current.hold_reason in REVIEW_404_RECOVERABLE_HOLDS
-        hold = GmbReviewNotFoundHold.PERSISTENT.value if recovery_failed else first_stage
+        recovery_run_failed = automated and on_ladder
+        if recovery_run_failed:
+            # A scanner recovery run (fresh sync -> re-GET -> same approved text)
+            # failed again: exactly one rung along the ladder, whichever call
+            # 404'd this time (so mixed read/write 404s cannot ping-pong).
+            hold = next_review_404_hold(prior)
+        elif not automated and (on_ladder or prior == GmbReviewNotFoundHold.PERSISTENT.value):
+            hold = prior  # a manual retry never moves (or resets) the ladder
+        else:
+            hold = first_stage
+        exhausted = hold == GmbReviewNotFoundHold.PERSISTENT.value
 
         current.workflow_status = GmbReplyWorkflowStatus.PUBLISH_FAILED.value
         current.hold_reason = hold
@@ -1046,12 +1245,21 @@ class GmbReplyGenerationService:
             f"Google could not find this review ({exc.operation}, 404). It may be temporarily unavailable "
             + (
                 "through the Business Profile API; Sendlo will re-check after a later review sync."
-                if automated and not recovery_failed
+                if automated and not exhausted
                 else "through the Business Profile API; you can retry publishing later."
             )
         )
         await self._attempts.save(current)
-        resync_requested = False if recovery_failed else await self._request_review_resync(review, location)
+        # Reconciliation goes through the EXISTING review-sync worker. A write (P2)
+        # 404 forces a fresh sync even when the review was in the latest one:
+        # being listed does not prove `updateReply` is ready for it. Recovery
+        # runs and exhausted attempts never request one (natural cadence only),
+        # so there is at most one outstanding request per failure.
+        reconciliation_requested = (
+            False
+            if recovery_run_failed or exhausted
+            else await self._request_review_resync(review, location, force=exc.operation == "UPDATE_REPLY")
+        )
         await self._db.commit()
         logger.warning(
             "gmb_reply_publish.review_not_found",
@@ -1061,23 +1269,39 @@ class GmbReplyGenerationService:
                 "operation": exc.operation,
                 "attempt": current.attempt,
                 "origin": current.origin,
+                "recovery_attempt": review_404_recoveries_spent(prior) + (1 if recovery_run_failed else 0),
                 "hold_reason": hold,
-                "resync_requested": resync_requested,
+                "reconciliation_requested": reconciliation_requested,
+                "recovery_stage": recovery_stage,
+                "outcome": "exhausted" if exhausted else "held",
             },
         )
         raise GoogleReviewUnavailableException(f"Publishing the reply failed: {current.publish_error}")
 
-    async def _request_review_resync(self, review: GmbReview, location: GmbLocation) -> bool:
+    async def _request_review_resync(
+        self, review: GmbReview, location: GmbLocation, *, force: bool = False
+    ) -> bool:
         """Asks the EXISTING review-sync worker (the only place that lists
         and upserts reviews — no second reconciliation implementation) to sync
-        this location early, by making it due now. Skipped when the review was
-        already returned by the location's latest successful sync: re-listing
-        would just return the same resource, so the normal sync cadence is
-        the reconciliation. The sync's own page cap and PARTIAL/FAILED
-        handling are untouched, and an incomplete walk is never read as
-        "review gone" — nothing here ever infers absence."""
+        this location early, by making it due now (idempotent: a location that
+        is already due is left alone, so requests never pile up; the sync's own
+        page cap and PARTIAL/FAILED handling are untouched, and an incomplete
+        walk is never read as "review gone").
+
+        Not forced (a read 404): skipped when the review was already returned by
+        the location's latest successful sync — re-listing would just return
+        the same resource, so the normal cadence is the reconciliation.
+        Forced (a write 404): always requested, because a review being LISTED
+        says nothing about whether `updateReply` is ready for it; the fresh
+        sync is what makes `last_synced_at` move past the failed publish and
+        hands the recovery run the current canonical `google_review_resource`."""
         latest = location.last_review_sync_at
-        if latest is not None and review.last_synced_at is not None and review.last_synced_at >= latest:
+        if (
+            not force
+            and latest is not None
+            and review.last_synced_at is not None
+            and review.last_synced_at >= latest
+        ):
             return False
         now = utcnow()
         if location.next_review_sync_at is not None and location.next_review_sync_at > now:
@@ -1087,11 +1311,12 @@ class GmbReplyGenerationService:
 
     @staticmethod
     def _is_recoverable_review_404_hold(current: GmbReplyGenerationAttempt | None, review: GmbReview) -> bool:
-        """True once, per attempt: an AUTOMATION attempt held on a first-stage
-        review-404 whose review a LATER successful sync has since returned
-        (`last_synced_at` moved past the failed publish) — the only reactivation
-        condition. Mirrored in SQL by `GmbReviewRepository
-        .list_eligible_for_automation`."""
+        """True when an AUTOMATION attempt is held on a review-404 rung of its
+        recovery ladder (`REVIEW_404_RECOVERABLE_HOLDS`) and a LATER successful
+        sync has since returned the review (`last_synced_at` moved past the
+        failed publish) — the only reactivation condition, so recovery runs are
+        spaced by the sync cadence and never happen on every worker poll.
+        Mirrored in SQL by `GmbReviewRepository.list_eligible_for_automation`."""
         return (
             current is not None
             and current.origin == GmbReplyOrigin.AUTOMATION.value
@@ -1110,17 +1335,39 @@ class GmbReplyGenerationService:
     ) -> dict:
         """Re-runs the publish of the SAME approved attempt (no AI call, no new
         attempt row, same approved text) through the unchanged final-recheck +
-        reconciliation path. `hold_reason` stays at its first-stage value while
-        it runs, which is how a second 404 is recognised and escalated to
-        `PERSISTENT` by `_hold_review_not_found`."""
-        logger.info(
-            "gmb_reply_automation.review_404_recovery_publish",
-            extra={"gmb_review_id": str(review.id), "attempt": current.attempt, "hold_reason": current.hold_reason},
-        )
+        reconciliation path — which re-reads the review (current canonical
+        resource, refreshed by the sync that made this run due) BEFORE any
+        write, so a reply that already landed is recognised as success (exact
+        text match) and a different business reply is a conflict; only "no
+        reply" reaches the write. `hold_reason` stays on its rung while it
+        runs, which is how a failing run is recognised and moved one rung along
+        the ladder by `_hold_review_not_found`."""
+        recovery_attempt = review_404_recoveries_spent(current.hold_reason) + 1
+        log_extra = {
+            "gmb_review_id": str(review.id),
+            "attempt": current.attempt,
+            "operation": "RECOVERY_PUBLISH",
+            "recovery_attempt": recovery_attempt,
+            "reconciliation_completed": True,  # gated on `last_synced_at > publish_attempted_at`
+        }
+        logger.info("gmb_reply_automation.review_404_recovery_started", extra=log_extra)
         current.workflow_status = GmbReplyWorkflowStatus.APPROVED.value
         await self._attempts.save(current)
         await self._db.commit()
-        return await self._automated_publish(review=review, location=location, current=current)
+        try:
+            result = await self._automated_publish(review=review, location=location, current=current)
+        except ConflictException:
+            logger.info("gmb_reply_automation.review_404_recovery_finished", extra={**log_extra, "outcome": "conflict"})
+            raise
+        except ExternalServiceException:
+            logger.info(
+                "gmb_reply_automation.review_404_recovery_finished",
+                extra={**log_extra, "outcome": "held_again", "hold_reason": current.hold_reason},
+            )
+            raise
+        outcome = "published" if current.workflow_status == GmbReplyWorkflowStatus.PUBLISHED.value else "held"
+        logger.info("gmb_reply_automation.review_404_recovery_finished", extra={**log_extra, "outcome": outcome})
+        return result
 
     async def _fail_publish(self, current: GmbReplyGenerationAttempt, *, error: str) -> dict:
         current.workflow_status = GmbReplyWorkflowStatus.PUBLISH_FAILED.value
@@ -1398,14 +1645,19 @@ class GmbReplyGenerationService:
         # conflict — no attempt row is created for it, so there is nothing
         # to attach a persisted hold reason to, exactly like the
         # owner-owned/already-terminal cases below.
-        if review.google_reply_comment is not None:
+        current = await self._attempts.get_current(review.id)
+        if review.google_reply_comment is not None and not self._is_recoverable_review_404_hold(current, review):
+            # Exception: an attempt on a review-404 recovery rung. A synced reply
+            # there may be Sendlo's OWN reply that landed despite the 404 — the
+            # recovery run's fresh GET must reconcile it (exact match ->
+            # PUBLISHED, different reply -> the existing conflict), so it must
+            # not be skipped here.
             logger.info(
                 "gmb_reply_automation.skipped_existing_google_reply",
                 extra={"gmb_review_id": str(review.id), "gmb_location_id": str(location.id)},
             )
             return _AUTOMATION_NOTHING_TO_DO
 
-        current = await self._attempts.get_current(review.id)
         if current is not None:
             if current.origin != GmbReplyOrigin.AUTOMATION.value:
                 # Owner-owned — automation must NEVER touch a review the
@@ -1819,41 +2071,29 @@ class GmbReplyGenerationService:
 
         existing_reply = await self._reconcile_from_review_get(review, pre_publish_state)
         existing_comment = existing_reply.get("comment")
+        if current.hold_reason in REVIEW_404_RECOVERABLE_HOLDS:
+            logger.info(
+                "gmb_reply_automation.review_404_recovery_read",
+                extra={
+                    "gmb_review_id": str(review.id),
+                    "attempt": current.attempt,
+                    "operation": "GET_REVIEW",
+                    "google_reply_present": bool(existing_comment),
+                    "google_reply_matches_approved": existing_comment == approved_text,
+                    "google_reply_state": existing_reply.get("reviewReplyState"),
+                },
+            )
 
-        if existing_comment == approved_text:
-            return await self._mark_published(current)  # CASE A
-        if existing_comment and existing_comment != current.published_text:
-            current.hold_reason = "GOOGLE_REPLY_EXISTS"
-            await self._attempts.save(current)
-            return await self._mark_conflict(current)  # CASE D — raises ConflictException
+        resolved = await self._resolve_existing_reply(
+            current, review, existing_reply, approved_text, automated=True
+        )
+        if resolved is not None:
+            return resolved  # CASE A (published) — CASE D / rejected raise
         # CASE B (empty) / CASE C (== published_text): safe to write.
-        try:
-            published_reply = await self._publish_to_google(account, review.google_review_resource, approved_text)
-        except GoogleReviewNotFoundError as exc:
-            return await self._hold_review_not_found(current, review, location, exc, automated=True)
-        except (
-            GoogleAuthExpiredError,
-            GooglePermissionDeniedError,
-            GoogleResourceNotFoundError,
-            GoogleRateLimitedError,
-        ) as exc:
-            current.hold_reason = "PUBLISH_FAILED"
-            await self._attempts.save(current)
-            return await self._fail_publish(current, error=str(exc)[:1000])
-        except ExternalServiceException:
-            return await self._reconcile_unknown_outcome(current, review, location, account, approved_text, automated=True)
-
-        await self._reconcile_from_reply_put(review, published_reply)
-        published_comment = published_reply.get("comment")
-        reply_state = published_reply.get("reviewReplyState")
-        policy_violation = published_reply.get("policyViolation")
-        if published_comment != approved_text or policy_violation or reply_state == "REJECTED":
-            detail = "policy violation" if policy_violation else f"reviewReplyState={reply_state!r}"
-            current.hold_reason = "PUBLISH_FAILED"
-            await self._attempts.save(current)
-            return await self._fail_publish(current, error=f"Google did not confirm the reply as submitted ({detail})")
-
-        return await self._mark_published(current)
+        return await self._write_approved_reply(
+            current=current, review=review, location=location, account=account,
+            approved_text=approved_text, automated=True, stage="initial",
+        )
 
     async def _hold_automated_attempt(self, current: GmbReplyGenerationAttempt, hold_reason: str) -> dict:
         """Records a final-recheck hold on the already-created (GENERATED/

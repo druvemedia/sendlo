@@ -9,6 +9,7 @@ instagram-service's `conftest.py`.
 
 from collections.abc import AsyncGenerator
 
+import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -32,3 +33,21 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
         await outer_transaction.rollback()
 
     await engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def recovery_backoffs(monkeypatch) -> list[float]:
+    """The immediate `updateReply`-404 recovery pauses briefly (`GMB_REPLY_WRITE_404_RECOVERY_
+    DELAY_SECONDS`, default 3 s) before re-reading the review. Tests must not really sleep, so the
+    pause is replaced by a recorder; a test that cares injects this fixture and asserts on the
+    requested delays. (`tests/test_gmb_review_write_404_immediate_recovery.py` also exercises the
+    real `asyncio.sleep` path.)"""
+    from app.services.gmb_reply_generation_service import GmbReplyGenerationService
+
+    recorded: list[float] = []
+
+    async def _record(self, seconds: float) -> None:  # noqa: ARG001
+        recorded.append(seconds)
+
+    monkeypatch.setattr(GmbReplyGenerationService, "_recovery_backoff", _record)
+    return recorded

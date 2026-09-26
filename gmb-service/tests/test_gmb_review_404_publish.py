@@ -160,12 +160,13 @@ async def test_repeated_scanner_cycles_never_generate_again_after_a_get_404(db_s
 # ----------------------------------------------------------------------
 async def test_update_reply_404_holds_the_attempt_with_no_second_ai_and_no_new_attempt(db_session):
     service, location, review, client = await _happy_path(db_session, uuid.uuid4())
-    client.update_review_reply_queue[review.google_review_resource] = [GoogleReviewReplyNotFoundError("nf")]
+    # the initial write AND the one immediate retry both 404
+    client.update_review_reply_queue[review.google_review_resource] = [GoogleReviewReplyNotFoundError("nf")] * 2
 
     result = await service.automate_review(review_id=review.id, location_id=location.id)
 
     assert result["status"] == "held" and result["hold_reason"] == REPLY
-    assert client.get_review_calls == 1 and client.update_review_reply_calls == 1  # 10
+    assert client.get_review_calls == 2 and client.update_review_reply_calls == 2  # 10
     assert service._generator.calls == 1
     assert await _attempt_count(db_session, review.id) == 1  # 11
     attempt = await _current(db_session, review.id)
@@ -175,8 +176,8 @@ async def test_update_reply_404_holds_the_attempt_with_no_second_ai_and_no_new_a
     for _ in range(3):
         assert await _eligible(db_session, location.id) == []
         assert (await service.automate_review(review_id=review.id, location_id=location.id))["status"] == "skipped"
-    assert service._generator.calls == 1 and client.update_review_reply_calls == 1
-    assert client.get_review_calls == 1  # no repeated Google read on later cycles either
+    assert service._generator.calls == 1 and client.update_review_reply_calls == 2
+    assert client.get_review_calls == 2  # no repeated Google read on later cycles either
 
 
 async def test_ambiguous_write_followed_by_a_review_404_read_is_held_not_regenerated(db_session):
@@ -373,14 +374,14 @@ async def test_manual_publish_get_404_is_a_distinct_controlled_failure_without_r
 async def test_manual_publish_update_reply_404_is_a_distinct_controlled_failure(db_session):
     owner_id = uuid.uuid4()
     service, review, client = await _approved_review(db_session, owner_id)
-    client.update_review_reply_queue[review.google_review_resource] = [GoogleReviewReplyNotFoundError("nf")]
+    client.update_review_reply_queue[review.google_review_resource] = [GoogleReviewReplyNotFoundError("nf")] * 2
 
     with pytest.raises(GoogleReviewUnavailableException):  # 21
         await service.publish(user_id=owner_id, review_id=review.id)
 
     status = await service.get_status(user_id=owner_id, review_id=review.id)
     assert status["reply"]["hold_reason"] == REPLY and status["reply"]["workflow_status"] == "PUBLISH_FAILED"
-    assert client.update_review_reply_calls == 1
+    assert client.update_review_reply_calls == 2  # the write and its one immediate retry
     assert await _attempt_count(db_session, review.id) == 1
 
 

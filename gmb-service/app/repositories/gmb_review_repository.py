@@ -10,7 +10,7 @@ columns from a source other than a full review-sync pass.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -27,6 +27,9 @@ from app.models.gmb_account import GmbAccount
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
 from app.models.gmb_review import GmbReview
+from sendlo_shared.logging import get_logger
+
+logger = get_logger("gmb-service.review_repository")
 
 
 class GmbReviewRepository:
@@ -58,6 +61,19 @@ class GmbReviewRepository:
     def _set_fields(self, review: GmbReview, **fields) -> None:
         for key, value in fields.items():
             setattr(review, key, value)
+
+    @staticmethod
+    def _log_if_resource_refreshed(review: GmbReview, fields: dict) -> None:
+        """A sync returned the SAME logical review (same `google_review_id`) under a
+        different Google resource name — the canonical resource was refreshed on the
+        existing row (no duplicate). Observability only, and only ids that are safe to
+        log: never the resource string itself."""
+        new_resource = fields.get("google_review_resource")
+        if new_resource and review.google_review_resource and review.google_review_resource != new_resource:
+            logger.info(
+                "gmb_review.canonical_resource_refreshed",
+                extra={"gmb_review_id": str(review.id), "gmb_location_id": str(review.gmb_location_id)},
+            )
 
     async def upsert_from_google(
         self,
@@ -95,6 +111,8 @@ class GmbReviewRepository:
                 )
                 if is_new:
                     self._session.add(review)
+                else:
+                    self._log_if_resource_refreshed(review, fields)
                 changed = is_new or review.google_update_time != google_update_time
                 self._set_fields(review, google_update_time=google_update_time, **fields)
                 await self._session.flush()
@@ -104,6 +122,7 @@ class GmbReviewRepository:
                 raise
             review = existing
             is_new = False
+            self._log_if_resource_refreshed(review, fields)
             changed = review.google_update_time != google_update_time
             self._set_fields(review, google_update_time=google_update_time, **fields)
             await self._session.flush()
@@ -215,13 +234,16 @@ class GmbReviewRepository:
         Review-resource 404 holds (`GmbReviewNotFoundHold`): an attempt held
         because Google 404'd the review's `get`/`updateReply` is NEVER a
         candidate for a NEW attempt (that would regenerate the AI reply for
-        an already-approved one). The single exception is the first-stage
-        hold (`READ`/`REPLY`) of a 4-5★ AUTOMATION attempt whose review a
-        LATER successful sync has returned (`last_synced_at` after the
-        failed publish): that one is selected so the service can re-run the
-        publish of the SAME approved attempt once — it creates no attempt,
-        so the cap does not apply to it. A `PERSISTENT` hold is never
-        selected again.
+        an already-approved one). The exception is a hold that is still on
+        its recovery ladder (every value except `PERSISTENT`) on a 4-5★
+        AUTOMATION attempt whose review a LATER successful sync has returned
+        (`last_synced_at` after the failed publish — the "recovery is due"
+        signal, so recovery runs are spaced by the sync cadence): that one
+        is selected so the service can re-run the publish of the SAME
+        approved attempt. It creates no attempt, so the cap does not apply,
+        and — unlike new work — it is selected even when a sync has recorded
+        a Google reply (see the `google_reply_comment` comment below). A
+        `PERSISTENT` hold is never selected again.
 
         This is a cheap SCAN-TIME pre-filter, not the sole authority —
         `GmbReplyGenerationService.automate_review` re-verifies every one
@@ -302,8 +324,15 @@ class GmbReviewRepository:
                 GmbReview.content_retention_expires_at > now,
                 # GMB-9K: Google already has a reply — never a candidate,
                 # regardless of rating band or any current-attempt state.
-                GmbReview.google_reply_comment.is_(None),
-                or_(new_attempt_candidate, review_404_recoverable),
+                # GMB-9K applies to NEW work only: a review-404 recovery must still be
+                # selectable when a sync has since recorded a reply on Google — it
+                # may be Sendlo's own reply that landed despite the 404, which the
+                # recovery run's fresh GET reconciles (exact match -> PUBLISHED,
+                # a different reply -> the existing conflict); never a new write.
+                or_(
+                    and_(GmbReview.google_reply_comment.is_(None), new_attempt_candidate),
+                    review_404_recoverable,
+                ),
             )
             .order_by(GmbReview.google_create_time.asc())
             .limit(limit)

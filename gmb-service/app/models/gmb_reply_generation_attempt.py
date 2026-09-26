@@ -111,9 +111,13 @@ alongside purely for a clearer audit trail.
 Review-resource 404 values (additive, no migration — see
 `GmbReviewNotFoundHold`): `GOOGLE_REVIEW_READ_NOT_FOUND` (Google's
 `reviews.get` returned 404), `GOOGLE_REVIEW_REPLY_NOT_FOUND`
-(`reviews.updateReply` returned 404 after a successful read) and
-`GOOGLE_REVIEW_NOT_FOUND_PERSISTENT` (automation's single recovery publish
-404'd again). They ride on `workflow_status=PUBLISH_FAILED`, are written for
+(`reviews.updateReply` returned 404 after a successful read),
+`GOOGLE_REVIEW_REPLY_NOT_FOUND_RETRY_1`/`_RETRY_2` (further rungs of the
+reply-write recovery ladder), `GOOGLE_REVIEW_NOT_FOUND_PERSISTENT` (the
+ladder is exhausted) and `GOOGLE_REPLY_REJECTED` (Google reports the approved
+reply as rejected / policy-violating while recovering a write 404 — an
+owner-action state, never retried or regenerated). The ladder position lives ONLY in this string — that is
+what lets a bounded multi-step recovery exist without a new column. They ride on `workflow_status=PUBLISH_FAILED`, are written for
 OWNER attempts too (so the owner sees WHY the publish failed), never mean the
 review was deleted, and never cause another AI generation or attempt row —
 the same approved text is simply re-published once after a later successful

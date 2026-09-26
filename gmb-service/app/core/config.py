@@ -297,6 +297,15 @@ class Settings(BaseServiceSettings):
     gmb_reply_automation_max_attempts_per_review: int = Field(
         default=3, alias="GMB_REPLY_AUTOMATION_MAX_ATTEMPTS_PER_REVIEW"
     )
+    # Short pause before the ONE immediate recovery of a `reviews.updateReply`
+    # 404 (read the review again, then re-send the SAME approved reply once) —
+    # see `GmbReplyGenerationService._recover_reply_write_404`. Held inside the
+    # publish lock already taken by the caller, so it also serializes recovery.
+    # Deliberately short: a transient write-side Google inconsistency, not a
+    # backoff schedule (anything longer falls back to the sync-driven ladder).
+    gmb_reply_write_404_recovery_delay_seconds: float = Field(
+        default=3.0, alias="GMB_REPLY_WRITE_404_RECOVERY_DELAY_SECONDS", ge=0, le=15
+    )
 
     # --- AI-COMMON-4/5: Google Business Profile post generation ---
     # Same seam shape as AI-COMMON-3/5's review-reply settings above (own

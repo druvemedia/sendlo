@@ -91,7 +91,8 @@ def test_every_service_helper_call_sits_in_a_try_that_handles_the_typed_404_befo
         for earlier in order[:typed_at]:
             assert not (earlier & _BROADER_THAN_TYPED), f"line {node.lineno}: a broader handler precedes the typed one"
         checked += 1
-    # publish(): GET + write; _reconcile_unknown_outcome(): GET; _automated_publish(): GET + write.
+    # publish(): GET; _reconcile_unknown_outcome(): GET; _automated_publish(): GET;
+    # _recover_reply_write_404(): GET; _write_approved_reply(): the ONE shared write (used by both flows).
     assert checked == 5
 
 

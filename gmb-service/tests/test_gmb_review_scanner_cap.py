@@ -122,6 +122,8 @@ async def test_a_normal_eligible_review_is_still_selected(db_session):
 # ----------------------------------------------------------------------
 _H_READ = "GOOGLE_REVIEW_READ_NOT_FOUND"
 _H_REPLY = "GOOGLE_REVIEW_REPLY_NOT_FOUND"
+_H_RETRY_1 = "GOOGLE_REVIEW_REPLY_NOT_FOUND_RETRY_1"
+_H_RETRY_2 = "GOOGLE_REVIEW_REPLY_NOT_FOUND_RETRY_2"
 _H_PERSISTENT = "GOOGLE_REVIEW_NOT_FOUND_PERSISTENT"
 
 
@@ -159,6 +161,10 @@ async def _seed_current_attempt(
         ("REPLY hold, no later sync yet", dict(workflow_status="PUBLISH_FAILED", hold_reason=_H_REPLY, publish_attempted_after_sync=True), 5, False),
         ("READ hold, a later sync returned the review", dict(workflow_status="PUBLISH_FAILED", hold_reason=_H_READ, publish_attempted_after_sync=False), 5, True),
         ("REPLY hold, a later sync returned the review", dict(workflow_status="PUBLISH_FAILED", hold_reason=_H_REPLY, publish_attempted_after_sync=False), 5, True),
+        ("RETRY_1 rung, recovery not due (no later sync)", dict(workflow_status="PUBLISH_FAILED", hold_reason=_H_RETRY_1, publish_attempted_after_sync=True), 5, False),
+        ("RETRY_1 rung, a later sync returned the review", dict(workflow_status="PUBLISH_FAILED", hold_reason=_H_RETRY_1, publish_attempted_after_sync=False), 5, True),
+        ("RETRY_2 rung, recovery not due (no later sync)", dict(workflow_status="PUBLISH_FAILED", hold_reason=_H_RETRY_2, publish_attempted_after_sync=True), 5, False),
+        ("RETRY_2 rung, a later sync returned the review", dict(workflow_status="PUBLISH_FAILED", hold_reason=_H_RETRY_2, publish_attempted_after_sync=False), 5, True),
         ("recoverable hold left APPROVED by a crashed recovery", dict(workflow_status="APPROVED", hold_reason=_H_READ, publish_attempted_after_sync=False), 4, True),
         ("owner-approved text is never auto-published", dict(workflow_status="PUBLISH_FAILED", hold_reason=_H_READ, approved_by="OWNER", publish_attempted_after_sync=False), 5, False),
         ("404 hold on a 1-3 star review is never recoverable", dict(workflow_status="PUBLISH_FAILED", hold_reason=_H_READ, publish_attempted_after_sync=False), 3, False),
@@ -190,13 +196,28 @@ async def test_a_recoverable_404_hold_is_selected_even_when_the_cap_is_used_up(d
     assert review.id in await _ids(db_session, location.id)
 
 
-async def test_a_recoverable_404_hold_is_not_selected_once_google_already_has_a_reply(db_session):
+async def test_a_recoverable_404_hold_is_still_selected_when_a_sync_recorded_a_google_reply(db_session):
+    """New work is skipped once Google has a reply (GMB-9K) — but a recovery rung is different: the
+    synced reply may be Sendlo's OWN reply that landed despite the 404, and only the recovery run's
+    fresh GET can reconcile it (exact match -> PUBLISHED, other reply -> conflict). It never writes
+    blindly and never creates an attempt."""
     client = FakeGoogleBusinessProfileClient()
     location = await _consented_location(db_session, uuid.uuid4(), client=client)
     review = await _seed_review(db_session, location, google_reply_comment="Replied directly on Google")
     await _seed_current_attempt(
         db_session, review, location, workflow_status="PUBLISH_FAILED", hold_reason=_H_READ,
         publish_attempted_after_sync=False,
+    )
+
+    assert review.id in await _ids(db_session, location.id)
+
+
+async def test_a_synced_google_reply_still_excludes_ordinary_new_work(db_session):
+    client = FakeGoogleBusinessProfileClient()
+    location = await _consented_location(db_session, uuid.uuid4(), client=client)
+    review = await _seed_review(db_session, location, google_reply_comment="Replied directly on Google")
+    await _seed_current_attempt(
+        db_session, review, location, workflow_status="PUBLISH_FAILED", hold_reason="PUBLISH_FAILED",
     )
 
     assert review.id not in await _ids(db_session, location.id)
