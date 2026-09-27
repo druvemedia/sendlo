@@ -485,3 +485,55 @@ class GmbPostScheduleStatus(str, Enum):
 #: The two statuses that count as an "active" schedule — the partial unique
 #: index `uq_gmb_post_schedules_active_per_post` is defined over exactly these.
 ACTIVE_SCHEDULE_STATUSES = (GmbPostScheduleStatus.SCHEDULED.value, GmbPostScheduleStatus.PUBLISHING.value)
+
+
+class GmbPostSeriesStatus(str, Enum):
+    """GMB-10G: lifecycle of a recurring post SERIES (the recurrence definition).
+    Plain string column. `ACTIVE <-> PAUSED`; `COMPLETED` and `CANCELLED` are
+    terminal. There is deliberately no ERROR state: causes are `paused_reason`
+    codes (OWNER, LOCATION_CONTENT_EXPIRED, LOCATION_DISABLED,
+    ACCOUNT_DISCONNECTED, CONSECUTIVE_FAILURES, NO_APPROVALS)."""
+
+    ACTIVE = "ACTIVE"
+    PAUSED = "PAUSED"
+    COMPLETED = "COMPLETED"
+    CANCELLED = "CANCELLED"
+
+
+class GmbPostSeriesOccurrenceStatus(str, Enum):
+    """GMB-10G: lifecycle of ONE occurrence (one slot of one series). Plain
+    string column. The scheduling/publishing states (`SCHEDULED`, `PUBLISHING`,
+    `PUBLISHED`, `FAILED`, `UNKNOWN`, `MISSED`) are MIRRORED from the 10F
+    `GmbPostSchedule`; the series worker never re-implements those transitions.
+
+      PENDING_GENERATION -> GENERATING -> AWAITING_APPROVAL -> SCHEDULED
+        -> PUBLISHING -> PUBLISHED | FAILED | UNKNOWN | MISSED
+      side exits: GENERATION_FAILED, EXPIRED (never approved in time),
+                  SKIPPED (owner), CANCELLED (series paused/cancelled/edited).
+    """
+
+    PENDING_GENERATION = "PENDING_GENERATION"
+    GENERATING = "GENERATING"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    SCHEDULED = "SCHEDULED"
+    PUBLISHING = "PUBLISHING"
+    PUBLISHED = "PUBLISHED"
+    FAILED = "FAILED"
+    UNKNOWN = "UNKNOWN"
+    GENERATION_FAILED = "GENERATION_FAILED"
+    EXPIRED = "EXPIRED"
+    SKIPPED = "SKIPPED"
+    CANCELLED = "CANCELLED"
+    MISSED = "MISSED"
+
+
+#: Non-terminal occurrence statuses ("open"). Only NEW-slot materialization is
+#: capped by how many of these a series has, so the cap can never block an
+#: already-open (approved / scheduled / publishing) occurrence.
+OPEN_OCCURRENCE_STATUSES = (
+    GmbPostSeriesOccurrenceStatus.PENDING_GENERATION.value,
+    GmbPostSeriesOccurrenceStatus.GENERATING.value,
+    GmbPostSeriesOccurrenceStatus.AWAITING_APPROVAL.value,
+    GmbPostSeriesOccurrenceStatus.SCHEDULED.value,
+    GmbPostSeriesOccurrenceStatus.PUBLISHING.value,
+)

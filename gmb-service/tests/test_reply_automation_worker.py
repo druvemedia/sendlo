@@ -32,6 +32,7 @@ from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.repositories.reply_automation_consent_repository import GmbReplyAutomationConsentRepository
 from app.workers import reply_automation_worker
+from tests.conftest import safe_close_redis_client
 from tests.fake_google_client import FakeGoogleBusinessProfileClient
 
 pytestmark = pytest.mark.asyncio
@@ -51,7 +52,7 @@ async def _dispose_shared_engine_between_tests():
     next time."""
     yield
     await database.dispose()
-    await redis_client.close()
+    await safe_close_redis_client(redis_client)
 
 
 @pytest_asyncio.fixture

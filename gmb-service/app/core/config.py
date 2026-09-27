@@ -467,6 +467,40 @@ class Settings(BaseServiceSettings):
     # (initial claim + safe re-queues where publishing provably never began).
     gmb_post_schedule_max_claim_attempts: int = Field(default=3, alias="GMB_POST_SCHEDULE_MAX_CLAIM_ATTEMPTS")
 
+    # --- GMB-10G: recurring post series (Sendlo-owned; rides on the 10F schedule) ---
+    # Rolling materialization: occurrences exist only inside this horizon, never for
+    # a whole (possibly indefinite) series, and never later than
+    # `location Google-content expiry - GMB_POST_SCHEDULE_LOCATION_EXPIRY_MARGIN_SECONDS`.
+    gmb_post_series_horizon_days: int = Field(default=7, alias="GMB_POST_SERIES_HORIZON_DAYS")
+    # A slot closer than this to "now" is never created (no late/backfill drafts).
+    gmb_post_series_min_generation_lead_seconds: int = Field(
+        default=7200, alias="GMB_POST_SERIES_MIN_GENERATION_LEAD_SECONDS"
+    )
+    gmb_post_series_max_open_occurrences: int = Field(default=8, alias="GMB_POST_SERIES_MAX_OPEN_OCCURRENCES")
+    gmb_post_series_max_awaiting_approval: int = Field(default=7, alias="GMB_POST_SERIES_MAX_AWAITING_APPROVAL")
+    # Sendlo product/cost limit (not a Google limit): ACTIVE series per location.
+    gmb_post_series_active_limit_per_location: int = Field(default=3, alias="GMB_POST_SERIES_ACTIVE_LIMIT_PER_LOCATION")
+    # Circuit breaker: this many CONSECUTIVE failed (GENERATION_FAILED / FAILED /
+    # UNKNOWN) or unapproved (EXPIRED) occurrences auto-pause the series.
+    gmb_post_series_breaker_threshold: int = Field(default=3, alias="GMB_POST_SERIES_BREAKER_THRESHOLD")
+    # Worker (`app/workers/post_series_worker.py`): a DB-scan worker, no RabbitMQ.
+    gmb_post_series_poll_interval_seconds: float = Field(default=30.0, alias="GMB_POST_SERIES_POLL_INTERVAL_SECONDS")
+    gmb_post_series_batch_size: int = Field(default=50, alias="GMB_POST_SERIES_BATCH_SIZE")
+    # Draft generation calls the AI text + image providers (tens of seconds each).
+    gmb_post_series_generation_concurrency: int = Field(default=2, alias="GMB_POST_SERIES_GENERATION_CONCURRENCY")
+    gmb_post_series_per_location_generation_cap: int = Field(
+        default=1, alias="GMB_POST_SERIES_PER_LOCATION_GENERATION_CAP"
+    )
+    gmb_post_series_generation_max_attempts: int = Field(default=3, alias="GMB_POST_SERIES_GENERATION_MAX_ATTEMPTS")
+    gmb_post_series_generation_retry_delay_seconds: int = Field(
+        default=1800, alias="GMB_POST_SERIES_GENERATION_RETRY_DELAY_SECONDS"
+    )
+    # A GENERATING claim older than this belongs to a dead worker (must exceed the
+    # AI chain timeout + image budget).
+    gmb_post_series_claim_ttl_seconds: int = Field(default=900, alias="GMB_POST_SERIES_CLAIM_TTL_SECONDS")
+    # How often an ACTIVE series is re-examined for new slots to materialize.
+    gmb_post_series_rescan_seconds: int = Field(default=600, alias="GMB_POST_SERIES_RESCAN_SECONDS")
+
     # --- AI-COMMON-5: cross-service provider-configuration read ---
     # Review Service remains the ONE persistent provider-config source of
     # truth (`review.ai_provider_configs`, admin-managed). GMB reads the

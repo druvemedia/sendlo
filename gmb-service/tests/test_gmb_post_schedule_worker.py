@@ -20,6 +20,7 @@ from app.db.session import database
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 from app.models.gmb_post_schedule import GmbPostSchedule
 from app.workers import post_schedule_worker
+from tests.conftest import safe_close_redis_client
 from tests.fake_google_client import FakeGoogleBusinessProfileClient
 from tests.image_test_utils import make_store
 from tests.schedule_test_utils import Seeded, cleanup, insert_schedule, schedule_settings, seed_post
@@ -34,7 +35,7 @@ async def created():
     async with database.session_scope() as session:
         await cleanup(session, *rows)
     await database.dispose()
-    await redis_client.close()
+    await safe_close_redis_client(redis_client)
 
 
 async def _seed(created, store, *, minutes_ago=1, location_id=None, with_image=False, **kw) -> tuple[Seeded, uuid.UUID]:

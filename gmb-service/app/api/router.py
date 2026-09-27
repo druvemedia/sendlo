@@ -12,6 +12,7 @@ from app.api.v1.automation_settings import router as automation_settings_router
 from app.api.v1.business_context import router as business_context_router
 from app.api.v1.locations import router as locations_router
 from app.api.v1.oauth import router as oauth_router
+from app.api.v1.post_series import router as post_series_router
 from app.api.v1.posts import router as posts_router
 from app.api.v1.reply import router as reply_router
 from app.api.v1.reviews import router as reviews_router
@@ -26,3 +27,5 @@ api_router.include_router(reviews_router, tags=["gmb-reviews"])
 api_router.include_router(reply_router, tags=["gmb-reply-ai"])
 # AI-COMMON-4: post-content generation.
 api_router.include_router(posts_router, tags=["gmb-post-ai"])
+# GMB-10G: recurring post series.
+api_router.include_router(post_series_router, tags=["gmb-post-series"])

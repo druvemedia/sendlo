@@ -22,13 +22,16 @@ from app.api.deps import (
     get_post_generation_service,
     get_post_publishing_service,
     get_post_schedule_service,
+    get_post_series_service,
 )
 from app.core.redis import redis_client
 from app.schemas.post import GmbPostEditRequest, GmbPostGenerateRequest, GmbPostResponse
 from app.schemas.post_schedule import GmbPostRescheduleRequest, GmbPostScheduleRequest, GmbPostScheduleResponse
+from app.schemas.post_series import GmbPostSeriesRef
 from app.services.gmb_post_generation_service import GmbPostGenerationService
 from app.services.gmb_post_publishing_service import GmbPostPublishingService
 from app.services.gmb_post_schedule_service import GmbPostScheduleService
+from app.services.gmb_post_series_service import GmbPostSeriesService
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import ResponseMetadata, success_response
 
@@ -72,12 +75,20 @@ post_schedule_cancel_rate_limit = build_rate_limit_dependency(
 )
 
 
-async def _post_payload(row, schedules: GmbPostScheduleService) -> dict:
+def _series_ref(occ) -> GmbPostSeriesRef | None:
+    if occ is None:
+        return None
+    return GmbPostSeriesRef(series_id=occ.series_id, occurrence_id=occ.id, occurrence_date=occ.occurrence_date)
+
+
+async def _post_payload(row, schedules: GmbPostScheduleService, series: GmbPostSeriesService) -> dict:
     """`GmbPostResponse` plus the additive GMB-10F `schedule` (the post's latest
-    schedule, `null` if none or CANCELLED)."""
+    schedule, `null` if none or CANCELLED) and GMB-10G `series` (the recurring
+    slot this post was generated for, `null` for an ordinary post)."""
     dto = GmbPostResponse.model_validate(row)
     schedule = await schedules.latest_for_post(row.id)
     dto.schedule = GmbPostScheduleResponse.model_validate(schedule) if schedule is not None else None
+    dto.series = _series_ref((await series.refs_for_posts([row.id])).get(row.id))
     return dto.model_dump(mode="json")
 
 
@@ -112,17 +123,20 @@ async def list_posts(
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: GmbPostGenerationService = Depends(get_post_generation_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+    series: GmbPostSeriesService = Depends(get_post_series_service),
 ) -> dict:
     offset = (page - 1) * page_size
     posts, total = await service.list_for_location(
         user_id=user_id, location_id=location_id, offset=offset, limit=page_size
     )
     latest = await schedules.latest_for_posts([p.id for p in posts])
+    refs = await series.refs_for_posts([p.id for p in posts])
     items = []
     for p in posts:
         dto = GmbPostResponse.model_validate(p)
         sched = latest.get(p.id)
         dto.schedule = GmbPostScheduleResponse.model_validate(sched) if sched is not None else None
+        dto.series = _series_ref(refs.get(p.id))
         items.append(dto.model_dump(mode="json"))
     return success_response(
         data=items,
@@ -136,9 +150,10 @@ async def get_post(
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: GmbPostGenerationService = Depends(get_post_generation_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+    series: GmbPostSeriesService = Depends(get_post_series_service),
 ) -> dict:
     row = await service.get(user_id=user_id, post_id=post_id)
-    return success_response(data=await _post_payload(row, schedules))
+    return success_response(data=await _post_payload(row, schedules, series))
 
 
 @router.put("/gmb/posts/{post_id}", dependencies=[Depends(post_edit_rate_limit)])
@@ -148,6 +163,7 @@ async def edit_post(
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: GmbPostPublishingService = Depends(get_post_publishing_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+    series: GmbPostSeriesService = Depends(get_post_series_service),
 ) -> dict:
     """GMB-6: the business owner edits the draft. Reverts a PUBLISHED/
     PUBLISH_FAILED post back to EDITED — the only sanctioned way out of
@@ -166,7 +182,7 @@ async def edit_post(
         cta_action_type=body.cta_action_type.value if body.cta_action_type else None,
         cta_url=body.cta_url,
     )
-    return success_response(data=await _post_payload(row, schedules))
+    return success_response(data=await _post_payload(row, schedules, series))
 
 
 @router.post("/gmb/posts/{post_id}/approve", dependencies=[Depends(post_approve_rate_limit)])
@@ -175,12 +191,17 @@ async def approve_post(
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: GmbPostPublishingService = Depends(get_post_publishing_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+    series: GmbPostSeriesService = Depends(get_post_series_service),
 ) -> dict:
     """GMB-6: the business owner approves the current draft's exact
     content for a future Google-publishing operation. Never calls
     Google."""
     row = await service.approve(user_id=user_id, post_id=post_id)
-    return success_response(data=await _post_payload(row, schedules))
+    # GMB-10G: a recurring-series draft is scheduled (10F) right after approval. The
+    # approval has already committed and this hook never raises into it; the series
+    # worker's idempotent backstop retries anything that did not schedule here.
+    await series.on_post_approved(post_id)
+    return success_response(data=await _post_payload(row, schedules, series))
 
 
 @router.post("/gmb/posts/{post_id}/publish", dependencies=[Depends(post_publish_rate_limit)])
@@ -189,6 +210,7 @@ async def publish_post(
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: GmbPostPublishingService = Depends(get_post_publishing_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+    series: GmbPostSeriesService = Depends(get_post_series_service),
 ) -> dict:
     """GMB-6: publishes the current APPROVED post's approved content to
     Google's Local Posts API. Takes no request body — see this module's
@@ -198,7 +220,7 @@ async def publish_post(
     GMB-10F: publish-now atomically supersedes a SCHEDULED schedule of the post
     (and is refused with a 409 if the scheduler is already publishing it)."""
     row = await service.publish(user_id=user_id, post_id=post_id)
-    return success_response(data=await _post_payload(row, schedules))
+    return success_response(data=await _post_payload(row, schedules, series))
 
 
 # ---------------------------------------------------------------------------

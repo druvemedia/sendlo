@@ -305,6 +305,25 @@ services:
       - ./gmb-service/.env
     healthcheck: *worker-healthcheck
 
+  # GMB-10G: recurring Local Post series. A DB-scan worker (no RabbitMQ) that
+  # materializes occurrence slots inside a rolling horizon, generates a NEW draft
+  # per occurrence through the existing generation path, converts APPROVED drafts
+  # into 10F one-time schedules and mirrors their outcomes — see
+  # gmb-service/app/workers/post_series_worker.py. It never publishes: publication
+  # stays with gmb-post-schedule-worker -> the 10E publish path. Separate process
+  # (same image) because AI generation is slow; safe to run more than one replica
+  # (every claim is a conditional DB update).
+  gmb-post-series-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: gmb-service/Dockerfile
+    container_name: sendlo-gmb-post-series-worker
+    command: ["python", "-m", "app.workers.post_series_worker"]
+    env_file:
+      - ./gmb-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- WhatsApp Channel (Phase 1A) ---
   # Manual connection only (System User access token + WABA id +
   # phone_number_id, pasted in directly) — no Embedded Signup, no webhook

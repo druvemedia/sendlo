@@ -35,6 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from app.core.config import get_settings
 from app.schemas.post_schedule import GmbPostScheduleResponse
+from app.schemas.post_series import GmbPostSeriesRef
 from app.models.enums import GmbPostCtaActionType, GmbPostType
 
 
@@ -100,6 +101,11 @@ class GmbPostResponse(BaseModel):
     # publish-now response that cancelled it already told the client). Filled by
     # the route layer (`app/api/v1/posts.py`), never a database column here.
     schedule: GmbPostScheduleResponse | None = None
+
+    # --- GMB-10G (additive, read-only): the recurring series slot this post was
+    # generated for, or `null` for an ordinary (non-recurring) post. Filled by the
+    # route layer, never a column here.
+    series: GmbPostSeriesRef | None = None
 
     @computed_field  # type: ignore[prop-decorator]
     @property

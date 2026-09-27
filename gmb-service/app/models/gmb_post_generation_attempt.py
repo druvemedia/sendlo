@@ -155,7 +155,7 @@ method's own docstring).
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -254,6 +254,17 @@ class GmbPostGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     google_media_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     google_create_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # --- GMB-10G: recurring-series link (nullable; NULL for every ordinary post) ---
+    # The occurrence this draft was generated for. A partial unique index allows at
+    # most ONE `SUCCEEDED` draft per occurrence (a crash / retry can never create a
+    # second one); FAILED attempts are not linked. `ON DELETE SET NULL`: deleting an
+    # obsolete future occurrence never deletes a draft post.
+    series_occurrence_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey(f"{Base.metadata.schema}.gmb_post_series_occurrences.id", ondelete="SET NULL", use_alter=True, name="fk_gmb_attempts_series_occurrence"),
+        nullable=True,
+    )
+
     # --- GMB-10B-2: topic identity — see module docstring ---
     topic_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
     topic_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
@@ -272,4 +283,11 @@ class GmbPostGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             "created_at",
         ),
         Index("ix_gmb_post_generation_attempts_image_retention", "image_status", "image_generated_at"),
+        # GMB-10G: at most one SUCCEEDED draft per recurring occurrence.
+        Index(
+            "uq_gmb_post_attempts_series_occurrence_succeeded",
+            "series_occurrence_id",
+            unique=True,
+            postgresql_where=text("status = 'SUCCEEDED'"),
+        ),
     )

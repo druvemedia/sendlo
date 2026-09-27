@@ -164,6 +164,15 @@ All paths below are relative to `/api/v1` (i.e. prepend `/api/v1` for the real U
 | POST | `/gmb/posts/{post_id}/schedule` | GMB-10F — schedule an APPROVED Update post once, for a future local time (§27.14) | ✅ | `{scheduled_for_local, time_zone?}` · 10/60s (`gmb-post-schedule`) | 200 |
 | PUT | `/gmb/posts/{post_id}/schedule` | GMB-10F — reschedule (same row, optimistic `version`) | ✅ | `{scheduled_for_local, time_zone?, version}` · 10/60s (`gmb-post-reschedule`) | 200 |
 | DELETE | `/gmb/posts/{post_id}/schedule` | GMB-10F — cancel a SCHEDULED schedule (idempotent) | ✅ | none · 20/60s (`gmb-post-schedule-cancel`) | 200 |
+| POST | `/gmb/locations/{location_id}/post-series` | GMB-10G — create a recurring post series (§27.15) | ✅ | structured recurrence + template · 10/60s (`gmb-post-series-create`) | 200 |
+| GET | `/gmb/locations/{location_id}/post-series` | GMB-10G — list series at a location (paginated) | ✅ | none | 200 |
+| GET | `/gmb/post-series/{series_id}` | GMB-10G — get one series | ✅ | none | 200 |
+| PUT | `/gmb/post-series/{series_id}` | GMB-10G — partial edit, optimistic `version` | ✅ | `{version, ...}` · 20/60s (`gmb-post-series-update`) | 200 |
+| DELETE | `/gmb/post-series/{series_id}` | GMB-10G — cancel a series (idempotent) | ✅ | none · 10/60s (`gmb-post-series-state`) | 200 |
+| POST | `/gmb/post-series/{series_id}/pause` | GMB-10G — pause a series (idempotent) | ✅ | none · 10/60s (`gmb-post-series-state`) | 200 |
+| POST | `/gmb/post-series/{series_id}/resume` | GMB-10G — resume a paused series | ✅ | none · 10/60s (`gmb-post-series-state`) | 200 |
+| GET | `/gmb/post-series/{series_id}/occurrences` | GMB-10G — paginated occurrence history | ✅ | `status?` query | 200 |
+| POST | `/gmb/post-series/{series_id}/occurrences/{occurrence_id}/skip` | GMB-10G — skip one occurrence (idempotent) | ✅ | none · 20/60s (`gmb-post-series-skip`) | 200 |
 
 **This is the complete, verified endpoint surface as of the audited commit.** The task brief's "known surface" list was accurate except it omitted `POST /gmb/reviews/{review_id}/reply/regenerate`, which exists and is listed above. There is **no** `PATCH` or `DELETE` verb anywhere in this API (see §23).
 
@@ -446,6 +455,7 @@ Behavior the frontend can rely on, and what it must not assume:
 | `google_media_status` | string | yes | GMB-10E (additive, read-only) — what happened to the thumbnail when the post was published: `null` until a publish outcome is recorded; `"ATTACHED"` (sent to Google, Google returned a photo item), `"UNCONFIRMED"` (sent, but Google's response carried no media item), `"TEXT_ONLY_NO_IMAGE"` / `"TEXT_ONLY_INELIGIBLE"` / `"TEXT_ONLY_OBJECT_MISSING"` (published text-only, image not usable), `"TEXT_ONLY_MEDIA_REJECTED"` (Google rejected the image, post published text-only). Never a URL, key or bucket. See §27.13 |
 
 | `schedule` | object | yes | GMB-10F (additive, read-only) — the post's latest one-time schedule (§27.14), or `null` when the post was never scheduled **or** its latest schedule was `CANCELLED`. Present on GET/list/edit/approve/publish responses (always `null` on generate) |
+| `series` | object | yes | GMB-10G (additive, read-only) — `{series_id, occurrence_id, occurrence_date}` when this post was generated for a recurring series occurrence, else `null` (§27.15). Every non-recurring post has `series: null` |
 
 **Explicitly hidden — confirmed NOT in the schema**: `google_post_resource_id` is **never exposed to the frontend** (internal Google resource addressing detail, same precedent as `google_review_resource`). Do not assume the frontend can reference or display it; also `input_hash`/`input_snapshot`/`error_kind` are hidden, same as replies (GMB-10D likewise hides `image_object_key`, `image_provider`, `image_model` and `image_error_kind`).
 
@@ -1626,4 +1636,63 @@ The response never carries the claim token, attempt counters, worker/lock state,
 
 **What 10H (the customer UI) will need to change** — `products/Sendlo`, **not** touched by 10F: `src/types/gmb.ts` (schedule + status types, the `schedule` field, the still-missing 10D/10E `image_*`/`google_media_status` fields, context `time_zone`), `src/api/gmb.ts` (schedule/reschedule/cancel calls), `src/hooks/gmb/useGmbPosts.ts` (mutations + invalidation), `src/lib/gmbPost.ts` (`postGuards`: cancel/reschedule while `SCHEDULED`; edit cancels), `src/components/gmb/post-workflow-actions.tsx` (Schedule beside Publish now), `post-detail.tsx` and `posts-panel.tsx` (scheduled state, time shown in the schedule's zone), `workflow-status-badge.tsx`, the context form (timezone selector), and the `src/test/gmb-contract/` fixtures.
 
-**Not done here.** Recurrence (daily / weekly / custom), scheduling UI, bulk scheduling / calendars, Google `scheduledTime`.
+**Not done here.** Scheduling UI, bulk/calendar views, Google `scheduledTime`. (Recurrence itself was delivered separately in GMB-10G, §27.15.)
+
+### 27.15 GMB-10G — recurring post series (backend-only; no frontend yet)
+
+**What it is.** A recurring SERIES definition that produces one-time occurrence SLOTS inside a short rolling horizon; each slot gets its OWN newly generated draft (never a repeated body/image), which the owner approves like any other post, and approval converts it into an ordinary 10F one-time schedule. Google still never sees recurrence — `recurrenceInfo`/`scheduledTime` are not used; every published occurrence is an ordinary immediate Local Post through the unchanged 10E path. One occurrence = one post attempt; one attempt publishes at most once.
+
+```
+GmbPostSeries (recurrence pattern + content template)
+  └─ GmbPostSeriesOccurrence  (one slot, identity = local date)
+       ├─ post  → a NEW GmbPostGenerationAttempt (own text + image)
+       └─ schedule → the existing 10F GmbPostSchedule, created only once the post is APPROVED
+```
+
+**Recurrence** is structured (no cron): `frequency_unit` `DAY` (`interval` 1–30; 1 = daily, 2 = alternate days) or `WEEK` (`interval` 1–4, one or more `weekdays`), one `local_time` per series. `start_date` is today-or-later and immutable; `end_date` or `max_occurrences` (≤ 366) are mutually exclusive end conditions (never both). No monthly/yearly recurrence and no multiple-times-per-day.
+
+```jsonc
+// POST /gmb/locations/{id}/post-series   (time_zone optional -> location's context default)
+{ "frequency_unit": "WEEK", "interval": 1, "weekdays": ["MON", "THU"], "local_time": "09:00",
+  "time_zone": "Asia/Kolkata", "start_date": "2026-10-01", "max_occurrences": 12,
+  "template": { "topic_mode": "AUTO", "cta_action_type": "CALL" } }
+// Every response (create/get/list/update/pause/resume/cancel):
+{ "id": "…", "gmb_location_id": "…", "status": "ACTIVE", "paused_reason": null,
+  "frequency_unit": "WEEK", "interval": 1, "weekdays": ["MON", "THU"], "local_time": "09:00",
+  "time_zone": "Asia/Kolkata", "start_date": "2026-10-01", "end_date": null, "max_occurrences": 12,
+  "template": { "topic_mode": "AUTO", "topic": null, "details": null, "cta_text": null,
+                "cta_action_type": "CALL", "cta_url": null },
+  "version": 1, "pattern_version": 1, "consecutive_failures": 0, "consecutive_unapproved": 0,
+  "created_at": "…", "updated_at": "…", "paused_at": null, "cancelled_at": null, "completed_at": null }
+```
+The response never carries claim tokens, generation locks, worker state, storage keys, provider keys or OAuth data. `template.topic_mode: "AUTO"` rotates services/category per occurrence through the existing 10B-2 selection (never a fixed service for the whole series); `"MANUAL"` uses `template.topic` for every occurrence. `template.cta_*` is the OWNER-INPUT-ONLY structured CTA (GMB-8) pre-filled onto each new draft — the AI generation service itself remains completely CTA-unaware, unchanged.
+
+**Series states**: `ACTIVE ⇄ PAUSED` (with a `paused_reason`: `OWNER`, `LOCATION_DISABLED`, `ACCOUNT_DISCONNECTED`, `LOCATION_CONTENT_EXPIRED`, `CONSECUTIVE_FAILURES`, `NO_APPROVALS`), then terminal `COMPLETED` or `CANCELLED`. A `COMPLETED` series cannot resume — create a new one.
+
+**Occurrence states** (mirrored from — never re-implemented from — the existing 10E/10F outcomes): `PENDING_GENERATION → GENERATING → AWAITING_APPROVAL → SCHEDULED → PUBLISHING → PUBLISHED | FAILED | UNKNOWN | MISSED`, plus `GENERATION_FAILED`, `EXPIRED` (never approved in time), `SKIPPED`, `CANCELLED`.
+
+```jsonc
+// GET /gmb/post-series/{id}/occurrences  (paginated; ?status= filters)
+{ "id": "…", "series_id": "…", "occurrence_date": "2026-10-05", "scheduled_local": "2026-10-05T09:00",
+  "scheduled_for": "2026-10-05T03:30:00Z", "time_zone": "Asia/Kolkata", "utc_offset": "+05:30",
+  "dst_adjusted": false, "status": "AWAITING_APPROVAL", "post_id": "…", "schedule_id": null,
+  "failure_reason": null, "failure_message": null, "created_at": "…", "updated_at": "…" }
+```
+
+**Approval is per occurrence, rolling — never automatic.** Only `POST /gmb/posts/{id}/approve` (unchanged) creates the 10F schedule for a series draft, via an inline hook right after approval commits; an idempotent worker backstop recovers a hook that never ran (a crash, a transient failure). A draft not approved by its due time becomes `EXPIRED`, never backfilled; **3 consecutive** `EXPIRED`/failed occurrences auto-pause the series (`NO_APPROVALS` / `CONSECUTIVE_FAILURES`); a `PUBLISHED` occurrence resets both counters. A failed occurrence never blocks the next one.
+
+**Timezone/DST**: reuses the 10F `zoneinfo` infrastructure — the series' IANA zone and local time drive LOCAL-CALENDAR-DATE recurrence math (never `scheduled_for + N hours`), each occurrence gets its own UTC `scheduled_for`. A spring-forward GAP shifts the local time forward and sets `dst_adjusted: true` (unlike 10F's one-time reject-and-ask-again, there is no human present for a future occurrence); a fall-back overlap resolves to the first occurrence, same as 10F.
+
+**Materialization** is a rolling ~7-day horizon (never the whole series), bounded by `location Google-content expiry − 1h`; a slot inside the minimum generation lead (2h) is never created (no late/backfill drafts); at most ~8 open and 7 awaiting-approval occurrences per series. **Retention is unaffected**: images are generated within the horizon (well inside the 90-day window) and the location/post/image retention windows are exactly the existing 10D/10F ones — 10G never extends them.
+
+**Pause** stops materialization/generation and cancels future non-`PUBLISHING` occurrence schedules (`SERIES_PAUSED`); a `PUBLISHING` occurrence always finishes. **Resume** requires eligibility to already be fixed (e.g. re-run discovery for `LOCATION_CONTENT_EXPIRED`), never backfills, and continues from the ORIGINAL recurrence anchor (no phase shift). **Skip** (`POST …/occurrences/{id}/skip`) removes one slot without touching the series or recreating it later; `409` once `PUBLISHING`/`PUBLISHED`. **Series edits**: a pattern change (frequency/interval/weekdays/time/zone/end condition) bumps `version` **and** `pattern_version` and re-derives future, not-yet-`PUBLISHING` occurrences; a template-only change (topic/details/CTA) applies to future drafts only — an already-generated draft is never rewritten. `start_date` is not editable.
+
+**Idempotency**: occurrence identity is `(series_id, local occurrence_date)` — never a UTC time, never a row id — via `INSERT … ON CONFLICT DO NOTHING`, so concurrent workers never create the same slot twice; draft generation is a DB compare-and-swap claim (`PENDING_GENERATION → GENERATING`, at most one `SUCCEEDED` draft per occurrence via a partial unique index); scheduling reuses the unchanged 10F guarantees (at most one automatic Google create attempt per approved post, owner-mediated recovery after `UNKNOWN`).
+
+**Worker.** `gmb-post-series-worker` (`app/workers/post_series_worker.py`, own compose service, same image) is a DB-scan worker — no RabbitMQ, never publishes directly. Each pass: mirror 10F outcomes onto occurrences (+ breaker), schedule approved-but-unscheduled drafts (the backstop), expire unapproved-and-due drafts, materialize new slots, recover stale generation claims, claim and generate drafts (bounded concurrency, since AI calls are slow), complete finished series. Settings: `GMB_POST_SERIES_*` — horizon (7d), min generation lead (2h), max open (8) / awaiting-approval (7) occurrences, active-series cap (3/location), breaker threshold (3), generation concurrency (2) and per-location cap (1), generation attempts (3) with a 30-min retry delay, claim TTL (900s), poll interval (30s).
+
+**Migration.** `e8a3c6d1f924` — additive: tables `gmb.gmb_post_series` and `gmb.gmb_post_series_occurrences` (unique `(series_id, occurrence_date)`, plus the indexes listed in the model), and nullable `gmb.gmb_post_generation_attempts.series_occurrence_id` (FK `ON DELETE SET NULL`, partial unique for one `SUCCEEDED` draft per occurrence). `gmb_post_schedules` is untouched.
+
+**What 10H (the customer UI) will need to change** — `products/Sendlo`, **not** touched by 10G: everything listed in §27.14 for one-time scheduling, plus a series list/create/edit form (frequency, weekdays, local time, start/end), pause/resume/cancel controls, an occurrence history view with a per-occurrence approval queue, and a skip control.
+
+**Not done here.** Scheduling/recurrence UI, Google native recurrence, monthly/yearly frequency, an automatic profile-refresh system, changes to the 10E publish path or the 10F executor.

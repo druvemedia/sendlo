@@ -134,6 +134,14 @@ class GmbPostGenerationService:
         cta_text: str | None,
         offer_details: str | None,
         event_details: str | None,
+        # GMB-10G (recurring series): optional — an ordinary caller passes none.
+        # Links the resulting SUCCEEDED draft to its occurrence (a partial unique
+        # index allows only one per occurrence). Deliberately the ONLY series-aware
+        # parameter here: the structured CTA template is OWNER-INPUT-ONLY (GMB-8)
+        # and is applied by `GmbPostSeriesService` directly on the attempt AFTER
+        # generation, never threaded through this shared service — see
+        # `test_ai_generation_service_never_writes_structured_cta_fields`.
+        series_occurrence_id: uuid.UUID | None = None,
     ) -> GmbPostGenerationAttempt:
         location = await self._load_owned_location(user_id=user_id, location_id=location_id)
 
@@ -220,6 +228,7 @@ class GmbPostGenerationService:
             topic_key=selected_topic.key,
             topic_label=selected_topic.label,
             succeeded_at=now,
+            series_occurrence_id=series_occurrence_id,
         )
         await self._db.commit()
         logger.info(

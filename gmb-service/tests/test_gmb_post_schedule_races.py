@@ -21,6 +21,7 @@ from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 from app.models.gmb_post_schedule import GmbPostSchedule
 from app.repositories.gmb_post_schedule_repository import GmbPostScheduleRepository
 from sendlo_shared.exceptions import ConflictException
+from tests.conftest import safe_close_redis_client
 from tests.fake_google_client import FakeGoogleBusinessProfileClient
 from tests.image_test_utils import make_store
 from tests.schedule_test_utils import Seeded, cleanup, graph, insert_schedule, local_in, schedule_settings, seed_post
@@ -40,7 +41,7 @@ async def _isolate():
     async with database.session_scope() as session:
         await cleanup(session, *created)
     await database.dispose()
-    await redis_client.close()
+    await safe_close_redis_client(redis_client)
 
 
 @pytest.fixture

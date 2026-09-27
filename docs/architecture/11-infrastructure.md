@@ -33,6 +33,12 @@
   several replicas may run. Requires `tzdata` (in `gmb-service/requirements.txt`)
   because the slim image ships no zone database. Details and settings:
   `docs/GMB_FRONTEND_INTEGRATION.md` §27.14.)*
+  *(Update, GMB-10G: a second new worker process `gmb-post-series-worker` (same
+  image, `python -m app.workers.post_series_worker`) materializes recurring post
+  series into occurrences and generates their drafts (AI text + 10D image), then
+  hands each APPROVED draft to the existing `gmb-post-schedule-worker` — it never
+  publishes directly. Also Postgres + Redis DB-scan, no RabbitMQ; several
+  replicas may run. Details: `docs/GMB_FRONTEND_INTEGRATION.md` §27.15.)*
 - **Nginx**: process-wide hardening (`server_tokens off`, gzip, a
   10-second DNS `resolver` pointed at Docker's embedded DNS so container
   IPs are re-resolved rather than cached for the worker's lifetime — fixed

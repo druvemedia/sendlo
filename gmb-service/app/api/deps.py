@@ -17,6 +17,7 @@ from app.repositories.gmb_post_generation_attempt_repository import (
     GmbPostGenerationAttemptRepository,
 )
 from app.repositories.gmb_post_schedule_repository import GmbPostScheduleRepository
+from app.repositories.gmb_post_series_repository import GmbPostSeriesRepository
 from app.repositories.gmb_reply_generation_attempt_repository import (
     GmbReplyGenerationAttemptRepository,
 )
@@ -33,6 +34,7 @@ from app.services.gmb_post_image_service import GmbPostImageService
 from app.services.image.image_storage import MinioPostImageStore
 from app.services.gmb_post_publishing_service import GmbPostPublishingService
 from app.services.gmb_post_schedule_service import GmbPostScheduleService
+from app.services.gmb_post_series_service import GmbPostSeriesService
 from app.services.gmb_reply_generation_service import GmbReplyGenerationService
 from app.services.location_service import LocationService
 from app.services.oauth_service import GmbOAuthService
@@ -205,6 +207,23 @@ def get_post_schedule_service(db: AsyncSession = Depends(get_db)) -> GmbPostSche
         account_repo=GmbAccountRepository(db),
         context_repo=BusinessContextRepository(db),
         image_store=_get_post_image_store(),
+    )
+
+
+def get_post_series_service(db: AsyncSession = Depends(get_db)) -> GmbPostSeriesService:
+    """GMB-10G: owner-facing series operations, the approval hook and reads. It
+    schedules through the existing 10F service; drafts are generated only by the
+    series worker, so no generation service is wired here."""
+    return GmbPostSeriesService(
+        db=db,
+        settings=settings,
+        series_repo=GmbPostSeriesRepository(db),
+        attempt_repo=GmbPostGenerationAttemptRepository(db),
+        location_repo=GmbLocationRepository(db),
+        account_repo=GmbAccountRepository(db),
+        context_repo=BusinessContextRepository(db),
+        schedule_repo=GmbPostScheduleRepository(db),
+        schedule_service=get_post_schedule_service(db),
     )
 
 
