@@ -11,7 +11,24 @@ from __future__ import annotations
 from app.services.ai.post_input import GMBPostGenerationInput, GMBPostGenerationResult
 from app.services.ai.post_prompts import build_post_messages, post_json_schema
 from app.services.ai.post_validation import validate_post_output
-from sendlo_ai import AdapterResult, AIOutputRejected, ProviderRouter
+from sendlo_ai import AdapterResult, AIErrorKind, AIOutputRejected, ProviderError, ProviderRouter
+
+_OUTPUT_REJECTION_KINDS = (AIErrorKind.VALIDATION_ERROR, AIErrorKind.MALFORMED_OUTPUT)
+
+
+class PostOutputRejectedError(ProviderError):
+    """GMB-11E: the router's final output-rejection error, re-raised with the
+    validator's machine-readable `rejection_reason` and the rejected output's
+    normalised `finish_reason` (None when the provider supplied none). Still a
+    `ProviderError` of the same kind/provider/model, so every existing handler
+    is unaffected."""
+
+    def __init__(
+        self, source: ProviderError, *, rejection_reason: str, finish_reason: str | None
+    ) -> None:
+        super().__init__(source.kind, provider=source.provider, model=source.model, detail=source.detail)
+        self.rejection_reason = rejection_reason
+        self.finish_reason = finish_reason
 
 
 class RouterGMBPostGenerator:
@@ -24,6 +41,9 @@ class RouterGMBPostGenerator:
 
     async def generate(self, inputs: GMBPostGenerationInput) -> GMBPostGenerationResult:
         system, user = build_post_messages(inputs)
+        # GMB-11E: (reason, finish_reason) of each rejected output, in order — the
+        # last one is the output behind the router's final rejection error.
+        rejected: list[tuple[str, str | None]] = []
 
         def _validate(res: AdapterResult) -> None:
             # GMB-11A: the adapters normalise a token-limit stop to
@@ -31,20 +51,29 @@ class RouterGMBPostGenerator:
             # parses, so it is never a final post — same MALFORMED_OUTPUT
             # one-fallback path as unparseable output.
             if res.finish_reason == "length":
+                rejected.append(("truncated_output", res.finish_reason))
                 raise AIOutputRejected(malformed=True, reason="truncated_output")
             ok, reason = validate_post_output(res.parsed, inputs)
             if not ok:
+                reason = reason or "post_validation_failed"
+                rejected.append((reason, res.finish_reason))
                 malformed = reason in ("malformed_structured_output",)
-                raise AIOutputRejected(malformed=malformed, reason=reason or "post_validation_failed")
+                raise AIOutputRejected(malformed=malformed, reason=reason)
 
-        rr = await self._router.run(
-            system=system,
-            user=user,
-            max_output_tokens=self._max_output_tokens,
-            json_schema=post_json_schema(),
-            validate=_validate,
-            log_context={"capability": "gmb_post"},
-        )
+        try:
+            rr = await self._router.run(
+                system=system,
+                user=user,
+                max_output_tokens=self._max_output_tokens,
+                json_schema=post_json_schema(),
+                validate=_validate,
+                log_context={"capability": "gmb_post"},
+            )
+        except ProviderError as exc:
+            if exc.kind in _OUTPUT_REJECTION_KINDS and rejected:
+                reason, finish_reason = rejected[-1]
+                raise PostOutputRejectedError(exc, rejection_reason=reason, finish_reason=finish_reason) from exc
+            raise
 
         parsed = rr.result.parsed or {}
         body = str(parsed.get("body", "")).strip()

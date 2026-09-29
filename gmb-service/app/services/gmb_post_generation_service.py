@@ -239,6 +239,9 @@ class GmbPostGenerationService:
             return await self._fail(
                 location, inp, selected_topic,
                 error_kind=exc.kind.value, provider=exc.provider, model=exc.model, cause=exc,
+                # GMB-11E: set only for an output the validator rejected.
+                rejection_reason=getattr(exc, "rejection_reason", None),
+                finish_reason=getattr(exc, "finish_reason", None),
             )
         except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - explicit for clarity
             return await self._fail(
@@ -303,6 +306,8 @@ class GmbPostGenerationService:
         provider: str | None,
         model: str | None,
         cause: Exception,
+        rejection_reason: str | None = None,
+        finish_reason: str | None = None,
     ) -> GmbPostGenerationAttempt:
         """Persist a FAILED attempt row, COMMIT it (so the failure survives
         the 502), then raise. Mirrors `GmbReplyGenerationService._fail`.
@@ -319,6 +324,8 @@ class GmbPostGenerationService:
             post_type=GmbPostType(inp.post_type),
             status=GmbPostGenerationStatus.FAILED,
             error_kind=error_kind,
+            rejection_reason=(rejection_reason or None) and rejection_reason[:64],
+            finish_reason=(finish_reason or None) and finish_reason[:32],
             provider=provider,
             model=model,
             input_hash=_hash_input(inp),
@@ -331,7 +338,8 @@ class GmbPostGenerationService:
         await self._db.commit()
         logger.warning(
             "gmb_post_generation.failed",
-            extra={"location_id": str(location.id), "error_kind": error_kind},
+            extra={"location_id": str(location.id), "error_kind": error_kind,
+                   "rejection_reason": rejection_reason, "finish_reason": finish_reason},
         )
         retryable = is_retryable_hint(AIErrorKind(error_kind)) if error_kind in AIErrorKind.__members__ else True
         raise ExternalServiceException(

@@ -239,15 +239,26 @@ def _check_minimum_substance(body: str, inp: GMBPostGenerationInput) -> str | No
 # a topic selected from the business's own Google services is a real one).
 # Generic words ("appointments", "a relaxed space") are never a service claim.
 _SERVICE_CLAIM_RE = re.compile(
-    r"\b(?:offers|provides|we\s+(?:also\s+|now\s+)?(?:offer|provide)|now\s+offering"
+    r"\b(?:offers|provides|we\s+(?:also\s+|now\s+)?(?:offer|provide)"
+    # GMB-11E: the natural variants production showed bypassing the check —
+    # "we are/we're/our salon is (now) offering", "to offer", "pride in offering".
+    r"|(?:are|is|am|re|now)\s+(?:also\s+|now\s+)?(?:offering|providing)"
+    r"|to\s+(?:offer|provide)|in\s+(?:offering|providing)"
     r"|speciali[sz](?:es|e|ing)\s+in)\s+([^.!?;:\n]+)",
     re.IGNORECASE,
 )
+# GMB-11E: connective words that may open the claimed phrase and are skipped, so
+# "the services we offer include balayage" judges "balayage", not "include".
+_CLAIM_LEADING_CONNECTIVES = frozenset({"include", "includes", "including", "are", "is", "such", "like"})
 # Words that end the claimed offering itself ("... with premium products" keeps
 # only the part before "with"; the rest is checked by the other rules).
 _CLAIM_BOUNDARY_WORDS = frozenset({
     "for", "to", "with", "that", "which", "so", "because", "when", "where", "if",
     "while", "in", "at", "near", "by", "who", "whether", "as", "on",
+    # GMB-11E: a participle ends the offering ("services designed to help ...")
+    "designed", "tailored", "created", "aimed", "built", "meant", "suited", "catering",
+    # ...and so does a time/extent qualifier ("balayage this season", "every week")
+    "this", "these", "every", "each", "during", "until", "from", "throughout",
 })
 _GENERIC_OFFERING_WORDS = frozenset({
     "appointment", "appointments", "consultation", "consultations", "advice", "guidance",
@@ -256,6 +267,10 @@ _GENERIC_OFFERING_WORDS = frozenset({
     "personalised", "personalized", "friendly", "relaxed", "comfortable", "professional",
     "expert", "care", "everything", "something", "things", "clients", "customers",
     "people", "everyone", "visitors", "chance", "opportunity", "way", "ways",
+    # GMB-11E: "to offer <tips/ideas/...>" is advice, not a service claim
+    "tip", "tips", "idea", "ideas", "insight", "insights", "information", "suggestions",
+    "recommendations", "warm", "welcoming", "calm",
+    "wide", "full", "broad", "whole", "complete", "extensive", "diverse",
 })
 _CLAIM_MAX_WORDS = 6
 _STEM_MIN_CHARS = 4
@@ -277,6 +292,8 @@ def _check_unsupported_service_claim(body: str, inp: GMBPostGenerationInput) -> 
     for match in _SERVICE_CLAIM_RE.finditer(body):
         claimed: list[str] = []
         for word in _word_tokens(match.group(1)):
+            if not claimed and word in _CLAIM_LEADING_CONNECTIVES:
+                continue
             if word in _CLAIM_BOUNDARY_WORDS:
                 break
             claimed.append(word)
@@ -289,6 +306,111 @@ def _check_unsupported_service_claim(body: str, inp: GMBPostGenerationInput) -> 
         ]
         if any(not _is_grounded_word(w, corpus_words) for w in content):
             return "unsupported_service"
+    return None
+
+
+# --- GMB-11E: unsupported business-change claims ---
+# The Sept-29 production audit's model output invented changes/capabilities the
+# business never supplied: "expanded our range of treatments", "introduced new
+# products from trusted brands", "investing in the latest beauty technologies",
+# "trained in the latest techniques". Same narrow grounding rule as the service
+# check: each claim shape below is allowed only when every content word of the
+# matched phrase appears in the supplied input (`_grounded_corpus_text` — never
+# RECENT POSTS). Ordinary adjectives ("latest trends", "modern look") match none
+# of these shapes and are left to the prompt.
+_BUSINESS_CHANGE_RE = re.compile(
+    r"\b(?:expanded|extended|broadened|widened|grown)\s+(?:our|its|the|their)\s+(?:[a-z-]+\s+)?"
+    r"(?:range|menu|services|offerings|selection|team|options|treatments|products|portfolio)\b"
+    r"|\b(?:introduced|launched|added|unveiled|brought\s+in|rolled\s+out)\s+"
+    r"(?:a\s+|an\s+|some\s+|several\s+|a\s+range\s+of\s+|a\s+line\s+of\s+)?"
+    r"(?:brand[-\s]new|new|innovative)\s+(?:[a-z-]+\s+)?"
+    r"(?:products?|treatments?|services?|range|line|brands?|equipment|technolog(?:y|ies)|menu|options?|tools?)\b"
+    r"|\b(?:trusted|leading|top|premium|renowned|well[-\s]known|luxury|international)\s+brands?\b"
+    r"|\b(?:latest|newest|cutting[-\s]edge|state[-\s]of[-\s]the[-\s]art|advanced)\s+(?:[a-z-]+\s+)?"
+    r"(?:technolog(?:y|ies)|equipment|machines?|machinery|devices?|techniques?|tools?)\b"
+    r"|\b(?:trained|qualified|licensed)\s+(?:in|on)\s+[^.!?;:\n]{1,40}"
+    r"|\b(?:are|is)\s+(?:fully\s+|highly\s+|professionally\s+)?(?:trained|qualified)\b"
+    r"|\b(?:upgraded|renovated|refurbished|revamped|moderni[sz]ed)\s+(?:our|the|its)\s+[a-z-]+"
+    r"|\binvest(?:ed|ing)\s+in\s+[^.!?;:\n]{1,40}",
+    re.IGNORECASE,
+)
+_CHANGE_FUNCTION_WORDS = frozenset({
+    "our", "its", "the", "their", "some", "several", "have", "has", "been", "just",
+    "recently", "are", "fully", "highly", "professionally", "and", "with", "from", "for",
+})
+
+
+def _check_unsupported_business_change(body: str, inp: GMBPostGenerationInput) -> str | None:
+    corpus_words = set(_word_tokens(_grounded_corpus_text(inp)))
+    for match in _BUSINESS_CHANGE_RE.finditer(body):
+        content = [
+            w for w in _word_tokens(match.group(0))
+            if len(w) >= _MIN_WORD_CHARS and any(ch.isalpha() for ch in w) and w not in _CHANGE_FUNCTION_WORDS
+        ]
+        if any(not _is_grounded_word(w, corpus_words) for w in content):
+            return "unsupported_business_change"
+    return None
+
+
+# --- GMB-11E: one action per call-to-action ---
+# `cta_text` is free text from the same AI response. It may say anything around
+# ONE action, but must not ask for two or more DISTINCT customer actions ("Visit
+# us or book your appointment today!", seen in production). Not a vocabulary a
+# CTA must use: only a clause OPENING with one of these verbs counts as an
+# action; verbs of the same class ("Come in and visit") are one action, and
+# purpose/companion verbs ("see", "explore", "try", "enjoy") are never counted.
+_CTA_ACTION_CLASSES = {
+    "visit": "visit", "come": "visit", "stop": "visit", "drop": "visit", "pop": "visit",
+    "swing": "visit", "walk": "visit",
+    "call": "call", "phone": "call", "ring": "call",
+    "book": "book", "reserve": "book", "schedule": "book",
+    "message": "message", "text": "message", "email": "message", "whatsapp": "message",
+    "dm": "message", "write": "message", "contact": "message",
+    "follow": "follow", "like": "follow", "subscribe": "follow",
+    "share": "share", "tag": "share", "comment": "share",
+    "order": "order", "buy": "order", "shop": "order", "purchase": "order",
+    "register": "signup", "join": "signup", "enrol": "signup", "enroll": "signup", "sign": "signup",
+    "download": "download", "install": "download",
+    "click": "click", "tap": "click",
+    "ask": "enquire", "enquire": "enquire", "inquire": "enquire",
+    "review": "review", "rate": "review",
+    "apply": "apply",
+}
+_CTA_CLAUSE_SPLIT_RE = re.compile(r"\s*(?:,|;|/|&|\+|\band\b|\bor\b|\bthen\b)\s*", re.IGNORECASE)
+_CTA_LEADING_FILLERS = frozenset({"please", "just", "simply", "also", "now", "today", "so", "then"})
+
+
+def _check_cta_single_action(cta_text: str | None) -> str | None:
+    if not cta_text or not cta_text.strip():
+        return None
+    classes: set[str] = set()
+    for clause in _CTA_CLAUSE_SPLIT_RE.split(cta_text):
+        words = [w for w in _word_tokens(clause) if w not in _CTA_LEADING_FILLERS]
+        if words and words[0] in _CTA_ACTION_CLASSES:
+            classes.add(_CTA_ACTION_CLASSES[words[0]])
+    return "invalid_cta" if len(classes) >= 2 else None
+
+
+# --- GMB-11E: cheap repetition guard against RECENT POSTS (GMB-11D) ---
+# Exact (normalised) equality of the customer-visible OPENING sentence with a
+# recent post's opening — the one repetition that is both unambiguous and new
+# risk once history sits in the prompt (a model copying a line verbatim). Uses
+# only the already-loaded `inp.recent_posts`; no similarity scoring, no extra
+# query or AI call. The title is NOT checked: it is never sent to Google.
+_MIN_OPENING_CHARS = 20
+
+
+def _opening_sentence(text: str) -> str:
+    first = _SENTENCE_SPLIT_RE.split(text.strip(), maxsplit=1)[0]
+    return " ".join(_word_tokens(first))
+
+
+def _check_repeated_recent_opening(body: str, inp: GMBPostGenerationInput) -> str | None:
+    opening = _opening_sentence(body)
+    if len(opening) < _MIN_OPENING_CHARS:
+        return None
+    if any(_opening_sentence(p.body) == opening for p in inp.recent_posts):
+        return "repeated_recent_opening"
     return None
 
 
@@ -356,13 +478,25 @@ def validate_post_output(parsed: dict | None, inp: GMBPostGenerationInput) -> tu
     if repetition_reason:
         return False, repetition_reason
 
+    opening_reason = _check_repeated_recent_opening(body, inp)
+    if opening_reason:
+        return False, opening_reason
+
     service_reason = _check_unsupported_service_claim(body, inp)
     if service_reason:
         return False, service_reason
 
+    change_reason = _check_unsupported_business_change(body, inp)
+    if change_reason:
+        return False, change_reason
+
     substance_reason = _check_minimum_substance(body, inp)
     if substance_reason:
         return False, substance_reason
+
+    cta_reason = _check_cta_single_action(cta_text)
+    if cta_reason:
+        return False, cta_reason
 
     return True, None
 

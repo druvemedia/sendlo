@@ -196,6 +196,12 @@ class GmbPostGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
     # Plain string ops taxonomy (mirrors GmbReplyGenerationAttempt.error_kind).
     error_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # GMB-11E (FAILED attempts only): the validator's machine-readable reason for
+    # rejecting the model output (`error_kind` stays the coarse VALIDATION_ERROR /
+    # MALFORMED_OUTPUT), and that output's normalised provider finish reason when
+    # the provider supplied one — never invented.
+    rejection_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    finish_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     title: Mapped[str | None] = mapped_column(Text, nullable=True)
     body: Mapped[str | None] = mapped_column(Text, nullable=True)

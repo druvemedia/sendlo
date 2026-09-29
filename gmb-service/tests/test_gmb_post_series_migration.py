@@ -84,7 +84,7 @@ async def test_fresh_chain_data_bearing_upgrade_downgrade_and_reupgrade():
         i=schedule_id, p=post_id, l=location_id, u=str(uuid.uuid4()), t=now,
     )
 
-    _alembic("upgrade", "head")
+    _alembic("upgrade", _HEAD)
     assert await _has_table("gmb_post_series") and await _has_table("gmb_post_series_occurrences")
     assert await _has_column("gmb_post_generation_attempts", "series_occurrence_id")
     assert (await _q("select version_num from gmb.alembic_version"))[0][0] == _HEAD
@@ -128,6 +128,6 @@ async def test_fresh_chain_data_bearing_upgrade_downgrade_and_reupgrade():
     assert (await _q("select workflow_status from gmb.gmb_post_generation_attempts where id=:i", i=post_id))[0][0] == "APPROVED"
     assert (await _q("select status from gmb.gmb_post_schedules where id=:i", i=schedule_id))[0][0] == "SCHEDULED"
 
-    _alembic("upgrade", "head")  # and back again
+    _alembic("upgrade", _HEAD)  # and back again
     assert await _has_table("gmb_post_series") and await _has_table("gmb_post_series_occurrences")
     assert (await _q("select version_num from gmb.alembic_version"))[0][0] == _HEAD

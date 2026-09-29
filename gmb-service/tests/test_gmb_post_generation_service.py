@@ -7,6 +7,7 @@ fixture, with an injected fake `GMBPostGenerator`. No HTTP.
 
 from __future__ import annotations
 
+import json
 import uuid
 
 import pytest
@@ -26,7 +27,8 @@ from app.services.ai.post_input import GMBPostGenerationInput, GMBPostGeneration
 from app.services.gmb_post_generation_service import GmbPostGenerationService
 from app.services.location_service import LocationService
 from app.services.oauth_service import GmbOAuthService
-from sendlo_ai import AIErrorKind, ProviderError
+from app.services.ai.post_router_generator import RouterGMBPostGenerator
+from sendlo_ai import AdapterResult, AIErrorKind, ProviderError, ProviderPlan, ProviderRouter
 from sendlo_shared.exceptions import ExternalServiceException, NotFoundException, ValidationException
 from tests.fake_google_client import FakeGoogleBusinessProfileClient
 
@@ -267,6 +269,8 @@ async def test_malformed_output_records_failed_row(db_session):
     assert len(rows) == 1
     assert rows[0].status == GmbPostGenerationStatus.FAILED
     assert rows[0].error_kind == "MALFORMED_OUTPUT"
+    # GMB-11E: a bare ProviderError carries no validator detail -> nothing invented
+    assert (rows[0].rejection_reason, rows[0].finish_reason) == (None, None)
 
 
 async def test_excessive_output_records_failed_row(db_session):
@@ -284,6 +288,7 @@ async def test_excessive_output_records_failed_row(db_session):
     rows = await _rows_for_location(db_session, location.id)
     assert rows[0].status == GmbPostGenerationStatus.FAILED
     assert rows[0].error_kind == "VALIDATION_ERROR"
+    assert (rows[0].rejection_reason, rows[0].finish_reason) == (None, None)
 
 
 # ----------------------------------------------------------------------
@@ -413,3 +418,86 @@ async def test_each_generate_call_creates_an_independent_row(db_session):
     assert generator.calls == 2
     rows = await _rows_for_location(db_session, location.id)
     assert len(rows) == 2
+
+
+# ----------------------------------------------------------------------
+# GMB-11E: rejection_reason / finish_reason persisted on FAILED attempts,
+# end to end through the real router + validator (fake adapters, no network)
+# ----------------------------------------------------------------------
+class _Adapter:
+    name = "OPENAI"
+
+    def __init__(self, parsed: dict, *, finish: str | None) -> None:
+        self._parsed, self._finish = parsed, finish
+        self.calls = 0
+
+    async def complete(self, *, model, system, user, max_output_tokens, timeout_seconds, json_schema=None):
+        self.calls += 1
+        return AdapterResult(
+            text=json.dumps(self._parsed), parsed=self._parsed, model=model,
+            prompt_tokens=10, completion_tokens=20, finish_reason=self._finish, request_id="r",
+        )
+
+
+def _router_generator(adapter: _Adapter) -> RouterGMBPostGenerator:
+    router = ProviderRouter(plans=[ProviderPlan(adapter=adapter, model="m")], per_provider_seconds=15.0,
+                            chain_seconds=45.0)
+    return RouterGMBPostGenerator(router=router, max_output_tokens=700)
+
+
+async def _generate_failing(db_session, adapter: _Adapter):
+    owner_id = uuid.uuid4()
+    location = await _enabled_location(db_session, owner_id)
+    service = _make_service(db_session, generator=_router_generator(adapter))
+    with pytest.raises(ExternalServiceException):
+        await service.generate(
+            user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+            topic="Hair Color", details=None, cta_text=None, offer_details=None, event_details=None,
+        )
+    [row] = await _rows_for_location(db_session, location.id)
+    assert row.status == GmbPostGenerationStatus.FAILED
+    return row
+
+
+async def test_validation_rejection_persists_the_machine_readable_reason_and_finish_reason(db_session):
+    thin = {"title": None, "body": "Hair color is great. Book today.", "cta_text": None}
+    row = await _generate_failing(db_session, _Adapter(thin, finish="stop"))
+    assert row.error_kind == "VALIDATION_ERROR"  # coarse status unchanged
+    assert row.rejection_reason == "insufficient_substance"
+    assert row.finish_reason == "stop"
+
+
+async def test_truncated_output_persists_truncation_and_length(db_session):
+    row = await _generate_failing(db_session, _Adapter({"title": None, "body": "x" * 50, "cta_text": None},
+                                                       finish="length"))
+    assert row.error_kind == "MALFORMED_OUTPUT"
+    assert (row.rejection_reason, row.finish_reason) == ("truncated_output", "length")
+
+
+async def test_finish_reason_stays_null_when_the_provider_supplies_none(db_session):
+    too_short = {"title": None, "body": "Too thin.", "cta_text": None}
+    row = await _generate_failing(db_session, _Adapter(too_short, finish=None))
+    assert row.rejection_reason == "too_short"
+    assert row.finish_reason is None
+
+
+async def test_successful_generation_leaves_the_new_fields_null(db_session):
+    owner_id = uuid.uuid4()
+    location = await _enabled_location(db_session, owner_id)
+    body = (
+        "Planning a new hair color? Start by thinking about how much upkeep suits your routine and how bold a "
+        "change you really want. A subtle shift is easier to maintain, while a dramatic change usually needs more "
+        "planning. You can talk through your ideas with the team before anything is applied. Book a visit to plan "
+        "your next look."
+    )
+    adapter = _Adapter({"title": "Hair color", "body": body, "cta_text": "Book a visit"}, finish="stop")
+    service = _make_service(db_session, generator=_router_generator(adapter))
+
+    row = await service.generate(
+        user_id=owner_id, location_id=location.id, post_type=GmbPostType.UPDATE,
+        topic="Hair Color", details=None, cta_text=None, offer_details=None, event_details=None,
+    )
+
+    assert row.status == GmbPostGenerationStatus.SUCCEEDED
+    assert (row.error_kind, row.rejection_reason, row.finish_reason) == (None, None, None)
+    assert adapter.calls == 1
