@@ -26,6 +26,11 @@ GMB-11C adds `services`: the location's own synced Google services (the same
 the owner's own Google description), so the model can tell services the
 business is actually known to provide apart from general topic knowledge.
 Defaults to `[]` so every existing caller stays valid.
+
+GMB-11D adds `recent_posts`: this location's most recent posts (newest
+first, bounded — see `GmbPostGenerationService`), used ONLY so the model can
+avoid repeating an earlier angle/opening/title/CTA. They are history, never a
+source of fact: nothing here feeds the validator's grounding corpus.
 """
 
 from __future__ import annotations
@@ -43,6 +48,20 @@ class BusinessService:
 
     name: str
     description: str | None = None
+
+
+@dataclass(frozen=True)
+class RecentPost:
+    """One earlier post at this location (GMB-11D) — its current customer-facing
+    text plus its topic identity, nothing else (no ids, storage keys, provider
+    data or timestamps; order in the list conveys recency)."""
+
+    post_type: str
+    title: str | None
+    body: str
+    cta_text: str | None
+    topic_kind: str | None
+    topic_label: str | None
 
 
 @dataclass(frozen=True)
@@ -74,6 +93,9 @@ class GMBPostGenerationInput:
 
     # --- GMB-11C: the location's own synced Google services ---
     services: list[BusinessService] = field(default_factory=list)
+
+    # --- GMB-11D: recent posts at this location, newest first (history, not facts) ---
+    recent_posts: list[RecentPost] = field(default_factory=list)
 
     max_chars: int = 1500
 

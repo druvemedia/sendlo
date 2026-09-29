@@ -10,11 +10,23 @@ model's module docstring).
 import uuid
 from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.enums import GmbPostGenerationStatus
+from app.models.enums import GmbPostGenerationStatus, GmbPostSeriesOccurrenceStatus, GmbPostWorkflowStatus
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
+from app.models.gmb_post_series import GmbPostSeriesOccurrence
+
+# GMB-11D: a series draft the owner never took past editing, whose slot was then
+# skipped/cancelled/expired, was abandoned — it is not part of the location's
+# content stream. Anything the owner approved (or that reached Google) always is.
+_ABANDONED_OCCURRENCE_STATUSES = (
+    GmbPostSeriesOccurrenceStatus.SKIPPED.value,
+    GmbPostSeriesOccurrenceStatus.CANCELLED.value,
+    GmbPostSeriesOccurrenceStatus.EXPIRED.value,
+)
+_UNAPPROVED_WORKFLOW_STATUSES = (GmbPostWorkflowStatus.GENERATED.value, GmbPostWorkflowStatus.EDITED.value)
+_TEMPLATE_PROVIDER = "template"
 
 
 class GmbPostGenerationAttemptRepository:
@@ -136,6 +148,55 @@ class GmbPostGenerationAttemptRepository:
         )
         rows = (await self._session.execute(stmt)).all()
         return {topic_key: created_at for topic_key, created_at in rows}
+
+    # ------------------------------------------------------------------
+    # GMB-11D: recent content history (content rotation)
+    # ------------------------------------------------------------------
+    async def list_recent_content(
+        self, *, gmb_location_id: uuid.UUID, limit: int, body_chars: int
+    ) -> list[tuple]:
+        """The location's most recent posts, newest first, as
+        `(post_type, title, body, cta_text, topic_kind, topic_label)` tuples —
+        ONE bounded query (served by `ix_gmb_gmb_post_generation_attempts_location_created`),
+        never one per row. Content is the post's CURRENT text, by the same rule
+        `GmbPostPublishingService.approve` uses: the owner's edited trio once
+        `edited_body` is set, else the generated trio. The body is cut to
+        `body_chars` in SQL so full bodies are never loaded.
+
+        Included: SUCCEEDED attempts at THIS location only. Excluded: FAILED
+        attempts (no post), `template`-provider stub output (dev/CI only, never
+        real content), and series drafts the owner never approved whose slot
+        was skipped/cancelled/expired (abandoned). Ordered by database
+        `created_at`, ties broken by id — deterministic, never client time.
+        """
+        a, o = GmbPostGenerationAttempt, GmbPostSeriesOccurrence
+        edited = a.edited_body.is_not(None)
+        stmt = (
+            select(
+                a.post_type,
+                case((edited, a.edited_title), else_=a.title),
+                func.left(case((edited, a.edited_body), else_=a.body), body_chars),
+                case((edited, a.edited_cta_text), else_=a.cta_text),
+                a.topic_kind,
+                a.topic_label,
+            )
+            .outerjoin(o, o.id == a.series_occurrence_id)
+            .where(
+                a.gmb_location_id == gmb_location_id,
+                a.status == GmbPostGenerationStatus.SUCCEEDED,
+                or_(a.provider.is_(None), a.provider != _TEMPLATE_PROVIDER),
+                # Written as an explicit OR (never NOT(... AND ...)): a post with no
+                # occurrence has a NULL `o.status`, which must INCLUDE the post.
+                or_(
+                    o.id.is_(None),
+                    a.workflow_status.not_in(_UNAPPROVED_WORKFLOW_STATUSES),
+                    o.status.not_in(_ABANDONED_OCCURRENCE_STATUSES),
+                ),
+            )
+            .order_by(a.created_at.desc(), a.id.desc())
+            .limit(limit)
+        )
+        return [tuple(row) for row in (await self._session.execute(stmt)).all()]
 
     # ------------------------------------------------------------------
     # GMB-10D: generated-thumbnail lifecycle

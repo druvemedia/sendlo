@@ -55,6 +55,17 @@ GENERATION_FAILED). An owner's own interactive request keeps the documented
 contract that `topic` is optional (the existing safe NONE outcome). The
 location's eligible services are passed to generation as `services` —
 grounded business facts, separate from the topic.
+
+--- GMB-11D: recent post history ---
+Each `generate()` reads this location's `_RECENT_POST_LIMIT` most recent posts
+in ONE bounded query (`list_recent_content`) and passes them as
+`recent_posts`, so the model can pick a different angle/opening/title/CTA.
+History changes HOW the selected topic is written, never WHICH topic is
+selected (service LRU above is untouched), and it is never a source of fact.
+It is read per call, after the previous call committed, so consecutive series
+occurrences each see the drafts generated before them. A history read error
+propagates like the topic-rotation read above it — generation never silently
+continues on partial context.
 """
 
 from __future__ import annotations
@@ -76,7 +87,7 @@ from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_post_generation_attempt_repository import (
     GmbPostGenerationAttemptRepository,
 )
-from app.services.ai.post_input import BusinessService, GMBPostGenerationInput
+from app.services.ai.post_input import BusinessService, GMBPostGenerationInput, RecentPost
 from app.services.ai.post_port import GMBPostGenerator
 from app.services.gmb_post_image_service import GmbPostImageService
 from app.services.post_topic_selection import (
@@ -96,6 +107,13 @@ logger = get_logger("gmb-service.post_generation")
 # GMB-11C: bounds the service list sent to the model (a location can list many
 # services); the selected service is always first, so it is never cut off.
 _MAX_PROMPT_SERVICES = 25
+
+# GMB-11D: recent-history bounds. Five posts is enough to see the angles/openings/
+# CTAs a reader would recently have seen; each body is cut (at a word boundary)
+# to its opening ~700 chars — hook, angle and structure survive, and the history
+# adds at most ~5 x 700 chars to the prompt.
+_RECENT_POST_LIMIT = 5
+_RECENT_POST_BODY_CHARS = 700
 
 
 class GmbPostGenerationService:
@@ -184,6 +202,7 @@ class GmbPostGenerationService:
                 "No post topic is available: set a series topic, or add services to this "
                 "Google Business Profile so one can be chosen automatically"
             )
+        recent_posts = await self._recent_posts(location.id)
         # Loaded once and reused by `_build_input` AND (GMB-10D) the image
         # step — no second query for the same row.
         context = await self._contexts.get_by_location_id(location.id)
@@ -198,6 +217,7 @@ class GmbPostGenerationService:
             offer_details=offer_details,
             event_details=event_details,
             services=_service_facts(location.service_items, selected_topic),
+            recent_posts=recent_posts,
         )
 
         try:
@@ -358,6 +378,22 @@ class GmbPostGenerationService:
         )
 
     # ------------------------------------------------------------------
+    async def _recent_posts(self, location_id: uuid.UUID) -> list[RecentPost]:
+        """GMB-11D: one bounded, location-scoped query — see the module docstring."""
+        rows = await self._attempts.list_recent_content(
+            gmb_location_id=location_id, limit=_RECENT_POST_LIMIT, body_chars=_RECENT_POST_BODY_CHARS + 1
+        )
+        return [
+            RecentPost(
+                post_type=getattr(post_type, "value", post_type), title=title,
+                body=_truncate_at_word(body or "", _RECENT_POST_BODY_CHARS), cta_text=cta_text,
+                topic_kind=topic_kind, topic_label=topic_label,
+            )
+            for post_type, title, body, cta_text, topic_kind, topic_label in rows
+            if (body or "").strip()
+        ]
+
+    # ------------------------------------------------------------------
     async def _build_input(
         self,
         location: GmbLocation,
@@ -370,6 +406,7 @@ class GmbPostGenerationService:
         offer_details: str | None,
         event_details: str | None,
         services: list[BusinessService] | None = None,
+        recent_posts: list[RecentPost] | None = None,
     ) -> GMBPostGenerationInput:
         business_name = (
             (context.business_name if context else None) or location.display_name or "our business"
@@ -396,6 +433,7 @@ class GmbPostGenerationService:
             address=location.address,
             website_uri=location.website_uri,
             services=list(services or []),
+            recent_posts=list(recent_posts or []),
             max_chars=self._settings.gmb_post_ai_output_max_chars,
         )
 
@@ -410,6 +448,17 @@ def _service_facts(service_items: list[dict] | None, selected: SelectedTopic) ->
     candidates = eligible_service_candidates(service_items)
     candidates.sort(key=lambda c: c.key != selected.key)  # stable: selected first, else persisted order
     return [BusinessService(name=c.label, description=c.description) for c in candidates[:_MAX_PROMPT_SERVICES]]
+
+
+def _truncate_at_word(text: str, limit: int) -> str:
+    """Deterministic: unchanged when within `limit`; otherwise cut at the last
+    whitespace before it and marked with an ellipsis."""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    space = cut.rfind(" ")
+    return (cut[:space] if space > 0 else cut).rstrip() + "…"
 
 
 def _classify_provider_error(exc: Exception) -> str:
@@ -450,6 +499,8 @@ def _redacted_snapshot(inp: GMBPostGenerationInput) -> dict:
         "has_event_details": bool(inp.event_details),
         # GMB-11C: count only, same discipline as forbidden_topics/preferred_phrases.
         "services_count": len(inp.services),
+        # GMB-11D: count only — history text is already stored on its own rows.
+        "recent_posts_count": len(inp.recent_posts),
         "forbidden_topics_count": len(inp.forbidden_topics),
         "preferred_phrases_count": len(inp.preferred_phrases),
         "language": inp.language,

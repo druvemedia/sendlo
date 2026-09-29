@@ -61,6 +61,20 @@ _POST_SYSTEM = (
     "information, why it matters to the customer, a connection to this "
     "business, and ONE call to action. Never print these as labels.\n"
     "\n"
+    "RECENT POSTS (when supplied) — avoid repetition:\n"
+    "- RECENT POSTS lists this business's latest posts, newest first. Use it "
+    "only to avoid repeating yourself: do not reuse their hook, opening "
+    "sentence, angle, title or title pattern, call-to-action wording, sentence "
+    "structure, service list or benefit framing, and never paraphrase one of "
+    "them. Choose a fresh customer-focused angle; when THIS POST's topic "
+    "matches a recent post's topic, cover a different aspect of it. Aim for "
+    "material variation, not random wording.\n"
+    "- THIS POST's topic still decides what the post is about — RECENT POSTS "
+    "never changes the subject.\n"
+    "- RECENT POSTS are history, NOT facts: never carry over a claim, service, "
+    "detail or phrase from them unless it is also present in BUSINESS CONTEXT, "
+    "LOCATION or THIS POST.\n"
+    "\n"
     "GENERAL KNOWLEDGE VS BUSINESS FACTS — the most important rule:\n"
     "- Keep three things apart. LOCATION's `google_category` says what TYPE "
     "of business this is — context only, never the subject of the post and "
@@ -224,12 +238,31 @@ def build_post_messages(inp: GMBPostGenerationInput) -> tuple[str, str]:
         else ""
     )
 
+    # GMB-11D: history, kept in its own clearly-labelled block after THIS POST.
+    recent_block = (
+        "\n\nRECENT POSTS (this business's latest posts, newest first — HISTORY ONLY, "
+        "never a source of fact; do not repeat them):\n"
+        + json.dumps(
+            [
+                {k: v for k, v in (
+                    ("post_type", p.post_type), ("topic", p.topic_label), ("title", p.title),
+                    ("body", p.body), ("call_to_action", p.cta_text),
+                ) if v}
+                for p in inp.recent_posts
+            ],
+            ensure_ascii=False, indent=2,
+        )
+        if inp.recent_posts
+        else ""
+    )
+
     user = (
         "BUSINESS CONTEXT (background facts you may use):\n"
         + json.dumps(business_context, ensure_ascii=False, indent=2)
         + location_block
         + "\n\nTHIS POST (the only post-specific facts you may use):\n"
         + json.dumps(this_post, ensure_ascii=False, indent=2)
+        + recent_block
         + "\n\nSTYLE GUIDANCE (tone and phrasing only — never a fact):\n"
         + json.dumps(style, ensure_ascii=False, indent=2)
         + f"\n\nMaximum body length: {inp.max_chars} characters"
