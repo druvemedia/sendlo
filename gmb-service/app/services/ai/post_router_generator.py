@@ -26,6 +26,12 @@ class RouterGMBPostGenerator:
         system, user = build_post_messages(inputs)
 
         def _validate(res: AdapterResult) -> None:
+            # GMB-11A: the adapters normalise a token-limit stop to
+            # "length". Such a response is cut off even when its JSON still
+            # parses, so it is never a final post — same MALFORMED_OUTPUT
+            # one-fallback path as unparseable output.
+            if res.finish_reason == "length":
+                raise AIOutputRejected(malformed=True, reason="truncated_output")
             ok, reason = validate_post_output(res.parsed, inputs)
             if not ok:
                 malformed = reason in ("malformed_structured_output",)

@@ -93,19 +93,32 @@ def test_unsupported_offer_rejected_when_not_grounded():
     assert not ok and reason == "unsupported_offer"
 
 
+# GMB-11A.1: an accepted AI body must be a developed post (see
+# test_gmb_post_substance.py), so single-sentence fixtures get neutral,
+# grounded development appended; the sentence under test is unchanged.
+_DEVELOPMENT = (
+    " A good appointment starts with a relaxed conversation about the look you have in mind."
+    " Our stylists explain each step before anything begins, so you always know what to expect."
+    " Bring reference photos if you have them, because pictures make your idea easier to understand."
+)
+
+
 def test_offer_word_allowed_when_grounded_in_offer_details():
-    inp = _input(post_type=GmbPostType.OFFER, offer_details="20% off all haircuts until Friday")
+    inp = _input(
+        post_type=GmbPostType.OFFER, offer_details="20% off all haircuts until Friday", max_chars=1500
+    )
     ok, _reason = validate_post_output(
-        {"body": "Enjoy our 20% off haircuts, valid until Friday!", "title": None, "cta_text": None}, inp
+        {"body": "Enjoy our 20% off haircuts, valid until Friday!" + _DEVELOPMENT, "title": None, "cta_text": None},
+        inp,
     )
     assert ok
 
 
 def test_valid_post_accepted():
     ok, reason = validate_post_output(
-        {"body": "We just launched our new winter treatments — come check them out!",
+        {"body": "We just launched our new winter treatments — come check them out!" + _DEVELOPMENT,
          "title": "New winter treatments", "cta_text": "Book Now"},
-        _input(),
+        _input(max_chars=1500),
     )
     assert ok and reason is None
 

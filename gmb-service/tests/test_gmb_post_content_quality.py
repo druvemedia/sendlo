@@ -74,6 +74,26 @@ _LONG_BODY = (
 )
 
 
+# GMB-11A.1: an accepted AI body must be a developed post (see
+# test_gmb_post_substance.py), so single-sentence fixtures whose subject is
+# something else (numbers, CTA, grounding) get this neutral, grounded
+# development appended; the sentence under test is unchanged.
+_DEVELOPMENT = (
+    " A good appointment starts with a relaxed conversation about the look you have in mind."
+    " Our stylists explain each step before anything begins, so you always know what to expect."
+    " Bring reference photos if you have them, because pictures make your idea easier to understand."
+)
+
+# A compact but developed post: well under the 1500 ceiling and the
+# 150-300 word target, still a complete, useful post.
+_COMPACT_BODY = (
+    "Planning a new hair color? Start by thinking about how much upkeep suits your routine and how "
+    "bold a change you really want. A subtle shift is easier to maintain, while a dramatic change "
+    "usually needs more planning. At Skyra Unisex Salon you can talk through your ideas before "
+    "anything is applied. Book a visit to plan your next look."
+)
+
+
 # ----------------------------------------------------------------------
 # LENGTH
 # ----------------------------------------------------------------------
@@ -165,16 +185,22 @@ async def test_over_ceiling_output_fails_the_router_instead_of_being_sliced():
         await gen.generate(_input())
 
 
-def test_short_but_useful_post_is_accepted():
-    body = "Hair color appointments at Skyra Unisex Salon start with a relaxed chat about the shade you want."
-    assert validate_post_output(_parsed(body), _input()) == (True, None)
+def test_compact_but_useful_post_is_accepted():
+    assert len(_COMPACT_BODY.split()) < 100
+    assert validate_post_output(_parsed(_COMPACT_BODY), _input()) == (True, None)
 
 
-def test_no_minimum_length_beyond_the_existing_floor_is_required():
-    # nothing demands padding toward 1500
+def test_no_padding_toward_the_ceiling_is_required():
+    # nothing demands padding toward 1500 — GMB-11A.1 requires a developed
+    # post (see test_gmb_post_substance.py), never a large character count
+    assert len(_COMPACT_BODY) < 500
+    assert validate_post_output(_parsed(_COMPACT_BODY), _input()) == (True, None)
+
+
+def test_slogan_that_only_restates_business_and_topic_is_rejected():
+    # GMB-11A: pre-11A this tagline passed the 10-char floor alone
     body = "Hair color, done thoughtfully, at Skyra Unisex Salon."
-    assert len(body) < 100
-    assert validate_post_output(_parsed(body), _input()) == (True, None)
+    assert validate_post_output(_parsed(body), _input()) == (False, "insufficient_substance")
 
 
 # ----------------------------------------------------------------------
@@ -330,7 +356,7 @@ def test_contact_details_in_body_are_rejected(body, reason):
 
 
 def test_valid_cta_text_is_not_rejected_by_the_body_contact_check():
-    body = "Hair color consultations are available at Skyra Unisex Salon."
+    body = "Hair color consultations are available at Skyra Unisex Salon." + _DEVELOPMENT
     parsed = _parsed(body, cta="Visit https://skyra.example.com")
     assert validate_post_output(parsed, _input(topic=None)) == (True, None)
 
@@ -344,7 +370,7 @@ def test_valid_cta_text_is_not_rejected_by_the_body_contact_check():
     ],
 )
 def test_ordinary_numbers_do_not_false_positive(body):
-    assert validate_post_output(_parsed(body), _input(topic=None)) == (True, None)
+    assert validate_post_output(_parsed(body + _DEVELOPMENT), _input(topic=None)) == (True, None)
 
 
 # ----------------------------------------------------------------------
@@ -369,7 +395,7 @@ def test_invented_claims_are_rejected(body, reason):
 
 
 def test_claim_is_allowed_when_grounded_in_supplied_input():
-    body = "Enjoy 20% off every color service this month at our salon."
+    body = "Enjoy 20% off every color service this month at our salon." + _DEVELOPMENT
     inp = _input(topic=None, offer_details="20% off every color service this month", post_type=GmbPostType.OFFER)
     assert validate_post_output(_parsed(body), inp) == (True, None)
 

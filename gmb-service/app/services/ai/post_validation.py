@@ -10,6 +10,7 @@ mirroring review-service's questionnaire-output validation posture.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from app.services.ai.post_input import GMBPostGenerationInput
 
@@ -131,6 +132,164 @@ def _grounded_corpus_text(inp: GMBPostGenerationInput) -> str:
     return " ".join(parts).lower()
 
 
+# --- GMB-11A / GMB-11A.1: minimum substance ---
+# The prompt TARGETS a detailed post (~150-300 words, capped by the character
+# ceiling); this is the much lower HARD FLOOR below which a body is clearly
+# underdeveloped whatever its post type. Two lightweight signals, both needed:
+#   * at least `_MIN_SENTENCES` sentences — a one- or two-sentence blurb is
+#     never a developed post;
+#   * at least `_MIN_SUBSTANTIVE_WORDS` DISTINCT substantive words once the
+#     post's own labels are removed: business-name words (word by word — a
+#     name is a label however it is shortened), the topic / categories /
+#     sign-off as whole phrases (phrase-level only, so a real post may still
+#     use one of the topic's words in its own sentence), hashtags, function
+#     words, generic call-to-action words and empty marketing praise.
+# Deliberately not a character count and far below the target, so a genuine
+# compact announcement (well under 100 words) still passes while
+# "<business name>: <topic>" (the template stub's shape), "Visit us!!" or a
+# three-line teaser do not. Never applied to owner-typed edits.
+_MIN_SENTENCES = 3
+_MIN_SUBSTANTIVE_WORDS = 15
+_MIN_WORD_CHARS = 3
+_KEPT_WORD_PUNCTUATION = frozenset("'’-")
+_HASHTAG_RE = re.compile(r"#\S+")
+# Sentence terminators incl. the Devanagari danda and CJK/Arabic marks.
+_SENTENCE_END_RE = re.compile(r"[.!?…।॥。！？؟]+")
+# English function words, generic call-to-action/boilerplate words and empty
+# marketing praise — none carries information on its own. Non-English text is
+# simply not filtered by this list (more lenient, never stricter).
+_NON_SUBSTANTIVE_WORDS = frozenset({
+    "the", "and", "for", "with", "are", "our", "ours", "you", "your", "yours", "from",
+    "this", "that", "these", "those", "them", "they", "their", "its", "it's", "was",
+    "were", "has", "have", "had", "will", "can", "all", "any", "into", "than", "then",
+    "but", "not", "who", "what", "what's", "when", "where", "how", "also", "just",
+    "here", "there", "very", "more", "now", "today", "soon", "let's", "don't",
+    "visit", "come", "call", "book", "check", "contact", "see", "get", "find", "stop",
+    "drop", "learn", "welcome", "out", "miss", "join", "update", "updates", "news",
+    "business", "service", "services",
+    # empty praise / hype
+    "great", "amazing", "awesome", "excellent", "best", "quality", "priority",
+    "satisfaction", "premium", "ultimate", "seamless", "world-class", "best-in-class",
+    "cutting-edge", "revolutionary", "elevate", "transform", "unlock", "discover",
+    "proud", "happy", "love", "wonderful", "perfect", "trusted", "top",
+})
+
+
+def _word_tokens(text: str) -> list[str]:
+    """Case-folded words, split on whitespace and Unicode punctuation/symbols
+    (apostrophes/hyphens kept inside a word). Unicode-category based rather
+    than `\\w`, which splits Devanagari and other scripts at their vowel
+    signs."""
+    cleaned = "".join(
+        " " if unicodedata.category(ch)[0] in "PSZ" and ch not in _KEPT_WORD_PUNCTUATION else ch
+        for ch in text.casefold()
+    )
+    tokens = (raw.strip("".join(_KEPT_WORD_PUNCTUATION)) for raw in cleaned.split())
+    return [t for t in tokens if t]
+
+
+def _remove_phrase(tokens: list[str], phrase: str | None) -> list[str]:
+    needle = _word_tokens(phrase or "")
+    if not needle:
+        return tokens
+    out: list[str] = []
+    i, n = 0, len(needle)
+    while i < len(tokens):
+        if tokens[i : i + n] == needle:
+            i += n
+        else:
+            out.append(tokens[i])
+            i += 1
+    return out
+
+
+def _count_sentences(body: str) -> int:
+    return sum(1 for part in _SENTENCE_END_RE.split(body) if any(ch.isalpha() for ch in part))
+
+
+def _check_minimum_substance(body: str, inp: GMBPostGenerationInput) -> str | None:
+    text = _HASHTAG_RE.sub(" ", body)
+    if _count_sentences(text) < _MIN_SENTENCES:
+        return "insufficient_substance"
+    tokens = _word_tokens(text)
+    for phrase in (inp.topic, inp.google_category, inp.category, inp.sign_off):
+        tokens = _remove_phrase(tokens, phrase)
+    name_words = set(_word_tokens(inp.business_name))
+    substantive = {
+        t for t in tokens
+        if len(t) >= _MIN_WORD_CHARS
+        and any(ch.isalpha() for ch in t)
+        and t not in name_words
+        and t not in _NON_SUBSTANTIVE_WORDS
+    }
+    if len(substantive) < _MIN_SUBSTANTIVE_WORDS:
+        return "insufficient_substance"
+    return None
+
+
+# --- GMB-11A.1: unsupported service claims ---
+# A topic or angle is not evidence of a specific service, technique or product
+# ("Hair Color" does not mean the business offers balayage). Narrow and
+# mechanical like every other grounding check here: it only inspects an
+# EXPLICIT offering claim ("we offer ...", "<name> provides ...", "specializes
+# in ..."), and every content word of the claimed offering must already appear
+# in the supplied input (`_grounded_corpus_text`, which includes the topic —
+# a topic selected from the business's own Google services is a real one).
+# Generic words ("appointments", "a relaxed space") are never a service claim.
+_SERVICE_CLAIM_RE = re.compile(
+    r"\b(?:offers|provides|we\s+(?:also\s+|now\s+)?(?:offer|provide)|now\s+offering"
+    r"|speciali[sz](?:es|e|ing)\s+in)\s+([^.!?;:\n]+)",
+    re.IGNORECASE,
+)
+# Words that end the claimed offering itself ("... with premium products" keeps
+# only the part before "with"; the rest is checked by the other rules).
+_CLAIM_BOUNDARY_WORDS = frozenset({
+    "for", "to", "with", "that", "which", "so", "because", "when", "where", "if",
+    "while", "in", "at", "near", "by", "who", "whether", "as", "on",
+})
+_GENERIC_OFFERING_WORDS = frozenset({
+    "appointment", "appointments", "consultation", "consultations", "advice", "guidance",
+    "option", "options", "help", "support", "team", "space", "place", "environment",
+    "atmosphere", "experience", "range", "variety", "selection", "choice", "choices",
+    "personalised", "personalized", "friendly", "relaxed", "comfortable", "professional",
+    "expert", "care", "everything", "something", "things", "clients", "customers",
+    "people", "everyone", "visitors", "chance", "opportunity", "way", "ways",
+})
+_CLAIM_MAX_WORDS = 6
+_STEM_MIN_CHARS = 4
+
+
+def _is_grounded_word(word: str, corpus_words: set[str]) -> bool:
+    if word in corpus_words:
+        return True
+    if len(word) < _STEM_MIN_CHARS:
+        return False
+    # crude stem match so "color"/"coloring", "facial"/"facials" agree
+    return any(
+        len(c) >= _STEM_MIN_CHARS and (c.startswith(word) or word.startswith(c)) for c in corpus_words
+    )
+
+
+def _check_unsupported_service_claim(body: str, inp: GMBPostGenerationInput) -> str | None:
+    corpus_words = set(_word_tokens(_grounded_corpus_text(inp)))
+    for match in _SERVICE_CLAIM_RE.finditer(body):
+        claimed: list[str] = []
+        for word in _word_tokens(match.group(1)):
+            if word in _CLAIM_BOUNDARY_WORDS:
+                break
+            claimed.append(word)
+            if len(claimed) >= _CLAIM_MAX_WORDS:
+                break
+        content = [
+            w for w in claimed
+            if len(w) >= _MIN_WORD_CHARS and any(ch.isalpha() for ch in w)
+            and w not in _NON_SUBSTANTIVE_WORDS and w not in _GENERIC_OFFERING_WORDS
+        ]
+        if any(not _is_grounded_word(w, corpus_words) for w in content):
+            return "unsupported_service"
+    return None
+
+
 def _validate_basic_shape(body: str, *, max_chars: int) -> tuple[bool, str | None]:
     """Structural checks shared by the AI-output validator and GMB-6's
     owner-edit validator below — see `reply_validation.py`'s identically-
@@ -194,6 +353,14 @@ def validate_post_output(parsed: dict | None, inp: GMBPostGenerationInput) -> tu
     repetition_reason = _check_unnatural_repetition(body, inp)
     if repetition_reason:
         return False, repetition_reason
+
+    service_reason = _check_unsupported_service_claim(body, inp)
+    if service_reason:
+        return False, service_reason
+
+    substance_reason = _check_minimum_substance(body, inp)
+    if substance_reason:
+        return False, substance_reason
 
     return True, None
 

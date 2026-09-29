@@ -16,7 +16,17 @@ from sendlo_ai import AdapterResult, AIErrorKind, ProviderError, ProviderPlan, P
 
 pytestmark = pytest.mark.asyncio
 
-_GOOD = {"title": "New winter menu", "body": "We just launched our new winter treatments!", "cta_text": "Book Now"}
+# GMB-11A.1: a developed body — a one-liner is now `insufficient_substance`.
+_GOOD = {
+    "title": "New winter menu",
+    "body": (
+        "We just launched our new winter treatments! Cold, dry air can leave hair brittle and skin tight, "
+        "so this season's menu focuses on moisture and gentle care. Each treatment starts with a quick "
+        "chat about how your hair and skin feel right now. Book a visit and ask the team which option "
+        "suits your routine."
+    ),
+    "cta_text": "Book Now",
+}
 _LEAKY = {"title": None, "body": "As an AI language model, here is our update!", "cta_text": None}
 
 
@@ -149,7 +159,7 @@ async def test_excessive_output_rejected():
 
 
 async def test_optional_title_and_cta_can_be_none():
-    a = _FakeAdapter("OPENAI", parsed={"title": None, "body": "We just launched our new winter treatments!", "cta_text": None})
+    a = _FakeAdapter("OPENAI", parsed={"title": None, "body": _GOOD["body"], "cta_text": None})
     gen = RouterGMBPostGenerator(router=_router((a, "x")), max_output_tokens=400)
     out = await gen.generate(_post_input())
     assert out.title is None
