@@ -42,6 +42,19 @@ read `inp.topic` exactly as before. `SelectedTopic.kind`/`key`/`label`
 are persisted onto the resulting `GmbPostGenerationAttempt` row (on both
 the success and the `_fail` path) as a reproducible identity record —
 see that model's own module docstring.
+
+--- GMB-11C: topic source + service context ---
+The Google primary category is no longer a topic (see
+`post_topic_selection`'s module docstring); it stays LOCATION context.
+Automatic RECURRING generation (`require_topic=True`, passed only by the
+series service) refuses BEFORE any AI call, persisting no row, when no topic
+can be selected (no manual topic, no eligible service) — it must never
+manufacture a generic "about the business" post. The series worker handles
+that like any other generation failure (bounded retry, then
+GENERATION_FAILED). An owner's own interactive request keeps the documented
+contract that `topic` is optional (the existing safe NONE outcome). The
+location's eligible services are passed to generation as `services` —
+grounded business facts, separate from the topic.
 """
 
 from __future__ import annotations
@@ -63,11 +76,12 @@ from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_post_generation_attempt_repository import (
     GmbPostGenerationAttemptRepository,
 )
-from app.services.ai.post_input import GMBPostGenerationInput
+from app.services.ai.post_input import BusinessService, GMBPostGenerationInput
 from app.services.ai.post_port import GMBPostGenerator
 from app.services.gmb_post_image_service import GmbPostImageService
 from app.services.post_topic_selection import (
     TOPIC_KIND_MANUAL,
+    TOPIC_KIND_NONE,
     SelectedTopic,
     eligible_service_candidates,
     resolve_selected_topic,
@@ -78,6 +92,10 @@ from sendlo_shared.logging import get_logger
 from sendlo_shared.utils import utcnow
 
 logger = get_logger("gmb-service.post_generation")
+
+# GMB-11C: bounds the service list sent to the model (a location can list many
+# services); the selected service is always first, so it is never cut off.
+_MAX_PROMPT_SERVICES = 25
 
 
 class GmbPostGenerationService:
@@ -142,6 +160,9 @@ class GmbPostGenerationService:
         # generation, never threaded through this shared service — see
         # `test_ai_generation_service_never_writes_structured_cta_fields`.
         series_occurrence_id: uuid.UUID | None = None,
+        # GMB-11C: True only for automatic recurring generation — see the
+        # module docstring. Interactive callers keep `topic` optional.
+        require_topic: bool = False,
     ) -> GmbPostGenerationAttempt:
         location = await self._load_owned_location(user_id=user_id, location_id=location_id)
 
@@ -155,6 +176,14 @@ class GmbPostGenerationService:
             raise ValidationException("event_details is required when post_type is EVENT")
 
         selected_topic = await self._resolve_selected_topic(location, manual_topic=topic)
+        if require_topic and selected_topic.kind == TOPIC_KIND_NONE:
+            # GMB-11C: never let automatic generation fall back to a generic
+            # business post (the category is not a topic).
+            logger.info("gmb_post_generation.no_topic", extra={"location_id": str(location.id)})
+            raise ValidationException(
+                "No post topic is available: set a series topic, or add services to this "
+                "Google Business Profile so one can be chosen automatically"
+            )
         # Loaded once and reused by `_build_input` AND (GMB-10D) the image
         # step — no second query for the same row.
         context = await self._contexts.get_by_location_id(location.id)
@@ -168,6 +197,7 @@ class GmbPostGenerationService:
             cta_text=cta_text,
             offer_details=offer_details,
             event_details=event_details,
+            services=_service_facts(location.service_items, selected_topic),
         )
 
         try:
@@ -299,9 +329,9 @@ class GmbPostGenerationService:
         for least-recently-used rotation; the selection logic itself is
         entirely pure functions, independently unit-tested.
 
-        No Google API call happens here, ever — `location.service_items`/
-        `location.primary_category_name` are already-persisted snapshots
-        (GMB-10B-1/GMB-2's existing profile-sync pipeline).
+        No Google API call happens here, ever — `location.service_items` is
+        an already-persisted snapshot (GMB-10B-1's profile-sync pipeline).
+        The primary category is not a topic source (GMB-11C).
 
         When an explicit, non-whitespace-only manual topic is supplied,
         this skips the service/history lookup entirely — §3 of the
@@ -324,7 +354,6 @@ class GmbPostGenerationService:
         return resolve_selected_topic(
             manual_topic=manual_topic,
             service_items=location.service_items,
-            primary_category_name=location.primary_category_name,
             last_used_at=last_used_at,
         )
 
@@ -340,6 +369,7 @@ class GmbPostGenerationService:
         cta_text: str | None,
         offer_details: str | None,
         event_details: str | None,
+        services: list[BusinessService] | None = None,
     ) -> GMBPostGenerationInput:
         business_name = (
             (context.business_name if context else None) or location.display_name or "our business"
@@ -365,6 +395,7 @@ class GmbPostGenerationService:
             google_category=location.primary_category_name,
             address=location.address,
             website_uri=location.website_uri,
+            services=list(services or []),
             max_chars=self._settings.gmb_post_ai_output_max_chars,
         )
 
@@ -372,6 +403,15 @@ class GmbPostGenerationService:
 # ----------------------------------------------------------------------
 # Module-level pure helpers
 # ----------------------------------------------------------------------
+def _service_facts(service_items: list[dict] | None, selected: SelectedTopic) -> list[BusinessService]:
+    """GMB-11C: the location's eligible services (the same eligibility rules
+    topic selection uses — an unresolved structured item is never a fact),
+    selected service first, bounded by `_MAX_PROMPT_SERVICES`."""
+    candidates = eligible_service_candidates(service_items)
+    candidates.sort(key=lambda c: c.key != selected.key)  # stable: selected first, else persisted order
+    return [BusinessService(name=c.label, description=c.description) for c in candidates[:_MAX_PROMPT_SERVICES]]
+
+
 def _classify_provider_error(exc: Exception) -> str:
     name = type(exc).__name__.lower()
     text = f"{name} {exc}".lower()
@@ -408,6 +448,8 @@ def _redacted_snapshot(inp: GMBPostGenerationInput) -> dict:
         "has_cta_text": bool(inp.cta_text),
         "has_offer_details": bool(inp.offer_details),
         "has_event_details": bool(inp.event_details),
+        # GMB-11C: count only, same discipline as forbidden_topics/preferred_phrases.
+        "services_count": len(inp.services),
         "forbidden_topics_count": len(inp.forbidden_topics),
         "preferred_phrases_count": len(inp.preferred_phrases),
         "language": inp.language,

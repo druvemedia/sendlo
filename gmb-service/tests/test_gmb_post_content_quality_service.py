@@ -67,14 +67,15 @@ async def test_prompt_built_from_service_input_contains_topic_and_location(db_se
     assert "Skyra Salon" in user  # business name from the synced Google title
 
 
-async def test_category_fallback_still_selects_the_google_category_as_topic(db_session):
+async def test_category_is_context_never_the_selected_topic(db_session):
+    # GMB-11C: pre-11C the category became the topic here.
     owner_id = uuid.uuid4()
     location = await _enabled_location(db_session, owner_id)  # default fixture: no serviceItems
     generator = RecordingGenerator()
 
     await _generate(_make_service(db_session, generator=generator), owner_id, location.id)
 
-    assert generator.last_input.topic == location.primary_category_name
+    assert generator.last_input.topic is None
     assert generator.last_input.google_category == location.primary_category_name
 
 

@@ -20,6 +20,12 @@ selection, applied here to prompt grounding too. `phone_number` is
 deliberately NOT included — no current product requirement asks the model
 to reference it, and Google's own post-content policy disfavors contact
 details in the post body (see `post_validation.py`'s contact-info guard).
+
+GMB-11C adds `services`: the location's own synced Google services (the same
+`GmbLocation.service_items` snapshot topic selection reads, reduced to name +
+the owner's own Google description), so the model can tell services the
+business is actually known to provide apart from general topic knowledge.
+Defaults to `[]` so every existing caller stays valid.
 """
 
 from __future__ import annotations
@@ -27,6 +33,16 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from app.models.enums import GmbPostType
+
+
+@dataclass(frozen=True)
+class BusinessService:
+    """One service the business is known to provide (GMB-11C) — only what is
+    already persisted on `GmbLocation.service_items`, never raw Google data or
+    internal ids."""
+
+    name: str
+    description: str | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +71,9 @@ class GMBPostGenerationInput:
     google_category: str | None = None
     address: str | None = None
     website_uri: str | None = None
+
+    # --- GMB-11C: the location's own synced Google services ---
+    services: list[BusinessService] = field(default_factory=list)
 
     max_chars: int = 1500
 

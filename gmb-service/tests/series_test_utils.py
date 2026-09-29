@@ -34,6 +34,15 @@ from tests.schedule_test_utils import BODY, schedule_settings
 
 PUBLIC_BASE = "https://sendlo.one/gmb-post-images"
 
+# GMB-11C: an AUTO series needs a real topic source (the primary category is
+# never a topic), so seeded locations carry synced services by default. Pass
+# `service_items=None` to seed a location with no services at all.
+DEFAULT_SERVICE_ITEMS = [
+    {"kind": "free_form", "category": "categories/gcid:hair_salon", "display_name": "Hair coloring"},
+    {"kind": "free_form", "category": "categories/gcid:hair_salon", "display_name": "Keratin treatment"},
+]
+_DEFAULT = object()
+
 
 @dataclass
 class SeededLocation:
@@ -64,7 +73,8 @@ class DistinctTextGenerator:
 
 
 async def seed_location(session, *, enabled: bool = True, connected: bool = True,
-                        location_expires_in: timedelta | None = timedelta(days=30)) -> SeededLocation:
+                        location_expires_in: timedelta | None = timedelta(days=30),
+                        service_items=_DEFAULT) -> SeededLocation:
     owner_id = uuid.uuid4()
     now = datetime.now(timezone.utc)
     accounts, locations = GmbAccountRepository(session), GmbLocationRepository(session)
@@ -80,6 +90,7 @@ async def seed_location(session, *, enabled: bool = True, connected: bool = True
         content_expires_at=(now + location_expires_in) if location_expires_in is not None else None,
     )
     await locations.set_enabled(location, enabled=enabled)
+    location.service_items = list(DEFAULT_SERVICE_ITEMS) if service_items is _DEFAULT else service_items
     await session.flush()
     return SeededLocation(owner_id, account.id, location.id, resource)
 

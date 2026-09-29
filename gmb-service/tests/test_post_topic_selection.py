@@ -43,7 +43,6 @@ def test_explicit_manual_topic_wins_over_available_services():
     result = resolve_selected_topic(
         manual_topic="Summer Hair Care",
         service_items=[_structured("haircut", "Haircut")],
-        primary_category_name="Hair Salon",
         last_used_at={},
     )
     assert result.text == "Summer Hair Care"
@@ -55,7 +54,6 @@ def test_manual_topic_does_not_trigger_automatic_service_selection():
     result = resolve_selected_topic(
         manual_topic="Summer Hair Care",
         service_items=[_structured("haircut", "Haircut"), _free_form("cat", "Keratin")],
-        primary_category_name="Hair Salon",
         last_used_at={},
     )
     # Never silently relabeled as a Google service, even one that exists.
@@ -67,22 +65,22 @@ def test_manual_topic_does_not_trigger_automatic_service_selection():
 def test_whitespace_only_topic_behaves_like_no_manual_topic():
     with_whitespace = resolve_selected_topic(
         manual_topic="   ", service_items=[_structured("haircut", "Haircut")],
-        primary_category_name=None, last_used_at={},
+        last_used_at={},
     )
     with_none = resolve_selected_topic(
         manual_topic=None, service_items=[_structured("haircut", "Haircut")],
-        primary_category_name=None, last_used_at={},
+        last_used_at={},
     )
     with_empty = resolve_selected_topic(
         manual_topic="", service_items=[_structured("haircut", "Haircut")],
-        primary_category_name=None, last_used_at={},
+        last_used_at={},
     )
     assert with_whitespace.kind == with_none.kind == with_empty.kind == TOPIC_KIND_GOOGLE_SERVICE_STRUCTURED
 
 
 def test_manual_topic_surrounding_whitespace_is_trimmed_wording_preserved():
     result = resolve_selected_topic(
-        manual_topic="  Hair Colour  ", service_items=None, primary_category_name=None, last_used_at={}
+        manual_topic="  Hair Colour  ", service_items=None, last_used_at={}
     )
     assert result.text == "Hair Colour"
 
@@ -93,7 +91,7 @@ def test_manual_topic_surrounding_whitespace_is_trimmed_wording_preserved():
 def test_one_google_service_is_selected():
     result = resolve_selected_topic(
         manual_topic=None, service_items=[_structured("haircut", "Haircut")],
-        primary_category_name=None, last_used_at={},
+        last_used_at={},
     )
     assert result.text == "Haircut"
     assert result.kind == TOPIC_KIND_GOOGLE_SERVICE_STRUCTURED
@@ -129,23 +127,22 @@ def test_opaque_service_type_id_is_never_used_as_the_topic():
     result = resolve_selected_topic(
         manual_topic=None,
         service_items=[_structured("gcid-opaque-12345", None, resolved=False)],
-        primary_category_name="Hair Salon",
         last_used_at={},
     )
     assert "gcid-opaque-12345" not in (result.text or "")
-    assert result.kind == TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY
+    assert result.kind == TOPIC_KIND_NONE
 
 
-def test_empty_service_list_falls_back_to_category():
-    result = resolve_selected_topic(
-        manual_topic=None, service_items=[], primary_category_name="Hair Salon", last_used_at={}
-    )
-    assert result.text == "Hair Salon"
-    assert result.kind == TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY
-    assert result.key == "Hair Salon"
+# GMB-11C: the primary category is business context, never a topic tier —
+# `resolve_selected_topic` no longer even accepts it.
+def test_empty_service_list_yields_no_topic_never_the_category():
+    result = resolve_selected_topic(manual_topic=None, service_items=[], last_used_at={})
+    assert result.text is None
+    assert result.kind == TOPIC_KIND_NONE
+    assert result.key is None
 
 
-def test_all_invalid_services_fall_back_to_category():
+def test_all_invalid_services_yield_no_topic():
     result = resolve_selected_topic(
         manual_topic=None,
         service_items=[
@@ -153,18 +150,34 @@ def test_all_invalid_services_fall_back_to_category():
             {"kind": "free_form", "category": "cat"},  # missing display_name
             {"kind": "unknown"},
         ],
-        primary_category_name="Hair Salon",
         last_used_at={},
     )
-    assert result.kind == TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY
-    assert result.text == "Hair Salon"
+    assert result.kind == TOPIC_KIND_NONE
+    assert result.text is None
 
 
-def test_null_service_items_falls_back_to_category():
-    result = resolve_selected_topic(
-        manual_topic=None, service_items=None, primary_category_name="Hair Salon", last_used_at={}
-    )
-    assert result.kind == TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY
+def test_null_service_items_yields_no_topic():
+    result = resolve_selected_topic(manual_topic=None, service_items=None, last_used_at={})
+    assert result.kind == TOPIC_KIND_NONE
+
+
+def test_category_is_not_a_parameter_of_topic_selection_any_more():
+    import inspect
+
+    assert "primary_category_name" not in inspect.signature(resolve_selected_topic).parameters
+
+
+def test_owner_may_still_choose_the_category_as_an_explicit_manual_topic():
+    result = resolve_selected_topic(manual_topic="Beauty Parlour", service_items=[], last_used_at={})
+    assert (result.text, result.kind, result.key) == ("Beauty Parlour", TOPIC_KIND_MANUAL, None)
+
+
+def test_service_description_is_carried_on_the_candidate_but_not_used_for_selection():
+    item = {**_structured("hair-coloring", "Hair coloring"), "description": "  Root touch-ups and full color  "}
+    [candidate] = eligible_service_candidates([item, _structured("x", None, resolved=False)])
+    assert candidate.description == "Root touch-ups and full color"
+    assert eligible_service_candidates([_structured("haircut", "Haircut")])[0].description is None
+    assert resolve_selected_topic(manual_topic=None, service_items=[item], last_used_at={}).text == "Hair coloring"
 
 
 # ----------------------------------------------------------------------
@@ -249,7 +262,7 @@ def test_a_newly_added_service_becomes_eligible_immediately():
 def test_structured_service_stores_stable_service_type_id_as_key():
     result = resolve_selected_topic(
         manual_topic=None, service_items=[_structured("keratin-treatment", "Keratin Treatment")],
-        primary_category_name=None, last_used_at={},
+        last_used_at={},
     )
     assert result.key == "keratin-treatment"
     assert result.kind == TOPIC_KIND_GOOGLE_SERVICE_STRUCTURED
@@ -263,17 +276,9 @@ def test_free_form_service_stores_a_stable_composite_identity():
     assert key1 != key3  # distinct services never collide
 
 
-def test_category_fallback_stores_the_category_value_as_key():
-    result = resolve_selected_topic(
-        manual_topic=None, service_items=[], primary_category_name="Hair Salon", last_used_at={}
-    )
-    assert result.key == "Hair Salon"
-    assert result.kind == TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY
-
-
 def test_manual_topic_identity_is_distinguishable_from_every_google_kind():
     result = resolve_selected_topic(
-        manual_topic="Custom Promo", service_items=None, primary_category_name=None, last_used_at={}
+        manual_topic="Custom Promo", service_items=None, last_used_at={}
     )
     assert result.kind == TOPIC_KIND_MANUAL
     assert result.kind not in (
@@ -288,7 +293,7 @@ def test_manual_topic_identity_is_distinguishable_from_every_google_kind():
 # ----------------------------------------------------------------------
 def test_no_manual_no_services_no_category_preserves_safe_fallback():
     result = resolve_selected_topic(
-        manual_topic=None, service_items=None, primary_category_name=None, last_used_at={}
+        manual_topic=None, service_items=None, last_used_at={}
     )
     assert result.text is None
     assert result.kind == TOPIC_KIND_NONE
@@ -297,7 +302,7 @@ def test_no_manual_no_services_no_category_preserves_safe_fallback():
 
 def test_no_manual_empty_services_blank_category_preserves_safe_fallback():
     result = resolve_selected_topic(
-        manual_topic="   ", service_items=[], primary_category_name="   ", last_used_at={}
+        manual_topic="   ", service_items=[], last_used_at={}
     )
     assert result.text is None
     assert result.kind == TOPIC_KIND_NONE

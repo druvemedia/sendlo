@@ -128,6 +128,8 @@ def _grounded_corpus_text(inp: GMBPostGenerationInput) -> str:
         inp.google_category or "", inp.address or "",
         inp.topic or "", inp.details or "", inp.offer_details or "", inp.event_details or "",
         *inp.preferred_phrases,
+        # GMB-11C: the location's own synced services are supplied business facts.
+        *(f"{svc.name} {svc.description or ''}" for svc in inp.services),
     ]
     return " ".join(parts).lower()
 

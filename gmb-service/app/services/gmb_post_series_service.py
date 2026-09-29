@@ -765,6 +765,10 @@ class GmbPostSeriesService:
                     topic=series.topic if series.topic_mode == "MANUAL" else None, details=series.details,
                     cta_text=series.cta_text, offer_details=None, event_details=None,
                     series_occurrence_id=occ.id,
+                    # GMB-11C: an AUTO occurrence with no manual/service topic fails
+                    # through the existing retry/GENERATION_FAILED path, never a
+                    # generic category post.
+                    require_topic=True,
                 )
                 if getattr(row.status, "value", row.status) != "SUCCEEDED":
                     raise RuntimeError("generation did not succeed")
@@ -785,6 +789,10 @@ class GmbPostSeriesService:
                 return await self._generation_failed(occ, "GENERATION_ERROR")
         except Exception as exc:  # noqa: BLE001 - any generation failure is per-occurrence
             await self._db.rollback()
+            # The rollback expired `occ`; reload the committed claim explicitly (a lazy
+            # attribute load is not allowed under asyncio). Needed for a failure raised
+            # before generation committed anything, e.g. GMB-11C's no-topic refusal.
+            await self._db.refresh(occ)
             logger.warning("gmb_post_series.generation_failed", extra={"occurrence_id": str(occ.id), "error": type(exc).__name__})
             return await self._generation_failed(occ, type(exc).__name__)
         ok = await self._series.cas_occurrence(

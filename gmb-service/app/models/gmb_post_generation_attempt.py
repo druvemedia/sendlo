@@ -84,7 +84,8 @@ no recorded topic identity (`NULL` means "unclassified/historical," never
     `"MANUAL"`, `"GOOGLE_SERVICE_STRUCTURED"`, `"GOOGLE_SERVICE_FREE_FORM"`,
     `"GOOGLE_PRIMARY_CATEGORY"`, `"NONE"` (the existing safe "no topic at
     all" fallback, still explicitly recorded, not left ambiguous with a
-    historical/unclassified row).
+    historical/unclassified row). GMB-11C: `"GOOGLE_PRIMARY_CATEGORY"` is
+    historical only — the category is no longer selected as a topic.
   - `topic_key`: the STABLE identity used for least-recently-used
     rotation history — `structuredServiceItem.serviceTypeId` for
     `GOOGLE_SERVICE_STRUCTURED`, a stable `category`+`display_name`

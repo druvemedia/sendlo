@@ -30,7 +30,6 @@ from app.services.gmb_post_generation_service import GmbPostGenerationService
 from app.services.location_service import LocationService
 from app.services.oauth_service import GmbOAuthService
 from app.services.post_topic_selection import (
-    TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY,
     TOPIC_KIND_GOOGLE_SERVICE_FREE_FORM,
     TOPIC_KIND_GOOGLE_SERVICE_STRUCTURED,
     TOPIC_KIND_MANUAL,
@@ -199,9 +198,9 @@ async def test_free_form_service_is_selected_when_no_structured_items(db_session
 
 
 # ----------------------------------------------------------------------
-# CATEGORY FALLBACK
+# GMB-11C: THE CATEGORY IS CONTEXT, NEVER A TOPIC
 # ----------------------------------------------------------------------
-async def test_falls_back_to_google_primary_category_when_no_services(db_session):
+async def test_no_services_records_none_never_the_primary_category(db_session):
     owner_id = uuid.uuid4()
     location = await _enabled_location(db_session, owner_id)  # default fixture: no serviceItems
     assert location.service_items is None
@@ -212,14 +211,15 @@ async def test_falls_back_to_google_primary_category_when_no_services(db_session
         topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
     )
 
-    assert row.topic_kind == TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY
-    assert row.topic_label == location.primary_category_name
+    assert location.primary_category_name  # a category exists...
+    assert row.topic_kind == TOPIC_KIND_NONE  # ...but is never selected as the topic
+    assert row.topic_label is None
 
 
-async def test_category_fallback_never_reads_business_context_category(db_session):
-    """§15: the Google primary category fallback must not be silently
-    combined with `GmbBusinessContext.category` — they are separate
-    sources feeding separate `GMBPostGenerationInput` fields."""
+async def test_both_categories_stay_separate_context_and_neither_becomes_the_topic(db_session):
+    """§15 (still holds): the Google primary category and
+    `GmbBusinessContext.category` are separate sources feeding separate
+    `GMBPostGenerationInput` fields — and since GMB-11C neither is the topic."""
     owner_id = uuid.uuid4()
     location = await _enabled_location(db_session, owner_id)
     await BusinessContextRepository(db_session).upsert(
@@ -234,8 +234,9 @@ async def test_category_fallback_never_reads_business_context_category(db_sessio
         topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
     )
 
-    assert row.topic_label == location.primary_category_name
-    assert generator.last_input.topic == location.primary_category_name
+    assert row.topic_kind == TOPIC_KIND_NONE
+    assert generator.last_input.topic is None
+    assert generator.last_input.google_category == location.primary_category_name
     assert generator.last_input.category == "A Totally Different Admin-Entered Category"
 
 
@@ -508,7 +509,7 @@ async def test_failed_attempt_does_not_count_as_recently_used(db_session):
 # ----------------------------------------------------------------------
 # ERROR HANDLING (§24)
 # ----------------------------------------------------------------------
-async def test_all_services_unresolved_falls_back_to_category(db_session):
+async def test_all_services_unresolved_yields_no_topic(db_session):
     client = _client_with_services(service_items=[{"structuredServiceItem": {"serviceTypeId": "unknown-id"}}])
     # No matching entry in categories_by_name -> stays unresolved.
     owner_id = uuid.uuid4()
@@ -521,5 +522,6 @@ async def test_all_services_unresolved_falls_back_to_category(db_session):
         topic=None, details=None, cta_text=None, offer_details=None, event_details=None,
     )
 
-    assert row.topic_kind == TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY
+    assert row.topic_kind == TOPIC_KIND_NONE
     assert "unknown-id" not in (generator.last_input.topic or "")
+    assert generator.last_input.services == []  # an unresolved item is never a service fact

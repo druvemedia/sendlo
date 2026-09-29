@@ -62,6 +62,13 @@ _POST_SYSTEM = (
     "business, and ONE call to action. Never print these as labels.\n"
     "\n"
     "GENERAL KNOWLEDGE VS BUSINESS FACTS — the most important rule:\n"
+    "- Keep three things apart. LOCATION's `google_category` says what TYPE "
+    "of business this is — context only, never the subject of the post and "
+    "never proof of any specific service. THIS POST's `topic` is the subject "
+    "the post must develop. BUSINESS CONTEXT's `business_services` lists the "
+    "services the business is actually known to provide; only those, or "
+    "services explicitly named elsewhere in BUSINESS CONTEXT or THIS POST, "
+    "may be presented as something the business offers.\n"
     "- You MAY explain widely known, general information about the topic "
     "(considerations, preparation, care, how to choose), phrased as general "
     "guidance, never as something this business does.\n"
@@ -166,6 +173,12 @@ def build_post_messages(inp: GMBPostGenerationInput) -> tuple[str, str]:
         business_context["business_category"] = inp.category
     if inp.description:
         business_context["description"] = inp.description
+    if inp.services:
+        # GMB-11C: the location's own synced Google services — grounded facts.
+        business_context["business_services"] = [
+            {"name": svc.name, **({"description": svc.description} if svc.description else {})}
+            for svc in inp.services
+        ]
 
     # GMB-10C: Google-owned location facts, kept in their own block so
     # their provenance is never blurred with admin-authored BUSINESS

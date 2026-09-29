@@ -2,14 +2,21 @@
 
 Priority: explicit owner topic > least-recently-used eligible Google
 service item (from GMB-10B-1's persisted `GmbLocation.service_items`
-snapshot) > Google primary category (`GmbLocation.primary_category_name`)
-> no topic at all (the existing safe fallback AI-COMMON-4 already has —
-unchanged).
+snapshot) > no topic at all.
+
+GMB-11C: the Google primary category is NO LONGER a topic tier. A
+business's category says what kind of business it is (it still reaches
+generation as LOCATION context), not what a post is about — used as a
+topic it produced the same generic "about the salon" post every time
+(production audit: every AUTO Skyra draft had topic "Beauty Parlour").
+An owner who genuinely wants a post about their category can still type
+it as a manual topic. `TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY` stays defined
+only because historical attempt rows carry it; it is never produced.
 
 No Google API calls happen anywhere in this module — every function here
 is a pure, synchronous transformation of already-persisted data
-(`service_items`/`primary_category_name`, both synced by the existing
-GMB-2/GMB-10B-1 profile-sync pipeline) plus one already-queried topic-
+(`service_items`, synced by the existing GMB-10B-1 profile-sync
+pipeline) plus one already-queried topic-
 history map the caller supplies. See
 `GmbPostGenerationService._resolve_selected_topic` for the one call site,
 and `GmbPostGenerationAttemptRepository.get_last_used_at_for_topic_keys`
@@ -29,6 +36,7 @@ from datetime import datetime, timezone
 TOPIC_KIND_MANUAL = "MANUAL"
 TOPIC_KIND_GOOGLE_SERVICE_STRUCTURED = "GOOGLE_SERVICE_STRUCTURED"
 TOPIC_KIND_GOOGLE_SERVICE_FREE_FORM = "GOOGLE_SERVICE_FREE_FORM"
+# Historical only (pre-GMB-11C rows) — never produced any more.
 TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY = "GOOGLE_PRIMARY_CATEGORY"
 TOPIC_KIND_NONE = "NONE"
 
@@ -62,11 +70,14 @@ class ServiceCandidate:
     """One eligible Google service item, reduced to exactly what
     selection needs: a stable rotation identity (`key`), a human-readable
     label to actually use as the topic (`label`), and which `topic_kind`
-    it represents."""
+    it represents. `description` is the owner's own Google service
+    description when GMB-10B-1 persisted one (GMB-11C: passed to
+    generation as a grounded business fact, never used for selection)."""
 
     key: str
     label: str
     kind: str
+    description: str | None = None
 
 
 def free_form_topic_key(category: str, display_name: str) -> str:
@@ -111,7 +122,8 @@ def eligible_service_candidates(service_items: list[dict] | None) -> list[Servic
             if item.get("resolved") is True and display_name and service_type_id:
                 candidates.append(
                     ServiceCandidate(
-                        key=service_type_id, label=display_name, kind=TOPIC_KIND_GOOGLE_SERVICE_STRUCTURED
+                        key=service_type_id, label=display_name, kind=TOPIC_KIND_GOOGLE_SERVICE_STRUCTURED,
+                        description=_description(item),
                     )
                 )
         elif kind == "free_form":
@@ -122,11 +134,17 @@ def eligible_service_candidates(service_items: list[dict] | None) -> list[Servic
                         key=free_form_topic_key(category, display_name),
                         label=display_name,
                         kind=TOPIC_KIND_GOOGLE_SERVICE_FREE_FORM,
+                        description=_description(item),
                     )
                 )
         # else: missing/unknown "kind", or a malformed entry -> ignored.
         # Never a fabricated candidate.
     return candidates
+
+
+def _description(item: dict) -> str | None:
+    value = item.get("description")
+    return (value.strip() or None) if isinstance(value, str) else None
 
 
 def select_least_recently_used_service(
@@ -149,24 +167,19 @@ def resolve_selected_topic(
     *,
     manual_topic: str | None,
     service_items: list[dict] | None,
-    primary_category_name: str | None,
     last_used_at: dict[str, datetime],
 ) -> SelectedTopic:
-    """The full 4-tier priority chain, pure and synchronous:
+    """The full 3-tier priority chain, pure and synchronous:
 
     1. An explicit owner-supplied topic (whitespace-only counts as
        absent — matches this exact function's/`generate()`'s own
        `.strip()` convention for `offer_details`/`event_details`).
        Automatic service/category selection does not run at all.
     2. The least-recently-used eligible Google service item.
-    3. `location.primary_category_name`, the Google-owned category
-       synced from the GMB Location — never combined with
-       `GmbBusinessContext.category` (that field remains ordinary
-       business context fed separately into `GMBPostGenerationInput
-       .category`; see `GmbPostGenerationService._build_input`, which
-       this function never touches).
-    4. The existing safe "no topic" fallback (AI-COMMON-4, unchanged) —
-       never a fabricated service/category/location/offer/promotion.
+    3. No topic (`TOPIC_KIND_NONE`) — never the business category and
+       never a fabricated service/location/offer/promotion (GMB-11C).
+       Whether a post may be generated without a topic is the caller's
+       decision (`GmbPostGenerationService.generate`), not this function's.
     """
     stripped_manual = (manual_topic or "").strip()
     if stripped_manual:
@@ -176,14 +189,5 @@ def resolve_selected_topic(
     chosen = select_least_recently_used_service(candidates, last_used_at)
     if chosen is not None:
         return SelectedTopic(text=chosen.label, kind=chosen.kind, key=chosen.key, label=chosen.label)
-
-    stripped_category = (primary_category_name or "").strip()
-    if stripped_category:
-        return SelectedTopic(
-            text=stripped_category,
-            kind=TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY,
-            key=stripped_category,
-            label=stripped_category,
-        )
 
     return SelectedTopic(text=None, kind=TOPIC_KIND_NONE, key=None, label=None)
