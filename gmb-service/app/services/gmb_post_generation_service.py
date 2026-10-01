@@ -79,7 +79,12 @@ from dataclasses import asdict
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.models.enums import GmbPostGenerationStatus, GmbPostType, GmbPostWorkflowStatus
+from app.models.enums import (
+    GmbPostGenerationBlockReason,
+    GmbPostGenerationStatus,
+    GmbPostType,
+    GmbPostWorkflowStatus,
+)
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 from app.repositories.business_context_repository import BusinessContextRepository
@@ -114,6 +119,16 @@ _MAX_PROMPT_SERVICES = 25
 # adds at most ~5 x 700 chars to the prompt.
 _RECENT_POST_LIMIT = 5
 _RECENT_POST_BODY_CHARS = 700
+
+
+class GenerationBlockedError(ValidationException):
+    """GMB-11F: generation refused BEFORE any AI call. Still a
+    `ValidationException` (unchanged HTTP semantics), but carries a stable
+    `block_reason` so callers never depend on an exception class name."""
+
+    def __init__(self, message: str, *, block_reason: GmbPostGenerationBlockReason) -> None:
+        super().__init__(message)
+        self.block_reason = block_reason
 
 
 class GmbPostGenerationService:
@@ -197,10 +212,12 @@ class GmbPostGenerationService:
         if require_topic and selected_topic.kind == TOPIC_KIND_NONE:
             # GMB-11C: never let automatic generation fall back to a generic
             # business post (the category is not a topic).
-            logger.info("gmb_post_generation.no_topic", extra={"location_id": str(location.id)})
-            raise ValidationException(
+            reason = GmbPostGenerationBlockReason.NO_TOPIC_AVAILABLE
+            logger.info("gmb_post_generation.no_topic", extra={"location_id": str(location.id), "reason": reason.value})
+            raise GenerationBlockedError(
                 "No post topic is available: set a series topic, or add services to this "
-                "Google Business Profile so one can be chosen automatically"
+                "Google Business Profile so one can be chosen automatically",
+                block_reason=reason,
             )
         recent_posts = await self._recent_posts(location.id)
         # Loaded once and reused by `_build_input` AND (GMB-10D) the image

@@ -500,6 +500,19 @@ class GmbPostSeriesStatus(str, Enum):
     CANCELLED = "CANCELLED"
 
 
+class GmbPostGenerationBlockReason(str, Enum):
+    """GMB-11F: why generation was refused BEFORE any AI call — so no
+    `GmbPostGenerationAttempt` row exists (that table records real provider
+    attempts; its `error_kind`/`rejection_reason` describe AI/validation
+    failures, never these). Stored on the series occurrence as
+    `generation_block_reason`. Plain string column — same growth reasoning as
+    every other status/reason string here."""
+
+    # Automatic generation with no manual topic and no eligible Google service
+    # (GMB-11C: the business category is never used as a topic instead).
+    NO_TOPIC_AVAILABLE = "NO_TOPIC_AVAILABLE"
+
+
 class GmbPostSeriesOccurrenceStatus(str, Enum):
     """GMB-10G: lifecycle of ONE occurrence (one slot of one series). Plain
     string column. The scheduling/publishing states (`SCHEDULED`, `PUBLISHING`,

@@ -152,6 +152,9 @@ class GmbPostSeriesOccurrenceResponse(BaseModel):
     schedule_id: UUID | None
     failure_reason: str | None
     failure_message: str | None
+    # GMB-11F: stable code (e.g. NO_TOPIC_AVAILABLE) when the latest generation try
+    # was refused before any AI call; NULL otherwise and for older rows.
+    generation_block_reason: str | None = None
     created_at: datetime
     updated_at: datetime
 

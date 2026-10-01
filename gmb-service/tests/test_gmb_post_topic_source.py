@@ -380,7 +380,9 @@ async def test_auto_series_without_services_never_falls_back_to_the_category(cre
     # the existing bounded retry path, exactly like any other generation failure
     assert fresh.status == "PENDING_GENERATION"
     assert fresh.failure_reason == "GENERATION_RETRY"
-    assert "ValidationException" in (fresh.failure_message or "")
+    # GMB-11F: the refusal is reported structurally, never as a raw exception name
+    assert fresh.generation_block_reason == "NO_TOPIC_AVAILABLE"
+    assert "ValidationException" not in (fresh.failure_message or "")
 
 
 async def test_manual_series_topic_is_unchanged_without_services(created):

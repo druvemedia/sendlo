@@ -41,6 +41,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.models.enums import (
+    GmbPostGenerationBlockReason,
     GmbPostSeriesOccurrenceStatus as O,
     GmbPostSeriesStatus as S,
     GmbPostType,
@@ -82,6 +83,13 @@ _PAUSE_MESSAGES = {
     ),
 }
 _NOT_APPROVED_MSG = "The post was not approved before its scheduled time, so it was not published"
+# GMB-11F: plain-language messages for generation refused BEFORE any AI call.
+_BLOCK_MESSAGES = {
+    GmbPostGenerationBlockReason.NO_TOPIC_AVAILABLE.value: (
+        "Generation blocked: no topic is available for this Auto series. Edit the series to set a "
+        "manual topic, or add services to this location's Google Business Profile"
+    ),
+}
 _WINDOW_MSG = "The slot came too close to its time to generate a draft, so it was skipped"
 _TERMINAL_OCC = (
     O.PUBLISHED.value, O.FAILED.value, O.UNKNOWN.value, O.GENERATION_FAILED.value,
@@ -793,12 +801,17 @@ class GmbPostSeriesService:
             # attribute load is not allowed under asyncio). Needed for a failure raised
             # before generation committed anything, e.g. GMB-11C's no-topic refusal.
             await self._db.refresh(occ)
-            logger.warning("gmb_post_series.generation_failed", extra={"occurrence_id": str(occ.id), "error": type(exc).__name__})
-            return await self._generation_failed(occ, type(exc).__name__)
+            # GMB-11F: a refusal before any AI call carries a stable reason code.
+            block_reason = getattr(getattr(exc, "block_reason", None), "value", None)
+            logger.warning("gmb_post_series.generation_failed", extra={
+                "occurrence_id": str(occ.id), "error": type(exc).__name__, "block_reason": block_reason,
+            })
+            return await self._generation_failed(occ, type(exc).__name__, block_reason=block_reason)
         ok = await self._series.cas_occurrence(
             occ.id, from_statuses=(O.GENERATING.value,), token=token, series_active=True,
             values=dict(status=O.AWAITING_APPROVAL.value, post_id=post_id, generation_lock_token=None,
-                        next_generation_at=None, failure_reason=None, failure_message=None),
+                        next_generation_at=None, failure_reason=None, failure_message=None,
+                        generation_block_reason=None),
         )
         await self._db.commit()
         if not ok:  # paused / cancelled / skipped / edited while generating: the draft stays an ordinary draft
@@ -806,25 +819,32 @@ class GmbPostSeriesService:
             return "discarded"
         return "generated"
 
-    async def _generation_failed(self, occ: GmbPostSeriesOccurrence, error_name: str) -> str:
+    async def _generation_failed(
+        self, occ: GmbPostSeriesOccurrence, error_name: str, *, block_reason: str | None = None
+    ) -> str:
         s = self._settings
         now = await self._series.db_now()
         delay = timedelta(seconds=s.gmb_post_series_generation_retry_delay_seconds)
         can_retry = occ.generation_attempts < s.gmb_post_series_generation_max_attempts and (
             now + delay < occ.scheduled_for - self._generation_lead()
         )
-        message = f"Draft generation failed ({error_name})"
+        # GMB-11F: a pre-generation block gets its own reason code and plain-language
+        # message (no AI call happened, so "generation failed" would be wrong); every
+        # other failure keeps the existing message and clears any earlier block reason.
+        message = _BLOCK_MESSAGES.get(block_reason) or f"Draft generation failed ({error_name})"
         if can_retry:
             won = await self._series.cas_occurrence(
                 occ.id, from_statuses=(O.GENERATING.value,), token=occ.generation_lock_token,
                 values=dict(status=O.PENDING_GENERATION.value, generation_lock_token=None, next_generation_at=now + delay,
-                            failure_reason="GENERATION_RETRY", failure_message=message),
+                            failure_reason="GENERATION_RETRY", failure_message=message,
+                            generation_block_reason=block_reason),
             )
             await self._db.commit()
             return "retry" if won else "claim_lost"
         won = await self._series.cas_occurrence(
             occ.id, from_statuses=(O.GENERATING.value,), token=occ.generation_lock_token,
-            values=dict(status=O.GENERATION_FAILED.value, generation_lock_token=None, failure_reason="GENERATION_FAILED", failure_message=message),
+            values=dict(status=O.GENERATION_FAILED.value, generation_lock_token=None, failure_reason="GENERATION_FAILED",
+                        failure_message=message, generation_block_reason=block_reason),
         )
         await self._db.commit()
         if won:

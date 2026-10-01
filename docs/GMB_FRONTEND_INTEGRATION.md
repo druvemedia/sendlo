@@ -1676,8 +1676,11 @@ The response never carries claim tokens, generation locks, worker state, storage
 { "id": "…", "series_id": "…", "occurrence_date": "2026-10-05", "scheduled_local": "2026-10-05T09:00",
   "scheduled_for": "2026-10-05T03:30:00Z", "time_zone": "Asia/Kolkata", "utc_offset": "+05:30",
   "dst_adjusted": false, "status": "AWAITING_APPROVAL", "post_id": "…", "schedule_id": null,
-  "failure_reason": null, "failure_message": null, "created_at": "…", "updated_at": "…" }
+  "failure_reason": null, "failure_message": null, "generation_block_reason": null,
+  "created_at": "…", "updated_at": "…" }
 ```
+
+**Pre-generation blocks (GMB-11F).** `generation_block_reason` (nullable, additive — absent/`null` on older rows) is a stable code set when the occurrence's latest generation try was refused **before any AI call**, so no post and no generation attempt exist for it. Today the only code is `NO_TOPIC_AVAILABLE`: an `AUTO` series whose location has no eligible Google service (the business category is never used as a topic — GMB-11C). The occurrence still follows the normal retry path (`PENDING_GENERATION` + `failure_reason: GENERATION_RETRY`, then `GENERATION_FAILED`, counted by the breaker), and `failure_message` carries a plain-language explanation. Render from the code when you recognise it (e.g. "set a manual topic, or add services to the Google Business Profile"); fall back to `failure_message` otherwise. It is `null` for AI/provider/content-validation failures, which keep their existing `failure_message`; it is cleared when a later try succeeds or fails for another reason.
 
 **Approval is per occurrence, rolling — never automatic.** Only `POST /gmb/posts/{id}/approve` (unchanged) creates the 10F schedule for a series draft, via an inline hook right after approval commits; an idempotent worker backstop recovers a hook that never ran (a crash, a transient failure). A draft not approved by its due time becomes `EXPIRED`, never backfilled; **3 consecutive** `EXPIRED`/failed occurrences auto-pause the series (`NO_APPROVALS` / `CONSECUTIVE_FAILURES`); a `PUBLISHED` occurrence resets both counters. A failed occurrence never blocks the next one.
 

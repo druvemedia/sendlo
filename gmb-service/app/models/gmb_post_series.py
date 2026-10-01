@@ -124,6 +124,10 @@ class GmbPostSeriesOccurrence(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     failure_reason: Mapped[str | None] = mapped_column(String(48), nullable=True)
     failure_message: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # GMB-11F: the machine-readable `GmbPostGenerationBlockReason` when this slot's
+    # latest generation try was refused BEFORE any AI call (no attempt row exists).
+    # NULL otherwise — AI/provider/validation failures keep their existing fields.
+    generation_block_reason: Mapped[str | None] = mapped_column(String(48), nullable=True)
 
     __table_args__ = (
         Index("uq_gmb_post_series_occurrences_series_date", "series_id", "occurrence_date", unique=True),
