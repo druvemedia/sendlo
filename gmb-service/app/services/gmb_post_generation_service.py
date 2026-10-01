@@ -239,6 +239,7 @@ class GmbPostGenerationService:
         # step — no second query for the same row.
         context = await self._contexts.get_by_location_id(location.id)
 
+        candidates = merged_service_candidates(location.service_items, owner_items)
         inp = await self._build_input(
             location,
             context=context,
@@ -248,7 +249,7 @@ class GmbPostGenerationService:
             cta_text=cta_text,
             offer_details=offer_details,
             event_details=event_details,
-            services=_service_facts(merged_service_candidates(location.service_items, owner_items), selected_topic),
+            services=_service_facts(candidates, selected_topic),
             recent_posts=recent_posts,
         )
 
@@ -321,11 +322,15 @@ class GmbPostGenerationService:
             extra={"location_id": str(location.id), "post_type": post_type.value, "provider": result.provider},
         )
         # GMB-10D: the text attempt is committed and valid BEFORE any image
-        # work. `generate_for_attempt` never raises and only ever writes the
+        # work. `schedule_for_attempt` never raises and only ever writes the
         # `image_*` columns, so a failed/skipped thumbnail cannot affect the
         # text or the response. `None`/mode-off -> no image considered.
+        # GMB-12C: the image is grounded in the SAME selected service (no
+        # extra query); the API's instance only queues a `remote` image.
         if self._image_service is not None:
-            await self._image_service.generate_for_attempt(row, location=location, context=context)
+            await self._image_service.schedule_for_attempt(
+                row, location=location, context=context, service=_selected_service(candidates, selected_topic),
+            )
         return row
 
     async def _fail(
@@ -494,6 +499,15 @@ def _service_facts(candidates: list[ServiceCandidate], selected: SelectedTopic) 
     candidates = list(candidates)
     candidates.sort(key=lambda c: c.key != selected.key)  # stable: selected first, else persisted order
     return [BusinessService(name=c.label, description=c.description) for c in candidates[:_MAX_PROMPT_SERVICES]]
+
+
+def _selected_service(candidates: list[ServiceCandidate], selected: SelectedTopic) -> BusinessService | None:
+    """GMB-12C: the ONE selected service (image grounding), or None for a
+    manual / no topic."""
+    for c in candidates:
+        if selected.key is not None and c.key == selected.key:
+            return BusinessService(name=c.label, description=c.description)
+    return None
 
 
 def _truncate_at_word(text: str, limit: int) -> str:

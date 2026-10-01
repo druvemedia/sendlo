@@ -10,7 +10,7 @@ model's module docstring).
 import uuid
 from datetime import datetime
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import GmbPostGenerationStatus, GmbPostSeriesOccurrenceStatus, GmbPostWorkflowStatus
@@ -231,6 +231,94 @@ class GmbPostGenerationAttemptRepository:
         row.image_logo_applied = None
         row.image_error_kind = "ABANDONED_PENDING" if abandoned else None
         await self._session.flush()
+
+    # ------------------------------------------------------------------
+    # GMB-12C: asynchronous image jobs (queue = PENDING rows, claim = CAS)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _image_job_open(stale_before: datetime):
+        """PENDING and either queued (never started) or started by a run that is
+        now stale (a dead worker)."""
+        a = GmbPostGenerationAttempt
+        return and_(
+            a.image_status == "PENDING",
+            or_(a.image_started_at.is_(None), a.image_started_at < stale_before),
+        )
+
+    async def list_image_jobs(
+        self, *, stale_before: datetime, created_after: datetime, max_attempts: int, limit: int
+    ) -> list[uuid.UUID]:
+        """Runnable image jobs, oldest first, bounded."""
+        a = GmbPostGenerationAttempt
+        stmt = (
+            select(a.id)
+            .where(
+                self._image_job_open(stale_before),
+                a.image_attempt_count < max_attempts,
+                a.created_at >= created_after,
+            )
+            .order_by(a.created_at, a.id)
+            .limit(limit)
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def claim_image_job(
+        self, *, attempt_id: uuid.UUID, now: datetime, stale_before: datetime, created_after: datetime,
+        max_attempts: int,
+    ) -> bool:
+        """Compare-and-swap: start ONE run of this job. `now` becomes the run's
+        claim token (`image_started_at`). Exactly one concurrent claimer wins;
+        a SUCCEEDED/FAILED/SKIPPED row, a live run or an exhausted job is never
+        claimed. Clears the previous run's outcome fields."""
+        a = GmbPostGenerationAttempt
+        stmt = (
+            update(a)
+            .where(
+                a.id == attempt_id,
+                self._image_job_open(stale_before),
+                a.image_attempt_count < max_attempts,
+                a.created_at >= created_after,
+            )
+            .values(
+                image_started_at=now,
+                image_attempt_count=a.image_attempt_count + 1,
+                image_error_kind=None,
+                image_rejection_reason=None,
+                image_latency_ms=None,
+                image_provider_attempts=None,
+                image_provider=None,
+                image_model=None,
+            )
+            .returning(a.id)
+            .execution_options(synchronize_session=False)
+        )
+        return (await self._session.execute(stmt)).scalar_one_or_none() is not None
+
+    async def fail_exhausted_image_jobs(
+        self, *, stale_before: datetime, created_after: datetime, max_attempts: int, limit: int, error_kind: str
+    ) -> list[uuid.UUID]:
+        """Finalize open jobs that may not run again (all runs used, or too old)
+        as FAILED. Row locks with SKIP LOCKED: safe under concurrent workers."""
+        a = GmbPostGenerationAttempt
+        victims = (
+            select(a.id)
+            .where(
+                self._image_job_open(stale_before),
+                or_(a.image_attempt_count >= max_attempts, a.created_at < created_after),
+            )
+            .order_by(a.created_at, a.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+            .scalar_subquery()
+        )
+        stmt = (
+            update(a)
+            .where(a.id.in_(victims), a.image_status == "PENDING")
+            .values(image_status="FAILED", image_error_kind=error_kind, image_object_key=None)
+            .returning(a.id)
+            .execution_options(synchronize_session=False)
+        )
+        return list((await self._session.execute(stmt)).scalars())
 
     # ------------------------------------------------------------------
     # GMB-6 compliance: `google_post_resource_id` Content retention — see

@@ -16,7 +16,11 @@ decision lives in `GmbPostSeriesService`, and publication stays with the existin
   4. materialize future slots (rolling horizon, deterministic, `ON CONFLICT DO NOTHING`);
   5. recover stale GENERATING claims, then claim generation work (DB CAS) and generate
      drafts with bounded concurrency through the existing generation service;
-  6. complete series whose end condition is satisfied.
+  6. complete series whose end condition is satisfied;
+  7. GMB-12C: run the post-image job queue (`run_image_jobs_once`): finalize
+     exhausted image jobs, then claim (DB CAS) and run queued interactive images
+     and stale-PENDING recoveries. Series drafts still generate their image
+     inline in step 5; only a run that died is recovered here.
 
 AI generation only ever runs AFTER the deterministic materialization + claim.
 Correctness is DB compare-and-swap, not Redis, so several replicas may run.
@@ -39,7 +43,7 @@ from app.repositories.gmb_post_schedule_repository import GmbPostScheduleReposit
 from app.repositories.gmb_post_series_repository import GmbPostSeriesRepository
 from app.services.ai.post_factory import get_post_generator
 from app.services.gmb_post_generation_service import GmbPostGenerationService
-from app.services.gmb_post_image_service import GmbPostImageService
+from app.services.gmb_post_image_service import GmbPostImageService, run_image_jobs_once
 from app.services.gmb_post_schedule_service import GmbPostScheduleService
 from app.services.gmb_post_series_service import GmbPostSeriesService
 from app.services.image.image_storage import MinioPostImageStore
@@ -59,7 +63,8 @@ def _get_image_store(settings: Settings) -> MinioPostImageStore:
 
 
 async def build_series_service(
-    session, settings: Settings, *, generator=None, store=None, redis=None, image_service_factory=None
+    session, settings: Settings, *, generator=None, store=None, redis=None, image_service_factory=None,
+    image_generator=None,
 ) -> GmbPostSeriesService:
     """One service graph per DB session. `generator` / `store` / `redis` /
     `image_service_factory` are injectable for tests; the defaults are exactly what
@@ -74,7 +79,9 @@ async def build_series_service(
     if image_service_factory is not None:
         image_service = image_service_factory(session)
     elif settings.gmb_post_image_mode != "off":
-        image_service = GmbPostImageService(db=session, settings=settings, store=store, redis_client=redis)
+        image_service = GmbPostImageService(
+            db=session, settings=settings, store=store, redis_client=redis, generator=image_generator
+        )
     else:
         image_service = None
     generation = GmbPostGenerationService(
@@ -150,6 +157,13 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
             if result not in ("claim_lost", "backpressure"):
                 work += 1
 
+    # 7 (run before completion so a long completion scan never delays images):
+    # GMB-12C image jobs. Isolated: an image problem never fails the pass.
+    try:
+        work += await _run_image_jobs(settings, deps)
+    except Exception:  # noqa: BLE001
+        logger.exception("gmb_post_image.jobs_pass_failed")
+
     # 6: completion.
     async with database.session_scope() as session:
         finishing = await GmbPostSeriesRepository(session).list_active_with_end_condition(limit=batch)
@@ -160,6 +174,17 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
         except Exception:  # noqa: BLE001
             logger.exception("gmb_post_series.complete_failed", extra={"series_id": str(series_id)})
     return work
+
+
+async def _run_image_jobs(settings: Settings, deps: dict) -> int:
+    store = deps.get("store") or _get_image_store(settings)
+    redis = deps.get("redis") or redis_client
+    generator = deps.get("image_generator")
+
+    def factory(session) -> GmbPostImageService:
+        return GmbPostImageService(db=session, settings=settings, store=store, redis_client=redis, generator=generator)
+
+    return await run_image_jobs_once(settings=settings, session_scope=database.session_scope, service_factory=factory)
 
 
 async def run_forever() -> None:

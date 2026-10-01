@@ -366,6 +366,19 @@ class Settings(BaseServiceSettings):
     # Generated thumbnails are Sendlo-produced (not Google Content); this is
     # the object-storage lifecycle, swept by the existing post retention worker.
     gmb_post_image_retention_days: int = Field(default=90, alias="GMB_POST_IMAGE_RETENTION_DAYS")
+    # --- GMB-12C: asynchronous image jobs (interactive `remote` generation) ---
+    # The API only queues the image (PENDING, not started); the post-series
+    # worker claims queued jobs with a DB compare-and-swap and runs them. A
+    # started run still PENDING after `stale_pending_seconds` belongs to a dead
+    # worker and is re-run, at most `max_attempts` runs in total, then
+    # finalized FAILED (`RECOVERY_EXHAUSTED`). The effective stale threshold is
+    # never below the chain timeout + lock margin (`image_stale_pending_seconds`).
+    # A PENDING job older than `job_max_age_seconds` is never started again.
+    gmb_post_image_stale_pending_seconds: int = Field(default=600, alias="GMB_POST_IMAGE_STALE_PENDING_SECONDS")
+    gmb_post_image_max_attempts: int = Field(default=2, ge=1, alias="GMB_POST_IMAGE_MAX_ATTEMPTS")
+    gmb_post_image_job_max_age_seconds: int = Field(default=86_400, alias="GMB_POST_IMAGE_JOB_MAX_AGE_SECONDS")
+    gmb_post_image_job_batch_size: int = Field(default=10, ge=1, alias="GMB_POST_IMAGE_JOB_BATCH_SIZE")
+    gmb_post_image_job_concurrency: int = Field(default=2, ge=1, alias="GMB_POST_IMAGE_JOB_CONCURRENCY")
 
     # --- GMB-10D: object storage for generated thumbnails (service-local
     # credentials, same shared MinIO instance as review-service/auth-service,

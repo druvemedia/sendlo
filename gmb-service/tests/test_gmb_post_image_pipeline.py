@@ -4,6 +4,7 @@ and the config defaults."""
 
 from __future__ import annotations
 
+import inspect
 import io
 import uuid
 
@@ -35,6 +36,7 @@ def test_image_generation_is_off_by_default_with_bounded_defaults():
 # ---------------------------------------------------------------- prompt
 def _prompt(**kw):
     inp = GMBPostImageInput.from_grounded(
+        topic_kind=kw.get("kind", "MANUAL"),
         topic_label=kw.get("topic", "Keratin Treatment"),
         google_category=kw.get("category", "Hair Salon"),
         brand_tone=kw.get("tone", "warm and professional"),
@@ -51,7 +53,10 @@ def test_selected_topic_and_google_category_reach_the_image_prompt():
 
 def test_prompt_input_contains_only_grounded_visual_fields():
     # No phone/website/address/business-name/ids/tokens can even be passed in.
-    assert set(GMBPostImageInput.__dataclass_fields__) == {"topic", "category", "mood"}
+    # GMB-12C: plus the ONE selected service (name + description).
+    assert set(GMBPostImageInput.__dataclass_fields__) == {
+        "topic", "category", "mood", "service_name", "service_description",
+    }
     _, prompt = _prompt()
     for leaked in ("phone", "http", "www.", "token", "api_key", "sk-", "@"):
         assert leaked not in prompt.lower().replace("no phone numbers", "").replace("no websites or urls", "")
@@ -84,7 +89,9 @@ def test_mood_hint_is_dropped_unless_plain_descriptive_words():
 
 
 def test_no_subject_when_neither_topic_nor_category():
-    assert not GMBPostImageInput.from_grounded(topic_label=None, google_category="  ", brand_tone=None).has_subject
+    assert not GMBPostImageInput.from_grounded(
+        topic_kind="NONE", topic_label=None, google_category="  ", brand_tone=None
+    ).has_subject
 
 
 # ---------------------------------------------------------------- validation
@@ -303,3 +310,17 @@ def test_dependency_builds_the_image_service_when_enabled(monkeypatch):
 
     assert isinstance(svc, GmbPostImageService) and svc.enabled
     assert deps._get_post_image_service(db=None)._store is svc._store  # process singleton
+
+
+def test_api_dependency_defers_only_remote_images(monkeypatch):
+    """GMB-12C: the API's instance queues `remote` images (worker runs them);
+    `template` stays synchronous; the series worker's instance never defers."""
+    from app.api import deps
+    from app.workers import post_series_worker
+
+    monkeypatch.setattr(deps, "_post_image_store", None)
+    monkeypatch.setattr(deps, "settings", settings_with(gmb_post_image_mode="remote"))
+    assert deps._get_post_image_service(db=None).defers is True
+    monkeypatch.setattr(deps, "settings", settings_with(gmb_post_image_mode="template"))
+    assert deps._get_post_image_service(db=None).defers is False
+    assert "defer_remote" not in inspect.getsource(post_series_worker)

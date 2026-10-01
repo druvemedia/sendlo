@@ -152,11 +152,13 @@ def _get_post_image_store() -> MinioPostImageStore:
 
 def _get_post_image_service(db: AsyncSession) -> GmbPostImageService | None:
     """GMB-10D: `None` while `GMB_POST_IMAGE_MODE=off` (the default) — no
-    storage client is even constructed and nothing about generation changes."""
+    storage client is even constructed and nothing about generation changes.
+    GMB-12C: `defer_remote=True` — in `remote` mode the request only queues the
+    image (the post-series worker runs it), so it never waits on a provider."""
     if settings.gmb_post_image_mode == "off":
         return None
     return GmbPostImageService(
-        db=db, settings=settings, store=_get_post_image_store(), redis_client=redis_client
+        db=db, settings=settings, store=_get_post_image_store(), redis_client=redis_client, defer_remote=True
     )
 
 

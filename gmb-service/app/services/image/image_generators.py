@@ -32,6 +32,9 @@ class GeneratedImage:
     mime_type: str
     provider: str
     model: str
+    # GMB-12C: providers the router tried for this image (> 1 = fallback);
+    # None when not router-backed (template / test stubs).
+    attempts: int | None = None
 
 
 class GMBPostImageGenerator(Protocol):
@@ -66,7 +69,8 @@ class RouterImageGenerator:
             log_context={"capability": "gmb_post_image"},
         )
         return GeneratedImage(
-            data=rr.result.data, mime_type=rr.result.mime_type, provider=rr.provider, model=rr.model
+            data=rr.result.data, mime_type=rr.result.mime_type, provider=rr.provider, model=rr.model,
+            attempts=rr.attempts,
         )
 
 
@@ -78,8 +82,10 @@ class TemplateImageGenerator:
 
     async def generate(self, prompt: str) -> GeneratedImage:
         seed = hashlib.sha256(prompt.encode("utf-8")).digest()
-        top = (seed[0], seed[1], seed[2])
-        bottom = (seed[3], seed[4], seed[5])
+        # GMB-12C: always dark -> light, so no prompt can hash to a near-flat
+        # gradient that the (correct) blank-image check would reject.
+        top = tuple(c // 3 for c in seed[0:3])
+        bottom = tuple(170 + c // 3 for c in seed[3:6])
         w, h = 1536, 1024
         column = Image.new("RGB", (1, h))
         for y in range(h):

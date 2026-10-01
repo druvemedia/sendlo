@@ -118,6 +118,20 @@ whether a verified brand logo was composited on. NO provider secret, prompt
 text, or raw provider response is stored. Google publication of this image
 is NOT part of this model yet (GMB-10E).
 
+--- GMB-12C: asynchronous image job + observability ---
+Five additive columns (migration `d4a7f3c9e281`). An interactive request in
+`remote` mode only QUEUES the image (`image_status="PENDING"`,
+`image_started_at IS NULL`); a worker claims it with a DB compare-and-swap that
+sets `image_started_at` (the run's claim token) and increments
+`image_attempt_count`. A PENDING row whose `image_started_at` is older than the
+stale threshold belongs to a dead run and is recovered, at most
+`GMB_POST_IMAGE_MAX_ATTEMPTS` runs in total, then finalized FAILED
+(`RECOVERY_EXHAUSTED`). `image_rejection_reason` is the short image-validation
+reason code (never provider text), `image_latency_ms` the last finished run's
+duration, `image_provider_attempts` how many providers the router tried for
+the stored image (> 1 = fallback). On a FAILED run `image_provider`/
+`image_model` name the last provider tried when the error says so.
+
 --- GMB-10E: Google media publication + crash-window marker ---
 Two nullable columns; everything else 10E needs already exists (`image_*` for
 the source thumbnail, `google_post_resource_id`/`published_at`/`publish_error`
@@ -156,7 +170,7 @@ method's own docstring).
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Index, Integer, String, Text, text
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Index, Integer, SmallInteger, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -256,6 +270,12 @@ class GmbPostGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     image_logo_applied: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     image_error_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
     image_generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # --- GMB-12C: async image job + observability — see module docstring ---
+    image_attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    image_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    image_rejection_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    image_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    image_provider_attempts: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
 
     # --- GMB-10E: Google media publication — see module docstring ---
     google_media_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
