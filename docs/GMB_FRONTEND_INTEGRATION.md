@@ -1680,7 +1680,29 @@ The response never carries claim tokens, generation locks, worker state, storage
   "created_at": "…", "updated_at": "…" }
 ```
 
-**Pre-generation blocks (GMB-11F).** `generation_block_reason` (nullable, additive — absent/`null` on older rows) is a stable code set when the occurrence's latest generation try was refused **before any AI call**, so no post and no generation attempt exist for it. Today the only code is `NO_TOPIC_AVAILABLE`: an `AUTO` series whose location has no eligible Google service (the business category is never used as a topic — GMB-11C). The occurrence still follows the normal retry path (`PENDING_GENERATION` + `failure_reason: GENERATION_RETRY`, then `GENERATION_FAILED`, counted by the breaker), and `failure_message` carries a plain-language explanation. Render from the code when you recognise it (e.g. "set a manual topic, or add services to the Google Business Profile"); fall back to `failure_message` otherwise. It is `null` for AI/provider/content-validation failures, which keep their existing `failure_message`; it is cleared when a later try succeeds or fails for another reason.
+**Pre-generation blocks (GMB-11F).** `generation_block_reason` (nullable, additive — absent/`null` on older rows) is a stable code set when the occurrence's latest generation try was refused **before any AI call**, so no post and no generation attempt exist for it. Today the only code is `NO_TOPIC_AVAILABLE`: an `AUTO` series whose location has no eligible Google service (the business category is never used as a topic — GMB-11C). The occurrence still follows the normal retry path (`PENDING_GENERATION` + `failure_reason: GENERATION_RETRY`, then `GENERATION_FAILED`, counted by the breaker), and `failure_message` carries a plain-language explanation. Render from the code when you recognise it (e.g. "add services in Sendlo or sync them from your Google Business Profile, or set a manual topic" — GMB-11G); fall back to `failure_message` otherwise. It is `null` for AI/provider/content-validation failures, which keep their existing `failure_message`; it is cleared when a later try succeeds or fails for another reason.
+
+**Owner service catalog (GMB-11G).** Owners can list the services/offerings their business actually provides, in Sendlo, independently of Google. These are Sendlo data: **never written to Google**, and unaffected by profile syncs and the 30-day Google-content retention sweep (which can empty the Google service snapshot). Google services and active owner services form ONE pool for AUTO topic selection (least-recently-used rotation; manual topic still wins; no service in either pool → `NO_TOPIC_AVAILABLE`) and for AI grounding (an owner service and its description are business facts; recent posts never are).
+
+```jsonc
+// GET /gmb/locations/{location_id}/services   — merged, read-only view
+{ "items": [
+    { "name": "Hair Coloring", "description": "Root touch-ups", "source": "BOTH",   // GOOGLE | OWNER | BOTH
+      "eligible_for_auto": true,
+      "owner_service": { "id": "…", "name": "hair coloring", "description": "Root touch-ups", "active": true,
+                         "created_at": "…", "updated_at": "…" } },             // null for Google-only entries
+    { "name": "Haircut", "description": null, "source": "GOOGLE", "eligible_for_auto": true, "owner_service": null } ],
+  "eligible_for_auto_count": 2, "owner_services_count": 1, "owner_services_limit": 100 }
+
+// POST /gmb/locations/{location_id}/owner-services   — one item or a pasted list (split client-side, one per line)
+{ "items": [ { "name": "Hair Spa" }, { "name": "Facial", "description": "60 minutes" } ] }   // 1–50 items
+// → { "created": [ <owner_service> … ], "skipped": [ { "name": "facial", "reason": "DUPLICATE" } ] }
+
+// PATCH /gmb/owner-services/{owner_service_id}   { "name"?, "description"? (null clears), "active"? }
+// DELETE /gmb/owner-services/{owner_service_id}
+```
+
+Rules: names/descriptions get the same normalisation as Google labels (whitespace collapsed, control characters removed, wording/case kept); name 1–255 chars, description ≤ 300. Duplicates are **case-insensitive exact matches only** ("Hair Colour" and "Hair Coloring" are different services): on create they are skipped and reported, never an error; renaming onto an existing name is `409`. Any invalid item, more than 50 items, or exceeding the per-location limit (`GMB_OWNER_SERVICES_MAX_PER_LOCATION`, default 100, counting active and inactive) rejects the whole request with `422` — nothing is written. A Google service and an owner service with the same name are ONE logical service (`source: BOTH`; its rotation history continues; the owner's description is preferred). Google entries are read-only. Ownership is the usual user → account → location chain: another owner's location or service is `404`. Migration `c5e8a2f71d09` (after `a7c2e5d91b34`) adds the table.
 
 **Approval is per occurrence, rolling — never automatic.** Only `POST /gmb/posts/{id}/approve` (unchanged) creates the 10F schedule for a series draft, via an inline hook right after approval commits; an idempotent worker backstop recovers a hook that never ran (a crash, a transient failure). A draft not approved by its due time becomes `EXPIRED`, never backfilled; **3 consecutive** `EXPIRED`/failed occurrences auto-pause the series (`NO_APPROVALS` / `CONSECUTIVE_FAILURES`); a `PUBLISHED` occurrence resets both counters. A failed occurrence never blocks the next one.
 

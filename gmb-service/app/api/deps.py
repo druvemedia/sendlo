@@ -13,6 +13,7 @@ from app.repositories.automation_settings_repository import AutomationSettingsRe
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_owner_service_repository import GmbOwnerServiceRepository
 from app.repositories.gmb_post_generation_attempt_repository import (
     GmbPostGenerationAttemptRepository,
 )
@@ -30,6 +31,7 @@ from app.services.automation_settings_service import AutomationSettingsService
 from app.services.business_context_service import BusinessContextService
 from app.services.gmb_logo_service import GmbLogoService
 from app.services.gmb_post_generation_service import GmbPostGenerationService
+from app.services.gmb_owner_service_service import GmbOwnerServiceService
 from app.services.gmb_post_image_service import GmbPostImageService
 from app.services.image.image_storage import MinioPostImageStore
 from app.services.gmb_post_publishing_service import GmbPostPublishingService
@@ -68,6 +70,16 @@ def get_business_context_service(db: AsyncSession = Depends(get_db)) -> Business
     return BusinessContextService(
         location_repo=GmbLocationRepository(db),
         context_repo=BusinessContextRepository(db),
+    )
+
+
+def get_owner_service_service(db: AsyncSession = Depends(get_db)) -> GmbOwnerServiceService:
+    """GMB-11G: the owner service catalog (Sendlo-owned; never written to Google)."""
+    return GmbOwnerServiceService(
+        db=db,
+        settings=settings,
+        location_repo=GmbLocationRepository(db),
+        owner_repo=GmbOwnerServiceRepository(db),
     )
 
 

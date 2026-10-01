@@ -56,6 +56,13 @@ contract that `topic` is optional (the existing safe NONE outcome). The
 location's eligible services are passed to generation as `services` —
 grounded business facts, separate from the topic.
 
+--- GMB-11G: owner service catalog ---
+The location's ACTIVE owner services (`gmb_owner_services`) are loaded ONCE per
+call and merged with the Google services (`merged_service_candidates`). The
+merged pool feeds both topic selection (same LRU, one history query covering
+every key incl. aliases) and `services`, so an owner service is a grounded
+fact exactly like a Google one.
+
 --- GMB-11D: recent post history ---
 Each `generate()` reads this location's `_RECENT_POST_LIMIT` most recent posts
 in ONE bounded query (`list_recent_content`) and passes them as
@@ -89,6 +96,7 @@ from app.models.gmb_location import GmbLocation
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_owner_service_repository import GmbOwnerServiceRepository
 from app.repositories.gmb_post_generation_attempt_repository import (
     GmbPostGenerationAttemptRepository,
 )
@@ -98,8 +106,10 @@ from app.services.gmb_post_image_service import GmbPostImageService
 from app.services.post_topic_selection import (
     TOPIC_KIND_MANUAL,
     TOPIC_KIND_NONE,
+    OwnerServiceItem,
     SelectedTopic,
-    eligible_service_candidates,
+    ServiceCandidate,
+    merged_service_candidates,
     resolve_selected_topic,
 )
 from sendlo_ai import AIErrorKind, ProviderError, is_retryable_hint
@@ -142,8 +152,12 @@ class GmbPostGenerationService:
         attempt_repo: GmbPostGenerationAttemptRepository,
         generator: GMBPostGenerator,
         image_service: GmbPostImageService | None = None,
+        owner_service_repo: GmbOwnerServiceRepository | None = None,
     ) -> None:
         self._db = db
+        # GMB-11G: optional so every existing caller keeps working; defaults to
+        # the same session.
+        self._owner_services = owner_service_repo or GmbOwnerServiceRepository(db)
         self._settings = settings
         self._locations = location_repo
         self._contexts = context_repo
@@ -208,15 +222,16 @@ class GmbPostGenerationService:
         if post_type is GmbPostType.EVENT and not (event_details or "").strip():
             raise ValidationException("event_details is required when post_type is EVENT")
 
-        selected_topic = await self._resolve_selected_topic(location, manual_topic=topic)
+        owner_items = await self._active_owner_services(location.id)  # GMB-11G: one query
+        selected_topic = await self._resolve_selected_topic(location, manual_topic=topic, owner_items=owner_items)
         if require_topic and selected_topic.kind == TOPIC_KIND_NONE:
             # GMB-11C: never let automatic generation fall back to a generic
             # business post (the category is not a topic).
             reason = GmbPostGenerationBlockReason.NO_TOPIC_AVAILABLE
             logger.info("gmb_post_generation.no_topic", extra={"location_id": str(location.id), "reason": reason.value})
             raise GenerationBlockedError(
-                "No post topic is available: set a series topic, or add services to this "
-                "Google Business Profile so one can be chosen automatically",
+                "No post topic is available: add services in Sendlo or sync services from your "
+                "Google Business Profile so one can be chosen automatically, or set a series topic",
                 block_reason=reason,
             )
         recent_posts = await self._recent_posts(location.id)
@@ -233,7 +248,7 @@ class GmbPostGenerationService:
             cta_text=cta_text,
             offer_details=offer_details,
             event_details=event_details,
-            services=_service_facts(location.service_items, selected_topic),
+            services=_service_facts(merged_service_candidates(location.service_items, owner_items), selected_topic),
             recent_posts=recent_posts,
         )
 
@@ -364,8 +379,12 @@ class GmbPostGenerationService:
         ) from cause
 
     # ------------------------------------------------------------------
+    async def _active_owner_services(self, location_id: uuid.UUID) -> list[OwnerServiceItem]:
+        rows = await self._owner_services.list_active_for_location(location_id)
+        return [OwnerServiceItem(name=r.name, description=r.description) for r in rows]
+
     async def _resolve_selected_topic(
-        self, location: GmbLocation, *, manual_topic: str | None
+        self, location: GmbLocation, *, manual_topic: str | None, owner_items: list[OwnerServiceItem] | None = None
     ) -> SelectedTopic:
         """GMB-10B-2: the one call site for automatic topic selection —
         see `app.services.post_topic_selection`'s module docstring for
@@ -390,16 +409,18 @@ class GmbPostGenerationService:
                 text=stripped_manual, kind=TOPIC_KIND_MANUAL, key=None, label=stripped_manual
             )
 
-        candidates = eligible_service_candidates(location.service_items)
+        candidates = merged_service_candidates(location.service_items, owner_items)
         last_used_at: dict = {}
         if candidates:
+            # ONE query for the whole merged pool, aliases included (GMB-11G).
             last_used_at = await self._attempts.get_last_used_at_for_topic_keys(
-                gmb_location_id=location.id, topic_keys=[c.key for c in candidates]
+                gmb_location_id=location.id, topic_keys=[k for c in candidates for k in c.all_keys]
             )
         return resolve_selected_topic(
             manual_topic=manual_topic,
             service_items=location.service_items,
             last_used_at=last_used_at,
+            owner_services=owner_items,
         )
 
     # ------------------------------------------------------------------
@@ -466,11 +487,11 @@ class GmbPostGenerationService:
 # ----------------------------------------------------------------------
 # Module-level pure helpers
 # ----------------------------------------------------------------------
-def _service_facts(service_items: list[dict] | None, selected: SelectedTopic) -> list[BusinessService]:
-    """GMB-11C: the location's eligible services (the same eligibility rules
+def _service_facts(candidates: list[ServiceCandidate], selected: SelectedTopic) -> list[BusinessService]:
+    """GMB-11C/11G: the merged Google + owner pool (the same eligibility rules
     topic selection uses — an unresolved structured item is never a fact),
-    selected service first, bounded by `_MAX_PROMPT_SERVICES`."""
-    candidates = eligible_service_candidates(service_items)
+    selected service first, bounded by `_MAX_PROMPT_SERVICES` IN TOTAL."""
+    candidates = list(candidates)
     candidates.sort(key=lambda c: c.key != selected.key)  # stable: selected first, else persisted order
     return [BusinessService(name=c.label, description=c.description) for c in candidates[:_MAX_PROMPT_SERVICES]]
 

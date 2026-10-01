@@ -86,8 +86,8 @@ _NOT_APPROVED_MSG = "The post was not approved before its scheduled time, so it 
 # GMB-11F: plain-language messages for generation refused BEFORE any AI call.
 _BLOCK_MESSAGES = {
     GmbPostGenerationBlockReason.NO_TOPIC_AVAILABLE.value: (
-        "Generation blocked: no topic is available for this Auto series. Edit the series to set a "
-        "manual topic, or add services to this location's Google Business Profile"
+        "Generation blocked: no topic is available for this Auto series. Add services in Sendlo or "
+        "sync services from your Google Business Profile, or edit the series to set a manual topic"
     ),
 }
 _WINDOW_MSG = "The slot came too close to its time to generate a draft, so it was skipped"

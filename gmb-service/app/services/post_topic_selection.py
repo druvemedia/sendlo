@@ -22,6 +22,14 @@ history map the caller supplies. See
 and `GmbPostGenerationAttemptRepository.get_last_used_at_for_topic_keys`
 for the one bounded DB lookup this needs.
 
+GMB-11G: the service pool is Google services PLUS the owner's own active
+services (`gmb_owner_services`), merged in memory by
+`merged_service_candidates`: an exact case-insensitive name match is ONE
+candidate (Google's key kept, the owner key as an alias, the owner's
+description preferred), never two. The same least-recently-used selector
+runs over the merged pool; manual topic still wins; no service at all still
+means no topic.
+
 Never invents a service, a display name, or a category — an ineligible
 structured item (an unresolved `serviceTypeId` — GMB-10B-1 already marks
 these `resolved: False`) is simply excluded from selection, never passed
@@ -38,6 +46,14 @@ TOPIC_KIND_GOOGLE_SERVICE_STRUCTURED = "GOOGLE_SERVICE_STRUCTURED"
 TOPIC_KIND_GOOGLE_SERVICE_FREE_FORM = "GOOGLE_SERVICE_FREE_FORM"
 # Historical only (pre-GMB-11C rows) — never produced any more.
 TOPIC_KIND_GOOGLE_PRIMARY_CATEGORY = "GOOGLE_PRIMARY_CATEGORY"
+# GMB-11G: an owner-entered service (no matching Google service).
+TOPIC_KIND_OWNER_SERVICE = "OWNER_SERVICE"
+OWNER_TOPIC_KEY_PREFIX = "owner:"
+
+# GMB-11G: where a service in the merged pool comes from (computed, never stored).
+SERVICE_SOURCE_GOOGLE = "GOOGLE"
+SERVICE_SOURCE_OWNER = "OWNER"
+SERVICE_SOURCE_BOTH = "BOTH"
 TOPIC_KIND_NONE = "NONE"
 
 # ASCII Unit Separator — never legitimately typed into a Google category
@@ -78,6 +94,29 @@ class ServiceCandidate:
     label: str
     kind: str
     description: str | None = None
+    # GMB-11G: extra rotation identities of the SAME logical service (the owner
+    # key of a Google service the owner also entered) and where it comes from.
+    alias_keys: tuple[str, ...] = ()
+    source: str = SERVICE_SOURCE_GOOGLE
+
+    @property
+    def all_keys(self) -> tuple[str, ...]:
+        return (self.key, *self.alias_keys)
+
+
+@dataclass(frozen=True)
+class OwnerServiceItem:
+    """GMB-11G: one ACTIVE owner service as topic selection sees it — its
+    already-normalised name and optional description only (no ids)."""
+
+    name: str
+    description: str | None = None
+
+
+def owner_topic_key(name: str) -> str:
+    """Stable rotation identity of an owner service: its normalised name,
+    casefolded. A rename is a new identity; delete + re-add keeps history."""
+    return f"{OWNER_TOPIC_KEY_PREFIX}{name.casefold()}"
 
 
 def free_form_topic_key(category: str, display_name: str) -> str:
@@ -160,7 +199,48 @@ def select_least_recently_used_service(
     """
     if not candidates:
         return None
-    return min(candidates, key=lambda c: (last_used_at.get(c.key, _NEVER_USED), c.key))
+    return min(candidates, key=lambda c: (_effective_last_used(c, last_used_at), c.key))
+
+
+def _effective_last_used(candidate: ServiceCandidate, last_used_at: dict[str, datetime]) -> datetime:
+    """GMB-11G: the LATEST use across every identity of one logical service."""
+    return max(last_used_at.get(k, _NEVER_USED) for k in candidate.all_keys)
+
+
+def merged_service_candidates(
+    service_items: list[dict] | None, owner_services: list[OwnerServiceItem] | None
+) -> list[ServiceCandidate]:
+    """GMB-11G: the one eligible pool — Google candidates (unchanged keys, in
+    their persisted order) followed by owner-only candidates (in the given
+    order). An owner service whose name equals a Google candidate's label
+    case-insensitively merges into that candidate (`BOTH`): Google's key stays
+    primary (its history continues), the owner key becomes an alias, and the
+    owner's description is preferred. Exact matching only — "Hair Colour" and
+    "Hair Coloring" stay two services."""
+    google = eligible_service_candidates(service_items)
+    by_name: dict[str, int] = {}
+    for i, c in enumerate(google):
+        by_name.setdefault(c.label.casefold(), i)
+    owner_only: list[ServiceCandidate] = []
+    seen_owner: set[str] = set()
+    for item in owner_services or []:
+        folded = item.name.casefold()
+        if folded in seen_owner:
+            continue
+        seen_owner.add(folded)
+        if folded in by_name:
+            i = by_name[folded]
+            g = google[i]
+            google[i] = ServiceCandidate(
+                key=g.key, label=g.label, kind=g.kind, description=item.description or g.description,
+                alias_keys=(*g.alias_keys, owner_topic_key(item.name)), source=SERVICE_SOURCE_BOTH,
+            )
+        else:
+            owner_only.append(ServiceCandidate(
+                key=owner_topic_key(item.name), label=item.name, kind=TOPIC_KIND_OWNER_SERVICE,
+                description=item.description, source=SERVICE_SOURCE_OWNER,
+            ))
+    return google + owner_only
 
 
 def resolve_selected_topic(
@@ -168,6 +248,7 @@ def resolve_selected_topic(
     manual_topic: str | None,
     service_items: list[dict] | None,
     last_used_at: dict[str, datetime],
+    owner_services: list[OwnerServiceItem] | None = None,
 ) -> SelectedTopic:
     """The full 3-tier priority chain, pure and synchronous:
 
@@ -175,7 +256,8 @@ def resolve_selected_topic(
        absent — matches this exact function's/`generate()`'s own
        `.strip()` convention for `offer_details`/`event_details`).
        Automatic service/category selection does not run at all.
-    2. The least-recently-used eligible Google service item.
+    2. The least-recently-used eligible service from the merged Google +
+       owner pool (GMB-11G, `merged_service_candidates`).
     3. No topic (`TOPIC_KIND_NONE`) — never the business category and
        never a fabricated service/location/offer/promotion (GMB-11C).
        Whether a post may be generated without a topic is the caller's
@@ -185,7 +267,7 @@ def resolve_selected_topic(
     if stripped_manual:
         return SelectedTopic(text=stripped_manual, kind=TOPIC_KIND_MANUAL, key=None, label=stripped_manual)
 
-    candidates = eligible_service_candidates(service_items)
+    candidates = merged_service_candidates(service_items, owner_services)
     chosen = select_least_recently_used_service(candidates, last_used_at)
     if chosen is not None:
         return SelectedTopic(text=chosen.label, kind=chosen.kind, key=chosen.key, label=chosen.label)

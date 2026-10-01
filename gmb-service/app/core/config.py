@@ -398,6 +398,17 @@ class Settings(BaseServiceSettings):
         default=20, alias="GMB_LOGO_UPLOAD_RATE_LIMIT_PER_HOUR"
     )
 
+    # --- GMB-11G: owner service catalog (Sendlo-owned, never written to Google) ---
+    # Sendlo product limit on owner-entered services per location (all rows,
+    # active or not), same convention as GMB_POST_SERIES_ACTIVE_LIMIT_PER_LOCATION.
+    gmb_owner_services_max_per_location: int = Field(
+        default=100, ge=1, alias="GMB_OWNER_SERVICES_MAX_PER_LOCATION"
+    )
+    # Per-user cap on owner-service writes (create/update/delete), per minute.
+    gmb_owner_services_write_rate_limit_per_minute: int = Field(
+        default=30, ge=1, alias="GMB_OWNER_SERVICES_WRITE_RATE_LIMIT_PER_MINUTE"
+    )
+
     # --- GMB-6: Local Posts approval + publishing ---
     # Same TTL-margin shape as `gmb_reply_ai_lock_ttl_margin_seconds` —
     # the `gmb-post-publish:{post_id}` lock's TTL is this location's own
