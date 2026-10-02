@@ -195,3 +195,49 @@ async def test_whole_chain_deadline_is_enforced():
         await _run(_router((a, "x"), (b, "y"), per=1.0, chain=1.5))
     assert exc.value.kind is AIErrorKind.TIMEOUT
     assert b.calls == 0  # chain deadline was hit before B could be tried
+
+
+# ----------------------------------------------------------------------
+# GMB-12G-1: an input-caused (terminal) rejection never spends the fallback
+# ----------------------------------------------------------------------
+async def test_terminal_output_rejection_stops_without_a_second_provider():
+    a = _FakeAdapter("OPENAI", outcomes=[_ok("unrelated")])
+    b = _FakeAdapter("GEMINI", outcomes=[_ok("unrelated too")])
+
+    def _reject_terminal(_res):
+        raise AIOutputRejected(reason="unrelated_topic", terminal=True)
+
+    with pytest.raises(ProviderError) as exc:
+        await _run(_router((a, "x"), (b, "y")), validate=_reject_terminal)
+    assert exc.value.kind is AIErrorKind.VALIDATION_ERROR
+    assert exc.value.detail == "unrelated_topic" and exc.value.provider == "OPENAI"
+    assert a.calls == 1 and b.calls == 0  # exactly one provider call
+
+
+async def test_non_terminal_rejection_keeps_the_one_fallback_by_default():
+    assert AIOutputRejected(reason="x").terminal is False
+    a = _FakeAdapter("OPENAI", outcomes=[_ok("bad")])
+    b = _FakeAdapter("GEMINI", outcomes=[_ok("bad too")])
+
+    def _reject(_res):
+        raise AIOutputRejected(reason="unsupported_service")
+
+    with pytest.raises(ProviderError):
+        await _run(_router((a, "x"), (b, "y")), validate=_reject)
+    assert a.calls == 1 and b.calls == 1  # unchanged: one extra provider
+
+
+async def test_terminal_rejection_on_the_fallback_provider_also_stops():
+    a = _FakeAdapter("OPENAI", outcomes=[_ok("bad")])
+    b = _FakeAdapter("GEMINI", outcomes=[_ok("unrelated")])
+    c = _FakeAdapter("XAI", outcomes=[_ok("good")])
+    seen = {"n": 0}
+
+    def _validate(_res):
+        seen["n"] += 1
+        raise AIOutputRejected(reason="unsupported_offer" if seen["n"] == 1 else "unrelated_topic",
+                               terminal=seen["n"] > 1)
+
+    with pytest.raises(ProviderError) as exc:
+        await _run(_router((a, "x"), (b, "y"), (c, "z")), validate=_validate)
+    assert exc.value.detail == "unrelated_topic" and c.calls == 0

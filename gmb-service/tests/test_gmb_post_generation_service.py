@@ -460,7 +460,7 @@ async def _generate_failing(db_session, adapter: _Adapter):
 
 
 async def test_validation_rejection_persists_the_machine_readable_reason_and_finish_reason(db_session):
-    thin = {"title": None, "body": "Hair color is great. Book today.", "cta_text": None}
+    thin = {"title": None, "body": "Hair color is great. Book today.", "cta_text": None, "topic_fit": "related"}
     row = await _generate_failing(db_session, _Adapter(thin, finish="stop"))
     assert row.error_kind == "VALIDATION_ERROR"  # coarse status unchanged
     assert row.rejection_reason == "insufficient_substance"
@@ -490,7 +490,8 @@ async def test_successful_generation_leaves_the_new_fields_null(db_session):
         "planning. You can talk through your ideas with the team before anything is applied. Book a visit to plan "
         "your next look."
     )
-    adapter = _Adapter({"title": "Hair color", "body": body, "cta_text": "Book a visit"}, finish="stop")
+    adapter = _Adapter({"title": "Hair color", "body": body, "cta_text": "Book a visit", "topic_fit": "related"},
+                       finish="stop")
     service = _make_service(db_session, generator=_router_generator(adapter))
 
     row = await service.generate(

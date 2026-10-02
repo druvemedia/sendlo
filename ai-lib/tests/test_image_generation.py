@@ -409,3 +409,15 @@ def test_build_image_router_maps_a_central_provider_model_chain_and_skips_xai():
     r = build_image_router(entries, models=models, per_provider_seconds=5, chain_seconds=10)
     assert [(p.provider, p.model) for p in r._plans] == [
         ("OPENAI", "gpt-image-2.5-sunburst"), ("GEMINI", "gemini-3.1-flash-lite-image")]
+
+
+async def test_router_terminal_output_rejection_never_tries_another_provider():
+    """GMB-12G-1: the shared `terminal` flag means the same thing for images."""
+    a, b = _Fake("OPENAI"), _Fake("GEMINI")
+
+    def reject(_res):
+        raise AIOutputRejected(reason="input_caused", terminal=True)
+
+    with pytest.raises(ProviderError) as e:
+        await _router(a, b).run(prompt="p", aspect="square", validate=reject)
+    assert e.value.kind is AIErrorKind.VALIDATION_ERROR and (a.calls, b.calls) == (1, 0)

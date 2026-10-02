@@ -31,6 +31,10 @@ GMB-11D adds `recent_posts`: this location's most recent posts (newest
 first, bounded — see `GmbPostGenerationService`), used ONLY so the model can
 avoid repeating an earlier angle/opening/title/CTA. They are history, never a
 source of fact: nothing here feeds the validator's grounding corpus.
+
+GMB-12G-1 adds `topic_is_manual` (input) and `topic_fit` (result): topic/business
+RELEVANCE, judged by the model inside the same call. It is a separate question
+from factual grounding — a manual topic still feeds the grounding corpus.
 """
 
 from __future__ import annotations
@@ -99,6 +103,11 @@ class GMBPostGenerationInput:
 
     max_chars: int = 1500
 
+    # --- GMB-12G-1: the topic is the owner's own MANUAL topic. Only then is the
+    # model's `topic_fit` verdict enforced (a selected service is grounded by
+    # definition). Defaults to False so every existing caller stays valid.
+    topic_is_manual: bool = False
+
 
 @dataclass(frozen=True)
 class GMBPostGenerationResult:
@@ -109,3 +118,6 @@ class GMBPostGenerationResult:
     model: str
     prompt_tokens: int | None
     completion_tokens: int | None
+    # GMB-12G-1: the model's structured topic/business relevance verdict
+    # ("related" | "unrelated"). A non-AI generator always reports "related".
+    topic_fit: str = "related"

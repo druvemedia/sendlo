@@ -9,8 +9,8 @@ review-service's questionnaire generator's use of the router's
 from __future__ import annotations
 
 from app.services.ai.post_input import GMBPostGenerationInput, GMBPostGenerationResult
-from app.services.ai.post_prompts import build_post_messages, post_json_schema
-from app.services.ai.post_validation import validate_post_output
+from app.services.ai.post_prompts import TOPIC_FIT_RELATED, TOPIC_FIT_VALUES, build_post_messages, post_json_schema
+from app.services.ai.post_validation import UNRELATED_TOPIC, validate_post_output
 from sendlo_ai import AdapterResult, AIErrorKind, AIOutputRejected, ProviderError, ProviderRouter
 
 _OUTPUT_REJECTION_KINDS = (AIErrorKind.VALIDATION_ERROR, AIErrorKind.MALFORMED_OUTPUT)
@@ -58,7 +58,9 @@ class RouterGMBPostGenerator:
                 reason = reason or "post_validation_failed"
                 rejected.append((reason, res.finish_reason))
                 malformed = reason in ("malformed_structured_output",)
-                raise AIOutputRejected(malformed=malformed, reason=reason)
+                # GMB-12G-1: an unrelated topic is a property of the owner's INPUT —
+                # another provider would get the same topic, so never spend the fallback.
+                raise AIOutputRejected(malformed=malformed, reason=reason, terminal=reason == UNRELATED_TOPIC)
 
         try:
             rr = await self._router.run(
@@ -87,4 +89,5 @@ class RouterGMBPostGenerator:
             model=rr.result.model or rr.model,
             prompt_tokens=rr.result.prompt_tokens,
             completion_tokens=rr.result.completion_tokens,
+            topic_fit=parsed.get("topic_fit") if parsed.get("topic_fit") in TOPIC_FIT_VALUES else TOPIC_FIT_RELATED,
         )

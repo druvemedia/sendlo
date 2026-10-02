@@ -178,6 +178,13 @@ class ProviderRouter:
                     last_error = ProviderError(
                         kind, provider=plan.provider, model=plan.model, detail=rej.reason[:64]
                     )
+                    if getattr(rej, "terminal", False):
+                        # input-caused: no other provider can do better with the same input
+                        logger.warning(
+                            "ai_router.output_rejected_terminal",
+                            extra={**ctx, "error_kind": kind.value, "will_fallback": False},
+                        )
+                        break
                     if output_fallback_used:
                         logger.warning(
                             "ai_router.output_rejected_final",

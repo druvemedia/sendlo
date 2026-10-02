@@ -141,9 +141,16 @@ class AIOutputRejected(Exception):
     """Raised by a domain validator callback handed to the router when a
     provider's output is structurally/semantically unusable. The router
     converts this into a `ProviderError(VALIDATION_ERROR | MALFORMED_OUTPUT)`
-    and applies the exactly-one-fallback rule."""
+    and applies the exactly-one-fallback rule.
 
-    def __init__(self, *, malformed: bool = False, reason: str = "") -> None:
+    `terminal=True` (GMB-12G-1) marks a rejection caused by the caller's INPUT,
+    not by the provider (e.g. a requested topic the model judged unrelated to
+    the business): another provider would get the same input, so the router
+    stops instead of spending the fallback call. Default `False` keeps every
+    existing rejection's one-fallback semantics."""
+
+    def __init__(self, *, malformed: bool = False, reason: str = "", terminal: bool = False) -> None:
         self.malformed = malformed
         self.reason = reason
+        self.terminal = terminal
         super().__init__(reason or ("malformed" if malformed else "validation_failed"))

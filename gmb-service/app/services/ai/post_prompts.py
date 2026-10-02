@@ -99,6 +99,23 @@ _POST_SYSTEM = (
     "the supplied name, category and locality — never invent services, "
     "products, expertise, facilities, techniques or customer outcomes.\n"
     "\n"
+    "TOPIC FIT:\n"
+    "- Set `topic_fit` to \"related\" when THIS POST's `topic` could reasonably "
+    "interest this business's customers, judged from LOCATION's `google_category` "
+    "(the business type), BUSINESS CONTEXT's `business_services` and any supplied "
+    "business category or description. A topic does NOT have to be one of the "
+    "listed services: educational, seasonal, advice, how-to, customer-guidance, "
+    "informational and trend topics are related whenever they connect to what "
+    "this kind of business does or what its customers care about.\n"
+    "- Set `topic_fit` to \"unrelated\" ONLY when the topic clearly belongs to "
+    "another industry, line of business or subject this business's customers "
+    "would not expect from it (for example, a beauty salon asked to write about "
+    "programming, car repair or a restaurant menu). When in doubt, choose "
+    "\"related\". The business category is context for this judgement, never "
+    "the topic itself.\n"
+    "- When there is no `topic`, set `topic_fit` to \"related\".\n"
+    "- Always still return `title`, `body` and `cta_text`.\n"
+    "\n"
     "LOCAL RELEVANCE AND NAMING:\n"
     "- Mention the business name naturally, normally once and at most "
     "twice. You may use the LOCATION's Google category and the locality "
@@ -168,15 +185,23 @@ _POST_SYSTEM = (
 _CHARS_PER_WORD = 6
 
 
+# GMB-12G-1: the only allowed `topic_fit` values.
+TOPIC_FIT_RELATED = "related"
+TOPIC_FIT_UNRELATED = "unrelated"
+TOPIC_FIT_VALUES = (TOPIC_FIT_RELATED, TOPIC_FIT_UNRELATED)
+
+
 def post_json_schema() -> dict:
     return {
         "type": "object",
         "additionalProperties": False,
-        "required": ["title", "body", "cta_text"],
+        "required": ["title", "body", "cta_text", "topic_fit"],
         "properties": {
             "title": {"type": ["string", "null"]},
             "body": {"type": "string"},
             "cta_text": {"type": ["string", "null"]},
+            # GMB-12G-1: topic/business relevance verdict (see TOPIC FIT in the system prompt).
+            "topic_fit": {"type": "string", "enum": list(TOPIC_FIT_VALUES)},
         },
     }
 

@@ -333,6 +333,12 @@ class Settings(BaseServiceSettings):
     # body length limit (unverified this session; see
     # gmb_post_generation_service.py's module docstring).
     gmb_post_ai_output_max_chars: int = Field(default=1500, alias="GMB_POST_AI_OUTPUT_MAX_CHARS")
+    # GMB-12G-1: once the model has judged an owner's exact manual topic unrelated to
+    # the business (`rejection_reason = unrelated_topic`), a repeat of that same
+    # normalised topic at that location is refused BEFORE any AI call for this many
+    # days (measured against the database clock). A reworded topic is always judged
+    # again. 0 disables the pre-AI block (the in-call verdict still applies).
+    gmb_post_unrelated_topic_block_days: int = Field(default=30, ge=0, alias="GMB_POST_UNRELATED_TOPIC_BLOCK_DAYS")
 
     # --- GMB-10D: automatic post thumbnail image generation ---
     # `GMB_POST_IMAGE_MODE` is the DEPLOYMENT-level switch and stays local.

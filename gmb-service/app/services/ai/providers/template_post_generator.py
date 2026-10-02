@@ -50,4 +50,6 @@ class TemplateGMBPostGenerator:
             model=_MODEL,
             prompt_tokens=None,
             completion_tokens=None,
+            # GMB-12G-1: no relevance reasoning happens here, so never a rejection.
+            topic_fit="related",
         )

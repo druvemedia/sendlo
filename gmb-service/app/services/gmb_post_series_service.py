@@ -54,7 +54,12 @@ from app.repositories.gmb_post_generation_attempt_repository import GmbPostGener
 from app.repositories.gmb_post_schedule_repository import GmbPostScheduleRepository
 from app.repositories.gmb_post_series_repository import GmbPostSeriesRepository
 from app.services.ai.post_validation import validate_structured_cta
-from app.services.gmb_post_generation_service import GmbPostGenerationService
+from app.services.gmb_post_generation_service import (
+    TOPIC_UNRELATED_MESSAGE,
+    GenerationBlockedError,
+    GmbPostGenerationService,
+    topic_recently_judged_unrelated,
+)
 from app.services.gmb_post_schedule_service import GmbPostScheduleService
 from app.services.schedule_time import validate_time_zone
 from app.services.series_recurrence import (
@@ -89,7 +94,15 @@ _BLOCK_MESSAGES = {
         "Generation blocked: no topic is available for this Auto series. Add services in Sendlo or "
         "sync services from your Google Business Profile, or edit the series to set a manual topic"
     ),
+    GmbPostGenerationBlockReason.TOPIC_UNRELATED.value: (
+        "Generation blocked: this series' topic doesn't appear to be related to your business. "
+        "Edit the series to choose a topic your customers would expect from your business"
+    ),
 }
+# GMB-12G-1: deterministic block reasons — retrying the same occurrence with the
+# same topic can only produce the same verdict, so it fails at once (no retry,
+# no further AI call). The breaker still counts it, like any GENERATION_FAILED.
+_NO_RETRY_BLOCKS = frozenset({GmbPostGenerationBlockReason.TOPIC_UNRELATED.value})
 _WINDOW_MSG = "The slot came too close to its time to generate a draft, so it was skipped"
 _TERMINAL_OCC = (
     O.PUBLISHED.value, O.FAILED.value, O.UNKNOWN.value, O.GENERATION_FAILED.value,
@@ -220,6 +233,7 @@ class GmbPostSeriesService:
             topic_mode=mode, topic=tpl.get("topic"), details=tpl.get("details"),
             cta_action_type=cta_action, cta_url=tpl.get("cta_url"),
         )
+        await self._refuse_known_unrelated_topic(location.id, mode, topic)
 
         # Atomic active-series cap: the count is only meaningful under this row lock.
         await self._series.lock_location(location.id)
@@ -258,6 +272,17 @@ class GmbPostSeriesService:
         return await self._series.occurrences_for_posts(post_ids)
 
     # ============================================================== owner: update
+    async def _refuse_known_unrelated_topic(self, location_id: uuid.UUID, mode: str, topic: str | None) -> None:
+        """GMB-12G-1: a MANUAL series topic the model already judged unrelated at this
+        location is refused at create/edit. A new topic is never judged here (no AI
+        call); it is judged at its first occurrence's generation."""
+        if mode == "MANUAL" and await topic_recently_judged_unrelated(
+            self._attempts, self._settings, location_id=location_id, topic=topic
+        ):
+            raise GenerationBlockedError(
+                TOPIC_UNRELATED_MESSAGE, block_reason=GmbPostGenerationBlockReason.TOPIC_UNRELATED
+            )
+
     async def update(self, *, user_id: uuid.UUID, series_id: uuid.UUID, version: int, changes: dict) -> GmbPostSeries:
         series, _location = await self._owned_series(user_id, series_id, for_update=True)
         if series.status != S.ACTIVE.value:
@@ -299,6 +324,8 @@ class GmbPostSeriesService:
         cta_action = _val(tpl["cta_action_type"]) if "cta_action_type" in tpl else series.cta_action_type
         cta_url = tpl["cta_url"] if "cta_url" in tpl else series.cta_url
         topic, details = validate_template(topic_mode=mode, topic=topic, details=details, cta_action_type=cta_action, cta_url=cta_url)
+        if (mode, topic) != (series.topic_mode, series.topic):  # editing other fields never re-judges the topic
+            await self._refuse_known_unrelated_topic(series.gmb_location_id, mode, topic)
 
         pattern_changed = new != old
         values = dict(
@@ -825,8 +852,10 @@ class GmbPostSeriesService:
         s = self._settings
         now = await self._series.db_now()
         delay = timedelta(seconds=s.gmb_post_series_generation_retry_delay_seconds)
-        can_retry = occ.generation_attempts < s.gmb_post_series_generation_max_attempts and (
-            now + delay < occ.scheduled_for - self._generation_lead()
+        can_retry = (
+            block_reason not in _NO_RETRY_BLOCKS
+            and occ.generation_attempts < s.gmb_post_series_generation_max_attempts
+            and now + delay < occ.scheduled_for - self._generation_lead()
         )
         # GMB-11F: a pre-generation block gets its own reason code and plain-language
         # message (no AI call happened, so "generation failed" would be wrong); every

@@ -511,6 +511,10 @@ class GmbPostGenerationBlockReason(str, Enum):
     # Automatic generation with no manual topic and no eligible Google service
     # (GMB-11C: the business category is never used as a topic instead).
     NO_TOPIC_AVAILABLE = "NO_TOPIC_AVAILABLE"
+    # GMB-12G-1: the owner's exact manual topic was already judged unrelated to
+    # this business (`rejection_reason = unrelated_topic`) within the block
+    # window, or the model has just judged it so.
+    TOPIC_UNRELATED = "TOPIC_UNRELATED"
 
 
 class GmbPostSeriesOccurrenceStatus(str, Enum):

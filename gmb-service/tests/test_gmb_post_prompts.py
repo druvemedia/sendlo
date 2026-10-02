@@ -42,7 +42,9 @@ def _input(**overrides) -> GMBPostGenerationInput:
 def test_json_schema_is_strict_and_covers_title_body_cta():
     schema = post_json_schema()
     assert schema["additionalProperties"] is False
-    assert set(schema["required"]) == {"title", "body", "cta_text"}
+    # GMB-12G-1: `topic_fit` is required too (strict structured output needs every property required).
+    assert set(schema["required"]) == {"title", "body", "cta_text", "topic_fit"}
+    assert schema["properties"]["topic_fit"] == {"type": "string", "enum": ["related", "unrelated"]}
     assert schema["properties"]["body"]["type"] == "string"
     assert schema["properties"]["title"]["type"] == ["string", "null"]
     assert schema["properties"]["cta_text"]["type"] == ["string", "null"]

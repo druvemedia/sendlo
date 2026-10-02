@@ -8,7 +8,7 @@ model's module docstring).
 """
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.enums import GmbPostGenerationStatus, GmbPostSeriesOccurrenceStatus, GmbPostWorkflowStatus
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 from app.models.gmb_post_series import GmbPostSeriesOccurrence
+from app.services.post_topic_selection import TOPIC_KIND_MANUAL
 
 # GMB-11D: a series draft the owner never took past editing, whose slot was then
 # skipped/cancelled/expired, was abandoned — it is not part of the location's
@@ -231,6 +232,32 @@ class GmbPostGenerationAttemptRepository:
         row.image_logo_applied = None
         row.image_error_kind = "ABANDONED_PENDING" if abandoned else None
         await self._session.flush()
+
+    # ------------------------------------------------------------------
+    # GMB-12G-1: manual topics the model already judged unrelated
+    # ------------------------------------------------------------------
+    async def list_recent_unrelated_topic_labels(
+        self, *, gmb_location_id: uuid.UUID, within_days: int, limit: int = 50
+    ) -> list[str]:
+        """The `topic_label`s of this location's MANUAL attempts rejected as
+        `unrelated_topic` within the last `within_days` days (database clock),
+        newest first, bounded. ONE query on the `(gmb_location_id, created_at)`
+        index; the caller compares normalised topic identities."""
+        a = GmbPostGenerationAttempt
+        stmt = (
+            select(a.topic_label)
+            .where(
+                a.gmb_location_id == gmb_location_id,
+                a.created_at >= func.now() - timedelta(days=within_days),
+                a.status == GmbPostGenerationStatus.FAILED,
+                a.rejection_reason == "unrelated_topic",
+                a.topic_kind == TOPIC_KIND_MANUAL,
+                a.topic_label.is_not(None),
+            )
+            .order_by(a.created_at.desc())
+            .limit(limit)
+        )
+        return list(await self._session.scalars(stmt))
 
     # ------------------------------------------------------------------
     # GMB-12C: asynchronous image jobs (queue = PENDING rows, claim = CAS)

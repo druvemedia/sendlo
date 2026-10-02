@@ -115,7 +115,7 @@ class ImageRouter:
                         kind, provider=plan.provider, model=plan.model, detail=rej.reason[:64]
                     )
                     logger.warning("image_router.output_rejected", extra={**ctx, "error_kind": kind.value})
-                    if output_fallback_used:
+                    if output_fallback_used or getattr(rej, "terminal", False):
                         break
                     output_fallback_used = True
                     continue

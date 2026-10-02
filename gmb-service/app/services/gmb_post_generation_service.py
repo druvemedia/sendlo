@@ -63,6 +63,16 @@ merged pool feeds both topic selection (same LRU, one history query covering
 every key incl. aliases) and `services`, so an owner service is a grounded
 fact exactly like a Google one.
 
+--- GMB-12G-1: manual topic relevance ---
+For the owner's MANUAL topic only, the model returns a structured `topic_fit`
+verdict in the SAME call (no second AI call); `validate_post_output` rejects
+"unrelated" as `unrelated_topic` (a terminal rejection: the router never spends
+its fallback provider on it). The FAILED attempt is committed and the caller gets
+`GenerationBlockedError(TOPIC_UNRELATED)`. A repeat of that exact normalised topic
+at that location within `GMB_POST_UNRELATED_TOPIC_BLOCK_DAYS` is refused before
+any AI call (one bounded query, no attempt row, no image). Relevance is separate
+from grounding: the manual topic still feeds the validator's grounding corpus.
+
 --- GMB-11D: recent post history ---
 Each `generate()` reads this location's `_RECENT_POST_LIMIT` most recent posts
 in ONE bounded query (`list_recent_content`) and passes them as
@@ -102,7 +112,9 @@ from app.repositories.gmb_post_generation_attempt_repository import (
 )
 from app.services.ai.post_input import BusinessService, GMBPostGenerationInput, RecentPost
 from app.services.ai.post_port import GMBPostGenerator
+from app.services.ai.post_validation import UNRELATED_TOPIC
 from app.services.gmb_post_image_service import GmbPostImageService
+from app.services.location_service import _normalize_label
 from app.services.post_topic_selection import (
     TOPIC_KIND_MANUAL,
     TOPIC_KIND_NONE,
@@ -132,13 +144,51 @@ _RECENT_POST_BODY_CHARS = 700
 
 
 class GenerationBlockedError(ValidationException):
-    """GMB-11F: generation refused BEFORE any AI call. Still a
-    `ValidationException` (unchanged HTTP semantics), but carries a stable
-    `block_reason` so callers never depend on an exception class name."""
+    """GMB-11F: generation refused. Still a `ValidationException` (unchanged
+    HTTP 422 semantics), but carries a stable `block_reason` so callers never
+    depend on an exception class name. GMB-12G-1: the error item also carries
+    `block_reason` (additive; same `code`/`message` as before).
+
+    Raised BEFORE any AI call (no attempt row), except `TOPIC_UNRELATED` raised
+    right after the model itself judged the manual topic unrelated — then the
+    FAILED attempt (`rejection_reason = unrelated_topic`) is already committed."""
 
     def __init__(self, message: str, *, block_reason: GmbPostGenerationBlockReason) -> None:
-        super().__init__(message)
+        super().__init__(
+            message,
+            errors=[{"code": self.error_code, "message": message, "block_reason": block_reason.value}],
+        )
         self.block_reason = block_reason
+
+
+TOPIC_UNRELATED_MESSAGE = (
+    "This topic doesn't appear to be related to your business, so no post was generated. "
+    "Choose a topic your customers would expect from your business, or add the service in Sendlo first"
+)
+
+
+async def topic_recently_judged_unrelated(
+    attempts: GmbPostGenerationAttemptRepository, settings: Settings, *, location_id: uuid.UUID, topic: str | None
+) -> bool:
+    """GMB-12G-1, shared by generation and series create/edit: True iff this exact
+    (normalised) manual topic was rejected as `unrelated_topic` at this location
+    within `GMB_POST_UNRELATED_TOPIC_BLOCK_DAYS`. One bounded query; no AI call."""
+    days = settings.gmb_post_unrelated_topic_block_days
+    identity = manual_topic_identity(topic)
+    if days <= 0 or identity is None:
+        return False
+    labels = await attempts.list_recent_unrelated_topic_labels(gmb_location_id=location_id, within_days=days)
+    return any(manual_topic_identity(label) == identity for label in labels)
+
+
+def manual_topic_identity(topic: str | None) -> str | None:
+    """GMB-12G-1: the identity used to recognise a repeated manual topic — the
+    repository's existing label normalisation (`location_service._normalize_label`:
+    control characters stripped, whitespace collapsed, trimmed) casefolded, the
+    same case-insensitive EXACT matching owner services use (`owner_topic_key`).
+    Never fuzzy: a reworded topic is a different identity."""
+    normalized = _normalize_label(topic)
+    return normalized.casefold() if normalized else None
 
 
 class GmbPostGenerationService:
@@ -224,6 +274,14 @@ class GmbPostGenerationService:
 
         owner_items = await self._active_owner_services(location.id)  # GMB-11G: one query
         selected_topic = await self._resolve_selected_topic(location, manual_topic=topic, owner_items=owner_items)
+        if selected_topic.kind == TOPIC_KIND_MANUAL and await self.topic_recently_judged_unrelated(
+            location.id, selected_topic.label
+        ):
+            # GMB-12G-1: the model already judged this exact topic unrelated here —
+            # refuse before any AI call (no attempt row, no image).
+            reason = GmbPostGenerationBlockReason.TOPIC_UNRELATED
+            logger.info("gmb_post_generation.topic_blocked", extra={"location_id": str(location.id), "reason": reason.value})
+            raise GenerationBlockedError(TOPIC_UNRELATED_MESSAGE, block_reason=reason)
         if require_topic and selected_topic.kind == TOPIC_KIND_NONE:
             # GMB-11C: never let automatic generation fall back to a generic
             # business post (the category is not a topic).
@@ -251,6 +309,7 @@ class GmbPostGenerationService:
             event_details=event_details,
             services=_service_facts(candidates, selected_topic),
             recent_posts=recent_posts,
+            topic_is_manual=selected_topic.kind == TOPIC_KIND_MANUAL,
         )
 
         try:
@@ -378,12 +437,27 @@ class GmbPostGenerationService:
             extra={"location_id": str(location.id), "error_kind": error_kind,
                    "rejection_reason": rejection_reason, "finish_reason": finish_reason},
         )
+        if rejection_reason == UNRELATED_TOPIC:
+            # GMB-12G-1: the model judged the owner's manual topic unrelated to the
+            # business. The FAILED row above is the record (and the key of the
+            # pre-AI block for a repeat); the caller gets the structured block.
+            raise GenerationBlockedError(
+                TOPIC_UNRELATED_MESSAGE, block_reason=GmbPostGenerationBlockReason.TOPIC_UNRELATED
+            ) from cause
         retryable = is_retryable_hint(AIErrorKind(error_kind)) if error_kind in AIErrorKind.__members__ else True
         raise ExternalServiceException(
             "Post generation failed" + (" — you can try again" if retryable else "")
         ) from cause
 
     # ------------------------------------------------------------------
+    async def topic_recently_judged_unrelated(self, location_id: uuid.UUID, topic: str | None) -> bool:
+        """GMB-12G-1: True iff this exact (normalised) manual topic was rejected as
+        `unrelated_topic` at this location within the block window. One bounded
+        query; no AI call."""
+        return await topic_recently_judged_unrelated(
+            self._attempts, self._settings, location_id=location_id, topic=topic
+        )
+
     async def _active_owner_services(self, location_id: uuid.UUID) -> list[OwnerServiceItem]:
         rows = await self._owner_services.list_active_for_location(location_id)
         return [OwnerServiceItem(name=r.name, description=r.description) for r in rows]
@@ -458,6 +532,7 @@ class GmbPostGenerationService:
         event_details: str | None,
         services: list[BusinessService] | None = None,
         recent_posts: list[RecentPost] | None = None,
+        topic_is_manual: bool = False,
     ) -> GMBPostGenerationInput:
         business_name = (
             (context.business_name if context else None) or location.display_name or "our business"
@@ -486,6 +561,7 @@ class GmbPostGenerationService:
             services=list(services or []),
             recent_posts=list(recent_posts or []),
             max_chars=self._settings.gmb_post_ai_output_max_chars,
+            topic_is_manual=topic_is_manual,
         )
 
 

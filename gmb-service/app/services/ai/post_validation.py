@@ -13,8 +13,12 @@ import re
 import unicodedata
 
 from app.services.ai.post_input import GMBPostGenerationInput
+from app.services.ai.post_prompts import TOPIC_FIT_UNRELATED, TOPIC_FIT_VALUES
 
 _WORD_RE = re.compile(r"[a-z]{3,}")
+
+# GMB-12G-1: the model judged the owner's manual topic unrelated to the business.
+UNRELATED_TOPIC = "unrelated_topic"
 
 _AI_SELF_DISCLOSURE_MARKERS = (
     "as an ai",
@@ -450,6 +454,16 @@ def validate_post_output(parsed: dict | None, inp: GMBPostGenerationInput) -> tu
     ok, reason = _validate_basic_shape(body, max_chars=inp.max_chars)
     if not ok:
         return ok, reason
+
+    # GMB-12G-1: topic/business relevance — for the owner's MANUAL topic only, and
+    # before every factual rule (an unrelated topic is not worth grading). This is
+    # NOT grounding: the topic stays in the grounding corpus below.
+    if inp.topic_is_manual:
+        topic_fit = parsed.get("topic_fit")
+        if topic_fit not in TOPIC_FIT_VALUES:
+            return False, "malformed_structured_output"
+        if topic_fit == TOPIC_FIT_UNRELATED:
+            return False, UNRELATED_TOPIC
 
     lowered = body.lower()
     if any(marker in lowered for marker in _AI_SELF_DISCLOSURE_MARKERS):
