@@ -21,6 +21,19 @@ thumbnails are untouched: they keep their pixels.
 
 Retention: the logo is owner-provided (not Google Content), so no age-based
 expiry applies — it lives until replaced or removed.
+
+GMB-12G-2: deterministic local processing (`image/logo_processing.py`, Pillow
+only — never an AI/provider call, never sent anywhere). The normalised PNG stays
+the ORIGINAL; a derived composite-ready `{location}/{uuid}.cutout.png` is written
+beside it when processing yields one (TRANSPARENT_ORIGINAL / BACKGROUND_REMOVED),
+plus status / content luminance / content box on the context row. Upload order:
+normalise -> process -> write original -> write cutout -> persist key + metadata ->
+COMMIT -> delete the previous original AND previous cutout. Remove clears the key
+and every derived field in one write, then deletes both objects after commit.
+Processing problems never fail an upload: the logo is stored with status FAILED
+(undecodable/no content) or, if only the cutout could not be STORED, with no
+processing metadata so it is derived again lazily. Logos stored before 12G-2 are
+derived lazily, once, by `ensure_logo_derived` on first image use.
 """
 
 from __future__ import annotations
@@ -33,8 +46,9 @@ from app.core.config import Settings
 from app.models.business_context import GmbBusinessContext
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
-from app.services.image.image_storage import PostImageStore
+from app.services.image.image_storage import PostImageStore, logo_cutout_key_for
 from app.services.image.logo_normalizer import LogoValidationError, normalize_logo
+from app.services.image.logo_processing import LogoProcessingResult, process_logo
 from sendlo_shared.exceptions import ExternalServiceException, NotFoundException, ValidationException
 from sendlo_shared.logging import get_logger
 
@@ -91,26 +105,34 @@ class GmbLogoService:
             logger.info("gmb_logo.rejected", extra={"location_id": str(location.id), "reason": exc.reason})
             raise ValidationException(_MESSAGES.get(exc.reason, "File is not a valid image")) from None
 
+        processed = process_logo(logo.data)  # GMB-12G-2: local, deterministic, never raises
+
         key = self._store.logo_key_for(location.id)
         try:
             await self._store.upload_logo(key=key, data=logo.data)
         except Exception:  # noqa: BLE001 - never surface storage internals
             logger.warning("gmb_logo.store_failed", extra={"location_id": str(location.id)})
             raise ExternalServiceException("Logo storage is unavailable") from None
+        cutout_key = await _store_cutout(self._store, key, processed, location_id=location.id)
 
         try:
-            context, previous_key = await self._contexts.set_logo_object_key(
-                gmb_location_id=location.id, key=key
+            context, previous_key, previous_cutout = await self._contexts.replace_logo(
+                gmb_location_id=location.id, key=key, **_metadata(processed, cutout_key)
             )
             await self._db.commit()
         except Exception:
             await self._safe_rollback()
             await self._store.delete_logo(key=key)  # nothing points at it; don't leak it
+            if cutout_key:
+                await self._store.delete_logo(key=cutout_key)
             raise
 
-        if previous_key and previous_key != key:
-            await self._store.delete_logo(key=previous_key)  # best-effort, only after commit
-        logger.info("gmb_logo.uploaded", extra={"location_id": str(location.id)})
+        for old in (previous_key, previous_cutout):  # best-effort, only after commit
+            if old and old not in (key, cutout_key):
+                await self._store.delete_logo(key=old)
+        logger.info("gmb_logo.uploaded", extra={
+            "location_id": str(location.id), "logo_mode": _mode(processed, cutout_key),
+        })
         return context
 
     async def remove(self, *, user_id: uuid.UUID, location_id: uuid.UUID) -> GmbBusinessContext | None:
@@ -120,12 +142,13 @@ class GmbLogoService:
         context = await self._contexts.get_by_location_id(location.id)
         if context is None or not context.logo_object_key:
             return context
-        context, previous_key = await self._contexts.set_logo_object_key(
+        context, previous_key, previous_cutout = await self._contexts.replace_logo(
             gmb_location_id=location.id, key=None
         )
         await self._db.commit()
-        if previous_key:
-            await self._store.delete_logo(key=previous_key)  # best-effort, after commit
+        for old in (previous_key, previous_cutout):
+            if old:
+                await self._store.delete_logo(key=old)  # best-effort, after commit
         logger.info("gmb_logo.removed", extra={"location_id": str(location.id)})
         return context
 
@@ -134,3 +157,88 @@ class GmbLogoService:
             await self._db.rollback()
         except Exception:  # noqa: BLE001
             pass
+
+
+# ----------------------------------------------------------------------
+# GMB-12G-2: shared helpers (upload + lazy derivation)
+# ----------------------------------------------------------------------
+_COLUMNS = {
+    "cutout_key": "logo_cutout_object_key", "processing_status": "logo_processing_status",
+    "luminance": "logo_luminance", "content_box": "logo_content_box",
+}
+
+
+def _metadata(processed: LogoProcessingResult, cutout_key: str | None) -> dict:
+    """Context columns for a processing result. A derived asset that could not be
+    STORED leaves everything unset, so the logo is derived again lazily later."""
+    if processed.derived_png is not None and cutout_key is None:
+        return {}
+    return {
+        "cutout_key": cutout_key,
+        "processing_status": processed.status,
+        "luminance": processed.luminance,
+        "content_box": processed.box.as_dict() if processed.box else None,
+    }
+
+
+def _mode(processed: LogoProcessingResult, cutout_key: str | None) -> str:
+    if processed.derived_png is not None and cutout_key is None:
+        return "deferred"
+    return processed.mode
+
+
+async def _store_cutout(store: PostImageStore, key: str, processed: LogoProcessingResult, *, location_id) -> str | None:
+    if processed.derived_png is None:
+        return None
+    cutout_key = logo_cutout_key_for(key)
+    try:
+        await store.upload_logo(key=cutout_key, data=processed.derived_png)
+    except Exception:  # noqa: BLE001 - an enhancement never fails the logo
+        logger.warning("gmb_logo.cutout_store_failed", extra={"location_id": str(location_id)})
+        return None
+    return cutout_key
+
+
+async def ensure_logo_derived(
+    *, db: AsyncSession, store: PostImageStore, settings: Settings, context: GmbBusinessContext | None
+) -> tuple[GmbBusinessContext | None, dict[str, bytes]]:
+    """GMB-12G-2: derive a logo stored before 12G-2 (status NULL) ONCE, on first
+    image use. Never raises. Concurrency: the context row is re-read FOR UPDATE and
+    re-checked, so concurrent first uses serialise on it and only the first one
+    processes (the cutout key is also deterministic per original). Commits.
+
+    Returns `(context, already_read)`: the objects this call read/wrote, by key, so
+    the caller never downloads the same logo twice in one generation."""
+    if context is None or not context.logo_object_key or context.logo_processing_status is not None:
+        return context, {}
+    location_id = context.gmb_location_id
+    cutout_key = None
+    try:
+        await db.refresh(context, with_for_update=True)
+        key = context.logo_object_key
+        if not key or context.logo_processing_status is not None:  # someone else got here first
+            await db.commit()
+            return context, {}
+        data = await store.download_logo(key=key, max_bytes=settings.gmb_post_image_logo_max_bytes)
+        processed = process_logo(data)
+        cutout_key = await _store_cutout(store, key, processed, location_id=location_id)
+        for field, value in _metadata(processed, cutout_key).items():
+            setattr(context, _COLUMNS[field], value)
+        await db.commit()
+        already = {key: data} if data else {}
+        if cutout_key and processed.derived_png is not None:
+            already[cutout_key] = processed.derived_png
+        logger.info("gmb_logo.derived", extra={
+            "location_id": str(location_id), "logo_mode": _mode(processed, cutout_key),
+        })
+        return context, already
+    except Exception:  # noqa: BLE001 - the logo stays usable as-is; retried next time
+        logger.warning("gmb_logo.derive_failed", extra={"location_id": str(location_id)})
+        if cutout_key:
+            await store.delete_logo(key=cutout_key)
+        try:
+            await db.rollback()
+            await db.refresh(context)  # the rollback expired it; never hand back an expired row
+        except Exception:  # noqa: BLE001
+            return None, {}
+    return context, {}

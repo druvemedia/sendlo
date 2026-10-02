@@ -13,8 +13,8 @@ automation feature can reuse the same row — see the approved architecture,
 import uuid
 from datetime import datetime
 
-from sqlalchemy import ARRAY, DateTime, ForeignKey, String, Text
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy import ARRAY, DateTime, Float, ForeignKey, String, Text
+from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -63,6 +63,23 @@ class GmbBusinessContext(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # response schema. `NULL` (the only value today) means "no verified logo"
     # — thumbnails are then generated without one; a logo is never invented.
     logo_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+    # GMB-12G-2: deterministic local processing of that logo (see
+    # `app/services/image/logo_processing.py`). All nullable; `logo_processing_status
+    # IS NULL` with a logo set means "not processed yet" (logos stored before
+    # 12G-2) — derived lazily, once, on first image use. Internal only: never
+    # in any response schema.
+    #   - `logo_cutout_object_key`: the derived composite-ready RGBA PNG
+    #     (`{location}/{uuid}.cutout.png`, same PRIVATE bucket), or NULL when
+    #     the original itself is the usable logo.
+    #   - `logo_processing_status`: TRANSPARENT_ORIGINAL | BACKGROUND_REMOVED |
+    #     BACKGROUND_KEPT | FAILED.
+    #   - `logo_luminance`: 0-255 alpha-weighted luma of the CONTENT pixels.
+    #   - `logo_content_box`: trimmed content bounds + canvas size (JSON).
+    logo_cutout_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    logo_processing_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    logo_luminance: Mapped[float | None] = mapped_column(Float, nullable=True)
+    logo_content_box: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
     # GMB-10F: the owner's default IANA timezone for this location (e.g.
     # "Asia/Kolkata"). Neither Sendlo nor Google's Business Information API

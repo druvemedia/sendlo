@@ -51,12 +51,34 @@ class BusinessContextRepository:
         field, neither of which applies to a storage reference. Flushes only —
         the caller owns the commit (the object of the previous key must not be
         deleted until this state is durable)."""
+        context, previous, _previous_cutout = await self.replace_logo(gmb_location_id=gmb_location_id, key=key)
+        return context, previous
+
+    async def replace_logo(
+        self,
+        *,
+        gmb_location_id: uuid.UUID,
+        key: str | None,
+        cutout_key: str | None = None,
+        processing_status: str | None = None,
+        luminance: float | None = None,
+        content_box: dict | None = None,
+    ) -> tuple[GmbBusinessContext, str | None, str | None]:
+        """GMB-12G-2: sets (or, with `key=None`, clears) the logo AND every piece
+        of its derived metadata in one write — a stale cutout/status can never
+        outlive its original. Returns `(context, previous_key, previous_cutout_key)`.
+        Same flush-only contract as `set_logo_object_key`: the caller commits,
+        and only then deletes the previous objects."""
         context = await self.get_by_location_id(gmb_location_id)
         if context is None:
             context = GmbBusinessContext(gmb_location_id=gmb_location_id)
             self._session.add(context)
-        previous = context.logo_object_key
+        previous, previous_cutout = context.logo_object_key, context.logo_cutout_object_key
         context.logo_object_key = key
+        context.logo_cutout_object_key = cutout_key if key else None
+        context.logo_processing_status = processing_status if key else None
+        context.logo_luminance = luminance if key else None
+        context.logo_content_box = content_box if key else None
         await self._session.flush()
         await self._session.refresh(context, attribute_names=["updated_at"])
-        return context, previous
+        return context, previous, previous_cutout

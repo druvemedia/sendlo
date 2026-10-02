@@ -83,6 +83,7 @@ from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_owner_service_repository import GmbOwnerServiceRepository
 from app.repositories.gmb_post_generation_attempt_repository import GmbPostGenerationAttemptRepository
 from app.services.ai.post_input import BusinessService
+from app.services.gmb_logo_service import ensure_logo_derived
 from app.services.image.image_generators import (
     GMBPostImageGenerator,
     ImageGeneratorUnavailable,
@@ -447,14 +448,34 @@ class GmbPostImageService:
         await self._record(attempt, status, error_kind=error_kind)
 
     async def _load_logo(self, context: GmbBusinessContext | None) -> bytes | None:
-        """The VERIFIED brand logo, or `None`. Fetched once per generation.
-        Anything missing, oversized, undecodable or of an unsupported format
-        is treated as "no logo" — a logo is never invented or substituted."""
-        key = getattr(context, "logo_object_key", None) if context else None
-        if not key:
+        """The VERIFIED brand logo, or `None`. Anything missing, oversized,
+        undecodable or of an unsupported format is treated as "no logo" — a logo
+        is never invented or substituted.
+
+        GMB-12G-2: a logo stored before 12G-2 is first derived once
+        (`ensure_logo_derived`, local and never raising). Then: the derived
+        composite-ready cutout -> the normalised original -> no logo. A logo
+        problem never fails the image."""
+        if not getattr(context, "logo_object_key", None):
             return None
+        context, already = await ensure_logo_derived(
+            db=self._db, store=self._store, settings=self._settings, context=context
+        )
+        if context is None:
+            return None
+        for key, mode in ((context.logo_cutout_object_key, "cutout"), (context.logo_object_key, "original")):
+            data = await self._read_logo(key, already.get(key)) if key else None
+            if data is not None:
+                logger.info("gmb_post_image.logo_selected", extra={
+                    "logo_mode": mode, "logo_status": context.logo_processing_status,
+                })
+                return data
+        return None
+
+    async def _read_logo(self, key: str, data: bytes | None = None) -> bytes | None:
         s = self._settings
-        data = await self._store.download_logo(key=key, max_bytes=s.gmb_post_image_logo_max_bytes)
+        if data is None:
+            data = await self._store.download_logo(key=key, max_bytes=s.gmb_post_image_logo_max_bytes)
         if not data:
             return None
         try:

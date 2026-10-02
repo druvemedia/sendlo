@@ -37,10 +37,29 @@ THUMBNAIL_PREFIX = "thumbnails/"
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 #: The ONLY shape a logo object key may have: `{location uuid}/{uuid}.png`.
 LOGO_KEY_RE = re.compile(rf"^{_UUID}/{_UUID}\.png$")
+#: GMB-12G-2: the derived composite-ready logo of an original:
+#: `{location uuid}/{uuid}.cutout.png` (same private bucket, same uuid).
+LOGO_CUTOUT_KEY_RE = re.compile(rf"^{_UUID}/{_UUID}\.cutout\.png$")
 
 
 def is_valid_logo_key(key: str | None) -> bool:
     return bool(key) and LOGO_KEY_RE.fullmatch(key) is not None
+
+
+def is_valid_logo_cutout_key(key: str | None) -> bool:
+    return bool(key) and LOGO_CUTOUT_KEY_RE.fullmatch(key) is not None
+
+
+def _is_private_logo_key(key: str | None) -> bool:
+    return is_valid_logo_key(key) or is_valid_logo_cutout_key(key)
+
+
+def logo_cutout_key_for(original_key: str) -> str:
+    """Deterministic per original: a repeated derivation of the same original
+    can only ever overwrite its own cutout, never add a second one."""
+    if not is_valid_logo_key(original_key):
+        raise ValueError("logo key has an invalid shape")
+    return original_key[: -len(".png")] + ".cutout.png"
 
 
 class PostImageStore(Protocol):
@@ -115,16 +134,16 @@ class MinioPostImageStore:
         return f"{location_id}/{uuid.uuid4()}.png"
 
     async def upload_logo(self, *, key: str, data: bytes) -> None:
-        if not is_valid_logo_key(key):
+        if not _is_private_logo_key(key):
             raise ValueError("logo key has an invalid shape")
         await self._logo_storage.store(key=key, data=data, content_type="image/png")
 
     async def download_logo(self, *, key: str, max_bytes: int) -> bytes | None:
-        if not is_valid_logo_key(key):
+        if not _is_private_logo_key(key):
             return None
         return await self._logo_storage.download(key=key, max_bytes=max_bytes)
 
     async def delete_logo(self, *, key: str) -> None:
-        """Best-effort, like every storage delete. Confined to the logo shape."""
-        if is_valid_logo_key(key):
+        """Best-effort, like every storage delete. Confined to the logo shapes."""
+        if _is_private_logo_key(key):
             await self._logo_storage.delete(key=key)
