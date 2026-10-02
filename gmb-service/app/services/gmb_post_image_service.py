@@ -92,7 +92,8 @@ from app.services.image.image_generators import (
 from app.services.image.image_prompt import SERVICE_TOPIC_KINDS, GMBPostImageInput, build_image_prompt
 from app.services.image.image_storage import PostImageStore
 from app.services.image.image_validation import ImageValidationError, inspect_image
-from app.services.image.thumbnail_composer import compose_thumbnail
+from app.services.image.logo_processing import STATUS_BACKGROUND_KEPT, STATUS_TRANSPARENT_ORIGINAL
+from app.services.image.thumbnail_composer import LogoInput, compose_thumbnail
 from app.services.post_topic_selection import OwnerServiceItem, merged_service_candidates
 from sendlo_ai import AIErrorKind, ProviderError
 from sendlo_shared.logging import get_logger
@@ -113,6 +114,8 @@ LOCATION_UNAVAILABLE = "LOCATION_UNAVAILABLE"
 _REJECTION_KINDS = frozenset({AIErrorKind.VALIDATION_ERROR, AIErrorKind.MALFORMED_OUTPUT})
 _PUBLISHED_STATES = frozenset({GmbPostWorkflowStatus.PUBLISHED.value, GmbPostWorkflowStatus.PUBLISH_UNKNOWN.value})
 _UNRESOLVED = object()  # "the caller did not say which service was selected"
+# GMB-12G-2 statuses whose metadata also describes the normalised ORIGINAL logo.
+_ORIGINAL_IS_USABLE = frozenset({STATUS_TRANSPARENT_ORIGINAL, STATUS_BACKGROUND_KEPT})
 
 
 def image_stale_pending_seconds(settings: Settings) -> int:
@@ -391,6 +394,7 @@ class GmbPostImageService:
             "gmb_post_image.succeeded",
             extra={
                 "post_id": str(attempt.id), "provider": generated.provider, "logo": composed.logo_applied,
+                "logo_corner": composed.logo_corner, "logo_treatment": composed.logo_treatment,
                 "latency_ms": attempt.image_latency_ms, "provider_attempts": generated.attempts,
                 "run": attempt.image_attempt_count,
             },
@@ -447,7 +451,7 @@ class GmbPostImageService:
             attempt.image_model = model or None
         await self._record(attempt, status, error_kind=error_kind)
 
-    async def _load_logo(self, context: GmbBusinessContext | None) -> bytes | None:
+    async def _load_logo(self, context: GmbBusinessContext | None) -> LogoInput | None:
         """The VERIFIED brand logo, or `None`. Anything missing, oversized,
         undecodable or of an unsupported format is treated as "no logo" — a logo
         is never invented or substituted.
@@ -469,7 +473,15 @@ class GmbPostImageService:
                 logger.info("gmb_post_image.logo_selected", extra={
                     "logo_mode": mode, "logo_status": context.logo_processing_status,
                 })
-                return data
+                # GMB-12G-3: 12G-2's luminance/content box describe the USABLE logo —
+                # the cutout, or the original itself when it is unchanged (transparent
+                # original) or was kept. Otherwise the composer measures the pixels.
+                trusted = mode == "cutout" or context.logo_processing_status in _ORIGINAL_IS_USABLE
+                return LogoInput(
+                    data=data,
+                    luminance=context.logo_luminance if trusted else None,
+                    content_box=context.logo_content_box if trusted else None,
+                )
         return None
 
     async def _read_logo(self, key: str, data: bytes | None = None) -> bytes | None:

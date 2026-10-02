@@ -432,7 +432,10 @@ async def test_cutout_is_what_reaches_the_thumbnail(db_session):
         await _gen(svc, owner, loc)
     finally:
         mod.compose_thumbnail = real_compose
-    assert composed == [fake.logos.objects[ctx.logo_cutout_object_key]]
+    [used] = composed
+    assert used.data == fake.logos.objects[ctx.logo_cutout_object_key]
+    # GMB-12G-3: the 12G-2 metadata for the cutout travels with it (no re-analysis)
+    assert (used.luminance, used.content_box) == (ctx.logo_luminance, ctx.logo_content_box)
 
 
 async def test_missing_cutout_falls_back_to_the_original_then_to_no_logo(db_session):

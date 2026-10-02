@@ -127,7 +127,9 @@ _REQUIREMENTS = (
     "- No before/after comparisons and no medical-style claims or imagery.\n"
     "- No political content. No identifiable private individuals or customer personal "
     "information; if people appear they must be generic and non-identifying.\n"
-    "- Clean composition with some uncluttered space near the bottom-right corner."
+    "- Clean composition: keep a strip of visually calm, uncluttered, low-detail space along the "
+    "top edge of the frame (the upper-left and upper-right areas especially), with the main "
+    "subject kept clear of the top corners."
 )
 
 

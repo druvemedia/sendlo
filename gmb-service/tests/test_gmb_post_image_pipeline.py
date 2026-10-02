@@ -171,7 +171,8 @@ def test_composition_is_deterministic_and_never_stacks_logos_on_retry():
     assert a.data != _compose(src, None).data
 
 
-def test_logo_is_bounded_in_bottom_right_and_keeps_aspect_ratio():
+def test_logo_is_bounded_in_an_upper_corner_and_keeps_aspect_ratio():
+    """GMB-12G-3: was bottom-right on a white plate; now an upper corner, no plate."""
     src = Image.new("RGB", (1536, 1024), (10, 10, 10))
     buf = io.BytesIO()
     src.save(buf, "JPEG")
@@ -185,11 +186,12 @@ def test_logo_is_bounded_in_bottom_right_and_keeps_aspect_ratio():
     assert reds, "logo should be visible"
     xs, ys = [p[0] for p in reds], [p[1] for p in reds]
     lw, lh = max(xs) - min(xs), max(ys) - min(ys)
-    assert lw <= W * 0.22 + 4 and lh <= H * 0.22 + 4  # bounded
+    assert lw <= W * 0.18 + 4 and lh <= H * 0.14 + 4  # bounded
     assert abs((lw / lh) - 4.0) < 0.6  # 600x150 aspect preserved
-    pad = round(W * 0.04)
-    assert max(xs) <= W - pad and max(ys) <= H - pad  # padded, inside the corner
-    assert min(xs) > W / 2 and min(ys) > H / 2  # bottom-right quadrant
+    pad = round(W * 0.035)
+    assert min(ys) >= pad - 2 and max(ys) < H / 2  # upper edge, padded
+    assert min(xs) >= pad - 2 and max(xs) <= W - pad + 2  # inside the side padding
+    assert out.logo_corner == "upper_right"  # flat background: an exact tie
 
 
 def test_tiny_logo_is_never_upscaled_and_giant_logo_is_shrunk():
