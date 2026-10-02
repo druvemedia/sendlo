@@ -294,5 +294,7 @@ async def test_status_update_for_unknown_message_does_not_raise():
     event = _status_event(whatsapp_account_id=str(account_id), wa_message_id="wamid.never-persisted", status="sent")
 
     # Must complete without raising — a status for a message we don't have
-    # yet (or ever) is a safe, expected no-op.
+    # yet is parked (WA-1, H4 — see `ConversationMessageRepository`'s
+    # reconciliation tests for the full flow), not lost, but the consumer
+    # itself still just acks normally either way; nothing here should raise.
     await whatsapp_inbound_consumer.handle_whatsapp_message_status_updated(event)

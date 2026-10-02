@@ -134,12 +134,19 @@ resolved through the channel/integration frameworks — never hardcoded.
 - See `07-integration-architecture.md` and
   `docs/architecture/decisions/0005-credential-isolation.md`.
 
-## 10. WhatsApp is explicitly out of scope until told otherwise
+## 10. WhatsApp: scoped, phased development only — not a free-for-all
 
-Do not implement WhatsApp sending, receiving, templates, or any WhatsApp
-Business API integration. Only its *placement* in the architecture is
-defined (`06-channel-architecture.md`). If a task seems to require
-WhatsApp work, stop and confirm scope first.
+`whatsapp-service` exists and is in active, phased development (see
+`06-channel-architecture.md` §3 and `docs/architecture/00-current-state.md`
+for what's actually built today: manual account connection, inbound
+message + delivery-status ingestion, an authenticated inbox/manual-reply
+API, and a realtime WebSocket notification channel). This is **not** a
+green light to build arbitrary further WhatsApp functionality.
+
+Embedded Signup, templates, outbound queueing/campaigns, contacts, and
+automation integration are explicitly **not yet built**. If a task seems
+to require any of those — or any other WhatsApp work beyond an already
+-approved, in-flight phase — stop and confirm scope first.
 
 ## 11. Explain compatibility impact before implementing
 

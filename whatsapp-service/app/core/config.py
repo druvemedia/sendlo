@@ -13,8 +13,27 @@ forgotten.
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from sendlo_shared.config import BaseServiceSettings
+from sendlo_shared.enums import Environment
+
+# Known development/placeholder values that must never reach a production
+# deployment (WA-0 baseline hardening — see `Settings._reject_production_placeholder_secrets`
+# below). Kept next to the class rather than inline in the validator so
+# each one stays next to a comment explaining exactly where it comes from.
+_DEV_TOKEN_ENCRYPTION_KEY = "zG7fngzMLBI65kNF5tXLVNHZtJBABdzeoGJc_SiLax0="
+_DEV_JWT_SECRET_KEY = "change-me-in-production"
+# Two distinct placeholder strings can end up here: shared-lib's own
+# code-level default for `admin_service_credential` (same string as
+# `_DEV_JWT_SECRET_KEY`, coincidentally — see `BaseServiceSettings`), and
+# this service's own `.env.example` value. (A pre-existing, documented
+# repo-wide inconsistency — see docs/ci-and-quality-gates.md — means other
+# services' `.env.example` files use yet other placeholder strings; this
+# guard only covers the two that can actually reach whatsapp-service.)
+_DEV_ADMIN_SERVICE_CREDENTIALS = {
+    "change-me-in-production",
+    "admin-service-dev-credential-change-me-2026",
+}
 
 
 class Settings(BaseServiceSettings):
@@ -34,7 +53,7 @@ class Settings(BaseServiceSettings):
     # per environment with:
     #   python -c "from sendlo_shared.security import generate_encryption_key as g; print(g())"
     token_encryption_key: str = Field(
-        default="zG7fngzMLBI65kNF5tXLVNHZtJBABdzeoGJc_SiLax0=",
+        default=_DEV_TOKEN_ENCRYPTION_KEY,
         alias="TOKEN_ENCRYPTION_KEY",
     )
 
@@ -46,6 +65,66 @@ class Settings(BaseServiceSettings):
     whatsapp_inbound_queue: str = Field(
         default="whatsapp_inbound_events", alias="WHATSAPP_INBOUND_QUEUE"
     )
+
+    # --- Outbound send worker (H3-3) ---
+    # Same names/defaults as webhook-service's OUTBOX_POLL_INTERVAL_SECONDS/
+    # OUTBOX_BATCH_SIZE and instagram-service's DELIVERY_POLL_INTERVAL_SECONDS/
+    # DELIVERY_BATCH_SIZE — this worker follows the identical poll/claim/
+    # process shape as both.
+    whatsapp_outbound_poll_interval_seconds: float = Field(
+        default=2.0, alias="WHATSAPP_OUTBOUND_POLL_INTERVAL_SECONDS"
+    )
+    whatsapp_outbound_batch_size: int = Field(default=50, alias="WHATSAPP_OUTBOUND_BATCH_SIZE")
+    # H3-6-B — the bound on `WhatsAppOutboundSend.attempt_count` a retryable
+    # `FAILED` row (`NOT_SENT`/`CONFIRMED_REJECTED_RETRYABLE` only) may be
+    # automatically requeued under: `attempt_count < whatsapp_outbound_max_attempts`.
+    # Same name/shape as webhook-service's `outbox_max_publish_attempts` —
+    # see `WhatsAppOutboundSendRepository.requeue_failed`/`list_retry_due`
+    # and `app/workers/whatsapp_outbound_worker.py`'s retry sweep.
+    whatsapp_outbound_max_attempts: int = Field(default=3, alias="WHATSAPP_OUTBOUND_MAX_ATTEMPTS")
+    # H3-6-C — how long a `SENDING` claim may sit unresolved (measured from
+    # `claimed_at`) before the worker's stale-recovery sweep treats it as
+    # abandoned (crashed process, hung Meta call that never returned) and
+    # transitions it to `UNKNOWN` — NEVER back to `QUEUED`, since
+    # `claimed_at` alone can't prove Meta was never reached. Same
+    # `claimed_at`-based staleness marker gmb-service's
+    # `GmbPostScheduleRepository.list_stale_publishing`/`takeover_stale`
+    # use for the identical "abandoned claim" problem — no new column
+    # needed. See `WhatsAppOutboundSendRepository.list_stale_sending`/
+    # `recover_stale_sending` and the worker's stale-recovery sweep.
+    whatsapp_outbound_sending_stale_timeout_seconds: int = Field(
+        default=900, alias="WHATSAPP_OUTBOUND_SENDING_STALE_TIMEOUT_SECONDS"
+    )
+
+    @model_validator(mode="after")
+    def _reject_production_placeholder_secrets(self) -> "Settings":
+        """WA-0 baseline hardening: fail fast at startup rather than silently
+        running production on a known dev/placeholder secret.
+
+        Scoped to `ENVIRONMENT=production` only — development/staging/test
+        keep using the `.env.example` defaults exactly as today. Error
+        messages name which configuration category is invalid without ever
+        printing the actual value (this service's own or anyone else's).
+        """
+        if self.environment != Environment.PRODUCTION:
+            return self
+
+        if self.token_encryption_key == _DEV_TOKEN_ENCRYPTION_KEY:
+            raise ValueError(
+                "Production configuration error: TOKEN_ENCRYPTION_KEY must not use "
+                "the development/default value in production."
+            )
+        if self.jwt_secret_key == _DEV_JWT_SECRET_KEY:
+            raise ValueError(
+                "Production configuration error: JWT_SECRET_KEY must not use the "
+                "development/default value in production."
+            )
+        if self.admin_service_credential in _DEV_ADMIN_SERVICE_CREDENTIALS:
+            raise ValueError(
+                "Production configuration error: ADMIN_SERVICE_CREDENTIAL must not "
+                "use a known placeholder value in production."
+            )
+        return self
 
 
 @lru_cache

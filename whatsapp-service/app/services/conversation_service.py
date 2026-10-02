@@ -1,21 +1,31 @@
 """Business logic for WhatsApp conversations/messages: turning inbound
 events into persisted rows (Phase 1B), applying delivery/read status
-updates, sending outbound replies, and serving the authenticated inbox API
-(Phase 1C). The RabbitMQ consumer and the API routes both call this; it has
-no knowledge of RabbitMQ or HTTP itself.
+updates, sending outbound replies (`send_reply`, still the synchronous
+path), durably queueing an outbound send for asynchronous delivery
+(`queue_outbound_send`, H3-5-B — the new production entry point,
+additive, not a replacement), serving the authenticated inbox API
+(Phase 1C), and reconstructing a `ConversationMessage` from a durably-`SENT`
+`WhatsAppOutboundSend` row (H3-4). The RabbitMQ consumer, the API routes,
+and the H3-3 outbound worker all call this; it has no knowledge of
+RabbitMQ, HTTP, or the Meta Cloud API itself — `reconstruct_outbound_message`
+and `queue_outbound_send` in particular never call Meta (see their own
+docstrings).
 """
 
 import uuid
 from datetime import datetime, timezone
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.conversation import Conversation
 from app.models.conversation_message import ConversationMessage
-from app.models.enums import MessageDirection, MessageStatus
+from app.models.enums import MessageDirection, MessageStatus, OutboundSendStatus
+from app.models.whatsapp_outbound_send import WhatsAppOutboundSend
 from app.repositories.conversation_message_repository import ConversationMessageRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
+from app.repositories.whatsapp_outbound_send_repository import WhatsAppOutboundSendRepository
 from app.services.realtime_publisher import publish_event
 from app.services.whatsapp_client import WhatsAppClient
 from sendlo_shared.event_bus import WhatsAppMessageReceivedEvent, WhatsAppMessageStatusEvent
@@ -43,6 +53,7 @@ class ConversationService:
         messages_repo: ConversationMessageRepository,
         whatsapp_client: WhatsAppClient | None = None,
         redis_client: RedisClient | None = None,
+        outbound_sends_repo: WhatsAppOutboundSendRepository | None = None,
     ) -> None:
         self._session = session
         self._accounts = accounts_repo
@@ -50,6 +61,11 @@ class ConversationService:
         self._messages = messages_repo
         self._whatsapp = whatsapp_client
         self._redis = redis_client
+        # H3-4 — only `reconstruct_outbound_message` needs this; every other
+        # existing method/caller (the RabbitMQ consumer, the API routes)
+        # keeps working exactly as before by simply not passing it, same
+        # optionality posture as `whatsapp_client`/`redis_client` above.
+        self._outbound_sends = outbound_sends_repo
 
     async def _commit_before_publish(self) -> None:
         """Both callers of this service (a per-request `get_db` session and
@@ -324,6 +340,247 @@ class ConversationService:
         finally:
             await self._redis.release_idempotency_lock(lock_key)
 
+    def _resolve_idempotent_outbound_send(
+        self, existing: WhatsAppOutboundSend, *, conversation_id: uuid.UUID, text: str
+    ) -> WhatsAppOutboundSend:
+        """H3-5-B: same-key reuse semantics for `queue_outbound_send` (see
+        its own docstring) — same conversation AND same text returns the
+        existing durable row (whatever its current status: `QUEUED`,
+        `SENDING`, `SENT`, `FAILED`, or `UNKNOWN` — never restarted,
+        requeued, or mutated just because this is a retry); anything else
+        is a genuine payload mismatch under a reused key, rejected outright
+        rather than silently returning the wrong send's result.
+        """
+        if existing.conversation_id != conversation_id or existing.text_body != text:
+            raise ConflictException(
+                "This idempotency key was already used for a different conversation or message"
+            )
+        return existing
+
+    async def queue_outbound_send(
+        self,
+        *,
+        user_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        text: str,
+        idempotency_key: str,
+    ) -> WhatsAppOutboundSend:
+        """H3-5-B: the new, asynchronous production entry point for an
+        outbound send — durably records the intent and returns immediately,
+        WITHOUT ever calling Meta. `send_reply` (above, completely
+        unmodified, still fully functional and still tested) remains the
+        old synchronous path; this is an additive sibling, not a
+        replacement — nothing here deletes or rewrites it, and this method
+        never touches `self._whatsapp` (Meta send) at all. Delivery happens
+        later, out of this request entirely, via
+        `app/workers/whatsapp_outbound_worker.py` (H3-3) and
+        `reconstruct_outbound_message` (H3-4, above).
+
+        Ownership checks are IDENTICAL to `send_reply`'s: the conversation
+        must belong to `user_id`, and its account must be owned by
+        `user_id` and currently `connected` — same `NotFoundException`
+        posture (a caller can't distinguish "doesn't exist" from "isn't
+        theirs"). This is a deliberate snapshot-in-time check: the account
+        could still become disconnected between this check and whenever a
+        worker eventually claims the row — a known, separately-tracked gap
+        (see the H3-5-A audit's account-disconnect-race finding), not
+        solved here.
+
+        Idempotency is the durable `UNIQUE(user_id, idempotency_key)`
+        constraint on `whatsapp_outbound_sends` — NOT Redis (`send_reply`'s
+        `whatsapp_send:lock:*`/`whatsapp_send:response:*` keys are untouched
+        and irrelevant to this method). A pre-check lookup handles the
+        common case (a genuine retry of an already-durable key) without an
+        unnecessary insert attempt; the actual race-safety guarantee is the
+        real DB unique constraint via `WhatsAppOutboundSendRepository.create`
+        deliberately letting `IntegrityError` propagate (see that method's
+        own docstring for why) — two truly concurrent first-time requests
+        for the same key both pass the pre-check, both attempt `create()`,
+        exactly one succeeds, and the loser's `IntegrityError` is caught
+        here and resolved the identical way a genuine retry would be. The
+        SAVEPOINT `create()` wraps its own insert in means this session is
+        never left in a failed-transaction state after that catch.
+        """
+        assert self._outbound_sends is not None, (
+            "queue_outbound_send requires outbound_sends_repo — not wired for other call sites"
+        )
+
+        conversation = await self._conversations.get_by_id(conversation_id)
+        if conversation is None or conversation.user_id != user_id:
+            raise NotFoundException("Conversation not found")
+
+        account = await self._accounts.get_by_id(conversation.whatsapp_account_id)
+        if account is None or account.user_id != user_id or not account.connected:
+            raise NotFoundException("Conversation not found")
+
+        existing = await self._outbound_sends.get_by_idempotency_key(
+            user_id=user_id, idempotency_key=idempotency_key
+        )
+        if existing is not None:
+            return self._resolve_idempotent_outbound_send(existing, conversation_id=conversation_id, text=text)
+
+        try:
+            outbound_send = await self._outbound_sends.create(
+                conversation_id=conversation_id,
+                user_id=user_id,
+                idempotency_key=idempotency_key,
+                text_body=text,
+            )
+        except IntegrityError:
+            # Lost the create race to a concurrent request for the same
+            # key — `create()`'s own SAVEPOINT already rolled back cleanly,
+            # so this session is safe to keep using immediately.
+            existing = await self._outbound_sends.get_by_idempotency_key(
+                user_id=user_id, idempotency_key=idempotency_key
+            )
+            assert existing is not None, (
+                "create() raised IntegrityError on (user_id, idempotency_key) but no row was found for it"
+            )
+            return self._resolve_idempotent_outbound_send(existing, conversation_id=conversation_id, text=text)
+
+        # The durability guarantee the H3-5 design requires: this commit
+        # must happen before the API route ever returns 201 — same
+        # "commit at the exact point it belongs" discipline as
+        # `_commit_before_publish`'s own docstring, reused here even though
+        # nothing is published afterward (a QUEUED row has no realtime
+        # event of its own — that happens only once H3-4 reconstruction
+        # creates the real message).
+        await self._commit_before_publish()
+        logger.info(
+            "whatsapp_conversation.outbound_send_queued",
+            extra={"conversation_id": str(conversation_id), "outbound_send_id": str(outbound_send.id)},
+        )
+        return outbound_send
+
+    async def reconstruct_outbound_message(self, outbound_send_id: uuid.UUID) -> ConversationMessage | None:
+        """H3-4: turns a durably-`SENT` `WhatsAppOutboundSend` row (from the
+        H3-3 worker — see `app/workers/whatsapp_outbound_worker.py`) into the
+        same `ConversationMessage` + realtime `message.created` a manual
+        `send_reply` would have produced for the same send, WITHOUT ever
+        calling Meta again. `self._whatsapp` is never touched here — the
+        Meta call already happened, durably, before this method could even
+        run (`wa_message_id` is only ever set by `mark_sent`, after Meta's
+        response was read); reconstruction is strictly DB state -> DB state
+        (+ the existing realtime mechanism), never a resend.
+
+        Requires `outbound_sends_repo` (see `__init__`) — the caller (the
+        H3-3 worker, immediately after a successful `mark_sent`, or a later
+        pass's `list_sent_pending_reconstruction` sweep for the crash-
+        recovery case) must construct this service with it. Returns `None`,
+        not an error, if `outbound_send_id` doesn't exist or isn't `SENT`
+        yet — not this method's job to chase a row through the rest of its
+        state machine.
+
+        Idempotent and race-safe by construction, not by a fragile
+        "if not exists: insert" check:
+
+        - Already reconstructed (`conversation_message_id` already set) ->
+          an immediate no-op read, no new row, no new realtime event.
+        - Not yet reconstructed -> attempts
+          `ConversationMessageRepository.create_if_not_duplicate`, the EXACT
+          same method `send_reply`/the inbound consumer already use — its
+          real DB unique constraint on `wa_message_id` (not an application-
+          level check) is what makes two concurrent reconstruction attempts
+          for the same row safe: exactly one of them creates the row, the
+          other's call returns `None` and it fetches what the winner
+          created instead (`get_by_wa_message_id`) — never a duplicate
+          `ConversationMessage`, never an integrity error escaping this
+          method.
+        - `create_if_not_duplicate` ALREADY invokes H4's own reconciliation
+          (`_reconcile_unmatched_statuses`) automatically for a newly-created
+          OUTBOUND row — see that method's docstring. Nothing new is added
+          here for H4 integration; reconstruction simply routes through the
+          same call every other outbound-message creation path already
+          uses, so a status webhook that arrived before reconstruction
+          (Case 6) is applied automatically, and the realtime event below
+          reports whatever status that reconciliation left the message at
+          (possibly already DELIVERED/READ, not just SENT).
+        - The realtime `message.created` event is published only by
+          whichever call actually WON the creation race (or was first to
+          reconstruct) — never twice for the same message.
+        """
+        assert self._outbound_sends is not None, (
+            "reconstruct_outbound_message requires outbound_sends_repo — not wired for other call sites"
+        )
+
+        outbound_send = await self._outbound_sends.get_by_id(outbound_send_id)
+        if (
+            outbound_send is None
+            or outbound_send.status != OutboundSendStatus.SENT
+            or outbound_send.wa_message_id is None
+        ):
+            return None
+
+        if outbound_send.conversation_message_id is not None:
+            # Already fully reconstructed — idempotent no-op (Case 3: safe
+            # to call twice). No new row, no new realtime event.
+            return await self._messages.get_by_wa_message_id(outbound_send.wa_message_id)
+
+        # `outbound_send.updated_at` at this point is exactly when
+        # `mark_sent` durably checkpointed the wamid (nothing has touched
+        # this row since — `link_conversation_message` below would bump it
+        # again, which is why it's captured here, before that call), the
+        # same "now, at persistence time" granularity `send_reply` already
+        # uses for its own `occurred_at`/`sent_at` — Meta's response body
+        # carries no send timestamp of its own to be more precise than this.
+        sent_at = outbound_send.updated_at
+
+        message = await self._messages.create_if_not_duplicate(
+            conversation_id=outbound_send.conversation_id,
+            direction=MessageDirection.OUTBOUND,
+            wa_message_id=outbound_send.wa_message_id,
+            message_type="text",
+            text_body=outbound_send.text_body,
+            payload={
+                "reconstructed_from": "whatsapp_outbound_sends",
+                "outbound_send_id": str(outbound_send.id),
+            },
+            occurred_at=sent_at,
+            status=MessageStatus.SENT,
+            sent_at=sent_at,
+        )
+        created_new = message is not None
+        if message is None:
+            # Lost the creation race to a concurrent reconstruction attempt
+            # (Case 4) — the row that raised our IntegrityError must exist.
+            message = await self._messages.get_by_wa_message_id(outbound_send.wa_message_id)
+            assert message is not None, (
+                "create_if_not_duplicate reported a duplicate wa_message_id "
+                "but no row was found for it — should be structurally impossible"
+            )
+
+        # Idempotent either way (see `WhatsAppOutboundSendRepository
+        # .link_conversation_message`'s own `WHERE ... IS NULL` guard) — the
+        # loser of the race above links the SAME message.id the winner
+        # already linked, a harmless no-op.
+        await self._outbound_sends.link_conversation_message(outbound_send.id, conversation_message_id=message.id)
+
+        conversation = None
+        if created_new:
+            conversation = await self._conversations.get_by_id(outbound_send.conversation_id)
+            if conversation is not None:
+                await self._conversations.touch_last_message_at(conversation, occurred_at=message.occurred_at)
+
+        await self._commit_before_publish()
+
+        if created_new and conversation is not None:
+            await self._publish(
+                user_id=conversation.user_id,
+                event_type="message.created",
+                data={
+                    "conversation_id": str(conversation.id),
+                    "message_id": str(message.id),
+                    "direction": message.direction.value,
+                    "wa_message_id": message.wa_message_id,
+                    "message_type": message.message_type,
+                    "text_body": message.text_body,
+                    "occurred_at": message.occurred_at.isoformat(),
+                    "status": message.status.value if message.status else None,
+                },
+            )
+
+        return message
+
     async def mark_read(self, *, user_id: uuid.UUID, conversation_id: uuid.UUID) -> int:
         """Marks a conversation read as of now and returns its resulting
         unread count (0, unless a new inbound message arrived in the same
@@ -351,6 +608,18 @@ class ConversationService:
         total = await self._conversations.count_for_user(user_id)
         return items, total
 
+    async def get_unread_count(self, conversation: Conversation) -> int:
+        """WA-1 (H8): the same count already computed inline by
+        `record_inbound_message`/`mark_read` for the realtime
+        `conversation.unread_updated` push, exposed as its own method so the
+        REST list route (`GET /whatsapp/conversations`) can put it on
+        `ConversationResponse` too — a client can now reconstruct unread
+        state from REST alone, without ever having had the WebSocket open
+        (see `app/api/v1/realtime.py`'s module docstring, corrected in WA-0
+        to note this was previously missing).
+        """
+        return await self._messages.count_unread(conversation.id, since=conversation.last_read_at)
+
     async def list_messages(
         self, *, user_id: uuid.UUID, conversation_id: uuid.UUID, offset: int, limit: int
     ) -> tuple[list[ConversationMessage], int]:
@@ -365,3 +634,60 @@ class ConversationService:
         items = await self._messages.list_for_conversation(conversation_id, offset=offset, limit=limit)
         total = await self._messages.count_for_conversation(conversation_id)
         return items, total
+
+    async def get_unknown_outbound_send_for_investigation(self, outbound_send_id: uuid.UUID) -> WhatsAppOutboundSend:
+        """H3-6-D — read-only operator/admin investigation lookup for an
+        `UNKNOWN` outbound send. Deliberately admin-scoped, not user-JWT-
+        scoped (see `app/api/v1/internal_whatsapp_outbound_send.py`'s own
+        docstring for why): there is no `user_id` ownership check here the
+        way `list_messages`/`queue_outbound_send` enforce one, because the
+        caller reaching this method at all has already been authenticated
+        as admin-service itself (`get_admin_service_caller`), the same
+        trust boundary `AdminPurgeService.purge_user` already operates
+        under for ANY user's data.
+
+        Raises `NotFoundException` for both "doesn't exist" and "exists but
+        isn't `UNKNOWN`" — see `WhatsAppOutboundSendRepository
+        .get_unknown_for_investigation`'s own docstring for why those two
+        cases are deliberately indistinguishable from this method's
+        caller's point of view; `UNKNOWN` is the only status H3-6-D's
+        tooling investigates. Never mutates anything — the repository
+        method underneath is a plain `SELECT`, no lock, no write.
+        """
+        assert self._outbound_sends is not None, (
+            "get_unknown_outbound_send_for_investigation requires outbound_sends_repo — not wired for other call sites"
+        )
+        outbound_send = await self._outbound_sends.get_unknown_for_investigation(outbound_send_id)
+        if outbound_send is None:
+            raise NotFoundException("Outbound send not found")
+        return outbound_send
+
+    async def get_outbound_send_status(
+        self, *, user_id: uuid.UUID, conversation_id: uuid.UUID, outbound_send_id: uuid.UUID
+    ) -> WhatsAppOutboundSend:
+        """H3-6-E — customer-facing, read-only status lookup: the
+        authenticated-user counterpart to H3-6-D's admin-only investigation
+        lookup. Enforces BOTH ownership predicates (`user_id` AND
+        `conversation_id`) inside the repository's own `WHERE` clause (see
+        `WhatsAppOutboundSendRepository.get_for_user_and_conversation`'s own
+        docstring) — never a bare id lookup followed by an application-side
+        check. Returns the row regardless of its current status (`QUEUED`/
+        `SENDING`/`SENT`/`FAILED`/`UNKNOWN` all pass through faithfully, as
+        persisted — this method never maps one status onto another, never
+        calls Meta, and never triggers H3-4 reconstruction).
+
+        Raises `NotFoundException` uniformly for "doesn't exist", "belongs
+        to another user", and "belongs to this user but a different
+        conversation" — same can't-distinguish-missing-from-not-yours
+        posture as `list_messages`, so a caller can never enumerate another
+        user's outbound-send ids by observing a different error per case.
+        """
+        assert self._outbound_sends is not None, (
+            "get_outbound_send_status requires outbound_sends_repo — not wired for other call sites"
+        )
+        outbound_send = await self._outbound_sends.get_for_user_and_conversation(
+            outbound_send_id, user_id=user_id, conversation_id=conversation_id
+        )
+        if outbound_send is None:
+            raise NotFoundException("Outbound send not found")
+        return outbound_send

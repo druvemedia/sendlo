@@ -324,13 +324,15 @@ services:
       - ./gmb-service/.env
     healthcheck: *worker-healthcheck
 
-  # --- WhatsApp Channel (Phase 1A) ---
-  # Manual connection only (System User access token + WABA id +
-  # phone_number_id, pasted in directly) — no Embedded Signup, no webhook
-  # ingestion, no inbox/message API yet. Webhook ingestion stays
-  # centralized in webhook-service per the channel-placement decision (see
-  # docs/architecture/06-channel-architecture.md); this service owns only
-  # its own account connections and schema.
+  # --- WhatsApp Channel (Phase 1A-1D) ---
+  # Manual connection (System User access token + WABA id + phone_number_id,
+  # pasted in directly — no Embedded Signup yet), an authenticated
+  # inbox/manual-reply API, and a realtime WebSocket notification channel.
+  # Webhook ingestion itself stays centralized in webhook-service per the
+  # channel-placement decision (see docs/architecture/06-channel-architecture.md);
+  # this service owns its own account connections, conversations/messages
+  # schema, and the separate `whatsapp-inbound-consumer` process below that
+  # persists what webhook-service publishes.
   whatsapp-service:
     <<: *service-defaults
     build:
@@ -355,6 +357,31 @@ services:
       dockerfile: whatsapp-service/Dockerfile
     container_name: sendlo-whatsapp-inbound-consumer
     command: ["python", "-m", "app.workers.whatsapp_inbound_consumer"]
+    env_file:
+      - ./whatsapp-service/.env
+    healthcheck: *worker-healthcheck
+
+  # H3-3: polls `whatsapp.whatsapp_outbound_sends` (QUEUED rows only — see
+  # whatsapp-service/app/workers/whatsapp_outbound_worker.py), atomically
+  # claims each one, calls the Meta Graph API, and records the outcome back
+  # onto that same row (H3-3) — then (H3-4) reconstructs the corresponding
+  # `conversation_messages` row and realtime `message.created` event via
+  # `ConversationService.reconstruct_outbound_message`, reusing the exact
+  # same H4 reconciliation and Redis pub/sub mechanism every other
+  # conversation-writing path already uses. Not yet reachable from anything
+  # else in the system: nothing creates a row in
+  # `whatsapp_outbound_sends` outside of tests until a later H3 phase wires
+  # an API path to it — this worker exists, correctly, with nothing feeding
+  # it in production yet. No public port (same as every other worker here).
+  # No RabbitMQ dependency (unlike this file's other workers) — this phase
+  # publishes no RabbitMQ event; Redis IS used, for the realtime publish.
+  whatsapp-outbound-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: whatsapp-service/Dockerfile
+    container_name: sendlo-whatsapp-outbound-worker
+    command: ["python", "-m", "app.workers.whatsapp_outbound_worker"]
     env_file:
       - ./whatsapp-service/.env
     healthcheck: *worker-healthcheck

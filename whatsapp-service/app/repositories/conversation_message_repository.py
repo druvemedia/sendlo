@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.conversation import Conversation
 from app.models.conversation_message import ConversationMessage
 from app.models.enums import MESSAGE_STATUS_RANK, MessageDirection, MessageStatus
+from app.models.whatsapp_unmatched_status import WhatsAppUnmatchedStatus
 
 
 class ConversationMessageRepository:
@@ -67,6 +68,15 @@ class ConversationMessageRepository:
                 await self._session.flush()
         except IntegrityError:
             return None
+
+        # WA-1 (H4): a status webhook for THIS wa_message_id may have
+        # already arrived and been parked (see `apply_status_update` below)
+        # before this row existed. Only OUTBOUND rows can ever have a
+        # status of their own (see module docstring) — reconciling here,
+        # right after the row that could possibly resolve one is created,
+        # closes the race without any worker/retry mechanism.
+        if direction == MessageDirection.OUTBOUND:
+            await self._reconcile_unmatched_statuses(message)
         return message
 
     async def get_by_wa_message_id(self, wa_message_id: str) -> ConversationMessage | None:
@@ -87,9 +97,18 @@ class ConversationMessageRepository:
         identified by `wa_message_id`. Returns `None` (a safe, expected
         outcome, never an error) if:
 
-        - no message with this `wa_message_id` exists yet (a status for a
-          message we haven't recorded — e.g. sent from a code path that
-          hasn't reached persistence yet, or a stale/foreign id), or
+        - no message with this `wa_message_id` exists yet — WA-1 (H4): this
+          used to be silently discarded forever (the status-webhook
+          consumer acks the event either way, so nothing would ever retry
+          it). It's now parked in `whatsapp_unmatched_statuses` and
+          reconciled automatically the moment the message row is actually
+          created (`create_if_not_duplicate`) — see that method and
+          `_reconcile_unmatched_statuses` below, and
+          `app/models/whatsapp_unmatched_status.py`'s module docstring for
+          the full race/reconciliation story. A genuinely stale/foreign id
+          (one that will never resolve to a real message) simply
+          accumulates a harmless, small parked row rather than being lost
+          silently — same trade-off, just now visible instead of invisible.
         - the message is currently `FAILED` (terminal — nothing overwrites
           it), or
         - `status`'s rank is not strictly greater than the current status's
@@ -104,6 +123,12 @@ class ConversationMessageRepository:
         """
         message = await self.get_by_wa_message_id(wa_message_id)
         if message is None:
+            await self._park_unmatched_status(
+                wa_message_id=wa_message_id,
+                status=status,
+                status_timestamp=status_timestamp,
+                failed_reason=failed_reason,
+            )
             return None
         if message.status == MessageStatus.FAILED:
             return None
@@ -126,6 +151,72 @@ class ConversationMessageRepository:
 
         await self._session.flush()
         return message
+
+    async def _park_unmatched_status(
+        self,
+        *,
+        wa_message_id: str,
+        status: MessageStatus,
+        status_timestamp: datetime,
+        failed_reason: str | None,
+    ) -> None:
+        """WA-1 (H4): records a status webhook whose message doesn't exist
+        yet. Runs inside a SAVEPOINT, same "one bad/duplicate insert must
+        never abort the whole transaction" reasoning as
+        `create_if_not_duplicate` — a redelivered early status for the same
+        `(wa_message_id, status)` hits `uq_whatsapp_unmatched_statuses_message_status`
+        and is silently ignored (already parked, nothing to do).
+        """
+        try:
+            async with self._session.begin_nested():
+                self._session.add(
+                    WhatsAppUnmatchedStatus(
+                        wa_message_id=wa_message_id,
+                        status=status,
+                        status_timestamp=status_timestamp,
+                        failed_reason=failed_reason,
+                    )
+                )
+                await self._session.flush()
+        except IntegrityError:
+            pass
+
+    async def _reconcile_unmatched_statuses(self, message: ConversationMessage) -> None:
+        """WA-1 (H4): applies every status parked for `message.wa_message_id`
+        (oldest first, so the existing monotonic-rank check in
+        `apply_status_update` sees them in the same order Meta actually sent
+        them — sent, then delivered, then read, or a failure at any point),
+        then removes them regardless of whether each one was actually
+        accepted by that rank check — once reconciled, a parked row's job is
+        done either way; keeping a rejected one around would never be
+        applied by anything else, since nothing else ever reads this table.
+
+        Called only from `create_if_not_duplicate`, immediately after the
+        message row it might resolve is created — see that method.
+        """
+        stmt = (
+            select(WhatsAppUnmatchedStatus)
+            .where(WhatsAppUnmatchedStatus.wa_message_id == message.wa_message_id)
+            .order_by(WhatsAppUnmatchedStatus.status_timestamp)
+        )
+        unmatched = list(await self._session.scalars(stmt))
+        if not unmatched:
+            return
+
+        for parked in unmatched:
+            await self.apply_status_update(
+                wa_message_id=parked.wa_message_id,
+                status=parked.status,
+                status_timestamp=parked.status_timestamp,
+                failed_reason=parked.failed_reason,
+            )
+
+        await self._session.execute(
+            delete(WhatsAppUnmatchedStatus).where(
+                WhatsAppUnmatchedStatus.id.in_([parked.id for parked in unmatched])
+            )
+        )
+        await self._session.flush()
 
     async def count_unread(self, conversation_id: uuid.UUID, *, since: datetime | None) -> int:
         """Count of INBOUND messages that occurred after `since` (the

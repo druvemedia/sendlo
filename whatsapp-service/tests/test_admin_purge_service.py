@@ -8,10 +8,11 @@ from datetime import datetime, timezone
 
 import pytest
 
-from app.models.enums import MessageDirection
+from app.models.enums import MessageDirection, OutboundSendStatus, SendFailureCategory
 from app.repositories.conversation_message_repository import ConversationMessageRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
+from app.repositories.whatsapp_outbound_send_repository import WhatsAppOutboundSendRepository
 from app.services.admin_purge_service import AdminPurgeService
 from sendlo_shared.cache import whatsapp_account_cache_key
 from sendlo_shared.redis import RedisClient
@@ -26,6 +27,7 @@ def _make_service(db_session, redis_client: RedisClient) -> AdminPurgeService:
         conversation_repo=ConversationRepository(db_session),
         message_repo=ConversationMessageRepository(db_session),
         redis_client=redis_client,
+        outbound_sends_repo=WhatsAppOutboundSendRepository(db_session),
     )
 
 
@@ -69,6 +71,7 @@ async def test_purge_user_deletes_everything(db_session):
     assert result["whatsapp_accounts_deleted"] == 1
     assert result["conversations_deleted"] == 1
     assert result["conversation_messages_deleted"] == 1
+    assert result["whatsapp_outbound_sends_deleted"] == 0  # this user never queued one
     assert result["account_cache_entries_cleared"] == 1
 
     assert await WhatsAppAccountRepository(db_session).list_for_user(account.user_id) == []
@@ -92,6 +95,7 @@ async def test_purge_user_is_idempotent(db_session):
     assert second_result["whatsapp_accounts_deleted"] == 0
     assert second_result["conversations_deleted"] == 0
     assert second_result["conversation_messages_deleted"] == 0
+    assert second_result["whatsapp_outbound_sends_deleted"] == 0
     await redis_client.close()
 
 
@@ -107,4 +111,98 @@ async def test_purge_user_does_not_touch_other_users_data(db_session):
     remaining = await WhatsAppAccountRepository(db_session).list_for_user(account_b.user_id)
     assert len(remaining) == 1
     assert remaining[0].id == account_b.id
+    await redis_client.close()
+
+
+# ----------------------------------------------------------------------
+# H3-6-P0 — whatsapp_outbound_sends must be purged before messages/
+# conversations, in every status, or purge_user raises an FK IntegrityError.
+# ----------------------------------------------------------------------
+
+
+async def _create_outbound_send(
+    db_session, *, user_id: uuid.UUID, conversation_id: uuid.UUID, target_status: OutboundSendStatus
+) -> uuid.UUID:
+    """Drives a fresh `QUEUED` row to `target_status` via the repository's
+    own atomic transitions — same approach as
+    `test_conversations_api.py`'s equivalent 5-state fixture helper."""
+    repo = WhatsAppOutboundSendRepository(db_session)
+    send = await repo.create(
+        conversation_id=conversation_id,
+        user_id=user_id,
+        idempotency_key=f"purge-test-{uuid.uuid4()}",
+        text_body="hi",
+    )
+    if target_status != OutboundSendStatus.QUEUED:
+        await repo.claim(send.id)
+    if target_status == OutboundSendStatus.SENT:
+        await repo.mark_sent(send.id, wa_message_id=f"wamid-{uuid.uuid4().hex[:8]}")
+    elif target_status == OutboundSendStatus.FAILED:
+        await repo.mark_failed(send.id, category=SendFailureCategory.CONFIRMED_REJECTED_TERMINAL, error="rejected")
+    elif target_status == OutboundSendStatus.UNKNOWN:
+        await repo.mark_unknown(send.id, reason="worker crashed")
+    return send.id
+
+
+@pytest.mark.parametrize(
+    "target_status",
+    [
+        OutboundSendStatus.QUEUED,
+        OutboundSendStatus.SENDING,
+        OutboundSendStatus.SENT,
+        OutboundSendStatus.FAILED,
+        OutboundSendStatus.UNKNOWN,
+    ],
+)
+async def test_purge_user_succeeds_with_an_outbound_send_in_every_status(db_session, target_status):
+    """H3-6-P0 regression: before this fix, `purge_user` raised an
+    unhandled FK `IntegrityError` for a user with ANY `whatsapp_outbound_sends`
+    row — this table has no "safe to keep" status, so all five are covered."""
+    redis_client = RedisClient(isolated_redis_url())
+    await redis_client.client.flushdb()
+    account = await _seed_full_account(db_session, redis_client)
+    conversation = await ConversationRepository(db_session).get_or_create(
+        user_id=account.user_id, whatsapp_account_id=account.id, contact_wa_id="15559998888", contact_name="Jane"
+    )
+    outbound_send_id = await _create_outbound_send(
+        db_session, user_id=account.user_id, conversation_id=conversation.id, target_status=target_status
+    )
+    service = _make_service(db_session, redis_client)
+
+    result = await service.purge_user(account.user_id)  # must not raise IntegrityError
+
+    assert result["whatsapp_outbound_sends_deleted"] == 1
+    assert result["conversations_deleted"] == 1
+    assert await WhatsAppOutboundSendRepository(db_session).get_by_id(outbound_send_id) is None
+    assert await ConversationRepository(db_session).count_for_user(account.user_id) == 0
+    await redis_client.close()
+
+
+async def test_purge_user_does_not_delete_another_users_outbound_sends(db_session):
+    """Item 9: purging one user's outbound sends must never touch another
+    user's rows, regardless of status."""
+    redis_client = RedisClient(isolated_redis_url())
+    await redis_client.client.flushdb()
+    account_a = await _seed_full_account(db_session, redis_client)
+    account_b = await _seed_full_account(db_session, redis_client)
+    conversation_a = await ConversationRepository(db_session).get_or_create(
+        user_id=account_a.user_id, whatsapp_account_id=account_a.id, contact_wa_id="15559998888", contact_name="Jane"
+    )
+    conversation_b = await ConversationRepository(db_session).get_or_create(
+        user_id=account_b.user_id, whatsapp_account_id=account_b.id, contact_wa_id="15559998888", contact_name="Jane"
+    )
+    outbound_send_a = await _create_outbound_send(
+        db_session, user_id=account_a.user_id, conversation_id=conversation_a.id, target_status=OutboundSendStatus.QUEUED
+    )
+    outbound_send_b = await _create_outbound_send(
+        db_session, user_id=account_b.user_id, conversation_id=conversation_b.id, target_status=OutboundSendStatus.QUEUED
+    )
+    service = _make_service(db_session, redis_client)
+
+    await service.purge_user(account_a.user_id)
+
+    assert await WhatsAppOutboundSendRepository(db_session).get_by_id(outbound_send_a) is None
+    remaining = await WhatsAppOutboundSendRepository(db_session).get_by_id(outbound_send_b)
+    assert remaining is not None
+    assert remaining.user_id == account_b.user_id
     await redis_client.close()

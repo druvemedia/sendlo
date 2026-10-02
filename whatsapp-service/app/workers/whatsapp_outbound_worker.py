@@ -1,0 +1,673 @@
+"""H3-3 — the WhatsApp outbound worker: the only thing that turns a durable
+`whatsapp_outbound_sends` row (`status=QUEUED`) into an actual Meta Graph API
+call, and records the outcome back onto that same row. Extended in H3-6-B
+with a bounded automatic-retry sweep for the two retryable `FAILED`
+categories — see the retry sweep's own functions/docstrings below, and
+`WhatsAppOutboundSendRepository.requeue_failed`'s docstring for the atomic
+transition itself. Extended in H3-6-C with a bounded stale-`SENDING`
+recovery sweep (an abandoned claim is recovered to `UNKNOWN`, never
+requeued) and with proper `NOT_SENT`/`FAILED` classification for a
+target-resolution failure discovered strictly before any Meta call is
+attempted — see `_recover_one` and `_process_one`'s own docstrings below.
+Extended in H3-6-E with structured, per-outcome logging (`outbound_sent`/
+`outbound_failed`/`outbound_unknown` in `_record_outcome`, renamed/enriched
+`outbound_retry_requeued`/`outbound_stale_sending_recovered`/
+`outbound_send_target_unresolved` events, and a gated pass-level
+`run_once_summary`) and with the customer-facing, purely DB-backed status
+endpoint `GET /whatsapp/conversations/{conversation_id}/outbound/{outbound_send_id}`
+(`app/api/v1/conversations.py`) — no new metrics framework, no Meta call
+anywhere in that endpoint, and no change to the state machine itself.
+
+Runs as its own process (see `__main__` below / the
+`whatsapp-outbound-worker` service in docker-compose), separate from the API
+process — same reasoning as every other worker in this codebase: a slow or
+misbehaving Meta call must never affect anything else, and vice versa. Same
+`run_once`/`run_forever` poll shape as `webhook-service/app/workers/outbox_worker.py`,
+`review-service/app/workers/review_event_publisher.py`, and
+`instagram-service/app/workers/dm_delivery_worker.py`.
+
+**Deliberately NOT copying `instagram-service`'s `dm_delivery_worker.py`
+outcome-recording gap** (found during the H3 design audit): that worker
+calls Meta and only writes an outcome to `message_deliveries` *after* Meta
+responds, with no intermediate "claimed" state — a crash between Meta
+accepting the DM and that write leaves the row `PENDING`, and the next poll
+sends it again. This worker instead always transitions `QUEUED -> SENDING`
+via `WhatsAppOutboundSendRepository.claim()` — a distinct, committed,
+atomic step — *before* ever calling Meta, so a crash after that point
+leaves the row `SENDING` (see `run_once`'s docstring for exactly what
+happens next: nothing, in this phase).
+
+**H3 boundaries this worker respects, precisely:**
+
+- Only `QUEUED` rows are ever attempted against Meta (`list_queued`) —
+  never `SENDING`, `SENT`, `FAILED`, or `UNKNOWN` directly. As of H3-6-B, a
+  `FAILED` row CAN re-enter `QUEUED`, but only through the dedicated retry
+  sweep below (`list_retry_due`/`requeue_failed`) — never as a side effect
+  of `list_queued`/`_process_one` themselves, and only for the two
+  approved-retryable categories (`NOT_SENT`, `CONFIRMED_REJECTED_RETRYABLE`),
+  only when due (`next_retry_at <= now`), and only while
+  `attempt_count < whatsapp_outbound_max_attempts`.
+- As of H3-6-C, a `SENDING` row CAN leave that status without ever having
+  been the one being actively processed THIS pass — the stale-recovery
+  sweep (`list_stale_sending`/`recover_stale_sending`) transitions an
+  abandoned claim (`claimed_at` older than
+  `whatsapp_outbound_sending_stale_timeout_seconds`) straight to `UNKNOWN`.
+  NEVER to `QUEUED` — `claimed_at` alone cannot prove whether the Meta call
+  was ever transmitted or accepted before the claiming worker died, so
+  requeuing it would risk a duplicate send exactly the way retrying a
+  genuine `UNKNOWN` would. `UNKNOWN` itself remains fully terminal —
+  nothing anywhere in this worker ever reads, retries, or otherwise acts on
+  an `UNKNOWN` row again, whether it got there via `mark_unknown` or via
+  stale-`SENDING` recovery.
+- The outcome taxonomy (`NOT_SENT` / `CONFIRMED_REJECTED_RETRYABLE` /
+  `CONFIRMED_REJECTED_TERMINAL` / `AMBIGUOUS`) is applied exactly as the
+  approved H3 design doc defines it — see `_classify_send_failure`'s own
+  docstring for how each case is actually distinguished from
+  `WhatsAppClient`'s coarser public exception types without changing that
+  shared client at all.
+- A `2xx` response without a usable `wamid` is `AMBIGUOUS`, never `SENT`.
+- **H3-4**: once a row is durably `SENT`, this worker's OWN job (Meta send
+  -> durable outbound outcome) is already done — reconstructing the
+  corresponding `conversation_messages` row + realtime event is a
+  DELIBERATELY separate responsibility, owned by
+  `ConversationService.reconstruct_outbound_message` (never Meta-calling,
+  never touched by anything in this file except by calling it). This
+  worker triggers it two ways, both idempotent and thus safe to overlap:
+  immediately after its own successful `mark_sent` (the fast path, same
+  pass), and via `list_sent_pending_reconstruction` every subsequent pass
+  (the crash-recovery path, for a `SENT` row a prior process died before
+  reconstructing).
+- `send_reply` and the existing manual-reply API are completely unaware
+  this worker exists; nothing creates a `whatsapp_outbound_sends` row yet
+  except tests (H3-5 is what will wire an API path to `create()`).
+"""
+
+import asyncio
+import contextlib
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+import httpx
+
+from app.core.config import Settings, get_settings
+from app.core.redis import redis_client
+from app.core.whatsapp_client import whatsapp_client
+from app.db.session import database
+from app.models.enums import RETRYABLE_SEND_FAILURE_CATEGORIES, SendFailureCategory
+from app.models.whatsapp_outbound_send import WhatsAppOutboundSend
+from app.repositories.conversation_message_repository import ConversationMessageRepository
+from app.repositories.conversation_repository import ConversationRepository
+from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
+from app.repositories.whatsapp_outbound_send_repository import (
+    WhatsAppOutboundSendRepository,
+    parse_failure_category,
+)
+from app.services.conversation_service import ConversationService
+from app.services.whatsapp_client import WhatsAppCredentialsInvalidError
+from sendlo_shared.exceptions import ExternalServiceException
+from sendlo_shared.health import run_heartbeat
+from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.utils import capped_exponential_backoff_seconds
+
+logger = get_logger("whatsapp-service.whatsapp_outbound_worker")
+
+
+@dataclass(frozen=True)
+class _ClassifiedFailure:
+    """The result of classifying a failed Meta call. `category=None` means
+    the outcome is AMBIGUOUS — `mark_unknown` must be used, never
+    `mark_failed` (see `SendFailureCategory`'s own docstring for why an
+    ambiguous outcome has no category at all)."""
+
+    category: SendFailureCategory | None
+    message: str
+
+
+def _classify_send_failure(exc: Exception) -> _ClassifiedFailure:
+    """Maps an exception raised by `WhatsAppClient.send_text_message` onto
+    the approved H3 taxonomy.
+
+    `WhatsAppClient`'s own public exception types are coarse on purpose —
+    `WhatsAppCredentialsInvalidError` (401/403) and `ExternalServiceException`
+    (everything else, both HTTP-status and transport failures) — but every
+    `raise ... from exc` in that client (both branches, both exception
+    types) preserves the ORIGINAL httpx exception as Python's standard
+    `__cause__` exception-chaining attribute. This function reads `__cause__`
+    to recover the fine-grained distinction the H3 taxonomy actually needs
+    (a specific status code, or a specific timeout subtype), WITHOUT
+    `WhatsAppClient` itself needing to change at all — its own behavior,
+    used elsewhere (the manual-reply `send_reply` path), is completely
+    unaffected.
+
+    Governing principle (per the approved design): automatic retry is safe
+    ONLY with positive evidence Meta did not accept the message. Every
+    branch below either has that positive evidence (`NOT_SENT`,
+    `CONFIRMED_REJECTED_*`) or is conservatively AMBIGUOUS — including any
+    exception shape this function doesn't specifically recognize, which
+    falls through to the final `return` rather than being guessed at.
+    """
+    if isinstance(exc, WhatsAppCredentialsInvalidError):
+        # 401/403 — Meta explicitly rejected the credentials/permissions.
+        # Definite, non-ambiguous, and will fail identically on retry.
+        return _ClassifiedFailure(SendFailureCategory.CONFIRMED_REJECTED_TERMINAL, f"credentials rejected: {exc}")
+
+    if isinstance(exc, ExternalServiceException):
+        cause = exc.__cause__
+        if isinstance(cause, httpx.HTTPStatusError):
+            status = cause.response.status_code
+            if status == 429:
+                # CONFIRMED_REJECTED_RETRYABLE — Meta rejected on rate
+                # limit, not on message content; retryable per rate-limit
+                # policy.
+                return _ClassifiedFailure(SendFailureCategory.CONFIRMED_REJECTED_RETRYABLE, f"HTTP 429: {exc}")
+            if 400 <= status < 500:
+                # CONFIRMED_REJECTED_TERMINAL — any other 4xx (validation,
+                # permissions, etc.) will fail identically on retry.
+                return _ClassifiedFailure(
+                    SendFailureCategory.CONFIRMED_REJECTED_TERMINAL, f"HTTP {status}: {exc}"
+                )
+            # 5xx (and any other unexpected status) — Meta's own response
+            # pipeline failed, which is NOT positive evidence its ingestion
+            # pipeline didn't already accept the message. AMBIGUOUS, per
+            # the approved design's explicit correction — never FAILED.
+            return _ClassifiedFailure(None, f"HTTP {status} (ambiguous — see H3 design doc): {exc}")
+
+        if isinstance(cause, (httpx.ConnectTimeout, httpx.PoolTimeout)):
+            # NOT_SENT — no connection was ever established (ConnectTimeout)
+            # or never even obtained from the pool (PoolTimeout). No bytes
+            # of the request ever reached Meta.
+            return _ClassifiedFailure(SendFailureCategory.NOT_SENT, f"{type(cause).__name__}: {exc}")
+
+        # httpx.WriteTimeout, httpx.ReadTimeout, or any other transport
+        # error (a dropped connection after transmission began, etc.) —
+        # deliberately treated identically and conservatively: none of
+        # these prove Meta did NOT receive/process the request. Per the
+        # approved design's explicit correction, WriteTimeout is NOT
+        # NOT_SENT.
+        cause_name = type(cause).__name__ if cause is not None else "unknown transport error"
+        return _ClassifiedFailure(None, f"{cause_name} (ambiguous — see H3 design doc): {exc}")
+
+    # An exception type this function doesn't specifically recognize —
+    # never guess. Conservative default: AMBIGUOUS.
+    return _ClassifiedFailure(None, f"unclassified error (treated as ambiguous): {exc}")
+
+
+def _extract_wa_message_id(response: dict) -> str | None:
+    """Returns the wamid only if the 2xx response actually contains one.
+    Per the approved design: a 2xx without a valid wamid is AMBIGUOUS, never
+    SENT — this function returning `None` is the signal for that case.
+    """
+    try:
+        messages = response["messages"]
+        wa_message_id = messages[0]["id"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    return wa_message_id or None
+
+
+async def _claim(outbound_send_id: uuid.UUID) -> WhatsAppOutboundSend | None:
+    """The claim, in its own short, immediately-committed transaction —
+    never held open across the Meta call that follows (see module
+    docstring / the design doc's transaction-boundary requirement)."""
+    async with database.session_scope() as session:
+        return await WhatsAppOutboundSendRepository(session).claim(outbound_send_id)
+
+
+async def _load_send_target(conversation_id: uuid.UUID) -> tuple[str, str, str] | None:
+    """A second short, read-only transaction: resolves the plain values
+    (`access_token`, `phone_number_id`, `to`) needed for the Meta call,
+    decrypting `access_token` while its row is still loaded (see
+    `EncryptedString`). Returns `None` if the conversation is missing, the
+    account is missing, or the account is disconnected — the conversation
+    lookup happening first structurally shouldn't fail (a
+    `whatsapp_outbound_sends` row's `conversation_id` is a real FK), but a
+    worker must never assume a producer's invariant holds forever; the
+    account being missing/disconnected is a real, expected case (H3-6-A's
+    account-disconnect-race finding — the account can be disconnected any
+    time between `queue_outbound_send`'s own check and this worker's claim).
+
+    This entire function is a plain, read-only DB lookup — it never calls
+    Meta, and every branch that can return `None` happens strictly before
+    any Meta call could occur. That is exactly what makes `_process_one`'s
+    handling of a `None` result here classifiable as `NOT_SENT` (H3-6-C) —
+    positive evidence, not a guess — see its own docstring.
+    """
+    async with database.session_scope() as session:
+        conversation = await ConversationRepository(session).get_by_id(conversation_id)
+        if conversation is None:
+            return None
+        account = await WhatsAppAccountRepository(session).get_by_id(conversation.whatsapp_account_id)
+        if account is None or not account.connected:
+            return None
+        return account.access_token, account.phone_number_id, conversation.contact_wa_id
+
+
+def _make_reconstruction_service(session) -> ConversationService:
+    """H3-4: a `ConversationService` wired with `outbound_sends_repo` but
+    deliberately WITHOUT `whatsapp_client` — `reconstruct_outbound_message`
+    must never be even capable of calling Meta (see its own docstring and
+    design requirement #4). `redis_client` is included so the realtime
+    `message.created` event can actually publish, matching every other
+    real (non-consumer-only) construction of this service.
+    """
+    return ConversationService(
+        session=session,
+        accounts_repo=WhatsAppAccountRepository(session),
+        conversations_repo=ConversationRepository(session),
+        messages_repo=ConversationMessageRepository(session),
+        outbound_sends_repo=WhatsAppOutboundSendRepository(session),
+        redis_client=redis_client,
+    )
+
+
+async def _reconstruct_one(outbound_send_id: uuid.UUID) -> bool:
+    """H3-4: its own short, immediately-committed transaction — entirely
+    separate from claim/Meta-call/outcome-recording. Never raises: a
+    reconstruction failure (Case 7) must never be mistaken for a Meta
+    outcome — the `SENT` row and its durable `wa_message_id` are already
+    final and correct regardless of whether this succeeds; a failure here
+    just means `list_sent_pending_reconstruction` will offer this same row
+    again on the next pass. This is the ONLY place in this worker that
+    imports/uses `ConversationService` — everything Meta-facing stays in
+    `_process_one`/`_classify_send_failure` above, unchanged.
+
+    H3-6-E: returns whether a `ConversationMessage` actually resulted
+    (found-or-created), purely so `run_once`'s pass-level summary can count
+    it — existing callers that ignore the return value are unaffected.
+    """
+    try:
+        async with database.session_scope() as session:
+            message = await _make_reconstruction_service(session).reconstruct_outbound_message(outbound_send_id)
+        return message is not None
+    except Exception:  # noqa: BLE001 - must never crash the worker loop or affect the SENT row's own state
+        logger.exception(
+            "whatsapp_outbound_worker.reconstruction_failed",
+            extra={"outbound_send_id": str(outbound_send_id)},
+        )
+        return False
+
+
+async def _record_outcome(
+    outbound_send_id: uuid.UUID,
+    *,
+    wa_message_id: str | None,
+    failure: _ClassifiedFailure | None,
+    attempt_count: int,
+) -> None:
+    """The outcome, in its own short, immediately-committed transaction —
+    entirely separate from the claim transaction and from the Meta call
+    itself. Exactly one of `wa_message_id`/`failure` is meaningful; the
+    caller (`_process_one`) never passes both.
+
+    H3-6-B: `attempt_count` here is the CURRENT attempt's number (already
+    incremented by `claim()` — e.g. `1` for the very first attempt). A
+    `next_retry_at` is only ever computed while
+    `attempt_count < whatsapp_outbound_max_attempts` — once the current
+    attempt IS the last one the budget allows, the row must stay `FAILED`
+    with `next_retry_at = NULL` (never scheduled for a retry that
+    `requeue_failed`'s own attempt-budget check would reject anyway; this
+    is the same rule enforced proactively here rather than only reactively
+    at requeue time — see the H3-6-B design's "exhausted attempts" section).
+
+    H3-6-E: this is the single place that knows the TRUE, just-persisted
+    outcome (as opposed to `_process_one`'s own pre-outcome diagnostic logs,
+    which fire based on classification/intent, before the write is even
+    attempted) — so the `outbound_sent`/`outbound_failed`/`outbound_unknown`
+    structured events live here, each gated on the corresponding `mark_*`
+    call actually having matched a row (a `None` return — row no longer
+    `SENDING` — is a benign race, not a new outcome to announce). None of
+    these log `text_body` or any credential; `failure.message`/`reason`
+    free text is already logged once, at classification time in
+    `_process_one` — these events add STRUCTURED fields instead of
+    repeating that text, so retryable-vs-terminal `FAILED` and `UNKNOWN`
+    are distinguishable by field, not by parsing a message string.
+    """
+    async with database.session_scope() as session:
+        repo = WhatsAppOutboundSendRepository(session)
+        if wa_message_id is not None:
+            sent = await repo.mark_sent(outbound_send_id, wa_message_id=wa_message_id)
+            if sent is not None:
+                logger.info(
+                    "whatsapp_outbound_worker.outbound_sent",
+                    extra={
+                        "outbound_send_id": str(outbound_send_id),
+                        "status": sent.status.value,
+                        "attempt_count": attempt_count,
+                    },
+                )
+            return
+        assert failure is not None
+        if failure.category is None:
+            unknown = await repo.mark_unknown(outbound_send_id, reason=failure.message)
+            if unknown is not None:
+                logger.info(
+                    "whatsapp_outbound_worker.outbound_unknown",
+                    extra={
+                        "outbound_send_id": str(outbound_send_id),
+                        "status": unknown.status.value,
+                        "attempt_count": attempt_count,
+                    },
+                )
+            return
+        next_retry_at = None
+        max_attempts = get_settings().whatsapp_outbound_max_attempts
+        retryable = failure.category in RETRYABLE_SEND_FAILURE_CATEGORIES and attempt_count < max_attempts
+        if retryable:
+            delay = capped_exponential_backoff_seconds(attempt_count)
+            next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+        failed = await repo.mark_failed(
+            outbound_send_id, category=failure.category, error=failure.message, next_retry_at=next_retry_at
+        )
+        if failed is not None:
+            logger.info(
+                "whatsapp_outbound_worker.outbound_failed",
+                extra={
+                    "outbound_send_id": str(outbound_send_id),
+                    "status": failed.status.value,
+                    "failure_category": failure.category.value,
+                    "attempt_count": attempt_count,
+                    "max_attempts": max_attempts,
+                    "retryable": retryable,
+                    "next_retry_at": next_retry_at.isoformat() if next_retry_at else None,
+                },
+            )
+
+
+async def _process_one(outbound_send_id: uuid.UUID) -> bool:
+    """Claim -> (resolve send target) -> call Meta -> record outcome, with
+    the Meta call itself made with NO database transaction held open (see
+    module docstring). Never raises — every path records a taxonomy
+    outcome, INCLUDING the "couldn't resolve conversation/account" case
+    (H3-6-C — see below): that used to leave the row `SENDING` forever
+    (H3-6-A's own audit finding), which is no longer correct now that
+    H3-6-B's retry machinery exists to actually act on a `NOT_SENT`
+    classification.
+
+    H3-6-E: returns whether this candidate was actually claimed (and thus
+    processed THIS pass) — purely for `run_once`'s pass-level summary;
+    existing callers that ignore the return value are unaffected.
+    """
+    claimed = await _claim(outbound_send_id)
+    if claimed is None:
+        # Another worker/process already claimed it, or it's no longer
+        # QUEUED for some other reason — expected, not an error.
+        return False
+
+    target = await _load_send_target(claimed.conversation_id)
+    if target is None:
+        # H3-6-C: `_load_send_target` is a plain DB read with no Meta
+        # interaction anywhere in it — every one of its `None`-returning
+        # branches (conversation missing, account missing, account
+        # disconnected) happens strictly before any Meta call could ever
+        # occur. That is POSITIVE evidence Meta was never reached, exactly
+        # the same standing `ConnectTimeout`/`PoolTimeout` already has —
+        # so this reuses the identical `NOT_SENT` failure machinery
+        # (`_record_outcome`, unchanged) rather than leaving the row
+        # `SENDING` or inventing a second classification path. The next
+        # H3-6-B retry-sweep pass re-checks the account fresh; if it's
+        # reconnected by then, the retry can succeed, if not, the existing
+        # max-attempt policy governs exactly as for any other retryable
+        # failure — see the H3-6-C design's account-disconnect-race
+        # section for why this is deliberately NOT `UNKNOWN`.
+        logger.warning(
+            "whatsapp_outbound_worker.outbound_send_target_unresolved",
+            extra={
+                "outbound_send_id": str(claimed.id),
+                "conversation_id": str(claimed.conversation_id),
+                "attempt_count": claimed.attempt_count,
+                "failure_category": SendFailureCategory.NOT_SENT.value,
+            },
+        )
+        await _record_outcome(
+            claimed.id,
+            wa_message_id=None,
+            failure=_ClassifiedFailure(
+                SendFailureCategory.NOT_SENT,
+                "send target unresolved (conversation/account missing or account disconnected) "
+                "— no Meta call was made",
+            ),
+            attempt_count=claimed.attempt_count,
+        )
+        return True
+    access_token, phone_number_id, to = target
+
+    try:
+        response = await whatsapp_client.send_text_message(
+            access_token=access_token, phone_number_id=phone_number_id, to=to, body=claimed.text_body
+        )
+    except (WhatsAppCredentialsInvalidError, ExternalServiceException) as exc:
+        failure = _classify_send_failure(exc)
+        logger.warning(
+            "whatsapp_outbound_worker.send_failed",
+            extra={
+                "outbound_send_id": str(claimed.id),
+                "category": failure.category.value if failure.category else "AMBIGUOUS",
+                "error": failure.message,
+            },
+        )
+        await _record_outcome(
+            claimed.id, wa_message_id=None, failure=failure, attempt_count=claimed.attempt_count
+        )
+        return True
+
+    wa_message_id = _extract_wa_message_id(response)
+    if wa_message_id is None:
+        # 2xx received but no usable wamid — AMBIGUOUS, never SENT.
+        logger.warning(
+            "whatsapp_outbound_worker.accepted_without_wamid",
+            extra={"outbound_send_id": str(claimed.id)},
+        )
+        await _record_outcome(
+            claimed.id,
+            wa_message_id=None,
+            failure=_ClassifiedFailure(None, "2xx response without a valid wamid"),
+            attempt_count=claimed.attempt_count,
+        )
+        return True
+
+    logger.info(
+        "whatsapp_outbound_worker.sent",
+        extra={"outbound_send_id": str(claimed.id), "wa_message_id": wa_message_id},
+    )
+    await _record_outcome(claimed.id, wa_message_id=wa_message_id, failure=None, attempt_count=claimed.attempt_count)
+    # H3-4, fast path: reconstruct in the SAME pass, right after the outcome
+    # that made it possible is durably committed. See module docstring for
+    # the second, crash-recovery path (`run_once`'s own
+    # `list_sent_pending_reconstruction` sweep, below) that covers a crash
+    # between the line above and this one.
+    await _reconstruct_one(claimed.id)
+    return True
+
+
+async def _recover_one(outbound_send_id: uuid.UUID, *, stale_before: datetime) -> bool:
+    """H3-6-C: the stale-`SENDING` recovery, in its own short,
+    immediately-committed transaction — same "atomic transition, then get
+    out" shape as `_claim`/`_requeue_one`. A `None` result from
+    `recover_stale_sending` (row no longer eligible — already recovered by
+    a concurrent pass, or resolved to a real outcome in the meantime) is
+    expected, not an error.
+
+    H3-6-E: returns whether a recovery actually occurred, purely for
+    `run_once`'s pass-level summary.
+    """
+    async with database.session_scope() as session:
+        recovered = await WhatsAppOutboundSendRepository(session).recover_stale_sending(
+            outbound_send_id, stale_before=stale_before
+        )
+    if recovered is None:
+        return False
+    logger.info(
+        "whatsapp_outbound_worker.outbound_stale_sending_recovered",
+        extra={
+            "outbound_send_id": str(outbound_send_id),
+            "attempt_count": recovered.attempt_count,
+            "claimed_at": recovered.claimed_at.isoformat() if recovered.claimed_at else None,
+            "stale_before": stale_before.isoformat(),
+            "reason": recovered.last_error,
+        },
+    )
+    return True
+
+
+async def _requeue_one(outbound_send_id: uuid.UUID, *, max_attempts: int) -> bool:
+    """H3-6-B: the retry-requeue, in its own short, immediately-committed
+    transaction — same "atomic transition, then get out" shape as `_claim`.
+    A `None` result from `requeue_failed` (row no longer eligible — already
+    requeued by a concurrent pass, attempt budget changed, no longer due,
+    etc.) is expected, not an error; nothing further happens for it this
+    pass, since the normal `QUEUED` sweep below will pick it up once it
+    genuinely is `QUEUED`.
+
+    H3-6-E: returns whether a requeue actually occurred, purely for
+    `run_once`'s pass-level summary.
+    """
+    async with database.session_scope() as session:
+        requeued = await WhatsAppOutboundSendRepository(session).requeue_failed(
+            outbound_send_id, max_attempts=max_attempts
+        )
+    if requeued is None:
+        return False
+    logger.info(
+        "whatsapp_outbound_worker.outbound_retry_requeued",
+        extra={
+            "outbound_send_id": str(outbound_send_id),
+            "attempt_count": requeued.attempt_count,
+            "max_attempts": max_attempts,
+            "failure_category": (
+                parse_failure_category(requeued.last_error).value
+                if parse_failure_category(requeued.last_error)
+                else None
+            ),
+            "next_retry_at": requeued.next_retry_at.isoformat() if requeued.next_retry_at else None,
+        },
+    )
+    return True
+
+
+async def run_once(*, settings: Settings | None = None) -> int:
+    """Process, in order: one batch of stale `SENDING` rows (H3-6-C's
+    recovery sweep — transitions each straight to `UNKNOWN`, never calling
+    Meta), THEN one batch of due, retryable `FAILED` rows (H3-6-B's retry
+    sweep — requeues each straight back to `QUEUED`, never calling Meta
+    itself), THEN one batch of `QUEUED` rows, THEN one batch of `SENT` rows
+    still missing their `conversation_messages` reconstruction (H3-4's
+    crash-recovery sweep — see module docstring). Returns how many
+    candidates were attempted across all four, not how many succeeded —
+    split out from `run_forever` so tests can drive exactly one pass
+    deterministically, same reasoning as every other worker's own
+    `run_once` in this codebase.
+
+    Stale-recovery runs first (rather than, say, last) purely because it's
+    the most conservative sweep — recovering an abandoned claim to
+    `UNKNOWN` can never interact with or be raced by any of the other three
+    sweeps in a way that matters; ordering it first just means a row that
+    genuinely IS abandoned stops being a candidate for anything else as
+    early as possible in the pass. The retry sweep still runs before the
+    `QUEUED` sweep so a row it requeues in THIS pass is immediately
+    eligible for that sweep in the same pass — not a correctness
+    requirement (the next pass would pick it up regardless), just avoids an
+    unnecessary extra poll-interval's delay.
+
+    H3-6-E: logs one pass-level `run_once_summary` event with per-sweep
+    candidate/acted-on counts — but ONLY when at least one candidate existed
+    across all four sweeps, so an idle poll (the common case) produces zero
+    log lines, not noise. Every count here comes for free from the loops
+    already running (`len()` of a list already fetched, or a running tally
+    of each helper's own boolean return) — no extra `COUNT(*)` query is
+    issued merely for this log line.
+    """
+    settings = settings or get_settings()
+
+    stale_before = datetime.now(timezone.utc) - timedelta(
+        seconds=settings.whatsapp_outbound_sending_stale_timeout_seconds
+    )
+    async with database.session_scope() as session:
+        stale_sending_ids = [
+            row.id
+            for row in await WhatsAppOutboundSendRepository(session).list_stale_sending(
+                stale_before=stale_before, limit=settings.whatsapp_outbound_batch_size
+            )
+        ]
+    stale_sending_recovered = sum(
+        [await _recover_one(outbound_send_id, stale_before=stale_before) for outbound_send_id in stale_sending_ids]
+    )
+
+    async with database.session_scope() as session:
+        retry_due_ids = [
+            row.id
+            for row in await WhatsAppOutboundSendRepository(session).list_retry_due(
+                max_attempts=settings.whatsapp_outbound_max_attempts, limit=settings.whatsapp_outbound_batch_size
+            )
+        ]
+    retry_requeued = sum(
+        [
+            await _requeue_one(outbound_send_id, max_attempts=settings.whatsapp_outbound_max_attempts)
+            for outbound_send_id in retry_due_ids
+        ]
+    )
+
+    async with database.session_scope() as session:
+        queued_ids = [
+            row.id for row in await WhatsAppOutboundSendRepository(session).list_queued(
+                limit=settings.whatsapp_outbound_batch_size
+            )
+        ]
+    queued_processed = sum([await _process_one(outbound_send_id) for outbound_send_id in queued_ids])
+
+    async with database.session_scope() as session:
+        pending_reconstruction_ids = [
+            row.id
+            for row in await WhatsAppOutboundSendRepository(session).list_sent_pending_reconstruction(
+                limit=settings.whatsapp_outbound_batch_size
+            )
+        ]
+    sent_reconstructed = sum(
+        [await _reconstruct_one(outbound_send_id) for outbound_send_id in pending_reconstruction_ids]
+    )
+
+    total = len(stale_sending_ids) + len(retry_due_ids) + len(queued_ids) + len(pending_reconstruction_ids)
+    if total > 0:
+        logger.info(
+            "whatsapp_outbound_worker.run_once_summary",
+            extra={
+                "stale_sending_candidates": len(stale_sending_ids),
+                "stale_sending_recovered": stale_sending_recovered,
+                "retry_due_candidates": len(retry_due_ids),
+                "retry_requeued": retry_requeued,
+                "queued_candidates": len(queued_ids),
+                "queued_processed": queued_processed,
+                "sent_reconstruction_candidates": len(pending_reconstruction_ids),
+                "sent_reconstructed": sent_reconstructed,
+            },
+        )
+
+    return total
+
+
+async def run_forever() -> None:
+    settings = get_settings()
+    configure_logging(f"{settings.service_name}.whatsapp-outbound-worker", settings.log_level)
+
+    heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=database.check_connection))
+    logger.info(
+        "whatsapp_outbound_worker.started",
+        extra={"poll_interval": settings.whatsapp_outbound_poll_interval_seconds},
+    )
+
+    try:
+        while True:
+            processed = await run_once(settings=settings)
+            if processed == 0:
+                await asyncio.sleep(settings.whatsapp_outbound_poll_interval_seconds)
+    finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
+        await whatsapp_client.close()
+        await redis_client.close()
+        await database.dispose()
+
+
+if __name__ == "__main__":
+    asyncio.run(run_forever())

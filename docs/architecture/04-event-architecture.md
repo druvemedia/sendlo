@@ -114,7 +114,7 @@ subclasses and `EVENT_REGISTRY` entries.
 |---|---|---|
 | `contact.*` | `contact.created`, `contact.updated`, `contact.identity_linked`, `contact.merged` | Core Platform Service |
 | `conversation.*` | `conversation.started`, `conversation.message_received`, `conversation.message_sent` | Core Platform Service / Channel adapters |
-| `whatsapp.*` | `whatsapp.message.received`, `whatsapp.message.sent`, `whatsapp.message.delivered`, `whatsapp.message.read` | WhatsApp channel (future, not built) |
+| `whatsapp.*` | **Built (Phase 1A–1D, different naming than this namespace):** `whatsapp_message.received`, `whatsapp_message.status_updated` — see `06-channel-architecture.md` §3 and `whatsapp-service`'s own event consumer. **Future (not built):** the generalized `whatsapp.message.sent`/`whatsapp.message.delivered`/`whatsapp.message.read` names shown here, and migrating the built events onto this namespace's convention. | WhatsApp channel (`whatsapp-service`, in progress) |
 | `appointment.*` | `appointment.created`, `appointment.completed`, `appointment.cancelled` | Core Platform Service |
 | `order.*` | `order.created`, `order.paid`, `order.shipped`, `order.delivered` | Core Platform Service |
 | `invoice.*` | `invoice.created`, `invoice.paid` | Core Platform Service (business invoices) or `payment-service` (billing invoices) — see `03-data-architecture.md` §2 for which is which |

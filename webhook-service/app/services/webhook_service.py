@@ -1,6 +1,48 @@
 """Business logic for Meta's webhook verification challenge and incoming
 comment events. Routes call this; signature verification, payload parsing,
 and dedup all live here so the route itself stays a thin HTTP adapter.
+
+WA-1 (C1) — webhook dedup durability: every `_store_*_if_new` method used to
+claim a Redis idempotency key (`acquire_idempotency_lock`, a SETNX) BEFORE
+attempting the DB insert. All five handlers for one incoming POST share a
+single `AsyncSession` that only commits once, implicitly, at the very end
+of the FastAPI dependency's lifecycle (`get_db` -> `Database.get_session`)
+— *after* the route function returns, i.e. after every handler has already
+run. That meant: if the DB insert for one item raised anything other than
+`IntegrityError` (a connection drop, a transient error), or if a *later*
+item in the same POST failed and rolled back the whole shared transaction,
+the Redis key for an already-"claimed" item was left set with nothing ever
+durably stored in Postgres. Meta's retry of the identical payload would
+then be silently swallowed by the Redis fast path for up to 24h, with zero
+record ever created — the exact "silent inbound-message loss" the audit
+flagged as critical. A `RedisClient.acquire_idempotency_lock` failure (Redis
+itself unreachable) was *also* uncaught, taking down comment, DM, postback,
+AND WhatsApp webhook ingestion for every event type at once, even though
+every one of them already has a DB-level unique index that alone is
+sufficient for idempotency (see `app/models/event.py`).
+
+The fix inverts the dependency, and is now the invariant for every event
+type this service ever ingests:
+
+- Redis is read-only here (`_is_marked_processed`, a plain GET) — a hit
+  skips a redundant DB attempt; a miss, OR any Redis error at all, falls
+  through to the DB attempt, which is always safe (idempotent via the
+  unique index) regardless of Redis's answer. Redis can never again cause
+  ingestion to fail.
+- Redis is only ever WRITTEN (`_mark_processed`) after `finalize()`'s
+  explicit commit has actually succeeded for the whole POST — never
+  before. A failure anywhere before that point (this item, or any other
+  item in the same POST) means no Redis key was ever set for it, so a
+  retry safely re-attempts the DB insert (a correct no-op if it turns out
+  the row already exists, a correct fresh insert if it doesn't).
+- `create_if_not_duplicate`'s own DB unique constraints remain the sole
+  correctness/idempotency authority, exactly as this module's comments
+  already claimed before this fix made that claim actually true.
+
+`POST /webhook`'s route MUST call `finalize()` exactly once, with every
+`Event` returned by all five `handle_*_webhooks` calls, after all of them
+have run and before the response is built — see
+`app/api/v1/webhook.py::receive_webhook`.
 """
 
 import hashlib
@@ -59,6 +101,51 @@ class MetaWebhookService:
         if mode != "subscribe" or verify_token != self._settings.meta_verify_token or challenge is None:
             raise ForbiddenException("Webhook verification failed")
         return challenge
+
+    async def finalize(self, created_events: list[Event]) -> None:
+        """WA-1 (C1): must be called exactly once per `POST /webhook`, after
+        every `handle_*_webhooks` call has returned, with the concatenation
+        of everything they returned — before the response is built. See
+        this module's own docstring for why the ordering here (commit,
+        *then* mark) is the actual fix, not an optimization.
+        """
+        await self._events.commit()
+        for event in created_events:
+            await self._mark_processed(event.payload_fingerprint)
+
+    async def _is_marked_processed(self, fingerprint: str) -> bool:
+        """Read-only fast-path pre-check. Never a claim — a hit means a
+        PRIOR request's `finalize()` already committed this fingerprint's
+        row, so this one can skip the (safe, idempotent, but redundant) DB
+        attempt. A miss, or any Redis error at all, simply falls through to
+        that DB attempt — Redis can never cause ingestion to fail, only
+        skip a redundant round trip when it's available and warm.
+        """
+        try:
+            return bool(await self._redis.client.get(f"idempotency:webhook_event:{fingerprint}"))
+        except Exception as exc:  # noqa: BLE001 - Redis must never gate ingestion, see module docstring
+            logger.warning(
+                "webhook.redis_precheck_failed",
+                extra={"fingerprint": fingerprint, "error_type": type(exc).__name__},
+            )
+            return False
+
+    async def _mark_processed(self, fingerprint: str) -> None:
+        """Best-effort only — called exclusively from `finalize()`, strictly
+        after that method's own commit has already succeeded, so a failure
+        here can never lose a durably-stored event; it can only cost one
+        avoidable DB attempt the next time Meta retries this fingerprint.
+        Never raises.
+        """
+        try:
+            await self._redis.client.set(
+                f"idempotency:webhook_event:{fingerprint}", "1", ex=IDEMPOTENCY_TTL_SECONDS
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort, see docstring
+            logger.warning(
+                "webhook.redis_mark_processed_failed",
+                extra={"fingerprint": fingerprint, "error_type": type(exc).__name__},
+            )
 
     async def handle_comment_webhooks(
         self, *, raw_body: bytes, signature_header: str | None
@@ -172,12 +259,8 @@ class MetaWebhookService:
     async def _store_comment_if_new(self, *, payload: dict, comment: ParsedComment) -> Event | None:
         fingerprint = _fingerprint(comment.raw_change)
 
-        # Fast path: a Redis pre-check avoids a DB round-trip for the common
-        # case of Meta retrying a delivery already durably stored.
-        is_new = await self._redis.acquire_idempotency_lock(
-            f"webhook_event:{fingerprint}", ttl_seconds=IDEMPOTENCY_TTL_SECONDS
-        )
-        if not is_new:
+        # Fast path only (WA-1, C1) — never a claim. See module docstring.
+        if await self._is_marked_processed(fingerprint):
             logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
             return None
 
@@ -202,10 +285,7 @@ class MetaWebhookService:
     async def _store_message_if_new(self, *, payload: dict, message: ParsedMessage) -> Event | None:
         fingerprint = _fingerprint(message.raw_messaging)
 
-        is_new = await self._redis.acquire_idempotency_lock(
-            f"webhook_event:{fingerprint}", ttl_seconds=IDEMPOTENCY_TTL_SECONDS
-        )
-        if not is_new:
+        if await self._is_marked_processed(fingerprint):
             logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
             return None
 
@@ -227,10 +307,7 @@ class MetaWebhookService:
     ) -> Event | None:
         fingerprint = _fingerprint(message.raw_message)
 
-        is_new = await self._redis.acquire_idempotency_lock(
-            f"webhook_event:{fingerprint}", ttl_seconds=IDEMPOTENCY_TTL_SECONDS
-        )
-        if not is_new:
+        if await self._is_marked_processed(fingerprint):
             logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
             return None
 
@@ -255,10 +332,7 @@ class MetaWebhookService:
     ) -> Event | None:
         fingerprint = _fingerprint(status.raw_status)
 
-        is_new = await self._redis.acquire_idempotency_lock(
-            f"webhook_event:{fingerprint}", ttl_seconds=IDEMPOTENCY_TTL_SECONDS
-        )
-        if not is_new:
+        if await self._is_marked_processed(fingerprint):
             logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
             return None
 
@@ -279,10 +353,7 @@ class MetaWebhookService:
     async def _store_postback_if_new(self, *, payload: dict, postback: ParsedPostback) -> Event | None:
         fingerprint = _fingerprint(postback.raw_messaging)
 
-        is_new = await self._redis.acquire_idempotency_lock(
-            f"webhook_event:{fingerprint}", ttl_seconds=IDEMPOTENCY_TTL_SECONDS
-        )
-        if not is_new:
+        if await self._is_marked_processed(fingerprint):
             logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
             return None
 

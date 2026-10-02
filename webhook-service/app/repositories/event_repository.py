@@ -20,6 +20,22 @@ class EventRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def commit(self) -> None:
+        """WA-1 (C1): `MetaWebhookService.finalize()`'s explicit commit
+        point, called once per webhook POST after every event in that POST
+        has been inserted — strictly *before* any Redis fast-path marker is
+        written for any of them. The per-request session (`get_db`) only
+        commits implicitly at the very end of the FastAPI dependency's own
+        lifecycle, which is *after* the route returns; without this, a
+        Redis marker written any earlier would claim durability the DB
+        transaction hadn't actually reached yet. See
+        `app/services/webhook_service.py`'s module docstring for the full
+        reasoning. The dependency's own later commit then simply commits an
+        empty follow-up transaction — a safe no-op, same pattern already
+        used by `whatsapp-service`'s `ConversationService._commit_before_publish`.
+        """
+        await self._session.commit()
+
     async def create_if_not_duplicate(
         self,
         *,

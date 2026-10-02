@@ -11,7 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.whatsapp_account import WhatsAppAccount
 from sendlo_shared.exceptions import ConflictException
 
-_ALREADY_CONNECTED_MESSAGE = "This WhatsApp phone number is already connected to another Sendlo workspace."
+# Covers both an actively connected number AND a previously-connected-but-
+# now-disconnected one (WA-1, C2) — the wording deliberately doesn't say
+# "is connected", since it's also raised when it currently isn't.
+_ALREADY_CONNECTED_MESSAGE = (
+    "This WhatsApp phone number is already connected to another Sendlo workspace, or was previously."
+)
 
 
 class WhatsAppAccountRepository:
@@ -31,16 +36,29 @@ class WhatsAppAccountRepository:
         verified_name: str | None,
     ) -> WhatsAppAccount:
         """Create or update the row for `phone_number_id` (idempotent
-        connect/reconnect for the SAME owner, or reconnect of a currently-
-        disconnected number by ANY owner) — raises `ConflictException` if the
-        number is actively connected to a *different* `user_id`. Same
-        row-lock-then-upsert shape as
+        connect/reconnect for the SAME owner) — raises `ConflictException`
+        if the number was ever connected to a *different* `user_id`, whether
+        currently connected or not. Same row-lock-then-upsert shape as
         `GmbAccountRepository.upsert_by_google_user_id` — see that method's
         docstring for the full race-condition reasoning.
+
+        WA-1 (C2): this used to only block a reconnect by a different user
+        while the number was still `connected=True`, which let a
+        DISCONNECTED number silently change `user_id` to a brand new owner
+        — the number's existing `Conversation` rows (looked up only by
+        `(whatsapp_account_id, contact_wa_id)`, never by `user_id`, see
+        `ConversationRepository.get_or_create`) stayed attributed to the OLD
+        owner, who then kept receiving the new owner's customer's messages
+        indefinitely, while the new owner's own realtime notifications
+        pointed at a conversation their own REST calls 404 on. Blocking ANY
+        cross-user reconnect — connected or not — closes that hole. This
+        does not implement number transfer between accounts; that remains a
+        deliberate, unbuilt product decision (see the WA-1 plan's open
+        questions), not something this method silently allows.
         """
         account = await self.get_locked_by_phone_number_id(phone_number_id)
 
-        if account is not None and account.connected and account.user_id != user_id:
+        if account is not None and account.user_id != user_id:
             raise ConflictException(_ALREADY_CONNECTED_MESSAGE)
 
         is_new = account is None

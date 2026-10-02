@@ -52,6 +52,14 @@ async def receive_webhook(
 
     Deliberately does not match/send DMs here — only records a PENDING
     outbox row; the Milestone 6 worker does everything downstream of that.
+
+    WA-1 (C1): `webhook_service.finalize()` is called exactly once here,
+    after every `handle_*_webhooks` call, with everything they created —
+    it explicitly commits the durable rows and only then marks their
+    fingerprints in Redis's fast-path cache. See `MetaWebhookService`'s
+    module docstring for why this ordering (and doing it once here, not
+    inside each individual handler) is the actual fix for the audit's C1
+    finding, not a stylistic change.
     """
     raw_body = await request.body()
     signature_header = request.headers.get("X-Hub-Signature-256")
@@ -81,15 +89,15 @@ async def receive_webhook(
     created_whatsapp_statuses = await webhook_service.handle_whatsapp_status_webhooks(
         raw_body=raw_body, signature_header=signature_header
     )
+
+    all_created = (
+        created_comments + created_messages + created_postbacks + created_whatsapp_messages + created_whatsapp_statuses
+    )
+    await webhook_service.finalize(all_created)
+
     return success_response(
         message="ok",
-        data={
-            "events_recorded": len(created_comments)
-            + len(created_messages)
-            + len(created_postbacks)
-            + len(created_whatsapp_messages)
-            + len(created_whatsapp_statuses)
-        },
+        data={"events_recorded": len(all_created)},
     )
 
 

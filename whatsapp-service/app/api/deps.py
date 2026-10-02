@@ -12,6 +12,7 @@ from app.db.session import get_db
 from app.repositories.conversation_message_repository import ConversationMessageRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
+from app.repositories.whatsapp_outbound_send_repository import WhatsAppOutboundSendRepository
 from app.services.account_service import WhatsAppAccountService
 from app.services.admin_purge_service import AdminPurgeService
 from app.services.conversation_service import ConversationService
@@ -37,6 +38,10 @@ def get_conversation_service(db: AsyncSession = Depends(get_db)) -> Conversation
         messages_repo=ConversationMessageRepository(db),
         whatsapp_client=whatsapp_client,
         redis_client=redis_client,
+        # H3-5-B: only `queue_outbound_send` needs this — `send_reply` and
+        # every other existing method on this service are unaffected by its
+        # presence, same optionality posture as `whatsapp_client` above.
+        outbound_sends_repo=WhatsAppOutboundSendRepository(db),
     )
 
 
@@ -71,4 +76,7 @@ def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeSer
         conversation_repo=ConversationRepository(db),
         message_repo=ConversationMessageRepository(db),
         redis_client=redis_client,
+        # H3-6-P0: must be purged before messages/conversations — see
+        # AdminPurgeService's own module docstring for the FK ordering.
+        outbound_sends_repo=WhatsAppOutboundSendRepository(db),
     )

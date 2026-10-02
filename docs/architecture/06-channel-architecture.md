@@ -83,51 +83,61 @@ the Google shape than the Instagram shape — worth deciding explicitly when
 that work is scoped, not defaulting to copying instagram-service's pattern
 just because it's more heavily used today.
 
-## 3. Where WhatsApp will fit (placement only — not implemented)
+## 3. WhatsApp today, and what's still ahead
 
-Per `AGENTS.md` §10, this is explicitly a "where," not a "how," and no
-WhatsApp code is written as part of this task.
+`whatsapp-service` exists and is in active, phased development (per
+`AGENTS.md` §10 — each further phase still needs its scope confirmed
+before starting). What's built today (Phase 1A–1D) vs. still ahead:
 
 ```mermaid
 flowchart TB
     Meta2["Meta / WhatsApp Business Platform"]
 
-    subgraph WAChannel["whatsapp-service (future, not built)"]
-        WAOAuth["WABA connection / phone number management"]
-        WAWebhook["Inbound webhook ingestion\n(same outbox pattern as webhook-service)"]
-        WATemplates["Template sync"]
-        WASend["Send action\n(session messages + template messages)"]
+    subgraph WAChannel["whatsapp-service (Phase 1A-1D, built)"]
+        WAConnect["Manual account connection\n(pasted System User token + WABA id +\nphone_number_id — no Embedded Signup yet)"]
+        WAInbox["Authenticated inbox +\nmanual-reply API"]
+        WARealtime["Realtime WebSocket\nnotification channel"]
     end
 
-    Meta2 -->|webhook| WAWebhook
-    WAWebhook -->|"whatsapp.message.received event"| Bus[[sendlo.events]]
-    Bus --> Core["Contact Core\n(resolve/create Contact +\nwhatsapp contact_identity)"]
-    Bus --> FlowRuntime["Flow Runtime\n(trigger a flow on inbound message)"]
-    FlowRuntime -->|"send action via\nChannel Framework contract"| WASend
-    WASend --> Meta2
+    subgraph WAFuture["whatsapp-service (not yet built)"]
+        WAOAuth["Embedded Signup / OAuth"]
+        WATemplates["Template sync + send"]
+        WAQueue["Outbound queue"]
+    end
+
+    Meta2 -->|webhook| WebhookSvc["webhook-service\n(HMAC verify -> outbox)"]
+    WebhookSvc -->|"whatsapp_message.received /\nwhatsapp_message.status_updated"| Bus[[sendlo.events]]
+    Bus --> WAConnect
+    Bus --> WAInbox
+    WAInbox --> WARealtime
+    WAChannel -.->|"still to be wired"| Core["Contact Core\n(not built)"]
+    WAFuture -.->|"still to be wired"| FlowRuntime["Flow Runtime\n(not built)"]
 ```
 
-Expected shape when this is eventually built (from the product vision,
-not yet designed in detail):
+Expected shape for what's still ahead (from the product vision, not yet
+designed in detail):
 
-- A new service, `whatsapp-service`, following the same skeleton every
-  existing service already uses (`app_factory.create_app`, its own
-  schema, its own Alembic history, its own Dockerfile/worker containers).
-- Inbound ingestion reuses `webhook-service`'s exact pattern — a strong
-  candidate for actually **generalizing `webhook-service` into a shared,
-  reusable ingestion pattern** (a library function, not a shared runtime)
-  rather than copy-pasting it, once a second webhook-based channel is
-  actually being built.
+- Inbound webhook ingestion already reuses `webhook-service`'s exact
+  pattern (raw-body HMAC verification → durable outbox row → separate
+  worker → typed event) — this is built, not just planned. Whether to
+  actually **generalize `webhook-service` into a shared, reusable
+  ingestion pattern** (a library function, not a shared runtime) rather
+  than having kept the WhatsApp-specific parsing/handling alongside the
+  Instagram-specific parsing/handling in the same service remains an open
+  question, not yet decided.
 - Template sync, rate limits, and compliance requirements are
-  WhatsApp-specific concerns that live entirely inside `whatsapp-service`,
-  never leaking into the Flow Engine or Contact Core.
-- Everything downstream (appointment booking, food ordering, payment
-  links, invoice delivery) is expressed as **flows** using the generic
-  node contract — WhatsApp-specific work is only the channel adapter
-  itself (OAuth, send, receive, templates), not the business logic on top
-  of it. A salon's "select service → select staff → select date → select
-  time → payment → confirmation → reminder" flow is the same kind of flow
-  object regardless of which channel triggers it.
+  WhatsApp-specific concerns that belong entirely inside `whatsapp-service`,
+  never leaking into the Flow Engine or Contact Core — none of this is
+  built yet.
+- Contact Core and the Flow Runtime (automation triggers/actions) do not
+  exist yet in this codebase (see `08-contact-architecture.md` and
+  `05-automation-architecture.md`), so `whatsapp-service` cannot yet be
+  wired into either. Everything downstream of that (appointment booking,
+  food ordering, payment links, invoice delivery) is meant to eventually
+  be expressed as **flows** using the generic node contract — WhatsApp-
+  specific work would then only be the channel adapter itself (OAuth,
+  send, receive, templates), not the business logic on top of it — but
+  this is target design, not current behavior.
 
 ## 4. Future channel extension model
 

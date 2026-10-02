@@ -214,17 +214,18 @@ def parse_whatsapp_message_events(payload: dict) -> list[ParsedWhatsAppMessage]:
     dispatch needed at the caller.
 
     Meta's `value` can carry `messages[]` (this function) or `statuses[]`
-    (delivery/read receipts — a later phase's scope, silently not parsed by
-    this function; `"messages" not in value` skips a pure-status `changes[]`
-    item without erroring, same "ignore what this pipeline doesn't act on
-    yet" posture as `parse_comment_events`/`parse_message_events` skipping
-    fields/shapes they don't recognize).
+    (delivery/read receipts — parsed by the sibling `parse_whatsapp_status_events`
+    function below, Phase 1C); `"messages" not in value` skips a pure-status
+    `changes[]` item without erroring, same "ignore what this pipeline
+    doesn't act on" posture as `parse_comment_events`/`parse_message_events`
+    skipping fields/shapes they don't recognize.
 
     Only `type == "text"` messages get an extracted `message_text` — every
     other type (image/audio/video/document/location/interactive/button/...)
     is still recorded (id, sender, type, raw payload) with `message_text=None`,
     per the "ignore unsupported event types safely rather than failing the
-    entire webhook" requirement; rich-media extraction is later-phase scope.
+    entire webhook" requirement; rich-media extraction is unbuilt (not
+    scheduled to a phase yet).
     """
     parsed: list[ParsedWhatsAppMessage] = []
 

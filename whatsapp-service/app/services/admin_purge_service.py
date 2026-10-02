@@ -17,10 +17,15 @@ stale cache entry pointing at a deleted account would otherwise let a
 future inbound webhook for that phone number resolve to a `whatsapp_account_id`
 that no longer exists).
 
-Ordering: `ConversationMessage` before `Conversation` before
-`WhatsAppAccount` (FKs, no `ondelete=CASCADE`) — see each repository
-method's own docstring. Idempotent — repeating this for a user with
-nothing left is a safe no-op, required for saga step retry.
+Ordering: `WhatsAppOutboundSend` before `ConversationMessage` before
+`Conversation` before `WhatsAppAccount` (FKs, no `ondelete=CASCADE`) — see
+each repository method's own docstring. `WhatsAppOutboundSend` was added
+here in H3-6-P0: it has un-cascaded FKs into BOTH `ConversationMessage` and
+`Conversation`, so it must be purged before either of those or this saga
+step raises a Postgres FK `IntegrityError` for any user who has ever queued
+a WhatsApp send (H3-5-B) — a real, previously-latent bug found during the
+H3-6-A audit, not a hypothetical. Idempotent — repeating this for a user
+with nothing left is a safe no-op, required for saga step retry.
 """
 
 import uuid
@@ -28,6 +33,7 @@ import uuid
 from app.repositories.conversation_message_repository import ConversationMessageRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
+from app.repositories.whatsapp_outbound_send_repository import WhatsAppOutboundSendRepository
 from sendlo_shared.cache import whatsapp_account_cache_key
 from sendlo_shared.logging import get_logger
 from sendlo_shared.redis import RedisClient
@@ -43,15 +49,20 @@ class AdminPurgeService:
         conversation_repo: ConversationRepository,
         message_repo: ConversationMessageRepository,
         redis_client: RedisClient,
+        outbound_sends_repo: WhatsAppOutboundSendRepository,
     ) -> None:
         self._accounts = account_repo
         self._conversations = conversation_repo
         self._messages = message_repo
         self._redis = redis_client
+        self._outbound_sends = outbound_sends_repo
 
     async def purge_user(self, user_id: uuid.UUID) -> dict[str, int]:
         accounts = await self._accounts.list_for_user(user_id)
 
+        # H3-6-P0: must run before both message and conversation deletion —
+        # see module docstring for the FK ordering reason.
+        outbound_sends_deleted = await self._outbound_sends.delete_for_user(user_id)
         messages_deleted = await self._messages.delete_for_user(user_id)
         conversations_deleted = await self._conversations.delete_for_user(user_id)
         accounts_deleted = await self._accounts.delete_for_user(user_id)
@@ -72,5 +83,7 @@ class AdminPurgeService:
             "whatsapp_accounts_deleted": accounts_deleted,
             "conversations_deleted": conversations_deleted,
             "conversation_messages_deleted": messages_deleted,
+            # H3-6-P0 — additive key, existing keys/order unchanged.
+            "whatsapp_outbound_sends_deleted": outbound_sends_deleted,
             "account_cache_entries_cleared": cache_cleared,
         }

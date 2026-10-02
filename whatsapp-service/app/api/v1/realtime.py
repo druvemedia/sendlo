@@ -5,9 +5,13 @@ history read, pagination, and mark-read action still goes through the
 existing REST routes in `conversations.py`. The socket exists purely so an
 already-open inbox tab learns "something changed, go refetch" without
 polling; PostgreSQL (via those REST routes) remains the only source of
-truth, and a client must always be able to fully reconstruct its state
-from REST alone — see `realtime_publisher`'s module docstring for why
-Redis Pub/Sub itself is never treated as durable.
+truth, and a client must always be able to fully reconstruct its
+conversation/message state from REST alone — see `realtime_publisher`'s
+module docstring for why Redis Pub/Sub itself is never treated as durable.
+(Current exception: unread-count state is only ever pushed live via the
+`conversation.unread_updated` event on this channel — no REST field
+exposes it today, so a client that misses that push, or never opens the
+socket, currently has no way to recover it from REST alone.)
 
 Auth: neither `WebSocket` nor `EventSource` browser APIs can set a custom
 `Authorization` header on the handshake, so a normal Bearer-JWT-

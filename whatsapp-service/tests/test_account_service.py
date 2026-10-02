@@ -106,6 +106,60 @@ async def test_owner_reconnecting_own_number_still_works(db_session):
     assert second_account.connected is True
 
 
+async def test_owner_reconnecting_own_disconnected_number_still_works(db_session):
+    """The same-owner path must keep working even after an explicit
+    disconnect — WA-1 (C2) only blocks a DIFFERENT user's reconnect."""
+    client = FakeWhatsAppClient()
+    service = _make_service(db_session, client)
+    user_id = uuid.uuid4()
+
+    account = await service.connect(
+        user_id=user_id, waba_id="waba-1", phone_number_id="phone-owner-redisconnect", access_token="token-1"
+    )
+    await service.disconnect(user_id=user_id, account_id=account.id)
+
+    reconnected = await service.connect(
+        user_id=user_id, waba_id="waba-1", phone_number_id="phone-owner-redisconnect", access_token="token-2"
+    )
+
+    assert reconnected.id == account.id
+    assert reconnected.connected is True
+
+
+async def test_different_user_cannot_reconnect_a_disconnected_number(db_session):
+    """WA-1 (C2): the actual gap the audit found — a DISCONNECTED number
+    must not silently change owners. Before this fix, this reassigned the
+    account row to the new user while leaving its existing conversations
+    attributed to the old owner (cross-tenant exposure)."""
+    shared_client = FakeWhatsAppClient()
+    original_owner_id = uuid.uuid4()
+    owner_service = _make_service(db_session, shared_client)
+    original_account = await owner_service.connect(
+        user_id=original_owner_id,
+        waba_id="waba-1",
+        phone_number_id="phone-cross-user-reconnect",
+        access_token="token-1",
+    )
+    await owner_service.disconnect(user_id=original_owner_id, account_id=original_account.id)
+
+    new_user_id = uuid.uuid4()
+    new_user_service = _make_service(db_session, shared_client)
+
+    with pytest.raises(ConflictException):
+        await new_user_service.connect(
+            user_id=new_user_id,
+            waba_id="waba-1",
+            phone_number_id="phone-cross-user-reconnect",
+            access_token="token-2",
+        )
+
+    # The blocked attempt must not have mutated the existing row at all.
+    accounts = await owner_service.list_accounts(user_id=original_owner_id)
+    assert accounts[0].id == original_account.id
+    assert accounts[0].connected is False
+    assert accounts[0].user_id == original_owner_id
+
+
 async def test_disconnect_marks_account_disconnected(db_session):
     client = FakeWhatsAppClient()
     service = _make_service(db_session, client)

@@ -12,7 +12,7 @@ import pytest_asyncio
 
 from app.core.config import get_settings
 from app.repositories.event_repository import EventRepository
-from app.services.webhook_service import MetaWebhookService
+from app.services.webhook_service import MetaWebhookService, _fingerprint
 from sendlo_shared.exceptions import ForbiddenException
 from sendlo_shared.redis import RedisClient
 
@@ -115,11 +115,22 @@ async def test_invalid_signature_is_rejected(db_session):
 
 @pytest.mark.asyncio
 async def test_retried_delivery_is_deduped_via_redis(db_session):
+    """WA-1 (C1): the Redis fast path only ever marks a fingerprint AFTER
+    `finalize()`'s own commit — without calling it here (as a real request
+    would, exactly once, via `POST /webhook`), nothing would ever be in
+    Redis and this test would silently start exercising the DB-constraint
+    fallback instead of what its name claims to test. See
+    `MetaWebhookService`'s module docstring.
+    """
     service = _make_service(db_session)
     body = json.dumps(_payload("comment-retry-1")).encode("utf-8")
     signature = _sign(body)
 
     first = await service.handle_comment_webhooks(raw_body=body, signature_header=signature)
+    await service.finalize(first)
+    fingerprint = first[0].payload_fingerprint
+    assert await service._redis.client.get(f"idempotency:webhook_event:{fingerprint}") is not None
+
     second = await service.handle_comment_webhooks(raw_body=body, signature_header=signature)
 
     assert len(first) == 1
@@ -170,11 +181,16 @@ async def test_invalid_signature_is_rejected_for_messages(db_session):
 
 @pytest.mark.asyncio
 async def test_retried_message_delivery_is_deduped_via_redis(db_session):
+    """See `test_retried_delivery_is_deduped_via_redis`'s docstring for why
+    `finalize()` must be called here for this to genuinely exercise the
+    Redis fast path (WA-1, C1)."""
     service = _make_service(db_session)
     body = json.dumps(_message_payload("mid-retry-1")).encode("utf-8")
     signature = _sign(body)
 
     first = await service.handle_message_webhooks(raw_body=body, signature_header=signature)
+    await service.finalize(first)
+
     second = await service.handle_message_webhooks(raw_body=body, signature_header=signature)
 
     assert len(first) == 1
@@ -256,11 +272,14 @@ async def test_invalid_signature_is_rejected_for_postbacks(db_session):
 
 @pytest.mark.asyncio
 async def test_retried_postback_delivery_is_deduped_via_redis(db_session):
+    """See `test_retried_delivery_is_deduped_via_redis`'s docstring (WA-1, C1)."""
     service = _make_service(db_session)
     body = json.dumps(_postback_payload("mid-postback-retry-1")).encode("utf-8")
     signature = _sign(body)
 
     first = await service.handle_postback_webhooks(raw_body=body, signature_header=signature)
+    await service.finalize(first)
+
     second = await service.handle_postback_webhooks(raw_body=body, signature_header=signature)
 
     assert len(first) == 1
@@ -294,6 +313,158 @@ async def test_batched_payload_creates_one_event_per_comment(db_session):
     events = await service.handle_comment_webhooks(raw_body=body, signature_header=_sign(body))
 
     assert {e.comment_id for e in events} == {"batch-a", "batch-b"}
+
+
+# --- WA-1 (C1): webhook dedup durability -----------------------------------
+#
+# These test the actual fix, not just its externally-visible outcome (the
+# `_is_deduped_via_redis` tests above already cover that): Redis must never
+# be able to cause a durably-processed event to be silently lost, and a
+# Redis outage must never be able to fail ingestion at all. Uses a
+# comment payload (any event type would do — the fix is shared code) with a
+# controlled failure injected via monkeypatching, not real infra outages.
+
+
+@pytest.mark.asyncio
+async def test_db_failure_other_than_integrity_error_never_marks_redis(db_session, monkeypatch):
+    """If the DB insert raises something other than `IntegrityError` (a
+    connection drop, a transient error), the fingerprint must never be
+    marked in Redis — before this fix, it already had been (the claim
+    happened BEFORE the insert), so a retry was silently swallowed for 24h
+    with nothing ever persisted. This is the audit's core C1 finding."""
+    service = _make_service(db_session)
+    body = json.dumps(_payload("comment-db-fail-1")).encode("utf-8")
+    signature = _sign(body)
+
+    real_create_if_not_duplicate = EventRepository.create_if_not_duplicate
+
+    async def _boom(self, **kwargs):
+        raise RuntimeError("simulated transient DB error")
+
+    monkeypatch.setattr(EventRepository, "create_if_not_duplicate", _boom)
+
+    with pytest.raises(RuntimeError):
+        await service.handle_comment_webhooks(raw_body=body, signature_header=signature)
+
+    # A real request never reaches `finalize()` when a handler raises (the
+    # route's exception propagates first) — nothing should be marked.
+    fingerprint = _fingerprint(_payload("comment-db-fail-1")["entry"][0]["changes"][0])
+    probe = RedisClient(get_settings().redis_url)
+    assert await probe.client.get(f"idempotency:webhook_event:{fingerprint}") is None
+
+    # The retry (DB working again) must succeed and actually create the row
+    # — not be silently skipped.
+    monkeypatch.setattr(EventRepository, "create_if_not_duplicate", real_create_if_not_duplicate)
+    events = await service.handle_comment_webhooks(raw_body=body, signature_header=signature)
+    assert len(events) == 1
+
+
+@pytest.mark.asyncio
+async def test_whole_request_rollback_does_not_leave_an_earlier_items_fingerprint_marked(db_session, monkeypatch):
+    """A batched POST where item 2 fails must not leave item 1's fingerprint
+    marked in Redis either — the whole shared session/transaction rolls
+    back, undoing item 1's flush too, so item 1 must be safely re-creatable
+    on retry, not silently skipped."""
+    service = _make_service(db_session)
+    payload = {
+        "object": "instagram",
+        "entry": [
+            {
+                "id": "page-1",
+                "time": 1700000000,
+                "changes": [
+                    {
+                        "field": "comments",
+                        "value": {"id": "rollback-a", "text": "ok", "from": {"id": "u1"}, "media": {"id": "m1"}},
+                    },
+                    {
+                        "field": "comments",
+                        "value": {"id": "rollback-b", "text": "boom", "from": {"id": "u2"}, "media": {"id": "m1"}},
+                    },
+                ],
+            }
+        ],
+    }
+    body = json.dumps(payload).encode("utf-8")
+    signature = _sign(body)
+
+    real_create_if_not_duplicate = EventRepository.create_if_not_duplicate
+
+    async def _fail_on_second_item(self, *, comment_text=None, **kwargs):
+        if comment_text == "boom":
+            raise RuntimeError("simulated failure on the second item")
+        return await real_create_if_not_duplicate(self, comment_text=comment_text, **kwargs)
+
+    monkeypatch.setattr(EventRepository, "create_if_not_duplicate", _fail_on_second_item)
+
+    with pytest.raises(RuntimeError):
+        await service.handle_comment_webhooks(raw_body=body, signature_header=signature)
+
+    # In production, `get_db()`'s exception handler
+    # (`sendlo_shared.database.Database.get_session`) rolls the whole
+    # session back the moment the route's exception propagates — undoing
+    # item 1's already-flushed SAVEPOINT insert along with everything else,
+    # since `finalize()`'s commit was never reached. Reproduce that same
+    # boundary explicitly here; without it, the raw `db_session` fixture
+    # would leave item 1's flush sitting uncommitted-but-visible for the
+    # rest of this test, which doesn't match what a real second HTTP
+    # request would ever see.
+    await db_session.rollback()
+
+    fingerprint_a = _fingerprint(payload["entry"][0]["changes"][0])
+    probe = RedisClient(get_settings().redis_url)
+    assert await probe.client.get(f"idempotency:webhook_event:{fingerprint_a}") is None
+
+    monkeypatch.setattr(EventRepository, "create_if_not_duplicate", real_create_if_not_duplicate)
+    events = await service.handle_comment_webhooks(raw_body=body, signature_header=signature)
+    assert {e.comment_id for e in events} == {"rollback-a", "rollback-b"}
+
+
+@pytest.mark.asyncio
+async def test_redis_pre_check_failure_falls_through_to_the_db_path(db_session, monkeypatch):
+    """A Redis outage on the read side must degrade to a DB attempt, not
+    fail ingestion — before this fix, `acquire_idempotency_lock`'s
+    exception was uncaught and 500'd the whole request."""
+    redis_client = RedisClient(get_settings().redis_url)
+
+    async def _broken_get(*args, **kwargs):
+        raise ConnectionError("simulated Redis outage")
+
+    monkeypatch.setattr(redis_client.client, "get", _broken_get)
+
+    service = MetaWebhookService(
+        settings=_make_settings(), event_repo=EventRepository(db_session), redis_client=redis_client
+    )
+    body = json.dumps(_payload("comment-redis-precheck-down-1")).encode("utf-8")
+
+    events = await service.handle_comment_webhooks(raw_body=body, signature_header=_sign(body))
+
+    assert len(events) == 1
+
+
+@pytest.mark.asyncio
+async def test_redis_post_commit_marking_failure_does_not_fail_the_request(db_session, monkeypatch):
+    """A Redis outage on the write side (the post-commit marker) must not
+    fail an already-durably-committed request — `finalize()`'s Redis step
+    is best-effort only."""
+    redis_client = RedisClient(get_settings().redis_url)
+
+    async def _broken_set(*args, **kwargs):
+        raise ConnectionError("simulated Redis outage")
+
+    monkeypatch.setattr(redis_client.client, "set", _broken_set)
+
+    service = MetaWebhookService(
+        settings=_make_settings(), event_repo=EventRepository(db_session), redis_client=redis_client
+    )
+    body = json.dumps(_payload("comment-redis-postcommit-down-1")).encode("utf-8")
+
+    events = await service.handle_comment_webhooks(raw_body=body, signature_header=_sign(body))
+    await service.finalize(events)  # must not raise despite the broken Redis write
+
+    assert len(events) == 1
+    stored = await EventRepository(db_session).get_by_comment_id("comment-redis-postcommit-down-1")
+    assert stored is not None
 
 
 def _whatsapp_message_payload(
@@ -356,12 +527,16 @@ async def test_invalid_signature_is_rejected_for_whatsapp_messages(db_session):
 @pytest.mark.asyncio
 async def test_retried_whatsapp_message_delivery_is_deduped_via_redis(db_session):
     """Meta retries the byte-identical payload — the Redis fast-path must
-    catch it, same as every other pipeline."""
+    catch it, same as every other pipeline. `finalize()` must run first
+    (WA-1, C1) — see `test_retried_delivery_is_deduped_via_redis`'s
+    docstring — since the Redis marker is only ever written there."""
     service = _make_service(db_session)
     body = json.dumps(_whatsapp_message_payload("wamid.retry-1")).encode("utf-8")
     signature = _sign(body)
 
     first = await service.handle_whatsapp_message_webhooks(raw_body=body, signature_header=signature)
+    await service.finalize(first)
+
     second = await service.handle_whatsapp_message_webhooks(raw_body=body, signature_header=signature)
 
     assert len(first) == 1
@@ -370,15 +545,16 @@ async def test_retried_whatsapp_message_delivery_is_deduped_via_redis(db_session
 
 @pytest.mark.asyncio
 async def test_whatsapp_duplicate_survives_a_redis_flush_via_db_constraint(db_session):
-    """Redis said 'new' (because it was flushed between deliveries) but the
-    DB's conditional unique index on whatsapp_message_id must still catch
-    the true duplicate — same defense-in-depth already proven for comments/
-    messages/postbacks."""
+    """Even once Redis genuinely holds the marker (via `finalize()`), a
+    flush before the retry must still be caught by the DB's conditional
+    unique index on whatsapp_message_id — same defense-in-depth already
+    proven for comments/messages/postbacks."""
     service = _make_service(db_session)
     body = json.dumps(_whatsapp_message_payload("wamid.db-catch-1")).encode("utf-8")
     signature = _sign(body)
 
     first = await service.handle_whatsapp_message_webhooks(raw_body=body, signature_header=signature)
+    await service.finalize(first)
     await RedisClient(get_settings().redis_url).client.flushdb()
     second = await service.handle_whatsapp_message_webhooks(raw_body=body, signature_header=signature)
 
@@ -482,11 +658,14 @@ async def test_invalid_signature_is_rejected_for_whatsapp_statuses(db_session):
 
 @pytest.mark.asyncio
 async def test_retried_whatsapp_status_delivery_is_deduped_via_redis(db_session):
+    """See `test_retried_delivery_is_deduped_via_redis`'s docstring (WA-1, C1)."""
     service = _make_service(db_session)
     body = json.dumps(_whatsapp_status_payload("wamid.status-retry-1", "read")).encode("utf-8")
     signature = _sign(body)
 
     first = await service.handle_whatsapp_status_webhooks(raw_body=body, signature_header=signature)
+    await service.finalize(first)
+
     second = await service.handle_whatsapp_status_webhooks(raw_body=body, signature_header=signature)
 
     assert len(first) == 1
@@ -518,6 +697,7 @@ async def test_whatsapp_status_duplicate_survives_a_redis_flush_via_db_constrain
     signature = _sign(body)
 
     first = await service.handle_whatsapp_status_webhooks(raw_body=body, signature_header=signature)
+    await service.finalize(first)
     await RedisClient(get_settings().redis_url).client.flushdb()
     second = await service.handle_whatsapp_status_webhooks(raw_body=body, signature_header=signature)
 
