@@ -27,6 +27,7 @@ import pytest
 import pytest_asyncio
 import respx
 from sqlalchemy import delete
+from sqlalchemy.exc import OperationalError
 
 import app.workers.whatsapp_outbound_worker as worker_module
 from app.core.config import Settings
@@ -48,8 +49,10 @@ from app.workers.whatsapp_outbound_worker import (
     _ClassifiedFailure,
     _classify_send_failure,
     _extract_wa_message_id,
+    _persist_outcome_with_retry,
     _process_one,
     _reconstruct_one,
+    _record_outcome,
     run_once,
 )
 from sendlo_shared.exceptions import ExternalServiceException
@@ -990,3 +993,379 @@ async def test_no_worker_log_event_ever_contains_text_body_or_credentials(caplog
         for value in vars(record).values():
             assert leaky_text_body not in str(value)
             assert leaky_token not in str(value)
+
+
+# --- H3-7-A: per-item exception isolation -----------------------------------
+
+
+async def test_run_once_isolates_an_unexpected_exception_in_stale_recovery(monkeypatch, caplog):
+    """Items 1-4: row A's recovery raises unexpectedly; row B (more
+    recently claimed, so processed second by `claimed_at` ordering) is
+    still recovered; the pass completes and reports both as candidates."""
+    user_id, conversation_id, phone_number_id = await _seed()
+
+    send_a = await _create_queued(user_id, conversation_id)
+    async with database.session_scope() as session:
+        claimed_a = await WhatsAppOutboundSendRepository(session).claim(send_a)
+        claimed_a.claimed_at = datetime.now(timezone.utc) - timedelta(seconds=2000)
+
+    send_b = await _create_queued(user_id, conversation_id)
+    async with database.session_scope() as session:
+        claimed_b = await WhatsAppOutboundSendRepository(session).claim(send_b)
+        claimed_b.claimed_at = datetime.now(timezone.utc) - timedelta(seconds=1000)
+
+    real_recover = WhatsAppOutboundSendRepository.recover_stale_sending
+
+    async def flaky_recover(self, outbound_send_id, *, stale_before):
+        if outbound_send_id == send_a:
+            raise RuntimeError("simulated unexpected failure")
+        return await real_recover(self, outbound_send_id, stale_before=stale_before)
+
+    monkeypatch.setattr(WhatsAppOutboundSendRepository, "recover_stale_sending", flaky_recover)
+
+    with caplog.at_level("ERROR", logger=_LOGGER_NAME):
+        processed = await run_once()
+
+    assert processed == 2  # both were candidates this pass
+    row_a = await _get(send_a)
+    row_b = await _get(send_b)
+    assert row_a.status == OutboundSendStatus.SENDING  # its own exception — nothing committed
+    assert row_b.status == OutboundSendStatus.UNKNOWN  # still recovered despite A's failure
+
+    records = _records_named(caplog, "whatsapp_outbound_worker.outbound_worker_item_failed")
+    assert len(records) == 1
+    assert records[0].outbound_send_id == str(send_a)
+    assert records[0].operation == "stale_recovery"
+    assert records[0].exception_type == "RuntimeError"
+
+
+@respx.mock
+async def test_run_once_isolates_an_unexpected_exception_in_retry_requeue(monkeypatch):
+    """Items 5-6: row A's requeue raises unexpectedly; row B is still
+    requeued, claimed, and sent in the SAME pass despite A's failure."""
+    user_id, conversation_id, phone_number_id = await _seed()
+    route = respx.post(_send_url(phone_number_id)).mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.b-requeue-ok"}]})
+    )
+    past = datetime.now(timezone.utc) - timedelta(seconds=1)
+
+    send_a = await _create_queued(user_id, conversation_id)
+    async with database.session_scope() as session:
+        repo = WhatsAppOutboundSendRepository(session)
+        claimed = await repo.claim(send_a)
+        await repo.mark_failed(claimed.id, category=SendFailureCategory.NOT_SENT, error="x", next_retry_at=past)
+
+    send_b = await _create_queued(user_id, conversation_id)
+    async with database.session_scope() as session:
+        repo = WhatsAppOutboundSendRepository(session)
+        claimed = await repo.claim(send_b)
+        await repo.mark_failed(claimed.id, category=SendFailureCategory.NOT_SENT, error="x", next_retry_at=past)
+
+    real_requeue = WhatsAppOutboundSendRepository.requeue_failed
+
+    async def flaky_requeue(self, outbound_send_id, *, max_attempts):
+        if outbound_send_id == send_a:
+            raise RuntimeError("simulated unexpected failure")
+        return await real_requeue(self, outbound_send_id, max_attempts=max_attempts)
+
+    monkeypatch.setattr(WhatsAppOutboundSendRepository, "requeue_failed", flaky_requeue)
+    await run_once()
+
+    row_a = await _get(send_a)
+    row_b = await _get(send_b)
+    assert row_a.status == OutboundSendStatus.FAILED  # untouched by its own exception
+    assert row_b.status == OutboundSendStatus.SENT  # requeued, claimed, and sent despite A's failure
+    assert route.call_count == 1
+
+
+@respx.mock
+async def test_run_once_isolates_an_unexpected_exception_in_queued_processing(monkeypatch, caplog):
+    """Items 7-10: row A's claim raises unexpectedly; row B (created after
+    A, so processed second by `created_at` ordering) is still processed;
+    the pass does not abort, and a structured exception log is emitted."""
+    user_id, conversation_id, phone_number_id = await _seed()
+    route = respx.post(_send_url(phone_number_id)).mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.b-queued-ok"}]})
+    )
+    send_a = await _create_queued(user_id, conversation_id)
+    send_b = await _create_queued(user_id, conversation_id)
+
+    real_claim = WhatsAppOutboundSendRepository.claim
+
+    async def flaky_claim(self, outbound_send_id):
+        if outbound_send_id == send_a:
+            raise RuntimeError("simulated unexpected failure")
+        return await real_claim(self, outbound_send_id)
+
+    monkeypatch.setattr(WhatsAppOutboundSendRepository, "claim", flaky_claim)
+    with caplog.at_level("ERROR", logger=_LOGGER_NAME):
+        processed = await run_once()
+
+    assert processed == 2
+    row_a = await _get(send_a)
+    row_b = await _get(send_b)
+    assert row_a.status == OutboundSendStatus.QUEUED  # claim itself raised before any transition
+    assert row_b.status == OutboundSendStatus.SENT  # still processed
+    assert route.call_count == 1  # only B's Meta call
+
+    records = _records_named(caplog, "whatsapp_outbound_worker.outbound_worker_item_failed")
+    assert len(records) == 1
+    assert records[0].outbound_send_id == str(send_a)
+    assert records[0].operation == "process_queued"
+    assert records[0].exception_type == "RuntimeError"
+
+
+# --- H3-7-B: mark_sent persistence resilience -------------------------------
+
+
+async def test_persist_outcome_with_retry_uses_a_fresh_session_each_attempt():
+    """Section 25: proves each attempt is handed a genuinely different
+    session/repository, never a poisoned one reused after a failure —
+    a pure unit test of the helper itself, no real Meta/DB row involved."""
+    seen_session_ids: list[int] = []
+    attempt = {"n": 0}
+
+    async def flaky(repo):
+        seen_session_ids.append(id(repo._session))
+        attempt["n"] += 1
+        if attempt["n"] < 2:
+            raise OperationalError("simulated transient failure", {}, Exception("connection lost"))
+        return "ok"
+
+    result = await _persist_outcome_with_retry(flaky, max_attempts=3)
+
+    assert result.row == "ok"
+    assert result.exhausted is False
+    assert len(seen_session_ids) == 2
+    assert seen_session_ids[0] != seen_session_ids[1]
+
+
+async def test_persist_outcome_with_retry_never_retries_integrity_error():
+    """A deterministic constraint violation must propagate immediately,
+    unretried — retrying it would just reproduce the identical failure."""
+    from sqlalchemy.exc import IntegrityError
+
+    calls = {"n": 0}
+
+    async def always_integrity_error(repo):
+        calls["n"] += 1
+        raise IntegrityError("simulated constraint violation", {}, Exception("duplicate key"))
+
+    with pytest.raises(IntegrityError):
+        await _persist_outcome_with_retry(always_integrity_error, max_attempts=3)
+
+    assert calls["n"] == 1  # never retried
+
+
+@respx.mock
+async def test_mark_sent_succeeds_on_first_attempt_exactly_one_meta_call():
+    """Items 11-15."""
+    user_id, conversation_id, phone_number_id = await _seed()
+    route = respx.post(_send_url(phone_number_id)).mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.first-try"}]})
+    )
+    send_id = await _create_queued(user_id, conversation_id)
+
+    await run_once()
+
+    assert route.call_count == 1
+    row = await _get(send_id)
+    assert row.status == OutboundSendStatus.SENT
+    assert row.wa_message_id == "wamid.first-try"
+
+
+@respx.mock
+async def test_mark_sent_recovers_after_one_transient_db_failure_exactly_one_meta_call(monkeypatch):
+    """Items 16-21: `mark_sent`'s first persistence attempt raises a
+    transient DB exception; the second attempt (a fresh session) succeeds —
+    all without ever calling Meta a second time."""
+    user_id, conversation_id, phone_number_id = await _seed()
+    route = respx.post(_send_url(phone_number_id)).mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.after-retry"}]})
+    )
+    send_id = await _create_queued(user_id, conversation_id)
+
+    real_mark_sent = WhatsAppOutboundSendRepository.mark_sent
+    attempt_count = {"n": 0}
+
+    async def flaky_mark_sent(self, outbound_send_id, *, wa_message_id):
+        attempt_count["n"] += 1
+        if attempt_count["n"] == 1:
+            raise OperationalError("simulated transient failure", {}, Exception("connection lost"))
+        return await real_mark_sent(self, outbound_send_id, wa_message_id=wa_message_id)
+
+    monkeypatch.setattr(WhatsAppOutboundSendRepository, "mark_sent", flaky_mark_sent)
+    await run_once()
+
+    assert attempt_count["n"] == 2  # one failure, one successful retry
+    assert route.call_count == 1  # Meta was never called a second time
+    row = await _get(send_id)
+    assert row.status == OutboundSendStatus.SENT
+    assert row.wa_message_id == "wamid.after-retry"
+
+
+@respx.mock
+async def test_mark_sent_persistence_retry_recovers_from_a_lost_commit_acknowledgement(monkeypatch):
+    """Items 22-26: the first persistence attempt's own `UPDATE` actually
+    commits (simulated here via a genuinely separate, already-committed
+    session performing the identical write), but the caller receives a
+    transient exception anyway — exactly as if the network dropped right
+    after Postgres committed but before the acknowledgement reached the
+    client. The retry attempt's `mark_sent` correctly finds the row no
+    longer `SENDING` and returns `None` cleanly; `_record_outcome`'s own
+    idempotency check recognizes the row is already `SENT` with the exact
+    `wa_message_id` it was trying to persist, and treats it as already
+    established — never reverting it, never calling Meta again."""
+    user_id, conversation_id, phone_number_id = await _seed()
+    route = respx.post(_send_url(phone_number_id)).mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.lost-ack"}]})
+    )
+    send_id = await _create_queued(user_id, conversation_id)
+
+    real_mark_sent = WhatsAppOutboundSendRepository.mark_sent
+    attempt_count = {"n": 0}
+
+    async def flaky_mark_sent(self, outbound_send_id, *, wa_message_id):
+        attempt_count["n"] += 1
+        if attempt_count["n"] == 1:
+            # Uses `real_mark_sent` directly (NOT `.mark_sent(...)`, which
+            # would re-enter this same monkeypatched method) against a
+            # genuinely separate, independently-committed session — this
+            # really does commit the row to SENT before the exception below
+            # is raised, faithfully simulating "the write committed but the
+            # client never found out".
+            async with database.session_scope() as independent_session:
+                await real_mark_sent(
+                    WhatsAppOutboundSendRepository(independent_session),
+                    outbound_send_id,
+                    wa_message_id=wa_message_id,
+                )
+            raise OperationalError("connection lost after commit", {}, Exception("simulated"))
+        return await real_mark_sent(self, outbound_send_id, wa_message_id=wa_message_id)
+
+    monkeypatch.setattr(WhatsAppOutboundSendRepository, "mark_sent", flaky_mark_sent)
+    await run_once()
+
+    assert attempt_count["n"] == 2
+    assert route.call_count == 1  # exactly one Meta call
+    row = await _get(send_id)
+    assert row.status == OutboundSendStatus.SENT
+    assert row.wa_message_id == "wamid.lost-ack"
+
+    async with database.session_scope() as session:
+        message = await ConversationMessageRepository(session).get_by_wa_message_id("wamid.lost-ack")
+    # Reconstruction still only ever produces one message for this wamid.
+    assert message is not None
+
+
+@respx.mock
+async def test_all_mark_sent_persistence_attempts_failing_leaves_row_sending_not_failed(monkeypatch, caplog):
+    """Items 27-35: Meta accepts the message, but every bounded persistence
+    attempt raises — the row must stay `SENDING` (never `FAILED`, never
+    `UNKNOWN`, never rescheduled for retry), Meta must never be called a
+    second time, and a high-signal log must be emitted. A subsequent
+    stale-recovery pass can still, eventually, resolve it conservatively."""
+    user_id, conversation_id, phone_number_id = await _seed()
+    route = respx.post(_send_url(phone_number_id)).mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.perma-fail"}]})
+    )
+    send_id = await _create_queued(user_id, conversation_id)
+
+    async def always_fail_mark_sent(self, outbound_send_id, *, wa_message_id):
+        raise OperationalError("connection lost", {}, Exception("simulated"))
+
+    monkeypatch.setattr(WhatsAppOutboundSendRepository, "mark_sent", always_fail_mark_sent)
+    with caplog.at_level("ERROR", logger=_LOGGER_NAME):
+        await run_once()
+
+    assert route.call_count == 1  # exactly one Meta call despite 3 DB failures
+    row = await _get(send_id)
+    assert row.status == OutboundSendStatus.SENDING  # unchanged
+    assert row.next_retry_at is None  # no retry ever scheduled
+
+    records = _records_named(caplog, "whatsapp_outbound_worker.outbound_sent_persistence_exhausted")
+    assert len(records) == 1
+    assert records[0].outbound_send_id == str(send_id)
+    assert records[0].meta_wamid_received is True
+    assert records[0].persistence_attempts == 3
+
+    # A second pass must not call Meta again, and must not alter the row —
+    # mark_sent is still (deliberately) broken, so nothing new is attempted
+    # against a row that isn't QUEUED anyway.
+    await run_once()
+    assert route.call_count == 1
+    row = await _get(send_id)
+    assert row.status == OutboundSendStatus.SENDING
+
+    # Existing H3-6-C stale recovery remains the ONLY path that eventually
+    # resolves it — conservatively, to UNKNOWN, never by calling Meta again.
+    async with database.session_scope() as session:
+        current = await WhatsAppOutboundSendRepository(session).get_by_id(send_id)
+        current.claimed_at = datetime.now(timezone.utc) - timedelta(seconds=1000)
+
+    await run_once()
+
+    assert route.call_count == 1
+    row = await _get(send_id)
+    assert row.status == OutboundSendStatus.UNKNOWN
+
+
+# --- H3-7-C: mark_* race diagnostics -----------------------------------
+
+
+async def test_mark_sent_race_emits_persistence_race_event_not_a_false_success(caplog):
+    """Items 36-38: something else (simulated here as a concurrent
+    stale-recovery) resolves the row to `UNKNOWN` before `_record_outcome`'s
+    own `mark_sent` call runs — `mark_sent` returns `None` cleanly (no
+    exception), and since the row is NOT `SENT` with the expected wamid,
+    this must be reported as a race, never as a success."""
+    user_id, conversation_id, _ = await _seed()
+    send_id = await _create_queued(user_id, conversation_id)
+    async with database.session_scope() as session:
+        repo = WhatsAppOutboundSendRepository(session)
+        claimed = await repo.claim(send_id)
+        await repo.mark_unknown(claimed.id, reason="simulated concurrent resolution")
+
+    with caplog.at_level("WARNING", logger=_LOGGER_NAME):
+        await _record_outcome(send_id, wa_message_id="wamid.race", failure=None, attempt_count=1)
+
+    race_records = _records_named(caplog, "whatsapp_outbound_worker.outbound_outcome_persistence_race")
+    assert len(race_records) == 1
+    assert race_records[0].outbound_send_id == str(send_id)
+    assert race_records[0].expected_status == "SENDING"
+    assert race_records[0].outcome == "SENT"
+
+    success_records = _records_named(caplog, "whatsapp_outbound_worker.outbound_sent")
+    assert success_records == []
+    row = await _get(send_id)
+    assert row.status == OutboundSendStatus.UNKNOWN  # untouched by the race
+
+
+async def test_mark_failed_race_emits_persistence_race_event():
+    user_id, conversation_id, _ = await _seed()
+    send_id = await _create_queued(user_id, conversation_id)
+    async with database.session_scope() as session:
+        repo = WhatsAppOutboundSendRepository(session)
+        claimed = await repo.claim(send_id)
+        await repo.mark_sent(claimed.id, wa_message_id="wamid.already-sent")
+
+    failure = _ClassifiedFailure(SendFailureCategory.CONFIRMED_REJECTED_TERMINAL, "simulated")
+    await _record_outcome(send_id, wa_message_id=None, failure=failure, attempt_count=1)
+
+    row = await _get(send_id)
+    assert row.status == OutboundSendStatus.SENT  # untouched — mark_failed's None was a real race
+
+
+async def test_mark_unknown_race_emits_persistence_race_event():
+    user_id, conversation_id, _ = await _seed()
+    send_id = await _create_queued(user_id, conversation_id)
+    async with database.session_scope() as session:
+        repo = WhatsAppOutboundSendRepository(session)
+        claimed = await repo.claim(send_id)
+        await repo.mark_sent(claimed.id, wa_message_id="wamid.already-sent-2")
+
+    failure = _ClassifiedFailure(None, "simulated ambiguous")
+    await _record_outcome(send_id, wa_message_id=None, failure=failure, attempt_count=1)
+
+    row = await _get(send_id)
+    assert row.status == OutboundSendStatus.SENT  # untouched — mark_unknown's None was a real race

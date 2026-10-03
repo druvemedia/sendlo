@@ -85,16 +85,20 @@ happens next: nothing, in this phase).
 import asyncio
 import contextlib
 import uuid
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import httpx
+from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 
 from app.core.config import Settings, get_settings
 from app.core.redis import redis_client
 from app.core.whatsapp_client import whatsapp_client
 from app.db.session import database
-from app.models.enums import RETRYABLE_SEND_FAILURE_CATEGORIES, SendFailureCategory
+from app.models.enums import RETRYABLE_SEND_FAILURE_CATEGORIES, OutboundSendStatus, SendFailureCategory
 from app.models.whatsapp_outbound_send import WhatsAppOutboundSend
 from app.repositories.conversation_message_repository import ConversationMessageRepository
 from app.repositories.conversation_repository import ConversationRepository
@@ -111,6 +115,33 @@ from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import capped_exponential_backoff_seconds
 
 logger = get_logger("whatsapp-service.whatsapp_outbound_worker")
+
+# H3-7-B — the ONLY exception family a persistence-retry attempt (see
+# `_persist_outcome_with_retry`) is ever allowed to swallow and retry:
+# SQLAlchemy's own wrappers for a lost/refused DB connection
+# (`OperationalError`/`InterfaceError`, PEP 249's own categories for
+# "the database's operation, not the query" and "the interface, not the
+# database" respectively — asyncpg disconnects surface as one of these)
+# and a connection-pool checkout timeout (`sqlalchemy.exc.TimeoutError`,
+# aliased on import to avoid colliding with the builtin). Deliberately
+# NOT `IntegrityError` (a constraint violation is deterministic — retrying
+# it reproduces the identical failure, never fixes it) and NOT bare
+# `Exception` (a programming bug must never be silently retried into
+# looking like a transient blip). No existing narrower convention exists
+# elsewhere in this codebase for "transient DB exception" (checked), so
+# this is the safest standard SQLAlchemy/DBAPI hierarchy available,
+# documented here rather than invented ad hoc at each call site.
+_TRANSIENT_DB_EXCEPTIONS: tuple[type[Exception], ...] = (OperationalError, InterfaceError, SATimeoutError)
+
+# H3-7-B — a short, FLAT delay between persistence-retry attempts.
+# Deliberately NOT `capped_exponential_backoff_seconds` (that function is
+# the 60s-base Meta-delivery backoff — a completely different concern: this
+# delay exists only to let a transient DB connection/pool blip pass, not to
+# respect any external rate limit, and must never make the worker visibly
+# stall) and deliberately not itself configurable — this is an
+# implementation-detail delay, not a tunable policy the way
+# `whatsapp_outbound_outcome_persist_max_attempts` is.
+_OUTCOME_PERSIST_RETRY_DELAY_SECONDS = 0.1
 
 
 @dataclass(frozen=True)
@@ -191,6 +222,121 @@ def _classify_send_failure(exc: Exception) -> _ClassifiedFailure:
     # An exception type this function doesn't specifically recognize —
     # never guess. Conservative default: AMBIGUOUS.
     return _ClassifiedFailure(None, f"unclassified error (treated as ambiguous): {exc}")
+
+
+@dataclass(frozen=True)
+class _PersistAttemptResult:
+    """H3-7-B: the outcome of `_persist_outcome_with_retry`, distinguishing
+    three cases the caller (`_record_outcome`) must handle differently:
+
+    - `row` is set: the write matched and the row now reflects it — either
+      this attempt's own write succeeded, or (see
+      `_persist_outcome_with_retry`'s own docstring) the state was already
+      correctly established by an earlier attempt whose own success
+      response was lost.
+    - `row` is `None`, `exhausted` is `False`: the underlying `mark_*` call
+      returned `None` on a CLEAN attempt — no exception at all, just zero
+      rows matched (the row's status already changed under us, e.g. a
+      concurrent stale-recovery). A real race, never a persistence failure,
+      and therefore never retried — retrying a clean `None` would only
+      observe the identical race result again.
+    - `row` is `None`, `exhausted` is `True`: every bounded attempt raised
+      one of `_TRANSIENT_DB_EXCEPTIONS`. The caller must NOT call Meta
+      again and must NOT invent a different outcome — see `_record_outcome`
+      and the H3-7 design's "what if all persistence retries fail" section.
+    """
+
+    row: WhatsAppOutboundSend | None
+    exhausted: bool = False
+
+
+async def _persist_outcome_with_retry(
+    persist: Callable[[WhatsAppOutboundSendRepository], Coroutine[Any, Any, WhatsAppOutboundSend | None]],
+    *,
+    max_attempts: int,
+) -> _PersistAttemptResult:
+    """H3-7-B: runs `persist` — a call to one of `mark_sent`/`mark_failed`/
+    `mark_unknown`, bound to whatever arguments the caller needs but NOT
+    yet bound to a repository/session — up to `max_attempts` times,
+    retrying ONLY on `_TRANSIENT_DB_EXCEPTIONS` (a lost/refused DB
+    connection or a pool-checkout timeout). Never retries `IntegrityError`
+    or any other exception — those propagate immediately, unretried, since
+    H3-7 must never mask a genuine constraint violation or programming bug
+    as if it were a transient blip.
+
+    A BRAND NEW `database.session_scope()` (and therefore a brand new
+    `WhatsAppOutboundSendRepository`) is opened for EVERY attempt — per the
+    H3-7 design's explicit transaction rule, a session that raised
+    mid-transaction is left in a failed state by SQLAlchemy and must never
+    be reused; `session_scope()` already rolls it back and closes it on the
+    way out of its own `async with` block before this function's `except`
+    clause ever runs, so the next loop iteration is guaranteed to start
+    completely fresh.
+
+    This function NEVER calls `WhatsAppClient.send_text_message()` or
+    anything Meta-facing — `persist` is a pure database write, so there is
+    no code path by which retrying it could ever resend a Meta request.
+    The short, FLAT `_OUTCOME_PERSIST_RETRY_DELAY_SECONDS` delay between
+    attempts (NOT `capped_exponential_backoff_seconds`, a completely
+    different concern — see that constant's own comment) exists only to
+    let a transient connection/pool blip pass without materially stalling
+    the worker.
+    """
+    last_exception: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            async with database.session_scope() as session:
+                result = await persist(WhatsAppOutboundSendRepository(session))
+            return _PersistAttemptResult(row=result)
+        except _TRANSIENT_DB_EXCEPTIONS as exc:
+            last_exception = exc
+            if attempt < max_attempts:
+                await asyncio.sleep(_OUTCOME_PERSIST_RETRY_DELAY_SECONDS)
+
+    logger.error(
+        "whatsapp_outbound_worker.outbound_outcome_persistence_failed",
+        extra={
+            "persistence_attempts": max_attempts,
+            "exception_type": type(last_exception).__name__ if last_exception is not None else None,
+        },
+    )
+    return _PersistAttemptResult(row=None, exhausted=True)
+
+
+async def _safe_item(
+    coro: Coroutine[Any, Any, bool], *, operation: str, outbound_send_id: uuid.UUID
+) -> bool:
+    """H3-7-A: per-item exception isolation for a sweep's own worker
+    coroutine (`_recover_one`/`_requeue_one`/`_process_one`) — an
+    unexpected exception anywhere inside it (a bug, a DB blip
+    `_persist_outcome_with_retry` doesn't already absorb, anything) is
+    caught HERE, logged, and converted into `False` ("nothing happened for
+    this item this pass"), rather than propagating up through `run_once()`
+    and crashing `run_forever()`'s loop — which would otherwise abort every
+    OTHER item still waiting in the same batch along with it.
+
+    Deliberately narrow in scope: this wraps ONE item's own coroutine, not
+    the whole sweep loop and not the whole `run_once()` pass — see the
+    H3-7-A design's explicit rejection of a single `try/except` around the
+    entire pass, which would preserve worker liveness but still abort every
+    remaining item in that batch. `_reconstruct_one` already has its own
+    internal `try/except` (H3-4) and is not wrapped again here.
+
+    Never logs `text_body`, access tokens, or any credential — only
+    identifiers and the exception's class name.
+    """
+    try:
+        return await coro
+    except Exception as exc:  # noqa: BLE001 - must never abort the batch or crash the worker
+        logger.exception(
+            "whatsapp_outbound_worker.outbound_worker_item_failed",
+            extra={
+                "outbound_send_id": str(outbound_send_id),
+                "operation": operation,
+                "exception_type": type(exc).__name__,
+            },
+        )
+        return False
 
 
 def _extract_wa_message_id(response: dict) -> str | None:
@@ -288,6 +434,39 @@ async def _reconstruct_one(outbound_send_id: uuid.UUID) -> bool:
         return False
 
 
+async def _get_outbound_send(outbound_send_id: uuid.UUID) -> WhatsAppOutboundSend | None:
+    """A short, read-only transaction — used by `_record_outcome`'s
+    idempotency check (H3-7-B) to tell an already-completed persistence
+    retry apart from a genuine race, without needing the raw `UPDATE`'s own
+    (possibly lost) result."""
+    async with database.session_scope() as session:
+        return await WhatsAppOutboundSendRepository(session).get_by_id(outbound_send_id)
+
+
+def _log_persistence_race(
+    *, outbound_send_id: uuid.UUID, outcome: str, attempt_count: int
+) -> None:
+    """H3-7-C: emitted whenever a `mark_*` call returns `None` on a CLEAN
+    attempt (no exception at all) — the row changed state under us,
+    discovered only after the fact. Never the same thing as
+    `outbound_outcome_persistence_failed` (§`_persist_outcome_with_retry`),
+    which means every attempt raised a transient exception; this means
+    every attempt ran cleanly and simply found zero matching rows. The DB
+    state is left exactly as whatever actually won the race — this log
+    line exists purely so an operator can see that it happened, never to
+    trigger any corrective action.
+    """
+    logger.warning(
+        "whatsapp_outbound_worker.outbound_outcome_persistence_race",
+        extra={
+            "outbound_send_id": str(outbound_send_id),
+            "expected_status": OutboundSendStatus.SENDING.value,
+            "outcome": outcome,
+            "attempt_count": attempt_count,
+        },
+    )
+
+
 async def _record_outcome(
     outbound_send_id: uuid.UUID,
     *,
@@ -295,10 +474,11 @@ async def _record_outcome(
     failure: _ClassifiedFailure | None,
     attempt_count: int,
 ) -> None:
-    """The outcome, in its own short, immediately-committed transaction —
-    entirely separate from the claim transaction and from the Meta call
-    itself. Exactly one of `wa_message_id`/`failure` is meaningful; the
-    caller (`_process_one`) never passes both.
+    """Persists the outcome, using `_persist_outcome_with_retry` (H3-7-B) so
+    a transient DB/session exception while writing it doesn't silently
+    drop an outcome Meta has already confirmed. Exactly one of
+    `wa_message_id`/`failure` is meaningful; the caller (`_process_one`)
+    never passes both.
 
     H3-6-B: `attempt_count` here is the CURRENT attempt's number (already
     incremented by `claim()` — e.g. `1` for the very first attempt). A
@@ -310,68 +490,161 @@ async def _record_outcome(
     is the same rule enforced proactively here rather than only reactively
     at requeue time — see the H3-6-B design's "exhausted attempts" section).
 
-    H3-6-E: this is the single place that knows the TRUE, just-persisted
-    outcome (as opposed to `_process_one`'s own pre-outcome diagnostic logs,
-    which fire based on classification/intent, before the write is even
-    attempted) — so the `outbound_sent`/`outbound_failed`/`outbound_unknown`
-    structured events live here, each gated on the corresponding `mark_*`
-    call actually having matched a row (a `None` return — row no longer
-    `SENDING` — is a benign race, not a new outcome to announce). None of
-    these log `text_body` or any credential; `failure.message`/`reason`
-    free text is already logged once, at classification time in
-    `_process_one` — these events add STRUCTURED fields instead of
-    repeating that text, so retryable-vs-terminal `FAILED` and `UNKNOWN`
-    are distinguishable by field, not by parsing a message string.
+    H3-7-B, critical invariant: this function NEVER calls
+    `WhatsAppClient.send_text_message()` — not here, not on a persistence
+    retry, not when every persistence attempt is exhausted. If every
+    `mark_sent` attempt exhausts (Meta already confirmed acceptance, but
+    the database write never durably completed after
+    `whatsapp_outbound_outcome_persist_max_attempts` tries), the row is
+    deliberately left exactly as it is (`SENDING`) — no `FAILED`
+    transition, no retry schedule, no fabricated `ConversationMessage`, no
+    new outbound-send row, no second Meta call. H3-6-C's existing
+    stale-SENDING sweep is the ONLY thing that will ever resolve it, to the
+    same conservative `UNKNOWN` any other unresolvable `SENDING` row gets —
+    not a new state, not a new column, exactly per the H3-7 design's
+    explicit rejection of inventing delivery certainty the system does not
+    durably have.
+
+    H3-6-E: `outbound_sent`/`outbound_failed`/`outbound_unknown` are only
+    ever logged once the worker KNOWS the write actually succeeded or was
+    already durably established (never merely because Meta returned a
+    2xx) — see each branch below. A `mark_*` call returning `None` on a
+    clean (non-exhausted) attempt is a genuine race with something else
+    that already changed the row (e.g. a concurrent stale-recovery) — see
+    `_log_persistence_race` — never reported as a success.
     """
-    async with database.session_scope() as session:
-        repo = WhatsAppOutboundSendRepository(session)
-        if wa_message_id is not None:
-            sent = await repo.mark_sent(outbound_send_id, wa_message_id=wa_message_id)
-            if sent is not None:
-                logger.info(
-                    "whatsapp_outbound_worker.outbound_sent",
-                    extra={
-                        "outbound_send_id": str(outbound_send_id),
-                        "status": sent.status.value,
-                        "attempt_count": attempt_count,
-                    },
-                )
-            return
-        assert failure is not None
-        if failure.category is None:
-            unknown = await repo.mark_unknown(outbound_send_id, reason=failure.message)
-            if unknown is not None:
-                logger.info(
-                    "whatsapp_outbound_worker.outbound_unknown",
-                    extra={
-                        "outbound_send_id": str(outbound_send_id),
-                        "status": unknown.status.value,
-                        "attempt_count": attempt_count,
-                    },
-                )
-            return
-        next_retry_at = None
-        max_attempts = get_settings().whatsapp_outbound_max_attempts
-        retryable = failure.category in RETRYABLE_SEND_FAILURE_CATEGORIES and attempt_count < max_attempts
-        if retryable:
-            delay = capped_exponential_backoff_seconds(attempt_count)
-            next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
-        failed = await repo.mark_failed(
-            outbound_send_id, category=failure.category, error=failure.message, next_retry_at=next_retry_at
+    max_persist_attempts = get_settings().whatsapp_outbound_outcome_persist_max_attempts
+
+    if wa_message_id is not None:
+        result = await _persist_outcome_with_retry(
+            lambda repo: repo.mark_sent(outbound_send_id, wa_message_id=wa_message_id),
+            max_attempts=max_persist_attempts,
         )
-        if failed is not None:
-            logger.info(
-                "whatsapp_outbound_worker.outbound_failed",
+        if result.exhausted:
+            # H3-7-B §16 — MUST NOT call Meta again, MUST NOT mark FAILED,
+            # MUST NOT schedule a retry, MUST NOT fabricate SENT/UNKNOWN.
+            # High-signal log only; the row stays SENDING for H3-6-C to
+            # eventually, conservatively resolve. Never logs the wamid
+            # itself — only that one was received.
+            logger.error(
+                "whatsapp_outbound_worker.outbound_sent_persistence_exhausted",
                 extra={
                     "outbound_send_id": str(outbound_send_id),
-                    "status": failed.status.value,
-                    "failure_category": failure.category.value,
+                    "meta_wamid_received": True,
+                    "persistence_attempts": max_persist_attempts,
                     "attempt_count": attempt_count,
-                    "max_attempts": max_attempts,
-                    "retryable": retryable,
-                    "next_retry_at": next_retry_at.isoformat() if next_retry_at else None,
                 },
             )
+            return
+        if result.row is not None:
+            logger.info(
+                "whatsapp_outbound_worker.outbound_sent",
+                extra={
+                    "outbound_send_id": str(outbound_send_id),
+                    "status": result.row.status.value,
+                    "attempt_count": attempt_count,
+                },
+            )
+            return
+        # H3-7-B §13 — a clean `None`: the FIRST attempt may genuinely have
+        # committed but had its own success response lost to the exact
+        # same class of transient connection failure (a dropped connection
+        # right after COMMIT, before the client read the result) — a
+        # RETRY attempt's `mark_sent` would then correctly find the row no
+        # longer `SENDING` and return `None`, indistinguishable at the SQL
+        # level from a genuine race. Check explicitly before concluding
+        # it's a race: if the row is already SENT with THIS SAME wamid,
+        # treat it as the already-completed persistence it is — never
+        # revert it, never create a second `ConversationMessage`, never
+        # call Meta again.
+        existing = await _get_outbound_send(outbound_send_id)
+        if (
+            existing is not None
+            and existing.status == OutboundSendStatus.SENT
+            and existing.wa_message_id == wa_message_id
+        ):
+            logger.info(
+                "whatsapp_outbound_worker.outbound_sent",
+                extra={
+                    "outbound_send_id": str(outbound_send_id),
+                    "status": existing.status.value,
+                    "attempt_count": attempt_count,
+                    "idempotent_retry": True,
+                },
+            )
+            return
+        _log_persistence_race(outbound_send_id=outbound_send_id, outcome="SENT", attempt_count=attempt_count)
+        return
+
+    assert failure is not None
+    if failure.category is None:
+        result = await _persist_outcome_with_retry(
+            lambda repo: repo.mark_unknown(outbound_send_id, reason=failure.message),
+            max_attempts=max_persist_attempts,
+        )
+        if result.exhausted:
+            logger.error(
+                "whatsapp_outbound_worker.outbound_outcome_persistence_exhausted",
+                extra={
+                    "outbound_send_id": str(outbound_send_id),
+                    "outcome": "UNKNOWN",
+                    "persistence_attempts": max_persist_attempts,
+                    "attempt_count": attempt_count,
+                },
+            )
+            return
+        if result.row is not None:
+            logger.info(
+                "whatsapp_outbound_worker.outbound_unknown",
+                extra={
+                    "outbound_send_id": str(outbound_send_id),
+                    "status": result.row.status.value,
+                    "attempt_count": attempt_count,
+                },
+            )
+            return
+        _log_persistence_race(outbound_send_id=outbound_send_id, outcome="UNKNOWN", attempt_count=attempt_count)
+        return
+
+    next_retry_at = None
+    max_attempts = get_settings().whatsapp_outbound_max_attempts
+    retryable = failure.category in RETRYABLE_SEND_FAILURE_CATEGORIES and attempt_count < max_attempts
+    if retryable:
+        delay = capped_exponential_backoff_seconds(attempt_count)
+        next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+
+    result = await _persist_outcome_with_retry(
+        lambda repo: repo.mark_failed(
+            outbound_send_id, category=failure.category, error=failure.message, next_retry_at=next_retry_at
+        ),
+        max_attempts=max_persist_attempts,
+    )
+    if result.exhausted:
+        logger.error(
+            "whatsapp_outbound_worker.outbound_outcome_persistence_exhausted",
+            extra={
+                "outbound_send_id": str(outbound_send_id),
+                "outcome": "FAILED",
+                "persistence_attempts": max_persist_attempts,
+                "attempt_count": attempt_count,
+            },
+        )
+        return
+    if result.row is not None:
+        logger.info(
+            "whatsapp_outbound_worker.outbound_failed",
+            extra={
+                "outbound_send_id": str(outbound_send_id),
+                "status": result.row.status.value,
+                "failure_category": failure.category.value,
+                "attempt_count": attempt_count,
+                "max_attempts": max_attempts,
+                "retryable": retryable,
+                "next_retry_at": next_retry_at.isoformat() if next_retry_at else None,
+            },
+        )
+        return
+    _log_persistence_race(outbound_send_id=outbound_send_id, outcome="FAILED", attempt_count=attempt_count)
 
 
 async def _process_one(outbound_send_id: uuid.UUID) -> bool:
@@ -576,6 +849,14 @@ async def run_once(*, settings: Settings | None = None) -> int:
     already running (`len()` of a list already fetched, or a running tally
     of each helper's own boolean return) — no extra `COUNT(*)` query is
     issued merely for this log line.
+
+    H3-7-A: the stale-recovery, retry-requeue, and QUEUED-processing loops
+    each wrap their per-item call in `_safe_item` — an unexpected exception
+    on one candidate is logged and treated as "nothing happened for this
+    item this pass" (`False`), never aborting the rest of that loop's
+    candidates or escaping to crash `run_forever()`. The reconstruction
+    loop is deliberately NOT wrapped again here — `_reconstruct_one` has
+    had its own internal `try/except` since H3-4.
     """
     settings = settings or get_settings()
 
@@ -590,7 +871,14 @@ async def run_once(*, settings: Settings | None = None) -> int:
             )
         ]
     stale_sending_recovered = sum(
-        [await _recover_one(outbound_send_id, stale_before=stale_before) for outbound_send_id in stale_sending_ids]
+        [
+            await _safe_item(
+                _recover_one(outbound_send_id, stale_before=stale_before),
+                operation="stale_recovery",
+                outbound_send_id=outbound_send_id,
+            )
+            for outbound_send_id in stale_sending_ids
+        ]
     )
 
     async with database.session_scope() as session:
@@ -602,7 +890,11 @@ async def run_once(*, settings: Settings | None = None) -> int:
         ]
     retry_requeued = sum(
         [
-            await _requeue_one(outbound_send_id, max_attempts=settings.whatsapp_outbound_max_attempts)
+            await _safe_item(
+                _requeue_one(outbound_send_id, max_attempts=settings.whatsapp_outbound_max_attempts),
+                operation="retry_requeue",
+                outbound_send_id=outbound_send_id,
+            )
             for outbound_send_id in retry_due_ids
         ]
     )
@@ -613,7 +905,12 @@ async def run_once(*, settings: Settings | None = None) -> int:
                 limit=settings.whatsapp_outbound_batch_size
             )
         ]
-    queued_processed = sum([await _process_one(outbound_send_id) for outbound_send_id in queued_ids])
+    queued_processed = sum(
+        [
+            await _safe_item(_process_one(outbound_send_id), operation="process_queued", outbound_send_id=outbound_send_id)
+            for outbound_send_id in queued_ids
+        ]
+    )
 
     async with database.session_scope() as session:
         pending_reconstruction_ids = [

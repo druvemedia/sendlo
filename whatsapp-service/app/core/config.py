@@ -95,6 +95,18 @@ class Settings(BaseServiceSettings):
     whatsapp_outbound_sending_stale_timeout_seconds: int = Field(
         default=900, alias="WHATSAPP_OUTBOUND_SENDING_STALE_TIMEOUT_SECONDS"
     )
+    # H3-7-B — bound on how many times the worker retries the DATABASE
+    # write that persists an already-decided outcome (`mark_sent`/
+    # `mark_failed`/`mark_unknown`) after a transient DB/session exception
+    # (connection loss, pool exhaustion) — NOT a Meta delivery attempt
+    # count, and deliberately a separate setting from
+    # `whatsapp_outbound_max_attempts` (which governs Meta attempts and
+    # `WhatsAppOutboundSend.attempt_count`; persistence retries never touch
+    # that column at all). See `_persist_outcome_with_retry` in
+    # `app/workers/whatsapp_outbound_worker.py`.
+    whatsapp_outbound_outcome_persist_max_attempts: int = Field(
+        default=3, alias="WHATSAPP_OUTBOUND_OUTCOME_PERSIST_MAX_ATTEMPTS"
+    )
 
     @model_validator(mode="after")
     def _reject_production_placeholder_secrets(self) -> "Settings":
