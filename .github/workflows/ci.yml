@@ -48,6 +48,18 @@ env:
   # with 401. One explicit, CI-only value here, referenced everywhere it's
   # needed below, keeps admin-service and its 5 siblings consistent.
   ADMIN_SERVICE_CREDENTIAL_CI: ci-admin-service-credential
+  # docker-compose.yml requires `${MINIO_ROOT_PASSWORD:?...}` (normally from
+  # the gitignored root `.env`, which a clean runner never has). Compose
+  # interpolates the *whole* project before selecting services and before
+  # merging overlays, so without this every `docker compose` call in every
+  # job fails — even `up redis rabbitmq` — and a literal value in
+  # docker-compose.ci.yml cannot satisfy it. Compose reads variables from
+  # the process environment, so defining it here (inherited by every step)
+  # is the single source of truth for the CI MinIO password; the test-side
+  # MINIO_SECRET_KEY below is derived from it. Disposable, CI-only value for
+  # a container that lives for one job — not a secret, never used anywhere
+  # else, deliberately not a repository secret.
+  MINIO_ROOT_PASSWORD: ci-only-throwaway-minio-password
 
 jobs:
   shared-lib-tests:
@@ -85,6 +97,19 @@ jobs:
       - name: Run shared-lib tests
         working-directory: shared-lib
         run: pytest
+
+      # Same best-effort diagnostics as service-tests below (see the comment
+      # there for why it uses plain `docker`, not `docker compose`).
+      - name: Show infrastructure status on failure
+        if: failure()
+        continue-on-error: true
+        run: |
+          docker ps -a --filter label=com.docker.compose.project=sendlo --format 'table {{.Names}}\t{{.Status}}'
+          for c in $(docker ps -aq --filter label=com.docker.compose.project=sendlo); do
+            echo "::group::$(docker inspect --format '{{.Name}}' "$c")"
+            docker logs --tail 200 "$c" 2>&1
+            echo "::endgroup::"
+          done
 
   ai-lib-tests:
     name: ai-lib tests
@@ -175,14 +200,16 @@ jobs:
       # gained business logo/welcome-image uploads
       # (review-service/app/services/business_image_service.py,
       # exercised end-to-end by tests/test_business_image_api.py) — same
-      # override, same throwaway CI credentials from docker-compose.ci.yml.
+      # override, same throwaway CI credentials (MINIO_ROOT_PASSWORD in the
+      # workflow-level env above; the root user is docker-compose.yml's
+      # `sendlo`).
       - name: Configure MinIO endpoint for auth-service / review-service
         if: matrix.service == 'auth-service' || matrix.service == 'review-service'
         run: |
           {
             echo "MINIO_ENDPOINT=localhost:9000"
             echo "MINIO_ACCESS_KEY=sendlo"
-            echo "MINIO_SECRET_KEY=ci-only-throwaway-minio-password"
+            echo "MINIO_SECRET_KEY=${{ env.MINIO_ROOT_PASSWORD }}"
           } >> "$GITHUB_ENV"
 
       # admin-service's own test suite is an intentional integration test
@@ -212,12 +239,22 @@ jobs:
       # how Compose's own env_file loader behaves), so this deterministically
       # overrides whatever placeholder .env.example shipped with, without
       # needing to know or match its existing value.
+      # MINIO_SECRET_KEY gets the same treatment, for the same reason: the
+      # workflow-level MINIO_ROOT_PASSWORD only reaches Compose interpolation,
+      # never a container's environment, so a sibling that talks to MinIO
+      # (auth-service, for avatars) would otherwise keep .env.example's
+      # placeholder and be rejected by the CI MinIO. Only appended where
+      # .env.example already defines the key, so no other sibling gains a
+      # setting it never had.
       - name: (admin-service only) Prepare and start sibling services
         if: matrix.service == 'admin-service'
         run: |
           for svc in auth-service payment-service usage-service notification-service analytics-service automation-service instagram-service whatsapp-service; do
             cp "$svc/.env.example" "$svc/.env"
             echo "ADMIN_SERVICE_CREDENTIAL=${{ env.ADMIN_SERVICE_CREDENTIAL_CI }}" >> "$svc/.env"
+            if grep -q '^MINIO_SECRET_KEY=' "$svc/.env.example"; then
+              echo "MINIO_SECRET_KEY=${{ env.MINIO_ROOT_PASSWORD }}" >> "$svc/.env"
+            fi
             docker compose ${{ env.COMPOSE_FILES }} run --rm "$svc" alembic upgrade head
           done
           docker compose ${{ env.COMPOSE_FILES }} up -d --wait auth-service payment-service usage-service notification-service analytics-service automation-service instagram-service whatsapp-service
@@ -280,3 +317,25 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/${{ matrix.service }}
         run: pytest
+
+      # On failure (of any earlier step, including `up --wait`), dump
+      # container state/logs — stderr of `up --wait` alone rarely says *why*
+      # a container went unhealthy. Uses plain `docker` filtered by the
+      # Compose project label (`name: sendlo` in docker-compose.yml), not
+      # `docker compose ps/logs`: project-wide Compose commands load every
+      # service's `env_file`, which don't exist on the runner — exactly why
+      # there is no `down -v` teardown step (see docs/ci-and-quality-gates.md
+      # "no explicit infrastructure teardown step"). continue-on-error so a
+      # diagnostics hiccup can't add noise; the job still fails on the
+      # original error. Logs contain only the throwaway CI values above and
+      # .env.example placeholders — no repository secrets exist in this job.
+      - name: Show infrastructure status on failure
+        if: failure()
+        continue-on-error: true
+        run: |
+          docker ps -a --filter label=com.docker.compose.project=sendlo --format 'table {{.Names}}\t{{.Status}}'
+          for c in $(docker ps -aq --filter label=com.docker.compose.project=sendlo); do
+            echo "::group::$(docker inspect --format '{{.Name}}' "$c")"
+            docker logs --tail 200 "$c" 2>&1
+            echo "::endgroup::"
+          done

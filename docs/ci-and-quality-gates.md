@@ -87,12 +87,85 @@ CI runs the project's actual `docker-compose.yml` plus its actual
 `docker-compose.override.yml` (which is what publishes each infra
 container's port to `localhost` — necessary since `pytest` runs directly
 on the GitHub Actions runner, not inside the Docker network), plus one new
-file, `docker-compose.ci.yml`, added by this task and used **only** by CI
-(see its own header comment for why: `docker-compose.yml` hardcodes a
-literal MinIO root password rather than reading it from an environment
-variable, so CI supplies its own throwaway one instead of depending on
-that committed value). Nothing about local development or production
+file, `docker-compose.ci.yml`, used **only** by CI (today it only
+publishes CI-only host ports for usage-service/notification-service; see
+its header comment). Nothing about local development or production
 changes — a plain `docker compose up` never loads `docker-compose.ci.yml`.
+
+### Compose-level variables CI must supply
+
+Across all three Compose files there are exactly two `${VAR}`
+interpolations (verify with `docker compose <files> config --variables`):
+
+| Variable | Where | Required? | CI value source |
+| --- | --- | --- | --- |
+| `MINIO_ROOT_PASSWORD` | `docker-compose.yml` → `minio` | **Required** (`${VAR:?}`) | workflow-level `env:` in `ci.yml` (throwaway CI-only value) |
+| `NGINX_HTTP_PORT` | `docker-compose.yml` → `nginx` | Optional (`:-8010`) | default; nginx never starts in CI |
+
+`MINIO_ROOT_PASSWORD` normally comes from the gitignored root `.env`
+(see `.env.example`), which a clean runner never has. Two Compose
+behaviours make this easy to get wrong:
+
+- **Interpolation is project-wide.** Compose interpolates every service
+  before honouring the service list, so a missing required variable fails
+  *every* `docker compose` call — including the `shared-lib-tests` job's
+  `up redis rabbitmq`, which never starts MinIO.
+- **Interpolation happens per file, before overlays merge.** A literal
+  `MINIO_ROOT_PASSWORD` in `docker-compose.ci.yml` (how CI used to set
+  it, back when `docker-compose.yml` hardcoded the password) cannot
+  satisfy `docker-compose.yml`'s `${MINIO_ROOT_PASSWORD:?...}`.
+
+So CI defines `MINIO_ROOT_PASSWORD` once in the workflow-level `env:` of
+`ci.yml`; every step inherits it, Compose reads it from the process
+environment, and the auth-service/review-service jobs derive their
+test-side `MINIO_SECRET_KEY` from the same value. `docker-compose.ci.yml`
+deliberately sets no MinIO credentials, so there is one source of truth.
+The production guard (`:?` in `docker-compose.yml`) is unchanged.
+
+**Host env never reaches a container's environment on its own.**
+Compose uses the workflow-level `MINIO_ROOT_PASSWORD` only for
+interpolation; an app container gets its settings from its `env_file`.
+So each place that talks to MinIO gets the value explicitly:
+
+| Consumer | Where it runs | How it gets the CI MinIO password |
+| --- | --- | --- |
+| `minio` container | Compose | `${MINIO_ROOT_PASSWORD:?}` interpolation, from workflow `env:` |
+| auth-service / review-service **tests** | natively on the runner | `MINIO_SECRET_KEY=${{ env.MINIO_ROOT_PASSWORD }}` → `$GITHUB_ENV` |
+| admin-service job's **sibling containers** | Compose, `env_file` | `MINIO_SECRET_KEY=…` appended to the CI-generated `<svc>/.env`, only where that service's `.env.example` defines the key (today: auth-service) |
+
+The sibling append mirrors `ADMIN_SERVICE_CREDENTIAL`'s (last occurrence
+wins). Without it, the sibling auth-service kept `.env.example`'s
+`change-me-minio-secret`, and any avatar call it made would fail with
+MinIO `SignatureDoesNotMatch` (reproduced). No current admin-service test
+reaches that path, which is why it went unnoticed.
+
+### Every Compose invocation in CI
+
+| Job / step | Command | Services | Needs service `.env`? |
+| --- | --- | --- | --- |
+| shared-lib-tests | `up -d --wait` | redis, rabbitmq | no |
+| service-tests (all) | `up -d --wait` | postgres, redis, rabbitmq, minio | no |
+| service-tests (admin-service) | `run --rm <svc> alembic upgrade head`, then `up -d --wait` | 8 siblings (+ infra via `depends_on`) | yes; generated from `.env.example` in the same step |
+
+All use `$COMPOSE_FILES` and the default project name `sendlo`, and all
+need only `MINIO_ROOT_PASSWORD` from the environment. On failure, both
+infra-using jobs dump `docker ps -a` and per-container `docker logs`,
+filtered by the `com.docker.compose.project=sendlo` label. That step uses
+plain `docker` rather than `docker compose ps/logs` because project-wide
+Compose commands load every service's `env_file` (see the teardown gotcha
+below). It is `continue-on-error`, so it never changes a job's outcome.
+
+To check interpolation the way CI resolves it, from a clean checkout:
+
+```bash
+MINIO_ROOT_PASSWORD=ci-only-throwaway-minio-password \
+  docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.ci.yml \
+  config --quiet --no-env-resolution
+```
+
+`--no-env-resolution` is needed because `config` (unlike
+`up <services>`) also insists every app service's gitignored `env_file`
+exists, even when given a service list.
 
 Every service's `Settings` defaults `database_url`/`redis_url`/`rabbitmq_url`
 to `localhost` with the same `sendlo`/`sendlo` credentials
@@ -100,12 +173,12 @@ to `localhost` with the same `sendlo`/`sendlo` credentials
 file publishes — so **CI sets no `DATABASE_URL`/`REDIS_URL`/`RABBITMQ_URL`
 env vars at all**; the defaults already line up.
 
-**The one exception**: `auth-service`'s `minio_endpoint` setting defaults
-to `minio:9000` (the docker-compose *service* hostname), not `localhost`
-— the one inconsistency among an otherwise uniform set of infra defaults.
-Since `pytest` runs on the runner, not inside the compose network, CI
-overrides `MINIO_ENDPOINT`/`MINIO_ACCESS_KEY`/`MINIO_SECRET_KEY` for the
-`auth-service` job only.
+**The one exception**: `auth-service`'s and `review-service`'s
+`minio_endpoint` setting defaults to `minio:9000` (the docker-compose
+*service* hostname), not `localhost`. Since `pytest` runs on the runner,
+not inside the compose network, CI overrides
+`MINIO_ENDPOINT`/`MINIO_ACCESS_KEY`/`MINIO_SECRET_KEY` for those two jobs
+only.
 
 ## Known gotcha: install from inside the service directory
 
@@ -179,7 +252,9 @@ more certain fix, not just the smaller one.
 ## Reproducing CI locally
 
 ```bash
-# From the repo root:
+# From the repo root (a clean checkout has no root .env, so supply the
+# same throwaway value CI uses; with your own root .env, omit this):
+export MINIO_ROOT_PASSWORD=ci-only-throwaway-minio-password
 docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.ci.yml \
   up -d --wait postgres redis rabbitmq minio
 
@@ -199,8 +274,9 @@ Sendlo stack is already up (e.g. you're doing normal local development),
 the commands above reuse the exact same container names
 (`sendlo-postgres`, `sendlo-redis`, `sendlo-rabbitmq`, `sendlo-minio`) —
 running them again is usually a harmless no-op against already-healthy
-containers, but a config difference (like the CI-only MinIO password
-override) will force Docker to **recreate** that container. This was hit
+containers, but a config difference will force Docker to **recreate** that
+container (e.g. exporting the CI `MINIO_ROOT_PASSWORD` in your shell
+overrides your root `.env` value, so `minio` is recreated with it). This was hit
 directly while building this workflow: running the CI infra command
 against an already-running dev stack recreated `minio` and briefly
 restarted `rabbitmq`. It's low-risk (named volumes persist data across a
