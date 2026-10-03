@@ -367,8 +367,9 @@ async def test_public_contract_is_unchanged(db_session):
     ctx = await svc.upload(user_id=owner, location_id=loc.id, raw=_encode(ring_on_white()))
     data = BusinessContextResponse.model_validate(ctx).model_dump(mode="json")
     assert data["has_logo"] is True
-    for hidden in ("logo_object_key", "logo_cutout_object_key", "logo_processing_status", "logo_luminance",
-                   "logo_content_box"):
+    # GMB-12G-4 exposes ONLY the semantic status; keys and analysis stay internal
+    assert data["logo_processing_status"] == "BACKGROUND_REMOVED"
+    for hidden in ("logo_object_key", "logo_cutout_object_key", "logo_luminance", "logo_content_box"):
         assert hidden not in data
 
 

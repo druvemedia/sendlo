@@ -54,6 +54,8 @@ from sendlo_shared.logging import get_logger
 
 logger = get_logger("gmb-service.logo")
 
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
 # Generic, content-free messages: the response never echoes what was uploaded.
 _MESSAGES = {
     "empty": "The uploaded file is empty",
@@ -151,6 +153,25 @@ class GmbLogoService:
                 await self._store.delete_logo(key=old)  # best-effort, after commit
         logger.info("gmb_logo.removed", extra={"location_id": str(location.id)})
         return context
+
+    async def preview(self, *, user_id: uuid.UUID, location_id: uuid.UUID) -> bytes:
+        """GMB-12G-4: the logo the owner's posts will use, for the owner only —
+        the derived cutout, else the normalised original. Streamed through the
+        backend from the PRIVATE bucket (never a URL, never a key). The objects
+        are looked up from THIS location's own row, so it can never fetch any
+        other object. Read-only: no processing, no writes. 404 when none."""
+        location = await self._require_owned_location(user_id=user_id, location_id=location_id)
+        context = await self._contexts.get_by_location_id(location.id)
+        if context is not None and context.logo_object_key:
+            for key in (context.logo_cutout_object_key, context.logo_object_key):
+                if not key:
+                    continue
+                data = await self._store.download_logo(
+                    key=key, max_bytes=self._settings.gmb_post_image_logo_max_bytes
+                )
+                if data and data.startswith(_PNG_SIGNATURE):  # every stored logo is a PNG
+                    return data
+        raise NotFoundException("No logo is set for this location")
 
     async def _safe_rollback(self) -> None:
         try:

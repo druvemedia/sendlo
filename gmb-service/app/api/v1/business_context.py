@@ -4,7 +4,7 @@ context (Phase 1 constraint, see `GmbBusinessContext`'s model docstring).
 
 import uuid
 
-from fastapi import APIRouter, Depends, File, UploadFile
+from fastapi import APIRouter, Depends, File, Response, UploadFile
 
 from app.api.deps import get_business_context_service, get_current_user_id, get_logo_service
 from app.core.config import get_settings
@@ -98,6 +98,25 @@ async def upload_logo(
     return success_response(
         message="Logo updated",
         data=BusinessContextResponse.model_validate(context).model_dump(mode="json"),
+    )
+
+
+@router.get("/gmb/locations/{location_id}/logo")
+async def get_logo(
+    location_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    logo_service: GmbLogoService = Depends(get_logo_service),
+) -> Response:
+    """GMB-12G-4: owner-only preview of the location's logo as posts will use it
+    (the processed cutout, else the normalised original). Raw `image/png` bytes
+    streamed from the PRIVATE bucket — not the JSON envelope, never a URL or a
+    storage key, never cacheable by a shared cache. 404 (same envelope as every
+    GMB 404) when the location has no logo or is not the caller's."""
+    data = await logo_service.preview(user_id=user_id, location_id=location_id)
+    return Response(
+        content=data,
+        media_type="image/png",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
     )
 
 

@@ -88,4 +88,18 @@ class BusinessContextResponse(BaseModel):
     def has_logo(self) -> bool:
         return bool(self.logo_object_key)
 
+    # GMB-12G-4 (additive, read-only): the semantic result of the logo's local
+    # processing (GMB-12G-2) — TRANSPARENT_ORIGINAL | BACKGROUND_REMOVED |
+    # BACKGROUND_KEPT | FAILED — or null (no logo, or a logo uploaded before 12G-2
+    # that is processed on its first post image). Nothing else about processing
+    # (keys, luminance, content box) is ever serialised.
+    logo_processing_status_raw: str | None = Field(
+        default=None, exclude=True, validation_alias="logo_processing_status"
+    )
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def logo_processing_status(self) -> str | None:
+        return self.logo_processing_status_raw if self.logo_object_key else None
+
     model_config = {"from_attributes": True}
