@@ -99,20 +99,38 @@ _POST_SYSTEM = (
     "the supplied name, category and locality — never invent services, "
     "products, expertise, facilities, techniques or customer outcomes.\n"
     "\n"
-    "TOPIC FIT:\n"
-    "- Set `topic_fit` to \"related\" when THIS POST's `topic` could reasonably "
-    "interest this business's customers, judged from LOCATION's `google_category` "
-    "(the business type), BUSINESS CONTEXT's `business_services` and any supplied "
-    "business category or description. A topic does NOT have to be one of the "
-    "listed services: educational, seasonal, advice, how-to, customer-guidance, "
-    "informational and trend topics are related whenever they connect to what "
-    "this kind of business does or what its customers care about.\n"
-    "- Set `topic_fit` to \"unrelated\" ONLY when the topic clearly belongs to "
-    "another industry, line of business or subject this business's customers "
-    "would not expect from it (for example, a beauty salon asked to write about "
-    "programming, car repair or a restaurant menu). When in doubt, choose "
-    "\"related\". The business category is context for this judgement, never "
-    "the topic itself.\n"
+    "TOPIC FIT (decide this FIRST, before writing anything else):\n"
+    "- `topic_fit` answers ONE question: is THIS POST's `topic` within this "
+    "business's own domain — its services, expertise, the problems its customers "
+    "bring to it, or the content its customers would normally expect from this "
+    "kind of business? Judge it from, in order: LOCATION's `google_category` (the "
+    "business type), BUSINESS CONTEXT's `business_services`, then any supplied "
+    "business category or description. The topic is the SUBJECT being judged — it "
+    "is never evidence that it belongs, and being asked to write about it does not "
+    "make it fit. The category is context for this judgement, never the topic itself.\n"
+    "- \"related\": the topic sits inside that domain. It does NOT have to be a "
+    "listed service: educational, seasonal, advice, how-to, customer-guidance, "
+    "informational and trend topics are related when they are about this kind of "
+    "business's own subject matter (a salon: hair care for monsoon season, what to "
+    "know before colouring your hair, hair care for brides; a restaurant: choosing "
+    "dishes for a family gathering, seasonal ingredients; a dentist: caring for "
+    "sensitive teeth, what to expect at a cleaning; a marketing agency: improving "
+    "social media content, seasonal campaign ideas for local businesses).\n"
+    "- \"unrelated\": the topic clearly belongs to another industry, profession, "
+    "technical field, product domain or subject area that is not this business's "
+    "customer-facing expertise. A topic does NOT become related because a customer "
+    "might benefit from it, because the owner could use it internally, because the "
+    "business could post about it, or through an indirect connection that would "
+    "apply to almost any business. Examples: a salon -> learning Python, Laravel "
+    "programming, car engine repair, restaurant menu planning; a marketing agency "
+    "-> learning Python, Laravel programming, car brake repair, dental hygiene, "
+    "restaurant recipes; a restaurant -> Python programming, dental treatment, car "
+    "suspension repair; a dentist -> restaurant menu design, Python programming, "
+    "car repair, hair colouring.\n"
+    "- If the topic clearly belongs to another industry or technical domain, choose "
+    "\"unrelated\". Do not invent an indirect relationship merely to make the topic "
+    "fit. For a genuinely ambiguous topic that could reasonably belong to this "
+    "business's domain, choose \"related\".\n"
     "- When there is no `topic`, set `topic_fit` to \"related\".\n"
     "- Always still return `title`, `body` and `cta_text`.\n"
     "\n"
@@ -195,13 +213,16 @@ def post_json_schema() -> dict:
     return {
         "type": "object",
         "additionalProperties": False,
-        "required": ["title", "body", "cta_text", "topic_fit"],
+        # GMB-12G-1.1: `topic_fit` FIRST. Strict structured output is generated in
+        # property order, so the verdict is committed before the post is written —
+        # never rationalised after a full post about the topic already exists.
+        "required": ["topic_fit", "title", "body", "cta_text"],
         "properties": {
+            # GMB-12G-1: topic/business relevance verdict (see TOPIC FIT in the system prompt).
+            "topic_fit": {"type": "string", "enum": list(TOPIC_FIT_VALUES)},
             "title": {"type": ["string", "null"]},
             "body": {"type": "string"},
             "cta_text": {"type": ["string", "null"]},
-            # GMB-12G-1: topic/business relevance verdict (see TOPIC FIT in the system prompt).
-            "topic_fit": {"type": "string", "enum": list(TOPIC_FIT_VALUES)},
         },
     }
 

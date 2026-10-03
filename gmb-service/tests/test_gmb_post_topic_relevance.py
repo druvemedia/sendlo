@@ -152,12 +152,75 @@ def test_schema_requires_topic_fit_with_two_values():
     assert schema["properties"]["topic_fit"]["enum"] == ["related", "unrelated"]
 
 
-def test_prompt_defines_related_broadly_and_unrelated_narrowly():
+def _topic_fit_section() -> str:
     system, _ = build_post_messages(_input())
-    section = system.split("TOPIC FIT:", 1)[1].split("LOCAL RELEVANCE", 1)[0]
-    for phrase in ("does NOT have to be one of the", "educational, seasonal, advice", "another industry",
-                   "When in doubt, choose", "never \nthe topic itself".replace(" \n", " ")):
-        assert phrase.replace("\n", " ") in section.replace("\n", " ")
+    return system.split("TOPIC FIT", 1)[1].split("LOCAL RELEVANCE", 1)[0].replace("\n", " ")
+
+
+def test_prompt_keeps_legitimate_topics_related_without_exact_service_matching():
+    """12G-1, kept by 12G-1.1: relevance is the business DOMAIN, not service-name matching."""
+    section = _topic_fit_section()
+    for phrase in ("does NOT have to be a listed service", "educational, seasonal, advice", "another industry",
+                   "The category is context for this judgement, never the topic itself"):
+        assert phrase in section
+
+
+# ======================================================================
+# GMB-12G-1.1: tightened boundary (production false positives:
+# marketing agency + "How to learn Python", salon + "what is laravel")
+# ======================================================================
+def test_permissive_tie_break_is_gone_and_replaced_by_a_cross_domain_rule():
+    section = _topic_fit_section()
+    assert "When in doubt" not in section
+    assert "If the topic clearly belongs to another industry or technical domain, choose \"unrelated\"" in section
+    assert "Do not invent an indirect relationship merely to make the topic fit" in section
+    assert "genuinely ambiguous topic that could reasonably belong to this business's domain, choose \"related\"" in section
+
+
+def test_indirect_usefulness_is_explicitly_not_enough():
+    section = _topic_fit_section()
+    for reason in ("a customer might benefit from it", "the owner could use it internally",
+                   "the business could post about it", "indirect connection that would apply to almost any business"):
+        assert reason in section
+
+
+@pytest.mark.parametrize("business,unrelated", [
+    ("a salon", ("learning Python", "Laravel programming", "car engine repair", "restaurant menu planning")),
+    ("a marketing agency", ("learning Python", "Laravel programming", "car brake repair", "dental hygiene")),
+    ("a restaurant", ("Python programming", "dental treatment", "car suspension repair")),
+    ("a dentist", ("restaurant menu design", "Python programming", "car repair", "hair colouring")),
+])
+def test_cross_industry_examples_teach_the_boundary_for_several_business_types(business, unrelated):
+    section = _topic_fit_section()
+    i = section.index("Examples: ")
+    examples = section[i:section.index("- If the topic clearly", i)]
+    assert business in examples and all(t in examples for t in unrelated)
+
+
+def test_legitimate_educational_examples_stay_related():
+    section = _topic_fit_section()
+    for related in ("hair care for monsoon season", "what to know before colouring your hair",
+                    "choosing dishes for a family gathering", "caring for sensitive teeth",
+                    "seasonal campaign ideas for local businesses"):
+        assert related in section
+
+
+def test_the_topic_is_never_evidence_of_its_own_relevance_and_context_has_a_priority():
+    section = _topic_fit_section()
+    assert "The topic is the SUBJECT being judged" in section
+    assert "is never evidence that it belongs" in section
+    assert "being asked to write about it does not make it fit" in section
+    order = [section.index(x) for x in ("`google_category`", "`business_services`", "business category or description")]
+    assert order == sorted(order)
+
+
+def test_the_verdict_is_decided_first_both_in_the_prompt_and_in_the_schema_order():
+    """Strict structured output is generated in property order: putting `topic_fit`
+    first commits the verdict before a post about the topic is written."""
+    assert "decide this FIRST" in _topic_fit_section()
+    schema = post_json_schema()
+    assert list(schema["properties"])[0] == "topic_fit" and schema["required"][0] == "topic_fit"
+    assert set(schema["required"]) == {"topic_fit", "title", "body", "cta_text"}  # same contract, new order
 
 
 def test_related_manual_topic_passes_and_unrelated_is_rejected():
@@ -442,7 +505,7 @@ async def test_gemini_adapter_parses_topic_fit(fit):
     adapter._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
     res = await adapter.complete(model="g", system="s", user="u", max_output_tokens=10, timeout_seconds=5,
                                  json_schema=post_json_schema())
-    assert seen["config"].response_json_schema["required"][-1] == "topic_fit"
+    assert seen["config"].response_json_schema["required"][0] == "topic_fit"  # GMB-12G-1.1: decided first
     assert res.parsed["topic_fit"] == fit
 
 
@@ -542,3 +605,20 @@ async def test_series_create_and_edit_refuse_only_a_known_unrelated_topic(create
         with pytest.raises(GenerationBlockedError):
             await svc.update(user_id=loc.owner_id, series_id=series.id, version=series.version,
                              changes={"template": {"topic": "Restaurant menu ideas"}})
+
+
+def test_real_model_benchmark_matrix_is_complete_and_balanced():
+    """GMB-12G-1.1: the fixed matrix the opt-in real-model benchmark runs."""
+    from tests.topic_relevance_matrix import (
+        AMBIGUOUS_CASES, BUSINESSES, HARD_NEGATIVE_NUMBERS, RELATED, REQUIRED_CASES, UNRELATED,
+    )
+
+    assert len(REQUIRED_CASES) == 32 and len({c.number for c in REQUIRED_CASES + AMBIGUOUS_CASES}) == 36
+    for business in BUSINESSES:
+        mine = [c for c in REQUIRED_CASES if c.business == business]
+        assert sum(c.expected == RELATED for c in mine) == 4 and sum(c.expected == UNRELATED for c in mine) == 4
+    by_number = {c.number: c for c in REQUIRED_CASES}
+    assert all(by_number[n].expected == UNRELATED for n in HARD_NEGATIVE_NUMBERS)
+    production_failures = {("marketing", "How to learn Python"), ("salon", "What is Laravel")}
+    assert production_failures <= {(c.business, c.topic) for c in REQUIRED_CASES if c.number in HARD_NEGATIVE_NUMBERS}
+    assert all(c.ambiguous for c in AMBIGUOUS_CASES)
