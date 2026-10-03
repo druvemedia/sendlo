@@ -262,6 +262,22 @@ class GmbPostGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     google_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     google_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # --- GMB-12H-2: approval provenance / recurring-series auto-approval ---
+    # `approved_by`: OWNER | AUTOMATION_RULE for the current `approved_*`
+    # snapshot (NULL for approvals made before this column existed).
+    # `automation_consent_id` / `automation_check_version`: the post consent and
+    # automation check tier that authorized the latest system approval (kept as
+    # evidence if that approval is later withdrawn). `automation_hold_reason`:
+    # why the system did not approve, or withdrew, it (`GmbPostAutomationHoldReason`).
+    approved_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    automation_consent_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey(f"{Base.metadata.schema}.gmb_post_automation_consents.id", name="fk_gmb_post_attempts_automation_consent"),
+        nullable=True,
+    )
+    automation_check_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    automation_hold_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
     # --- GMB-10D: AI-generated thumbnail — see module docstring ---
     image_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     image_origin: Mapped[str | None] = mapped_column(String(32), nullable=True)

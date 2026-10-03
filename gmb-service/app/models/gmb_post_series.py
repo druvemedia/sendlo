@@ -76,6 +76,8 @@ class GmbPostSeries(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     cta_text: Mapped[str | None] = mapped_column(String(255), nullable=True)
     cta_action_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
     cta_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    # GMB-12H-2: MANUAL (default) | AUTO — see `GmbPostSeriesApprovalMode`.
+    approval_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="MANUAL", server_default="MANUAL")
 
     materialized_through_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     next_materialize_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

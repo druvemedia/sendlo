@@ -18,6 +18,7 @@ from app.models.gmb_post_series import GmbPostSeries, GmbPostSeriesOccurrence
 from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
 from app.models.gmb_review import GmbReview
 from app.models.oauth_state import OAuthState
+from app.models.post_automation_consent import GmbPostAutomationConsent
 from app.models.reply_automation_consent import GmbReplyAutomationConsent
 
 __all__ = [
@@ -29,6 +30,7 @@ __all__ = [
     "GmbLocation",
     "GmbOwnerService",
     "GmbPostGenerationAttempt",
+    "GmbPostAutomationConsent",
     "GmbPostGenerationStatus",
     "GmbPostGoogleActionRecord",
     "GmbPostSchedule",

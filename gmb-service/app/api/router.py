@@ -13,6 +13,7 @@ from app.api.v1.business_context import router as business_context_router
 from app.api.v1.locations import router as locations_router
 from app.api.v1.oauth import router as oauth_router
 from app.api.v1.owner_services import router as owner_services_router
+from app.api.v1.post_automation import router as post_automation_router
 from app.api.v1.post_series import router as post_series_router
 from app.api.v1.posts import router as posts_router
 from app.api.v1.reply import router as reply_router
@@ -24,6 +25,7 @@ api_router.include_router(locations_router, tags=["gmb-locations"])
 api_router.include_router(business_context_router, tags=["gmb-business-context"])
 api_router.include_router(owner_services_router, tags=["gmb-owner-services"])
 api_router.include_router(automation_settings_router, tags=["gmb-automation-settings"])
+api_router.include_router(post_automation_router, tags=["gmb-post-automation"])
 api_router.include_router(reviews_router, tags=["gmb-reviews"])
 # AI-COMMON-3: review-reply generation.
 api_router.include_router(reply_router, tags=["gmb-reply-ai"])

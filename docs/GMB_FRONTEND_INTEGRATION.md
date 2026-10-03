@@ -1797,3 +1797,41 @@ Both timestamps describe the post's *current* Google post: an ordinary edit (`PU
 **Audit:** every request and outcome is recorded server-side in the append-only `gmb.gmb_post_google_actions` table (user, post, Google resource id — cleared with the post's own 30-day retention —, action `GOOGLE_UPDATE`/`GOOGLE_DELETE`, outcome `REQUESTED`/`SUCCEEDED`/`FAILED`, reason, safe error, timestamp). Not exposed by the API.
 
 **Not in scope:** automatic publishing, `PUBLISH_UNKNOWN` tooling, OFFER/EVENT publishing, CTA suggestions, changing a post's image on Google.
+
+### 27.18 GMB-12H-2 — consented auto-approval of recurring-series posts (backend-only; no frontend yet)
+
+The system may approve a **recurring-series** Local Post on the owner's behalf; it is then scheduled and published by the **existing** 10F schedule and 10E publish path. One-time schedules and ordinary (non-series) posts never have an automatic path. **No new post or occurrence state exists** — an auto-approved occurrence moves AWAITING_APPROVAL → SCHEDULED exactly as after an owner approval; anything the system will not approve simply stays in AWAITING_APPROVAL for the owner.
+
+**Three switches, all required** (any one off ⇒ ordinary manual approval):
+
+1. `GMB_POST_AUTO_APPROVAL_ENABLED` (deployment flag, **default false**) — reported as `feature_enabled`.
+2. The location: automation `status = AUTOMATION_ENABLED`, `post_mode = AUTO_SERIES`, and an active post consent acknowledging the **current** `current_post_consent_text_version`.
+3. The series: `approval_mode = "AUTO"` (default `"MANUAL"`).
+
+**Endpoints** (owner-only; normal envelope; 404 for another user's location):
+
+| Method | Path | Body | Notes |
+|---|---|---|---|
+| GET | `/gmb/locations/{id}/automation/posts` | — | `{gmb_location_id, post_mode, effective_post_mode, feature_enabled, automation_status, post_automation_consent, current_post_consent_text_version}` |
+| PUT | `/gmb/locations/{id}/automation/posts` | `{post_mode: "APPROVAL_REQUIRED"\|"AUTO_SERIES"}` | `AUTO_SERIES` → `409` unless automation is enabled and consent is active. `APPROVAL_REQUIRED` returns pending auto-approved posts to the owner. 20/60s |
+| POST | `…/automation/posts/consent` | `{consent_text_version}` | must equal `current_post_consent_text_version` (else `422`); `409` if one is already active or automation is disabled; sets `post_mode = AUTO_SERIES`. 20/60s |
+| POST | `…/automation/posts/consent/revoke` | — | sets `revoked_at` (history kept), `post_mode = APPROVAL_REQUIRED`, withdraws pending auto approvals; `404` when none is active (repeat-safe). 20/60s |
+
+`post_automation_consent` = `{granted_at, granted_by_user_id, consent_text_version, revoked_at, revoked_by_user_id}` or `null`. This consent is **separate** from the reply consent (§27.2); the existing `GET/PUT /gmb/locations/{id}/automation` response is unchanged. `effective_post_mode` is what actually applies now — show it, never compute it client-side.
+
+**Series** (`/gmb/post-series`): create/update accept `approval_mode` (`"MANUAL"`/`"AUTO"`; `AUTO` → `409` without an active post consent) and every series response includes it. Switching a series to `MANUAL` returns its pending auto-approved posts to the owner.
+
+**Posts** (additive, read-only): `approved_by` (`"OWNER"` \| `"AUTOMATION_RULE"` \| `null` for older approvals) and `automation_hold_reason` — why the system did not approve, or withdrew, a series draft:
+
+| Code | Meaning |
+|---|---|
+| `AUTOMATION_DISABLED` / `AUTOMATION_NOT_ENABLED` | feature flag / kill switch off, or location post mode is approval-required |
+| `CONSENT_UNAVAILABLE` / `CONSENT_REVOKED` | no active current consent / consent revoked after approval |
+| `SERIES_MANUAL` | series switched to MANUAL after approval |
+| `UNVALIDATED_SOURCE` | not produced by the validated AI pipeline |
+| `DRAFT_EDITED` / `CTA_INVALID` / `CONTENT_INVALID` / `PROMPT_INJECTION` | stricter automation checks failed |
+| `IMAGE_UNAVAILABLE` / `IMAGE_NOT_PUBLISHABLE` | image mode on and the image failed / is not publishable (text-only is never chosen for the owner) |
+
+A held or withdrawn draft is an ordinary `GENERATED` draft: the owner edits/approves it exactly as today. A schedule of an auto-approved post that reaches its time after consent was revoked or automation turned off fails with schedule `failure_reason` `CONSENT_REVOKED` / `AUTOMATION_DISABLED` and **nothing is sent to Google**; that occurrence becomes `FAILED` but, like a withdrawal before fire time, it is an administrative action and **never counts toward the series failure breaker**. `PUBLISH_FAILED` / `PUBLISH_UNKNOWN` are never retried automatically and still count toward the breaker (unchanged).
+
+**Not built:** frontend UI, auto-publish of one-time or non-series posts, a configurable image policy, OFFER/EVENT.

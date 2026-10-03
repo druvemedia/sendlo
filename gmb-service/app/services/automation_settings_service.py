@@ -12,10 +12,13 @@ table, by design (single responsibility per table).
 
 import uuid
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.models.automation_settings import GmbAutomationSettings
-from app.models.enums import AutomationStatus, GmbReplyMode
+from app.models.enums import AutomationStatus, GmbPostAutomationHoldReason, GmbPostAutomationMode, GmbReplyMode
 from app.repositories.automation_settings_repository import AutomationSettingsRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.services.post_automation_service import withdraw_auto_approvals
 from sendlo_shared.exceptions import NotFoundException, ValidationException
 
 
@@ -62,9 +65,13 @@ class AutomationSettingsService:
         *,
         location_repo: GmbLocationRepository,
         settings_repo: AutomationSettingsRepository,
+        db: AsyncSession | None = None,
     ) -> None:
         self._locations = location_repo
         self._settings = settings_repo
+        # GMB-12H-2: the session the kill switch's post-automation withdrawal
+        # runs in (the same one `settings_repo` writes through).
+        self._db = db if db is not None else settings_repo._session
 
     async def get(self, *, user_id: uuid.UUID, location_id: uuid.UUID) -> GmbAutomationSettings:
         location = await self._locations.get_owned_by_user(location_id=location_id, user_id=user_id)
@@ -93,10 +100,20 @@ class AutomationSettingsService:
         current = await self._settings.get_or_create_default(location_id)
         reply_mode = _reply_mode_after_status_update(status=status, current_reply_mode=current.reply_mode)
 
-        return await self._settings.update(
+        updated = await self._settings.update(
             location_id,
             status=status,
             auto_reply_min_rating=auto_reply_min_rating,
             auto_reply_max_rating=auto_reply_max_rating,
             reply_mode=reply_mode,
         )
+        if status == AutomationStatus.AUTOMATION_DISABLED:
+            # GMB-12H-2: the kill switch also turns post auto-approval off (never
+            # restored by re-enabling — the owner turns it back on explicitly) and
+            # returns pending system-approved posts to owner review. The post
+            # consent itself is NOT revoked, mirroring the reply rule above.
+            await self._settings.set_post_mode(location_id, GmbPostAutomationMode.APPROVAL_REQUIRED.value)
+            await withdraw_auto_approvals(
+                self._db, location_id=location_id, reason=GmbPostAutomationHoldReason.AUTOMATION_DISABLED.value
+            )
+        return updated

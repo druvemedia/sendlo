@@ -26,7 +26,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
-from app.models.enums import AutomationStatus, GmbReplyMode
+from app.models.enums import AutomationStatus, GmbPostAutomationMode, GmbReplyMode
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
 
 
@@ -70,4 +70,12 @@ class GmbAutomationSettings(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=False,
         default=GmbReplyMode.APPROVAL_REQUIRED.value,
         server_default=GmbReplyMode.APPROVAL_REQUIRED.value,
+    )
+    # --- GMB-12H-2: recurring-series post auto-approval (see `GmbPostAutomationMode`).
+    # Independent of `reply_mode`; reply automation never reads it.
+    post_mode: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=GmbPostAutomationMode.APPROVAL_REQUIRED.value,
+        server_default=GmbPostAutomationMode.APPROVAL_REQUIRED.value,
     )

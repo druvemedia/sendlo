@@ -64,6 +64,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.models.enums import (
+    GmbPostApprovedBy,
     GmbPostGenerationStatus,
     GmbPostImageStatus,
     GmbPostScheduleStatus as S,
@@ -80,6 +81,7 @@ from app.repositories.gmb_post_schedule_repository import ActiveScheduleExists, 
 from app.services.gmb_post_publishing_service import GmbPostPublishingService
 from app.services.image.image_storage import PostImageStore
 from app.services.image.media_eligibility import resolve_thumbnail_media
+from app.services.post_automation_service import automated_approval_still_authorized
 from app.services.schedule_time import resolve_local_time, validate_time_zone
 from sendlo_shared.exceptions import (
     ConflictException,
@@ -108,6 +110,14 @@ _MESSAGES = {
         "publish it now (text-only is not chosen for you) or edit and re-approve it"
     ),
     "SCHEDULE_INTEGRITY": "The schedule no longer matches its post, so it was not run",
+    "CONSENT_REVOKED": (
+        "Post automation consent was revoked, so this automatically approved post was not published; "
+        "review and approve it yourself to publish it"
+    ),
+    "AUTOMATION_DISABLED": (
+        "Post automation was turned off, so this automatically approved post was not published; "
+        "review and approve it yourself to publish it"
+    ),
     "CLAIM_ABANDONED": "The scheduler could not start publishing this post; publish it now or schedule it again",
     "CONCURRENT_OPERATION": "Another operation kept this post busy at the scheduled time; publish it now or schedule it again",
     "POST_ALREADY_PUBLISHED": "The post had already been published, so the schedule was not run",
@@ -458,6 +468,13 @@ class GmbPostScheduleService:
             return await self._finish(row, S.FAILED, reason="POST_NOT_APPROVED", message=_msg("POST_NOT_APPROVED"))
         if post.post_type != GmbPostType.UPDATE:
             return await self._finish(row, S.FAILED, reason="POST_TYPE_UNSUPPORTED", message=_msg("POST_TYPE_UNSUPPORTED"))
+        if post.approved_by == GmbPostApprovedBy.AUTOMATION_RULE.value:
+            # GMB-12H-2: the final guard for a SYSTEM approval — the consent that
+            # approved it must still be active and automation still on. Owner
+            # approvals are never subject to this check.
+            withdrawn = await automated_approval_still_authorized(self._db, post, settings=self._settings)
+            if withdrawn is not None:
+                return await self._finish(row, S.FAILED, reason=withdrawn, message=_msg(withdrawn))
 
         location = await self._locations.get_by_id(post.gmb_location_id, now=utcnow())  # applies content expiry
         if location is None or not location.enabled:

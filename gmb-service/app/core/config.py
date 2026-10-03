@@ -502,6 +502,12 @@ class Settings(BaseServiceSettings):
     # a whole (possibly indefinite) series, and never later than
     # `location Google-content expiry - GMB_POST_SCHEDULE_LOCATION_EXPIRY_MARGIN_SECONDS`.
     gmb_post_series_horizon_days: int = Field(default=7, alias="GMB_POST_SERIES_HORIZON_DAYS")
+    # GMB-12H-2: the GLOBAL kill switch for consented auto-approval of
+    # recurring-series posts. Off by default; when off nothing is ever approved
+    # by the system (and already auto-approved schedules fail at fire time).
+    # Turning it on only enables locations with AUTO_SERIES + an active consent
+    # and series with approval_mode AUTO.
+    gmb_post_auto_approval_enabled: bool = Field(default=False, alias="GMB_POST_AUTO_APPROVAL_ENABLED")
     # A slot closer than this to "now" is never created (no late/backfill drafts).
     gmb_post_series_min_generation_lead_seconds: int = Field(
         default=7200, alias="GMB_POST_SERIES_MIN_GENERATION_LEAD_SECONDS"

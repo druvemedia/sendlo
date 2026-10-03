@@ -41,7 +41,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.models.enums import (
+    GmbPostApprovedBy,
+    GmbPostAutomationHoldReason,
     GmbPostGenerationBlockReason,
+    GmbPostSeriesApprovalMode,
     GmbPostSeriesOccurrenceStatus as O,
     GmbPostSeriesStatus as S,
     GmbPostType,
@@ -53,6 +56,7 @@ from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_post_generation_attempt_repository import GmbPostGenerationAttemptRepository
 from app.repositories.gmb_post_schedule_repository import GmbPostScheduleRepository
 from app.repositories.gmb_post_series_repository import GmbPostSeriesRepository
+from app.repositories.post_automation_consent_repository import GmbPostAutomationConsentRepository
 from app.services.ai.post_validation import validate_structured_cta
 from app.services.gmb_post_generation_service import (
     TOPIC_UNRELATED_MESSAGE,
@@ -61,6 +65,12 @@ from app.services.gmb_post_generation_service import (
     topic_recently_judged_unrelated,
 )
 from app.services.gmb_post_schedule_service import GmbPostScheduleService
+from app.services.post_auto_approval import APPROVED as AUTO_APPROVED, try_auto_approve
+from app.services.post_automation_service import (
+    WITHDRAWAL_SCHEDULE_REASONS,
+    automated_approval_still_authorized,
+    withdraw_auto_approvals,
+)
 from app.services.schedule_time import validate_time_zone
 from app.services.series_recurrence import (
     FREQ_DAY,
@@ -160,6 +170,7 @@ class GmbPostSeriesService:
         schedule_repo: GmbPostScheduleRepository,
         schedule_service: GmbPostScheduleService | None = None,
         generation_service: GmbPostGenerationService | None = None,
+        image_store=None,
     ) -> None:
         self._db = db
         self._settings = settings
@@ -171,6 +182,8 @@ class GmbPostSeriesService:
         self._schedule_repo = schedule_repo
         self._schedule_service = schedule_service
         self._generation = generation_service
+        # GMB-12H-2: media-eligibility check of the auto-approval gate (worker only).
+        self._image_store = image_store
 
     # ================================================================ helpers
     def _generation_lead(self) -> timedelta:
@@ -234,6 +247,7 @@ class GmbPostSeriesService:
             cta_action_type=cta_action, cta_url=tpl.get("cta_url"),
         )
         await self._refuse_known_unrelated_topic(location.id, mode, topic)
+        approval_mode = await self._validated_approval_mode(location.id, data.get("approval_mode"))
 
         # Atomic active-series cap: the count is only meaningful under this row lock.
         await self._series.lock_location(location.id)
@@ -247,7 +261,7 @@ class GmbPostSeriesService:
             weekdays=list(weekdays) if weekdays else None, local_time=pattern.local_time, time_zone=zone,
             start_date=pattern.start_date, end_date=pattern.end_date, max_occurrences=pattern.max_occurrences,
             topic_mode=mode, topic=topic, details=details, cta_text=_clean(tpl.get("cta_text")),
-            cta_action_type=cta_action, cta_url=tpl.get("cta_url"),
+            cta_action_type=cta_action, cta_url=tpl.get("cta_url"), approval_mode=approval_mode,
         )
         await self._db.commit()
         logger.info("gmb_post_series.created", extra={"series_id": str(row.id), "location_id": str(location.id)})
@@ -272,6 +286,18 @@ class GmbPostSeriesService:
         return await self._series.occurrences_for_posts(post_ids)
 
     # ============================================================== owner: update
+    async def _validated_approval_mode(self, location_id: uuid.UUID, value) -> str:
+        """GMB-12H-2: AUTO only while the location has an active, current post
+        automation consent (the location mode / global flag are re-checked at
+        approval time, so a series may be AUTO while those are temporarily off)."""
+        mode = _val(value) or GmbPostSeriesApprovalMode.MANUAL.value
+        if mode == GmbPostSeriesApprovalMode.AUTO.value:
+            if await GmbPostAutomationConsentRepository(self._db).get_active(location_id) is None:
+                raise ConflictException(
+                    "Grant post automation consent for this location before turning on automatic approval for a series"
+                )
+        return mode
+
     async def _refuse_known_unrelated_topic(self, location_id: uuid.UUID, mode: str, topic: str | None) -> None:
         """GMB-12G-1: a MANUAL series topic the model already judged unrelated at this
         location is refused at create/edit. A new topic is never judged here (no AI
@@ -287,6 +313,7 @@ class GmbPostSeriesService:
         series, _location = await self._owned_series(user_id, series_id, for_update=True)
         if series.status != S.ACTIVE.value:
             raise ConflictException(f"Only an active series can be edited (this one is {series.status.lower()})")
+        _was_auto = series.approval_mode == GmbPostSeriesApprovalMode.AUTO.value
         if series.version != version:
             raise ConflictException("The series was changed by someone else; reload it and try again")
 
@@ -327,13 +354,17 @@ class GmbPostSeriesService:
         if (mode, topic) != (series.topic_mode, series.topic):  # editing other fields never re-judges the topic
             await self._refuse_known_unrelated_topic(series.gmb_location_id, mode, topic)
 
+        approval_mode = series.approval_mode
+        if changes.get("approval_mode") is not None:
+            approval_mode = await self._validated_approval_mode(series.gmb_location_id, changes["approval_mode"])
+
         pattern_changed = new != old
         values = dict(
             frequency_unit=new.frequency_unit, interval_count=new.interval, weekdays=list(new.weekdays) or None,
             local_time=new.local_time, time_zone=new.time_zone, end_date=new.end_date, max_occurrences=new.max_occurrences,
             topic_mode=mode, topic=topic, details=details,
             cta_text=_clean(tpl["cta_text"]) if "cta_text" in tpl else series.cta_text,
-            cta_action_type=cta_action, cta_url=cta_url,
+            cta_action_type=cta_action, cta_url=cta_url, approval_mode=approval_mode,
         )
         ok = await self._series.cas_edit_series(series.id, expected_version=version, values=values, bump_pattern=pattern_changed)
         if not ok:  # cannot happen under the row lock; defence in depth
@@ -341,6 +372,13 @@ class GmbPostSeriesService:
         row = await self._series.get_series(series.id)
         if pattern_changed:
             await self._rederive_future(row)
+        if _was_auto and approval_mode == GmbPostSeriesApprovalMode.MANUAL.value:
+            # GMB-12H-2: switching to MANUAL returns pending system approvals of
+            # this series to the owner (same withdrawal as a revocation).
+            await withdraw_auto_approvals(
+                self._db, location_id=series.gmb_location_id,
+                reason=GmbPostAutomationHoldReason.SERIES_MANUAL.value, series_id=series.id,
+            )
         await self._db.commit()
         logger.info("gmb_post_series.updated", extra={"series_id": str(series.id), "pattern_changed": pattern_changed})
         return row
@@ -528,6 +566,17 @@ class GmbPostSeriesService:
         post = await self._attempts.get_by_id(occ.post_id)
         if post is None or post.workflow_status != "APPROVED":
             return "not_approved"
+        if post.approved_by == GmbPostApprovedBy.AUTOMATION_RULE.value:
+            # GMB-12H-2: a system approval is scheduled only while it is still
+            # authorized (covers the crash-after-approval backstop racing a revoke).
+            withdrawn = await automated_approval_still_authorized(self._db, post, settings=self._settings)
+            if withdrawn is not None:
+                await withdraw_auto_approvals(
+                    self._db, location_id=post.gmb_location_id, reason=withdrawn, post_id=post.id
+                )
+                await self._db.commit()
+                logger.info("post_auto_approval_withdrawn", extra={"post_id": str(post.id), "reason": withdrawn})
+                return "automation_withdrawn"
         location = await self._locations.get_by_id(occ.gmb_location_id, now=utcnow())
         reason, account = await self._eligibility(location)
         if reason:
@@ -638,7 +687,10 @@ class GmbPostSeriesService:
         elif sched_status == "PUBLISHED":
             won, outcome = await cas(status=O.PUBLISHED.value, failure_reason=None, failure_message=None), "success"
         elif sched_status == "FAILED":
-            won, outcome = await cas(status=O.FAILED.value, failure_reason=s_reason, failure_message=s_message), "failure"
+            won = await cas(status=O.FAILED.value, failure_reason=s_reason, failure_message=s_message)
+            # GMB-12H-2: a fire-time CONSENT_REVOKED / AUTOMATION_DISABLED is a deliberate
+            # administrative withdrawal, not a publication failure — it never feeds the breaker.
+            outcome = None if s_reason in WITHDRAWAL_SCHEDULE_REASONS else "failure"
             pause_reason = s_reason if s_reason in _PAUSE_MESSAGES else None
         elif sched_status == "UNKNOWN":
             won, outcome = await cas(status=O.UNKNOWN.value, failure_reason=s_reason, failure_message=s_message), "failure"
@@ -647,7 +699,9 @@ class GmbPostSeriesService:
         elif sched_status == "CANCELLED":
             if post_status == "PUBLISHED" and s_reason in ("SUPERSEDED", "POST_ALREADY_PUBLISHED"):
                 won, outcome = await cas(status=O.PUBLISHED.value, failure_reason="PUBLISHED_EARLY", failure_message=s_message), "success"
-            elif s_reason == "POST_EDITED":  # the owner edited it: back to draft review, re-approval reschedules
+            elif s_reason == "POST_EDITED" or s_reason in WITHDRAWAL_SCHEDULE_REASONS:
+                # the owner edited it, or (GMB-12H-2) a system approval was withdrawn:
+                # back to draft review; an owner approval reschedules it
                 won = await cas(status=O.AWAITING_APPROVAL.value, schedule_id=None, failure_reason=None, failure_message=None)
             elif s_reason == "OWNER_CANCELLED":
                 won = await cas(status=O.SKIPPED.value, failure_reason="OWNER_CANCELLED", failure_message=s_message)
@@ -844,7 +898,38 @@ class GmbPostSeriesService:
         if not ok:  # paused / cancelled / skipped / edited while generating: the draft stays an ordinary draft
             logger.info("gmb_post_series.generated_draft_discarded", extra={"occurrence_id": str(occ.id)})
             return "discarded"
+        await self._auto_approve_and_schedule(occ.id)
         return "generated"
+
+    async def _auto_approve_and_schedule(self, occ_id: uuid.UUID) -> str:
+        """GMB-12H-2: the consent-gated system approval of a freshly linked draft
+        (a no-op for a MANUAL series), then the EXISTING `schedule_occurrence`.
+        Never raises: any failure leaves the draft in the owner-approval path, and
+        the `schedule_approved` backstop retries an approved-but-unscheduled one."""
+        try:
+            occ = await self._series.get_occurrence(occ_id)
+            if occ is None or occ.status != O.AWAITING_APPROVAL.value:
+                return "noop"
+            series = await self._series.get_series(occ.series_id)
+            if series is None or series.status != S.ACTIVE.value:
+                return "noop"
+            post_id = occ.post_id
+            outcome = await try_auto_approve(
+                self._db, self._settings, occurrence=occ, series=series, image_store=self._image_store
+            )
+            if outcome != AUTO_APPROVED:
+                return outcome
+            scheduled = await self.schedule_occurrence(occ_id)
+            if scheduled == "scheduled":
+                logger.info("post_auto_schedule_created", extra={"occurrence_id": str(occ_id), "post_id": str(post_id)})
+            return scheduled
+        except Exception:  # noqa: BLE001 - the backstop / owner path takes over
+            logger.exception("post_auto_approval_schedule_failed", extra={"occurrence_id": str(occ_id)})
+            try:
+                await self._db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            return "error"
 
     async def _generation_failed(
         self, occ: GmbPostSeriesOccurrence, error_name: str, *, block_reason: str | None = None
@@ -897,5 +982,7 @@ class GmbPostSeriesService:
                 values=dict(status=O.AWAITING_APPROVAL.value, post_id=post_id, generation_lock_token=None, next_generation_at=None),
             )
             await self._db.commit()
+            if ok:
+                await self._auto_approve_and_schedule(occ.id)
             return "linked" if ok else "discarded"
         return await self._generation_failed(occ, "StaleClaim")

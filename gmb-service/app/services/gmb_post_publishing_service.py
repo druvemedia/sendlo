@@ -152,6 +152,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.models.enums import (
+    GmbPostApprovedBy,
     GmbPostGenerationStatus,
     GmbPostGoogleAction,
     GmbPostGoogleActionOutcome,
@@ -587,6 +588,11 @@ class GmbPostPublishingService:
             post.approved_cta_url = effective_cta_url
             post.approved_at = utcnow()
             post.workflow_status = GmbPostWorkflowStatus.APPROVED.value
+            # GMB-12H-2: provenance — an owner approval is never subject to the
+            # automation consent checks (see `post_automation_service`).
+            post.approved_by = GmbPostApprovedBy.OWNER.value
+            post.automation_consent_id = None
+            post.automation_check_version = None
             await self._attempts.save(post)
             await self._db.commit()
             logger.info("gmb_post_publishing.approved", extra={"post_id": str(post.id)})

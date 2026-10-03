@@ -64,3 +64,12 @@ class AutomationSettingsRepository:
         settings.reply_mode = reply_mode
         await self._session.flush()
         return settings
+
+    async def set_post_mode(self, gmb_location_id: uuid.UUID, post_mode: str) -> GmbAutomationSettings:
+        """GMB-12H-2: touches `post_mode` alone (never `status`, the rating
+        range or `reply_mode`) — called only by `PostAutomationService` and the
+        kill-switch branch of `AutomationSettingsService.update`."""
+        settings = await self.get_or_create_default(gmb_location_id)
+        settings.post_mode = post_mode
+        await self._session.flush()
+        return settings

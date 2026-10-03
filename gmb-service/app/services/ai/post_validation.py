@@ -606,3 +606,72 @@ def validate_structured_cta(
             return False, "control_chars"
 
     return True, None
+
+
+# ---------------------------------------------------------------------------
+# GMB-12H-2: the stricter tier for UNATTENDED (system-approved) series posts.
+# ---------------------------------------------------------------------------
+# Recorded on every system approval (`automation_check_version`) so the audit
+# trail names the exact rule set that authorized it. Bump when the rules change.
+POST_AUTOMATION_CHECK_VERSION = "post-auto-v1"
+
+# The post prompt's own section labels / JSON keys: their appearance in a body
+# means prompt structure leaked into the output. Combined with the reply
+# automation's injection marker set (reused, not copied).
+_POST_LEAK_LABELS_CASE_SENSITIVE = (
+    "BUSINESS CONTEXT", "HARD RULES", "RECENT POSTS", "TOPIC FIT", "TOPIC AND ANGLE",
+    "GENERAL KNOWLEDGE VS BUSINESS FACTS", "LOCAL RELEVANCE AND NAMING", "CALL TO ACTION:",
+)
+_POST_LEAK_MARKERS = ("topic_fit", "cta_text", "brand_instructions", "google_category", "business_name")
+
+
+def _check_post_prompt_leakage(text: str) -> bool:
+    from app.services.ai.reply_validation import _LEAK_LABELS_CASE_SENSITIVE, _LEAK_MARKERS
+
+    if any(label in text for label in _LEAK_LABELS_CASE_SENSITIVE + _POST_LEAK_LABELS_CASE_SENSITIVE):
+        return True
+    lowered = text.lower()
+    return any(marker in lowered for marker in _LEAK_MARKERS + _POST_LEAK_MARKERS)
+
+
+def validate_post_for_automation(
+    post, *, template_cta_action_type: str | None, template_cta_url: str | None, max_chars: int
+) -> tuple[bool, str | None]:
+    """GMB-12H-2: run on a SUCCEEDED, still-GENERATED series draft before the
+    system may approve it. Returns `(ok, GmbPostAutomationHoldReason value)`.
+
+    The full content validator (`validate_post_output`, incl. 12G `topic_fit`,
+    grounding and service checks) has ALREADY passed — a draft only becomes
+    SUCCEEDED through it (`RouterGMBPostGenerator`), and it cannot be re-run here
+    without the generation-time context. Anything not produced by that validated
+    pipeline (the deterministic `template` provider) is refused outright. This
+    tier then re-checks the context-free rules and adds what unattended
+    publication needs: an untouched draft, no prompt leakage/injection (posts had
+    no such check), and a CTA taken only from the series template. Never calls AI.
+    """
+    if post.provider == "template" or post.provider is None:
+        return False, "UNVALIDATED_SOURCE"
+    if (
+        post.edited_at is not None
+        or post.edited_body is not None
+        or post.edited_title is not None
+        or post.edited_cta_text is not None
+    ):
+        return False, "DRAFT_EDITED"
+
+    body = (post.body or "").strip()
+    ok, _ = _validate_basic_shape(body, max_chars=max_chars)
+    if not ok or any(m in body.lower() for m in _AI_SELF_DISCLOSURE_MARKERS) or _check_contact_info_in_body(body):
+        return False, "CONTENT_INVALID"
+    for field in (body, post.title or "", post.cta_text or ""):
+        if _check_post_prompt_leakage(field):
+            return False, "PROMPT_INJECTION"
+
+    # The structured CTA may only be the series template's own (copied onto the
+    # draft at generation) — any other value is an edit or a fabrication.
+    if (post.edited_cta_action_type, post.edited_cta_url) != (template_cta_action_type, template_cta_url):
+        return False, "CTA_INVALID"
+    ok, _ = validate_structured_cta(post.edited_cta_action_type, post.edited_cta_url)
+    if not ok or _check_cta_single_action(post.cta_text):
+        return False, "CTA_INVALID"
+    return True, None

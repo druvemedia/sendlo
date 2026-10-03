@@ -440,6 +440,52 @@ class GmbPostGoogleActionOutcome(str, Enum):
     FAILED = "FAILED"
 
 
+class GmbPostAutomationMode(str, Enum):
+    """GMB-12H-2: `GmbAutomationSettings.post_mode` — whether recurring-series
+    Local Posts of a location may be approved by the system. Plain string
+    column. `AUTO_SERIES` is only ever set through the post-automation consent
+    endpoints (never the generic automation PUT), and it is only EFFECTIVE when
+    `status == AUTOMATION_ENABLED`, an active current post consent exists, and
+    the global `GMB_POST_AUTO_APPROVAL_ENABLED` flag is on."""
+
+    APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
+    AUTO_SERIES = "AUTO_SERIES"
+
+
+class GmbPostSeriesApprovalMode(str, Enum):
+    """GMB-12H-2: per-series opt-in. `AUTO` is accepted only while the location
+    has an active post-automation consent."""
+
+    MANUAL = "MANUAL"
+    AUTO = "AUTO"
+
+
+class GmbPostApprovedBy(str, Enum):
+    """GMB-12H-2: who approved a Local Post's current `approved_*` snapshot."""
+
+    OWNER = "OWNER"
+    AUTOMATION_RULE = "AUTOMATION_RULE"
+
+
+class GmbPostAutomationHoldReason(str, Enum):
+    """GMB-12H-2: why a recurring-series draft was NOT approved by the system
+    (it stays in the ordinary owner-approval path), or why an automated approval
+    was withdrawn. Stable, classified codes — never provider text."""
+
+    AUTOMATION_DISABLED = "AUTOMATION_DISABLED"  # global flag off or location kill switch
+    AUTOMATION_NOT_ENABLED = "AUTOMATION_NOT_ENABLED"  # location post_mode is APPROVAL_REQUIRED
+    CONSENT_UNAVAILABLE = "CONSENT_UNAVAILABLE"  # no active, current consent
+    CONSENT_REVOKED = "CONSENT_REVOKED"  # withdrawn after revocation
+    SERIES_MANUAL = "SERIES_MANUAL"  # withdrawn after the series was switched to MANUAL
+    UNVALIDATED_SOURCE = "UNVALIDATED_SOURCE"  # not produced by the validated AI pipeline
+    DRAFT_EDITED = "DRAFT_EDITED"
+    CONTENT_INVALID = "CONTENT_INVALID"
+    PROMPT_INJECTION = "PROMPT_INJECTION"
+    CTA_INVALID = "CTA_INVALID"
+    IMAGE_UNAVAILABLE = "IMAGE_UNAVAILABLE"  # image mode on, image not SUCCEEDED
+    IMAGE_NOT_PUBLISHABLE = "IMAGE_NOT_PUBLISHABLE"  # SUCCEEDED but fails media eligibility
+
+
 class GmbPostCtaActionType(str, Enum):
     """GMB-8: Google LocalPost `callToAction.actionType` — the exact six
     currently-supported, non-deprecated values (deliberately excludes the

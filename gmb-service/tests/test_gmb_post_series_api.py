@@ -73,6 +73,7 @@ _PUBLIC_KEYS = {
     "time_zone", "start_date", "end_date", "max_occurrences", "template", "version", "pattern_version",
     "consecutive_failures", "consecutive_unapproved", "created_at", "updated_at", "paused_at", "cancelled_at",
     "completed_at",
+    "approval_mode",  # GMB-12H-2 (additive)
 }
 
 

@@ -96,7 +96,7 @@ async def build_series_service(
     return GmbPostSeriesService(
         db=session, settings=settings, series_repo=GmbPostSeriesRepository(session), attempt_repo=attempt_repo,
         location_repo=location_repo, account_repo=account_repo, context_repo=context_repo, schedule_repo=schedule_repo,
-        schedule_service=schedule_service, generation_service=generation,
+        schedule_service=schedule_service, generation_service=generation, image_store=store,
     )
 
 

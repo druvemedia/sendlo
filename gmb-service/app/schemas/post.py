@@ -114,6 +114,12 @@ class GmbPostResponse(BaseModel):
     # clients use the two `can_*` flags, never their own state logic.
     google_updated_at: datetime | None = None
     google_deleted_at: datetime | None = None
+
+    # --- GMB-12H-2 (additive, read-only): approval provenance ---
+    # OWNER | AUTOMATION_RULE (NULL for approvals made before 12H-2), and the
+    # classified reason the system did not approve, or withdrew, a series draft.
+    approved_by: str | None = None
+    automation_hold_reason: str | None = None
     google_post_resource_id: str | None = Field(default=None, exclude=True)
     google_post_content_expires_at: datetime | None = Field(default=None, exclude=True)
 

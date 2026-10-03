@@ -22,6 +22,7 @@ from app.services.series_recurrence import weekday_labels
 FrequencyUnit = Literal["DAY", "WEEK"]
 Weekday = Literal["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
 TopicMode = Literal["AUTO", "MANUAL"]
+ApprovalMode = Literal["MANUAL", "AUTO"]  # GMB-12H-2
 _HHMM = r"^([01]\d|2[0-3]):[0-5]\d$"
 
 # The existing generation contract puts no length limit on a manual topic /
@@ -67,6 +68,8 @@ class GmbPostSeriesCreateRequest(BaseModel):
     end_date: date | None = None
     max_occurrences: StrictInt | None = Field(default=None, ge=1, le=366)
     template: SeriesTemplate = Field(default_factory=SeriesTemplate)
+    # GMB-12H-2: AUTO requires an active post automation consent for the location.
+    approval_mode: ApprovalMode = "MANUAL"
 
 
 class GmbPostSeriesUpdateRequest(BaseModel):
@@ -86,6 +89,7 @@ class GmbPostSeriesUpdateRequest(BaseModel):
     end_date: date | None = None
     max_occurrences: StrictInt | None = Field(default=None, ge=1, le=366)
     template: SeriesTemplatePatch | None = None
+    approval_mode: ApprovalMode | None = None  # GMB-12H-2
 
 
 class SeriesTemplateResponse(BaseModel):
@@ -111,6 +115,7 @@ class GmbPostSeriesResponse(BaseModel):
     end_date: date | None
     max_occurrences: int | None
     template: SeriesTemplateResponse
+    approval_mode: str  # GMB-12H-2: MANUAL | AUTO
     version: int
     pattern_version: int
     consecutive_failures: int
@@ -132,6 +137,7 @@ class GmbPostSeriesResponse(BaseModel):
                 topic_mode=row.topic_mode, topic=row.topic, details=row.details, cta_text=row.cta_text,
                 cta_action_type=row.cta_action_type, cta_url=row.cta_url,
             ),
+            approval_mode=row.approval_mode,
             version=row.version, pattern_version=row.pattern_version,
             consecutive_failures=row.consecutive_failures, consecutive_unapproved=row.consecutive_unapproved,
             created_at=row.created_at, updated_at=row.updated_at, paused_at=row.paused_at,
