@@ -475,7 +475,8 @@ async def test_truncated_output_persists_truncation_and_length(db_session):
 
 
 async def test_finish_reason_stays_null_when_the_provider_supplies_none(db_session):
-    too_short = {"title": None, "body": "Too thin.", "cta_text": None}
+    # a valid 12G-1 contract output (topic_fit present) whose body is too short
+    too_short = {"title": None, "body": "Too thin.", "cta_text": None, "topic_fit": "related"}
     row = await _generate_failing(db_session, _Adapter(too_short, finish=None))
     assert row.rejection_reason == "too_short"
     assert row.finish_reason is None

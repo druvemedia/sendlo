@@ -451,19 +451,24 @@ def validate_post_output(parsed: dict | None, inp: GMBPostGenerationInput) -> tu
     if cta_text is not None and not isinstance(cta_text, str):
         return False, "malformed_structured_output"
 
-    ok, reason = _validate_basic_shape(body, max_chars=inp.max_chars)
-    if not ok:
-        return ok, reason
-
-    # GMB-12G-1: topic/business relevance — for the owner's MANUAL topic only, and
-    # before every factual rule (an unrelated topic is not worth grading). This is
-    # NOT grounding: the topic stays in the grounding corpus below.
+    # GMB-12G-1: topic/business relevance — for the owner's MANUAL topic only. This
+    # is NOT grounding: the topic stays in the grounding corpus below.
+    # GMB-12G-1.2: decided right after the structured-output checks and BEFORE every
+    # content rule (empty / too_short / too_long / control_chars included), so an
+    # "unrelated" verdict is always `unrelated_topic` (terminal, and the key of the
+    # pre-AI repeat block) whatever the body looks like. A missing or invalid verdict
+    # is still `malformed_structured_output`. A "related" verdict falls through to
+    # every existing rule in its existing order.
     if inp.topic_is_manual:
         topic_fit = parsed.get("topic_fit")
         if topic_fit not in TOPIC_FIT_VALUES:
             return False, "malformed_structured_output"
         if topic_fit == TOPIC_FIT_UNRELATED:
             return False, UNRELATED_TOPIC
+
+    ok, reason = _validate_basic_shape(body, max_chars=inp.max_chars)
+    if not ok:
+        return ok, reason
 
     lowered = body.lower()
     if any(marker in lowered for marker in _AI_SELF_DISCLOSURE_MARKERS):

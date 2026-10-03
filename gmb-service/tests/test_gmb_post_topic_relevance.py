@@ -241,7 +241,8 @@ def test_verdict_is_ignored_for_service_and_no_topic_posts():
 
 def test_relevance_runs_before_every_factual_rule():
     # an off-niche body that would ALSO fail 11E is reported as unrelated first
-    assert validate_post_output(_out("Too thin.", fit="unrelated"), _input()) == (False, "too_short")  # shape first
+    # GMB-12G-1.2: including the shape rules (was "shape first" — the production 502 gap)
+    assert validate_post_output(_out("Too thin.", fit="unrelated"), _input()) == (False, "unrelated_topic")
     offer = _SPARSE + " Enjoy 20% off every colour this week."
     assert validate_post_output(_out(offer, fit="unrelated"), _input()) == (False, "unrelated_topic")
     assert validate_post_output(_out(offer, fit="related"), _input()) == (False, "unsupported_offer")
@@ -622,3 +623,86 @@ def test_real_model_benchmark_matrix_is_complete_and_balanced():
     production_failures = {("marketing", "How to learn Python"), ("salon", "What is Laravel")}
     assert production_failures <= {(c.business, c.topic) for c in REQUIRED_CASES if c.number in HARD_NEGATIVE_NUMBERS}
     assert all(c.ambiguous for c in AMBIGUOUS_CASES)
+
+
+
+# ======================================================================
+# GMB-12G-1.2: validation ORDER — structured validity > manual relevance >
+# existing content rules. Production: "How to learn Python" at a marketing agency
+# came back with a >1500-char body and was rejected `too_long` (502, no
+# `unrelated_topic`, no repeat block) before the verdict was ever read.
+# ======================================================================
+_PYTHON = "How to learn Python"
+_LONG = ("Learning Python step by step is a rewarding journey for beginners. " * 40).strip()  # > 1500 chars
+
+
+def _py(**kw) -> GMBPostGenerationInput:
+    return _input(topic=_PYTHON, google_category="Marketing agency", business_name="Druve Media", **kw)
+
+
+@pytest.mark.parametrize("body", [_LONG, "Too thin.", "", "   ", "Learn\x01Python\x02now and enjoy the journey."],
+                         ids=["too_long", "too_short", "empty", "blank", "control_chars"])
+def test_an_unrelated_verdict_wins_over_every_content_shape_rule(body):
+    assert len(_LONG) > 1500
+    assert validate_post_output(_out(body, fit="unrelated"), _py()) == (False, "unrelated_topic")
+
+
+@pytest.mark.parametrize("fit", [None, "maybe", "RELATED", 1, ""], ids=["missing", "maybe", "upper", "int", "blank"])
+def test_a_missing_or_invalid_verdict_is_still_malformed_even_with_a_bad_body(fit):
+    assert validate_post_output(_out(_LONG, fit=fit), _py()) == (False, "malformed_structured_output")
+
+
+def test_a_non_string_body_is_still_malformed_before_any_verdict():
+    assert validate_post_output({"title": None, "body": None, "cta_text": None, "topic_fit": "unrelated"}, _py()) == (
+        False, "malformed_structured_output")
+    assert validate_post_output("not a dict", _py()) == (False, "malformed_structured_output")
+
+
+@pytest.mark.parametrize("body,reason", [
+    (_LONG, "too_long"), ("Too thin.", "too_short"), ("", "empty"),
+    ("Learn\x01Python\x02now and enjoy the journey.", "control_chars"),
+], ids=["too_long", "too_short", "empty", "control_chars"])
+def test_a_related_verdict_keeps_every_existing_shape_rejection(body, reason):
+    assert validate_post_output(_out(body, fit="related"), _input()) == (False, reason)
+
+
+@pytest.mark.parametrize("body,reason", [(_LONG, "too_long"), ("Too thin.", "too_short"), ("", "empty")])
+def test_service_and_auto_topics_are_unchanged_by_the_reordering(body, reason):
+    for fit in (None, "unrelated", "related"):  # the verdict is ignored for non-manual topics
+        assert validate_post_output(_out(body, fit=fit), _input(topic_is_manual=False)) == (False, reason)
+
+
+async def test_production_case_unrelated_plus_oversized_body_is_terminal_blocked_and_imageless(db_session):
+    """End to end: one provider call, `unrelated_topic` (not too_long), no fallback,
+    no image; the exact repeat is then blocked before any AI call."""
+    loc = await _skyra(db_session, service_items=[])
+    a = _VerdictAdapter("OPENAI", body=_LONG)
+    b = _VerdictAdapter("GEMINI", body=_LONG)
+    image = _ImageSpy()
+    svc = _service(db_session, _router(a, b), image=image)
+
+    with pytest.raises(GenerationBlockedError) as first:
+        await _gen(svc, loc, _PYTHON)
+    assert first.value.block_reason is UNRELATED
+    assert (a.calls, b.calls, image.calls) == (1, 0, 0)
+    [row] = await _rows(db_session, loc)
+    assert (row.rejection_reason, row.error_kind, row.image_status) == ("unrelated_topic", "VALIDATION_ERROR", None)
+
+    with pytest.raises(GenerationBlockedError) as repeat:
+        await _gen(svc, loc, "  how to LEARN   python ")
+    assert repeat.value.block_reason is UNRELATED
+    assert (a.calls, b.calls, image.calls) == (1, 0, 0)
+    assert len(await _rows(db_session, loc)) == 1  # no row for the pre-AI block
+
+
+async def test_a_related_topic_with_an_oversized_body_keeps_its_normal_fallback(db_session):
+    loc = await _skyra(db_session, service_items=[])
+    a = _VerdictAdapter("OPENAI", body=_LONG)
+    b = _VerdictAdapter("GEMINI", body=_LONG)
+    image = _ImageSpy()
+
+    with pytest.raises(ExternalServiceException):
+        await _gen(_service(db_session, _router(a, b), image=image), loc, "Hair coloring")
+    assert (a.calls, b.calls, image.calls) == (1, 1, 0)  # unchanged: one extra provider, then stop
+    [row] = await _rows(db_session, loc)
+    assert row.rejection_reason == "too_long"
