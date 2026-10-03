@@ -49,8 +49,11 @@ Findings"), not older tutorials:
     requirement) — Sendlo's current architecture captures none of this as
     structured data, so GMB-6 only ever publishes `topicType: STANDARD`
     with no `callToAction` (see `GmbPostType`'s own docstring).
-    `create_local_post` is this codebase's only Google WRITE call for
-    Local Posts.
+    `create_local_post` is this codebase's only Google CREATE call for
+    Local Posts. GMB-12H-1 adds `patch_local_post`
+    (`PATCH {name}?updateMask=...`, summary/callToAction only) and
+    `delete_local_post` (`DELETE {name}`), both addressed solely by an
+    existing resource id — neither ever creates or searches for a post.
 
 Untested against real Google servers in this environment: no live Google
 Cloud OAuth client, no public HTTPS redirect URI to receive a real
@@ -951,3 +954,41 @@ class GoogleBusinessProfileClient:
         return await self._request(
             "GET", url, headers=self._auth_headers(access_token), classify_errors=True
         )
+
+    # ------------------------------------------------------------------
+    # GMB-12H-1: in-place update + delete of an ALREADY-CREATED Local Post,
+    # addressed ONLY by the exact resource id a prior `create_local_post`
+    # returned. Neither ever creates a resource or searches for one.
+    # ------------------------------------------------------------------
+    async def patch_local_post(
+        self, *, access_token: str, post_resource: str, fields: dict, update_mask: list[str]
+    ) -> dict:
+        """`PATCH {gmb_reviews_base_url}/{post_resource}?updateMask=...`
+        (`accounts.locations.localPosts.patch`). `update_mask` names exactly
+        the top-level LocalPost fields being changed (here only `summary`
+        and/or `callToAction`); a masked field absent from `fields` is
+        cleared by Google (how a structured CTA is removed). `media` is never
+        in the mask, so the post's existing photo is left untouched. Returns
+        the updated `LocalPost`. Errors are classified exactly like
+        `create_local_post` (a 400/422 is a definitive rejection)."""
+        if not update_mask:
+            raise ValueError("update_mask must name at least one field")
+        url = f"{self._settings.gmb_reviews_base_url}/{post_resource}"
+        return await self._request(
+            "PATCH",
+            url,
+            params={"updateMask": ",".join(update_mask)},
+            json=fields,
+            headers=self._auth_headers(access_token),
+            classify_errors=True,
+            classify_invalid_request=True,
+        )
+
+    async def delete_local_post(self, *, access_token: str, post_resource: str) -> None:
+        """`DELETE {gmb_reviews_base_url}/{post_resource}`
+        (`accounts.locations.localPosts.delete`; an empty body on success).
+        A 404 raises `GoogleResourceNotFoundError` like every other call —
+        the publishing service, not this client, decides that "already
+        gone" counts as a completed delete."""
+        url = f"{self._settings.gmb_reviews_base_url}/{post_resource}"
+        await self._request("DELETE", url, headers=self._auth_headers(access_token), classify_errors=True)

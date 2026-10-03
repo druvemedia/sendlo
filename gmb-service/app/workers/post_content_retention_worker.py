@@ -47,6 +47,7 @@ from app.db.session import database
 from app.repositories.gmb_post_generation_attempt_repository import (
     GmbPostGenerationAttemptRepository,
 )
+from app.repositories.gmb_post_google_action_repository import GmbPostGoogleActionRepository
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import utcnow
@@ -77,6 +78,16 @@ async def run_once(*, settings: Settings | None = None) -> int:
         total_cleared += cleared
         if cleared < settings.gmb_post_retention_batch_size:
             break
+
+    # GMB-12H-1: the audit trail's copy of the Google resource id expires with
+    # the post's own (same policy); one idempotent bulk update.
+    try:
+        async with database.session_scope() as session:
+            audit_cleared = await GmbPostGoogleActionRepository(session).clear_expired_content(now=started)
+        if audit_cleared:
+            logger.info("gmb_post_retention.audit_ids_cleared", extra={"rows_cleared": audit_cleared})
+    except Exception:  # noqa: BLE001 - retried next tick
+        logger.exception("gmb_post_retention.audit_sweep_failed")
 
     if total_cleared:
         logger.info(

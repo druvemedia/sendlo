@@ -186,3 +186,38 @@ def test_ai_output_schema_never_includes_structured_cta_fields():
     input_source = (_APP_DIR / "services" / "ai" / "post_input.py").read_text(encoding="utf-8")
     assert "cta_action_type" not in input_source
     assert "cta_url" not in input_source
+
+
+# ----------------------------------------------------------------------
+# GMB-12H-1: live-post update/delete boundary.
+# ----------------------------------------------------------------------
+def test_patch_and_delete_local_post_are_only_called_from_the_post_publishing_service():
+    for method in ("patch_local_post(", "delete_local_post("):
+        callers = [
+            p.relative_to(_APP_DIR).as_posix()
+            for p in _APP_DIR.rglob("*.py")
+            if method in p.read_text(encoding="utf-8") and f"def {method}" not in p.read_text(encoding="utf-8")
+        ]
+        assert callers == ["services/gmb_post_publishing_service.py"], (method, callers)
+
+
+def test_live_post_actions_never_create_a_post():
+    """`google_update`/`google_unpublish` (and their helpers) may only address
+    the stored resource id — never `create_local_post`, never a list."""
+    import inspect
+
+    from app.services.gmb_post_publishing_service import GmbPostPublishingService as S
+
+    for fn in (S.google_update, S.google_unpublish, S._patch_local_post_with_retry,
+               S._delete_local_post_with_retry, S._live_post_account, S._action_failed):
+        source = inspect.getsource(fn)
+        assert "create_local_post" not in source and "_create_with_media_fallback" not in source
+        assert "_publish_impl" not in source and "list_local_post" not in source
+
+
+def test_unpublished_is_neither_publishable_nor_approvable():
+    from app.models.enums import GmbPostWorkflowStatus
+    from app.services.gmb_post_publishing_service import _APPROVABLE_WORKFLOW_STATES, _PUBLISHABLE_WORKFLOW_STATES
+
+    assert GmbPostWorkflowStatus.UNPUBLISHED.value not in _PUBLISHABLE_WORKFLOW_STATES
+    assert GmbPostWorkflowStatus.UNPUBLISHED.value not in _APPROVABLE_WORKFLOW_STATES

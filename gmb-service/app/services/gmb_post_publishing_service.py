@@ -117,6 +117,24 @@ schedule repository's conditional updates (never a blind write):
 A post with no schedule (or a service built without a schedule repository)
 behaves exactly as it did before 10F.
 
+--- Live post update / unpublish (GMB-12H-1) ---
+Two explicit owner actions on a PUBLISHED post, both addressed ONLY by the
+stored `google_post_resource_id` (never a create, never a search):
+  * `google_update()` — the request carries the new content and IS the
+    approval of it. Google is PATCHed first (`summary`, plus `callToAction`
+    whenever a CTA is set or being removed; never `media`); only after
+    Google confirms it are `edited_*`/`approved_*` and `google_updated_at`
+    written. The post stays PUBLISHED with the same resource id. A failure
+    (including an ambiguous timeout) changes nothing locally, and retrying is
+    always safe: the same PATCH applied twice yields the same post.
+  * `google_unpublish()` — DELETEs the exact resource; a Google 404 counts as
+    already deleted. Only a confirmed delete moves the post to UNPUBLISHED
+    (resource id cleared, `google_deleted_at` set); a repeated request on an
+    UNPUBLISHED post is a no-op success. A failed delete leaves it PUBLISHED.
+`edit()`/`approve()`/`publish()` are unchanged. Every request and outcome is
+written to the append-only `gmb_post_google_actions` audit table. Neither
+action is possible once the resource id has been cleared by retention.
+
 --- Retention ---
 `google_post_resource_id` is treated as Business Profile API Content, same
 "no identifier exemption" policy already locked for review/location
@@ -133,11 +151,18 @@ from datetime import timedelta
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.models.enums import GmbPostGenerationStatus, GmbPostType, GmbPostWorkflowStatus
+from app.models.enums import (
+    GmbPostGenerationStatus,
+    GmbPostGoogleAction,
+    GmbPostGoogleActionOutcome,
+    GmbPostType,
+    GmbPostWorkflowStatus,
+)
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_post_google_action_repository import GmbPostGoogleActionRepository
 from app.repositories.gmb_post_schedule_repository import GmbPostScheduleRepository
 from app.repositories.gmb_post_generation_attempt_repository import (
     GmbPostGenerationAttemptRepository,
@@ -247,6 +272,48 @@ _TITLE_MAX_CHARS = 255
 _CTA_MAX_CHARS = 255
 
 
+# GMB-12H-1: stable `errors[].reason` values for the live-post actions, so a
+# client never parses a message.
+class GoogleActionReason:
+    NOT_PUBLISHED = "NOT_PUBLISHED"
+    GOOGLE_LINK_UNAVAILABLE = "GOOGLE_LINK_UNAVAILABLE"
+    UNSUPPORTED_POST_TYPE = "UNSUPPORTED_POST_TYPE"
+    INVALID_CONTENT = "INVALID_CONTENT"
+    LOCATION_UNAVAILABLE = "LOCATION_UNAVAILABLE"
+    ACCOUNT_DISCONNECTED = "ACCOUNT_DISCONNECTED"
+    GOOGLE_POST_NOT_FOUND = "GOOGLE_POST_NOT_FOUND"
+    GOOGLE_AUTH_FAILED = "GOOGLE_AUTH_FAILED"
+    GOOGLE_PERMISSION_DENIED = "GOOGLE_PERMISSION_DENIED"
+    GOOGLE_RATE_LIMITED = "GOOGLE_RATE_LIMITED"
+    GOOGLE_REJECTED = "GOOGLE_REJECTED"
+    GOOGLE_RESPONSE_MISMATCH = "GOOGLE_RESPONSE_MISMATCH"
+    GOOGLE_UNAVAILABLE = "GOOGLE_UNAVAILABLE"
+    # success notes (audit only)
+    GOOGLE_ALREADY_DELETED = "GOOGLE_ALREADY_DELETED"
+    ALREADY_UNPUBLISHED = "ALREADY_UNPUBLISHED"
+
+
+def _action_error(exc_cls, message: str, reason: str):
+    return exc_cls(message, errors=[{"code": exc_cls.error_code, "message": message, "reason": reason}])
+
+
+# Google failures of a live-post action -> (reason, owner-facing message).
+_GOOGLE_FAILURES = (
+    (GoogleResourceNotFoundError, GoogleActionReason.GOOGLE_POST_NOT_FOUND,
+     "This post no longer exists on Google Business Profile"),
+    (GoogleAuthExpiredError, GoogleActionReason.GOOGLE_AUTH_FAILED,
+     "Google rejected the account's authorization; reconnect the Google account and try again"),
+    (GooglePermissionDeniedError, GoogleActionReason.GOOGLE_PERMISSION_DENIED,
+     "Google denied permission to change this post"),
+    (GoogleRateLimitedError, GoogleActionReason.GOOGLE_RATE_LIMITED,
+     "Google is rate limiting requests; try again in a few minutes"),
+    (GoogleInvalidRequestError, GoogleActionReason.GOOGLE_REJECTED,
+     "Google rejected the change"),
+    (ExternalServiceException, GoogleActionReason.GOOGLE_UNAVAILABLE,
+     "Google could not be reached or did not confirm the change; it is safe to try again"),
+)
+
+
 def _build_cta_payload(action_type: str | None, url: str | None) -> dict | None:
     """GMB-8: builds the exact `callToAction` object to send Google, or
     `None` when no structured CTA was approved (the caller omits the key
@@ -297,6 +364,7 @@ class GmbPostPublishingService:
         google_client: GoogleBusinessProfileClient,
         image_store: PostImageStore | None = None,
         schedule_repo: GmbPostScheduleRepository | None = None,
+        action_repo: GmbPostGoogleActionRepository | None = None,
     ) -> None:
         self._db = db
         self._settings = settings
@@ -312,6 +380,8 @@ class GmbPostPublishingService:
         # GMB-10F: optional — `None` (every pre-10F caller) means "no schedule
         # interaction", i.e. exactly the previous behaviour.
         self._schedules = schedule_repo
+        # GMB-12H-1: the live-post action audit trail (same session).
+        self._actions = action_repo or GmbPostGoogleActionRepository(db)
 
     # ------------------------------------------------------------------
     async def _locked_post(
@@ -455,6 +525,11 @@ class GmbPostPublishingService:
             # marker and the previous publication's media result.
             post.google_create_started_at = None
             post.google_media_status = None
+            # GMB-12H-1: those timestamps described the Google post whose link is
+            # cleared above; a new version starts with none (history stays in the
+            # `gmb_post_google_actions` audit trail).
+            post.google_updated_at = None
+            post.google_deleted_at = None
             await self._attempts.save(post)
             await self._db.commit()
             logger.info("gmb_post_publishing.edited", extra={"post_id": str(post.id)})
@@ -867,6 +942,248 @@ class GmbPostPublishingService:
             )
         access_token = await self._oauth.force_refresh_access_token(account)
         return await self._google.get_local_post(access_token=access_token, post_resource=post_resource)
+
+    # ------------------------------------------------------------------
+    # GMB-12H-1: explicit owner actions on the LIVE Google post. Never
+    # `create_local_post`; only the stored resource id is ever addressed.
+    # ------------------------------------------------------------------
+    async def google_update(
+        self,
+        *,
+        user_id: uuid.UUID,
+        post_id: uuid.UUID,
+        title: str | None,
+        body: str,
+        cta_text: str | None,
+        cta_action_type: str | None = None,
+        cta_url: str | None = None,
+    ) -> GmbPostGenerationAttempt:
+        """Approve the supplied content AND apply it in place to the post's
+        existing Google resource (see the module docstring). Local fields
+        change only after Google confirms the update."""
+        post, lock_key, should_release = await self._locked_post(
+            user_id=user_id, post_id=post_id, allowed_statuses=None
+        )
+        try:
+            self._require_live_google_post(post, action="updated")
+            if post.post_type != GmbPostType.UPDATE:
+                raise _action_error(
+                    ValidationException,
+                    "Only Update posts can be updated on Google",
+                    GoogleActionReason.UNSUPPORTED_POST_TYPE,
+                )
+            for ok, reason, label in (
+                (*validate_edited_post_body(body, max_chars=self._settings.gmb_post_ai_output_max_chars), "post body"),
+                (*validate_edited_optional_field(title, max_chars=_TITLE_MAX_CHARS), "post title"),
+                (*validate_edited_optional_field(cta_text, max_chars=_CTA_MAX_CHARS), "CTA text"),
+                (*validate_structured_cta(cta_action_type, cta_url), "structured CTA"),
+            ):
+                if not ok:
+                    raise _action_error(
+                        ValidationException, f"Invalid {label} ({reason})", GoogleActionReason.INVALID_CONTENT
+                    )
+            account = await self._live_post_account(post)
+            resource_id = post.google_post_resource_id
+            expires_at = post.google_post_content_expires_at
+
+            fields: dict = {"summary": body}
+            update_mask = ["summary"]
+            new_cta = _build_cta_payload(cta_action_type, cta_url)
+            if new_cta is not None or post.approved_cta_action_type is not None:
+                # set, changed or removed: a masked-but-absent field is cleared
+                update_mask.append("callToAction")
+                if new_cta is not None:
+                    fields["callToAction"] = new_cta
+
+            await self._audit(post, user_id, GmbPostGoogleAction.GOOGLE_UPDATE, GmbPostGoogleActionOutcome.REQUESTED,
+                              resource_id=resource_id, expires_at=expires_at)
+            await self._db.commit()
+
+            try:
+                result = await self._patch_local_post_with_retry(account, resource_id, fields, update_mask)
+            except ExternalServiceException as exc:
+                raise await self._action_failed(
+                    post, user_id, GmbPostGoogleAction.GOOGLE_UPDATE, exc,
+                    resource_id=resource_id, expires_at=expires_at,
+                )
+
+            if (
+                result.get("state") == "REJECTED"
+                or result.get("summary") != body
+                or not _cta_matches_approved(cta_action_type, cta_url, result.get("callToAction"))
+            ):
+                raise await self._action_failed(
+                    post, user_id, GmbPostGoogleAction.GOOGLE_UPDATE, None,
+                    resource_id=resource_id, expires_at=expires_at,
+                    reason=GoogleActionReason.GOOGLE_RESPONSE_MISMATCH,
+                    message="Google did not confirm the update as submitted; it is safe to try again",
+                )
+
+            now = utcnow()
+            post.edited_title = post.approved_title = title
+            post.edited_body = post.approved_body = body
+            post.edited_cta_text = post.approved_cta_text = cta_text
+            post.edited_cta_action_type = post.approved_cta_action_type = cta_action_type
+            post.edited_cta_url = post.approved_cta_url = cta_url
+            post.edited_at = post.approved_at = now
+            post.google_updated_at = now
+            await self._attempts.save(post)
+            await self._audit(post, user_id, GmbPostGoogleAction.GOOGLE_UPDATE, GmbPostGoogleActionOutcome.SUCCEEDED,
+                              resource_id=resource_id, expires_at=expires_at)
+            await self._db.commit()
+            logger.info("gmb_post_publishing.google_updated", extra={"post_id": str(post.id)})
+            return post
+        finally:
+            if should_release:
+                await self._release_lock(lock_key)
+
+    async def google_unpublish(self, *, user_id: uuid.UUID, post_id: uuid.UUID) -> GmbPostGenerationAttempt:
+        """Delete the post's exact Google resource (a Google 404 counts as
+        deleted) and only then mark it UNPUBLISHED. Idempotent."""
+        post, lock_key, should_release = await self._locked_post(
+            user_id=user_id, post_id=post_id, allowed_statuses=None
+        )
+        try:
+            if post.workflow_status == GmbPostWorkflowStatus.UNPUBLISHED.value:
+                await self._audit(post, user_id, GmbPostGoogleAction.GOOGLE_DELETE,
+                                  GmbPostGoogleActionOutcome.SUCCEEDED, reason=GoogleActionReason.ALREADY_UNPUBLISHED)
+                await self._db.commit()
+                return post
+            self._require_live_google_post(post, action="unpublished")
+            account = await self._live_post_account(post)
+            resource_id = post.google_post_resource_id
+            expires_at = post.google_post_content_expires_at
+
+            await self._audit(post, user_id, GmbPostGoogleAction.GOOGLE_DELETE, GmbPostGoogleActionOutcome.REQUESTED,
+                              resource_id=resource_id, expires_at=expires_at)
+            await self._db.commit()
+
+            note = None
+            try:
+                await self._delete_local_post_with_retry(account, resource_id)
+            except GoogleResourceNotFoundError:
+                note = GoogleActionReason.GOOGLE_ALREADY_DELETED  # already gone: the goal is met
+            except ExternalServiceException as exc:
+                raise await self._action_failed(
+                    post, user_id, GmbPostGoogleAction.GOOGLE_DELETE, exc,
+                    resource_id=resource_id, expires_at=expires_at,
+                )
+
+            post.workflow_status = GmbPostWorkflowStatus.UNPUBLISHED.value
+            post.google_deleted_at = utcnow()
+            post.google_post_resource_id = None
+            post.google_post_content_expires_at = None
+            await self._attempts.save(post)
+            await self._audit(post, user_id, GmbPostGoogleAction.GOOGLE_DELETE, GmbPostGoogleActionOutcome.SUCCEEDED,
+                              resource_id=resource_id, expires_at=expires_at, reason=note)
+            await self._db.commit()
+            logger.info("gmb_post_publishing.google_unpublished", extra={"post_id": str(post.id), "note": note})
+            return post
+        finally:
+            if should_release:
+                await self._release_lock(lock_key)
+
+    def _require_live_google_post(self, post: GmbPostGenerationAttempt, *, action: str) -> None:
+        if post.workflow_status != GmbPostWorkflowStatus.PUBLISHED.value:
+            raise _action_error(
+                ConflictException,
+                f"Only a published post can be {action} on Google",
+                GoogleActionReason.NOT_PUBLISHED,
+            )
+        if not post.google_post_resource_id:
+            raise _action_error(
+                ConflictException,
+                "This post is no longer linked to its Google post (the link is kept for 30 days after "
+                "publishing), so it cannot be changed from Sendlo; manage it on Google Business Profile",
+                GoogleActionReason.GOOGLE_LINK_UNAVAILABLE,
+            )
+
+    async def _live_post_account(self, post: GmbPostGenerationAttempt):
+        location = await self._locations.get_by_id(post.gmb_location_id, now=utcnow())
+        if location is None:
+            raise _action_error(
+                ConflictException, "This post's location is no longer available", GoogleActionReason.LOCATION_UNAVAILABLE
+            )
+        if location.google_location_resource and not post.google_post_resource_id.startswith(
+            f"{location.google_location_resource}/localPosts/"
+        ):
+            # never act on a resource that is not a Local Post of this location
+            raise _action_error(
+                ConflictException,
+                "This post is not linked to a Google post of its location",
+                GoogleActionReason.GOOGLE_LINK_UNAVAILABLE,
+            )
+        account = await self._accounts.get_by_id(location.gmb_account_id)
+        if account is None or not account.connected:
+            raise _action_error(
+                ConflictException,
+                "Google account is not connected; reconnect before changing this post",
+                GoogleActionReason.ACCOUNT_DISCONNECTED,
+            )
+        return account
+
+    async def _audit(
+        self, post, user_id, action, outcome, *, resource_id=None, expires_at=None, reason=None, safe_error=None
+    ) -> None:
+        await self._actions.record(
+            user_id=user_id,
+            post_id=post.id,
+            google_post_resource_id=resource_id,
+            google_resource_expires_at=expires_at,
+            action=action.value,
+            outcome=outcome.value,
+            reason=reason,
+            safe_error=safe_error,
+        )
+
+    async def _action_failed(
+        self, post, user_id, action, exc, *, resource_id, expires_at, reason=None, message=None
+    ) -> Exception:
+        """Record a FAILED outcome (committed) and return the exception to
+        raise. Local post state is never changed by a failure. Only the
+        classified message is stored — never Google's raw response text."""
+        if reason is None:
+            reason, message = next((r, m) for cls, r, m in _GOOGLE_FAILURES if isinstance(exc, cls))
+        await self._audit(post, user_id, action, GmbPostGoogleActionOutcome.FAILED,
+                          resource_id=resource_id, expires_at=expires_at, reason=reason, safe_error=message)
+        await self._db.commit()
+        logger.warning(
+            "gmb_post_publishing.google_action_failed",
+            extra={"post_id": str(post.id), "action": action.value, "reason": reason},
+        )
+        if reason == GoogleActionReason.GOOGLE_POST_NOT_FOUND:
+            return _action_error(
+                ConflictException,
+                f"{message}; unpublish it in Sendlo to record that it is gone",
+                reason,
+            )
+        return _action_error(ExternalServiceException, message, reason)
+
+    async def _patch_local_post_with_retry(self, account, post_resource: str, fields: dict, update_mask: list[str]) -> dict:
+        access_token = await self._oauth.get_valid_access_token(account)
+        try:
+            return await self._google.patch_local_post(
+                access_token=access_token, post_resource=post_resource, fields=fields, update_mask=update_mask
+            )
+        except GoogleAuthExpiredError:
+            logger.warning(
+                "gmb_post_publishing.token_rejected_forcing_refresh", extra={"gmb_account_id": str(account.id)}
+            )
+        access_token = await self._oauth.force_refresh_access_token(account)
+        return await self._google.patch_local_post(
+            access_token=access_token, post_resource=post_resource, fields=fields, update_mask=update_mask
+        )
+
+    async def _delete_local_post_with_retry(self, account, post_resource: str) -> None:
+        access_token = await self._oauth.get_valid_access_token(account)
+        try:
+            return await self._google.delete_local_post(access_token=access_token, post_resource=post_resource)
+        except GoogleAuthExpiredError:
+            logger.warning(
+                "gmb_post_publishing.token_rejected_forcing_refresh", extra={"gmb_account_id": str(account.id)}
+            )
+        access_token = await self._oauth.force_refresh_access_token(account)
+        return await self._google.delete_local_post(access_token=access_token, post_resource=post_resource)
 
     async def _mark_published(
         self, post: GmbPostGenerationAttempt, *, media_status: str | None = None

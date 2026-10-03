@@ -112,7 +112,11 @@ POST_ALREADY_PUBLISHED = "POST_PUBLISHED"
 LOCATION_UNAVAILABLE = "LOCATION_UNAVAILABLE"
 
 _REJECTION_KINDS = frozenset({AIErrorKind.VALIDATION_ERROR, AIErrorKind.MALFORMED_OUTPUT})
-_PUBLISHED_STATES = frozenset({GmbPostWorkflowStatus.PUBLISHED.value, GmbPostWorkflowStatus.PUBLISH_UNKNOWN.value})
+_PUBLISHED_STATES = frozenset({
+    GmbPostWorkflowStatus.PUBLISHED.value,
+    GmbPostWorkflowStatus.PUBLISH_UNKNOWN.value,
+    GmbPostWorkflowStatus.UNPUBLISHED.value,  # GMB-12H-1: it already went to Google
+})
 _UNRESOLVED = object()  # "the caller did not say which service was selected"
 # GMB-12G-2 statuses whose metadata also describes the normalised ORIGINAL logo.
 _ORIGINAL_IS_USABLE = frozenset({STATUS_TRANSPARENT_ORIGINAL, STATUS_BACKGROUND_KEPT})

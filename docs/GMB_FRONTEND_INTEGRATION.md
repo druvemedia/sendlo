@@ -162,6 +162,8 @@ All paths below are relative to `/api/v1` (i.e. prepend `/api/v1` for the real U
 | PUT | `/gmb/posts/{post_id}` | Owner edits the post (full replace) | ✅ | 30/60s (`gmb-post-edit`) | 200 |
 | POST | `/gmb/posts/{post_id}/approve` | Owner approves current post content | ✅ | 30/60s (`gmb-post-approve`) | 200 |
 | POST | `/gmb/posts/{post_id}/publish` | Publish approved post to Google (no body). GMB-10F: also supersedes an active schedule (§27.14) | ✅ | 10/60s (`gmb-post-publish`) | 200 |
+| POST | `/gmb/posts/{post_id}/google-update` | GMB-12H-1 — approve new content AND apply it in place to a PUBLISHED post's existing Google post (§27.17) | ✅ | `{title, body, cta_text, cta_action_type, cta_url}` · 10/60s (`gmb-post-google-update`) | 200 |
+| DELETE | `/gmb/posts/{post_id}/google` | GMB-12H-1 — delete the exact live Google post; post becomes `UNPUBLISHED` (idempotent, §27.17) | ✅ | none · 10/60s (`gmb-post-google-unpublish`) | 200 |
 | POST | `/gmb/posts/{post_id}/schedule` | GMB-10F — schedule an APPROVED Update post once, for a future local time (§27.14) | ✅ | `{scheduled_for_local, time_zone?}` · 10/60s (`gmb-post-schedule`) | 200 |
 | PUT | `/gmb/posts/{post_id}/schedule` | GMB-10F — reschedule (same row, optimistic `version`) | ✅ | `{scheduled_for_local, time_zone?, version}` · 10/60s (`gmb-post-reschedule`) | 200 |
 | DELETE | `/gmb/posts/{post_id}/schedule` | GMB-10F — cancel a SCHEDULED schedule (idempotent) | ✅ | none · 20/60s (`gmb-post-schedule-cancel`) | 200 |
@@ -175,7 +177,7 @@ All paths below are relative to `/api/v1` (i.e. prepend `/api/v1` for the real U
 | GET | `/gmb/post-series/{series_id}/occurrences` | GMB-10G — paginated occurrence history | ✅ | `status?` query | 200 |
 | POST | `/gmb/post-series/{series_id}/occurrences/{occurrence_id}/skip` | GMB-10G — skip one occurrence (idempotent) | ✅ | none · 20/60s (`gmb-post-series-skip`) | 200 |
 
-**This is the complete, verified endpoint surface as of the audited commit.** The task brief's "known surface" list was accurate except it omitted `POST /gmb/reviews/{review_id}/reply/regenerate`, which exists and is listed above. There is **no** `PATCH` or `DELETE` verb anywhere in this API (see §23).
+**This is the complete, verified endpoint surface as of the audited commit.** The task brief's "known surface" list was accurate except it omitted `POST /gmb/reviews/{review_id}/reply/regenerate`, which exists and is listed above. There is **no** `PATCH` or `DELETE` verb anywhere in this API (see §23). *(GMB-12H-1, 2026-10-03: no longer true for Local Posts — `DELETE /gmb/posts/{id}/google` and `POST /gmb/posts/{id}/google-update` were added, see §27.17.)*
 
 **`POST /gmb/locations/{id}/sync` eligibility gate.** Before queueing, the backend checks the SAME three conditions the review-sync worker itself requires to ever pick the location up: `enabled`, the owning Google account `connected`, and `google_location_resource` present (i.e. Business Profile Content not expired). A location failing any of them is refused outright — `409`, `{code:"CONFLICT", message:"This location can't be synced right now"}` — never silently queued into a `PENDING` the worker could never resolve. Deliberately **not** gated on `is_verified`: reading reviews has never required a verified location.
 
@@ -507,7 +509,11 @@ Backend-verified invariants worth encoding in frontend guards (defense in depth,
 GENERATED → EDITED → APPROVED → PUBLISHED
                 ↑         │  ↘ PUBLISH_FAILED (retryable via publish)
                 │         │  ↘ PUBLISH_UNKNOWN (NOT retryable via publish — edit() only)
-                └─────────┴──── (edit() from APPROVED/PUBLISHED/PUBLISH_FAILED/PUBLISH_UNKNOWN → EDITED)
+                └─────────┴──── (edit() from APPROVED/PUBLISHED/PUBLISH_FAILED/PUBLISH_UNKNOWN/UNPUBLISHED → EDITED)
+
+GMB-12H-1 (explicit owner actions on a PUBLISHED post, §27.17):
+PUBLISHED ── POST .../google-update ──→ PUBLISHED   (same Google post, changed in place)
+PUBLISHED ── DELETE .../google ───────→ UNPUBLISHED (edit-only; a new version becomes a NEW Google post)
 ```
 
 | State | Meaning | Allowed actions | Disallowed | Endpoint | Error if wrong | UI recommendation |
@@ -515,7 +521,8 @@ GENERATED → EDITED → APPROVED → PUBLISHED
 | `GENERATED` | Fresh AI draft | Edit, **Approve** (backend-permitted — see below) | Publish | `PUT .../posts/{id}`, `POST .../posts/{id}/approve` | Publish → `409` ("This post must be approved before it can be published") | Show draft, Edit/Approve actions |
 | `EDITED` | Owner changed content | Edit again, **Approve** (backend-permitted) | Publish | same | same | |
 | `APPROVED` | Owner froze approved content | Edit (reverts to `EDITED`), Publish | **Approve again** | `POST .../posts/{id}/publish` | **Approve → `409 CONFLICT`** ("This post has already been approved. Edit it to approve a new version.") | "Publish" CTA enabled only for `post_type: "UPDATE"` (see §9) |
-| `PUBLISHED` | Google confirmed the post was created matching approved content | Edit (reverts to `EDITED`, **clears** the stored Google resource reference so a future publish creates a brand-new post) | Publish again is an idempotent no-op, **Approve blocked** | `PUT .../posts/{id}` | **Approve → `409 CONFLICT`** ("This post has already been approved. Edit it to approve a new version.") | Show "Published"; editing again means "create a new version," not "update the live post" — GMB-6 has no Google-side post editing |
+| `PUBLISHED` | Google confirmed the post was created matching approved content | Edit (reverts to `EDITED`, **clears** the stored Google resource reference so a future publish creates a brand-new post — **unchanged by GMB-12H-1**). GMB-12H-1: **Update on Google** when `can_update_on_google`, **Unpublish from Google** when `can_unpublish_from_google` (§27.17) | Publish again is an idempotent no-op, **Approve blocked** | `PUT .../posts/{id}`, `POST .../posts/{id}/google-update`, `DELETE .../posts/{id}/google` | **Approve → `409 CONFLICT`** ("This post has already been approved. Edit it to approve a new version.") | Show "Published" and warn that a normal edit does **not** change the live Google post; offer the two GMB-12H-1 actions only from the backend flags |
+| `UNPUBLISHED` | GMB-12H-1: the owner removed the live post from Google (or Google reported it already gone). `google_deleted_at` is set | **Edit only** (→ `EDITED`; publishing that new version creates a NEW Google post) | Approve, Publish, Update on Google → `409`. Unpublish again → idempotent `200` no-op | `PUT .../posts/{id}` | Approve/Publish → `409 CONFLICT`; `google-update` → `409` `reason: NOT_PUBLISHED` | Show "Removed from Google" with `google_deleted_at`; offer Edit only |
 | `PUBLISH_FAILED` | A publish attempt **definitively** failed (Google explicitly rejected, or content mismatch after a confirmed create) | Edit, **Retry publish** (always safe — a resource id, if any, is reconciled first) | **Approve blocked** | `POST .../posts/{id}/publish` | **Approve → `409 CONFLICT`** ("This post has already been approved. Edit it to approve a new version.") | Show `publish_error`; "Retry publish" always safe |
 | `PUBLISH_UNKNOWN` | **Ambiguous** create outcome — Google *may* have created the post, Sendlo has no resource id to check | **Edit only** (the sole recovery path) | **Approve is blocked. Publish is blocked outright — do not offer a "retry" button.** | `PUT .../posts/{id}` | Both **Approve** and Publish → `409` with the **identical** message: *"This post's previous publish outcome could not be confirmed and requires manual verification (check Google Business Profile directly) before it can be edited and republished — it cannot be retried automatically."* (the backend reuses this exact string for both endpoints — a single source of truth, not two messages to keep in sync) | **Show a clear warning**: "We couldn't confirm whether this post was created on Google. Check Google Business Profile directly before editing and republishing. Editing creates a new attempt and does not fix or remove any post that may already exist." Never auto-retry, never silently offer "Publish" — or "Approve" — again. |
 
@@ -617,6 +624,7 @@ APPROVED (or PUBLISH_FAILED) → POST .../publish → PUBLISHED | PUBLISH_FAILED
 
 - **Publish endpoints take no request body at all** — `POST /gmb/reviews/{id}/reply/publish` and `POST /gmb/posts/{id}/publish` are both bare `POST`s with an empty body. This is a deliberate, structural anti-bypass property: publishing can **never** consume text supplied outside the approve step. **Never send a JSON body to either publish endpoint** — there is nothing for it to do with one, and doing so provides no way to override the approved snapshot.
 - **Frontend must never send new content during publish** — if the user wants to change what gets published, they must `edit()` then `approve()` again first.
+- **GMB-12H-1 exception, a different endpoint:** `POST /gmb/posts/{id}/google-update` *does* carry content — sending it is the owner's explicit approval of that content for the already-live Google post. It never creates a Google post and is never a substitute for publish (§27.17).
 - **Publish button state**: disable the Publish button whenever `workflow_status` is not in the publishable set for that resource type (replies: `APPROVED`/`PUBLISH_FAILED`/`PUBLISHED`; posts: `APPROVED`/`PUBLISH_FAILED`/`PUBLISHED` — **never** `PUBLISH_UNKNOWN`/`CONFLICT`/`GENERATED`/`EDITED`).
 - **Duplicate-click handling**: both services hold a per-resource Redis lock for the whole publish critical section (`gmb-reply-gen:{review_id}` / `gmb-post-publish:{post_id}`) — a second concurrent publish call while one is in flight gets `409 CONFLICT` ("A reply/post operation is already in progress for this ..."). **Still disable the button client-side on click** — the lock is a safety net, not a substitute for not spamming the button; it also protects edit/approve on the same resource, since they share the same lock key.
 - **Loading state**: publishing performs a real synchronous Google API call server-side (with internal retry-on-401), so it can take longer than a typical CRUD call — show a loading/spinner state and keep the button disabled until the response returns.
@@ -1205,9 +1213,9 @@ Minimum test coverage per critical state, with a suggested MSW-mock vs. real-bac
 Verified against the actual repository, not the original plan:
 
 - **No frontend code exists in this repository** — this document is the starting point, not a description of an existing implementation.
-- **No `PATCH` or `DELETE` verb anywhere in this API.** Every mutation is `PUT` (full-replace, except business context) or `POST` (an action, or full-replace-by-convention for automation settings).
+- ~~**No `PATCH` or `DELETE` verb anywhere in this API.**~~ *(superseded — GMB-12H-1 adds `DELETE /gmb/posts/{id}/google`, §27.17)* Every mutation is `PUT` (full-replace, except business context) or `POST` (an action, or full-replace-by-convention for automation settings).
 - **`OFFER`/`EVENT` Local Post publishing is unsupported** — generation/edit/approval work for all three types, but only `UPDATE` can actually publish (§9).
-- **No Google-side Local Post editing** — GMB-6 never calls a Google "update post" API; every "edit after publish" produces a brand-new Google post on the next publish, never an in-place update of the live one.
+- **Google-side Local Post editing is an explicit, separate action (GMB-12H-1)** — the ordinary `PUT /gmb/posts/{id}` edit is unchanged: after publish it still starts a new version that publishes as a brand-new Google post. Changing the live post in place is only `POST /gmb/posts/{id}/google-update`, and removing it is only `DELETE /gmb/posts/{id}/google` (§27.17). Both are available only while the post's Google link exists (≤ 30 days after publishing — the Google-Content retention cap) and never change media.
 - **`PUBLISH_UNKNOWN` requires manual recovery** — there is no automated reconciliation path; the owner must check Google Business Profile directly and then explicitly edit (§8). This is a locked, accepted product risk (a possible orphaned Google post), not a bug to work around client-side.
 - **No admin analytics endpoints** exist in gmb-service itself.
 - **`created_by_admin_id` on business context is always `null`** in the current phase — admin-service integration for this specific field does not exist yet (the route hardcodes `admin_id=None`); do not build UI that expects this to ever be populated until a backend phase adds it.
@@ -1735,3 +1743,57 @@ Rules: names/descriptions get the same normalisation as Google labels (whitespac
 **What 10H (the customer UI) will need to change** — `products/Sendlo`, **not** touched by 10G: everything listed in §27.14 for one-time scheduling, plus a series list/create/edit form (frequency, weekdays, local time, start/end), pause/resume/cancel controls, an occurrence history view with a per-occurrence approval queue, and a skip control.
 
 **Not done here.** Scheduling/recurrence UI, Google native recurrence, monthly/yearly frequency, an automatic profile-refresh system, changes to the 10E publish path or the 10F executor.
+
+### 27.17 GMB-12H-1 — update / unpublish an already-published Local Post on Google
+
+Two explicit owner actions on a `PUBLISHED` post. Both address **only** the post's stored Google resource id (internal, never in a response); neither ever creates a Google post, searches Google's posts, or touches media. `PUT /gmb/posts/{id}`, `approve`, `publish`, `PUBLISH_FAILED` and `PUBLISH_UNKNOWN` behave exactly as before.
+
+**New response fields on every post (`GmbPostResponse`, additive):**
+
+| Field | Type | Meaning |
+|---|---|---|
+| `google_updated_at` | ISO datetime \| null | Last **confirmed** in-place update on Google |
+| `google_deleted_at` | ISO datetime \| null | When the post was confirmed removed from Google (or Google reported it already gone) |
+| `can_update_on_google` | boolean (computed) | `true` iff `workflow_status == "PUBLISHED"`, `post_type == "UPDATE"`, and the Google link exists and has not expired |
+| `can_unpublish_from_google` | boolean (computed) | `true` iff `workflow_status == "PUBLISHED"` and the Google link exists and has not expired |
+
+Both timestamps describe the post's *current* Google post: an ordinary edit (`PUT /gmb/posts/{id}`), which already clears the Google link, also resets them to `null`, so a re-published version starts fresh (the full history stays in the server-side audit trail).
+
+`workflow_status` gains one value, **`UNPUBLISHED`** (see §8). **Show the two actions only from the two `can_*` flags** — never derive them from `workflow_status`. Treat a missing flag (older backend) as `false`.
+
+**`POST /gmb/posts/{post_id}/google-update`** — body is the complete content, same five keys and full-replace semantics as `PUT /gmb/posts/{id}` (`extra` keys → `422`):
+
+```json
+{ "title": "Winter hours", "body": "We now open at 8am on weekdays.", "cta_text": null, "cta_action_type": "LEARN_MORE", "cta_url": "https://example.com/hours" }
+```
+
+- Validated exactly like an edit (same `422` messages, e.g. `"Invalid post body (too_short)"`).
+- Google is changed first (`summary`, plus `callToAction` whenever a structured CTA is set or being removed). **Only after Google confirms** are `edited_*` and `approved_*` set to this content and `google_updated_at` set. The post stays `PUBLISHED` on the same Google post; `published_at` is unchanged.
+- `title` and `cta_text` are stored but are not sent to Google (as with publish).
+- On any failure nothing changes in Sendlo; retrying is always safe (re-applying the same change cannot create a duplicate). Never auto-retry.
+
+**`DELETE /gmb/posts/{post_id}/google`** — no body.
+
+- Deletes the exact Google post. A Google "not found" counts as deleted. **Only a confirmed delete** moves the post to `UNPUBLISHED` (`google_deleted_at` set, Google link cleared); a failed delete leaves it `PUBLISHED`.
+- Repeating it on an `UNPUBLISHED` post returns `200` with the post, no Google call.
+- Always confirm with the owner first — it removes the post from their public profile and cannot be undone.
+
+**Errors** use the normal envelope; `errors[0].reason` is a stable code (never display it — map it):
+
+| HTTP | `reason` | When |
+|---|---|---|
+| 404 | — | Not the owner's post / not found (standard) |
+| 409 | `NOT_PUBLISHED` | Post is not `PUBLISHED` (includes `PUBLISH_UNKNOWN`, `PUBLISH_FAILED`, `UNPUBLISHED` for update) |
+| 409 | `GOOGLE_LINK_UNAVAILABLE` | The Google link was cleared (30-day retention) or does not belong to this location |
+| 409 | `LOCATION_UNAVAILABLE` / `ACCOUNT_DISCONNECTED` | Location gone / Google account disconnected |
+| 409 | `GOOGLE_POST_NOT_FOUND` | Update only: Google says the post no longer exists (unpublish to record that) |
+| 422 | `UNSUPPORTED_POST_TYPE` | Update of an `OFFER`/`EVENT` post |
+| 422 | `INVALID_CONTENT` | Content failed validation |
+| 502 | `GOOGLE_AUTH_FAILED` / `GOOGLE_PERMISSION_DENIED` / `GOOGLE_RATE_LIMITED` / `GOOGLE_REJECTED` | Google refused |
+| 502 | `GOOGLE_RESPONSE_MISMATCH` | Update only: Google did not confirm the content as sent |
+| 502 | `GOOGLE_UNAVAILABLE` | Network/timeout/5xx — outcome unconfirmed, nothing changed in Sendlo, safe to retry |
+| 429 | — | Rate limit (`gmb-post-google-update` / `gmb-post-google-unpublish`, 10/60s each) |
+
+**Audit:** every request and outcome is recorded server-side in the append-only `gmb.gmb_post_google_actions` table (user, post, Google resource id — cleared with the post's own 30-day retention —, action `GOOGLE_UPDATE`/`GOOGLE_DELETE`, outcome `REQUESTED`/`SUCCEEDED`/`FAILED`, reason, safe error, timestamp). Not exposed by the API.
+
+**Not in scope:** automatic publishing, `PUBLISH_UNKNOWN` tooling, OFFER/EVENT publishing, CTA suggestions, changing a post's image on Google.

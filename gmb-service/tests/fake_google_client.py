@@ -136,6 +136,15 @@ class FakeGoogleBusinessProfileClient:
         self.get_local_post_queue: dict[str, list] = {}
         self.get_local_post_calls = 0
         self.get_local_post_call_log: list[str] = []
+        # --- GMB-12H-1: Local Posts patch + delete ---
+        # post_resource -> queue of (dict | Exception) / (None | Exception).
+        # An empty queue: patch echoes a LIVE post with the sent fields
+        # (a masked field absent from `fields` is cleared, like Google);
+        # delete succeeds.
+        self.patch_local_post_queue: dict[str, list] = {}
+        self.patch_local_post_call_log: list[tuple[str, dict, list[str]]] = []
+        self.delete_local_post_queue: dict[str, list] = {}
+        self.delete_local_post_call_log: list[str] = []
 
     async def close(self) -> None:
         pass
@@ -273,6 +282,31 @@ class FakeGoogleBusinessProfileClient:
                 raise item
             return item
         return {"name": post_resource, "state": "LIVE"}
+
+    async def patch_local_post(
+        self, *, access_token: str, post_resource: str, fields: dict, update_mask: list[str]
+    ) -> dict:
+        self.patch_local_post_call_log.append((post_resource, dict(fields), list(update_mask)))
+        queue = self.patch_local_post_queue.get(post_resource)
+        if queue:
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        response = {"name": post_resource, "state": "LIVE", "topicType": "STANDARD"}
+        for field in update_mask:
+            if field in fields:
+                response[field] = fields[field]
+        return response
+
+    async def delete_local_post(self, *, access_token: str, post_resource: str) -> None:
+        self.delete_local_post_call_log.append(post_resource)
+        queue = self.delete_local_post_queue.get(post_resource)
+        if queue:
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+        return None
 
 
 def invalid_request(*, status: int = 400, fields: tuple[str, ...] = (), message: str = "Invalid request"):

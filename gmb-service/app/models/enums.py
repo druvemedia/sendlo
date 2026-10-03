@@ -415,6 +415,29 @@ class GmbPostWorkflowStatus(str, Enum):
     PUBLISHED = "PUBLISHED"
     PUBLISH_FAILED = "PUBLISH_FAILED"
     PUBLISH_UNKNOWN = "PUBLISH_UNKNOWN"
+    # GMB-12H-1: the owner explicitly deleted the live post from Google
+    # (`DELETE /gmb/posts/{id}/google`; a Google 404 counts as deleted). The
+    # resource id is cleared. `approve()`/`publish()` reject it; `edit()` is
+    # still allowed and leads to a NEW Google post on the next publish.
+    UNPUBLISHED = "UNPUBLISHED"
+
+
+class GmbPostGoogleAction(str, Enum):
+    """GMB-12H-1: an owner action against an already-created Google Local
+    Post, recorded in the append-only `gmb_post_google_actions` audit table."""
+
+    GOOGLE_UPDATE = "GOOGLE_UPDATE"
+    GOOGLE_DELETE = "GOOGLE_DELETE"
+
+
+class GmbPostGoogleActionOutcome(str, Enum):
+    """GMB-12H-1: one audit row per stage. `REQUESTED` is committed before
+    Google is called; exactly one of `SUCCEEDED`/`FAILED` follows when the
+    outcome is known (a crash in between leaves only `REQUESTED`)."""
+
+    REQUESTED = "REQUESTED"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
 
 
 class GmbPostCtaActionType(str, Enum):

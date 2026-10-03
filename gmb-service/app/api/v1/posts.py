@@ -25,7 +25,12 @@ from app.api.deps import (
     get_post_series_service,
 )
 from app.core.redis import redis_client
-from app.schemas.post import GmbPostEditRequest, GmbPostGenerateRequest, GmbPostResponse
+from app.schemas.post import (
+    GmbPostEditRequest,
+    GmbPostGenerateRequest,
+    GmbPostGoogleUpdateRequest,
+    GmbPostResponse,
+)
 from app.schemas.post_schedule import GmbPostRescheduleRequest, GmbPostScheduleRequest, GmbPostScheduleResponse
 from app.schemas.post_series import GmbPostSeriesRef
 from app.services.gmb_post_generation_service import GmbPostGenerationService
@@ -59,6 +64,15 @@ post_approve_rate_limit = build_rate_limit_dependency(
 # safety net; this is defense in depth, not a substitute.
 post_publish_rate_limit = build_rate_limit_dependency(
     redis_client, limit=10, window_seconds=60, scope="gmb-post-publish"
+)
+
+# GMB-12H-1: in-place update / unpublish of the live Google post — real Google
+# writes, same conservative bound as publish, each its own scope.
+post_google_update_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=10, window_seconds=60, scope="gmb-post-google-update"
+)
+post_google_unpublish_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=10, window_seconds=60, scope="gmb-post-google-unpublish"
 )
 
 
@@ -221,6 +235,46 @@ async def publish_post(
     (and is refused with a 409 if the scheduler is already publishing it)."""
     row = await service.publish(user_id=user_id, post_id=post_id)
     return success_response(data=await _post_payload(row, schedules, series))
+
+
+@router.post("/gmb/posts/{post_id}/google-update", dependencies=[Depends(post_google_update_rate_limit)])
+async def update_post_on_google(
+    post_id: uuid.UUID,
+    body: GmbPostGoogleUpdateRequest,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: GmbPostPublishingService = Depends(get_post_publishing_service),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+    series: GmbPostSeriesService = Depends(get_post_series_service),
+) -> dict:
+    """GMB-12H-1: approves the supplied content and applies it IN PLACE to the
+    PUBLISHED post's existing Google post (never creates a new one). Local
+    content changes only after Google confirms. `PUT /gmb/posts/{id}` is
+    unchanged and still starts a brand-new version."""
+    row = await service.google_update(
+        user_id=user_id,
+        post_id=post_id,
+        title=body.title,
+        body=body.body,
+        cta_text=body.cta_text,
+        cta_action_type=body.cta_action_type.value if body.cta_action_type else None,
+        cta_url=body.cta_url,
+    )
+    return success_response(message="Post updated on Google", data=await _post_payload(row, schedules, series))
+
+
+@router.delete("/gmb/posts/{post_id}/google", dependencies=[Depends(post_google_unpublish_rate_limit)])
+async def unpublish_post_from_google(
+    post_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: GmbPostPublishingService = Depends(get_post_publishing_service),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+    series: GmbPostSeriesService = Depends(get_post_series_service),
+) -> dict:
+    """GMB-12H-1: deletes the PUBLISHED post's exact Google post and marks it
+    UNPUBLISHED (a post Google reports as already gone counts as deleted).
+    Repeating it is a no-op success. The Sendlo post record is kept."""
+    row = await service.google_unpublish(user_id=user_id, post_id=post_id)
+    return success_response(message="Post removed from Google", data=await _post_payload(row, schedules, series))
 
 
 # ---------------------------------------------------------------------------

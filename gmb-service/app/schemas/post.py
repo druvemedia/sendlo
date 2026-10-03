@@ -37,6 +37,7 @@ from app.core.config import get_settings
 from app.schemas.post_schedule import GmbPostScheduleResponse
 from app.schemas.post_series import GmbPostSeriesRef
 from app.models.enums import GmbPostCtaActionType, GmbPostType
+from sendlo_shared.utils import utcnow
 
 
 class GmbPostGenerateRequest(BaseModel):
@@ -62,7 +63,7 @@ class GmbPostResponse(BaseModel):
     created_at: datetime
 
     # --- GMB-6: owner workflow ---
-    workflow_status: str | None  # GENERATED | EDITED | APPROVED | PUBLISHED | PUBLISH_FAILED | PUBLISH_UNKNOWN
+    workflow_status: str | None  # GENERATED | EDITED | APPROVED | PUBLISHED | PUBLISH_FAILED | PUBLISH_UNKNOWN | UNPUBLISHED
     edited_title: str | None
     edited_body: str | None
     edited_cta_text: str | None
@@ -107,6 +108,28 @@ class GmbPostResponse(BaseModel):
     # route layer, never a column here.
     series: GmbPostSeriesRef | None = None
 
+    # --- GMB-12H-1 (additive, read-only): live Google post actions ---
+    # Timestamps of the last confirmed in-place Google update and of the
+    # confirmed unpublish. The resource id itself stays internal (excluded);
+    # clients use the two `can_*` flags, never their own state logic.
+    google_updated_at: datetime | None = None
+    google_deleted_at: datetime | None = None
+    google_post_resource_id: str | None = Field(default=None, exclude=True)
+    google_post_content_expires_at: datetime | None = Field(default=None, exclude=True)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def can_update_on_google(self) -> bool:
+        return self.can_unpublish_from_google and self.post_type == GmbPostType.UPDATE
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def can_unpublish_from_google(self) -> bool:
+        if self.workflow_status != "PUBLISHED" or not self.google_post_resource_id:
+            return False
+        # an id past its retention bound is about to be cleared: not actionable
+        return self.google_post_content_expires_at is None or self.google_post_content_expires_at > utcnow()
+
     @computed_field  # type: ignore[prop-decorator]
     @property
     def image_url(self) -> str | None:
@@ -125,3 +148,9 @@ class GmbPostEditRequest(BaseModel):
     cta_text: str | None = None
     cta_action_type: GmbPostCtaActionType | None = None
     cta_url: str | None = Field(default=None, max_length=2048)
+
+
+class GmbPostGoogleUpdateRequest(GmbPostEditRequest):
+    """GMB-12H-1: the complete new content for `POST /gmb/posts/{id}/google-update`
+    — same fields and full-replace semantics as an edit; sending it is the
+    owner's approval of exactly this content for the live Google post."""

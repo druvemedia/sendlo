@@ -256,6 +256,11 @@ class GmbPostGenerationAttempt(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     publish_error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     google_post_resource_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     google_post_content_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # --- GMB-12H-1: owner actions on the live Google post ---
+    # Last confirmed in-place update (`PATCH`) / confirmed delete (or Google
+    # 404) of the post's Google resource. Neither ever extends retention.
+    google_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    google_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # --- GMB-10D: AI-generated thumbnail — see module docstring ---
     image_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
