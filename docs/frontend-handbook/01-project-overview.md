@@ -18,6 +18,23 @@ backend-side, asynchronously, with nothing for the frontend to call or poll in r
 [§9 of the previous integration guide / Chapter 5](05-api-integration-guide.md) for what *is*
 pollable).
 
+> **Scope update (2026-10-03, verified against `main` @ `9ce9b53`).** Sendlo is no longer
+> Instagram-only. Besides the Instagram automation product described above, the backend now serves
+> three more creator-facing modules, each with its own integration chapter:
+> - **Google Business Profile ("GMB")**: review sync, AI review replies, AI Local Posts, scheduling
+>   and recurring series. See [integration ch14](../frontend-integration/14-gmb.md).
+> - **Review Collector**: businesses, locations, campaigns, QR codes, questionnaires, an AI-assisted
+>   customer review flow, and a reviews/feedback inbox. See
+>   [integration ch13](../frontend-integration/13-review-collector.md).
+> - **WhatsApp inbox**: manual account connection, conversations, queued manual replies, and a
+>   realtime WebSocket. See [integration ch12](../frontend-integration/12-whatsapp-service.md).
+>
+> There are now **12 services** (11 with client-facing or ops routes, plus `webhook-service`) and a
+> separate Super Admin backend (`admin-service`). The generated
+> [endpoint index](23-endpoint-index.md) lists every route and who may call it. Sections below that
+> still describe a 7-service, Instagram-only system are kept for their Instagram/automation detail,
+> which remains accurate.
+
 ## 1.2 System architecture
 
 > **Correction (this section was wrong in an earlier revision of this handbook):** Sendlo's backend is
@@ -107,16 +124,22 @@ right service behind it, with **zero path rewriting** (every path documented in
 | `/api/v1/plans`, `/api/v1/checkout`, `/api/v1/subscription`, `/api/v1/payments`, `/api/v1/invoices` | `payment-service` |
 | `/api/v1/analytics/*` (creator analytics + client event tracking) | `analytics-service` |
 | `/api/v1/usage/*` | `usage-service` |
+| `/api/v1/notifications*` | `notification-service` |
+| `/api/v1/gmb*` | `gmb-service` |
+| `/api/v1/whatsapp*` (incl. WebSocket `/api/v1/whatsapp/realtime/stream`) | `whatsapp-service` |
+| `/api/v1/review*` (creator console) and `/api/v1/r/*` (anonymous customer collector — web only) | `review-service` |
+| `/api/v1/admin*` | `admin-service` (Super Admin only — never call from the creator app) |
 | `/api/v1/webhook*` (including `/api/v1/webhook/razorpay`) | `webhook-service` / `payment-service` (Meta/Razorpay only — never call from a client app) |
 
-**No public route exists for `/api/v1/platform-analytics/*` or `usage-service`'s `/api/v1/internal/*`**
-— both are internal-network-only (no Nginx location block), consumed exclusively by the not-yet-shipped
-Admin Panel backend (`admin-service`). Never call either from this app.
+**No public route exists for `/api/v1/platform-analytics/*` or any service's `/api/v1/internal/*`**
+— they are internal-network-only (no Nginx location block), consumed exclusively by `admin-service`.
+Never call them from this app.
 
-This means a production frontend build needs **exactly one** base URL, not seven:
+This means a production frontend build needs **exactly one** base URL:
 ```
-NEXT_PUBLIC_API_URL=https://api.sendlo.com
+NEXT_PUBLIC_API_URL=https://api.sendlo.app
 ```
+(Verified live 2026-10-03. Earlier revisions said `api.sendlo.com`, which does not serve the API.)
 See [Chapter 3](03-environment-setup.md) for the full picture, including why **local development**
 still commonly uses direct per-service ports instead.
 
@@ -181,18 +204,21 @@ Your API layer should have exactly one place that unwraps this envelope (see
 
 ## 1.5 API communication rules every client must follow
 
-- All request/response bodies are `application/json`. **No endpoint anywhere accepts
-  `multipart/form-data`** — there is no file upload capability in this backend (see
-  [Chapter 18](18-not-implemented.md)).
-- Every response carries an `X-Request-ID` header — capture it into your error/telemetry reporting; it
-  is the single most useful piece of information when asking backend engineers to trace a request
-  (though per this handbook's mandate, you should rarely need to).
-- There is **no pagination** on any list endpoint today — every list returns its full result set in one
-  response. Don't build cursor/offset pagination or infinite scroll against these lists (see
-  [Chapter 5](05-api-integration-guide.md)).
-- There is **no WebSocket/SSE channel** — the only thing worth polling is Instagram connection status
-  right after an OAuth round trip (see [Chapter 5](05-api-integration-guide.md) and
-  [Chapter 13](13-react-query-guide.md)).
+- Request/response bodies are `application/json`, **except** the image-upload endpoints, which take
+  `multipart/form-data` with a single `file` field: `POST /auth/me/avatar`,
+  `POST /review/businesses/{id}/logo`, `POST /review/businesses/{id}/welcome-image`, and
+  `POST /gmb/locations/{id}/logo`. One endpoint returns a **raw image body** instead of the envelope:
+  `GET /review/campaigns/{id}/qr` (see [integration ch13](../frontend-integration/13-review-collector.md)).
+- Every response carries an `X-Request-ID` header, and error envelopes now also repeat it as
+  `metadata.request_id` (see [Chapter 10](10-error-handling.md)). Capture it into your error/telemetry
+  reporting; it is the single most useful piece of information when asking backend engineers to trace
+  a request.
+- **Some list endpoints are paginated** (WhatsApp, GMB, notifications, Instagram media, the review
+  inbox); the rest return their full result set. The exact parameters, limits and ordering are in
+  [integration ch5 §Pagination](../frontend-integration/05-errors-realtime-pagination-uploads.md#10-pagination).
+- There is **one WebSocket channel**: the WhatsApp inbox realtime stream (ticket-authenticated; see
+  [integration ch12](../frontend-integration/12-whatsapp-service.md#realtime)). Everything else is REST
+  and polling (for example Instagram connection status after OAuth, or GMB/WhatsApp status reads).
 
 ## 1.6 Service responsibilities (frontend-relevant summary)
 
@@ -204,6 +230,11 @@ Your API layer should have exactly one place that unwraps this envelope (see
 | `payment-service` | **Real, implemented billing** — plan listing, Razorpay checkout (one-time orders and recurring subscriptions), subscription cancel/resume, payment history, invoice history. See [Chapter 5](05-api-integration-guide.md) for the full endpoint reference. |
 | `analytics-service` | **Real, implemented** creator analytics dashboard (overview/messaging/engagement/automation/followers/content/conversions, hourly-aggregated) plus client-side product-event tracking. Also owns an internal-only platform-analytics surface — not part of this app's integration. See [the integration reference](../frontend-integration/09-analytics-service.md). |
 | `usage-service` | **Real, implemented** read-only view of the four billing-period plan-usage metrics (`GET /usage`); actual limit *enforcement* for these and five more resource-count metrics happens inside instagram-service/automation-service's own write endpoints, not here. See [the integration reference](../frontend-integration/10-usage-service.md). |
+| `notification-service` | In-app notification feed, unread count, preferences, push device-token registration. See [integration ch11](../frontend-integration/11-notification-service.md). |
+| `gmb-service` | Google Business Profile: OAuth connect, locations, reviews, AI replies, AI Local Posts, scheduling, series, automation consent, owner services. See [integration ch14](../frontend-integration/14-gmb.md). |
+| `review-service` | Review Collector console (`/review/*`, creator JWT) and the anonymous customer collector (`/r/*`, web only). See [integration ch13](../frontend-integration/13-review-collector.md). |
+| `whatsapp-service` | WhatsApp Business manual connection, inbox, queued replies, per-send status, realtime WebSocket. See [integration ch12](../frontend-integration/12-whatsapp-service.md). |
+| `admin-service` | Super Admin backend. **Not** for the creator app — admin JWT + RBAC. |
 | `webhook-service` | Nothing you call. Exists purely to receive Meta's webhooks and feed the backend's internal pipeline. |
 
 > **Payment/billing is not gated to the rest of the product yet.** `payment-service` publishes an
@@ -225,8 +256,10 @@ Your API layer should have exactly one place that unwraps this envelope (see
 
 ## 1.7 What does NOT exist yet (read this before designing screens)
 
-No creator profile beyond name/email/phone, no media/content upload, no chat/DM-inbox reading, no
-outbound webhooks for third parties, no team/workspace concept. **Billing/subscription, analytics
+No creator profile beyond name/email/avatar/phone, no general-purpose media upload (only the specific
+image endpoints listed in §1.5), no **Instagram** DM-inbox reading (the WhatsApp inbox does exist —
+[integration ch12](../frontend-integration/12-whatsapp-service.md)), no outbound webhooks for third
+parties, no team/workspace concept. **Billing/subscription, analytics
 dashboard data, and notifications — unlike in an earlier revision of this handbook — are all real and
 implemented; see §1.6 above, [Chapter 5](05-api-integration-guide.md),
 [Chapter 9 of the integration reference](../frontend-integration/09-analytics-service.md) for analytics,

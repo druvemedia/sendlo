@@ -1,14 +1,53 @@
-# 18. Backend Features Not Yet Implemented
+# 18. Backend Feature Status: What Exists, What's Partial, What's Missing
+
+> **Rewritten 2026-10-03 against `main` @ `9ce9b53`.** Earlier revisions of this chapter were written
+> when the backend had only `auth-service`, `instagram-service`, `automation-service` and
+> `webhook-service`. They said there was **no AI, no admin, no inbox, no pagination, no realtime and no
+> file upload**. All six statements are now wrong. If you built "Coming soon" placeholders for any of
+> those based on the old text, see §18.0 and replace them with real integrations.
+>
+> Every row below was checked against route definitions (generated from each service's OpenAPI
+> schema — see [Chapter 23](23-endpoint-index.md)) and the service/repository code behind them.
+
+## 18.0 Status at a glance
+
+| Capability | Status | Mobile clients | Where it's documented |
+|---|---|---|---|
+| Auth: email/phone + password, OTP-first registration, Google (auth-code + PKCE), refresh rotation, sessions list, password/email/phone change, avatar | **Implemented** | Yes | [Ch 4](04-authentication-guide.md), [Ch 5](05-api-integration-guide.md) |
+| Login **by phone OTP** (passwordless) | **Not implemented** — OTP is used only for registration, password reset and identifier change | — | §18.15 |
+| Revoke **one** session | **Not implemented** — only `POST /auth/sessions/revoke-all` | — | [Ch 4 §4.10](04-authentication-guide.md#410-device-sessions-your-devices) |
+| Instagram connect, media library, automations, workflows, message templates | **Implemented** | Yes | [Ch 5](05-api-integration-guide.md) |
+| Billing (plans, checkout, subscription, invoices) | **Implemented** (gaps in §18.2) | Yes | §18.2, [integration ch8](../frontend-integration/08-payment-service.md) |
+| Creator analytics + client event tracking | **Implemented** (gaps in §18.3) | Yes | §18.3, [integration ch9](../frontend-integration/09-analytics-service.md) |
+| Plan usage view | **Implemented** | Yes | [integration ch10](../frontend-integration/10-usage-service.md) |
+| In-app notifications, preferences, push device-token registration | **Implemented** | Yes | [integration ch11](../frontend-integration/11-notification-service.md) |
+| Push **delivery** to real devices (APNs/FCM) | **Partially implemented** — code complete, no credentials wired in any environment | Registration only | §18.4 |
+| **AI features** (GMB review replies, GMB Local Posts + thumbnails, Review Collector questionnaires and customer review drafts) | **Implemented** | Yes (GMB, console); customer flow is web | §18.6 |
+| **WhatsApp inbox**: connect, conversations, messages, mark-read, queued replies, per-send status | **Implemented** — queued-send contract **not yet deployed to production** (see [integration ch12](../frontend-integration/12-whatsapp-service.md#deployment-status)) | Yes | §18.8 |
+| **Realtime** WebSocket (WhatsApp inbox only) | **Implemented** | Yes | §18.14 |
+| **Pagination** | **Partially implemented** — 10 list endpoints paginate; all others return full arrays | Yes | §18.13 |
+| **File upload** (avatar, Review business logo + welcome image, GMB location logo) | **Implemented** for those four endpoints only | Yes | §18.5 |
+| Google Business Profile (OAuth, reviews, replies, posts, schedules, series, consent, owner services) | **Implemented** | Yes (deep link `sendlo://gmb/callback`) | [integration ch14](../frontend-integration/14-gmb.md) |
+| Review Collector **console** (businesses, locations, campaigns, QR, context, services, questionnaires, analytics, inbox) | **Implemented** | Backend-capable; product scope for mobile not yet decided | [integration ch13](../frontend-integration/13-review-collector.md) |
+| Review Collector **customer flow** (`/api/v1/r/*`) | **Implemented** | **No — web only** (anonymous customer SPA on `sendlo.one`) | [integration ch13](../frontend-integration/13-review-collector.md) |
+| Super Admin (`/api/v1/admin/*`) | **Implemented** | **Not available** to creator clients | §18.10 |
+| Internal routes (`/api/v1/internal/*`, `/api/v1/platform-analytics/*`) | **Implemented** | **Not available** — not routed by Nginx | §18.10 |
+| Instagram DM inbox / reading Instagram threads | **Not implemented** | — | §18.8 |
+| Instagram DM delivery history | **Not implemented** (tracked internally, no endpoint) | — | §18.9 |
+| Team / workspace / shared ownership | **Not implemented** | — | §18.7 |
+| A server-side "currently selected business" | **Not implemented** — every Review/GMB call is scoped by an explicit `business_id` / `location_id` path or query parameter; keep the selection client-side | — | §18.7 |
+| Server-side search | **Not implemented** | — | §18.12 |
+| Outbound webhooks for third parties | **Not implemented** | — | §18.11 |
+| WhatsApp templates, campaigns/bulk sends, Embedded Signup, contacts | **Not implemented** | — | §18.8 |
 
 ## 18.1 The rule for this chapter
 
-Every feature below is something a typical SaaS product (and the generic brief this handbook was
-commissioned against) expects, but **does not exist anywhere in the Sendlo backend today** — confirmed
-by reading every router, service, model, and dependency file in `auth-service`, `instagram-service`,
-`automation-service`, and `webhook-service`.
+The placeholder rules below apply **only to rows marked "Not implemented"** in §18.0. Everything
+marked Implemented or Partially implemented has a real contract — build against it.
 
-**Never delete or hide the UI for one of these outright just because the backend can't serve it yet.**
-Product and design may have already designed screens for some of these. The correct frontend strategy:
+**Never delete or hide the UI for a not-implemented feature outright just because the backend can't
+serve it yet.** Product and design may have already designed screens for some of these. The correct
+frontend strategy:
 
 1. **Build the screen/component**, exactly as designed.
 2. **Disable the interactive parts** (buttons, forms) rather than removing them.
@@ -18,16 +57,15 @@ Product and design may have already designed screens for some of these. The corr
 4. **Leave a comment** in the code at the exact point a real integration would go, so a future engineer
    (possibly you) finds it instantly:
    ```ts
-   // TODO(backend): no endpoint exists yet for billing/plan data.
-   // See docs/frontend-handbook/18-not-implemented.md §Billing / Subscriptions.
-   // When added, expect something like GET /billing/subscription -> { plan, status, renews_at }.
-   function BillingScreen() {
-     return <ComingSoonCard title="Billing" description="Subscription management is coming soon." />;
+   // TODO(backend): no endpoint exists yet for Instagram DM delivery history.
+   // See docs/frontend-handbook/18-not-implemented.md §18.9.
+   function DeliveryHistoryTab() {
+     return <ComingSoonCard title="Delivery history" description="Coming soon." />;
    }
    ```
-5. **Never fabricate a fake success state.** A disabled "Upgrade Plan" button is honest; a button that
-   shows a fake success toast and does nothing server-side is not — it will erode trust in every other
-   part of the app that *does* work correctly.
+5. **Never fabricate a fake success state.** A disabled button is honest; a button that shows a fake
+   success toast and does nothing server-side is not — it will erode trust in every other part of the
+   app that *does* work correctly.
 
 ## 18.2 Payments / Subscriptions / Billing — ⚠️ CORRECTION: this is now real and implemented
 
@@ -90,9 +128,10 @@ What genuinely remains unbuilt/unavailable within analytics, so you don't over-b
 - **DAU/WAU/MAU and all revenue metrics (MRR/ARR/ARPU, subscriber/churn counts) are platform-only** —
   never returned by any creator-facing route. Do not build a "your team's activity" or "your revenue
   contribution" widget on the creator dashboard expecting these numbers; they don't exist there.
-- **No Admin Panel exists yet** to actually consume the platform-analytics surface — that surface is
-  real and implemented in the backend, but has no frontend of any kind today, and must never be called
-  directly from the web dashboard or mobile app (no auth of its own — see
+- **The platform-analytics surface is Super-Admin-only.** It is consumed server-side by
+  `admin-service` (`app/clients/analytics_service_client.py`), not by the creator app. It must never be
+  called directly from the web dashboard or mobile app — it has no auth of its own and no public Nginx
+  route (see
   [Chapter 9 § Platform analytics](../frontend-integration/09-analytics-service.md#platform-analytics-admin-only)).
 - **No dynamic/extensible client-event taxonomy** — exactly nine allowlisted event names are accepted by
   `POST /analytics/events`; adding a tenth requires a backend change, not a frontend-only decision.
@@ -103,118 +142,141 @@ What genuinely remains unbuilt/unavailable within analytics, so you don't over-b
 
 ## 18.4 Notifications
 
-> **Superseded — this section was wrong as of the last update and is kept only so old links still
-> resolve.** A full `notification-service` now exists: a real `notification_deliveries` table, a real
-> in-app notification feed with unread count/mark-read, real per-user preferences (marketing opt-in +
-> per-channel opt-out), and real device-token registration for push. See
-> [frontend-integration Chapter 11](../frontend-integration/11-notification-service.md) for the complete,
-> current, implemented API — do not build against the stale description that used to be here.
+> **Superseded — the original text of this section was wrong and has been removed.** A full
+> `notification-service` exists: a real `notification_deliveries` table, a real in-app notification feed
+> with unread count/mark-read, real per-user preferences (marketing opt-in + per-channel opt-out), and
+> real device-token registration for push. See
+> [frontend-integration Chapter 11](../frontend-integration/11-notification-service.md) for the complete
+> API.
 
 - **Still true and worth knowing**: `AuthSecurityEvent` (password/email/phone change, Google link/unlink,
   mass session revoke, failed login) still also triggers auth-service's own **separate, best-effort
   security email** sent directly via SMTP as a side effect of the mutation itself — that path is unchanged
-  and is not part of the new notification-service pipeline described in Chapter 11.
-- **One real remaining gap, read before building push UI**: no real APNs/FCM/VAPID credentials are wired
-  into any environment as of this writing, so push registration works end-to-end but has not been
-  live-verified to a physical device. See `docs/NOTIFICATION_PLATFORM_FINAL_READINESS_REPORT.md §5` for
-  the exact current status. Everything else in Chapter 11 (preferences, in-app feed, device registration
-  itself) is fully implemented and live-verified.
+  and is not part of the notification-service pipeline described in Chapter 11.
+- **Partially implemented — push delivery**: device-token registration works end to end, but per
+  `docs/NOTIFICATION_PLATFORM_FINAL_READINESS_REPORT.md` §5 no APNs/FCM/VAPID credentials are wired into
+  any environment, so no physical device has received a real push. The `APNS_*`/`FCM_*` settings in
+  `notification-service/app/core/config.py` default to empty. Register tokens, but do not promise users
+  push alerts until backend confirms credentials are live.
 
-## 18.5 Media Upload
+## 18.5 Media / file upload
 
-- **Current status**: **profile-picture upload now exists** — `POST /auth/me/avatar` (see
-  [Chapter 5](05-api-integration-guide.md#post-authmeavatar--profile-management)), backed by a real
-  MinIO object store (the first and, as of this writing, only object storage anywhere in this backend).
-  This is narrowly scoped to the user's own avatar — there is still no general-purpose media/content
-  upload endpoint for anything else (post attachments, message media, etc).
-- **Future plan** (for general media upload beyond avatars): most likely a new `media-service` with
-  presigned-URL uploads, an outbox-pattern events table (mirroring `webhook.events`'s existing shape),
-  and a transcoding/thumbnailing worker — the avatar pipeline intentionally didn't build toward this
-  generality, since a single-field-on-`User` upload didn't warrant it.
-- **Placeholder behavior**: no longer applies to avatar upload — wire it to the real endpoint. Any
-  *other* upload control in your design (post media, message attachments, etc.) should still render
-  disabled with "Coming soon."
+- **Implemented** — four `multipart/form-data` endpoints, each taking a single `file` field:
 
-## 18.6 AI Features
+  | Endpoint | Limits (code defaults) | Doc |
+  |---|---|---|
+  | `POST /auth/me/avatar` (+ `DELETE`) | `AVATAR_MAX_BYTES` = 5 MB | [Ch 5](05-api-integration-guide.md#post-authmeavatar--profile-management) |
+  | `POST /review/businesses/{id}/logo` (+ `DELETE`) | 8 MB; JPEG/PNG/WEBP; resized to ≤1024 px; stored as WEBP | [integration ch13](../frontend-integration/13-review-collector.md#business-images-logo-and-welcome-image) |
+  | `POST /review/businesses/{id}/welcome-image` (+ `DELETE`) | 8 MB; JPEG/PNG/WEBP; resized to ≤1920 px; stored as WEBP | same |
+  | `POST /gmb/locations/{id}/logo` (+ `DELETE`) | see GMB contract §27.11 | [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 
-- **Current status**: nothing AI-related exists in this backend at all — no LLM integration, no
-  suggested-reply generation, no sentiment analysis on comments.
-- **Placeholder behavior**: if product has designed an "AI suggest a message template" button, disable
-  it with "Coming soon" — never fabricate a canned response and present it as AI-generated.
+- **Not implemented**: any general-purpose media upload (message attachments, post media chosen by the
+  user, WhatsApp media). Render those controls disabled with "Coming soon."
 
-## 18.7 Workspace / Team
+## 18.6 AI features
 
-- **Current status**: there is exactly **one** account type and no concept of a team, workspace,
-  member invite, or shared ownership of an Instagram account/automation. `automation.automations.user_id`
-  and `instagram.instagram_accounts.user_id` are always a single individual creator's id.
-- **Future plan**: would require a new `workspace`/`membership` model and a fairly invasive change to
-  every existing ownership check (`get_automation`, `get_by_id` account lookups) across
-  automation-service and instagram-service.
-- **Placeholder behavior**: no "invite a teammate" UI should imply this works today — disable/hide it
-  behind "Coming soon," since even the ownership model underneath doesn't support multi-user access.
+> **Corrected.** The old text said "nothing AI-related exists in this backend." That is false.
 
-## 18.8 Chat / DM Inbox
+- **Implemented** (all server-side; the client never calls an AI provider and never sees provider keys):
+  - **GMB review replies** — `POST /gmb/reviews/{id}/reply` and `/reply/regenerate` generate a draft
+    synchronously; 4–5★ auto-reply runs in a worker after explicit owner consent.
+  - **GMB Local Posts** — `POST /gmb/locations/{id}/posts/generate` (synchronous text generation);
+    thumbnails are generated asynchronously.
+  - **Review Collector** — AI-generated questionnaire drafts for the owner console
+    (`POST /review/businesses/{id}/services/{sid}/questionnaire-drafts`) and AI-generated customer
+    review drafts in the public flow (`POST /r/{token}/review`).
+- **Timeouts matter on mobile.** The synchronous GMB generation endpoints have a 45 s server-side AI
+  budget, but the production Nginx `/api/v1/gmb` location uses the global 30 s read timeout. A `504` can
+  therefore arrive while the server is still finishing and saving the draft. See
+  [integration ch14 §Synchronous AI generation](../frontend-integration/14-gmb.md#synchronous-ai-generation-and-timeouts).
+- **Not implemented**: AI for Instagram (suggested DM text, comment sentiment) or WhatsApp
+  (suggested replies). Keep any such buttons disabled.
 
-- **Current status**: Sendlo only ever **sends** automated DMs (via
-  `instagram-service`'s `dm_delivery_worker`) — there is no endpoint to **read** a conversation thread,
-  no inbox model, no reply-tracking. `instagram.message_deliveries` records what was sent, but has
-  **zero API exposure** to the frontend today (see your integration reference's data-models chapter).
-- **Future plan**: would need a Graph API conversations/messages read integration plus a new endpoint
-  surface, entirely separate from the send-only pipeline that exists today.
-- **Placeholder behavior**: a "Messages" tab can exist as a disabled/coming-soon shell, but must not
-  imply real-time chat or read receipts are functional.
+## 18.7 Workspace / team / business selection
 
-## 18.9 Delivery History / DM Log
+- **Not implemented**: there is one creator account type and no concept of a team, workspace, member
+  invite, or shared ownership. Every owned resource (Instagram account, automation, WhatsApp account,
+  GMB account/location, Review Collector business) belongs to exactly one `user_id`.
+- **Multiple businesses per user do exist** — a creator can own several Review Collector businesses
+  (`GET /review/businesses`) and several GMB locations — but there is **no server-side "current
+  business"** and no switch endpoint. Keep the selected business/location in client state and pass its
+  id explicitly on every call.
+- Review Collector businesses and GMB locations are **separate records in separate services**; the
+  backend does not link them.
 
-- **Current status**: closely related to §18.8 but distinct — this is "show me a list of DMs my
-  automations have sent, and their status," which the backend **tracks internally**
-  (`instagram.message_deliveries`: recipient, message, status, timestamps, Meta message id) but **does
-  not expose via any endpoint**.
-- **Future plan**: the lowest-effort addition of everything in this chapter, since the data model
-  already exists — just needs a new `GET /deliveries` (or similar) endpoint on instagram-service.
-- **Placeholder behavior**: an automation detail screen can have a "Delivery History" tab shown as
-  empty/disabled with "Coming soon," since the data genuinely isn't reachable yet despite existing
-  server-side.
+## 18.8 Chat / DM inbox
 
-## 18.10 Admin / Role System
+> **Corrected.** The old text said there is no inbox of any kind. The **WhatsApp** inbox exists.
 
-- **Current status**: no `role` field on the user model, no admin login, no staff/support tooling
-  endpoint anywhere.
-- **Placeholder behavior**: do not build any admin-specific navigation branch or "impersonate user"
-  tooling against this backend — there is no server-side concept of a privileged account to authorize
-  it.
+- **Implemented — WhatsApp**: list conversations (paginated, with `unread_count`), read message history
+  (paginated), mark read, send a manual text reply (durably queued, idempotent), check one send's
+  status, and a realtime WebSocket for new messages/status changes. Full contract:
+  [integration ch12](../frontend-integration/12-whatsapp-service.md).
+- **Not implemented — WhatsApp**: templates, media messages, campaigns/bulk sends, Embedded Signup
+  (connection is a manual paste of Meta credentials), contacts.
+- **Not implemented — Instagram**: Sendlo only **sends** automated Instagram DMs; there is no endpoint to
+  read an Instagram conversation thread. An Instagram "Messages" tab must stay a disabled shell.
 
-## 18.11 Outbound Webhooks (for third-party developers)
+## 18.9 Instagram delivery history / DM log
 
-- **Current status**: the only "webhook" concept in this system is **inbound** — Meta calling Sendlo's
-  `webhook-service`. There is no mechanism for a Sendlo customer to register their own callback URL and
-  receive events from Sendlo.
+- **Not implemented**: `instagram.message_deliveries` records what automations sent, but no endpoint
+  exposes it (verified: no `deliver*` route exists in any service's OpenAPI schema). An automation
+  "Delivery History" tab should be shown empty/disabled with "Coming soon."
+
+## 18.10 Admin / roles / internal APIs
+
+> **Corrected.** The old text said there is no admin login or staff tooling. There is.
+
+- **Implemented, but not for creator clients**: `admin-service` serves the Super Admin console at
+  `/api/v1/admin/*` with its own admin login, admin JWTs and permission-based RBAC (see
+  `docs/admin-frontend-integration/`). A creator access token is not an admin token.
+- **Not available to any client app**: every service's `/api/v1/internal/*` routes and
+  `/api/v1/platform-analytics/*` (service-credential or network-only; Nginx has no route for them).
+- **Still true for the creator app**: there is no role field on a creator account and no
+  creator-side RBAC. Do not build an admin navigation branch or "impersonate user" tooling into the
+  creator web or mobile app.
+
+## 18.11 Outbound webhooks (for third-party developers)
+
+- **Not implemented**: the only webhook concept is **inbound** (Meta → `webhook-service`, Razorpay →
+  `payment-service`). A customer cannot register a callback URL.
 - **Placeholder behavior**: a "Developer / Webhooks" settings section can exist as a disabled
-  "Coming soon" shell if product wants to reserve the navigation slot.
+  "Coming soon" shell.
 
 ## 18.12 Search
 
-- **Current status**: no full-text search or autocomplete endpoint anywhere. Every list (`GET
-  /automation`, `GET /accounts`, `GET /sessions`) returns its complete result set — filter/search it
-  client-side over the already-fetched array (see [Chapter 5](05-api-integration-guide.md) and
-  [Chapter 13](13-react-query-guide.md)) rather than building a server-search UI expecting a backend
-  contract that doesn't exist.
+- **Not implemented**: no creator endpoint accepts a free-text `q`/`search` parameter (verified across
+  all 188 creator routes at `ce3da4a`). Some lists accept **filters** (for example `GET /review/reviews` by
+  campaign/location/rating/date, `GET /gmb/post-series/{id}/occurrences?status=`). Filter or search
+  anything else client-side over the fetched data.
 
-## 18.13 Pagination (all lists)
+## 18.13 Pagination
 
-- **Current status**: no endpoint accepts `page`/`limit`/`cursor`, and no response ever populates
-  `metadata.page`/`page_size`/`total` (the envelope reserves the fields; every endpoint sets
-  `metadata: null`). See [Chapter 5](05-api-integration-guide.md) — every list is a full, unpaginated
-  array today.
-- **Placeholder behavior**: not applicable — there is nothing to disable here, just don't build
-  `useInfiniteQuery`/cursor UI against these endpoints. If a list ever grows large enough to need real
-  pagination, that is a backend contract change first, not a frontend-only fix.
+> **Corrected.** The old text said no endpoint paginates. Ten creator list endpoints do.
 
-## 18.14 Realtime (WebSocket / SSE / Push)
+- **Implemented** for: WhatsApp conversations and messages; GMB location reviews, posts, post series,
+  series occurrences; notifications; Instagram media (`limit`/`offset`); Review Collector reviews and
+  feedback inbox.
+- **Every other list** (for example `GET /automation`, `GET /accounts`, `GET /auth/sessions`,
+  `GET /review/businesses`, `GET /whatsapp/accounts`) still returns its full array with
+  `metadata.page`/`page_size`/`total` set to `null`.
+- Exact parameters, defaults, maximums, ordering and response metadata per endpoint:
+  [integration ch5 §Pagination](../frontend-integration/05-errors-realtime-pagination-uploads.md#10-pagination).
 
-- **Current status**: no persistent-connection channel of any kind exists. The only "realtime-feeling"
-  behavior available is **polling** `GET /instagram/status` (see [Chapter 5](05-api-integration-guide.md)
-  and [Chapter 13 §13.2](13-react-query-guide.md)).
-- **Placeholder behavior**: not applicable to hide/disable — just don't build a live-updating
-  automation-match feed or DM-sent toast stream; there's no channel to source it from (see §18.9 for the
-  related "delivery history isn't exposed at all" gap).
+## 18.14 Realtime (WebSocket / SSE / push)
+
+> **Corrected.** The old text said no persistent connection exists. One does.
+
+- **Implemented**: `WS /api/v1/whatsapp/realtime/stream`, authenticated by a single-use 30-second ticket
+  from `POST /api/v1/whatsapp/realtime/ticket`. Events: `message.created`, `message.status_updated`,
+  `conversation.unread_updated`, plus `heartbeat` frames. It is a **notification** channel only; REST
+  stays the source of truth. See [integration ch12 §Realtime](../frontend-integration/12-whatsapp-service.md#realtime).
+- **Not implemented**: any realtime channel for Instagram automations, GMB, Review Collector,
+  notifications or analytics. Poll those (Instagram connection status after OAuth, GMB sync, etc.).
+- Push notifications: see §18.4.
+
+## 18.15 Passwordless / phone-OTP login
+
+- **Not implemented**: `POST /auth/login` takes `{identifier, password}`; there is no
+  "send me a login code" endpoint. OTPs are used for registration (`/auth/register/*`), password reset
+  (`/auth/password/forgot` → `/reset`) and email/phone change only. Do not build an OTP-login screen.

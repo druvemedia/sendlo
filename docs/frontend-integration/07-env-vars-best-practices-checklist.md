@@ -22,7 +22,7 @@ NEXT_PUBLIC_ANALYTICS_API_URL=http://localhost:8020/api/v1
 # and must be a "Web application" OAuth client in Google Cloud Console (not "Installed"/Android/iOS),
 # since the backend performs a server-side code exchange with a client_secret.
 NEXT_PUBLIC_GOOGLE_CLIENT_ID=<same value as backend GOOGLE_CLIENT_ID>
-NEXT_PUBLIC_GOOGLE_REDIRECT_URI=https://app.sendlo.com/auth/google/callback
+NEXT_PUBLIC_GOOGLE_REDIRECT_URI=https://app.sendlo.app/auth/google/callback
 
 # Instagram/Meta OAuth (Authentication §01, API Reference "oauth/connect")
 # The frontend does not need Meta's app id/secret — instagram-service builds the authorization_url
@@ -31,9 +31,11 @@ NEXT_PUBLIC_GOOGLE_REDIRECT_URI=https://app.sendlo.com/auth/google/callback
 NEXT_PUBLIC_INSTAGRAM_OAUTH_CALLBACK_PATH=/instagram/callback
 ```
 
-There is **no storage/CDN URL** to configure (no MinIO/S3 exists — see
-[§8](05-errors-realtime-pagination-uploads.md#8-file-upload)), **no WebSocket URL** to configure (no
-realtime channel exists — see [§9](05-errors-realtime-pagination-uploads.md#9-real-time-features)),
+There is **no separate storage/CDN URL** to configure (MinIO exists, but image URLs come back absolute
+from the API and are served through the API host — see
+[§8](05-errors-realtime-pagination-uploads.md#8-file-upload)), **no separate WebSocket URL** to configure
+(the WhatsApp stream lives on the API host — derive `wss://…/api/v1/whatsapp/realtime/stream` from the
+base URL; see [§9](05-errors-realtime-pagination-uploads.md#9-real-time-features)),
 and **no feature-flag service** to configure (this backend's only "feature flags" are backend-internal
 `.env` toggles like `REQUIRE_INSTAGRAM_CONNECTION`, `ENABLE_METRICS`, `ENABLE_TRACING` — none are
 exposed to or need to be known by the frontend; the capability-gate 403 codes are how the frontend

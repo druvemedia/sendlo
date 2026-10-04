@@ -1,10 +1,44 @@
 # Frontend Review Collector — Full Audit
 
 **Status:** FRONTEND AUDIT + IMPLEMENTATION SPECIFICATION — DOCUMENTATION ONLY
-**Baseline backend:** `main` @ `8af4a0a` (RC-1…RC-9, RC-2-AI, AI-1, PH-1, PH-1-FIX-A locked)
+**Baseline backend:** `main` @ `8af4a0a` (RC-1…RC-9, RC-2-AI, AI-1, PH-1, PH-1-FIX-A locked) — **re-baselined 2026-10-03 @ `9ce9b53`, see the Re-baseline box below**
 **Companion documents:**
 - `docs/FRONTEND_REVIEW_COLLECTOR_IMPLEMENTATION_PLAN.md` — the main spec (28-section structure)
 - `docs/FRONTEND_REVIEW_COLLECTOR_PHASE_PROMPTS.md` — ready-to-paste phase prompts
+
+> ## Re-baseline — 2026-10-03 (backend `main` @ `9ce9b53`)
+>
+> This document was written against `8af4a0a`. Eight later commits changed review-service's API/schemas
+> (`e429003`, `5993b72`, `86c6622`, `41fa626`, `a81fb62`, `748364e`, `cda5d96`, `18046b7`). The current
+> **client contract** is [`docs/frontend-integration/13-review-collector.md`](frontend-integration/13-review-collector.md),
+> verified against the generated OpenAPI route list. Where the text below disagrees with this box or with
+> chapter 13, **this box and chapter 13 win**. The body below is kept for its UX/screen/traceability
+> detail.
+>
+> **Backend gap status (as implemented — note the paths that differ from what was proposed below):**
+>
+> | Gap | Status at `9ce9b53` | What actually shipped |
+> |---|---|---|
+> | GAP-1 admin proxy | **Implemented**, one item missing | `GET/PUT /api/v1/admin/review/ai/providers`, `GET/PUT …/ai/image-providers`, `PUT …/catalog`, `GET …/catalog/niches`, `GET …/catalog/niches/{niche_id}`, service- **and** niche-level `…/questionnaire-drafts` (+`/{v}`, `/publish`, `/discard`), `PUT …/businesses/{business_id}/context`. **Not shipped:** the proposed `GET /api/v1/admin/review/businesses` lookup, and `GET …/catalog` is `GET …/catalog/niches` instead |
+> | GAP-2 RBAC codes | **Implemented** | `review_ai.read`, `review_ai.manage`, `review_catalog.read`, `review_catalog.manage`, `review_context.manage` |
+> | GAP-3 owner content | **Implemented at different paths** | `GET /api/v1/review/reviews?business_id=…` (GOOGLE branch, 4–5★) and `GET /api/v1/review/feedback?business_id=…` (PRIVATE branch, 1–3★); filters `campaign_id`, `location_id`, `rating`, `date_from`, `date_to`; `page`/`page_size` (25 / max 100); `metadata.total`. Read-only; no "mark handled" action exists. The proposed `/businesses/{id}/generated-reviews`, `/private-feedback`, `/review-collections` paths do **not** exist |
+> | GAP-4 published preview | **Implemented** | `GET /api/v1/review/businesses/{id}/services/{sid}/questionnaire` → `{ id, version, status, is_business_override, published_at, question_count, questions[] }` (not the proposed `source: "BUSINESS"\|"CATALOG"`); `404` if nothing is published |
+> | GAP-5 niche list | **Implemented at a different path** | `GET /api/v1/review/catalog?include_inactive=false` → `{ niches: [{ id, slug, name, is_active, services: [...] }] }`. There is **no** `GET /review/niches` |
+> | GAP-6 session restore | **Implemented** | `GET /api/v1/r/{token}/session?session_token=…` → `{ state, rating, route, google_review_url }` (no `expires_at`); `404` unknown token/session, `410` inactive/expired |
+> | GAP-7 campaign kit | **Deferred** | `settings` is documented as an opaque object, capped at 8000 serialized bytes; QR stays `GET …/qr?format=png\|svg` |
+> | GAP-8 CORS | Deployment item, **not re-verified** | Production routes `/api/v1/r/*` for `sendlo.one` through `api.sendlo.app` (see the comment above the `/api/v1/r` location in `infra/nginx/conf.d/sendlo.conf`) |
+>
+> **Other contract changes since `8af4a0a`:**
+> - **Business images:** `POST/DELETE /api/v1/review/businesses/{id}/logo` and `…/welcome-image`
+>   (`multipart/form-data`, field `file`; JPEG/PNG/WEBP; 8 MB; resized to ≤1024 px / ≤1920 px; stored as
+>   WEBP; 20 uploads/hour). `BusinessResponse` gains `logo_url` and `welcome_image_url`.
+> - **Collector landing payload** (`GET /r/{token}`) `business` gains `logo_url` and `welcome_image_url`,
+>   so the collector **does** have business images now.
+> - **`POST /r/{token}/words`: `text` is now optional** (defaults to `""`; ≤5000), so a customer can finish
+>   the GOOGLE route with no free text. **`POST /r/{token}/feedback` is unchanged: `text` is still required.**
+> - The production API host is `https://api.sendlo.app` (verified live 2026-10-03).
+> - **Mobile scope:** the creator mobile app has no Review Collector surface planned (§1.1 below). If that
+>   changes, every owner route works from mobile; the customer `/r/*` flow stays web-only.
 
 > This document is an **architecture / audit** deliverable. No frontend or backend
 > source, schema, API, or dependency was modified in producing it. All API
@@ -157,7 +191,7 @@ Path param `{public_token}` = opaque campaign token. Every mutating call carries
 | P7 | `POST /r/{public_token}/answers` | `review-questionnaire` | `{ session_token, answers: [{ question_id, option_ids?: [uuid], text? }] (1..100) }` | `QuestionnaireResponse` | 422 (text/option shape rules — see 3.1.2), 404 (question not in pinned set), 409 (already complete / no service) | `review.question_answered` (first time each) |
 | P8 | `POST /r/{public_token}/questionnaire/complete` | `review-questionnaire` | `{ session_token }` | `{ state, already_complete: bool, google_review_url? }` | 409 (required unanswered / no service) | `review.questionnaire_completed` |
 | P9 | `POST /r/{public_token}/feedback` | `review-completion` (60) | `{ session_token, text }` (real max **4000**; hard guard 20000) | `{ state: "PRIVATE_FEEDBACK_SUBMITTED", already_submitted: bool, submitted_at }` | 409 (rating not submitted / not PRIVATE route / can no longer submit), 422 (empty / too long) | `review.private_feedback_submitted` (first only) |
-| P10 | `POST /r/{public_token}/words` | `review-completion` | `{ session_token, text }` (real max **5000**) | `{ state: "REVIEW_COLLECTED", already_collected: bool, google_review_url?, submitted_at }` | 409 (rating not submitted / not GOOGLE / questionnaire not complete), 422 | `review.review_collected` (first only) |
+| P10 | `POST /r/{public_token}/words` | `review-completion` | `{ session_token, text? }` (real max **5000**; `text` **optional** since re-baseline, defaults to `""`) | `{ state: "REVIEW_COLLECTED", already_collected: bool, google_review_url?, submitted_at }` | 409 (rating not submitted / not GOOGLE / questionnaire not complete), 422 | `review.review_collected` (first only) |
 | P11 | `POST /r/{public_token}/review` | `review-generation` (10/IP) **+ per‑session 3 / 300s** | `{ session_token }` | `GeneratedReviewResponse` (see 3.1.3) | 409 (not GOOGLE / not finished / no collected review / **"A review is already being generated"** — Redis lock loser), **429** (per‑session success cap **3** or attempt ceiling **10**), **502 `EXTERNAL_SERVICE_ERROR`** "AI review generation is not available" (session unchanged) | `review.review_generated` (real attempt only) |
 | P12 | `POST /r/{public_token}/review/regenerate` | `review-generation` | `{ session_token }` | `GeneratedReviewResponse` | as P11; prior attempt + its edit retained | `review.review_generated` |
 | P13 | `GET /r/{public_token}/review` | `review-generation` | `?session_token=` | `GeneratedReviewResponse` (`status: "ready"\|"none"\|"failed"`) | 404/410 | — |
@@ -357,7 +391,7 @@ Base: `/review/businesses/{business_id}/services/{service_id}/questionnaire-draf
 | ID | Name | Route (proposed, under `(protected)/reviews`) | Purpose | Primary actions | API deps | Empty state | Loading | Destructive confirm | Priority | Backend gap |
 |---|---|---|---|---|---|---|---|---|---|---|
 | O‑01 | Reviews home / business picker | `/reviews` | Choose/create a business; at‑a‑glance | select business, new business | `GET /review/businesses`, `GET /review/analytics/overview` | "Create your first business" CTA | skeleton cards | — | P0 | — |
-| O‑02 | Business create/edit | `/reviews/businesses/new`, `/reviews/businesses/[id]` | Name, description, niche | save, delete | `POST/GET/PATCH/DELETE /review/businesses`, `GET /review/niches` | — | form skeleton | delete → typed‑name confirm dialog | P0 | **GAP‑5** (niche list) |
+| O‑02 | Business create/edit | `/reviews/businesses/new`, `/reviews/businesses/[id]` | Name, description, niche (+ logo / welcome image — see Re-baseline) | save, delete | `POST/GET/PATCH/DELETE /review/businesses`, ~~`GET /review/niches`~~ **`GET /review/catalog`** (Re-baseline) | — | form skeleton | delete → typed‑name confirm dialog | P0 | **GAP‑5** (niche list) |
 | O‑03 | Locations list + editor | `/reviews/businesses/[id]/locations` (+`/new`, `/[locId]`) | Address, area served, default Google URL | CRUD, activate/deactivate | `…/locations` CRUD | "Add a location" | table skeleton | delete confirm; deactivate warning ("customers see a closed page") | P0 | — |
 | O‑04 | Campaigns list + editor | `/reviews/businesses/[id]/locations/[locId]/campaigns` (+`/new`, `/[cId]`) | Placement, Google URL override, settings | CRUD, activate/deactivate | `…/campaigns` CRUD | "Create a campaign" | table skeleton | delete confirm; deactivate warning | P0 | GAP‑7 (kit) |
 | O‑05 | Campaign QR + link | `/reviews/…/campaigns/[cId]` (tab) | Show/download QR, copy public link | download PNG/SVG, copy link, print | `GET …/campaigns/{id}/qr?format=`, `public_review_url` from `CampaignResponse` | disabled if campaign inactive | image skeleton | — | P0 | — |
@@ -366,7 +400,7 @@ Base: `/review/businesses/{business_id}/services/{service_id}/questionnaire-draf
 | O‑08 | Questionnaire draft detail | `/reviews/…/questionnaire/[versionId]` | Inspect questions/options before publish | publish, discard, back | `GET …/questionnaire-drafts/{v}` | — | detail skeleton | publish confirm | P1 | — |
 | O‑09 | Business context editor | `/reviews/businesses/[id]/context` | Brand tone, terminology, emphasize/avoid, SEO, instructions | save (new version), view history, re‑activate a version, view super‑admin layer (read‑only) | `GET/POST …/context`, `…/context/{v}/activate` | prefilled empty form | form skeleton | re‑activate confirm | P1 | — |
 | O‑10 | Review analytics | `/reviews/analytics` | Overview / funnel / campaigns / timeseries / ratings / services | change business, scope (campaign/location), period | all `GET /review/analytics/*` | "No data in this range" | chart skeletons | — | P1 | — |
-| O‑11 | Reviews & feedback inbox | `/reviews/inbox` | Read generated reviews + private feedback | filter, open, mark handled | **none — GAP‑3** | blocked screen ("Coming soon" / hidden) | — | — | P2 | **GAP‑3** (whole screen blocked) |
+| O‑11 | Reviews & feedback inbox | `/reviews/inbox` | Read generated reviews + private feedback | filter, open (**no** "mark handled" endpoint exists) | **Now implemented:** `GET /review/reviews` + `GET /review/feedback` (Re-baseline) | blocked screen ("Coming soon" / hidden) | — | — | P2 | **GAP‑3** (whole screen blocked) |
 | O‑12 | Reviews settings | `/reviews/settings` or folded into O‑02/O‑04 | Public review destination, defaults | edit | `PATCH …/campaigns`, `PATCH …/locations` | — | — | — | P2 | — |
 
 ### 5.3 Super Admin (persona: **Super Admin**, admin JWT + permission; **every screen blocked by GAP‑1/GAP‑2**)

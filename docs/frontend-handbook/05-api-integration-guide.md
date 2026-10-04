@@ -625,7 +625,7 @@ backend-configured mapping — never a client-supplied URL):
 
 | `platform` | Destination |
 |---|---|
-| `web` | `INSTAGRAM_CONNECT_WEB_REDIRECT_URL` (e.g. `https://app.sendlo.com/instagram/callback`) |
+| `web` | `INSTAGRAM_CONNECT_WEB_REDIRECT_URL` (e.g. `https://app.sendlo.app/instagram/callback`) |
 | `ios` / `android` | `INSTAGRAM_CONNECT_IOS_REDIRECT_URL` / `INSTAGRAM_CONNECT_ANDROID_REDIRECT_URL` — currently both `sendlo://instagram/callback` (see [Chapter 15 §15.3](15-mobile-integration.md#153-instagram-oauth-expo)) |
 
 **Query params on the redirect** — a minimal status flag only, never the OAuth code/token/any account

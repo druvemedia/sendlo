@@ -165,7 +165,7 @@ then exchanges it with Sendlo:
 POST /api/v1/auth/google/callback
 {
   "code": "4/0AY0e-g7...",
-  "redirect_uri": "https://app.sendlo.com/auth/google/callback",
+  "redirect_uri": "https://app.sendlo.app/auth/google/callback",
   "device_id": "web-chrome-9f2a",
   "device_name": "Chrome on macOS"
 }

@@ -1,9 +1,43 @@
 # Frontend Review Collector — Implementation Plan & Specification
 
 **Status:** SPECIFICATION — DOCUMENTATION ONLY. IMPLEMENTATION NOT STARTED.
-**Baseline backend:** `main` @ `8af4a0a` (RC‑1…RC‑9, RC‑2‑AI, AI‑1, PH‑1, PH‑1‑FIX‑A).
+**Baseline backend:** `main` @ `8af4a0a` (RC‑1…RC‑9, RC‑2‑AI, AI‑1, PH‑1, PH‑1‑FIX‑A). **Re-baselined 2026-10-03 @ `9ce9b53` — see the Re-baseline box below.**
 **Read first:** `docs/FRONTEND_REVIEW_COLLECTOR_AUDIT.md` (repo + contract audit, screen inventory, gaps, traceability).
 **Phase prompts:** `docs/FRONTEND_REVIEW_COLLECTOR_PHASE_PROMPTS.md`.
+
+> ## Re-baseline — 2026-10-03 (backend `main` @ `9ce9b53`)
+>
+> This document was written against `8af4a0a`. Eight later commits changed review-service's API/schemas
+> (`e429003`, `5993b72`, `86c6622`, `41fa626`, `a81fb62`, `748364e`, `cda5d96`, `18046b7`). The current
+> **client contract** is [`docs/frontend-integration/13-review-collector.md`](frontend-integration/13-review-collector.md),
+> verified against the generated OpenAPI route list. Where the text below disagrees with this box or with
+> chapter 13, **this box and chapter 13 win**. The body below is kept for its UX/screen/traceability
+> detail.
+>
+> **Backend gap status (as implemented — note the paths that differ from what was proposed below):**
+>
+> | Gap | Status at `9ce9b53` | What actually shipped |
+> |---|---|---|
+> | GAP-1 admin proxy | **Implemented**, one item missing | `GET/PUT /api/v1/admin/review/ai/providers`, `GET/PUT …/ai/image-providers`, `PUT …/catalog`, `GET …/catalog/niches`, `GET …/catalog/niches/{niche_id}`, service- **and** niche-level `…/questionnaire-drafts` (+`/{v}`, `/publish`, `/discard`), `PUT …/businesses/{business_id}/context`. **Not shipped:** the proposed `GET /api/v1/admin/review/businesses` lookup, and `GET …/catalog` is `GET …/catalog/niches` instead |
+> | GAP-2 RBAC codes | **Implemented** | `review_ai.read`, `review_ai.manage`, `review_catalog.read`, `review_catalog.manage`, `review_context.manage` |
+> | GAP-3 owner content | **Implemented at different paths** | `GET /api/v1/review/reviews?business_id=…` (GOOGLE branch, 4–5★) and `GET /api/v1/review/feedback?business_id=…` (PRIVATE branch, 1–3★); filters `campaign_id`, `location_id`, `rating`, `date_from`, `date_to`; `page`/`page_size` (25 / max 100); `metadata.total`. Read-only; no "mark handled" action exists. The proposed `/businesses/{id}/generated-reviews`, `/private-feedback`, `/review-collections` paths do **not** exist |
+> | GAP-4 published preview | **Implemented** | `GET /api/v1/review/businesses/{id}/services/{sid}/questionnaire` → `{ id, version, status, is_business_override, published_at, question_count, questions[] }` (not the proposed `source: "BUSINESS"\|"CATALOG"`); `404` if nothing is published |
+> | GAP-5 niche list | **Implemented at a different path** | `GET /api/v1/review/catalog?include_inactive=false` → `{ niches: [{ id, slug, name, is_active, services: [...] }] }`. There is **no** `GET /review/niches` |
+> | GAP-6 session restore | **Implemented** | `GET /api/v1/r/{token}/session?session_token=…` → `{ state, rating, route, google_review_url }` (no `expires_at`); `404` unknown token/session, `410` inactive/expired |
+> | GAP-7 campaign kit | **Deferred** | `settings` is documented as an opaque object, capped at 8000 serialized bytes; QR stays `GET …/qr?format=png\|svg` |
+> | GAP-8 CORS | Deployment item, **not re-verified** | Production routes `/api/v1/r/*` for `sendlo.one` through `api.sendlo.app` (see the comment above the `/api/v1/r` location in `infra/nginx/conf.d/sendlo.conf`) |
+>
+> **Other contract changes since `8af4a0a`:**
+> - **Business images:** `POST/DELETE /api/v1/review/businesses/{id}/logo` and `…/welcome-image`
+>   (`multipart/form-data`, field `file`; JPEG/PNG/WEBP; 8 MB; resized to ≤1024 px / ≤1920 px; stored as
+>   WEBP; 20 uploads/hour). `BusinessResponse` gains `logo_url` and `welcome_image_url`.
+> - **Collector landing payload** (`GET /r/{token}`) `business` gains `logo_url` and `welcome_image_url`,
+>   so the collector **does** have business images now.
+> - **`POST /r/{token}/words`: `text` is now optional** (defaults to `""`; ≤5000), so a customer can finish
+>   the GOOGLE route with no free text. **`POST /r/{token}/feedback` is unchanged: `text` is still required.**
+> - The production API host is `https://api.sendlo.app` (verified live 2026-10-03).
+> - **Mobile scope:** the creator mobile app has no Review Collector surface planned (audit §1.1). If that
+>   changes, every owner route works from mobile; the customer `/r/*` flow stays web-only.
 
 This document is the single reference a developer needs to implement the Review
 Collector frontend without re‑deriving the architecture. All API contracts are
@@ -197,7 +231,7 @@ Anti‑personas: no "staff/agent" role, no per‑business team members, no end�
 | `/reviews/businesses/[businessId]/services/[serviceId]/questionnaire` (+ `/[versionId]`) | O‑07, O‑08 | |
 | `/reviews/businesses/[businessId]/context` | O‑09 | |
 | `/reviews/analytics` | O‑10 | business + scope + period filters in the URL query |
-| `/reviews/inbox` | O‑11 | **feature‑flagged off** until GAP‑3 |
+| `/reviews/inbox` | O‑11 | ~~feature‑flagged off until GAP‑3~~ **GAP‑3 shipped** as `GET /review/reviews` / `GET /review/feedback` (see Re-baseline) |
 
 - Layout: `(protected)/reviews/layout.tsx` — the workspace nav + an `<ErrorBoundary>` + a `Suspense` skeleton.
 - Every data route uses React Query; mutations `invalidateQueries` the relevant `qk.review*` keys.
@@ -321,7 +355,7 @@ onEnterStep(step):
   catch 410 CAMPAIGN_INACTIVE: goto C-09
   catch 404: clear sessionStorage; goto C-11
 ```
-(**GAP‑6** — a single `GET /r/{token}/session` — would replace the probing.)
+(**GAP‑6 has shipped**: `GET /r/{token}/session?session_token=` → `{ state, rating, route, google_review_url }` — use it instead of probing; see Re-baseline.)
 
 ---
 
@@ -744,7 +778,7 @@ snake_case verbs in past tense; domain prefix (`review_` console, `collector_` c
 | Bundle splitting (collector) | Each `r/[token]/*` step is its own route chunk. Keep shared bundle < ~90 KB gzip. No chart lib, no date lib (use `Intl`), no analytics SDK. |
 | Bundle splitting (console) | `/reviews/**` behind route‑level dynamic import; `recharts` only loaded on `/reviews/analytics`. |
 | First paint (collector) | SSR/streaming the landing shell; fetch `GET /r/{token}` on the server where possible (it's public, same‑origin) so C‑01 renders with data. Preconnect not needed (same origin). |
-| Image handling | QR (console) fetched as blob on demand, cached in Query; `next/image` not applicable (auth’d blob). Collector has no images beyond an optional business logo (not in the payload today). |
+| Image handling | **(Re-baseline: the collector landing payload now carries `logo_url`/`welcome_image_url`, public URLs — render them.)** QR (console) fetched as blob on demand, cached in Query; `next/image` not applicable (auth’d blob). Collector has no images beyond an optional business logo (not in the payload today). |
 | API request minimization | Collector: 1 GET + 1 POST per step; don't poll `handoff` unless on C‑06; stop `review` polling once `status` is terminal. Console: rely on Query cache + targeted invalidation. |
 | Questionnaire rendering | Virtualization not needed (questionnaires are ≤ ~12 questions, `REVIEW_QUESTIONNAIRE_AI_MAX_QUESTIONS`). Plain list. |
 | Analytics tables/charts | Server already bounds ranges (≤ 366 d) and returns aggregates; render as‑is. Debounce filter changes (300 ms). Memoize chart data transforms. |

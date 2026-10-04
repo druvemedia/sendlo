@@ -11,6 +11,15 @@
 > **"Not implemented in backend."** — see [Chapter 18](18-not-implemented.md) for the full list. Do not
 > build against anything marked that way; build the UI shell for it per Chapter 18's placeholder
 > strategy instead.
+>
+> **Scope update (2026-10-03, `main` @ `9ce9b53`).** This handbook started with the four services named
+> above. It now also covers, by reference, `payment-service`, `analytics-service`, `usage-service`,
+> `notification-service`, `gmb-service`, `review-service` and `whatsapp-service`. Their contracts live in
+> [`../frontend-integration/`](../frontend-integration/README.md) chapters 8–14. Start with
+> [Chapter 23](23-endpoint-index.md), a generated index of every route, who may call it and where it's
+> documented. Production base URL: **`https://api.sendlo.app`** ([Chapter 3](03-environment-setup.md)).
+> [Chapter 18](18-not-implemented.md) was rewritten the same day; several "not implemented" claims in
+> older revisions (AI, inbox, pagination, realtime, uploads, admin) were wrong.
 
 ## Table of Contents
 
@@ -31,17 +40,18 @@
 15. [Mobile Integration (Expo)](15-mobile-integration.md)
 16. [Web Integration (Next.js)](16-web-integration.md)
 17. [Reusable Components](17-reusable-components.md)
-18. [Backend Features Not Yet Implemented](18-not-implemented.md)
+18. [Backend Feature Status: What Exists, What's Partial, What's Missing](18-not-implemented.md)
 19. [Development Rules](19-development-rules.md)
 20. [Testing Guide](20-testing-guide.md)
 21. [Production Checklist](21-production-checklist.md)
 22. [Integration Checklist](22-integration-checklist.md)
+23. [Endpoint Index (generated)](23-endpoint-index.md)
 
 ## How to use this handbook
 
 - **Starting a new client from scratch?** Read 1 → 2 → 3 → 4 → 5 in order, then implement Chapter 8's
   API layer verbatim before writing a single screen.
-- **Building the Expo app specifically?** Read 15 alongside 4–9, then 6 for screen-by-screen behavior.
+- **Building the Expo app specifically?** Read 15 alongside 4–9, then 6 for screen-by-screen behavior, then 23 and the integration chapters 12–14 for WhatsApp, Review Collector and GMB.
 - **Building the Next.js dashboard specifically?** Read 16 alongside 4–9, then 6.
 - **Onboarding a new engineer?** 1, 2, 19.
 - **QA / release manager?** 20, 21, 22.
@@ -53,4 +63,6 @@ Professional account and defines rules such as *"if someone comments the word `l
 them this message and URL."* Everything downstream of "comment arrives on Instagram" is handled
 entirely by the backend (webhook receipt → keyword match → DM send) — the frontend's job is: get the
 creator authenticated, get their Instagram account connected, and let them manage automation rules.
-There is no chat inbox, no media upload, and no billing surface in the product today — see Chapter 18.
+Around that core, the product now also has billing, analytics, notifications, a WhatsApp inbox, Google
+Business Profile review/post automation, and a Review Collector (QR-driven customer reviews). See
+Chapter 18 §18.0 for the current status of every capability and Chapter 23 for every route.

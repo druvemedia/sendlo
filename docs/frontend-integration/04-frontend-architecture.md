@@ -197,7 +197,8 @@ resubmit, not auto-repeat.
 
 ### 3.3 Polling: `instagramStatus`
 
-Because there is **no WebSocket/SSE/push channel** (see
+Because there is **no WebSocket/SSE/push channel for Instagram** (the only WebSocket is the WhatsApp
+inbox stream; see
 [§9](05-errors-realtime-pagination-uploads.md#9-real-time-features)), the only way to learn that an
 Instagram OAuth flow completed in a different tab/window (common on web, since `oauth/connect` requires
 a full-page redirect to Meta) is to **poll** `GET /instagram/status` after redirecting the user out and

@@ -140,11 +140,17 @@ resolved through the channel/integration frameworks — never hardcoded.
 `06-channel-architecture.md` §3 and `docs/architecture/00-current-state.md`
 for what's actually built today: manual account connection, inbound
 message + delivery-status ingestion, an authenticated inbox/manual-reply
-API, and a realtime WebSocket notification channel). This is **not** a
-green light to build arbitrary further WhatsApp functionality.
+API, a realtime WebSocket notification channel, and — since `590a39a` —
+**durable queued outbound delivery for manual replies** (the
+`whatsapp_outbound_sends` table, `whatsapp-outbound-worker`, bounded
+retry, stale-claim recovery, and a read-only per-send status endpoint).
+This is **not** a green light to build arbitrary further WhatsApp
+functionality.
 
-Embedded Signup, templates, outbound queueing/campaigns, contacts, and
-automation integration are explicitly **not yet built**. If a task seems
+Embedded Signup, templates, outbound **campaigns/bulk** sends, contacts,
+and automation integration are explicitly **not yet built** (the
+outbound queue above only carries one-to-one manual replies typed into
+an existing conversation). If a task seems
 to require any of those — or any other WhatsApp work beyond an already
 -approved, in-flight phase — stop and confirm scope first.
 

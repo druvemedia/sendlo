@@ -5,6 +5,13 @@ Generated directly from the backend source in this repository (`auth-service`, `
 brief. Every claim in these documents is traceable to a specific file/line in the backend; anything the
 brief asked for that isn't implemented is explicitly labeled **"Not implemented in backend."**
 
+> **Scope update (2026-10-03, `main` @ `9ce9b53`)**: three more creator-facing services now have chapters:
+> [12 WhatsApp](12-whatsapp-service.md), [13 Review Collector](13-review-collector.md) and
+> [14 GMB (mobile notes)](14-gmb.md). The production base URL is **`https://api.sendlo.app`** (verified
+> live; earlier revisions said `api.sendlo.com`, which does not serve the API). A generated index of
+> every route and who may call it is in the handbook's
+> [Chapter 23](../frontend-handbook/23-endpoint-index.md).
+
 > **Correction notice**: an earlier pass over this codebase missed `payment-service` (real, Razorpay-based
 > billing) and the Nginx reverse-proxy gateway that now fronts every service — both have since been
 > added/fixed throughout these documents, most visibly in [Overview §2.3](00-overview.md#23-api-gateway-nginx),
@@ -28,8 +35,9 @@ file is one page/section.
    store boundaries, React Query key/cache/retry strategy, optimistic updates, route-protection
    middleware, silent refresh.
 6. [Errors, Real-Time, Pagination & Upload](05-errors-realtime-pagination-uploads.md) — the full error
-   catalog and UI mapping, and an explicit accounting of what's **not implemented** (file upload,
-   WebSocket/SSE, pagination) so you don't build against assumed contracts.
+   catalog and UI mapping (incl. `metadata.request_id` on errors), the four image-upload endpoints, the
+   WhatsApp WebSocket plus polling guidance, and the exact parameters/limits/ordering of the ten
+   paginated list endpoints.
 7. [Event Flow & Sequence Diagrams](06-events-and-sequence-diagrams.md) — every domain event, which
    ones currently have zero consumers, and Mermaid sequence diagrams for every real flow (login,
    registration, OTP, Google sign-in, refresh rotation, Instagram OAuth, the full comment→DM pipeline,
@@ -53,11 +61,22 @@ file is one page/section.
     which is now stale. Real push delivery to a physical device is not yet production-verified — see the
     chapter for exact status. The separate Super Admin notification control plane (templates/campaigns/
     dashboard) is documented in the [admin-frontend-integration handbook, Chapter 6](../admin-frontend-integration/06-notifications.md).
+13. [WhatsApp Service](12-whatsapp-service.md) — manual account connection, inbox, queued replies with
+    a required idempotency key, per-send status (`QUEUED/SENDING/SENT/FAILED/UNKNOWN`), and the
+    ticket-authenticated realtime WebSocket. **Read its deployment-status note**: the queued-send contract
+    was not yet live in production on 2026-10-03.
+14. [Review Collector](13-review-collector.md) — the owner console (businesses, locations, campaigns,
+    authenticated QR images, context, services, questionnaires, analytics, reviews/feedback inbox, logo
+    and welcome-image uploads) and the scope rule that the `/r/*` customer flow is web-only.
+15. [GMB — mobile integration](14-gmb.md) — endpoint map into the full
+    [`GMB_FRONTEND_INTEGRATION.md`](../GMB_FRONTEND_INTEGRATION.md) contract, the `sendlo://gmb/callback`
+    deep link, and how to handle `504`s from synchronous AI generation.
 
 ## Reading order
 
 - **New to the project?** Read 1 → 2 → 3 in order.
-- **Building the API client layer?** Jump to 3, 4, 9 (payment), 10 (analytics), and 11 (usage limits).
+- **Building the API client layer?** Jump to 3, 4, 9 (payment), 10 (analytics), and 11 (usage limits),
+  then 13–15 for WhatsApp, Review Collector and GMB.
 - **Building state management/hooks?** Jump to 5.
 - **Debugging an error in QA?** Jump to 6.
 - **Wiring up diagrams for a design review?** Jump to 7.

@@ -8,11 +8,19 @@
 > production config down to **one** base URL, while local development can still use either the gateway
 > or direct per-service ports.
 
-**Production**: one base URL, since Nginx (ports 80/443) routes by path prefix to the right service
-with zero path rewriting:
+**Production**: one base URL, since Nginx routes by path prefix to the right service with zero path
+rewriting (TLS is terminated in front of the Nginx container by the hosting panel — see
+`infra/nginx/conf.d/sendlo.conf`):
 ```
-NEXT_PUBLIC_API_URL=https://api.sendlo.com
+NEXT_PUBLIC_API_URL=https://api.sendlo.app
 ```
+
+> **Corrected 2026-10-03.** Earlier revisions said `https://api.sendlo.com`. That host does **not**
+> serve the API (live check 2026-10-03: no HTTP response). `https://api.sendlo.app` was verified live
+> the same day: `GET /auth/health` returned `200` with `"environment":"production"`, and an
+> unauthenticated `GET /api/v1/auth/me` returned the standard `401` envelope. The web app origin
+> `https://app.sendlo.app` also answered `200`; `app.sendlo.com` did not. If your build still points
+> at a `*.sendlo.com` host, it is wrong.
 Build every request as `{NEXT_PUBLIC_API_URL}/api/v1/auth/...`, `{NEXT_PUBLIC_API_URL}/api/v1/plans`,
 etc. — the path is identical to calling each service directly, only the host changes. See
 [Chapter 8](08-api-layer.md) for how the `api/*.ts` files should reference this single base.
@@ -73,9 +81,11 @@ NEXT_PUBLIC_RAZORPAY_KEY_ID=<razorpay-key-id>
 
 ```bash
 # .env.production
-NEXT_PUBLIC_API_URL=https://api.sendlo.com
+NEXT_PUBLIC_API_URL=https://api.sendlo.app
 NEXT_PUBLIC_GOOGLE_CLIENT_ID=<production-google-oauth-web-client-id>
-NEXT_PUBLIC_GOOGLE_REDIRECT_URI=https://app.sendlo.com/auth/google/callback
+# Must exactly match a redirect URI registered on the Google OAuth client — confirm the
+# registered value in Google Cloud Console; the path below is the handbook's convention.
+NEXT_PUBLIC_GOOGLE_REDIRECT_URI=https://app.sendlo.app/auth/google/callback
 NEXT_PUBLIC_INSTAGRAM_OAUTH_CALLBACK_PATH=/instagram/callback
 NEXT_PUBLIC_RAZORPAY_KEY_ID=<production-razorpay-key-id>
 ```
@@ -112,8 +122,8 @@ EXPO_PUBLIC_RAZORPAY_KEY_ID=<razorpay-key-id>
 ```
 
 ```bash
-# .env.production
-EXPO_PUBLIC_API_URL=https://api.sendlo.com
+# .env.production  (host verified live 2026-10-03 — see §3.1)
+EXPO_PUBLIC_API_URL=https://api.sendlo.app
 EXPO_PUBLIC_GOOGLE_CLIENT_ID=<production-google-oauth-web-client-id>
 EXPO_PUBLIC_GOOGLE_REDIRECT_URI=<https-app-link-or-universal-link, see Chapter 15 §15.2>
 EXPO_PUBLIC_INSTAGRAM_OAUTH_REDIRECT_SCHEME=sendlo://instagram/callback
@@ -173,8 +183,12 @@ each service's environment.
 
 ## 3.6 What is NOT configured via environment variables (because it doesn't exist)
 
-- No storage/CDN base URL — there is no object storage (MinIO/S3) integration in this backend.
-- No WebSocket/SSE URL — no realtime channel exists.
+- No separate storage/CDN base URL — MinIO exists (avatars, Review business images, GMB thumbnails) but
+  its objects are served through the same API host (`/avatars/…`, `/business-images/…`,
+  `/gmb-post-images/thumbnails/…`). Always use the image URLs exactly as the API returns them.
+- No separate WebSocket host — the one realtime channel (WhatsApp inbox) is
+  `wss://<API host>/api/v1/whatsapp/realtime/stream`, derived from the API base URL
+  ([integration ch12](../frontend-integration/12-whatsapp-service.md#realtime)).
 - No feature-flag service URL/key — the backend's only "feature flags" are its own internal `.env`
   toggles (e.g. `REQUIRE_INSTAGRAM_CONNECTION`); your frontend learns their *effect* at runtime through
   the capability-gate error codes (see [Chapter 4](04-authentication-guide.md#capability-gates)), not

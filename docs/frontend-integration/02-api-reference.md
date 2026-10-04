@@ -22,8 +22,10 @@
   assume the top-level response body *is* the resource.
 - **Auth header**: `Authorization: Bearer <access_token>` on every endpoint marked "Authenticated"
   below. Missing/invalid/expired → `401`.
-- **Content type**: `application/json` for all request bodies in this backend. **No endpoint in any
-  service accepts `multipart/form-data`** — there is no file upload anywhere (see
+- **Content type**: `application/json` for request bodies, **except** four image uploads that take
+  `multipart/form-data` with a `file` field: `POST /auth/me/avatar` (documented below),
+  `POST /review/businesses/{id}/logo`, `POST /review/businesses/{id}/welcome-image` and
+  `POST /gmb/locations/{id}/logo` (corrected 2026-10-03 — see
   [§8](05-errors-realtime-pagination-uploads.md#8-file-upload)).
 - **Correlation id**: every response carries `X-Request-ID` (either echoed from your request if you
   sent one, or generated). Log/surface this in your own error reporting — it's the same id that

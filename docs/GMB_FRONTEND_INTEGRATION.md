@@ -145,8 +145,18 @@ All paths below are relative to `/api/v1` (i.e. prepend `/api/v1` for the real U
 | POST | `/gmb/locations/{location_id}/logo` | GMB-10D.2 — upload the location's owner logo (`multipart/form-data`, field `file`); backend-only so far, no UI yet (§27.11) | ✅ | multipart | 200 |
 | GET | `/gmb/locations/{location_id}/logo` | GMB-12G-4 — owner-only preview of the logo posts use (raw `image/png`, not the envelope; 404 when none) | ✅ | none | 200 |
 | DELETE | `/gmb/locations/{location_id}/logo` | GMB-10D.2 — remove the location's owner logo (idempotent) | ✅ | none | 200 |
+| GET | `/gmb/locations/{location_id}/services` | GMB-11G — merged read-only Google + owner service pool (§27.15, "Owner service catalog") | ✅ | none | 200 |
+| POST | `/gmb/locations/{location_id}/owner-services` | GMB-11G — add 1–50 owner services; returns `{created, skipped}` (§27.15) | ✅ | 30/60s shared (`gmb-owner-services-write`) | 200 |
+| PATCH | `/gmb/owner-services/{owner_service_id}` | GMB-11G — edit `name`/`description`/`active` (§27.15) | ✅ | 30/60s shared (`gmb-owner-services-write`) | 200 |
+| DELETE | `/gmb/owner-services/{owner_service_id}` | GMB-11G — delete an owner service (§27.15) | ✅ | 30/60s shared (`gmb-owner-services-write`) | 200 |
 | GET | `/gmb/locations/{location_id}/automation` | Get review-reply automation settings | ✅ | none | 200 |
 | PUT | `/gmb/locations/{location_id}/automation` | Update review-reply automation settings | ✅ | none | 200 |
+| POST | `/gmb/locations/{location_id}/automation/consent` | GMB-9D — grant explicit 4–5★ auto-reply consent (§27.2) | ✅ | 20/60s (`gmb-automation-consent-grant`) | 200 |
+| POST | `/gmb/locations/{location_id}/automation/consent/revoke` | GMB-9D — revoke that consent (§27.2) | ✅ | 20/60s (`gmb-automation-consent-revoke`) | 200 |
+| GET | `/gmb/locations/{location_id}/automation/posts` | GMB-12H-2 — read series-post auto-approval mode + consent (§27.18) | ✅ | none | 200 |
+| PUT | `/gmb/locations/{location_id}/automation/posts` | GMB-12H-2 — set `post_mode` (`APPROVAL_REQUIRED`/`AUTO_SERIES`) (§27.18) | ✅ | 20/60s (`gmb-post-automation-mode`) | 200 |
+| POST | `/gmb/locations/{location_id}/automation/posts/consent` | GMB-12H-2 — grant post auto-approval consent (§27.18) | ✅ | 20/60s (`gmb-post-automation-consent-grant`) | 200 |
+| POST | `/gmb/locations/{location_id}/automation/posts/consent/revoke` | GMB-12H-2 — revoke it (§27.18) | ✅ | 20/60s (`gmb-post-automation-consent-revoke`) | 200 |
 | GET | `/gmb/locations/{location_id}/reviews` | List reviews for a location (paginated) | ✅ | none | 200 |
 | GET | `/gmb/reviews/{review_id}` | Get one review | ✅ | none | 200 |
 | POST | `/gmb/locations/{location_id}/sync` | Queue a manual review sync (async, not inline) | ✅ | 30/60s (`gmb-reviews-sync`) | 200, or 409 if the location isn't currently runnable (disabled, account disconnected, or Content expired) — see the note right below this table |
@@ -177,7 +187,7 @@ All paths below are relative to `/api/v1` (i.e. prepend `/api/v1` for the real U
 | GET | `/gmb/post-series/{series_id}/occurrences` | GMB-10G — paginated occurrence history | ✅ | `status?` query | 200 |
 | POST | `/gmb/post-series/{series_id}/occurrences/{occurrence_id}/skip` | GMB-10G — skip one occurrence (idempotent) | ✅ | none · 20/60s (`gmb-post-series-skip`) | 200 |
 
-**This is the complete, verified endpoint surface as of the audited commit.** The task brief's "known surface" list was accurate except it omitted `POST /gmb/reviews/{review_id}/reply/regenerate`, which exists and is listed above. There is **no** `PATCH` or `DELETE` verb anywhere in this API (see §23). *(GMB-12H-1, 2026-10-03: no longer true for Local Posts — `DELETE /gmb/posts/{id}/google` and `POST /gmb/posts/{id}/google-update` were added, see §27.17.)*
+**This is the complete, verified endpoint surface — re-verified 2026-10-04 against `main` @ `ce3da4a` (52 creator routes + the browser-only OAuth callback, generated from the service's OpenAPI schema; see [`frontend-handbook/23-endpoint-index.md`](frontend-handbook/23-endpoint-index.md)).** The six owner-services/consent rows (previously only in §27.2/§27.15) and the four GMB-12H-2 post-automation rows (previously only in §27.18) were added to this table during that re-verification. The original audit's note that "there is no `PATCH` or `DELETE` verb anywhere in this API" is **no longer true**: `DELETE` exists on `/gmb/locations/{id}/logo`, `/gmb/posts/{id}/schedule`, `/gmb/posts/{id}/google` (GMB-12H-1), `/gmb/post-series/{id}` and `/gmb/owner-services/{id}`, and `PATCH` on `/gmb/owner-services/{id}`. Edits of posts/replies/context/series still use `PUT` (see §11 and §23). Mobile-specific guidance (deep link, `504` handling for synchronous AI generation) is in §27.16 and [`frontend-integration/14-gmb.md`](frontend-integration/14-gmb.md). GMB-12H-1 (2026-10-03) added two routes — `POST /gmb/posts/{id}/google-update` and `DELETE /gmb/posts/{id}/google` (47 creator routes) — see §27.17.
 
 **`POST /gmb/locations/{id}/sync` eligibility gate.** Before queueing, the backend checks the SAME three conditions the review-sync worker itself requires to ever pick the location up: `enabled`, the owning Google account `connected`, and `google_location_resource` present (i.e. Business Profile Content not expired). A location failing any of them is refused outright — `409`, `{code:"CONFLICT", message:"This location can't be synced right now"}` — never silently queued into a `PENDING` the worker could never resolve. Deliberately **not** gated on `is_verified`: reading reviews has never required a verified location.
 
@@ -1213,7 +1223,7 @@ Minimum test coverage per critical state, with a suggested MSW-mock vs. real-bac
 Verified against the actual repository, not the original plan:
 
 - **No frontend code exists in this repository** — this document is the starting point, not a description of an existing implementation.
-- ~~**No `PATCH` or `DELETE` verb anywhere in this API.**~~ *(superseded — GMB-12H-1 adds `DELETE /gmb/posts/{id}/google`, §27.17)* Every mutation is `PUT` (full-replace, except business context) or `POST` (an action, or full-replace-by-convention for automation settings).
+- ~~**No `PATCH` or `DELETE` verb anywhere in this API.**~~ *(superseded — see §4's verification note; GMB-12H-1 adds `DELETE /gmb/posts/{id}/google`)* Every mutation is `PUT` (full-replace, except business context) or `POST` (an action, or full-replace-by-convention for automation settings).
 - **`OFFER`/`EVENT` Local Post publishing is unsupported** — generation/edit/approval work for all three types, but only `UPDATE` can actually publish (§9).
 - **Google-side Local Post editing is an explicit, separate action (GMB-12H-1)** — the ordinary `PUT /gmb/posts/{id}` edit is unchanged: after publish it still starts a new version that publishes as a brand-new Google post. Changing the live post in place is only `POST /gmb/posts/{id}/google-update`, and removing it is only `DELETE /gmb/posts/{id}/google` (§27.17). Both are available only while the post's Google link exists (≤ 30 days after publishing — the Google-Content retention cap) and never change media.
 - **`PUBLISH_UNKNOWN` requires manual recovery** — there is no automated reconciliation path; the owner must check Google Business Profile directly and then explicitly edit (§8). This is a locked, accepted product risk (a possible orphaned Google post), not a bug to work around client-side.
@@ -1744,6 +1754,36 @@ Rules: names/descriptions get the same normalisation as Google labels (whitespac
 
 **Not done here.** Scheduling/recurrence UI, Google native recurrence, monthly/yearly frequency, an automatic profile-refresh system, changes to the 10E publish path or the 10F executor.
 
+### 27.16 Mobile integration notes and synchronous-generation timeouts (documentation-only, 2026-10-03)
+
+No backend change; this section only documents existing behaviour, verified against `main` @ `9ce9b53`
+and `infra/nginx/conf.d/sendlo.conf`. Longer mobile walkthrough:
+[`frontend-integration/14-gmb.md`](frontend-integration/14-gmb.md).
+
+**Deep link.** `POST /gmb/oauth/connect` with `platform: "ios" | "android"` makes the callback redirect to
+`GMB_CONNECT_IOS_REDIRECT_URL` / `GMB_CONNECT_ANDROID_REDIRECT_URL`, both defaulting to
+`sendlo://gmb/callback?gmb=connected|failed&reason=…` (§3). Open `authorization_url` with the system
+auth session (`openAuthSessionAsync`), not a WebView. After any return, cancelled ones included, re-read
+`GET /gmb/accounts`; the query string is only a hint. The router snippet is in handbook Chapter 15 §15.4.
+
+**AI generation runs inside the request.** `POST /gmb/reviews/{id}/reply`, `POST …/reply/regenerate` and
+`POST /gmb/locations/{id}/posts/generate` call the AI provider chain synchronously. The chain budget is
+45 s (`GMB_REPLY_AI_CHAIN_TIMEOUT_SECONDS`, `GMB_POST_AI_CHAIN_TIMEOUT_SECONDS`; 15 s per provider), and
+post generation has an outer 50 s wait.
+
+**Proxy timeout (not fixed).** The `/api/v1/gmb` Nginx location has no `proxy_read_timeout` override, so
+the global 30 s from `infra/nginx/nginx.conf` applies. A generation that runs past 30 s returns
+**`504` from Nginx while gmb-service continues and may persist the result**. (For comparison,
+`/api/v1/r` is raised to 90 s for the same reason; `/api/v1/gmb` is not.) Until that changes:
+
+| On a `504` / client timeout from | Server-side retry semantics | Client must |
+|---|---|---|
+| `POST …/reply` | Returns the existing reply if one exists; a per-review lock (chain + 40 s margin ≈ 85 s) gives a concurrent call `409 "A reply is already being generated for this review"` | `GET /gmb/reviews/{id}/reply` first; only call generate again if there's still no draft |
+| `POST …/reply/regenerate` | A new attempt per success; same lock | `GET …/reply` and compare before regenerating again |
+| `POST …/posts/generate` | **No lock, not idempotent**: each success is a new draft | `GET /gmb/locations/{id}/posts?page=1` (newest first) for a draft created after the request; **never resubmit blindly** |
+
+Set client timeouts for these three calls to at least 60 s and never auto-retry them.
+
 ### 27.17 GMB-12H-1 — update / unpublish an already-published Local Post on Google
 
 Two explicit owner actions on a `PUBLISHED` post. Both address **only** the post's stored Google resource id (internal, never in a response); neither ever creates a Google post, searches Google's posts, or touches media. `PUT /gmb/posts/{id}`, `approve`, `publish`, `PUBLISH_FAILED` and `PUBLISH_UNKNOWN` behave exactly as before.
@@ -1834,4 +1874,17 @@ The system may approve a **recurring-series** Local Post on the owner's behalf; 
 
 A held or withdrawn draft is an ordinary `GENERATED` draft: the owner edits/approves it exactly as today. A schedule of an auto-approved post that reaches its time after consent was revoked or automation turned off fails with schedule `failure_reason` `CONSENT_REVOKED` / `AUTOMATION_DISABLED` and **nothing is sent to Google**; that occurrence becomes `FAILED` but, like a withdrawal before fire time, it is an administrative action and **never counts toward the series failure breaker**. `PUBLISH_FAILED` / `PUBLISH_UNKNOWN` are never retried automatically and still count toward the breaker (unchanged).
 
-**Not built:** frontend UI, auto-publish of one-time or non-series posts, a configurable image policy, OFFER/EVENT.
+**Not built:** auto-publish of one-time or non-series posts, a configurable image policy, OFFER/EVENT. The frontend UI is implemented in the frontend repository but not deployed — see §27.18.1.
+
+#### 27.18.1 Frontend implementation (FRONTEND-12H-2) — implemented in the frontend repository, NOT deployed to production
+
+The Sendlo web app implements the contract above (frontend repo: `src/api/gmb.ts`, `src/hooks/gmb/useGmbPostAutomation.ts`, `src/lib/gmbPostAutomation.ts`, `src/components/gmb/post-automation-status.tsx`). It is not enabled for owners until the frontend is deployed.
+
+- **Location page:** a separate card, **"Automatic approval of recurring posts"**. The review-reply consent card is now titled **"Automatic review replies"** (its behavior is unchanged).
+- **Eligibility is backend-authoritative.** "ON" is shown only when `effective_post_mode === "AUTO_SERIES"`. Enable paths are offered only when `feature_enabled` is true and `automation_status` is `AUTOMATION_ENABLED`; revoke / turn-off are always offered. The browser never reads the deployment flag.
+- **Grant:** a dialog shows the consent wording plus the response's own `current_post_consent_text_version`; the owner must tick an acknowledgement before confirming; exactly that version is sent. An unrevoked consent with an outdated version is shown as paused (revoke, then agree again).
+- **Revoke / turn off:** a confirmation states that pending automatically approved posts are cancelled and return for review, and that published posts are unaffected.
+- **No optimistic state:** each mutation writes the server's response into the cache; on any failure the post-automation state is re-read. 409/422/404 messages from these endpoints map to fixed copy.
+- **Refresh after grant / revoke / mode change / a series `approval_mode` change:** the location's post list pages, every post detail (schedules are embedded in posts), the location's series list pages, and every series detail and occurrence page are invalidated and re-read — the client never guesses which objects the server changed. The card also re-reads itself (and those posts/series when automation was switched off) when the cached review-reply `status` changes, so the `AUTOMATION_DISABLED` kill switch is reflected without changing the reply settings request.
+- **Series form:** "Approve posts in this series automatically" (default off). Turning it on is possible only while the backend reports an active, current consent; turning it off is always possible. A warning explains that future posts in the series publish at their scheduled times without manual approval when they pass the automatic checks. `approval_mode` is sent only for AUTO on create and only when it changes on update. A consent 409 shows its own message (not the version-conflict message). Series detail shows an "Approval" row.
+- **Posts:** an **"Auto-approved"** badge (next to the real status, never instead of it) when `approved_by === "AUTOMATION_RULE"`; **"Held for your review"** with a mapped explanation for each `automation_hold_reason` while the post is still a draft; unknown future codes show a generic sentence.

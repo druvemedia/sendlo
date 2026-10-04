@@ -93,26 +93,65 @@ before starting). What's built today (Phase 1A–1D) vs. still ahead:
 flowchart TB
     Meta2["Meta / WhatsApp Business Platform"]
 
-    subgraph WAChannel["whatsapp-service (Phase 1A-1D, built)"]
+    subgraph WAChannel["whatsapp-service (Phase 1A-1D + H3 outbound queue, built)"]
         WAConnect["Manual account connection\n(pasted System User token + WABA id +\nphone_number_id — no Embedded Signup yet)"]
-        WAInbox["Authenticated inbox +\nmanual-reply API"]
+        WAInbox["Authenticated inbox +\nmanual-reply API\n(POST .../messages -> 201 QUEUED)"]
+        WAQueue["Durable outbound queue\n(whatsapp_outbound_sends +\nwhatsapp-outbound-worker)"]
         WARealtime["Realtime WebSocket\nnotification channel"]
     end
 
     subgraph WAFuture["whatsapp-service (not yet built)"]
         WAOAuth["Embedded Signup / OAuth"]
         WATemplates["Template sync + send"]
-        WAQueue["Outbound queue"]
+        WACampaigns["Outbound campaigns / bulk sends"]
     end
 
     Meta2 -->|webhook| WebhookSvc["webhook-service\n(HMAC verify -> outbox)"]
     WebhookSvc -->|"whatsapp_message.received /\nwhatsapp_message.status_updated"| Bus[[sendlo.events]]
     Bus --> WAConnect
     Bus --> WAInbox
+    WAInbox --> WAQueue
+    WAQueue -->|"Cloud API send"| Meta2
+    WAQueue --> WARealtime
     WAInbox --> WARealtime
     WAChannel -.->|"still to be wired"| Core["Contact Core\n(not built)"]
     WAFuture -.->|"still to be wired"| FlowRuntime["Flow Runtime\n(not built)"]
 ```
+
+### 3.1 Outbound delivery as built (H3, `590a39a`)
+
+Manual replies are **asynchronous**. The API never calls Meta inside the
+request:
+
+1. `POST /api/v1/whatsapp/conversations/{id}/messages` `{text, idempotency_key}`
+   checks ownership (conversation **and** a currently-connected account),
+   inserts one `whatsapp_outbound_sends` row in `QUEUED` (durable
+   idempotency = `UNIQUE(user_id, idempotency_key)`; a same-key/same-payload
+   retry returns the existing row, a same-key/different-payload retry is
+   `409`), commits, and returns `201`.
+2. `whatsapp-outbound-worker` claims the row (`SENDING`), calls the Cloud
+   API with no DB transaction open, and classifies the outcome: `SENT`
+   (wamid known) · `FAILED` retryable (`NOT_SENT`, HTTP 429) · `FAILED`
+   terminal (credentials rejected, other 4xx) · `UNKNOWN` (timeouts, 5xx,
+   2xx without a wamid — Meta *may* have received it, so it is **never**
+   auto-resent). Retryable failures are requeued with capped exponential
+   backoff (60s × 2ⁿ⁻¹, max 1h) while `attempt_count <
+   WHATSAPP_OUTBOUND_MAX_ATTEMPTS` (default 3). A `SENDING` claim older than
+   `WHATSAPP_OUTBOUND_SENDING_STALE_TIMEOUT_SECONDS` (default 900) is
+   recovered to `UNKNOWN`, never back to `QUEUED`.
+3. For each `SENT` row the worker reconstructs the normal
+   `ConversationMessage` + realtime `message.created` (idempotent), after
+   which Meta's delivery statuses flow in through the existing inbound
+   `whatsapp_message.status_updated` path.
+4. Clients read a send's state via `GET …/conversations/{cid}/outbound/{sid}`
+   (DB-only, read-only). Operators can inspect any send via the
+   internal-only `GET /api/v1/internal/whatsapp-outbound-sends/{id}`
+   (admin service credential; not routed by Nginx, not proxied by
+   admin-service).
+
+The previous synchronous path (`ConversationService.send_reply`) still
+exists in code and tests but is **not reachable from any route**. Client
+contract: `docs/frontend-integration/12-whatsapp-service.md`.
 
 Expected shape for what's still ahead (from the product vision, not yet
 designed in detail):

@@ -25,8 +25,10 @@ interface APIResponse<T> {
 `errors[].field` appears for request-validation errors (422); `errors[].code` appears for
 `AppException`-raised errors (401/403/404/409/429/502) as a machine-readable code — see
 [Error Handling](05-errors-realtime-pagination-uploads.md#7-error-handling) for the full catalog.
-`metadata.page`/`page_size`/`total` are defined in the shape but **never populated by any endpoint
-today** (no pagination is implemented anywhere in this backend).
+`metadata.page`/`page_size`/`total` are populated by the ten paginated list endpoints and `null`
+everywhere else; `metadata.request_id` is set on error responses (corrected 2026-10-03 — see
+[§10 Pagination](05-errors-realtime-pagination-uploads.md#10-pagination) and
+[§7](05-errors-realtime-pagination-uploads.md#7-error-handling)).
 
 ---
 
@@ -417,7 +419,8 @@ frontend to build around beyond knowing that an extremely slow regex will simply
 
 ## Domain events (RabbitMQ — not HTTP responses, but shape the data your polling/UI reflects)
 
-These are never sent to the frontend directly (no WebSocket/SSE relay exists — see
+These are never sent to the frontend directly (the only WebSocket relays WhatsApp inbox events, not
+these domain events — see
 [§9 Real-Time Features](05-errors-realtime-pagination-uploads.md#9-real-time-features)), but
 understanding their shape clarifies *why* polling `GET /instagram/status` or `GET /automation` a few
 seconds after an action shows updated state.

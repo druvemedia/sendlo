@@ -4,24 +4,42 @@
 
 Every error, from every service, is one of exactly three shapes (see
 [Chapter 8 §8.2](08-api-layer.md#82-serviceserrorts--one-typed-error-class-for-the-whole-app) for the
-`ApiError` class that normalizes all three):
+`ApiError` class that normalizes all three).
+
+> **Updated 2026-10-03: `metadata` on errors carries the request id.** Since the Phase 0C observability
+> change to `sendlo_shared/exceptions/handlers.py`, error envelopes set `metadata.request_id` to the same
+> value as the `X-Request-ID` response header. The pagination fields are `null` on errors. Captured from
+> production (`GET /api/v1/auth/me` without a token, 2026-10-03):
+> ```json
+> {"success":false,"message":"Missing bearer token","data":null,
+>  "errors":[{"code":"UNAUTHORIZED","message":"Missing bearer token"}],
+>  "metadata":{"request_id":"df82da0d-3db6-43a9-b5b9-719ed535a65c","page":null,"page_size":null,"total":null}}
+> ```
+> Exception: on a genuinely unhandled `500`, `metadata` is usually still `null` (the request context
+> is already gone by then), and that response may lack the `X-Request-ID` header too. Read
+> `metadata?.request_id ?? headers["x-request-id"]` and tolerate both being absent. The examples below
+> show the current shape.
 
 **A. Typed application error** (`errors[0].code` present):
 ```json
 { "success": false, "message": "Please verify your phone number.", "data": null,
-  "errors": [{ "code": "PHONE_NOT_VERIFIED", "message": "Please verify your phone number." }], "metadata": null }
+  "errors": [{ "code": "PHONE_NOT_VERIFIED", "message": "Please verify your phone number." }],
+  "metadata": { "request_id": "7e3c1a2f-…", "page": null, "page_size": null, "total": null } }
 ```
 
 **B. Request validation error** (`errors[].field` + `errors[].type` present, no `code`):
 ```json
 { "success": false, "message": "Validation failed", "data": null,
   "errors": [{ "field": "body.password", "message": "String should have at least 8 characters", "type": "string_too_short" }],
-  "metadata": null }
+  "metadata": { "request_id": "7e3c1a2f-…", "page": null, "page_size": null, "total": null } }
 ```
 
 **C. Unhandled/framework error** (empty `errors[]`):
 ```json
 { "success": false, "message": "An unexpected error occurred", "data": null, "errors": [], "metadata": null }
+```
+(`metadata` is usually `null` here; see the note above.)
+```json
 ```
 
 **Rule**: check `error.code` (shape A) first; if absent, fall back to per-field `errors[].field`/
@@ -93,7 +111,7 @@ function handleCapabilityError(error: ApiError, navigate: NavigateFn) {
 ```json
 { "success": false, "message": "Plan limit reached for automations (3/3)", "data": null,
   "errors": [{ "field": "automations", "message": "limit_exceeded", "limit": 3, "current": 3 }],
-  "metadata": null }
+  "metadata": { "request_id": "7e3c1a2f-…", "page": null, "page_size": null, "total": null } }
 ```
 
 **Detect it like this — not by checking `error.code`**:
@@ -210,7 +228,8 @@ Generic fallback only — never attempt to parse `message` for detail (there is 
 │  Request ID: 7e3c1a2f-...                │
 └─────────────────────────────────────────┘
 ```
-Always surface the `X-Request-ID` response header here (see
+Always surface the request id here — `metadata.request_id` from the body when present, else the
+`X-Request-ID` response header (see
 [Chapter 8 §8.4](08-api-layer.md#84-servicesinterceptorts--the-one-place-every-authenticated-call-goes-through))
 — it is the one piece of information that makes a support/debugging conversation tractable.
 
@@ -228,6 +247,21 @@ server-side before failing:
 │         [ Try again ]                    │
 └─────────────────────────────────────────┘
 ```
+
+Two `502`s need a different message: `POST /whatsapp/accounts/connect` returns `502` when Meta rejects
+the pasted credentials ("Check your access token and phone number ID"), and WhatsApp/GMB calls that hit
+Meta/Google can fail transiently. See
+[integration ch12](../frontend-integration/12-whatsapp-service.md#post-whatsappaccountsconnect).
+
+### 504 Gateway Timeout
+
+A `504` comes from the **proxy**, not from a service. No `error_page` is configured in `infra/nginx/`, so
+the body is Nginx's default HTML page (or the TLS front proxy's own page), not the JSON envelope.
+Your error normalizer must handle a non-JSON body. It means the proxy stopped waiting (30 s by default
+for most routes); **the request may still have completed on the server**. Never auto-retry a
+non-idempotent call after a `504`. Re-read the resource first. The known case is synchronous GMB AI
+generation (45 s server budget behind a 30 s proxy timeout), covered in
+[integration ch14](../frontend-integration/14-gmb.md#synchronous-ai-generation-and-timeouts).
 
 ## 10.3 A single error-mapping utility
 

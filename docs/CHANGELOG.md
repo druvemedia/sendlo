@@ -7,7 +7,52 @@
 
 ---
 
-## Unreleased — Documentation reconciliation pass (this audit)
+## 2026-10-03 — Mobile documentation remediation (Phases A–D)
+
+**Backend change:** none in this pass (documentation only). Verified against `main` @ `9ce9b53`, then
+re-checked at `ce3da4a` (2026-10-04). The 7 GMB routes added in between (logo preview, Google
+update/unpublish, series-post auto-approval) were folded into the GMB catalog, ch14 and ch23.
+Report: [`SENDLO_MOBILE_DOCUMENTATION_REMEDIATION_REPORT.md`](SENDLO_MOBILE_DOCUMENTATION_REMEDIATION_REPORT.md).
+
+**Breaking for already-in-progress client builds:**
+- **Production base URL corrected** to `https://api.sendlo.app` (verified live). `api.sendlo.com`, used in
+  every earlier revision, does not serve the API.
+- **WhatsApp `POST /api/v1/whatsapp/conversations/{id}/messages` changed in `590a39a`** from `200` +
+  `ConversationMessageResponse` ("Message sent") to `201` + `QueuedOutboundSendResponse`
+  (`{id, conversation_id, status, text_body, created_at}`, "Message queued"). The request body is
+  unchanged. Clients must accept both until production runs `590a39a` (on 2026-10-03 it did not: the new
+  status route returned `404`).
+
+**Docs added:** `frontend-integration/12-whatsapp-service.md`, `13-review-collector.md`, `14-gmb.md`;
+`frontend-handbook/23-endpoint-index.md` (generated from OpenAPI, 431 routes at `ce3da4a`);
+`SENDLO_MOBILE_DOCUMENTATION_REMEDIATION_REPORT.md`.
+
+**Docs updated:** handbook `README`, `01`, `03`, `05` (host only), `10`, `15`, `18` (rewritten);
+integration `README`, `00`, `01`, `05`, `07` (host only); `GMB_FRONTEND_INTEGRATION.md` (§4 catalog,
+§27.16); `FRONTEND_REVIEW_COLLECTOR_AUDIT.md` and `…_IMPLEMENTATION_PLAN.md` (re-baselined);
+`architecture/00-current-state.md`, `architecture/06-channel-architecture.md`; `AGENTS.md` §10.
+
+---
+
+## Backend changes 2026-08-03 → 2026-10-02 not previously recorded here (from `git log`)
+
+Reconstructed from commit history and verified against the code at `9ce9b53` where it affects a client
+contract. "Client impact" is relative to the docs as they stood on 2026-08-20 (`ecae94a`).
+
+| Dates | Area | Commits (representative) | Client impact |
+|---|---|---|---|
+| 08-10 | Auth: avatar upload, name edit; Google sign-in for mobile (PKCE `code_verifier`) | `011d6d1`, `f669268` | Additive. Documented in handbook ch4/5/15 |
+| 08-11 | Instagram Login migration, one IG account per workspace, media sync | `b3e71c6` | Documented (handbook ch1/5, `INSTAGRAM_AND_AUTOMATION_SERVICE_UPDATES.md`) |
+| 08-11 → 08-20 | analytics-service, admin-service, usage-service, follow gate, notification-service | `78abf3e`, `1f7c49c`, `bb7ba32`, `f425fca`…`24bf048`, `81cc8fb`, `5cc87ff`, `836367a` | Additive. Integration ch9–11; admin docs |
+| 08-21 → 10-03 | **gmb-service** (OAuth, sync, AI replies, posts, CTA, consent, auto-reply worker, images, scheduling, series, owner services, topic guard, logo processing) | `cb377b9` … `6fa20db`, `6574e89`, `92b8279`, `ce3a459`, `af09170`, `f9a0051`, `a62245e`, `9ce9b53`, `13ea614`, `320e630` | Additive; contract in `GMB_FRONTEND_INTEGRATION.md`; mobile notes in integration ch14 |
+| 08-23 → 08-27 | CI gates; Phase 0C resilience + observability (error envelopes now carry `metadata.request_id`) | `07a20a4`, `5fff851`, `ea8a746`, `bf73583` | Additive field on errors. Handbook ch10, integration ch5 |
+| 08-28 → 09-03 | **whatsapp-service** Phase 1A–1D (manual connect, inbox, manual reply, WebSocket) | `e8600f9`, `1a1b841`, `c7c6305`, `1537da0` | New. Integration ch12 |
+| 09-03 → 09-19 | **review-service** RC-1…RC-10, AI-1, GAP-1…GAP-6, business logo/welcome image, `ai-lib` | `e6a9927` … `a7cda14`, `e429003`, `6124564`, `5993b72`, `41fa626`, `a81fb62`, `cda5d96` | New. Integration ch13; RC specs re-baselined |
+| 10-02 | WhatsApp durable queued outbound delivery | `590a39a` | **Breaking** response change on `POST …/messages` (see above); new `GET …/outbound/{id}` |
+
+---
+
+## Unreleased (2026-08-03) — Documentation reconciliation pass
 
 **Backend change:** none — this pass verified that `payment-service` had grown into "Payment Service
 2.0" (dual renewal modes, checkout verify/session polling, billing portal, grace periods,

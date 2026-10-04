@@ -146,7 +146,7 @@ event delivery. The frontend never connects to Postgres, Redis, or RabbitMQ dire
 
 A single frontend config value suffices in production:
 ```
-NEXT_PUBLIC_API_URL=https://api.sendlo.com
+NEXT_PUBLIC_API_URL=https://api.sendlo.app
 ```
 
 **Local development**: `docker-compose.override.yml` (auto-loaded by plain `docker compose up`) restores
@@ -169,11 +169,11 @@ Each service still has its own CORS configured via `CORS_ORIGINS` (defaults to `
 
 ### 2.4 Storage (MinIO/S3)
 
-**Not implemented in backend.** There is no object storage client, no MinIO/S3 SDK dependency, no
-upload endpoint, and no media table anywhere in the four services. If the product brief mentions
-image/video/thumbnail upload, that feature does not exist yet — see
-[§8 File Upload](05-errors-realtime-pagination-uploads.md#8-file-upload) for what a future
-implementation would need.
+**Partially implemented (corrected 2026-10-03).** MinIO now backs four narrowly scoped image features:
+the profile avatar (auth-service), Review Collector business logo + welcome image (review-service), and
+the GMB location logo plus generated post thumbnails (gmb-service). There is still no general-purpose
+media/video upload service. Endpoints and limits:
+[§8 File Upload](05-errors-realtime-pagination-uploads.md#8-file-upload).
 
 ### 2.5 Background workers
 
@@ -224,7 +224,9 @@ rows get into the database — there is no plan-authoring API.
 - **Database tables**: `auth.users`, `auth.sessions`, `auth.login_attempts`.
 - **No role/permission system.** There is exactly one kind of account (a Sendlo creator). There is no
   `role` column, no admin login, no staff/creator distinction anywhere in `auth.users` or the JWT
-  claims. **"Admin Login" is not implemented in backend.**
+  claims. Creator accounts still have no roles. **Correction (2026-10-03):** a separate
+  `admin-service` now provides Super Admin login, admin JWTs and RBAC at `/api/v1/admin/*`. It is not
+  part of the creator app's integration — see `docs/admin-frontend-integration/`.
 
 ### 3.2 `instagram-service`
 
@@ -444,9 +446,13 @@ codebase**. Do not build frontend integrations for them yet:
   `docs/frontend-handbook/05-api-integration-guide.md`'s `PATCH /auth/me` / `POST /auth/me/avatar`)
 - General-purpose media/content service (no image/video/post management). MinIO now exists, but scoped
   narrowly to the avatar feature above — not a general upload capability.
-- Messaging/chat inbox (no DM *reading* — only outbound automated DMs are sent; there is no
-  conversation/thread model)
-- Permission/Role service (no RBAC, no admin role)
+- Messaging/chat inbox **for Instagram** (no DM *reading* — only outbound automated DMs are sent).
+  **Correction (2026-10-03):** a **WhatsApp** inbox with conversations, history, queued replies and a
+  realtime WebSocket does exist — see [Chapter 12](12-whatsapp-service.md).
+- Permission/Role service for creators (no creator RBAC). **Correction:** Super Admin RBAC exists in
+  `admin-service` (admin console only).
+- **Also now real (2026-10-03):** Google Business Profile automation ([Chapter 14](14-gmb.md)) and the
+  Review Collector ([Chapter 13](13-review-collector.md)).
 - Verification service beyond OTP email/phone (no KYC, no creator "verified badge")
 - ~~Notification service~~ — **no longer accurate, corrected below.** A real `notification-service`
   exists: in-app notification feed, per-user preferences, push-device registration, plus the Super Admin

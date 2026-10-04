@@ -119,6 +119,15 @@ the user to re-enter credentials.
 { "expo": { "scheme": "sendlo" } }
 ```
 
+The backend redirects two OAuth flows back into the app. Both are backend-configured defaults
+(`instagram-service/app/core/config.py`, `gmb-service/app/core/config.py`) — confirm the deployed
+values with backend if you change the app scheme:
+
+| Flow | Start | Return deep link (iOS and Android default) | Query params |
+|---|---|---|---|
+| Instagram connect | `POST /oauth/connect` `{platform: "ios"\|"android"}` | `sendlo://instagram/callback` | `instagram=connected\|failed`, `reason` |
+| Google Business (GMB) connect | `POST /gmb/oauth/connect` `{platform: "ios"\|"android"}` | `sendlo://gmb/callback` | `gmb=connected\|failed`, `reason` |
+
 Handle the incoming URL in your root navigation setup:
 ```ts
 import * as Linking from "expo-linking";
@@ -129,12 +138,24 @@ function useDeepLinkRouter() {
       const { path, queryParams } = Linking.parse(url);
       if (path === "instagram/callback") {
         router.push({ pathname: "/instagram-callback", params: queryParams });
+      } else if (path === "gmb/callback") {
+        router.push({ pathname: "/gmb-callback", params: queryParams });
       }
     });
     return () => sub.remove();
   }, []);
 }
 ```
+
+**GMB callback handling requirements** (same model as Instagram, §15.3):
+- Open the `authorization_url` from `POST /gmb/oauth/connect` with
+  `WebBrowser.openAuthSessionAsync(authorization_url, "sendlo://gmb/callback")`, not an embedded WebView.
+- The backend finishes the Google code exchange itself (`GET /gmb/oauth/callback` is Google's redirect
+  target and is never called by the app). The deep link only carries the final outcome.
+- Treat `gmb`/`reason` as display hints only. After any return, including a cancelled browser session,
+  call `GET /gmb/accounts` and render what the server says. The full outcome/`reason` table is in
+  [`GMB_FRONTEND_INTEGRATION.md` §3](../GMB_FRONTEND_INTEGRATION.md#3-authentication).
+- See [integration ch14](../frontend-integration/14-gmb.md) for the rest of the mobile GMB flow.
 
 ## 15.5 Token Storage summary (mobile)
 
@@ -146,9 +167,26 @@ function useDeepLinkRouter() {
 
 ## 15.6 Offline behavior
 
-There is no offline-mutation-queue support in this backend (no client-supplied idempotency keys on any
-write endpoint — see [Chapter 19](19-development-rules.md) and
-[Chapter 18](18-not-implemented.md)). On mobile specifically:
+> **Corrected 2026-10-03.** An earlier revision said "no client-supplied idempotency keys on any write
+> endpoint." That was wrong. Two write endpoints take a client idempotency key, and a few others are
+> idempotent by design:
+
+| Endpoint | Mechanism | Behaviour on retry |
+|---|---|---|
+| `POST /whatsapp/conversations/{id}/messages` | **Required** body field `idempotency_key` (1–255 chars), enforced by a DB unique constraint on `(user, key)` | Same key + same conversation + same text → returns the **existing** send (`201`, current status). Same key with a different conversation or text → `409`. See [integration ch12](../frontend-integration/12-whatsapp-service.md#idempotency). |
+| `POST /checkout/order` | Optional `Idempotency-Key` **header**; if omitted the server uses `auto:{plan_id}`; cached for 24 h (`CHECKOUT_IDEMPOTENCY_TTL_SECONDS`) | Same key → same checkout, no second order. See [integration ch8](../frontend-integration/08-payment-service.md). |
+| `POST /gmb/reviews/{id}/reply` | Server-side: returns the existing reply if one exists | Safe to repeat; use `/reply/regenerate` to force a new draft |
+| Public collector terminal steps (`/r/{token}/feedback`, `/words`, `/review`) | Server-owned session state machine | Replays return `already_*: true` (web customer flow only) |
+
+Every other write endpoint has **no** idempotency key. On mobile specifically:
+
+- **Never auto-replay a non-idempotent mutation** after a timeout, `504`, or offline period. Re-read the
+  resource first (see [integration ch14](../frontend-integration/14-gmb.md#synchronous-ai-generation-and-timeouts)
+  for the GMB generation case).
+- For a WhatsApp reply, generate the `idempotency_key` (e.g. a UUID v4) **once, when the user taps
+  Send**, persist it with the pending bubble, and reuse that same key for every retry of that message.
+  A new key means a new, possibly duplicate, message.
+- There is still **no offline mutation queue** contract. The guidance below stands for everything else:
 - Use `@react-native-community/netinfo` to detect connectivity and show a persistent banner rather than
   letting every query fail individually.
 - Do **not** queue automation create/update/delete mutations for later replay while offline — a replayed
@@ -156,6 +194,15 @@ write endpoint — see [Chapter 19](19-development-rules.md) and
   out of context. Simply block the action with a "you're offline" message instead.
 - `GET` queries can safely serve stale cache while offline (React Query's default behavior) — just badge
   the UI as "showing cached data" if you want to be explicit.
+
+### WhatsApp realtime on mobile
+
+The WhatsApp inbox WebSocket (`/api/v1/whatsapp/realtime/stream`) needs a fresh single-use ticket for
+every connection. On iOS and Android, assume the OS drops the socket when the app is backgrounded:
+- On `background`, close the socket yourself.
+- On `active`, mint a new ticket, reconnect, then re-fetch the open conversation and the conversation
+  list from REST. Events missed while disconnected are **not** replayed.
+Full contract: [integration ch12 §Realtime](../frontend-integration/12-whatsapp-service.md#realtime).
 
 ## 15.7 Background / Resume behavior
 
