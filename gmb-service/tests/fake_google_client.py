@@ -145,6 +145,10 @@ class FakeGoogleBusinessProfileClient:
         self.patch_local_post_call_log: list[tuple[str, dict, list[str]]] = []
         self.delete_local_post_queue: dict[str, list] = {}
         self.delete_local_post_call_log: list[str] = []
+        # --- GMB-12I-1: read-only list. location_resource -> queue of pages,
+        # each `(posts, next_page_token)` or an Exception. Empty -> `([], None)`.
+        self.list_local_posts_queue: dict[str, list] = {}
+        self.list_local_posts_call_log: list[tuple[str, int, str | None]] = []
 
     async def close(self) -> None:
         pass
@@ -298,6 +302,18 @@ class FakeGoogleBusinessProfileClient:
             if field in fields:
                 response[field] = fields[field]
         return response
+
+    async def list_local_posts(
+        self, *, access_token: str, location_resource: str, page_size: int, page_token: str | None = None
+    ) -> tuple[list[dict], str | None]:
+        self.list_local_posts_call_log.append((location_resource, page_size, page_token))
+        queue = self.list_local_posts_queue.get(location_resource)
+        if queue:
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        return [], None
 
     async def delete_local_post(self, *, access_token: str, post_resource: str) -> None:
         self.delete_local_post_call_log.append(post_resource)

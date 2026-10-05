@@ -428,6 +428,9 @@ class GmbPostGoogleAction(str, Enum):
 
     GOOGLE_UPDATE = "GOOGLE_UPDATE"
     GOOGLE_DELETE = "GOOGLE_DELETE"
+    # GMB-12I-1: owner-triggered resolution of a PUBLISH_UNKNOWN post.
+    VERIFY_PUBLICATION = "VERIFY_PUBLICATION"
+    MARK_NOT_PUBLISHED = "MARK_NOT_PUBLISHED"
 
 
 class GmbPostGoogleActionOutcome(str, Enum):

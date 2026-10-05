@@ -907,11 +907,12 @@ class GoogleBusinessProfileClient:
     # GMB-6: Local Posts create + get (legacy My Business API v4,
     # `accounts.locations.localPosts`). `create_local_post` is this
     # codebase's ONLY Google WRITE call for Local Posts — see
-    # `test_gmb_post_publishing_boundary.py`. No `list_local_posts`: GMB-6
-    # never matches a post by content (explicitly forbidden — see
-    # `GmbPostPublishingService`'s own module docstring), so a persisted
-    # `google_post_resource_id` plus `get_local_post` is the only
-    # reconciliation primitive genuinely needed.
+    # `test_gmb_post_publishing_boundary.py`. Publishing never matches a post
+    # by content (explicitly forbidden — see `GmbPostPublishingService`'s own
+    # module docstring): a persisted `google_post_resource_id` plus
+    # `get_local_post` is its only reconciliation primitive. (GMB-12I-1's
+    # read-only `list_local_posts`, below, is reachable only from the
+    # owner-triggered PUBLISH_UNKNOWN verification — boundary-tested.)
     # ------------------------------------------------------------------
     async def create_local_post(self, *, access_token: str, location_resource: str, post: dict) -> dict:
         """`POST {gmb_reviews_base_url}/{location_resource}/localPosts`
@@ -992,3 +993,32 @@ class GoogleBusinessProfileClient:
         gone" counts as a completed delete."""
         url = f"{self._settings.gmb_reviews_base_url}/{post_resource}"
         await self._request("DELETE", url, headers=self._auth_headers(access_token), classify_errors=True)
+
+    # ------------------------------------------------------------------
+    # GMB-12I-1: READ-ONLY listing of a location's Local Posts. The ONLY
+    # caller is the explicit owner-triggered PUBLISH_UNKNOWN verification
+    # (`gmb_post_publication_verification.py`) — never publish, never
+    # reconciliation of a known id, never a create fallback (boundary-tested).
+    # ------------------------------------------------------------------
+    _LIST_FIELDS = ("name", "summary", "createTime", "state", "topicType", "callToAction", "media")
+
+    async def list_local_posts(
+        self, *, access_token: str, location_resource: str, page_size: int, page_token: str | None = None
+    ) -> tuple[list[dict], str | None]:
+        """`GET {gmb_reviews_base_url}/{location_resource}/localPosts`
+        (`accounts.locations.localPosts.list`) — ONE page. Returns only the
+        fields verification needs, plus the next page token (or `None`). An
+        empty location returns `{}` (verified live: no `localPosts` key and no
+        `nextPageToken`). Errors are classified like `get_local_post`."""
+        url = f"{self._settings.gmb_reviews_base_url}/{location_resource}/localPosts"
+        params: dict[str, str | int] = {"pageSize": page_size}
+        if page_token:
+            params["pageToken"] = page_token
+        body = await self._request(
+            "GET", url, params=params, headers=self._auth_headers(access_token), classify_errors=True
+        )
+        if not isinstance(body, dict):
+            return [], None
+        posts = body.get("localPosts") or []
+        trimmed = [{k: p.get(k) for k in self._LIST_FIELDS if k in p} for p in posts if isinstance(p, dict)]
+        return trimmed, body.get("nextPageToken") or None

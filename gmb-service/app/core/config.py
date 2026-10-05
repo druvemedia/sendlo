@@ -508,6 +508,20 @@ class Settings(BaseServiceSettings):
     # Turning it on only enables locations with AUTO_SERIES + an active consent
     # and series with approval_mode AUTO.
     gmb_post_auto_approval_enabled: bool = Field(default=False, alias="GMB_POST_AUTO_APPROVAL_ENABLED")
+    # GMB-12I-1: owner-triggered PUBLISH_UNKNOWN verification (read-only Google
+    # list). Verification is refused until `min_age` after the create attempt;
+    # a candidate's Google createTime must fall in [attempt - before, attempt +
+    # after]; listing is bounded to `max_pages` x `page_size` posts (an
+    # incomplete scan never yields NOT_FOUND or a match). A NOT_FOUND result
+    # unlocks "mark as not published" for `not_found_valid` seconds.
+    gmb_post_verify_min_age_seconds: int = Field(default=300, ge=60, alias="GMB_POST_VERIFY_MIN_AGE_SECONDS")
+    gmb_post_verify_window_before_seconds: int = Field(default=120, ge=0, le=600, alias="GMB_POST_VERIFY_WINDOW_BEFORE_SECONDS")
+    gmb_post_verify_window_after_seconds: int = Field(default=300, ge=60, le=1800, alias="GMB_POST_VERIFY_WINDOW_AFTER_SECONDS")
+    gmb_post_verify_max_pages: int = Field(default=5, ge=1, le=20, alias="GMB_POST_VERIFY_MAX_PAGES")
+    gmb_post_verify_page_size: int = Field(default=100, ge=1, le=100, alias="GMB_POST_VERIFY_PAGE_SIZE")
+    gmb_post_mark_not_published_window_seconds: int = Field(
+        default=600, ge=60, le=3600, alias="GMB_POST_MARK_NOT_PUBLISHED_WINDOW_SECONDS"
+    )
     # A slot closer than this to "now" is never created (no late/backfill drafts).
     gmb_post_series_min_generation_lead_seconds: int = Field(
         default=7200, alias="GMB_POST_SERIES_MIN_GENERATION_LEAD_SECONDS"

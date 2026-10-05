@@ -94,13 +94,28 @@ def test_mark_unknown_never_downgrades_to_publish_failed():
     assert "GmbPostWorkflowStatus.PUBLISH_FAILED.value" not in body
 
 
-def test_no_list_local_posts_method_exists():
-    """GMB-6 Step 9/FIX-A: content-based/list-based reconciliation is
-    explicitly forbidden — `list_local_posts` must not exist at all,
-    confirming no such matching mechanism was ever wired in."""
-    from app.services.google_client import GoogleBusinessProfileClient
+def test_list_local_posts_is_reachable_only_from_the_publish_unknown_verification():
+    """GMB-6 Step 9/FIX-A forbade list/content-based reconciliation; GMB-12I-1
+    (explicitly approved) narrows that rule instead of dropping it: the
+    read-only `list_local_posts` exists, but the ONLY caller in the codebase is
+    the owner-triggered PUBLISH_UNKNOWN verification module — never publish,
+    reconciliation of a known id, a worker, or any create fallback."""
+    callers = [
+        p.relative_to(_APP_DIR).as_posix()
+        for p in _APP_DIR.rglob("*.py")
+        if "list_local_posts(" in p.read_text(encoding="utf-8")
+        and "def list_local_posts" not in p.read_text(encoding="utf-8")
+    ]
+    assert callers == ["services/gmb_post_publication_verification.py"]
 
-    assert not hasattr(GoogleBusinessProfileClient, "list_local_posts")
+
+def test_publication_verification_never_creates_patches_or_deletes():
+    source = (_APP_DIR / "services" / "gmb_post_publication_verification.py").read_text(encoding="utf-8")
+    for forbidden in ("create_local_post", "patch_local_post", "delete_local_post", "_publish_impl",
+                      "_create_with_media_fallback", "_create_local_post_with_retry"):
+        assert forbidden not in source, forbidden
+    workers = (_APP_DIR / "workers")
+    assert not any("verify_publication" in p.read_text(encoding="utf-8") for p in workers.rglob("*.py"))
 
 
 def test_no_content_based_post_matching_in_publishing_service():

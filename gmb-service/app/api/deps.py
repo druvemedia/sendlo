@@ -41,6 +41,7 @@ from app.services.gmb_post_series_service import GmbPostSeriesService
 from app.services.gmb_reply_generation_service import GmbReplyGenerationService
 from app.services.location_service import LocationService
 from app.services.oauth_service import GmbOAuthService
+from app.services.gmb_post_publication_verification import GmbPostPublicationVerificationService
 from app.services.post_automation_service import PostAutomationService
 from app.services.reply_automation_consent_service import GmbReplyConsentService
 from app.services.review_query_service import ReviewQueryService
@@ -219,6 +220,14 @@ def get_post_publishing_service(db: AsyncSession = Depends(get_db)) -> GmbPostPu
         image_store=_get_post_image_store(),
         # GMB-10F: edit / publish-now interact with an active schedule.
         schedule_repo=GmbPostScheduleRepository(db),
+    )
+
+
+def get_post_verification_service(db: AsyncSession = Depends(get_db)) -> GmbPostPublicationVerificationService:
+    """GMB-12I-1: owner-triggered PUBLISH_UNKNOWN verification; shares the
+    publishing service's per-post lock and Google helpers."""
+    return GmbPostPublicationVerificationService(
+        db=db, settings=settings, publishing=get_post_publishing_service(db), google_client=google_client
     )
 
 

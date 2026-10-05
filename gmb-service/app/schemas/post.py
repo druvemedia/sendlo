@@ -51,6 +51,16 @@ class GmbPostGenerateRequest(BaseModel):
     event_details: str | None = None
 
 
+class GmbPublicationCheck(BaseModel):
+    """GMB-12I-1 (read-only, route-filled, PUBLISH_UNKNOWN posts only): the latest
+    completed "Check Google" result. Never carries a Google resource id."""
+
+    outcome: str  # FOUND_LINKED | FOUND_EXPIRED | NOT_FOUND | AMBIGUOUS | FAILED
+    reason: str | None = None  # classified reason for FAILED
+    checked_at: datetime
+    can_mark_not_published: bool
+
+
 class GmbPostResponse(BaseModel):
     id: UUID
     gmb_location_id: UUID
@@ -120,6 +130,10 @@ class GmbPostResponse(BaseModel):
     # classified reason the system did not approve, or withdrew, a series draft.
     approved_by: str | None = None
     automation_hold_reason: str | None = None
+
+    # --- GMB-12I-1 (additive, read-only): latest "Check Google" result for a
+    # PUBLISH_UNKNOWN post; filled by the route layer, `null` otherwise.
+    publication_check: GmbPublicationCheck | None = None
     google_post_resource_id: str | None = Field(default=None, exclude=True)
     google_post_content_expires_at: datetime | None = Field(default=None, exclude=True)
 
@@ -154,6 +168,14 @@ class GmbPostEditRequest(BaseModel):
     cta_text: str | None = None
     cta_action_type: GmbPostCtaActionType | None = None
     cta_url: str | None = Field(default=None, max_length=2048)
+
+
+class GmbPostMarkNotPublishedRequest(BaseModel):
+    """GMB-12I-1: the owner's explicit confirmation is part of the request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: bool
 
 
 class GmbPostGoogleUpdateRequest(GmbPostEditRequest):

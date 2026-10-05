@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import (
     get_current_user_id,
+    get_post_verification_service,
     get_post_generation_service,
     get_post_publishing_service,
     get_post_schedule_service,
@@ -29,8 +30,11 @@ from app.schemas.post import (
     GmbPostEditRequest,
     GmbPostGenerateRequest,
     GmbPostGoogleUpdateRequest,
+    GmbPostMarkNotPublishedRequest,
     GmbPostResponse,
+    GmbPublicationCheck,
 )
+from app.services.gmb_post_publication_verification import GmbPostPublicationVerificationService
 from app.schemas.post_schedule import GmbPostRescheduleRequest, GmbPostScheduleRequest, GmbPostScheduleResponse
 from app.schemas.post_series import GmbPostSeriesRef
 from app.services.gmb_post_generation_service import GmbPostGenerationService
@@ -73,6 +77,15 @@ post_google_update_rate_limit = build_rate_limit_dependency(
 )
 post_google_unpublish_rate_limit = build_rate_limit_dependency(
     redis_client, limit=10, window_seconds=60, scope="gmb-post-google-unpublish"
+)
+
+# GMB-12I-1: "Check Google" lists the location's posts (a Google read); marking
+# not-published is a deliberate owner decision. Conservative, own scopes.
+post_verify_publication_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=5, window_seconds=60, scope="gmb-post-verify-publication"
+)
+post_mark_not_published_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=5, window_seconds=60, scope="gmb-post-mark-not-published"
 )
 
 
@@ -158,6 +171,21 @@ async def list_posts(
     )
 
 
+async def _with_publication_check(payload: dict, row, verifier: GmbPostPublicationVerificationService) -> dict:
+    """GMB-12I-1: adds the latest "Check Google" result to a PUBLISH_UNKNOWN post."""
+    if row.workflow_status != "PUBLISH_UNKNOWN":
+        return payload
+    check = await verifier.latest_check(row.id)
+    if check is not None:
+        payload["publication_check"] = GmbPublicationCheck(
+            outcome=check.reason if check.outcome == "SUCCEEDED" else "FAILED",
+            reason=check.reason if check.outcome != "SUCCEEDED" else None,
+            checked_at=check.created_at,
+            can_mark_not_published=verifier.recent_not_found(check),
+        ).model_dump(mode="json")
+    return payload
+
+
 @router.get("/gmb/posts/{post_id}")
 async def get_post(
     post_id: uuid.UUID,
@@ -165,9 +193,10 @@ async def get_post(
     service: GmbPostGenerationService = Depends(get_post_generation_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
     series: GmbPostSeriesService = Depends(get_post_series_service),
+    verifier: GmbPostPublicationVerificationService = Depends(get_post_verification_service),
 ) -> dict:
     row = await service.get(user_id=user_id, post_id=post_id)
-    return success_response(data=await _post_payload(row, schedules, series))
+    return success_response(data=await _with_publication_check(await _post_payload(row, schedules, series), row, verifier))
 
 
 @router.put("/gmb/posts/{post_id}", dependencies=[Depends(post_edit_rate_limit)])
@@ -275,6 +304,44 @@ async def unpublish_post_from_google(
     Repeating it is a no-op success. The Sendlo post record is kept."""
     row = await service.google_unpublish(user_id=user_id, post_id=post_id)
     return success_response(message="Post removed from Google", data=await _post_payload(row, schedules, series))
+
+
+@router.post("/gmb/posts/{post_id}/verify-publication", dependencies=[Depends(post_verify_publication_rate_limit)])
+async def verify_post_publication(
+    post_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    verifier: GmbPostPublicationVerificationService = Depends(get_post_verification_service),
+    generation: GmbPostGenerationService = Depends(get_post_generation_service),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+    series: GmbPostSeriesService = Depends(get_post_series_service),
+) -> dict:
+    """GMB-12I-1: "Check Google" for a PUBLISH_UNKNOWN post. Read-only on Google
+    (bounded list + one GET); never creates, patches or deletes. Exactly one
+    deterministic match -> PUBLISHED; NOT_FOUND / AMBIGUOUS / FAILED leave the post
+    PUBLISH_UNKNOWN. The Google resource id is never returned."""
+    result = await verifier.verify_publication(user_id=user_id, post_id=post_id)
+    row = await generation.get(user_id=user_id, post_id=result.post_id)
+    payload = await _with_publication_check(await _post_payload(row, schedules, series), row, verifier)
+    return success_response(
+        message="Checked Google",
+        data={"outcome": result.outcome, "reason": result.reason, "workflow_status": row.workflow_status, "post": payload},
+    )
+
+
+@router.post("/gmb/posts/{post_id}/mark-not-published", dependencies=[Depends(post_mark_not_published_rate_limit)])
+async def mark_post_not_published(
+    post_id: uuid.UUID,
+    body: GmbPostMarkNotPublishedRequest,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    verifier: GmbPostPublicationVerificationService = Depends(get_post_verification_service),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+    series: GmbPostSeriesService = Depends(get_post_series_service),
+) -> dict:
+    """GMB-12I-1: after a recent NOT_FOUND check, the owner's explicit decision moves
+    a PUBLISH_UNKNOWN post to PUBLISH_FAILED so the existing retry-publish path
+    applies. Never publishes anything itself."""
+    row = await verifier.mark_not_published(user_id=user_id, post_id=post_id, confirm=body.confirm)
+    return success_response(message="Marked as not published", data=await _post_payload(row, schedules, series))
 
 
 # ---------------------------------------------------------------------------
