@@ -6,8 +6,8 @@
 # nothing in docker-compose.yml or docker-compose.override.yml references
 # it — this file changes nothing about local development or production.
 #
-# It exists for item 2 below; item 1 records why it no longer sets MinIO
-# credentials:
+# It exists for items 2 and 3 below; item 1 records why it no longer sets
+# MinIO credentials:
 #
 # 1. (History) MinIO's root password used to be a hardcoded literal in
 #    docker-compose.yml, so this overlay supplied CI's own throwaway value.
@@ -32,7 +32,29 @@
 # (ADMIN_SERVICE_CREDENTIAL consistency across admin-service and its 5
 # sibling containers is handled entirely in .github/workflows/ci.yml,
 # by editing each sibling's CI-generated `.env` file directly — not here.)
+#
+# 3. MinIO image (CI only). docker-compose.yml pins
+#    `minio/minio:RELEASE.2024-08-17T01-24-54Z`, which no longer exists:
+#    MinIO deleted `minio/minio` and `minio/mc` from Docker Hub on
+#    2026-09-11, and `quay.io/minio/minio` has refused anonymous pulls
+#    since ~2026-09-24, so a clean runner can't pull either. MinIO's own
+#    remaining image (`quay.io/minio/aistor/minio`) is the commercial AIStor
+#    build, which denies all S3 operations without a paid license, so it isn't
+#    usable. CI therefore uses Chainguard's MinIO image, pinned by multi-arch
+#    index digest (amd64+arm64). It's a drop-in for this file's purposes:
+#    entrypoint is `minio` (so docker-compose.yml's `command: server /data
+#    --console-address ":9001"` is unchanged), it bundles `mc` (so the
+#    `mc ready local` healthcheck is unchanged), and its /data is
+#    world-writable (so a fresh CI volume works under its non-root user).
+#    It is NOT applied to local dev or production: swapping the server
+#    under an existing, root-owned data volume (and jumping ~2 years of
+#    MinIO releases) is a storage migration needing its own decision — see
+#    docs/ci-and-quality-gates.md "MinIO image".
+#    Chainguard's free tier publishes only `latest`; the digest pin keeps
+#    CI reproducible, but a withdrawn digest would need re-pinning.
 services:
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:4cf4831a2bbcf13ddca09c1cbcc9faff716dd3c4247e0babc32864b8ee8e0034
   usage-service:
     ports: ["8023:8000"]
   notification-service:

@@ -180,6 +180,52 @@ not inside the compose network, CI overrides
 `MINIO_ENDPOINT`/`MINIO_ACCESS_KEY`/`MINIO_SECRET_KEY` for those two jobs
 only.
 
+## MinIO image (CI uses a different image from dev/prod)
+
+`docker-compose.yml` pins `minio/minio:RELEASE.2024-08-17T01-24-54Z`, and
+**that image can no longer be pulled anonymously from anywhere**:
+
+- Docker Hub: MinIO deleted `minio/minio` and `minio/mc` on 2026-09-11
+  (`pull access denied … repository does not exist`).
+- Quay: `quay.io/minio/minio` and `quay.io/minio/mc` have refused
+  anonymous pulls since ~2026-09-24 (anonymous token grants no actions).
+- `quay.io/minio/aistor/minio` (MinIO's commercial AIStor) still pulls,
+  but without a license it starts with *"All S3 operations are denied"*.
+  It needs a paid license, so it is not a drop-in.
+
+`docker-compose.ci.yml` therefore overrides the image **for CI only**:
+
+```
+cgr.dev/chainguard/minio@sha256:4cf4831a2bbcf13ddca09c1cbcc9faff716dd3c4247e0babc32864b8ee8e0034
+```
+
+This is a multi-arch index digest (amd64 + arm64), MinIO
+`RELEASE.2026-09-22T19-25-18Z`. It's a drop-in for the base service
+definition: its entrypoint is `minio` (the `command: server /data
+--console-address ":9001"` is unchanged), it bundles `mc` (the `mc ready
+local` healthcheck is unchanged), and `/data` is world-writable, so a fresh
+volume works under its non-root user (uid 65532). Environment, ports and
+volume are unchanged. Verified against auth-service, review-service and
+gmb-service's opt-in logo-storage integration tests.
+
+Caveats:
+- Chainguard's free tier publishes only `latest`. The digest pin keeps CI
+  reproducible, and Chainguard's stated policy is that old digests keep
+  working, but if this one is ever withdrawn, re-pin to the current
+  `latest` digest (`docker buildx imagetools inspect
+  cgr.dev/chainguard/minio:latest`). The durable fix is mirroring a
+  chosen image into a registry this project controls (e.g. GHCR).
+- Chainguard is not MinIO Inc. It builds from MinIO's source; this is a
+  third-party image chosen because no anonymous official image remains.
+
+**Not applied to local dev or production.** There the base pin keeps
+working only on hosts that already have the image cached. Any fresh host
+(new developer machine, new or rebuilt server) cannot pull it. Moving
+those environments is a storage decision, not a CI fix: a non-root image
+can't write an existing root-owned `minio-data` volume without a
+`chown`/`user:` change, and jumping ~2 years of MinIO releases on real
+data may not be reversible.
+
 ## Known gotcha: install from inside the service directory
 
 `pip install -r <service>/requirements.txt` run from the repo root
