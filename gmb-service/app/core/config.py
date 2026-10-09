@@ -141,6 +141,33 @@ class Settings(BaseServiceSettings):
         default=500, alias="GMB_PROFILE_RETENTION_BATCH_SIZE"
     )
 
+    # --- GMB-CONNECTION-1: automatic profile refresh ---
+    # Before this, `locations.get` ran only at enable-time, so an enabled
+    # location nobody reopened reached its Content expiry and lost its
+    # Google identifiers (review sync, posting and series all stop). The
+    # review-sync worker now re-runs the UNCHANGED `_sync_profile` for an
+    # enabled location whose last successful profile fetch is older than
+    # `gmb_profile_refresh_interval_days` — see `review_sync_worker.py`.
+    # The interval is capped well below the 30-day retention window so a
+    # run of failures still leaves weeks of retries before expiry.
+    gmb_profile_refresh_enabled: bool = Field(default=True, alias="GMB_PROFILE_REFRESH_ENABLED")
+    gmb_profile_refresh_interval_days: int = Field(
+        default=7, ge=1, le=20, alias="GMB_PROFILE_REFRESH_INTERVAL_DAYS"
+    )
+    # One Redis claim per location (`SET NX EX`): dedupes concurrent
+    # workers AND throttles a persistently failing refresh, which records no
+    # timestamp of its own, to one Google attempt per window instead of one
+    # per review-sync pass (~30 min).
+    gmb_profile_refresh_failure_backoff_seconds: int = Field(
+        default=21600, ge=60, alias="GMB_PROFILE_REFRESH_FAILURE_BACKOFF_SECONDS"
+    )
+    # Never refresh a location this close to its Content expiry: a refresh
+    # in flight while the retention sweep clears the row would save fresh
+    # profile fields onto a row whose identifiers were just cleared.
+    gmb_profile_refresh_min_remaining_seconds: int = Field(
+        default=3600, ge=0, alias="GMB_PROFILE_REFRESH_MIN_REMAINING_SECONDS"
+    )
+
     # --- Review sync (Phase 2) ---
     # Reviews remain on the LEGACY My Business API v4 — Google never
     # migrated review listing/reply to a dedicated API when it split the

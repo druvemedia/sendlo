@@ -385,6 +385,14 @@ class LocationService:
         await self._locations.set_enabled(location, enabled=False)
         return location
 
+    async def refresh_profile(self, location: GmbLocation) -> None:
+        """GMB-CONNECTION-1: the review-sync worker's periodic profile
+        refresh. Deliberately just `_sync_profile`, unchanged — same Google
+        calls, same non-raising failure recording, same anti-regression
+        guard and same fresh Content expiry as an enable-time sync. Deciding
+        WHEN a refresh is due (and throttling it) is the worker's job."""
+        await self._sync_profile(location)
+
     async def _sync_profile(self, location: GmbLocation) -> None:
         """GMB-2: one `locations.get` call to refresh `location`'s Google
         profile fields. Idempotent (safe to call repeatedly — each call

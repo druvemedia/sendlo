@@ -9,6 +9,11 @@ One responsibility, per the approved architecture: reliably synchronize
 reviews into Postgres and publish `gmb.review.discovered`. Never calls
 OpenAI, never generates or publishes a reply, never touches usage.
 
+GMB-CONNECTION-1 adds one read-only side duty, because this worker already
+visits exactly the right locations on a short cadence: refreshing a
+location's Google profile (`LocationService.refresh_profile`) before its
+30-day Content expiry — see `profile_refresh_due` below.
+
 Runs as its own process (see `__main__` below / the
 `gmb-review-sync-worker` service in docker-compose), separate from the API
 process — a slow or misbehaving Google call here must never affect OAuth
@@ -18,16 +23,20 @@ connects or the business-context/automation-settings API.
 import asyncio
 import contextlib
 import signal
+from datetime import datetime, timedelta
 
 from app.core.config import Settings, get_settings
 from app.core.google_client import google_client
 from app.core.rabbitmq import event_publisher, rabbitmq_client
 from app.core.redis import redis_client
 from app.db.session import database
+from app.models.enums import GmbProfileSyncStatus
+from app.models.gmb_location import GmbLocation
 from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
+from app.services.location_service import LocationService
 from app.services.oauth_service import GmbOAuthService
 from app.services.review_sync_service import ReviewSyncService
 from sendlo_shared.constants import DEFAULT_EVENTS_EXCHANGE
@@ -103,7 +112,73 @@ async def _sync_one_location(location_id, *, settings: Settings) -> None:
             )
             return
 
+        if settings.gmb_profile_refresh_enabled and profile_refresh_due(location, now=utcnow(), settings=settings):
+            if await _claim_profile_refresh(location.id, settings=settings):
+                location_service = LocationService(
+                    settings=settings,
+                    gmb_account_repo=account_repo,
+                    gmb_location_repo=location_repo,
+                    google_client=google_client,
+                    oauth_service=oauth_service,
+                )
+                await location_service.refresh_profile(location)
+                # Committed on its own so an unexpected review-sync crash
+                # below (which rolls this session back) cannot discard a
+                # successful refresh the claim would then block for hours.
+                await session.commit()
+                _log_profile_refresh_outcome(location)
+
         await sync_service.sync_location(location=location, account=account)
+
+
+# GMB-CONNECTION-1: automatic profile refresh. A location's Google profile
+# was previously fetched only at enable-time, so an enabled location nobody
+# reopened reached its 30-day Content expiry and lost its identifiers. This
+# worker already visits every enabled, connected location with a live
+# identifier every ~30 minutes, so it re-runs the unchanged `_sync_profile`
+# here once the last successful fetch is older than the refresh interval.
+_PROFILE_REFRESH_CLAIM_PREFIX = "gmb-profile-refresh"
+_EXPIRY_WARNING_WINDOW = timedelta(days=3)
+
+
+def profile_refresh_due(location: GmbLocation, *, now: datetime, settings: Settings) -> bool:
+    if location.google_location_resource is None:
+        return False
+    expires_at = location.google_content_expires_at
+    if expires_at is not None and expires_at - now <= timedelta(
+        seconds=settings.gmb_profile_refresh_min_remaining_seconds
+    ):
+        # Too close to expiry: the retention sweep could clear the row while
+        # this refresh is in flight. Let it expire rather than race it.
+        return False
+    last = location.last_profile_synced_at
+    return last is None or now - last >= timedelta(days=settings.gmb_profile_refresh_interval_days)
+
+
+async def _claim_profile_refresh(location_id, *, settings: Settings) -> bool:
+    """At most one refresh attempt per location per backoff window, across
+    every worker process. Fails open: a Redis outage must not stop refreshes
+    — the worst case is one extra `locations.get` per pass."""
+    try:
+        return await redis_client.acquire_idempotency_lock(
+            f"{_PROFILE_REFRESH_CLAIM_PREFIX}:{location_id}",
+            ttl_seconds=settings.gmb_profile_refresh_failure_backoff_seconds,
+        )
+    except Exception:  # noqa: BLE001 - fail open, see docstring
+        logger.warning("gmb_profile_refresh.claim_unavailable", extra={"gmb_location_id": str(location_id)})
+        return True
+
+
+def _log_profile_refresh_outcome(location: GmbLocation) -> None:
+    extra = {"gmb_location_id": str(location.id), "profile_sync_status": location.profile_sync_status.value}
+    if location.profile_sync_status == GmbProfileSyncStatus.OK:
+        logger.info("gmb_profile_refresh.succeeded", extra=extra)
+        return
+    expires_at = location.google_content_expires_at
+    if expires_at is not None and expires_at - utcnow() <= _EXPIRY_WARNING_WINDOW:
+        logger.warning("gmb_profile_refresh.failing_near_expiry", extra={**extra, "expires_at": expires_at.isoformat()})
+    else:
+        logger.warning("gmb_profile_refresh.failed", extra=extra)
 
 
 async def run_once(*, settings: Settings | None = None) -> int:
