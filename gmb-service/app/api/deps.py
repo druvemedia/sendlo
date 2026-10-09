@@ -12,6 +12,7 @@ from app.db.session import get_db
 from app.repositories.automation_settings_repository import AutomationSettingsRepository
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.gmb_account_repository import GmbAccountRepository
+from app.repositories.gmb_audit_repository import GmbAuditRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_owner_service_repository import GmbOwnerServiceRepository
 from app.repositories.gmb_post_generation_attempt_repository import (
@@ -30,6 +31,7 @@ from app.services.ai.factory import get_reply_generator
 from app.services.ai.post_factory import get_post_generator
 from app.services.automation_settings_service import AutomationSettingsService
 from app.services.business_context_service import BusinessContextService
+from app.services.gmb_audit_service import GmbAuditService
 from app.services.gmb_logo_service import GmbLogoService
 from app.services.gmb_post_generation_service import GmbPostGenerationService
 from app.services.gmb_owner_service_service import GmbOwnerServiceService
@@ -261,6 +263,17 @@ def get_post_series_service(db: AsyncSession = Depends(get_db)) -> GmbPostSeries
         context_repo=BusinessContextRepository(db),
         schedule_repo=GmbPostScheduleRepository(db),
         schedule_service=get_post_schedule_service(db),
+    )
+
+
+def get_audit_service(db: AsyncSession = Depends(get_db)) -> GmbAuditService:
+    """GMB-AUDIT-1: API side only — queues and reads audits, never calls Google."""
+    return GmbAuditService(
+        db=db,
+        settings=settings,
+        audit_repo=GmbAuditRepository(db),
+        location_repo=GmbLocationRepository(db),
+        account_repo=GmbAccountRepository(db),
     )
 
 

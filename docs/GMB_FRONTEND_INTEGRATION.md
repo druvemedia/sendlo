@@ -1919,3 +1919,62 @@ Every check and decision is recorded server-side in `gmb_post_google_actions` (`
 
 **Frontend (implemented in the frontend repository, not deployed):** a "Check Google" button inside the PUBLISH_UNKNOWN warning, fixed messages per outcome, and a confirmation-gated "Mark as not published" stating that publishing again creates a new Google post and not to confirm if unsure. No retry button is shown from PUBLISH_UNKNOWN.
 
+
+### 27.20 GMB-AUDIT-1 — GMB Deep Audit (backend-only; no frontend yet)
+
+Architecture, check catalogue, scoring and retention: see [`GMB_AUDIT_ARCHITECTURE.md`](GMB_AUDIT_ARCHITECTURE.md). All endpoints are authenticated and use the standard envelope. The frontend never submits Google profile data — only the id of an already-discovered location.
+
+| Method | Path | Rate limit | Success |
+|---|---|---|---|
+| POST | `/gmb/audits` body `{"location_id": "<uuid>"}` (any other field → 422) | 5/60s per user (`gmb-audit-create`) | **202**, `data` = audit + `created: true\|false` |
+| GET | `/gmb/audits/{audit_id}` | — | 200, `data` = audit |
+| GET | `/gmb/audits/{audit_id}/findings?domain=&outcome=` | — | 200, `data` = `{audit_id, status, count, findings[]}` |
+
+**POST behavior**
+
+- Works for any connected, discovered location. The location does **not** need to be enabled for automation.
+- While an audit for the location is still running, POST returns that same audit with `created: false`, never a second run.
+- Errors:
+  - **404**: unknown location, or a location owned by another user.
+  - **409** with `errors[0].code` = `ACCOUNT_DISCONNECTED` (reconnect Google) or `LOCATION_CONTENT_EXPIRED` (re-open the locations list to refresh).
+
+**Polling**
+
+- `GET /gmb/audits/{id}` until `is_terminal: true`.
+- `status` moves `QUEUED → COLLECTING → ANALYZING → AI_ANALYZING`, then ends `COMPLETED | PARTIAL | FAILED`.
+- `progress_pct` is a coarse indicator.
+- `PARTIAL` is a full, usable result where at least one Google source failed or is unavailable. Show `result.source_status` and the domains marked `INSUFFICIENT_DATA`; never show 0 for them. Performance is `UNAVAILABLE` until the Performance API is enabled server-side, so expect `PARTIAL` today.
+- `FAILED` comes with a `failure_reason`: `location_unavailable`, `account_disconnected`, `google_auth_failed`, `no_google_data`, `internal_error` or `max_attempts_exceeded`.
+
+**Audit object fields**
+
+- `id`, `location_id`, `audit_type` (`GMB`), `status`, `progress_pct`, `is_terminal`, `failure_reason`, `attempt_count`, `engine_version`, `catalog_version`, `created_at`, `started_at`, `completed_at`.
+- `result` (null until finished):
+  - `overall_score` (0–100 or null = insufficient data), `overall_band` (`EXCELLENT|GOOD|NEEDS_ATTENTION|POOR|ACTION_REQUIRED|INSUFFICIENT_DATA`)
+  - `action_required`, `risk_gate` (`NONE|HIGH|CRITICAL`)
+  - `coverage_pct`, `confidence`, `confidence_label`
+  - `domain_scores` (per domain: `label, weight, status SCORED|INSUFFICIENT_DATA, score, coverage, confidence, counts`; `RISK` is `status: GATE` with `gate` and `failed_checks`)
+  - `source_status`, `finding_counts`
+- `business` (`name, primary_category, locality, early_stage_profile`) and `analysis` (the AI or template narrative, see the architecture doc §6). Both are present **only while `evidence_available` is true**.
+- `analysis_source` (`AI|TEMPLATE`), `evidence_expires_at`, `result_expires_at`, `disclaimer`.
+
+**Finding fields**
+
+- `finding_id`, `audit_id`, `check_id`, `rule_version`, `outcome` (`PASS|PARTIAL|FAIL|UNKNOWN|NA|OBSERVED`), `severity` (`CRITICAL|HIGH|MEDIUM|LOW|INFO`), `impact_area`, `area`, `title`, `current_state`, `recommendation`, `confidence`, `source[]`.
+- `sendlo_action` (`{key, type: SENDLO_AVAILABLE|SENDLO_FUTURE, feature, label}` or null).
+- `created_at`.
+- `evidence` (`{detail, values}` or **null once expired**).
+
+**Rendering rules**
+
+- Display `UNKNOWN` as "not evaluated (data unavailable)".
+- Display `OBSERVED` as an informational note. It is never a failure, e.g. "0 reviews" on a new profile.
+
+**Retention**
+
+- Evidence (Google values and the narrative) is kept at most 30 days.
+- Results currently also expire after 30 days (`result_expires_at`), pending a legal/product decision. Do not promise long-term audit history.
+
+**Language**
+
+- Never present the score as a Google ranking. Always show the returned `disclaimer`.

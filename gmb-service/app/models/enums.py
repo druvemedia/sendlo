@@ -626,3 +626,32 @@ OPEN_OCCURRENCE_STATUSES = (
     GmbPostSeriesOccurrenceStatus.SCHEDULED.value,
     GmbPostSeriesOccurrenceStatus.PUBLISHING.value,
 )
+
+
+class GmbAuditStatus(str, Enum):
+    """GMB-AUDIT-1 lifecycle of one Google Business Profile audit. Stored as a
+    plain string (same reasoning as `GmbReview.reply_state`): later phases add
+    states (e.g. report generation) without an `ALTER TYPE` migration.
+
+    QUEUED -> COLLECTING -> ANALYZING -> AI_ANALYZING -> COMPLETED | PARTIAL
+    FAILED is terminal: the run could not produce a usable result at all (no
+    Google source succeeded, the account is unusable, or retries ran out).
+    PARTIAL is a usable, complete result where one or more sources failed or
+    were unavailable; the affected domains say so explicitly."""
+
+    QUEUED = "QUEUED"
+    COLLECTING = "COLLECTING"
+    ANALYZING = "ANALYZING"
+    AI_ANALYZING = "AI_ANALYZING"
+    COMPLETED = "COMPLETED"
+    PARTIAL = "PARTIAL"
+    FAILED = "FAILED"
+
+
+#: A running audit holds the per-location slot (partial unique index).
+ACTIVE_AUDIT_STATUSES = (
+    GmbAuditStatus.QUEUED.value,
+    GmbAuditStatus.COLLECTING.value,
+    GmbAuditStatus.ANALYZING.value,
+    GmbAuditStatus.AI_ANALYZING.value,
+)

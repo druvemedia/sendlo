@@ -578,6 +578,43 @@ class Settings(BaseServiceSettings):
     # How often an ACTIVE series is re-examined for new slots to materialize.
     gmb_post_series_rescan_seconds: int = Field(default=600, alias="GMB_POST_SERIES_RESCAN_SECONDS")
 
+    # --- GMB-AUDIT-1: Google Business Profile deep audit ---
+    # See docs/GMB_AUDIT_ARCHITECTURE.md. The audit runs in its own worker
+    # (`app/workers/gmb_audit_worker.py`); the API only queues it.
+    gmb_audit_poll_interval_seconds: float = Field(default=5.0, alias="GMB_AUDIT_POLL_INTERVAL_SECONDS")
+    gmb_audit_batch_size: int = Field(default=10, ge=1, alias="GMB_AUDIT_BATCH_SIZE")
+    gmb_audit_concurrency: int = Field(default=2, ge=1, alias="GMB_AUDIT_CONCURRENCY")
+    # A claim older than this belongs to a dead worker (must exceed the whole
+    # collection + AI budget). Taken over and re-run from the start.
+    gmb_audit_claim_ttl_seconds: int = Field(default=900, ge=60, alias="GMB_AUDIT_CLAIM_TTL_SECONDS")
+    # Runs abandoned by a dead worker are retried this many times in total.
+    gmb_audit_max_attempts: int = Field(default=3, ge=1, le=10, alias="GMB_AUDIT_MAX_ATTEMPTS")
+    gmb_audit_create_rate_limit_per_minute: int = Field(default=5, ge=1, alias="GMB_AUDIT_CREATE_RATE_LIMIT_PER_MINUTE")
+    # Collection bounds (Google read calls per audit).
+    gmb_audit_review_max_pages: int = Field(default=10, ge=1, le=20, alias="GMB_AUDIT_REVIEW_MAX_PAGES")
+    gmb_audit_post_max_pages: int = Field(default=5, ge=1, le=20, alias="GMB_AUDIT_POST_MAX_PAGES")
+    gmb_audit_media_max_pages: int = Field(default=3, ge=1, le=10, alias="GMB_AUDIT_MEDIA_MAX_PAGES")
+    # The Business Profile Performance API must be ENABLED in the Google Cloud
+    # project before this is turned on; off -> Performance is UNAVAILABLE and
+    # its domain shows INSUFFICIENT_DATA (never a zero score).
+    gmb_audit_performance_enabled: bool = Field(default=False, alias="GMB_AUDIT_PERFORMANCE_ENABLED")
+    gmb_performance_base_url: str = Field(
+        default="https://businessprofileperformance.googleapis.com/v1", alias="GMB_PERFORMANCE_BASE_URL"
+    )
+    # Retention boundary (see docs/GMB_AUDIT_ARCHITECTURE.md §Retention):
+    # Google-derived evidence and the AI text that quotes it never outlive the
+    # Business Profile Content window. Sendlo-generated results (outcomes,
+    # scores) default to the same window until the pending legal/product
+    # decision on long-term retention is made — raising it is that decision.
+    gmb_audit_evidence_retention_days: int = Field(default=30, ge=1, le=30, alias="GMB_AUDIT_EVIDENCE_RETENTION_DAYS")
+    gmb_audit_result_retention_days: int = Field(default=30, ge=1, alias="GMB_AUDIT_RESULT_RETENTION_DAYS")
+    # AI layer: same three-way dispatch as GMB_POST_AI_PROVIDER — "template"
+    # (deterministic, no AI call), "none" (deterministic), otherwise remote.
+    gmb_audit_ai_provider: str = Field(default="template", alias="GMB_AUDIT_AI_PROVIDER")
+    gmb_audit_ai_provider_timeout_seconds: float = Field(default=60.0, gt=0, alias="GMB_AUDIT_AI_PROVIDER_TIMEOUT_SECONDS")
+    gmb_audit_ai_chain_timeout_seconds: float = Field(default=120.0, gt=0, alias="GMB_AUDIT_AI_CHAIN_TIMEOUT_SECONDS")
+    gmb_audit_ai_max_output_tokens: int = Field(default=4000, ge=500, alias="GMB_AUDIT_AI_MAX_OUTPUT_TOKENS")
+
     # --- AI-COMMON-5: cross-service provider-configuration read ---
     # Review Service remains the ONE persistent provider-config source of
     # truth (`review.ai_provider_configs`, admin-managed). GMB reads the

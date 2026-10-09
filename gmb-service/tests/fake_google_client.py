@@ -149,6 +149,20 @@ class FakeGoogleBusinessProfileClient:
         # each `(posts, next_page_token)` or an Exception. Empty -> `([], None)`.
         self.list_local_posts_queue: dict[str, list] = {}
         self.list_local_posts_call_log: list[tuple[str, int, str | None]] = []
+        # --- GMB-AUDIT-1: read-only audit calls. Each attribute is either a
+        # value (returned on every call), an Exception (raised), or — for the
+        # paged ones — a list consumed one page per call. `audit_call_log`
+        # records every audit method name called, in order.
+        self.audit_profile: dict | Exception | None = None  # None -> profile_by_resource
+        self.google_updated: dict | Exception = {}
+        self.location_attributes: dict | Exception = {"attributes": []}
+        self.available_attributes: list | Exception = []
+        self.audit_post_pages: list = []  # [(posts, next_token) | Exception]
+        self.media_pages: list = []  # [dict | Exception]
+        self.customer_media_count: int | None | Exception = 0
+        self.daily_metrics: dict | Exception = {}
+        self.keyword_pages: list = []  # [dict | Exception]
+        self.audit_call_log: list[str] = []
 
     async def close(self) -> None:
         pass
@@ -323,6 +337,59 @@ class FakeGoogleBusinessProfileClient:
             if isinstance(item, Exception):
                 raise item
         return None
+
+
+    # ------------------------------------------------------------------ audit
+    def _audit(self, name: str, value):
+        self.audit_call_log.append(name)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def _audit_page(self, name: str, pages: list, default):
+        self.audit_call_log.append(name)
+        if not pages:
+            return default
+        item = pages.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def get_location_for_audit(self, *, access_token: str, location_resource: str) -> dict:
+        if self.audit_profile is None:
+            self.audit_call_log.append("get_location_for_audit")
+            return self.profile_by_resource.get(location_resource, {})
+        return self._audit("get_location_for_audit", self.audit_profile)
+
+    async def get_google_updated(self, *, access_token: str, location_resource: str) -> dict:
+        return self._audit("get_google_updated", self.google_updated)
+
+    async def get_location_attributes(self, *, access_token: str, location_resource: str) -> dict:
+        return self._audit("get_location_attributes", self.location_attributes)
+
+    async def list_available_attributes(self, *, access_token: str, location_resource: str, max_pages: int = 5) -> list[dict]:
+        return self._audit("list_available_attributes", self.available_attributes)
+
+    async def list_local_posts_for_audit(
+        self, *, access_token: str, location_resource: str, page_size: int = 100, page_token: str | None = None
+    ) -> tuple[list[dict], str | None]:
+        return self._audit_page("list_local_posts_for_audit", self.audit_post_pages, ([], None))
+
+    async def list_media_page(
+        self, *, access_token: str, location_resource: str, page_size: int = 100, page_token: str | None = None
+    ) -> dict:
+        return self._audit_page("list_media_page", self.media_pages, {"mediaItems": [], "totalMediaItemCount": 0})
+
+    async def get_customer_media_count(self, *, access_token: str, location_resource: str) -> int | None:
+        return self._audit("get_customer_media_count", self.customer_media_count)
+
+    async def fetch_daily_metrics(self, *, access_token: str, location_resource: str, metrics: list[str], start, end) -> dict:
+        return self._audit("fetch_daily_metrics", self.daily_metrics)
+
+    async def list_search_keywords_monthly(
+        self, *, access_token: str, location_resource: str, start, end, page_token: str | None = None
+    ) -> dict:
+        return self._audit_page("list_search_keywords_monthly", self.keyword_pages, {})
 
 
 def invalid_request(*, status: int = 400, fields: tuple[str, ...] = (), message: str = "Invalid request"):

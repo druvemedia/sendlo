@@ -9,6 +9,7 @@ from app.models.enums import (
     ReviewSyncStatus,
 )
 from app.models.gmb_account import GmbAccount
+from app.models.gmb_audit import GmbAudit
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_owner_service import GmbOwnerService
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
@@ -25,6 +26,7 @@ __all__ = [
     "AutomationStatus",
     "Base",
     "GmbAccount",
+    "GmbAudit",
     "GmbAutomationSettings",
     "GmbBusinessContext",
     "GmbLocation",

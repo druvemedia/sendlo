@@ -1022,3 +1022,162 @@ class GoogleBusinessProfileClient:
         posts = body.get("localPosts") or []
         trimmed = [{k: p.get(k) for k in self._LIST_FIELDS if k in p} for p in posts if isinstance(p, dict)]
         return trimmed, body.get("nextPageToken") or None
+
+    # ------------------------------------------------------------------
+    # GMB-AUDIT-1: READ-ONLY calls used only by the audit collector
+    # (`app/services/audit/collector.py`, boundary-tested). None of them
+    # writes, and none is used by sync, publishing or verification — those
+    # keep their own narrower calls unchanged.
+    # ------------------------------------------------------------------
+    # The widest `Location` readMask the audit evaluates. Deliberately separate
+    # from `_PROFILE_READ_MASK` so the enable-time/refresh profile sync (and the
+    # Content it persists) does not change.
+    _AUDIT_READ_MASK = (
+        "name,languageCode,title,phoneNumbers,categories,storefrontAddress,websiteUri,regularHours,"
+        "specialHours,serviceArea,labels,openInfo,metadata,profile,moreHours,serviceItems"
+    )
+
+    async def get_location_for_audit(self, *, access_token: str, location_resource: str) -> dict:
+        """`locations.get` with `_AUDIT_READ_MASK`; `location_resource` is the
+        BARE `locations/{id}` form (same rule as `get_location`)."""
+        url = f"{self._settings.gmb_business_information_base_url}/{location_resource}"
+        return await self._request(
+            "GET",
+            url,
+            params={"readMask": self._AUDIT_READ_MASK},
+            headers=self._auth_headers(access_token),
+            classify_errors=True,
+        )
+
+    async def get_google_updated(self, *, access_token: str, location_resource: str) -> dict:
+        """`GET {bare}:getGoogleUpdated` -> `{location, diffMask, pendingMask}`:
+        `diffMask` names fields where what Google serves differs from the
+        owner's values (needs the owner's review); `pendingMask` names owner
+        edits still being processed."""
+        url = f"{self._settings.gmb_business_information_base_url}/{location_resource}:getGoogleUpdated"
+        return await self._request(
+            "GET",
+            url,
+            params={"readMask": "name,title,phoneNumbers,categories,storefrontAddress,websiteUri,regularHours,profile"},
+            headers=self._auth_headers(access_token),
+            classify_errors=True,
+        )
+
+    async def get_location_attributes(self, *, access_token: str, location_resource: str) -> dict:
+        """`GET {bare}/attributes` (`locations.getAttributes`) -> the attributes
+        SET on this location: `{name, attributes: [{name, valueType, values,
+        repeatedEnumValue, uriValues}]}`."""
+        url = f"{self._settings.gmb_business_information_base_url}/{location_resource}/attributes"
+        return await self._request("GET", url, headers=self._auth_headers(access_token), classify_errors=True)
+
+    async def list_available_attributes(
+        self, *, access_token: str, location_resource: str, max_pages: int = 5
+    ) -> list[dict]:
+        """`GET /attributes?parent={bare}` (`attributes.list`) -> metadata of
+        every attribute AVAILABLE to this location's category/region. With
+        `parent` set, `categoryName`/`regionCode`/`languageCode`/`showAll` must
+        not be sent (Google's documented contract)."""
+        url = f"{self._settings.gmb_business_information_base_url}/attributes"
+        items: list[dict] = []
+        page_token: str | None = None
+        for _ in range(max_pages):
+            params: dict = {"parent": location_resource, "pageSize": 200}
+            if page_token:
+                params["pageToken"] = page_token
+            data = await self._request(
+                "GET", url, params=params, headers=self._auth_headers(access_token), classify_errors=True
+            )
+            items.extend(data.get("attributeMetadata") or [])
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+        return items
+
+    _AUDIT_POST_FIELDS = (
+        "name", "summary", "createTime", "updateTime", "state", "topicType",
+        "callToAction", "media", "event", "offer",
+    )
+
+    async def list_local_posts_for_audit(
+        self, *, access_token: str, location_resource: str, page_size: int = 100, page_token: str | None = None
+    ) -> tuple[list[dict], str | None]:
+        """ONE page of `accounts.locations.localPosts.list` (fully-qualified
+        location resource), every post on the profile — including posts not
+        made through Sendlo. Separate from `list_local_posts` (which stays
+        reachable only from PUBLISH_UNKNOWN verification) because the audit
+        needs `updateTime`/`event`/`offer` too."""
+        url = f"{self._settings.gmb_reviews_base_url}/{location_resource}/localPosts"
+        params: dict[str, str | int] = {"pageSize": page_size}
+        if page_token:
+            params["pageToken"] = page_token
+        body = await self._request(
+            "GET", url, params=params, headers=self._auth_headers(access_token), classify_errors=True
+        )
+        if not isinstance(body, dict):
+            return [], None
+        posts = body.get("localPosts") or []
+        trimmed = [{k: p.get(k) for k in self._AUDIT_POST_FIELDS if k in p} for p in posts if isinstance(p, dict)]
+        return trimmed, body.get("nextPageToken") or None
+
+    async def list_media_page(
+        self, *, access_token: str, location_resource: str, page_size: int = 100, page_token: str | None = None
+    ) -> dict:
+        """ONE page of `accounts.locations.media.list` (owner media):
+        `{mediaItems: [...], totalMediaItemCount, nextPageToken}`."""
+        url = f"{self._settings.gmb_reviews_base_url}/{location_resource}/media"
+        params: dict[str, str | int] = {"pageSize": page_size}
+        if page_token:
+            params["pageToken"] = page_token
+        return await self._request(
+            "GET", url, params=params, headers=self._auth_headers(access_token), classify_errors=True
+        )
+
+    async def get_customer_media_count(self, *, access_token: str, location_resource: str) -> int | None:
+        """`accounts.locations.media.customers.list` with a 1-item page — only
+        `totalMediaItemCount` is used (customer media is never stored)."""
+        url = f"{self._settings.gmb_reviews_base_url}/{location_resource}/media/customers"
+        data = await self._request(
+            "GET", url, params={"pageSize": 1}, headers=self._auth_headers(access_token), classify_errors=True
+        )
+        total = data.get("totalMediaItemCount") if isinstance(data, dict) else None
+        return int(total) if isinstance(total, (int, str)) and str(total).isdigit() else None
+
+    async def fetch_daily_metrics(
+        self, *, access_token: str, location_resource: str, metrics: list[str], start, end
+    ) -> dict:
+        """Performance API `locations.fetchMultiDailyMetricsTimeSeries` (bare
+        `locations/{id}`), inclusive `start`/`end` dates. Requires the Business
+        Profile Performance API to be ENABLED in the Cloud project."""
+        url = f"{self._settings.gmb_performance_base_url}/{location_resource}:fetchMultiDailyMetricsTimeSeries"
+        params: list[tuple[str, str | int]] = [("dailyMetrics", m) for m in metrics]
+        params += [
+            ("dailyRange.start_date.year", start.year),
+            ("dailyRange.start_date.month", start.month),
+            ("dailyRange.start_date.day", start.day),
+            ("dailyRange.end_date.year", end.year),
+            ("dailyRange.end_date.month", end.month),
+            ("dailyRange.end_date.day", end.day),
+        ]
+        return await self._request(
+            "GET", url, params=params, headers=self._auth_headers(access_token), classify_errors=True
+        )
+
+    async def list_search_keywords_monthly(
+        self, *, access_token: str, location_resource: str, start, end, page_token: str | None = None
+    ) -> dict:
+        """Performance API `locations.searchkeywords.impressions.monthly.list`:
+        `{searchKeywordsCounts: [{searchKeyword, insightsValue: {value|threshold}}],
+        nextPageToken}` for the inclusive month range."""
+        url = f"{self._settings.gmb_performance_base_url}/{location_resource}/searchkeywords/impressions/monthly"
+        params: dict[str, str | int] = {
+            "monthlyRange.start_month.year": start.year,
+            "monthlyRange.start_month.month": start.month,
+            "monthlyRange.end_month.year": end.year,
+            "monthlyRange.end_month.month": end.month,
+            "pageSize": 100,
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        return await self._request(
+            "GET", url, params=params, headers=self._auth_headers(access_token), classify_errors=True
+        )

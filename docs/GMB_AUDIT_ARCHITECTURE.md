@@ -1,0 +1,395 @@
+# GMB Deep Audit — Architecture (GMB-AUDIT-1)
+
+The Google Business Profile Deep Audit is a read-only health report for one
+connected location. It works for new and established businesses, for
+businesses that use Sendlo and ones that do not, and for marketers auditing a
+client whose profile their Google login can manage. Nobody types in business
+data: everything comes from Google (or, optionally, from Sendlo settings that
+already exist).
+
+**AUDIT-1 does not provide:**
+
+- Google Maps or Search rank, or any ranking score
+- competitor comparison or competitor ranking (no Places API)
+- Q&A (Google discontinued the Q&A API on 2025-11-03)
+- a PDF or HTML report (the API returns structured data; rendering is GMB-AUDIT-4)
+- website, social, SEO, AEO or GEO audits
+- retired Google metrics (search counts, photo views)
+
+## 1. Pipeline
+
+```
+POST /gmb/audits ──► gmb_audits row (QUEUED)
+                          │  gmb-audit-worker claims it (conditional UPDATE + claim token)
+                          ▼
+   COLLECTING   fresh, READ-ONLY Google collection; each source fails on its own
+                          ▼
+   ANALYZING    deterministic engine (120 checks) → findings → scores + risk gate
+                          ▼
+   AI_ANALYZING AI enrichment → validator → (rejected? one more provider → template)
+                          ▼
+   COMPLETED | PARTIAL          FAILED only when no usable result exists
+```
+
+Two layers, strictly separated:
+
+| Layer | Role | Can it change facts or scores? |
+|---|---|---|
+| Deterministic engine (`app/services/audit/engine.py`, `scoring.py`) | Source of truth: outcomes, severities, evidence, scores | — |
+| AI layer (`app/services/audit/ai.py`) | Explains, prioritises, plans; review themes; keyword interpretation | **No.** It runs after findings and scores are fixed; its output is validated and replaced by a deterministic template when invalid |
+
+The worker commits after every stage, so a polling client sees real progress.
+
+## 2. Data collection (`app/services/audit/collector.py`)
+
+Audit-specific; it never reuses the stored sync rows. That way an audit works
+for a location Sendlo has never synced, and stays fresh. Nothing collected is
+written to the sync tables.
+
+| Source | Google call (read-only) | Notes |
+|---|---|---|
+| PROFILE | Business Information v1 `locations.get` with the audit `readMask` (adds description, service area, special/more hours, opening date, full metadata, labels, language) | The enable/refresh profile sync keeps its own narrower mask (boundary-tested) |
+| CATEGORIES | `categories:batchGet` (`view=FULL`) | Google's own service types and more-hours types for the profile's categories. These are the **only** source of "missing service" candidates |
+| GOOGLE_UPDATED | `locations.getGoogleUpdated` | `diffMask` = fields Google changed (owner review needed) |
+| ATTRIBUTES | `locations.getAttributes` + `attributes.list?parent=` | Set vs available attributes |
+| REVIEWS | v4 `reviews.list`, ≤ `GMB_AUDIT_REVIEW_MAX_PAGES` × 50 | Total count and average rating come from Google's summary fields; page cap → `TRUNCATED` (confidence 0.8) |
+| LOCAL_POSTS | v4 `localPosts.list` (new `list_local_posts_for_audit`) | Every post on the profile, Sendlo-made or not |
+| MEDIA | v4 `media.list` + `media.customers.list` (count only) | Photo categories are Google's own upload labels; never inferred from images |
+| PERFORMANCE | Performance API `fetchMultiDailyMetricsTimeSeries` + `searchkeywords.impressions.monthly` | **Only when `GMB_AUDIT_PERFORMANCE_ENABLED=true`**, which requires the Business Profile Performance API to be enabled in the Google Cloud project. Off or 403 → `UNAVAILABLE` |
+| SENDLO_CONFIG | Sendlo DB only | Business context, owner services, logo, granted scope, sync health. Optional enrichment |
+
+**Source states:** `OK`, `TRUNCATED` (usable, incomplete), `FAILED`,
+`UNAVAILABLE` (not enabled/authorized), `SKIPPED` (prerequisite failed).
+Errors are recorded as value-free reasons (`permission_denied`,
+`rate_limited`, `not_found`, `auth_expired`, …). A 401 triggers exactly one
+forced token refresh for the whole run.
+
+**OAuth:** no change. `business.manage` covers every call above.
+
+## 3. Check catalogue
+
+Each check is a pure function registered with its full metadata (`check_id`,
+domain, severity, description, rule, evidence requirements, recommendation,
+sources, Sendlo action, rule version). The catalogue is versioned
+(`CATALOG_VERSION`), and each audit stores the engine and catalogue versions it
+ran.
+
+**Outcomes:**
+
+| Outcome | Meaning | Scored? |
+|---|---|---|
+| PASS / PARTIAL / FAIL | Rule evaluated | 1 / 0.5 / 0 |
+| UNKNOWN | A required source was not usable, or the rule errored | Excluded. It lowers coverage and is **never** a zero |
+| NA | Does not apply to this profile | Excluded |
+| OBSERVED | A fact worth reporting that must not be scored | Excluded |
+
+**New businesses:** a profile is *early-stage* when its opening date is within
+the last 12 months. If the opening date is unknown, a profile with no reviews
+at all counts as early-stage. On such a profile, "0 reviews", "no recent
+reviews" and "no posts yet" are **OBSERVED** with guidance, not FAIL. A
+profile known to be older keeps the FAIL ("missing despite an established
+profile").
+
+**Sendlo independence:** checks that read Sendlo configuration return NA when
+that configuration is absent. A Sendlo feature being enabled never changes any
+outcome; Sendlo actions are attached to findings only as a mapping.
+
+<!-- Generated from app/services/audit/catalog.py (catalog_as_dicts) -->
+Catalogue version `2026.10.1` — **120 checks** (RISK 9, PROFILE 31, CATEGORIES 5, SERVICES 10, REPUTATION 21, PHOTOS 12, POSTS 15, LOCAL_RELEVANCE 7, PERFORMANCE 10). 22 are heuristic (lower confidence); 5 are informational (reported, never scored).
+
+| ID | Domain / area | Sev | Check | Rule | Sources | Sendlo action |
+|---|---|---|---|---|---|---|
+| RSK_001 | RISK / RISK | CRITICAL | Business is not marked permanently closed | openInfo.status != CLOSED_PERMANENTLY | PROFILE | — |
+| RSK_002 | RISK / RISK | HIGH | Business is not marked temporarily closed | openInfo.status != CLOSED_TEMPORARILY | PROFILE | — |
+| RSK_003 | RISK / RISK | CRITICAL | Profile is verified and under owner control | metadata.hasVoiceOfMerchant is true | PROFILE | — |
+| RSK_004 | RISK / RISK | HIGH | No duplicate-location indicator | metadata.duplicateLocation is empty | PROFILE | — |
+| RSK_005 | RISK / RISK | HIGH | No unreviewed Google updates | getGoogleUpdated diffMask is empty (falls back to metadata.hasGoogleUpdated) | PROFILE | — |
+| RSK_006 | RISK / RISK | HIGH | Posting is allowed | metadata.canOperateLocalPost is not false | PROFILE | — |
+| RSK_007 | RISK / RISK | HIGH | Business name is not stuffed (heuristic) | PARTIAL when the name has a separator and contains the locality/category word, or has > 8 words | PROFILE | — |
+| RSK_008 | RISK / RISK | HIGH | Sendlo has full Business Profile access | stored OAuth scope includes business.manage | SENDLO_CONFIG | — |
+| RSK_009 | RISK / RISK | MEDIUM | Sendlo data sync is healthy | no FAILED review or profile sync (NA if the location is not enabled in Sendlo) | SENDLO_CONFIG | — |
+| ATT_001 | PROFILE / ATTRIBUTES | MEDIUM | Profile attributes are set | >= 1 attribute has a value | ATTRIBUTES | — |
+| ATT_002 | PROFILE / ATTRIBUTES | MEDIUM | Attribute coverage | PASS >= 50%; PARTIAL 20-49%; FAIL < 20% | ATTRIBUTES | — |
+| ATT_003 | PROFILE / ATTRIBUTES | LOW | Accessibility attributes answered (heuristic) | >= 1 available accessibility attribute answered | ATTRIBUTES | — |
+| ATT_004 | PROFILE / ATTRIBUTES | LOW | Payment attributes answered (heuristic) | >= 1 available payment attribute answered | ATTRIBUTES | — |
+| ATT_005 | PROFILE / ATTRIBUTES | LOW | Service-option attributes answered (heuristic) | >= 1 available service-option attribute answered | ATTRIBUTES | — |
+| ATT_006 | PROFILE / ATTRIBUTES | MEDIUM | Link attributes are set | when URL-type attributes are available, >= 1 is set | ATTRIBUTES | — |
+| ATT_007 | PROFILE / ATTRIBUTES | LOW | Link attributes are complete | every set URL attribute carries a value | ATTRIBUTES | — |
+| HRS_001 | PROFILE / HOURS | HIGH | Opening hours are set | regularHours has >= 1 period (NA when permanently closed) | PROFILE | — |
+| HRS_002 | PROFILE / HOURS | MEDIUM | Opening hours are well-formed | every period valid, non-zero length, no overlaps | PROFILE | — |
+| HRS_003 | PROFILE / HOURS | LOW | No implausibly short opening periods (heuristic) | no period shorter than 120 minutes | PROFILE | — |
+| HRS_004 | PROFILE / HOURS | LOW | Special hours planned ahead (heuristic) | PASS when >= 1 special-hours entry falls in the next 90 days | PROFILE | — |
+| HRS_005 | PROFILE / HOURS | LOW | Special hours are not stale | when special hours exist, >= 1 is today or later | PROFILE | — |
+| HRS_006 | PROFILE / HOURS | LOW | Additional hours are set where supported | when the category supports more-hours types, >= 1 is set | PROFILE, CATEGORIES | — |
+| HRS_007 | PROFILE / HOURS | MEDIUM | Hours are consistent with the open status | open_status CLOSED_* with regular hours -> PARTIAL | PROFILE | — |
+| PRF_001 | PROFILE / PROFILE | CRITICAL | Business name is set | title is non-empty | PROFILE | — |
+| PRF_002 | PROFILE / PROFILE | HIGH | Business description is present | profile.description is non-empty | PROFILE | GOOGLE_PROFILE_WRITE |
+| PRF_003 | PROFILE / PROFILE | MEDIUM | Description uses enough of the space available | PASS >= 250 chars; PARTIAL 100-249; FAIL < 100 | PROFILE | GOOGLE_PROFILE_WRITE |
+| PRF_004 | PROFILE / PROFILE | MEDIUM | Description contains no links or contact details | no URL, email or phone pattern in description | PROFILE | — |
+| PRF_005 | PROFILE / PROFILE | LOW | Description avoids promotional wording (heuristic) | no promotional terms; < 30% capitalised letters | PROFILE | — |
+| PRF_006 | PROFILE / PROFILE | HIGH | Primary phone number is set | phoneNumbers.primaryPhone is non-empty | PROFILE | — |
+| PRF_007 | PROFILE / PROFILE | MEDIUM | Phone number looks valid | digit count between 7 and 15 | PROFILE | — |
+| PRF_008 | PROFILE / PROFILE | HIGH | Website is set | websiteUri is non-empty | PROFILE | — |
+| PRF_009 | PROFILE / PROFILE | MEDIUM | Website link uses HTTPS | websiteUri starts with https:// | PROFILE | — |
+| PRF_010 | PROFILE / PROFILE | LOW | Website is the business's own site | website host is not a social/link-in-bio host | PROFILE | — |
+| PRF_011 | PROFILE / PROFILE | CRITICAL | Address or service area is defined | storefront address present OR service area places present | PROFILE | — |
+| PRF_012 | PROFILE / PROFILE | MEDIUM | Address is complete | PASS all of addressLines, locality, administrativeArea, postalCode; PARTIAL if one missing | PROFILE | — |
+| PRF_013 | PROFILE / PROFILE | HIGH | Service-area business lists the areas it serves | service-area-only business has >= 1 place | PROFILE | — |
+| PRF_014 | PROFILE / PROFILE | LOW | Service area is focused (heuristic) | PASS <= 20 places; PARTIAL above | PROFILE | — |
+| PRF_015 | PROFILE / PROFILE | LOW | Opening date is set | openInfo.openingDate present | PROFILE | — |
+| PRF_016 | PROFILE / PROFILE | LOW | Profile language matches your Sendlo settings | profile languageCode prefix == Sendlo context language prefix | PROFILE, SENDLO_CONFIG | BUSINESS_CONTEXT |
+| PRF_017 | PROFILE / PROFILE | LOW | Business name matches your Sendlo settings (heuristic) | normalized names equal, or one contains the other | PROFILE, SENDLO_CONFIG | BUSINESS_CONTEXT |
+| CAT_001 | CATEGORIES / CATEGORIES | CRITICAL | Primary category is set | categories.primaryCategory present | PROFILE | — |
+| CAT_002 | CATEGORIES / CATEGORIES | MEDIUM | Additional categories are used | PASS >= 1 additional category | PROFILE | — |
+| CAT_003 | CATEGORIES / CATEGORIES | LOW | No duplicated categories | no duplicate category ids | PROFILE | — |
+| CAT_004 | CATEGORIES / CATEGORIES | MEDIUM | Category matches how you describe the business in Sendlo (heuristic) | any word of the Sendlo category appears in the Google primary/additional category names | PROFILE, SENDLO_CONFIG | BUSINESS_CONTEXT |
+| CAT_005 | CATEGORIES / CATEGORIES | MEDIUM | Structured services belong to your categories | every structured serviceTypeId is in the categories' serviceTypes | PROFILE, CATEGORIES | — |
+| SVC_001 | SERVICES / SERVICES | HIGH | Services are listed | >= 1 service item | PROFILE | GOOGLE_SERVICES_WRITE |
+| SVC_002 | SERVICES / SERVICES | MEDIUM | Enough services are listed | PASS >= 5; PARTIAL 1-4 | PROFILE | GOOGLE_SERVICES_WRITE |
+| SVC_003 | SERVICES / SERVICES | HIGH | Coverage of your category's standard services | PASS >= 50%; PARTIAL 20-49%; FAIL < 20% (by serviceTypeId or exact name) | PROFILE, CATEGORIES | GOOGLE_SERVICES_WRITE |
+| SVC_004 | SERVICES / SERVICES | MEDIUM | Services have descriptions | PASS >= 80% described; PARTIAL 30-79%; FAIL < 30% | PROFILE | GOOGLE_SERVICES_WRITE |
+| SVC_005 | SERVICES / SERVICES | LOW | Service descriptions are informative | described services have >= 40 characters | PROFILE | — |
+| SVC_006 | SERVICES / SERVICES | LOW | No duplicate services | normalized service names are unique | PROFILE | — |
+| SVC_007 | SERVICES / SERVICES | LOW | Service names are plain (heuristic) | no service name contains the locality or promotional words | PROFILE | — |
+| SVC_008 | SERVICES / SERVICES | MEDIUM | Services you entered in Sendlo are on Google | each active Sendlo owner service name appears among the Google service names | PROFILE, SENDLO_CONFIG | GOOGLE_SERVICES_WRITE |
+| SVC_009 | SERVICES / SERVICES | LOW | Services mentioned in the description are listed (heuristic) | no category-catalogue service name appears in the description while missing from the services | PROFILE, CATEGORIES | GOOGLE_SERVICES_WRITE |
+| SVC_010 | SERVICES / SERVICES | LOW | Prices are shown on services | >= 1 service has a price | PROFILE | — |
+| REV_001 | REPUTATION / REVIEWS | HIGH | Review volume | PASS >= 10; PARTIAL 1-9; 0 -> OBSERVED on an early-stage profile, otherwise FAIL | REVIEWS | REVIEW_COLLECTOR |
+| REV_002 | REPUTATION / REVIEWS | HIGH | Average rating | PASS >= 4.3; PARTIAL 3.8-4.29; FAIL < 3.8 | REVIEWS | — |
+| REV_003 | REPUTATION / REVIEWS | MEDIUM | Recent reviews | PASS newest <= 90 days; PARTIAL <= 180; FAIL older | REVIEWS | REVIEW_COLLECTOR |
+| REV_004 | REPUTATION / REVIEWS | MEDIUM | Review momentum | PASS last >= previous and > 0; PARTIAL fewer but > 0; FAIL 0 (OBSERVED on an early-stage profile) | REVIEWS | REVIEW_COLLECTOR |
+| REV_005 | REPUTATION / REVIEWS | MEDIUM | Reviews in the last 30 days | PASS >= 1 review created in the last 30 days | REVIEWS | REVIEW_COLLECTOR |
+| REV_006 | REPUTATION / REVIEWS | HIGH | Review response rate | PASS >= 80%; PARTIAL 40-79%; FAIL < 40% | REVIEWS | REVIEW_REPLIES |
+| REV_007 | REPUTATION / REVIEWS | HIGH | Recent review response rate | PASS >= 80%; PARTIAL 40-79%; FAIL < 40% | REVIEWS | REVIEW_REPLIES |
+| REV_008 | REPUTATION / REVIEWS | HIGH | Negative reviews are answered | PASS when no 1-2 star review is unanswered | REVIEWS | REVIEW_REPLIES |
+| REV_009 | REPUTATION / REVIEWS | HIGH | No old unanswered negative reviews | PASS when none older than 7 days is unanswered | REVIEWS | REVIEW_REPLIES |
+| REV_010 | REPUTATION / REVIEWS | MEDIUM | Recent positive reviews are answered | PASS 0; PARTIAL 1-3; FAIL > 3 | REVIEWS | REVIEW_AUTOMATION |
+| REV_011 | REPUTATION / REVIEWS | MEDIUM | Reply speed (heuristic) | PASS median <= 2 days; PARTIAL <= 7; FAIL > 7 | REVIEWS | REVIEW_REPLIES |
+| REV_012 | REPUTATION / REVIEWS | HIGH | Replies accepted by Google | PASS when no reply is REJECTED or has a policy violation | REVIEWS | REVIEW_REPLIES |
+| REV_013 | REPUTATION / REVIEWS | LOW | Replies not stuck in moderation | PASS when no reply is PENDING | REVIEWS | — |
+| REV_014 | REPUTATION / REVIEWS | MEDIUM | Share of recent negative reviews | PASS <= 10%; PARTIAL 11-20%; FAIL > 20% (needs >= 5 recent reviews) | REVIEWS | — |
+| REV_015 | REPUTATION / REVIEWS | MEDIUM | Recent rating trend | PASS drop <= 0.1; PARTIAL drop <= 0.3; FAIL larger drop (needs >= 5 recent reviews) | REVIEWS | — |
+| REV_016 | REPUTATION / REVIEWS | INFO | Rating distribution | reported only | REVIEWS | — |
+| REV_017 | REPUTATION / REVIEWS | LOW | Replies are substantive | PASS <= 20% of replies short; PARTIAL above | REVIEWS | REVIEW_REPLIES |
+| REV_018 | REPUTATION / REVIEWS | LOW | Replies are not copy-pasted | FAIL when one identical reply is used >= 3 times and on > 30% of replies; PARTIAL when used >= 3 times | REVIEWS | REVIEW_REPLIES |
+| REV_019 | REPUTATION / REVIEWS | LOW | Replies contain no contact details | no reply contains a URL, email or phone pattern | REVIEWS | — |
+| REV_020 | REPUTATION / REVIEWS | LOW | Edited reviews got a fresh look | PASS when no review was updated > 1 day after its reply | REVIEWS | REVIEW_REPLIES |
+| REV_021 | REPUTATION / REVIEWS | INFO | Review text available for theme analysis | reported only; >= 3 reviews with text | REVIEWS | — |
+| PHO_001 | PHOTOS / PHOTOS | HIGH | Owner photos are present | >= 1 owner media item | MEDIA | GOOGLE_MEDIA_WRITE |
+| PHO_002 | PHOTOS / PHOTOS | MEDIUM | Enough owner photos | PASS >= 10; PARTIAL 1-9 | MEDIA | GOOGLE_MEDIA_WRITE |
+| PHO_003 | PHOTOS / PHOTOS | HIGH | Logo is set | >= 1 media item in category LOGO | MEDIA | GOOGLE_MEDIA_WRITE |
+| PHO_004 | PHOTOS / PHOTOS | HIGH | Cover photo is set | >= 1 media item in category COVER | MEDIA | GOOGLE_MEDIA_WRITE |
+| PHO_005 | PHOTOS / PHOTOS | MEDIUM | Exterior photos | storefront businesses: >= 1 EXTERIOR photo | MEDIA | GOOGLE_MEDIA_WRITE |
+| PHO_006 | PHOTOS / PHOTOS | LOW | Interior photos | storefront businesses: >= 1 INTERIOR photo | MEDIA | GOOGLE_MEDIA_WRITE |
+| PHO_007 | PHOTOS / PHOTOS | LOW | Work, team or product photos | >= 1 photo in AT_WORK, TEAMS, PRODUCT, FOOD_AND_DRINK or MENU | MEDIA | GOOGLE_MEDIA_WRITE |
+| PHO_008 | PHOTOS / PHOTOS | MEDIUM | Photos are fresh | PASS <= 90 days; PARTIAL <= 180; FAIL older | MEDIA | GOOGLE_MEDIA_WRITE |
+| PHO_009 | PHOTOS / PHOTOS | LOW | Recent photo activity | PASS >= 3; PARTIAL 1-2; FAIL 0 | MEDIA | GOOGLE_MEDIA_WRITE |
+| PHO_010 | PHOTOS / PHOTOS | LOW | Photo resolution | PASS when <= 20% of photos with known size have a side < 720px | MEDIA | — |
+| PHO_011 | PHOTOS / PHOTOS | LOW | Owner photos keep up with customer photos | PASS customer <= owner; PARTIAL <= 2x owner; FAIL above | MEDIA | GOOGLE_MEDIA_WRITE |
+| PHO_012 | PHOTOS / PHOTOS | MEDIUM | Logo you uploaded to Sendlo is on Google | Sendlo logo present -> Google LOGO media present | MEDIA, SENDLO_CONFIG | GOOGLE_MEDIA_WRITE |
+| PST_001 | POSTS / POSTS | HIGH | Google posts are published | >= 1 LIVE post (0 -> OBSERVED on an early-stage profile) | LOCAL_POSTS | POST_CREATION |
+| PST_002 | POSTS / POSTS | HIGH | Latest post is recent | PASS <= 30 days; PARTIAL <= 60; FAIL older | LOCAL_POSTS | POST_SERIES |
+| PST_003 | POSTS / POSTS | MEDIUM | Posting activity over 90 days | PASS >= 6; PARTIAL 2-5; FAIL 0-1 | LOCAL_POSTS | POST_SERIES |
+| PST_004 | POSTS / POSTS | MEDIUM | Posting activity over 30 days | PASS >= 2; PARTIAL 1; FAIL 0 | LOCAL_POSTS | POST_SERIES |
+| PST_005 | POSTS / POSTS | LOW | No long posting gaps | PASS <= 21 days; PARTIAL <= 45; FAIL longer (needs >= 2 posts) | LOCAL_POSTS | POST_SERIES |
+| PST_006 | POSTS / POSTS | HIGH | No rejected posts | PASS when no REJECTED post was created in the last 90 days | LOCAL_POSTS | POST_CREATION |
+| PST_007 | POSTS / POSTS | MEDIUM | Posts include images | PASS >= 70%; PARTIAL 30-69%; FAIL < 30% | LOCAL_POSTS | POST_IMAGES |
+| PST_008 | POSTS / POSTS | MEDIUM | Posts include a call-to-action | PASS >= 50%; PARTIAL 20-49%; FAIL < 20% | LOCAL_POSTS | POST_CTA |
+| PST_009 | POSTS / POSTS | LOW | Post links point to your own website | every CTA URL shares the website's domain | LOCAL_POSTS, PROFILE | POST_CTA |
+| PST_010 | POSTS / POSTS | LOW | Call buttons have a phone number behind them | no CALL CTA unless a primary phone is set | LOCAL_POSTS, PROFILE | POST_CTA |
+| PST_011 | POSTS / POSTS | LOW | Latest post is not an expired event | newest live post's event end date is not in the past | LOCAL_POSTS | POST_CREATION |
+| PST_012 | POSTS / POSTS | MEDIUM | Posts have substance | PASS median >= 100 characters; PARTIAL 50-99; FAIL < 50 | LOCAL_POSTS | POST_CREATION |
+| PST_013 | POSTS / POSTS | MEDIUM | No phone numbers in post text | no phone pattern in the last 20 posts | LOCAL_POSTS | POST_CTA |
+| PST_014 | POSTS / POSTS | LOW | Posts are not repeated | no repeated normalized post text | LOCAL_POSTS | POST_SERIES |
+| PST_015 | POSTS / POSTS | INFO | Post types used | reported only | LOCAL_POSTS | — |
+| REL_001 | LOCAL_RELEVANCE / LOCAL_RELEVANCE | LOW | Description mentions what you are (heuristic) | any category display name (or its main word) appears in the description | PROFILE | — |
+| REL_002 | LOCAL_RELEVANCE / LOCAL_RELEVANCE | LOW | Description mentions where you are (heuristic) | profile locality appears in the description | PROFILE | — |
+| REL_003 | LOCAL_RELEVANCE / LOCAL_RELEVANCE | LOW | Description mentions your services (heuristic) | >= 1 service name appears in the description | PROFILE | — |
+| REL_004 | LOCAL_RELEVANCE / LOCAL_RELEVANCE | LOW | Posts talk about your services (heuristic) | PASS >= 1 of the last 90 days' posts mentions a service | PROFILE, LOCAL_POSTS | POST_SERIES |
+| REL_005 | LOCAL_RELEVANCE / LOCAL_RELEVANCE | LOW | Posts mention your area (heuristic) | PASS >= 1 of the last 90 days' posts mentions the locality | PROFILE, LOCAL_POSTS | POST_SERIES |
+| REL_006 | LOCAL_RELEVANCE / LOCAL_RELEVANCE | MEDIUM | Customers mention services you do not list (heuristic) | no category-catalogue service appears in review text while missing from the services | PROFILE, CATEGORIES, REVIEWS | GOOGLE_SERVICES_WRITE |
+| REL_007 | LOCAL_RELEVANCE / LOCAL_RELEVANCE | MEDIUM | Search terms are reflected on the profile (heuristic) | PASS when every top non-brand keyword (up to 10) shares a word with the profile text; PARTIAL when some do not | PROFILE, PERFORMANCE | — |
+| PER_001 | PERFORMANCE / PERFORMANCE | MEDIUM | Profile impressions trend | PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20% | PERFORMANCE | — |
+| PER_002 | PERFORMANCE / PERFORMANCE | MEDIUM | Impressions compared with last year | PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20% (needs a year of data) | PERFORMANCE | — |
+| PER_003 | PERFORMANCE / PERFORMANCE | MEDIUM | Calls trend | PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20% | PERFORMANCE | — |
+| PER_004 | PERFORMANCE / PERFORMANCE | MEDIUM | Direction requests trend | PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20% | PERFORMANCE | — |
+| PER_005 | PERFORMANCE / PERFORMANCE | MEDIUM | Website clicks trend | PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20% | PERFORMANCE | — |
+| PER_006 | PERFORMANCE / PERFORMANCE | MEDIUM | Customer actions trend | PASS rate change >= -10%; PARTIAL -10% to -30%; FAIL below -30% | PERFORMANCE | — |
+| PER_007 | PERFORMANCE / PERFORMANCE | MEDIUM | Website gets clicks (heuristic) | website set -> > 0 website clicks in the last 90 days | PERFORMANCE, PROFILE | — |
+| PER_008 | PERFORMANCE / PERFORMANCE | INFO | Where customers see the profile | reported only | PERFORMANCE | — |
+| PER_009 | PERFORMANCE / PERFORMANCE | INFO | Top search terms | reported only | PERFORMANCE | — |
+| PER_010 | PERFORMANCE / PERFORMANCE | MEDIUM | Discovery searches (heuristic) | PASS >= 30% non-brand; PARTIAL below | PERFORMANCE | — |
+
+## 4. Finding model
+
+The result tier is stored on `gmb_audits.findings`, one object per check, in
+catalogue order:
+
+```
+finding_id      "F-001"… (stable catalogue position within an audit)
+check_id        "PST_002"     rule_version "1"
+outcome         PASS | PARTIAL | FAIL | UNKNOWN | NA | OBSERVED
+severity        CRITICAL | HIGH | MEDIUM | LOW | INFO
+impact_area     domain (PROFILE, CATEGORIES, SERVICES, REPUTATION, PHOTOS, POSTS,
+                LOCAL_RELEVANCE, PERFORMANCE, RISK);  area: report sub-section
+title, current_state, recommendation   fixed Sendlo text (no Google values)
+confidence      rule confidence × source confidence
+source          ["Google Local Posts", ...]
+sendlo_action   {key, type: SENDLO_AVAILABLE|SENDLO_FUTURE, feature, label} | null
+created_at
+```
+
+The evidence tier is stored at `gmb_audits.evidence.findings[finding_id]` as
+`{detail, values}`: the measured Google-derived values (e.g. "Last live post
+was 47 days ago"). The API joins it to the finding as `evidence` while it is
+retained.
+
+Findings are written once at completion and never edited.
+
+## 5. Scoring (`app/services/audit/scoring.py`)
+
+| | |
+|---|---|
+| Severity weights | CRITICAL 8 · HIGH 5 · MEDIUM 3 · LOW 1 · INFO 0 |
+| Domain score | `100 × Σ(weight × outcome) / Σ(weight of evaluated checks)` |
+| Domain coverage | evaluated weight / (evaluated + UNKNOWN weight). **< 60% → `INSUFFICIENT_DATA`** (no number) |
+| Domain weights | Profile Health 20 · Categories 10 · Services 10 · Reputation 20 · Photos 10 · Posts & Content 10 · Local Relevance 5 · Performance 15 |
+| Overall (GMB Health Score) | Weighted mean of SCORED domains, weights re-normalised. < 50% of the weight available → `INSUFFICIENT_DATA` |
+| Bands | ≥ 85 EXCELLENT · ≥ 70 GOOD · ≥ 50 NEEDS_ATTENTION · else POOR |
+| Audit coverage | Share of all applicable weighted checks actually evaluated |
+| Confidence | Σ(domain weight × domain coverage × rule confidence) / 100 → HIGH ≥ 0.8, MEDIUM ≥ 0.6, LOW |
+
+Hours and attributes are part of Profile Health. Performance without data is
+`INSUFFICIENT_DATA`, never 0. It also lowers overall confidence, because its
+weight is unavailable.
+
+### Risk gate
+
+Risk is **not** a weighted domain.
+
+| Risk outcome | Effect |
+|---|---|
+| A FAILED critical risk check (permanently closed, not verified) | Overall score capped at **40**, band `ACTION_REQUIRED` |
+| A FAILED high risk check (temporarily closed, duplicate indicator, Google-changed fields awaiting review, posting not allowed, Business Profile access not granted) | Overall score capped at **70** |
+| Name-stuffing heuristic | Only ever PARTIAL (flag for review). It never triggers the gate |
+
+Risk wording is factual ("this profile has a significant verification risk").
+It never claims Google penalised the business.
+
+## 6. AI layer
+
+- **Uses the existing infrastructure:** `sendlo_ai.ProviderRouter` via the
+  shared Review-Service provider chain (`post_provider_config.build_router`).
+  `GMB_AUDIT_AI_PROVIDER`: `template` (no AI call, dev/CI default), `none`, or
+  remote (production).
+- **Input:** audit metadata (primary category, locality, early-stage flag),
+  scores and issue counts, findings (id, check, domain, severity, outcome,
+  title, detail, values, recommendation, Sendlo action), and at most 15 recent
+  review excerpts (≤ 280 chars).
+  - Excerpts are taken from REV_021 with links, emails and phone numbers
+    redacted.
+  - The business's own name is replaced by `[business name]`.
+  - Never sent: reviewer names or photos, Google resource ids, tokens,
+    credentials, raw Google payloads.
+- **Output:** strict JSON (`AUDIT_AI_SCHEMA`, structured-output compatible):
+  `executive_summary`, `overall_interpretation`, `strengths`,
+  `top_priorities` (≤ 5), `opportunities`, `domain_insights`, `review_themes`,
+  `local_relevance_insights`, `keyword_insights`, `thirty_day_plan` (weeks
+  1–4), `sendlo_actions`. Every statement carries `finding_ids`.
+
+### Validator (`validate_analysis`)
+
+Output is rejected when any of the following holds:
+
+- **Schema:** fields missing, not an object, list sizes out of bounds, text over 600 chars.
+- **Citations:** an uncited statement, an unknown finding id, or a review ref that was not supplied.
+- **Miscategorised citations:**
+  - strengths may cite only PASS findings;
+  - priorities only FAIL or PARTIAL;
+  - a domain insight only its own domain;
+  - review themes only the theme finding;
+  - keyword insights only search-term findings, and they must be empty without keyword data.
+- **Numbers:** any number not present in the cited findings' evidence or title/recommendation, or in the scores and issue counts. Action fields also allow small cadence numbers (1–5, 7, 14, 28, 30, 60, 90…).
+- **Language:** ranking claims (`rank*`, `#1`, "top of Google/Maps", first page, guarantees, "SEO score"), competitor claims, penalty/suspension claims.
+- **Contact details:** links, emails, phone numbers, or a leaked `[business name]` placeholder.
+- **Sendlo actions:** an action not attached to a cited finding.
+- **Plan:** a malformed 30-day plan.
+
+A rejected answer uses the router's existing rule: exactly one more provider.
+If that also fails, a provider error occurs, or the configuration is
+unavailable, the result falls back to `template_analysis`. The template is
+deterministic, built only from catalogue text, finding details and scores,
+and is tested to pass the same validator.
+
+The audit records `ai_status` (`AI` or `TEMPLATE`), `ai_fallback_reason`,
+provider and model. **AI failure never fails an audit.**
+
+Known limit: the validator cannot detect every unsupported qualitative claim
+(e.g. an invented service described in words). Mitigations: the prompt rules,
+mandatory citations, number grounding, the contact/placeholder bans, and the
+template fallback.
+
+## 7. Retention boundary
+
+Google Business Profile Content may be stored for at most 30 days (see
+`GmbLocation`).
+
+| Tier | Columns | Contains | Lifetime |
+|---|---|---|---|
+| **Evidence (Google Content)** | `evidence`, `ai_analysis` | Measured Google values, business name/category/locality, review excerpts, keywords, and the AI/template narrative that quotes them | `evidence_expires_at` = earliest Google fetch of the run + `GMB_AUDIT_EVIDENCE_RETENTION_DAYS` (max 30). The sweep sets both to NULL; reads hide them as soon as they expire |
+| **Result (Sendlo-generated)** | `findings`, scores, coverage, confidence, risk gate, `source_status`, versions, lifecycle | Outcomes, severities, fixed catalogue text | `result_expires_at` = completion + `GMB_AUDIT_RESULT_RETENTION_DAYS` (default **30**), then the row is deleted |
+
+Whether Sendlo-computed outcomes and scores may be kept longer than the
+Content window is a **pending legal/product decision**. Until it is made,
+results expire with the evidence, and **indefinite audit history is not
+supported**. Raising `GMB_AUDIT_RESULT_RETENTION_DAYS` *is* that decision.
+
+Deleting a location cascades to its audits. Sweeps run in `gmb-audit-worker`
+on every pass.
+
+## 8. API
+
+See `GMB_FRONTEND_INTEGRATION.md` §"GMB Deep Audit". Summary:
+
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/api/v1/gmb/audits` | Body `{location_id}` only (extra fields → 422). **202**. While a run is active for that location it returns the same audit with `created: false`. 404 for an unknown or foreign location; 409 `ACCOUNT_DISCONNECTED` / `LOCATION_CONTENT_EXPIRED`. Rate limit 5/min/user. The location does **not** need to be enabled for automation |
+| GET | `/api/v1/gmb/audits/{audit_id}` | Status, `progress_pct`, `is_terminal`, result, `business` + `analysis` (only while evidence is retained), retention timestamps, disclaimer |
+| GET | `/api/v1/gmb/audits/{audit_id}/findings` | `?domain=` / `?outcome=` filters; `evidence` is null once expired |
+
+Clients poll `GET /gmb/audits/{id}` until `is_terminal`.
+
+## 9. Worker, retries and duplicate protection
+
+- **At most one running audit per location:** enforced by a partial unique
+  index. A racing duplicate POST returns the winner's audit.
+- **One claim per run:** the claim is a conditional UPDATE, so exactly one
+  worker runs an audit. Every later stage write requires the same claim token.
+- **Dead workers:** a run whose claim is older than `GMB_AUDIT_CLAIM_TTL_SECONDS`
+  is re-queued and restarts from collection (every step is read-only and
+  idempotent). After `GMB_AUDIT_MAX_ATTEMPTS` it is FAILED
+  (`max_attempts_exceeded`).
+- **FAILED reasons:** `location_unavailable`, `account_disconnected`,
+  `google_auth_failed`, `no_google_data`, `internal_error`,
+  `max_attempts_exceeded`.
+
+## 10. Cloud / configuration dependencies
+
+| Setting | Default | Dependency |
+|---|---|---|
+| `GMB_AUDIT_PERFORMANCE_ENABLED` | false | Business Profile Performance API enabled in the Google Cloud project; verify live before turning on |
+| `GMB_AUDIT_AI_PROVIDER` | template | Set to the remote chain in production (uses the existing provider keys) |
+| `GMB_AUDIT_RESULT_RETENTION_DAYS` | 30 | Legal/product decision |
+
+Getting VoM/verification detail and place-action links needs the Verifications
+and Place Actions APIs enabled (planned for GMB-AUDIT-2).
+
+## 11. Ranking-language restrictions
+
+Scores describe profile health, completeness, coverage, local relevance and
+the business's own observed performance. They never describe where the
+business appears in Google Search or Maps. This is enforced in three places:
+
+- the fixed catalogue text (tested);
+- the AI prompt and validator;
+- the disclaimer returned with every audit.

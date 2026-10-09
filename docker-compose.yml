@@ -324,6 +324,22 @@ services:
       - ./gmb-service/.env
     healthcheck: *worker-healthcheck
 
+  # GMB-AUDIT-1: Google Business Profile deep audit. A DB-scan worker (no
+  # RabbitMQ) that claims QUEUED audits, collects fresh READ-ONLY Google data,
+  # runs the deterministic engine + AI analysis and stores the result; it also
+  # runs the audit retention sweeps — see gmb-service/app/workers/gmb_audit_worker.py.
+  # Never writes to Google. Safe to run more than one replica (conditional claims).
+  gmb-audit-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: gmb-service/Dockerfile
+    container_name: sendlo-gmb-audit-worker
+    command: ["python", "-m", "app.workers.gmb_audit_worker"]
+    env_file:
+      - ./gmb-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- WhatsApp Channel (Phase 1A-1D) ---
   # Manual connection (System User access token + WABA id + phone_number_id,
   # pasted in directly — no Embedded Signup yet), an authenticated
