@@ -1,0 +1,175 @@
+"""Log privacy: Google resource ids, page tokens and OAuth tokens never reach a gmb log line or a Google
+error message. Synthetic identifiers only."""
+
+from __future__ import annotations
+
+import json
+import logging
+
+import httpx
+import pytest
+
+from app.core.config import get_settings
+from app.core.log_privacy import QUIET_LOGGERS, configure_gmb_logging, redact_google
+from app.services.google_client import GoogleBusinessProfileClient
+from sendlo_shared.logging import configure_logging
+
+ACCOUNT, LOCATION, REVIEW, PAGE_TOKEN = "998877665544", "112233445566", "rev-SYNTH-0001", "SYNTHPAGETOKEN123"
+TOKEN = "ya29.SYNTHETIC"
+SECRETS = (ACCOUNT, LOCATION, REVIEW, PAGE_TOKEN, TOKEN)
+
+
+@pytest.fixture
+def isolated_logging():
+    root = logging.getLogger()
+    saved = (list(root.handlers), root.level, {n: logging.getLogger(n).level for n in QUIET_LOGGERS})
+    yield
+    root.handlers[:] = saved[0]
+    root.setLevel(saved[1])
+    for name, level in saved[2].items():
+        logging.getLogger(name).setLevel(level)
+
+
+def _clean(text: str) -> bool:
+    return not any(s in text for s in SECRETS)
+
+
+@pytest.mark.parametrize("raw", [
+    f"https://mybusiness.googleapis.com/v4/accounts/{ACCOUNT}/locations/{LOCATION}/reviews/{REVIEW}",
+    f"GET https://mybusinessbusinessinformation.googleapis.com/v1/accounts/{ACCOUNT}/locations?pageToken={PAGE_TOKEN}&readMask=name",
+    f'{{"reviews": [], "nextPageToken": "{PAGE_TOKEN}"}}',
+    "Authorization: Bearer ya29.SYNTHETIC-token_value",
+    f"https://oauth2.googleapis.com/token?refresh_token={PAGE_TOKEN}",
+])
+def test_redact_google_masks_ids_and_tokens(raw):
+    out = redact_google(raw)
+    assert _clean(out) and ("<id>" in out or "<redacted>" in out)
+
+
+def test_redaction_keeps_non_identifying_text():
+    text = "Google rejected the request (400) for https://mybusiness.googleapis.com/v4/categories:batchGet"
+    assert redact_google(text) == text
+
+
+def test_log_lines_messages_extras_and_tracebacks_are_redacted(isolated_logging, capsys):
+    configure_gmb_logging("gmb-service.test", "INFO")
+    log = logging.getLogger("gmb-service.test")
+    url = f"https://mybusiness.googleapis.com/v4/accounts/{ACCOUNT}/locations/{LOCATION}/reviews?pageToken={PAGE_TOKEN}"
+    log.info("fetching %s", url, extra={"url": url, "google_error": {"url": url}})
+    try:
+        raise RuntimeError(f"Google denied access (403) for {url}")
+    except RuntimeError:
+        log.exception("google_api.crashed")
+    out = capsys.readouterr().out
+    lines = [json.loads(line) for line in out.splitlines() if line.strip()]
+    assert len(lines) == 2 and "Traceback" in lines[1].get("exc_info", "")
+    assert _clean(out) and "accounts/<id>/locations/<id>" in out
+
+
+def test_httpx_request_lines_are_not_logged_but_warnings_are(isolated_logging, capsys):
+    configure_gmb_logging("gmb-service.test", "INFO")
+    logging.getLogger("httpx").info('HTTP Request: GET https://x/accounts/%s?pageToken=%s "HTTP/1.1 200 OK"', ACCOUNT, PAGE_TOKEN)
+    logging.getLogger("httpx").warning("httpx warning for accounts/%s", ACCOUNT)
+    out = capsys.readouterr().out
+    assert "HTTP Request" not in out and "httpx warning" in out and _clean(out)
+
+
+def test_debug_level_never_logs_openai_bodies_or_httpcore_traces(isolated_logging, capsys):
+    configure_gmb_logging("gmb-service.test", "DEBUG")
+    logging.getLogger("openai._base_client").debug("Request options: {'json_data': {'messages': 'AUDIT PROMPT'}}")
+    logging.getLogger("httpcore.http11").debug("send_request_headers.started")
+    logging.getLogger("gmb-service.test").debug("own debug line")
+    out = capsys.readouterr().out
+    assert "AUDIT PROMPT" not in out and "send_request_headers" not in out and "own debug line" in out
+
+
+def test_the_shared_setup_used_by_other_services_is_unchanged(isolated_logging):
+    for name in QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(logging.NOTSET)
+    configure_logging("other-service", "INFO")  # what every non-gmb service calls
+    assert all(logging.getLogger(n).level == logging.NOTSET for n in QUIET_LOGGERS)
+    assert not any(type(h.formatter).__name__ == "RedactingFormatter" for h in logging.getLogger().handlers)
+
+
+def test_configure_gmb_logging_is_idempotent(isolated_logging):
+    configure_gmb_logging("gmb-service.test", "INFO")
+    from app.core.log_privacy import install_log_privacy
+
+    install_log_privacy()
+    formatter = logging.getLogger().handlers[0].formatter
+    assert type(formatter).__name__ == "RedactingFormatter" and type(formatter.inner).__name__ != "RedactingFormatter"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 404, 429, 400, 500])
+async def test_google_error_messages_carry_no_ids(status):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"error": {"code": status, "message": "synthetic"}})
+
+    client = GoogleBusinessProfileClient(get_settings(), http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with pytest.raises(Exception) as exc:
+        await client.get_location(access_token=TOKEN, location_resource=f"locations/{LOCATION}")
+    message = getattr(exc.value, "message", str(exc.value))
+    assert _clean(str(exc.value)) and _clean(message) and "locations/<id>" in message
+
+
+@pytest.mark.asyncio
+async def test_transport_errors_carry_no_ids():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"cannot reach {request.url}")
+
+    client = GoogleBusinessProfileClient(get_settings(), http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with pytest.raises(Exception) as exc:
+        await client.get_location(access_token=TOKEN, location_resource=f"locations/{LOCATION}")
+    assert _clean(str(exc.value)) and "locations/<id>" in str(exc.value)
+
+
+def _mock_client(status: int) -> GoogleBusinessProfileClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"error": {"code": status, "message": "synthetic"}})
+
+    return GoogleBusinessProfileClient(get_settings(), http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+
+@pytest.mark.asyncio
+async def test_a_real_google_failure_logged_with_traceback_is_masked(isolated_logging, capsys):
+    configure_gmb_logging("gmb-service.test", "INFO")
+    try:
+        await _mock_client(403).get_location(access_token=TOKEN, location_resource=f"locations/{LOCATION}")
+    except Exception:
+        logging.getLogger("gmb-service.test").exception("gmb.sync_failed")
+    out = capsys.readouterr().out
+    assert "Traceback" in out and "google_api.error" in out and "locations/<id>" in out and _clean(out)
+
+
+@pytest.mark.asyncio
+async def test_api_error_responses_and_the_handler_log_are_masked(isolated_logging, capsys):
+    """The shared AppException handler returns the exception message to the client and logs it as `detail`."""
+    from fastapi import FastAPI
+
+    from sendlo_shared.exceptions.handlers import register_exception_handlers
+
+    configure_gmb_logging("gmb-service.test", "INFO")
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    @app.get("/probe")
+    async def probe():
+        await _mock_client(403).get_location(access_token=TOKEN, location_resource=f"locations/{LOCATION}")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        response = await http.get("/probe")
+    body = response.text
+    out = capsys.readouterr().out
+    assert response.status_code >= 400 and "locations/<id>" in body and _clean(body)
+    assert "app_exception" in out and "locations/<id>" in out and _clean(out)
+
+
+def test_paged_request_urls_in_structured_fields_are_masked(isolated_logging, capsys):
+    from app.services.google_client import _redact_url
+
+    url = f"https://mybusiness.googleapis.com/v4/accounts/{ACCOUNT}/locations/{LOCATION}/reviews?pageToken={PAGE_TOKEN}&access_token=ya29.SYNTHETIC"
+    configure_gmb_logging("gmb-service.test", "INFO")
+    logging.getLogger("gmb-service.test").error("google_api.error", extra={"google_error": {"url": url}, "url": _redact_url(url)})
+    out = capsys.readouterr().out
+    assert "accounts/<id>/locations/<id>" in out and "pageToken=<redacted>" in out and _clean(out)

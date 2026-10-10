@@ -25,10 +25,11 @@ from app.core.redis import redis_client
 from app.db.session import database
 from app.services.ai.remote_provider_config import shared_provider_config_cache
 from sendlo_shared.app_factory import create_app
-from sendlo_shared.logging import configure_logging, get_logger
+from app.core.log_privacy import configure_gmb_logging
+from sendlo_shared.logging import get_logger
 
 settings = get_settings()
-configure_logging(settings.service_name, settings.log_level)
+configure_gmb_logging(settings.service_name, settings.log_level)
 logger = get_logger("gmb-service.health")
 
 

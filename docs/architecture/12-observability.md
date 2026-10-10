@@ -9,6 +9,23 @@ all**, despite looking like they are from the settings surface:
   request/correlation-id context vars is live in every service —
   genuinely useful today, and the foundation any tracing work should sit
   on top of rather than replace.
+- **gmb-service log privacy** (gmb processes only; other services are
+  unchanged): every gmb entry point calls
+  `app.core.log_privacy.configure_gmb_logging`. This wraps the shared
+  formatter so each finished line is redacted before it is written:
+  - Google resource ids become `accounts/<id>`, `locations/<id>`, ….
+  - Page tokens, OAuth tokens and Bearer values become `<redacted>`.
+  - This covers the message, `extra` fields and tracebacks.
+
+  It also caps third-party loggers, even at `LOG_LEVEL=DEBUG`:
+  - `httpx`/`httpcore` at WARNING (httpx logs every request URL,
+    including `pageToken`, at INFO).
+  - `openai` at INFO (the SDK logs request bodies at DEBUG).
+
+  Google error messages, which the shared handler also returns in API
+  error bodies, carry the same masked URL. The 8 GMB containers use
+  `json-file` rotation (`x-gmb-logging`: 20 MB × 5 in
+  `docker-compose.yml`).
 - **`ENABLE_TRACING`/`ENABLE_METRICS` feature flags exist in
   `BaseServiceSettings`**, and `sendlo_shared.tracing`/`sendlo_shared.metrics`
   are real, imported modules — but both are **explicit no-op

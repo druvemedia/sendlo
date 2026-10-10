@@ -73,6 +73,7 @@ from urllib.parse import urlencode
 import httpx
 
 from app.core.config import Settings
+from app.core.log_privacy import redact_google
 from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.logging import get_logger
 
@@ -93,7 +94,9 @@ _TOKEN_PARAM_RE = re.compile(r"((?:access_token|refresh_token|client_secret)=)[^
 
 
 def _redact_url(url: str) -> str:
-    return _TOKEN_PARAM_RE.sub(rf"\1{_REDACTED}", url)
+    """Tokens AND Google resource ids/page tokens (log-privacy): the account/location/review ids in a
+    path identify a customer's business and never belong in a log line or an error message."""
+    return redact_google(_TOKEN_PARAM_RE.sub(rf"\1{_REDACTED}", url))
 
 
 _MAX_DIAGNOSTIC_LENGTH = 200
@@ -449,12 +452,12 @@ class GoogleBusinessProfileClient:
                     not_found_error=not_found_error,
                 )
             raise ExternalServiceException(
-                f"Google API request to {url} failed (status={exc.response.status_code}): "
+                f"Google API request to {_redact_url(url)} failed (status={exc.response.status_code}): "
                 f"{_safe_google_error_detail(exc.response)}"
             ) from exc
         except httpx.HTTPError as exc:
-            logger.error("google_api.transport_error", extra={"url": _redact_url(url), "error": str(exc)})
-            raise ExternalServiceException(f"Google API request to {url} failed: {exc}") from exc
+            logger.error("google_api.transport_error", extra={"url": _redact_url(url), "error": _redact_url(str(exc))})
+            raise ExternalServiceException(f"Google API request to {_redact_url(url)} failed: {_redact_url(str(exc))}") from exc
         if response.status_code == 204 or not response.content:
             return {}
         try:
@@ -469,7 +472,7 @@ class GoogleBusinessProfileClient:
             # there is no status to classify), same as any other
             # transport-shape failure `_request` already maps.
             logger.error("google_api.malformed_response", extra={"url": _redact_url(url)})
-            raise ExternalServiceException(f"Google API response from {url} was not valid JSON") from exc
+            raise ExternalServiceException(f"Google API response from {_redact_url(url)} was not valid JSON") from exc
 
     def _raise_classified(
         self,
@@ -488,9 +491,9 @@ class GoogleBusinessProfileClient:
         docstring — but the classification logic itself is identical)."""
         detail = _safe_google_error_detail(response)
         if response.status_code == 401:
-            raise GoogleAuthExpiredError(f"Google rejected the access token (401) for {url}: {detail}")
+            raise GoogleAuthExpiredError(f"Google rejected the access token (401) for {_redact_url(url)}: {detail}")
         if response.status_code == 403:
-            raise GooglePermissionDeniedError(f"Google denied access (403) for {url}: {detail}")
+            raise GooglePermissionDeniedError(f"Google denied access (403) for {_redact_url(url)}: {detail}")
         if response.status_code == 404:
             if issubclass(not_found_error, GoogleReviewNotFoundError):
                 # Review-resource 404 (typed by the calling operation, see
@@ -498,16 +501,16 @@ class GoogleBusinessProfileClient:
                 raise not_found_error(
                     f"Google review resource not found (404) during {not_found_error.operation}: {detail}"
                 )
-            raise not_found_error(f"Google resource not found (404) for {url}: {detail}")
+            raise not_found_error(f"Google resource not found (404) for {_redact_url(url)}: {detail}")
         if response.status_code == 429:
             raise GoogleRateLimitedError(
-                f"Google rate limited (429) for {url}: {detail}",
+                f"Google rate limited (429) for {_redact_url(url)}: {detail}",
                 retry_after_seconds=_parse_retry_after(response),
             )
         if classify_invalid_request and response.status_code in (400, 422):
             google_status, field_paths = _extract_invalid_request_detail(response)
             raise GoogleInvalidRequestError(
-                f"Google rejected the request ({response.status_code}) for {url}: {detail}",
+                f"Google rejected the request ({response.status_code}) for {_redact_url(url)}: {detail}",
                 status_code=response.status_code,
                 google_status=google_status,
                 field_paths=field_paths,
@@ -791,8 +794,8 @@ class GoogleBusinessProfileClient:
         try:
             response = await self._http.get(url, params=params, headers=self._auth_headers(access_token))
         except httpx.HTTPError as exc:
-            logger.error("google_api.transport_error", extra={"url": _redact_url(url), "error": str(exc)})
-            raise ExternalServiceException(f"Google reviews.list request failed: {exc}") from exc
+            logger.error("google_api.transport_error", extra={"url": _redact_url(url), "error": _redact_url(str(exc))})
+            raise ExternalServiceException(f"Google reviews.list request failed: {_redact_url(str(exc))}") from exc
 
         if response.status_code == 200:
             if not response.content:
@@ -812,7 +815,7 @@ class GoogleBusinessProfileClient:
                 # failure (see `ReviewSyncService._fetch_page_with_retry`).
                 logger.error("google_api.malformed_response", extra={"url": _redact_url(url)})
                 raise ExternalServiceException(
-                    f"Google reviews.list response from {url} was not valid JSON"
+                    f"Google reviews.list response from {_redact_url(url)} was not valid JSON"
                 ) from exc
 
         self._log_error(url=url, response=response)

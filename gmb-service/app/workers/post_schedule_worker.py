@@ -43,7 +43,8 @@ from app.services.gmb_post_schedule_service import GmbPostScheduleService
 from app.services.image.image_storage import MinioPostImageStore
 from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.health import run_heartbeat
-from sendlo_shared.logging import configure_logging, get_logger
+from app.core.log_privacy import configure_gmb_logging
+from sendlo_shared.logging import get_logger
 
 logger = get_logger("gmb-service.post_schedule_worker")
 
@@ -154,7 +155,7 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.post-schedule-worker", settings.log_level)
+    configure_gmb_logging(f"{settings.service_name}.post-schedule-worker", settings.log_level)
 
     heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=database.check_connection))
     logger.info(
