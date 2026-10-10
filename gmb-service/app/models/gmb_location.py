@@ -151,10 +151,13 @@ class GmbLocation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # this section (profile fields AND the two resource identifiers
     # above), per the locked "one shared timestamp, not one per field"
     # decision. NULL means "nothing currently cached" (never synced, or
-    # already cleared by expiry) — there is nothing to expire. Set to
-    # `now + gmb_profile_content_retention_days` on every successful
-    # discovery upsert or profile sync; NEVER extended by a failed
-    # attempt (see `GmbLocationRepository`).
+    # already cleared by expiry) — there is nothing to expire.
+    # GMB-RETENTION-1: set on every successful discovery upsert or profile
+    # sync to the EARLIEST fetch time of the Content the row still holds
+    # (`min(last_synced_at, last_profile_synced_at)`) + retention, so a
+    # partial refresh never extends older Content; NEVER extended by a
+    # failed attempt (see `GmbLocationRepository`). The review-sync worker
+    # re-runs discovery and the profile sync weekly to keep both fresh.
     google_content_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     display_name: Mapped[str | None] = mapped_column(String(255), nullable=True)

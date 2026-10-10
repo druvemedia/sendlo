@@ -122,8 +122,10 @@ async def test_refresh_resets_expiry_only_after_a_new_success(db_session):
         content_expires_at=new_expiry,
     )
 
-    assert location.google_content_expires_at == new_expiry
-    assert location.google_content_expires_at != original_expiry
+    # GMB-RETENTION-1: a later profile sync re-arms the clock, but only up to the
+    # earliest held fetch — the discovery (account id) from the helper, not `later`.
+    assert location.google_content_expires_at == location.last_synced_at + timedelta(days=30)
+    assert location.google_content_expires_at < new_expiry
 
 
 async def test_expired_content_is_fully_cleared_on_read(db_session):

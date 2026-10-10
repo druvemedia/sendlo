@@ -29,15 +29,16 @@ class GmbLocationRepository:
         address: str | None,
         is_verified: bool | None,
         synced_at: datetime,
-        content_expires_at: datetime,
+        content_expires_at: datetime | None,
     ) -> GmbLocation:
         """`content_expires_at` (GMB-2 compliance fix): discovery writes
         Business Profile API Content too (`display_name`/`address`/
-        `is_verified`, plus the resource identifiers themselves) — every
-        successful discovery pass extends the SAME shared
-        `google_content_expires_at` clock a full profile sync uses (see
-        `GmbLocation`'s module docstring: one shared timestamp governs
-        every Content column on this row, by design, not per-field).
+        `is_verified`, plus the resource identifiers themselves). One shared
+        `google_content_expires_at` governs every Content column on this row;
+        GMB-RETENTION-1: it runs from the EARLIEST fetch of the Content the row
+        still holds, so a discovery pass never extends older profile-only
+        Content (`content_expires_at` is `synced_at + retention`; only the
+        retention length is taken from it).
         """
         stmt = select(GmbLocation).where(
             GmbLocation.gmb_account_id == gmb_account_id,
@@ -61,8 +62,23 @@ class GmbLocationRepository:
         # an actual new value.
         if is_verified is not None:
             location.is_verified = is_verified
+        # GMB-RETENTION-1: discovery re-fetches only the discovery group. Profile-only
+        # Content keeps its own (older) fetch time and must never be extended by it:
+        # already past retention -> cleared now and re-synced; otherwise the shared
+        # clock runs from the EARLIER of the two fetches.
+        retention = content_expires_at - synced_at if content_expires_at is not None else None
+        profile_fetched_at = None
+        if retention is not None and self._holds_profile_only_content(location):
+            if location.last_profile_synced_at + retention <= synced_at:
+                for field in self._PROFILE_ONLY_FIELDS:
+                    setattr(location, field, None)
+                location.profile_sync_status = GmbProfileSyncStatus.PENDING
+            else:
+                profile_fetched_at = location.last_profile_synced_at
         location.last_synced_at = synced_at
-        location.google_content_expires_at = content_expires_at
+        location.google_content_expires_at = (
+            None if retention is None else min(synced_at, profile_fetched_at or synced_at) + retention
+        )
         # A fresh, successful discovery pass just proved this row's
         # Content is current again — it can no longer be "EXPIRED"
         # (whether or not a full profile sync has ever run for it).
@@ -283,9 +299,9 @@ class GmbLocationRepository:
         overwrite a newer one's data with older data (GMB-2 concurrency
         requirement: timestamps/status must not move backward).
 
-        `content_expires_at` (compliance fix): a fresh successful fetch
-        always sets a brand-new expiry `synced_at + retention_days` — the
-        caller computes it (this repository has no `Settings` dependency,
+        `content_expires_at` (compliance fix): `synced_at + retention_days`;
+        GMB-RETENTION-1 caps the new expiry at the last discovery + retention
+        while discovery-only Content is held — the caller computes it (this repository has no `Settings` dependency,
         matching `save_review_sync_result`'s existing convention of
         taking `next_sync_at` as a parameter rather than reading config
         itself). Never extended by a failed attempt — see
@@ -310,7 +326,14 @@ class GmbLocationRepository:
         location.place_id = place_id
         location.service_items = service_items
         location.last_profile_synced_at = synced_at
-        location.google_content_expires_at = content_expires_at
+        # GMB-RETENTION-1: `locations.get` does not re-fetch the discovery-only Content
+        # (the account resource, `is_verified`), so the clock runs from the EARLIER of
+        # this fetch and the last discovery while that Content is held.
+        discovered_at = location.last_synced_at if location.google_account_resource is not None else None
+        location.google_content_expires_at = (
+            None if content_expires_at is None
+            else min(synced_at, discovered_at or synced_at) + (content_expires_at - synced_at)
+        )
         location.profile_sync_status = GmbProfileSyncStatus.OK
         location.profile_sync_error = None
         await self._session.flush()
@@ -337,6 +360,25 @@ class GmbLocationRepository:
     # derived reflectively) so it's obvious at a glance exactly what gets
     # cleared, and so a future new Content column must be added here
     # deliberately, not silently retained forever by omission.
+    #: Content only `locations.get` (profile sync) writes — discovery never re-fetches it.
+    _PROFILE_ONLY_FIELDS: tuple[str, ...] = (
+        "phone_number",
+        "website_uri",
+        "primary_category_name",
+        "regular_hours",
+        "business_status",
+        "place_id",
+        "service_items",
+    )
+
+    @classmethod
+    def _holds_profile_only_content(cls, location: GmbLocation) -> bool:
+        return (
+            location.last_profile_synced_at is not None
+            and location.profile_sync_status != GmbProfileSyncStatus.EXPIRED
+            and any(getattr(location, f) is not None for f in cls._PROFILE_ONLY_FIELDS)
+        )
+
     _CONTENT_FIELDS: tuple[str, ...] = (
         "display_name",
         "address",

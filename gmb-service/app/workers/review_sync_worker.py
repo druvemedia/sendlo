@@ -12,7 +12,8 @@ OpenAI, never generates or publishes a reply, never touches usage.
 GMB-CONNECTION-1 adds one read-only side duty, because this worker already
 visits exactly the right locations on a short cadence: refreshing a
 location's Google profile (`LocationService.refresh_profile`) before its
-30-day Content expiry — see `profile_refresh_due` below.
+30-day Content expiry — see `profile_refresh_due` below. GMB-RETENTION-1
+adds the same for discovery (`discovery_refresh_due`), once per account.
 
 Runs as its own process (see `__main__` below / the
 `gmb-review-sync-worker` service in docker-compose), separate from the API
@@ -112,15 +113,19 @@ async def _sync_one_location(location_id, *, settings: Settings) -> None:
             )
             return
 
+        location_service = LocationService(
+            settings=settings,
+            gmb_account_repo=account_repo,
+            gmb_location_repo=location_repo,
+            google_client=google_client,
+            oauth_service=oauth_service,
+        )
+        if settings.gmb_profile_refresh_enabled and discovery_refresh_due(location, now=utcnow(), settings=settings):
+            if await _claim_profile_refresh(location.gmb_account_id, settings=settings, prefix=_DISCOVERY_REFRESH_CLAIM_PREFIX):
+                await _refresh_discovery(session, location_service, account=account, location=location)
+
         if settings.gmb_profile_refresh_enabled and profile_refresh_due(location, now=utcnow(), settings=settings):
             if await _claim_profile_refresh(location.id, settings=settings):
-                location_service = LocationService(
-                    settings=settings,
-                    gmb_account_repo=account_repo,
-                    gmb_location_repo=location_repo,
-                    google_client=google_client,
-                    oauth_service=oauth_service,
-                )
                 await location_service.refresh_profile(location)
                 # Committed on its own so an unexpected review-sync crash
                 # below (which rolls this session back) cannot discard a
@@ -155,18 +160,59 @@ def profile_refresh_due(location: GmbLocation, *, now: datetime, settings: Setti
     return last is None or now - last >= timedelta(days=settings.gmb_profile_refresh_interval_days)
 
 
-async def _claim_profile_refresh(location_id, *, settings: Settings) -> bool:
-    """At most one refresh attempt per location per backoff window, across
-    every worker process. Fails open: a Redis outage must not stop refreshes
-    — the worst case is one extra `locations.get` per pass."""
+async def _claim_profile_refresh(key_id, *, settings: Settings, prefix: str = _PROFILE_REFRESH_CLAIM_PREFIX) -> bool:
+    """At most one refresh attempt per location (profile) or per account
+    (discovery) per backoff window, across every worker process. Fails open:
+    a Redis outage must not stop refreshes — the worst case is one extra
+    Google read per pass."""
     try:
         return await redis_client.acquire_idempotency_lock(
-            f"{_PROFILE_REFRESH_CLAIM_PREFIX}:{location_id}",
+            f"{prefix}:{key_id}",
             ttl_seconds=settings.gmb_profile_refresh_failure_backoff_seconds,
         )
     except Exception:  # noqa: BLE001 - fail open, see docstring
-        logger.warning("gmb_profile_refresh.claim_unavailable", extra={"gmb_location_id": str(location_id)})
+        logger.warning("gmb_profile_refresh.claim_unavailable", extra={"claim": prefix, "id": str(key_id)})
         return True
+
+
+# GMB-RETENTION-1: the retention clock runs from the EARLIEST fetch of the
+# Content a row holds, and `locations.get` cannot renew the discovery-only
+# Content (the account resource, `is_verified`). So discovery — previously
+# manual only — is re-run for the account here on the same weekly cadence;
+# without it an active location would expire 30 days after its owner last
+# opened the locations list. Unchanged `discover_locations`: same Google
+# calls, same upsert (a location newly added on Google appears disabled).
+_DISCOVERY_REFRESH_CLAIM_PREFIX = "gmb-discovery-refresh"
+
+
+def discovery_refresh_due(location: GmbLocation, *, now: datetime, settings: Settings) -> bool:
+    if location.google_location_resource is None:
+        return False
+    expires_at = location.google_content_expires_at
+    if expires_at is not None and expires_at - now <= timedelta(
+        seconds=settings.gmb_profile_refresh_min_remaining_seconds
+    ):
+        return False
+    last = location.last_synced_at
+    return last is None or now - last >= timedelta(days=settings.gmb_profile_refresh_interval_days)
+
+
+async def _refresh_discovery(session, location_service: LocationService, *, account, location: GmbLocation) -> None:
+    """Never raises: a failed re-discovery (auth, rate limit, Google error) is
+    logged and rolled back to its savepoint; review sync continues and the
+    claim throttles the next attempt."""
+    try:
+        async with session.begin_nested():
+            await location_service.discover_locations(user_id=account.user_id, account_id=account.id)
+        await session.commit()
+        logger.info("gmb_discovery_refresh.succeeded", extra={"gmb_account_id": str(account.id)})
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        logger.warning("gmb_discovery_refresh.failed", extra={"gmb_account_id": str(account.id),
+                                                               "error_type": type(exc).__name__})
+        # The savepoint rollback expires whatever it touched; reload before
+        # review sync reads these rows again (no implicit IO in async).
+        await session.refresh(account)
+        await session.refresh(location)
 
 
 def _log_profile_refresh_outcome(location: GmbLocation) -> None:

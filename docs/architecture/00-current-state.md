@@ -167,7 +167,7 @@ doc's original "21 workers" count; worker names verified against
 | `capability-cache-consumer` | automation | Rebuilds capability/entitlement Redis cache |
 | `payment-outbox-worker` | payment | Dispatches Razorpay webhook events → domain events |
 | `subscription-worker` | payment | Reconciliation safety net (missed webhooks, grace/period sweeps) |
-| `gmb-review-sync-worker` | gmb | Polls Google for new/changed reviews; GMB-CONNECTION-1: also refreshes an enabled location's Google profile (`locations.get`) every `GMB_PROFILE_REFRESH_INTERVAL_DAYS` so its 30-day Content clock never runs out while enabled |
+| `gmb-review-sync-worker` | gmb | Polls Google for new/changed reviews; GMB-CONNECTION-1: also refreshes an enabled location's Google profile (`locations.get`) every `GMB_PROFILE_REFRESH_INTERVAL_DAYS`; GMB-RETENTION-1: also re-runs discovery for the account on the same cadence (once per account), because the Content clock now runs from the EARLIEST fetch of the Content a row holds — together they keep an enabled location's 30-day clock from running out |
 | `usage-event-consumer` | usage | Ledgers `automation.matched`/`dm.sent`/`public_reply.sent` |
 | `analytics-event-consumer` | analytics | Ingests 27 event types into `raw_events` |
 | `analytics-aggregation-worker` | analytics | Hourly rollup into daily metric tables |
