@@ -335,6 +335,16 @@ def test_google_updated_diff_mask_is_a_high_risk():
     assert score_audit(findings).risk_gate == "HIGH"
 
 
+def test_google_updated_output_only_metadata_is_not_a_risk():
+    # Live 2026-10-10: Google's diffMask included "metadata" (output-only) next to real fields.
+    only_meta = run_checks(build_snapshot(google_updated={"diffMask": "metadata"}))
+    f = _by_check(only_meta)["RSK_005"]
+    assert f.outcome == Outcome.PASS and f.values["fields_changed_by_google"] == []
+    assert score_audit(only_meta).risk_gate == "NONE"
+    mixed = _by_check(run_checks(build_snapshot(google_updated={"diffMask": "metadata,phoneNumbers"})))["RSK_005"]
+    assert mixed.outcome == Outcome.FAIL and mixed.values["fields_changed_by_google"] == ["phoneNumbers"]
+
+
 def test_name_stuffing_is_flagged_never_failed():
     p = raw_profile()
     p["title"] = "Skyra | Best Beauty Salon in Vashi"

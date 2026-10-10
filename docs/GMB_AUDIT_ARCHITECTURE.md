@@ -50,7 +50,7 @@ written to the sync tables.
 |---|---|---|
 | PROFILE | Business Information v1 `locations.get` with the audit `readMask` (adds description, service area, special/more hours, opening date, full metadata, labels, language) | The enable/refresh profile sync keeps its own narrower mask (boundary-tested) |
 | CATEGORIES | `categories:batchGet` (`view=FULL`) | Google's own service types and more-hours types for the profile's categories. These are the **only** source of "missing service" candidates |
-| GOOGLE_UPDATED | `locations.getGoogleUpdated` | `diffMask` = fields Google changed (owner review needed) |
+| GOOGLE_UPDATED | `locations.getGoogleUpdated` | `diffMask` = fields Google changed (owner review needed). Output-only `metadata`/`name` entries (Google lists `metadata` live) are dropped — the owner cannot review them |
 | ATTRIBUTES | `locations.getAttributes` + `attributes.list?parent=` | Set vs available attributes |
 | REVIEWS | v4 `reviews.list`, ≤ `GMB_AUDIT_REVIEW_MAX_PAGES` × 50 | Total count and average rating come from Google's summary fields; page cap → `TRUNCATED` (confidence 0.8) |
 | LOCAL_POSTS | v4 `localPosts.list` (new `list_local_posts_for_audit`) | Every post on the profile, Sendlo-made or not |

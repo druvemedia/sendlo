@@ -427,8 +427,21 @@ def _mask(value) -> list[str]:
     return sorted({part.strip() for part in value.split(",") if part.strip()})
 
 
+# Output-only `Location` fields: Google lists them in `diffMask` (seen live 2026-10-10:
+# "metadata,phoneNumbers"), but the owner cannot review or accept them, so they are
+# never "Google updates awaiting review".
+_OUTPUT_ONLY_FIELDS = ("metadata", "name")
+
+
+def _reviewable(fields: list[str]) -> list[str]:
+    return [f for f in fields if f.split(".", 1)[0] not in _OUTPUT_ONLY_FIELDS]
+
+
 def parse_google_updated(raw: dict) -> GoogleUpdated:
-    return GoogleUpdated(diff_fields=_mask(raw.get("diffMask")), pending_fields=_mask(raw.get("pendingMask")))
+    return GoogleUpdated(
+        diff_fields=_reviewable(_mask(raw.get("diffMask"))),
+        pending_fields=_reviewable(_mask(raw.get("pendingMask"))),
+    )
 
 
 def parse_attributes(set_raw: dict, available_raw: list[dict]) -> Attributes:

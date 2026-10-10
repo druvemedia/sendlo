@@ -45,6 +45,8 @@ def test_catalog_and_google_updated_masks():
     assert c.service_types == {"a": "A"} and c.more_hours_types == ["DELIVERY"]
     g = parse_google_updated({"diffMask": "websiteUri, phoneNumbers", "pendingMask": ""})
     assert g.diff_fields == ["phoneNumbers", "websiteUri"] and g.pending_fields == []
+    g = parse_google_updated({"diffMask": "metadata,phoneNumbers,metadata.mapsUri,name", "pendingMask": "metadata"})
+    assert g.diff_fields == ["phoneNumbers"] and g.pending_fields == []
 
 
 def test_attribute_ids_are_normalised():
