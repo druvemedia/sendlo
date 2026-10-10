@@ -16,8 +16,8 @@ from dataclasses import dataclass, field
 
 from app.services.audit.snapshot import AuditSnapshot, Source
 
-CATALOG_VERSION = "2026.10.1"
-ENGINE_VERSION = "1.0.0"
+CATALOG_VERSION = "2026.10.2"
+ENGINE_VERSION = "1.1.0"
 
 
 class Outcome(str, enum.Enum):

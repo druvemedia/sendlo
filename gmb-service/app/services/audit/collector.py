@@ -21,6 +21,7 @@ from app.models.gmb_location import GmbLocation
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.gmb_owner_service_repository import GmbOwnerServiceRepository
 from app.services.audit.snapshot import (
+    ActionLinks,
     AuditSnapshot,
     Media,
     Performance,
@@ -30,15 +31,18 @@ from app.services.audit.snapshot import (
     Source,
     SourceResult,
     SourceState,
+    Verification,
     parse_attributes,
     parse_catalog,
     parse_daily_metrics,
+    parse_action_links,
     parse_google_updated,
     parse_keywords,
     parse_media_item,
     parse_post,
     parse_profile,
     parse_review,
+    parse_verification,
 )
 from app.services.google_client import (
     GoogleAuthExpiredError,
@@ -67,6 +71,10 @@ _AUDIT_GOOGLE_METHODS = (
     "get_customer_media_count",
     "fetch_daily_metrics",
     "list_search_keywords_monthly",
+    "get_voice_of_merchant_state",
+    "list_verifications",
+    "list_place_action_links",
+    "list_place_action_types_for_location",
 )
 
 PERFORMANCE_METRICS = (
@@ -80,9 +88,32 @@ PERFORMANCE_METRICS = (
     "BUSINESS_BOOKINGS",
 )
 # Performance data lags a few days; history is requested far enough back for a
-# year-over-year comparison of the latest 28 days.
+# year-over-year comparison of the latest 28 days (364 + 28 days, plus margin).
+# One request covers every metric; Google serves up to 18 months of history.
 _PERFORMANCE_LAG_DAYS = 3
 _PERFORMANCE_HISTORY_DAYS = 400
+# Search keywords: Google aggregates each requested month range into ONE total
+# per term, so a trend needs two separate equal ranges.
+_KEYWORD_PERIOD_MONTHS = 3
+_VERIFICATION_MAX_PAGES = 3
+_ACTION_LINK_MAX_PAGES = 3
+
+
+def _months_back(month: date, n: int) -> date:
+    """First day of the month `n` months before `month` (a first-of-month date)."""
+    y, m = divmod(month.year * 12 + (month.month - 1) - n, 12)
+    return date(y, m + 1, 1)
+
+
+def _optional_api_failure(exc: Exception) -> tuple[SourceState, str]:
+    """An optional API's 403 means it is not enabled / not permitted for this
+    project or location -> UNAVAILABLE (not a failed audit, not a profile issue)."""
+    if isinstance(exc, GooglePermissionDeniedError):
+        text = str(exc).lower()
+        if "disabled" in text or "has not been used" in text or "service_disabled" in text:
+            return SourceState.UNAVAILABLE, "api_not_enabled"
+        return SourceState.UNAVAILABLE, "permission_denied"
+    return _classify(exc)
 
 
 def _classify(exc: Exception) -> tuple[SourceState, str]:
@@ -194,12 +225,35 @@ class AuditCollector:
             try:
                 snap.performance = await self._performance(bare, today=now.date())
                 sources[Source.PERFORMANCE] = SourceResult(SourceState.OK, fetched_at=_now())
-            except GooglePermissionDeniedError:
-                # 403 here almost always means the Performance API is not
-                # enabled for the project (or the role cannot read it).
-                sources[Source.PERFORMANCE] = SourceResult(SourceState.UNAVAILABLE, "performance_permission_denied")
+            except GooglePermissionDeniedError as exc:
+                # 403: the Performance API is not enabled for the project, or the
+                # role cannot read it.
+                state, reason = _optional_api_failure(exc)
+                sources[Source.PERFORMANCE] = SourceResult(state, "performance_" + reason)
             except ExternalServiceException as exc:
                 sources[Source.PERFORMANCE] = SourceResult(*_classify(exc))
+
+        # --- VERIFICATION (GMB-AUDIT-2, read-only) --------------------------
+        if not self._settings.gmb_audit_verification_enabled:
+            sources[Source.VERIFICATION] = SourceResult(SourceState.UNAVAILABLE, "verification_disabled")
+        else:
+            try:
+                snap.verification = await self._verification(bare)
+                sources[Source.VERIFICATION] = SourceResult(SourceState.OK, fetched_at=_now())
+            except ExternalServiceException as exc:
+                sources[Source.VERIFICATION] = SourceResult(*_optional_api_failure(exc))
+                logger.warning("gmb_audit.source_failed", extra={"source": "VERIFICATION", "error_type": type(exc).__name__})
+
+        # --- ACTION LINKS (GMB-AUDIT-2, read-only) --------------------------
+        if not self._settings.gmb_audit_place_actions_enabled:
+            sources[Source.ACTION_LINKS] = SourceResult(SourceState.UNAVAILABLE, "place_actions_disabled")
+        else:
+            try:
+                snap.action_links = await self._action_links(bare)
+                sources[Source.ACTION_LINKS] = SourceResult(SourceState.OK, fetched_at=_now())
+            except ExternalServiceException as exc:
+                sources[Source.ACTION_LINKS] = SourceResult(*_optional_api_failure(exc))
+                logger.warning("gmb_audit.source_failed", extra={"source": "ACTION_LINKS", "error_type": type(exc).__name__})
 
         # --- SENDLO CONFIGURATION (optional enrichment, never Google) -------
         snap.sendlo = await self._sendlo_config(location, account)
@@ -292,24 +346,71 @@ class AuditCollector:
             )
         )
         perf = Performance(daily=parse_daily_metrics(raw or {}), start=start, end=end)
-        # Last three complete months of search keywords (monthly granularity).
-        first_of_month = end.replace(day=1)
-        kw_end = first_of_month - timedelta(days=1)
-        kw_start = (kw_end.replace(day=1) - timedelta(days=60)).replace(day=1)
-        pages = []
-        page_token = None
-        for _ in range(3):
+        # Search keywords, monthly granularity: the last complete months and the
+        # equal period before them. The current period is required; a failed
+        # previous period only removes the comparison.
+        last_month = end.replace(day=1) - timedelta(days=1)
+        cur_first = _months_back(last_month.replace(day=1), _KEYWORD_PERIOD_MONTHS - 1)
+        prev_last = cur_first - timedelta(days=1)
+        prev_first = _months_back(prev_last.replace(day=1), _KEYWORD_PERIOD_MONTHS - 1)
+        perf.keywords, truncated = await self._keyword_period(bare, cur_first, last_month)
+        perf.keyword_months = (cur_first, last_month.replace(day=1))
+        perf.keywords_truncated = truncated
+        try:
+            perf.previous_keywords, perf.previous_keywords_truncated = await self._keyword_period(bare, prev_first, prev_last)
+            perf.previous_keyword_months = (prev_first, prev_last.replace(day=1))
+        except ExternalServiceException as exc:
+            logger.warning("gmb_audit.previous_keywords_failed", extra={"error_type": type(exc).__name__})
+        return perf
+
+    async def _keyword_period(self, bare: str, start: date, end: date) -> tuple[list, bool]:
+        pages, page_token = [], None
+        for _ in range(self._settings.gmb_audit_keyword_max_pages):
             data = await self._call(
                 lambda t, pt=page_token: self._google.list_search_keywords_monthly(
-                    access_token=t, location_resource=bare, start=kw_start, end=kw_end, page_token=pt
+                    access_token=t, location_resource=bare, start=start, end=end, page_token=pt
                 )
             )
             pages.append(data or {})
             page_token = (data or {}).get("nextPageToken")
             if not page_token:
                 break
-        perf.keywords = parse_keywords(pages)
-        return perf
+        return parse_keywords(pages), bool(page_token)
+
+    async def _paged(self, fetch, max_pages: int) -> list[dict]:
+        pages, page_token = [], None
+        for _ in range(max_pages):
+            data = await self._call(lambda t, pt=page_token: fetch(t, pt))
+            pages.append(data or {})
+            page_token = (data or {}).get("nextPageToken")
+            if not page_token:
+                break
+        return pages
+
+    async def _verification(self, bare: str) -> Verification:
+        state = await self._call(lambda t: self._google.get_voice_of_merchant_state(access_token=t, location_resource=bare))
+        try:
+            history = await self._paged(
+                lambda t, pt: self._google.list_verifications(access_token=t, location_resource=bare, page_token=pt),
+                _VERIFICATION_MAX_PAGES,
+            )
+        except ExternalServiceException:
+            history = None  # the state alone is enough for the checks
+        return parse_verification(state or {}, history)
+
+    async def _action_links(self, bare: str) -> ActionLinks:
+        links = await self._paged(
+            lambda t, pt: self._google.list_place_action_links(access_token=t, location_resource=bare, page_token=pt),
+            _ACTION_LINK_MAX_PAGES,
+        )
+        try:
+            types = await self._paged(
+                lambda t, pt: self._google.list_place_action_types_for_location(access_token=t, location_resource=bare, page_token=pt),
+                _ACTION_LINK_MAX_PAGES,
+            )
+        except ExternalServiceException:
+            types = None  # without Google's applicable types, missing links are never judged
+        return parse_action_links(links, types)
 
     async def _sendlo_config(self, location: GmbLocation, account: GmbAccount) -> SendloConfig:
         context = await self._contexts.get_by_location_id(location.id)

@@ -27,6 +27,7 @@ from app.services.audit.ai import AuditAnalyzer, build_ai_input, finding_counts
 from app.services.audit.catalog import CATALOG_VERSION, ENGINE_VERSION
 from app.services.audit.collector import AuditCollector
 from app.services.audit.engine import run_checks
+from app.services.audit.presentation import keyword_summary, performance_summary
 from app.services.audit.registry import Outcome
 from app.services.audit.scoring import score_audit
 from app.services.audit.snapshot import Source, SourceState
@@ -36,6 +37,11 @@ from sendlo_shared.logging import get_logger
 logger = get_logger("gmb-service.audit")
 
 GOOGLE_SOURCES = tuple(s for s in Source if s is not Source.SENDLO_CONFIG)
+#: The profile's own Content. An audit needs at least one of these to be worth
+#: anything; Performance, Verification and Action Links are optional enrichment
+#: and never rescue an audit whose profile data could not be read.
+CORE_SOURCES = (Source.PROFILE, Source.CATEGORIES, Source.GOOGLE_UPDATED, Source.ATTRIBUTES,
+                Source.REVIEWS, Source.LOCAL_POSTS, Source.MEDIA)
 
 DISCLAIMER = (
     "This audit measures the health and completeness of your Google Business Profile and your own observed "
@@ -150,7 +156,7 @@ class GmbAuditRunner:
         except ExternalServiceException:
             # The access token itself could not be obtained/refreshed.
             return await self._fail(audit_id, token, "google_auth_failed")
-        if not any(snap.usable(s) for s in GOOGLE_SOURCES):
+        if not any(snap.usable(s) for s in CORE_SOURCES):
             return await self._fail(audit_id, token, "no_google_data")
 
         # ---- ANALYZING
@@ -205,6 +211,9 @@ class GmbAuditRunner:
                     "early_stage_profile": snap.early_stage,
                 },
                 "findings": {f.finding_id: f.evidence_dict() for f in findings},
+                # GMB-AUDIT-2: chart/table data (Google Content -> evidence tier only).
+                "performance": performance_summary(snap.performance),
+                "search_keywords": keyword_summary(snap.performance),
             },
             "ai_analysis": analysis.analysis,
             "evidence_expires_at": evidence_from + timedelta(days=self._settings.gmb_audit_evidence_retention_days),

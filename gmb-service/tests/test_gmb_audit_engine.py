@@ -35,7 +35,7 @@ def _run(**kw) -> dict[str, Finding]:
 
 # ------------------------------------------------------------------ catalogue
 def test_catalogue_size_and_integrity():
-    assert 95 <= len(CATALOG) <= 130
+    assert 95 <= len(CATALOG) <= 150
     ids = [s.check_id for s in CATALOG]
     assert len(ids) == len(set(ids))
     for spec in CATALOG:
@@ -196,7 +196,8 @@ def test_photo_categories_come_only_from_google_labels():
 def test_attribute_coverage():
     by = _run()
     assert by["ATT_001"].outcome == Outcome.PASS
-    assert by["ATT_002"].values == {"answered": 4, "available": 5, "coverage_pct": 80}
+    assert {k: by["ATT_002"].values[k] for k in ("answered", "available", "coverage_pct")} == {"answered": 4, "available": 5, "coverage_pct": 80}
+    assert len(by["ATT_002"].values["unanswered_examples"]) == 1
     assert by["ATT_003"].outcome == Outcome.PASS
 
 
@@ -379,20 +380,27 @@ def _perf(**kw):
                                       {"searchKeyword": "waxing near me", "insightsValue": {"threshold": "15"}}])
 
 
-def test_performance_available_is_scored_against_own_history():
+def test_performance_trends_are_observed_never_scored_as_defects():
+    """GMB-AUDIT-2: a 30% decline is reported with its periods, not failed."""
     findings = run_checks(build_snapshot(performance=_perf(recent_factor=0.7)))
     by = _by_check(findings)
-    assert by["PER_001"].outcome == Outcome.FAIL
-    assert by["PER_001"].values["change_pct"] == -30
-    assert by["PER_002"].outcome in (Outcome.FAIL, Outcome.PARTIAL)
-    assert by["PER_009"].outcome == Outcome.OBSERVED
+    for cid in ("PER_001", "PER_003", "PER_004", "PER_005", "PER_006"):
+        assert by[cid].outcome == Outcome.OBSERVED, cid
+    assert by["PER_001"].values["change_pct"] == -30 and by["PER_001"].values["direction"] == "down"
+    assert by["PER_001"].values["current_period"] == {"from": "2026-09-10", "to": "2026-10-07"}
+    assert by["PER_002"].outcome == Outcome.OBSERVED
+    assert by["KWD_001"].outcome == Outcome.OBSERVED
     # "waxing" appears nowhere on the profile text; "hair salon vashi" does.
     assert by["REL_007"].values["unreflected_keywords"] == ["waxing near me"]
     assert by["REL_007"].outcome == Outcome.PARTIAL
+    # Scored: the channels the profile offers produce actions.
+    for cid in ("PER_007", "PER_011", "PER_012"):
+        assert by[cid].outcome == Outcome.PASS, cid
     perf = next(d for d in score_audit(findings).domains if d.domain == Domain.PERFORMANCE)
-    assert perf.status == "SCORED"
+    assert perf.status == "SCORED" and perf.score == 100
 
 
-def test_flat_performance_passes():
+def test_flat_performance_is_flat():
     by = _by_check(run_checks(build_snapshot(performance=_perf(recent_factor=1.0))))
-    assert by["PER_001"].outcome == Outcome.PASS and by["PER_001"].values["change_pct"] == 0
+    assert by["PER_001"].outcome == Outcome.OBSERVED
+    assert by["PER_001"].values["change_pct"] == 0 and by["PER_001"].values["direction"] == "flat"

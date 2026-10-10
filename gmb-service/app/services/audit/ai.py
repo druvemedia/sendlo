@@ -30,10 +30,10 @@ from sendlo_shared.logging import get_logger
 
 logger = get_logger("gmb-service.audit_ai")
 
-AI_PROMPT_VERSION = "audit-2"
+AI_PROMPT_VERSION = "audit-3"
 MAX_TEXT = 600
 THEMES_CHECK = "REV_021"
-KEYWORD_CHECKS = ("PER_009", "PER_010", "REL_007")
+KEYWORD_CHECKS = ("KWD_001", "KWD_002", "KWD_003", "KWD_004", "REL_007")
 
 # ------------------------------------------------------------------ schema
 _STATEMENT = {
@@ -115,13 +115,22 @@ SYSTEM_PROMPT = (
     "PROFILE) — write a separate item for each domain.\n"
     "8. `review_themes` may only use the review excerpts provided; cite the theme finding id and the excerpt "
     "refs (R1, R2...) that support each theme. If there are no excerpts, return an empty list.\n"
-    "9. `keyword_insights` may only use the search-term findings provided; empty list if there are none.\n"
+    "9. `keyword_insights` cite ONLY the findings listed in `search_term_finding_ids`. When that list is not "
+    "empty, write 1-3 insights about what people search for and what the profile could reflect; when it is "
+    "empty, return an empty list.\n"
     "10. `sendlo_actions.feature` must be one of the sendlo_action keys attached to the cited findings.\n"
     "11. Findings marked OBSERVED on an early-stage profile are normal for a new business — present them as "
     "next steps, not failures. UNKNOWN means data was unavailable — say so, never guess.\n"
     "12. The business name is replaced by [business name] in the data; address the owner as 'you'/'your "
     "business' and never write the placeholder.\n"
-    "13. Plain, professional English; each text under 400 characters."
+    "13. Plain, professional English; each text under 400 characters.\n"
+    "14. Performance trends (impressions, calls, website clicks, direction requests) are OBSERVATIONS of the "
+    "business's own history: state the change and the period exactly as the finding gives it, and never "
+    "state or guess a cause. Impressions count how often the profile was shown — never call them a position.\n"
+    "15. Search terms with `below_threshold` have no exact count — never give a number for them.\n"
+    "16. Booking/ordering links: only say a link is missing or not a valid HTTPS link when a finding says so. "
+    "Sendlo never opens links, so never say a link is broken or does not work.\n"
+    "17. Verification: restate only the state the cited finding reports; never speculate about why."
 )
 
 
@@ -163,8 +172,11 @@ def build_ai_input(*, findings: list[Finding], score: AuditScore, primary_catego
             "recommendation": f.recommendation,
             "sendlo_action": (f.sendlo_action or {}).get("key"),
         })
+    search_term_ids = [f.finding_id for f in findings
+                       if f.check_id in KEYWORD_CHECKS and f.outcome not in (Outcome.NA, Outcome.UNKNOWN)]
     return {
         "business": {"primary_category": primary_category, "locality": locality, "early_stage_profile": early_stage},
+        "search_term_finding_ids": search_term_ids,
         "scores": _score_block(score, findings),
         "unavailable_data": unavailable_sources,
         "findings": items,
@@ -212,6 +224,10 @@ _RANKING_RE = re.compile(
 )
 _COMPETITOR_RE = re.compile(r"\bcompetitors?\b|\bcompetition\b|\brivals?\b", re.IGNORECASE)
 _PENALTY_RE = re.compile(r"\bpenal(ty|ties|i[sz]ed?|i[sz]ing)\b|\bbanned\b|\bsuspend(ed|ing|sion)?\b|\bblacklist", re.IGNORECASE)
+# Sendlo never visits a link, so no statement may claim one is broken.
+_UNVERIFIED_LINK_RE = re.compile(r"\b(broken|dead|not\s+working|doesn'?t\s+work|does\s+not\s+work)\b[^.]{0,40}\blinks?\b"
+                                 r"|\blinks?\b[^.]{0,40}\b((is|are)\s+(broken|dead|not\s+working)|does\s+not\s+work|doesn'?t\s+work"
+                                 r"|not\s+working)\b", re.IGNORECASE)
 _CONTACT_RE = re.compile(r"https?://|www\.|[\w.+-]+@[\w-]+\.[\w.]+|\+?\d[\d\s().-]{8,}\d")
 # A thousands-grouped number ("1,466") is ONE number; a plain list ("1,2") is not grouped.
 _NUMBER_RE = re.compile(r"(?<![\w.])(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?")
@@ -268,6 +284,8 @@ def _check_text(text, ctx: _Context, ids: list[str], *, action: bool, where: str
         raise AnalysisRejected(f"competitor_claim:{where}")
     if _PENALTY_RE.search(text):
         raise AnalysisRejected(f"penalty_claim:{where}")
+    if _UNVERIFIED_LINK_RE.search(text):
+        raise AnalysisRejected(f"unverified_link_claim:{where}")
     if _CONTACT_RE.search(text):
         raise AnalysisRejected(f"contact_detail:{where}")
     if "[business name]" in text.lower() or "[link]" in text.lower():

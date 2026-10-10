@@ -1958,6 +1958,10 @@ Architecture, check catalogue, scoring and retention: see [`GMB_AUDIT_ARCHITECTU
   - `source_status`, `finding_counts`
 - `business` (`name, primary_category, locality, early_stage_profile`) and `analysis` (the AI or template narrative, see the architecture doc §6). Both are present **only while `evidence_available` is true**.
 - `analysis_source` (`AI|TEMPLATE`), `evidence_expires_at`, `result_expires_at`, `disclaimer`.
+- GMB-AUDIT-2 (additive, optional — absent/null on older audits, when the source was unavailable, and once evidence expired):
+  - `performance`: `{granularity: "WEEK", data_through, history_from, series[], weeks: [{week_start, week_end, search_impressions, maps_impressions, calls, website_clicks, direction_requests, bookings}]}`. A `null` week value means no data — never render it as 0.
+  - `search_keywords`: `{granularity: "MONTH_RANGE", current: {months: {from_month, to_month}, terms_reported, more_terms_not_collected, top: [{keyword, impressions, below_threshold, threshold}]}, previous: {...} | null}`. `impressions` is null when Google reports only "below `threshold`".
+  - New `source_status` keys `VERIFICATION`, `ACTION_LINKS`; new finding areas `ACTIONS`, `SEARCH_TERMS`, `VERIFICATION`; keyword checks moved to `LOCAL_RELEVANCE` (`KWD_*`); Performance trend checks are `OBSERVED` with `direction` and period values.
 
 **Finding fields**
 

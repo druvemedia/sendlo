@@ -181,7 +181,7 @@ doc's original "21 workers" count; worker names verified against
 | `gmb-post-retention-worker` | gmb | GMB-7 Local Post content-retention sweep (GMB-12H-1: also clears expired Google resource ids in the `gmb_post_google_actions` audit trail) |
 | `gmb-post-schedule-worker` | gmb | GMB-10F one-time scheduled post publishing |
 | `gmb-post-series-worker` | gmb | GMB-10G recurring post-series materialization/generation |
-| `gmb-audit-worker` | gmb | GMB-AUDIT-1 Google Business Profile deep audit: claims queued audits, read-only Google collection, deterministic checks + AI analysis (template fallback), audit retention sweeps — see `docs/GMB_AUDIT_ARCHITECTURE.md` |
+| `gmb-audit-worker` | gmb | GMB-AUDIT-1/2 Google Business Profile deep audit: claims queued audits, read-only Google collection (Business Information, v4 reviews/posts/media, Performance, Verifications, Place Actions), deterministic checks + AI analysis (template fallback), audit retention sweeps — see `docs/GMB_AUDIT_ARCHITECTURE.md` |
 | `review-event-publisher` | review | Drains `review.review_outbox` → publishes `review.*` funnel events |
 | `review-retention-worker` | review | RC-7: redacts aged sessions' customer content + weak identifiers; prunes long-PUBLISHED `review_outbox` rows (Postgres-only; deletes no session row) |
 

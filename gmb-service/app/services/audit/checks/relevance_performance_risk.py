@@ -132,11 +132,20 @@ def rel_007(snap: AuditSnapshot) -> Result:
 
 
 # -------------------------------------------------------------- PERFORMANCE
+# GMB-AUDIT-2: trends are OBSERVED, never scored. Traffic moves for reasons the
+# audit cannot see (season, demand, Google's own changes), so a decline is an
+# observation with its exact periods — not a profile defect and never a cause.
+# What IS scored is whether a channel the profile offers (website, phone,
+# storefront) produces any customer action at all once there is enough traffic
+# to judge.
 PF = (Source.PERFORMANCE,)
 _PER = Domain.PERFORMANCE
 _IMPRESSIONS = ("BUSINESS_IMPRESSIONS_DESKTOP_MAPS", "BUSINESS_IMPRESSIONS_DESKTOP_SEARCH",
                 "BUSINESS_IMPRESSIONS_MOBILE_MAPS", "BUSINESS_IMPRESSIONS_MOBILE_SEARCH")
 _ACTIONS = ("CALL_CLICKS", "BUSINESS_DIRECTION_REQUESTS", "WEBSITE_CLICKS")
+#: Below this many impressions in 90 days, "no clicks" says nothing about the profile.
+_MIN_IMPRESSIONS_90D = 50
+_FLAT_PCT = 5
 
 
 def _sum(snap: AuditSnapshot, metrics, start: date, end: date) -> int:
@@ -148,6 +157,12 @@ def _sum(snap: AuditSnapshot, metrics, start: date, end: date) -> int:
     return total
 
 
+def _has_days(snap: AuditSnapshot, start: date, end: date) -> bool:
+    """Google returns a dated point for every day it has data (a zero day simply
+    has no value); a window with no points at all was not covered."""
+    return any(start <= d <= end for series in snap.performance.daily.values() for d in series)
+
+
 def _windows(snap: AuditSnapshot, days: int = 28):
     end = snap.performance.end
     cur = (end - timedelta(days=days - 1), end)
@@ -155,75 +170,102 @@ def _windows(snap: AuditSnapshot, days: int = 28):
     return cur, prev
 
 
+def _period(window) -> dict:
+    return {"from": window[0].isoformat(), "to": window[1].isoformat()}
+
+
+def _direction(change: int) -> str:
+    return "flat" if abs(change) < _FLAT_PCT else "up" if change > 0 else "down"
+
+
 def _trend(snap: AuditSnapshot, metrics, label: str) -> Result:
     if not snap.performance.end or not snap.performance.daily:
         return Result(Outcome.UNKNOWN, "No performance data")
     cur, prev = _windows(snap)
+    if not _has_days(snap, *prev):
+        return Result(Outcome.UNKNOWN, "No earlier period to compare with", {"current_period": _period(cur)})
     a, b = _sum(snap, metrics, *cur), _sum(snap, metrics, *prev)
-    values = {"last_28_days": a, "previous_28_days": b}
+    values = {"last_28_days": a, "previous_28_days": b, "current_period": _period(cur), "previous_period": _period(prev)}
     if a == 0 and b == 0:
-        return Result(Outcome.UNKNOWN, f"No {label} recorded in the last 56 days", values)
+        return observed(f"No {label} recorded in either 28-day period", **values)
     if b == 0:
-        return observed(f"{a} {label} in the last 28 days (none in the 28 days before)", **values)
+        return observed(f"{a} {label} in the last 28 days (none in the 28 days before)", **values, direction="up")
     change = round(100 * (a - b) / b)
-    values["change_pct"] = change
-    outcome = Outcome.PASS if change >= -5 else Outcome.PARTIAL if change >= -20 else Outcome.FAIL
-    return Result(outcome, f"{a} {label} in the last 28 days vs {b} in the 28 days before ({change:+d}%)", values)
+    values.update(change_pct=change, direction=_direction(change))
+    return observed(f"{a} {label} in the last 28 days vs {b} in the 28 days before ({change:+d}%)", **values)
+
+
+def _channel_check(snap: AuditSnapshot, metric: str, label: str) -> Result:
+    end = snap.performance.end
+    if not end or not snap.performance.daily:
+        return Result(Outcome.UNKNOWN, "No performance data")
+    start = end - timedelta(days=89)
+    impressions = _sum(snap, _IMPRESSIONS, start, end)
+    if impressions < _MIN_IMPRESSIONS_90D:
+        return Result(Outcome.UNKNOWN, f"Too few impressions in 90 days to judge {label} ({impressions})",
+                      {"impressions_90_days": impressions})
+    n = _sum(snap, (metric,), start, end)
+    return Result(Outcome.PASS if n else Outcome.FAIL, f"{n} {label} in the last 90 days from {impressions} impressions",
+                  {"count_90_days": n, "impressions_90_days": impressions, "period": _period((start, end))}, 0.7)
 
 
 @check("PER_001", domain=_PER, area="PERFORMANCE", severity=Severity.MEDIUM, title="Profile impressions trend",
-       description="Times the profile was shown on Google Search and Maps, last 28 days vs the 28 days before.",
-       rule="PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20%", evidence=("last_28_days", "previous_28_days", "change_pct"),
-       recommendation="If impressions fell, review recent profile changes and keep content fresh.", sources=PF)
+       description="Times the profile was shown on Google Search and Maps (unique users per day), last 28 days vs the 28 days before.",
+       rule="reported only (direction up/down/flat at +/-5%); never scored", evidence=("last_28_days", "previous_28_days", "change_pct"),
+       recommendation="Track impressions over time; a single period's change has many possible causes.", sources=PF, rule_version="2")
 def per_001(snap: AuditSnapshot) -> Result:
     return _trend(snap, _IMPRESSIONS, "profile impressions")
 
 
 @check("PER_002", domain=_PER, area="PERFORMANCE", severity=Severity.MEDIUM, title="Impressions compared with last year",
-       description="Last 28 days compared with the same 28 days a year earlier.", rule="PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20% (needs a year of data)",
-       evidence=("last_28_days", "same_period_last_year", "change_pct"), recommendation="Compare seasonal patterns before reacting to a year-on-year change.", sources=PF)
+       description="Last 28 days compared with the same 28 days a year earlier.", rule="reported only; UNKNOWN without a year of history",
+       evidence=("last_28_days", "same_period_last_year", "change_pct"), recommendation="Compare seasonal patterns before reacting to a year-on-year change.",
+       sources=PF, rule_version="2")
 def per_002(snap: AuditSnapshot) -> Result:
     perf = snap.performance
-    if not perf.end or not perf.start:
+    if not perf.end or not perf.start or not perf.daily:
         return Result(Outcome.UNKNOWN, "No performance data")
     cur, _ = _windows(snap)
     ly = (cur[0] - timedelta(days=364), cur[1] - timedelta(days=364))
-    if ly[0] < perf.start:
+    if ly[0] < perf.start or not _has_days(snap, *ly):
         return Result(Outcome.UNKNOWN, "Less than a year of performance history")
     a, b = _sum(snap, _IMPRESSIONS, *cur), _sum(snap, _IMPRESSIONS, *ly)
+    values = {"last_28_days": a, "same_period_last_year": b, "current_period": _period(cur), "last_year_period": _period(ly)}
     if b == 0:
-        return Result(Outcome.UNKNOWN, "No impressions recorded a year ago", {"last_28_days": a, "same_period_last_year": 0})
+        return observed(f"{a} impressions in the last 28 days; none in the same period last year", **values)
     change = round(100 * (a - b) / b)
-    outcome = Outcome.PASS if change >= -5 else Outcome.PARTIAL if change >= -20 else Outcome.FAIL
-    return Result(outcome, f"{a} impressions vs {b} in the same period last year ({change:+d}%)",
-                  {"last_28_days": a, "same_period_last_year": b, "change_pct": change})
+    return observed(f"{a} impressions vs {b} in the same period last year ({change:+d}%)",
+                    **values, change_pct=change, direction=_direction(change))
 
 
 @check("PER_003", domain=_PER, area="PERFORMANCE", severity=Severity.MEDIUM, title="Calls trend",
-       description="Call clicks, last 28 days vs the 28 days before.", rule="PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20%",
-       evidence=("last_28_days", "previous_28_days", "change_pct"), recommendation="Keep the phone number and hours accurate so customers can call.", sources=PF)
+       description="Call-button clicks, last 28 days vs the 28 days before.", rule="reported only",
+       evidence=("last_28_days", "previous_28_days", "change_pct"), recommendation="Keep the phone number and hours accurate so customers can call.",
+       sources=PF, rule_version="2")
 def per_003(snap: AuditSnapshot) -> Result:
     return _trend(snap, ("CALL_CLICKS",), "call clicks")
 
 
 @check("PER_004", domain=_PER, area="PERFORMANCE", severity=Severity.MEDIUM, title="Direction requests trend",
-       description="Direction requests, last 28 days vs the 28 days before.", rule="PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20%",
-       evidence=("last_28_days", "previous_28_days", "change_pct"), recommendation="Check the map pin and address if direction requests fall.", sources=PF)
+       description="Direction requests, last 28 days vs the 28 days before.", rule="reported only",
+       evidence=("last_28_days", "previous_28_days", "change_pct"), recommendation="Check the map pin and address if direction requests fall.",
+       sources=PF, rule_version="2")
 def per_004(snap: AuditSnapshot) -> Result:
     return _trend(snap, ("BUSINESS_DIRECTION_REQUESTS",), "direction requests")
 
 
 @check("PER_005", domain=_PER, area="PERFORMANCE", severity=Severity.MEDIUM, title="Website clicks trend",
-       description="Website clicks, last 28 days vs the 28 days before.", rule="PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20%",
-       evidence=("last_28_days", "previous_28_days", "change_pct"), recommendation="Make sure the website link works and posts link to useful pages.", sources=PF)
+       description="Website-link clicks, last 28 days vs the 28 days before.", rule="reported only",
+       evidence=("last_28_days", "previous_28_days", "change_pct"), recommendation="Make sure the website link works and posts link to useful pages.",
+       sources=PF, rule_version="2")
 def per_005(snap: AuditSnapshot) -> Result:
     return _trend(snap, ("WEBSITE_CLICKS",), "website clicks")
 
 
-@check("PER_006", domain=_PER, area="PERFORMANCE", severity=Severity.MEDIUM, title="Customer actions trend",
+@check("PER_006", domain=_PER, area="PERFORMANCE", severity=Severity.MEDIUM, title="Customer actions per 100 impressions",
        description="Calls + directions + website clicks per 100 impressions, last 28 days vs the 28 days before.",
-       rule="PASS rate change >= -10%; PARTIAL -10% to -30%; FAIL below -30%", evidence=("action_rate_last_28", "action_rate_previous_28"),
-       recommendation="Strengthen photos, posts and the call-to-action so more viewers act.", sources=PF)
+       rule="reported only", evidence=("action_rate_last_28", "action_rate_previous_28"),
+       recommendation="Strong photos, posts and an accurate profile help viewers act.", sources=PF, rule_version="2")
 def per_006(snap: AuditSnapshot) -> Result:
     if not snap.performance.end or not snap.performance.daily:
         return Result(Outcome.UNKNOWN, "No performance data")
@@ -233,27 +275,20 @@ def per_006(snap: AuditSnapshot) -> Result:
         return Result(Outcome.UNKNOWN, "Not enough impressions to compare")
     rate_a = round(100 * _sum(snap, _ACTIONS, *cur) / imp_a, 1)
     rate_b = round(100 * _sum(snap, _ACTIONS, *prev) / imp_b, 1)
-    values = {"action_rate_last_28": rate_a, "action_rate_previous_28": rate_b}
-    if rate_b == 0:
-        return observed(f"{rate_a} actions per 100 impressions in the last 28 days", **values)
-    change = round(100 * (rate_a - rate_b) / rate_b)
-    outcome = Outcome.PASS if change >= -10 else Outcome.PARTIAL if change >= -30 else Outcome.FAIL
-    return Result(outcome, f"{rate_a} actions per 100 impressions vs {rate_b} before", values)
+    return observed(f"{rate_a} actions per 100 impressions in the last 28 days vs {rate_b} in the 28 days before",
+                    action_rate_last_28=rate_a, action_rate_previous_28=rate_b,
+                    current_period=_period(cur), previous_period=_period(prev))
 
 
 @check("PER_007", domain=_PER, area="PERFORMANCE", severity=Severity.MEDIUM, title="Website gets clicks",
-       description="A website is listed but received no clicks in 90 days.", rule="website set -> > 0 website clicks in the last 90 days",
-       evidence=("website_clicks_90_days",), recommendation="Check that the website link is correct and working.",
-       sources=(Source.PERFORMANCE, Source.PROFILE), heuristic=True)
+       description="A website is listed but received no clicks in 90 days despite enough impressions.",
+       rule=f"website set and >= {_MIN_IMPRESSIONS_90D} impressions in 90 days -> > 0 website clicks",
+       evidence=("count_90_days", "impressions_90_days"), recommendation="Check that the website link is correct and working.",
+       sources=(Source.PERFORMANCE, Source.PROFILE), heuristic=True, rule_version="2")
 def per_007(snap: AuditSnapshot) -> Result:
-    if not snap.profile.website or not snap.performance.end:
-        return na()
-    end = snap.performance.end
-    n = _sum(snap, ("WEBSITE_CLICKS",), end - timedelta(days=89), end)
-    impressions = _sum(snap, _IMPRESSIONS, end - timedelta(days=89), end)
-    if impressions == 0:
-        return Result(Outcome.UNKNOWN, "No impressions recorded in 90 days")
-    return Result(Outcome.PASS if n else Outcome.FAIL, f"{n} website clicks in the last 90 days", {"website_clicks_90_days": n}, 0.7)
+    if not snap.profile.website:
+        return na("No website listed")
+    return _channel_check(snap, "WEBSITE_CLICKS", "website clicks")
 
 
 @check("PER_008", domain=_PER, area="PERFORMANCE", severity=Severity.INFO, title="Where customers see the profile",
@@ -272,14 +307,77 @@ def per_008(snap: AuditSnapshot) -> Result:
     }
     if not any(values.values()):
         return na()
-    return observed(f"Last 28 days: Search {values['search']}, Maps {values['maps']}, mobile {values['mobile']}, desktop {values['desktop']}", **values)
+    return observed(f"Last 28 days: Search {values['search']}, Maps {values['maps']}, mobile {values['mobile']}, desktop {values['desktop']}",
+                    **values, period=_period(cur))
+
+
+@check("PER_011", domain=_PER, area="PERFORMANCE", severity=Severity.MEDIUM, title="Phone number gets calls",
+       description="A phone number is listed but the call button was not used in 90 days despite enough impressions.",
+       rule=f"phone set and >= {_MIN_IMPRESSIONS_90D} impressions in 90 days -> > 0 call clicks",
+       evidence=("count_90_days", "impressions_90_days"), recommendation="Check that the listed phone number is correct and answered during opening hours.",
+       sources=(Source.PERFORMANCE, Source.PROFILE), heuristic=True)
+def per_011(snap: AuditSnapshot) -> Result:
+    if not snap.profile.primary_phone:
+        return na("No phone number listed")
+    return _channel_check(snap, "CALL_CLICKS", "call clicks")
+
+
+@check("PER_012", domain=_PER, area="PERFORMANCE", severity=Severity.MEDIUM, title="Storefront gets direction requests",
+       description="A storefront address is listed but no one requested directions in 90 days despite enough impressions.",
+       rule=f"storefront address and >= {_MIN_IMPRESSIONS_90D} impressions in 90 days -> > 0 direction requests",
+       evidence=("count_90_days", "impressions_90_days"), recommendation="Check that the address and map pin point to the right place.",
+       sources=(Source.PERFORMANCE, Source.PROFILE), heuristic=True)
+def per_012(snap: AuditSnapshot) -> Result:
+    if not snap.profile.has_storefront_address:
+        return na("No storefront address")
+    return _channel_check(snap, "BUSINESS_DIRECTION_REQUESTS", "direction requests")
+
+
+@check("PER_013", domain=_PER, area="PERFORMANCE", severity=Severity.INFO, title="Performance history available",
+       description="How much daily performance history Google returned, and which comparisons it allows.",
+       rule="reported only", evidence=("days_with_data", "first_day", "last_day", "year_over_year_possible"),
+       recommendation="Comparisons become more reliable as more history accumulates.", sources=PF)
+def per_013(snap: AuditSnapshot) -> Result:
+    days = sorted({d for series in snap.performance.daily.values() for d in series})
+    if not days:
+        return Result(Outcome.UNKNOWN, "Google returned no daily performance data")
+    yoy = (days[-1] - days[0]).days >= 364 + 27
+    return observed(f"{len(days)} days of performance data from {days[0].isoformat()} to {days[-1].isoformat()}",
+                    days_with_data=len(days), first_day=days[0].isoformat(), last_day=days[-1].isoformat(),
+                    year_over_year_possible=yoy)
+
+
+@check("PER_014", domain=_PER, area="PERFORMANCE", severity=Severity.INFO, title="Bookings through Google",
+       description="Bookings made from the profile through Reserve with Google (last 90 days).", rule="reported only; NA when none recorded",
+       evidence=("bookings_90_days",), recommendation="If you take bookings, keep your booking link and availability current.", sources=PF)
+def per_014(snap: AuditSnapshot) -> Result:
+    end = snap.performance.end
+    if not end or not snap.performance.daily:
+        return Result(Outcome.UNKNOWN, "No performance data")
+    start = end - timedelta(days=89)
+    n = _sum(snap, ("BUSINESS_BOOKINGS",), start, end)
+    if not n:
+        return na("No Reserve with Google bookings recorded")
+    return observed(f"{n} bookings through Google in the last 90 days", bookings_90_days=n, period=_period((start, end)))
+
+
+# ----------------------------------------------------------- SEARCH TERMS
+# GMB-AUDIT-2: search terms are Local Relevance evidence (what people look for
+# vs what the profile says). Google reports ONE count per term per requested
+# month range, hides small counts behind a threshold, and the counts are
+# impressions — never positions.
+_SEARCH = (Source.PERFORMANCE,)
 
 
 def _brand_words(snap: AuditSnapshot) -> set[str]:
-    return {w for w in words(snap.profile.title if snap.profile else "") if len(w) > 2}
+    generic = set(words(" ".join(_category_phrases(snap)))) if snap.profile else set()
+    generic |= {"the", "and", "pvt", "ltd", "private", "limited", "llp", "inc", "llc", "co", "company", "salon", "shop", "store"}
+    return {w for w in words(snap.profile.title if snap.profile else "") if len(w) > 2 and w not in generic}
 
 
 def _top_keywords(snap: AuditSnapshot, *, branded: bool | None = None, limit: int = 10):
+    """Most-searched terms first (exact counts, then thresholds). `branded`
+    filters by whether a term contains a distinctive word of the name."""
     perf = snap.performance
     if not perf or not perf.keywords:
         return []
@@ -290,30 +388,86 @@ def _top_keywords(snap: AuditSnapshot, *, branded: bool | None = None, limit: in
     return ranked[:limit]
 
 
-@check("PER_009", domain=_PER, area="PERFORMANCE", severity=Severity.INFO, title="Top search terms",
-       description="Search terms customers used to find the profile (last 3 months; Google hides exact counts below a threshold).",
-       rule="reported only", evidence=("keywords",), recommendation="Make sure your profile describes what people actually search for.", sources=PF)
-def per_009(snap: AuditSnapshot) -> Result:
+def _months(rng) -> dict | None:
+    if not rng:
+        return None
+    return {"from_month": rng[0].strftime("%Y-%m"), "to_month": rng[1].strftime("%Y-%m")}
+
+
+def _kw_row(k) -> dict:
+    return {"keyword": k.keyword, "impressions": k.value, "below_threshold": k.value is None, "threshold": k.threshold}
+
+
+@check("KWD_001", domain=_REL, area="SEARCH_TERMS", severity=Severity.INFO, title="Search terms customers used",
+       description="Search terms that showed the profile in the last 3 complete months (Google hides exact counts below a threshold).",
+       rule="reported only", evidence=("terms_reported", "top_terms", "months"),
+       recommendation="Make sure your profile describes what people actually search for.", sources=_SEARCH)
+def kwd_001(snap: AuditSnapshot) -> Result:
     top = _top_keywords(snap)
     if not top:
         return na("No search terms reported")
-    kw = [{"keyword": k.keyword, "impressions": k.value, "below_threshold": k.value is None, "threshold": k.threshold} for k in top]
-    return observed(f"{len(snap.performance.keywords)} search terms reported; top: " + ", ".join(k.keyword for k in top[:5]), keywords=kw)
+    perf = snap.performance
+    return observed(f"{len(perf.keywords)} search terms reported; top: " + ", ".join(k.keyword for k in top[:5]),
+                    terms_reported=len(perf.keywords), more_terms_not_collected=perf.keywords_truncated,
+                    top_terms=[_kw_row(k) for k in top], months=_months(perf.keyword_months))
 
 
-@check("PER_010", domain=_PER, area="PERFORMANCE", severity=Severity.MEDIUM, title="Discovery searches",
-       description="Share of top search terms that do not contain the business name (people discovering you, not looking you up).",
-       rule="PASS >= 30% non-brand; PARTIAL below", evidence=("non_brand_share_pct", "terms_checked"),
-       recommendation="Describe your services and area clearly so new customers can discover you.", sources=PF, heuristic=True)
-def per_010(snap: AuditSnapshot) -> Result:
+@check("KWD_002", domain=_REL, area="SEARCH_TERMS", severity=Severity.LOW, title="Discovery searches",
+       description="Share of top search terms that do not contain the business name — people discovering you, not looking you up.",
+       rule="PASS >= 30% non-brand; PARTIAL below; UNKNOWN when the name has no distinctive word", evidence=("non_brand_share_pct", "terms_checked"),
+       recommendation="Describe your services and area clearly so new customers can discover you.", sources=_SEARCH + P, heuristic=True)
+def kwd_002(snap: AuditSnapshot) -> Result:
     top = _top_keywords(snap, limit=20)
     if len(top) < 3:
         return na("Too few search terms")
     brand = _brand_words(snap)
+    if not brand:
+        return Result(Outcome.UNKNOWN, "The business name has no distinctive word to tell brand searches apart")
     non_brand = sum(1 for k in top if not (brand & set(words(k.keyword))))
     share = pct(non_brand, len(top))
     return Result(Outcome.PASS if share >= 30 else Outcome.PARTIAL, f"{non_brand} of {len(top)} top search terms are not brand searches ({share}%)",
-                  {"non_brand_share_pct": share, "terms_checked": len(top)}, 0.7)
+                  {"non_brand_share_pct": share, "terms_checked": len(top), "brand_words": sorted(brand)}, 0.6)
+
+
+@check("KWD_003", domain=_REL, area="SEARCH_TERMS", severity=Severity.INFO, title="Search-term changes",
+       description="Terms with exact counts in both the last 3 complete months and the 3 months before, plus new terms.",
+       rule="reported only; only exact counts are compared (thresholded terms are not)",
+       evidence=("rising", "falling", "new_terms", "comparable_terms", "months", "previous_months"),
+       recommendation="Write about the topics people are searching for more often.", sources=_SEARCH)
+def kwd_003(snap: AuditSnapshot) -> Result:
+    perf = snap.performance
+    if not perf.keywords:
+        return na("No search terms reported")
+    if perf.previous_keywords is None:
+        return Result(Outcome.UNKNOWN, "The earlier period's search terms were not available")
+    before = {k.keyword: k.value for k in perf.previous_keywords if k.value is not None}
+    now = {k.keyword: k.value for k in perf.keywords if k.value is not None}
+    both = [(t, now[t], before[t]) for t in now if t in before]
+    rising = sorted((x for x in both if x[1] > x[2]), key=lambda x: x[1] - x[2], reverse=True)[:5]
+    falling = sorted((x for x in both if x[1] < x[2]), key=lambda x: x[2] - x[1], reverse=True)[:5]
+    seen_before = {k.keyword for k in perf.previous_keywords}
+    # A term missing from a TRUNCATED earlier list may just be in its uncollected tail.
+    new_terms = [] if perf.previous_keywords_truncated else sorted(
+        (t for t in now if t not in seen_before), key=lambda t: now[t], reverse=True)[:5]
+    row = lambda x: {"keyword": x[0], "impressions": x[1], "previous_impressions": x[2]}  # noqa: E731
+    return observed(f"{len(both)} terms have exact counts in both periods; {len(rising)} rose, {len(falling)} fell, {len(new_terms)} are new",
+                    comparable_terms=len(both), rising=[row(x) for x in rising], falling=[row(x) for x in falling],
+                    new_terms_checked=not perf.previous_keywords_truncated,
+                    new_terms=[{"keyword": t, "impressions": now[t]} for t in new_terms],
+                    months=_months(perf.keyword_months), previous_months=_months(perf.previous_keyword_months))
+
+
+@check("KWD_004", domain=_REL, area="SEARCH_TERMS", severity=Severity.INFO, title="Local searches",
+       description="Top search terms that name your locality or say 'near me'.", rule="reported only",
+       evidence=("local_terms", "terms_checked"), recommendation="Mention the area you serve in your description and posts.",
+       sources=_SEARCH + P, heuristic=True)
+def kwd_004(snap: AuditSnapshot) -> Result:
+    top = _top_keywords(snap, limit=20)
+    if len(top) < 3:
+        return na("Too few search terms")
+    local = set(words(snap.profile.locality)) if snap.profile and snap.profile.locality else set()
+    hits = [k.keyword for k in top if (local & set(words(k.keyword))) or "near me" in k.keyword]
+    return observed(f"{len(hits)} of {len(top)} top search terms are local searches", local_terms=hits, terms_checked=len(top))
 
 
 # --------------------------------------------------------------------- RISK
@@ -374,6 +528,20 @@ def rsk_005(snap: AuditSnapshot) -> Result:
         return Result(Outcome.UNKNOWN, "Google-update state not reported")
     return Result(Outcome.FAIL if flag else Outcome.PASS, "Google has updated fields awaiting review" if flag else "No Google updates pending",
                   {"fields_changed_by_google": ["(unspecified)"] if flag else []}, 0.8)
+
+
+@check("RSK_012", domain=_RSK, area="RISK", severity=Severity.INFO, title="Your edits awaiting Google review",
+       description="Profile fields you changed that Google has not published yet (getGoogleUpdated pendingMask).",
+       rule="reported only; output-only fields ignored", evidence=("fields_pending_review",),
+       recommendation="Pending edits usually publish after Google's review; avoid re-editing the same field meanwhile.",
+       sources=(Source.GOOGLE_UPDATED,))
+def rsk_012(snap: AuditSnapshot) -> Result:
+    if snap.google_updated is None:
+        return Result(Outcome.UNKNOWN, "Google-update state not reported")
+    pending = snap.google_updated.pending_fields
+    if not pending:
+        return na("No edits awaiting review")
+    return observed(f"{len(pending)} profile fields awaiting Google review: {', '.join(pending)}", fields_pending_review=pending)
 
 
 @check("RSK_006", domain=_RSK, area="RISK", severity=Severity.HIGH, title="Posting is allowed",

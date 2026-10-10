@@ -601,6 +601,20 @@ class Settings(BaseServiceSettings):
     gmb_performance_base_url: str = Field(
         default="https://businessprofileperformance.googleapis.com/v1", alias="GMB_PERFORMANCE_BASE_URL"
     )
+    # GMB-AUDIT-2: read-only verification state and place action links. Each
+    # needs its API enabled in the Cloud project (both are, for `sendlo`, since
+    # 2026-10-10); a 403 SERVICE_DISABLED is recorded as UNAVAILABLE, never a
+    # failed audit. Off -> the source is UNAVAILABLE without a Google call.
+    gmb_audit_verification_enabled: bool = Field(default=True, alias="GMB_AUDIT_VERIFICATION_ENABLED")
+    gmb_verifications_base_url: str = Field(
+        default="https://mybusinessverifications.googleapis.com/v1", alias="GMB_VERIFICATIONS_BASE_URL"
+    )
+    gmb_audit_place_actions_enabled: bool = Field(default=True, alias="GMB_AUDIT_PLACE_ACTIONS_ENABLED")
+    gmb_place_actions_base_url: str = Field(
+        default="https://mybusinessplaceactions.googleapis.com/v1", alias="GMB_PLACE_ACTIONS_BASE_URL"
+    )
+    # Search keywords: pages (100 terms each) per period; two periods per audit.
+    gmb_audit_keyword_max_pages: int = Field(default=3, ge=1, le=10, alias="GMB_AUDIT_KEYWORD_MAX_PAGES")
     # Retention boundary (see docs/GMB_AUDIT_ARCHITECTURE.md §Retention):
     # Google-derived evidence and the AI text that quotes it never outlive the
     # Business Profile Content window. Sendlo-generated results (outcomes,

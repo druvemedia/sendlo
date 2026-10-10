@@ -1181,3 +1181,49 @@ class GoogleBusinessProfileClient:
         return await self._request(
             "GET", url, params=params, headers=self._auth_headers(access_token), classify_errors=True
         )
+
+    # ---------------------------------------------------------- GMB-AUDIT-2
+    # Read-only GETs only. The Verifications and Place Actions APIs also have
+    # write methods (verify, complete, placeActionLinks create/patch/delete) —
+    # deliberately not implemented here; the audit never changes Google state.
+
+    async def get_voice_of_merchant_state(self, *, access_token: str, location_resource: str) -> dict:
+        """Verifications API `locations.getVoiceOfMerchantState` (bare
+        `locations/{id}`): `{hasVoiceOfMerchant, hasBusinessAuthority}` plus at
+        most one of `waitForVoiceOfMerchant` / `verify{hasPendingVerification}` /
+        `resolveOwnershipConflict` / `complyWithGuidelines{recommendationReason}`.
+        Proto3 JSON omits false booleans."""
+        url = f"{self._settings.gmb_verifications_base_url}/{location_resource}/VoiceOfMerchantState"
+        return await self._request("GET", url, headers=self._auth_headers(access_token), classify_errors=True)
+
+    async def list_verifications(self, *, access_token: str, location_resource: str, page_token: str | None = None) -> dict:
+        """Verifications API `locations.verifications.list`: `{verifications:
+        [{name, method, state, createTime, announcement?}], nextPageToken}`,
+        ordered by create time. Page size max 100."""
+        url = f"{self._settings.gmb_verifications_base_url}/{location_resource}/verifications"
+        params: dict[str, str | int] = {"pageSize": 100}
+        if page_token:
+            params["pageToken"] = page_token
+        return await self._request("GET", url, params=params, headers=self._auth_headers(access_token), classify_errors=True)
+
+    async def list_place_action_links(self, *, access_token: str, location_resource: str, page_token: str | None = None) -> dict:
+        """Place Actions API `locations.placeActionLinks.list`: `{placeActionLinks:
+        [{name, providerType, isEditable, uri, placeActionType, isPreferred,
+        createTime, updateTime}], nextPageToken}` (false booleans omitted)."""
+        url = f"{self._settings.gmb_place_actions_base_url}/{location_resource}/placeActionLinks"
+        params: dict[str, str | int] = {"pageSize": 100}
+        if page_token:
+            params["pageToken"] = page_token
+        return await self._request("GET", url, params=params, headers=self._auth_headers(access_token), classify_errors=True)
+
+    async def list_place_action_types_for_location(
+        self, *, access_token: str, location_resource: str, page_token: str | None = None
+    ) -> dict:
+        """Place Actions API `placeActionTypeMetadata.list` filtered to ONE
+        location: the action types Google supports for it (e.g. APPOINTMENT).
+        `{placeActionTypeMetadata: [{placeActionType, displayName}], nextPageToken}`."""
+        url = f"{self._settings.gmb_place_actions_base_url}/placeActionTypeMetadata"
+        params: dict[str, str | int] = {"filter": f"location={location_resource}", "pageSize": 100}
+        if page_token:
+            params["pageToken"] = page_token
+        return await self._request("GET", url, params=params, headers=self._auth_headers(access_token), classify_errors=True)

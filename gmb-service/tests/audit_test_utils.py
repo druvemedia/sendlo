@@ -6,7 +6,7 @@ the raw payload to create each scenario."""
 from __future__ import annotations
 
 import copy
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from app.services.audit.snapshot import (
     AuditSnapshot,
@@ -21,7 +21,9 @@ from app.services.audit.snapshot import (
     parse_attributes,
     parse_catalog,
     parse_daily_metrics,
+    parse_action_links,
     parse_google_updated,
+    parse_verification,
     parse_keywords,
     parse_media_item,
     parse_post,
@@ -181,6 +183,10 @@ def build_snapshot(
     google_updated: dict | None = None,
     sendlo: SendloConfig | None = None,
     performance: Performance | None = None,
+    voice_of_merchant: dict | None = None,
+    verifications: list | None = None,
+    action_links: list | None = None,
+    action_types: list | None = None,
     states: dict | None = None,
 ) -> AuditSnapshot:
     profile = copy.deepcopy(profile if profile is not None else raw_profile())
@@ -212,11 +218,27 @@ def build_snapshot(
         media=Media(owner_total=media.get("totalMediaItemCount"), items=[parse_media_item(m) for m in media.get("mediaItems", [])],
                     customer_total=customer_media),
         performance=performance,
+        # GMB-AUDIT-2 defaults: a verified location in good standing with one
+        # COMPLETED verification, and no action types / links.
+        verification=parse_verification(
+            voice_of_merchant if voice_of_merchant is not None else {"hasVoiceOfMerchant": True, "hasBusinessAuthority": True},
+            [{"verifications": verifications if verifications is not None else
+              [{"method": "SMS", "state": "COMPLETED", "createTime": "2025-01-05T10:00:00Z"}]}],
+        ),
+        action_links=parse_action_links(
+            [{"placeActionLinks": action_links or []}],
+            None if action_types == "unknown" else [{"placeActionTypeMetadata": [{"placeActionType": t} for t in (action_types or [])]}],
+        ),
         sendlo=sendlo or SendloConfig(account_scope="openid email https://www.googleapis.com/auth/business.manage"),
     )
 
 
-def performance_from(raw: dict, *, start, end, keywords: list[dict] | None = None) -> Performance:
+def performance_from(raw: dict, *, start, end, keywords: list[dict] | None = None,
+                     previous_keywords: list[dict] | None = None) -> Performance:
     perf = Performance(daily=parse_daily_metrics(raw), start=start, end=end)
     perf.keywords = parse_keywords([{"searchKeywordsCounts": keywords or []}])
+    perf.keyword_months = (date(2026, 7, 1), date(2026, 9, 1))
+    if previous_keywords is not None:
+        perf.previous_keywords = parse_keywords([{"searchKeywordsCounts": previous_keywords}])
+        perf.previous_keyword_months = (date(2026, 4, 1), date(2026, 6, 1))
     return perf

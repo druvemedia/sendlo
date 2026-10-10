@@ -390,8 +390,9 @@ def att_002(snap: AuditSnapshot) -> Result:
     answered = sum(1 for a in avail if a.name in _set_ids(snap))
     c = pct(answered, len(avail))
     outcome = Outcome.PASS if c >= 50 else Outcome.PARTIAL if c >= 20 else Outcome.FAIL
+    unanswered = [a.display_name or a.name.replace("_", " ") for a in avail if a.name not in _set_ids(snap)]
     return Result(outcome, f"{answered} of {len(avail)} available attributes answered ({c}%)",
-                  {"answered": answered, "available": len(avail), "coverage_pct": c})
+                  {"answered": answered, "available": len(avail), "coverage_pct": c, "unanswered_examples": unanswered[:10]})
 
 
 @check("ATT_003", domain=_D, area="ATTRIBUTES", severity=Severity.LOW, title="Accessibility attributes answered",
@@ -420,6 +421,20 @@ def att_005(snap: AuditSnapshot) -> Result:
        evidence=("answered", "available"), recommendation="Add booking, menu or ordering links where they apply.", sources=A)
 def att_006(snap: AuditSnapshot) -> Result:
     return _group_check(snap, lambda a: (a.value_type or "") == "URL", "link")
+
+
+def _is_booking_or_ordering(a) -> bool:
+    text = f"{a.name} {(a.display_name or '')} {(a.group or '')}".lower()
+    return any(w in text for w in ("appointment", "reservation", "reserv", "booking", "order"))
+
+
+@check("ATT_008", domain=_D, area="ATTRIBUTES", severity=Severity.LOW, title="Appointment and ordering attributes answered",
+       description="Attributes about appointments, reservations and ordering, when Google offers them for your category.",
+       rule=">= 1 available appointment/reservation/ordering attribute answered (NA when none are offered)",
+       evidence=("answered", "available"), recommendation="Answer whether customers need appointments, can reserve or can order.",
+       sources=A, heuristic=True)
+def att_008(snap: AuditSnapshot) -> Result:
+    return _group_check(snap, _is_booking_or_ordering, "appointment and ordering")
 
 
 @check("ATT_007", domain=_D, area="ATTRIBUTES", severity=Severity.LOW, title="Link attributes are complete",

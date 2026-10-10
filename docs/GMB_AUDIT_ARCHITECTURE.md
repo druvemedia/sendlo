@@ -1,4 +1,4 @@
-# GMB Deep Audit — Architecture (GMB-AUDIT-1)
+# GMB Deep Audit — Architecture (GMB-AUDIT-1, extended by GMB-AUDIT-2)
 
 The Google Business Profile Deep Audit is a read-only health report for one
 connected location. It works for new and established businesses, for
@@ -55,7 +55,9 @@ written to the sync tables.
 | REVIEWS | v4 `reviews.list`, ≤ `GMB_AUDIT_REVIEW_MAX_PAGES` × 50 | Total count and average rating come from Google's summary fields; page cap → `TRUNCATED` (confidence 0.8) |
 | LOCAL_POSTS | v4 `localPosts.list` (new `list_local_posts_for_audit`) | Every post on the profile, Sendlo-made or not |
 | MEDIA | v4 `media.list` + `media.customers.list` (count only) | Photo categories are Google's own upload labels; never inferred from images |
-| PERFORMANCE | Performance API `fetchMultiDailyMetricsTimeSeries` + `searchkeywords.impressions.monthly` | **Only when `GMB_AUDIT_PERFORMANCE_ENABLED=true`**, which requires the Business Profile Performance API to be enabled in the Google Cloud project. Off or 403 → `UNAVAILABLE` |
+| PERFORMANCE | Performance API `fetchMultiDailyMetricsTimeSeries` (one call, 8 metrics, 400 days ending 3 days ago) + `searchkeywords.impressions.monthly` (two equal ranges: the last 3 complete months and the 3 before, ≤ `GMB_AUDIT_KEYWORD_MAX_PAGES` × 100 terms each) | **Only when `GMB_AUDIT_PERFORMANCE_ENABLED=true`**. Off or 403 → `UNAVAILABLE`. Live-verified 2026-10-10: a zero day has no `value` (counted as 0); a day not returned is missing; keyword counts below a threshold come as `threshold`; terms come sorted with every exact count first, so the page cap only drops thresholded tail terms. A failed earlier keyword range only removes the comparison |
+| VERIFICATION (AUDIT-2) | Verifications API `locations.getVoiceOfMerchantState` + `locations.verifications.list` | Read-only GETs (the API's `verify`/`complete` are never called). Absent booleans are false. A failed history call keeps the state. 403 → `UNAVAILABLE` (`api_not_enabled` when Google says the service is disabled) |
+| ACTION_LINKS (AUDIT-2) | Place Actions API `locations.placeActionLinks.list` + `placeActionTypeMetadata.list?filter=location=…` | Read-only (create/patch/delete never called). The metadata call gives the action types Google supports for THIS location; without it, missing links are never judged. Links are never opened, only checked for a valid HTTPS form |
 | SENDLO_CONFIG | Sendlo DB only | Business context, owner services, logo, granted scope, sync health. Optional enrichment |
 
 **Source states:** `OK`, `TRUNCATED` (usable, incomplete), `FAILED`,
@@ -65,6 +67,31 @@ Errors are recorded as value-free reasons (`permission_denied`,
 forced token refresh for the whole run.
 
 **OAuth:** no change. `business.manage` covers every call above.
+
+**An audit needs profile Content.** `FAILED (no_google_data)` is decided by the
+profile sources only (PROFILE … MEDIA); Performance, Verification and Action
+Links are optional enrichment and never rescue an audit with no profile data.
+
+### Performance semantics (GMB-AUDIT-2)
+
+- Trends (PER_001–006: impressions, year-over-year, calls, directions, website
+  clicks, actions per 100 impressions) are **OBSERVED**, never scored: each
+  reports the exact periods, the change and `direction` (±5% = flat). A decline
+  is an observation, never a profile defect or a cause. No earlier period →
+  `UNKNOWN`, never an invented comparison.
+- Scored (Performance domain, weight 15 unchanged): a channel the profile
+  offers produces any action — website clicks (PER_007), calls (PER_011),
+  direction requests for a storefront (PER_012) — judged only with ≥ 50
+  impressions in 90 days (else `UNKNOWN`), heuristic confidence 0.7.
+- PER_013 reports the history Google returned; PER_014 reports Reserve with
+  Google bookings.
+- Search terms are **Local Relevance** (KWD_001–004 + REL_007): what people
+  search for vs what the profile says. Counts are monthly-range impressions,
+  never positions; only exact counts are compared across periods; brand vs
+  non-brand needs a distinctive word in the name (else `UNKNOWN`).
+- Verification (RSK_010 critical, RSK_011 high, VER_001 observed) only restates
+  Google's reported state; nothing reported is never a problem. Action links
+  (ACT_001–004) are judged only against Google's applicable types.
 
 ## 3. Check catalogue
 
@@ -108,6 +135,14 @@ Catalogue version `2026.10.1` — **120 checks** (RISK 9, PROFILE 31, CATEGORIES
 | RSK_007 | RISK / RISK | HIGH | Business name is not stuffed (heuristic) | PARTIAL when the name has a separator and contains the locality/category word, or has > 8 words | PROFILE | — |
 | RSK_008 | RISK / RISK | HIGH | Sendlo has full Business Profile access | stored OAuth scope includes business.manage | SENDLO_CONFIG | — |
 | RSK_009 | RISK / RISK | MEDIUM | Sendlo data sync is healthy | no FAILED review or profile sync (NA if the location is not enabled in Sendlo) | SENDLO_CONFIG | — |
+| RSK_010 | RISK / VERIFICATION | CRITICAL | No guideline-compliance action required by Google | VoiceOfMerchantState has no complyWithGuidelines action | VERIFICATION | — |
+| RSK_011 | RISK / VERIFICATION | HIGH | No verification or ownership action required | FAIL: verify or resolveOwnershipConflict; PARTIAL: waitForVoiceOfMerchant; PASS: hasVoiceOfMerchant with no action; UNKNOWN otherwise | VERIFICATION | — |
+| RSK_012 | RISK / RISK | INFO | Your edits awaiting Google review | reported only; output-only fields ignored | GOOGLE_UPDATED | — |
+| VER_001 | RISK / VERIFICATION | INFO | Verification history | reported only | VERIFICATION | — |
+| ACT_001 | PROFILE / ACTIONS | MEDIUM | Booking or ordering links for the actions Google supports | NA when Google lists no action types; PASS when every listed type has a link; PARTIAL when some do; FAIL when none do | ACTION_LINKS | — |
+| ACT_002 | PROFILE / ACTIONS | MEDIUM | Action links are valid HTTPS links | every link has scheme https and a host | ACTION_LINKS | — |
+| ACT_003 | PROFILE / ACTIONS | LOW | A preferred link is chosen | every action type with 2+ links has one marked preferred | ACTION_LINKS | — |
+| ACT_004 | PROFILE / ACTIONS | INFO | Who provides the action links | reported only | ACTION_LINKS | — |
 | ATT_001 | PROFILE / ATTRIBUTES | MEDIUM | Profile attributes are set | >= 1 attribute has a value | ATTRIBUTES | — |
 | ATT_002 | PROFILE / ATTRIBUTES | MEDIUM | Attribute coverage | PASS >= 50%; PARTIAL 20-49%; FAIL < 20% | ATTRIBUTES | — |
 | ATT_003 | PROFILE / ATTRIBUTES | LOW | Accessibility attributes answered (heuristic) | >= 1 available accessibility attribute answered | ATTRIBUTES | — |
@@ -115,6 +150,7 @@ Catalogue version `2026.10.1` — **120 checks** (RISK 9, PROFILE 31, CATEGORIES
 | ATT_005 | PROFILE / ATTRIBUTES | LOW | Service-option attributes answered (heuristic) | >= 1 available service-option attribute answered | ATTRIBUTES | — |
 | ATT_006 | PROFILE / ATTRIBUTES | MEDIUM | Link attributes are set | when URL-type attributes are available, >= 1 is set | ATTRIBUTES | — |
 | ATT_007 | PROFILE / ATTRIBUTES | LOW | Link attributes are complete | every set URL attribute carries a value | ATTRIBUTES | — |
+| ATT_008 | PROFILE / ATTRIBUTES | LOW | Appointment and ordering attributes answered (heuristic) | >= 1 available appointment/reservation/ordering attribute answered (NA when none are offered) | ATTRIBUTES | — |
 | HRS_001 | PROFILE / HOURS | HIGH | Opening hours are set | regularHours has >= 1 period (NA when permanently closed) | PROFILE | — |
 | HRS_002 | PROFILE / HOURS | MEDIUM | Opening hours are well-formed | every period valid, non-zero length, no overlaps | PROFILE | — |
 | HRS_003 | PROFILE / HOURS | LOW | No implausibly short opening periods (heuristic) | no period shorter than 120 minutes | PROFILE | — |
@@ -202,6 +238,10 @@ Catalogue version `2026.10.1` — **120 checks** (RISK 9, PROFILE 31, CATEGORIES
 | PST_013 | POSTS / POSTS | MEDIUM | No phone numbers in post text | no phone pattern in the last 20 posts | LOCAL_POSTS | POST_CTA |
 | PST_014 | POSTS / POSTS | LOW | Posts are not repeated | no repeated normalized post text | LOCAL_POSTS | POST_SERIES |
 | PST_015 | POSTS / POSTS | INFO | Post types used | reported only | LOCAL_POSTS | — |
+| KWD_001 | LOCAL_RELEVANCE / SEARCH_TERMS | INFO | Search terms customers used | reported only | PERFORMANCE | — |
+| KWD_002 | LOCAL_RELEVANCE / SEARCH_TERMS | LOW | Discovery searches (heuristic) | PASS >= 30% non-brand; PARTIAL below; UNKNOWN when the name has no distinctive word | PERFORMANCE, PROFILE | — |
+| KWD_003 | LOCAL_RELEVANCE / SEARCH_TERMS | INFO | Search-term changes | reported only; only exact counts are compared (thresholded terms are not) | PERFORMANCE | — |
+| KWD_004 | LOCAL_RELEVANCE / SEARCH_TERMS | INFO | Local searches (heuristic) | reported only | PERFORMANCE, PROFILE | — |
 | REL_001 | LOCAL_RELEVANCE / LOCAL_RELEVANCE | LOW | Description mentions what you are (heuristic) | any category display name (or its main word) appears in the description | PROFILE | — |
 | REL_002 | LOCAL_RELEVANCE / LOCAL_RELEVANCE | LOW | Description mentions where you are (heuristic) | profile locality appears in the description | PROFILE | — |
 | REL_003 | LOCAL_RELEVANCE / LOCAL_RELEVANCE | LOW | Description mentions your services (heuristic) | >= 1 service name appears in the description | PROFILE | — |
@@ -209,16 +249,18 @@ Catalogue version `2026.10.1` — **120 checks** (RISK 9, PROFILE 31, CATEGORIES
 | REL_005 | LOCAL_RELEVANCE / LOCAL_RELEVANCE | LOW | Posts mention your area (heuristic) | PASS >= 1 of the last 90 days' posts mentions the locality | PROFILE, LOCAL_POSTS | POST_SERIES |
 | REL_006 | LOCAL_RELEVANCE / LOCAL_RELEVANCE | MEDIUM | Customers mention services you do not list (heuristic) | no category-catalogue service appears in review text while missing from the services | PROFILE, CATEGORIES, REVIEWS | GOOGLE_SERVICES_WRITE |
 | REL_007 | LOCAL_RELEVANCE / LOCAL_RELEVANCE | MEDIUM | Search terms are reflected on the profile (heuristic) | PASS when every top non-brand keyword (up to 10) shares a word with the profile text; PARTIAL when some do not | PROFILE, PERFORMANCE | — |
-| PER_001 | PERFORMANCE / PERFORMANCE | MEDIUM | Profile impressions trend | PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20% | PERFORMANCE | — |
-| PER_002 | PERFORMANCE / PERFORMANCE | MEDIUM | Impressions compared with last year | PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20% (needs a year of data) | PERFORMANCE | — |
-| PER_003 | PERFORMANCE / PERFORMANCE | MEDIUM | Calls trend | PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20% | PERFORMANCE | — |
-| PER_004 | PERFORMANCE / PERFORMANCE | MEDIUM | Direction requests trend | PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20% | PERFORMANCE | — |
-| PER_005 | PERFORMANCE / PERFORMANCE | MEDIUM | Website clicks trend | PASS change >= -5%; PARTIAL -5% to -20%; FAIL below -20% | PERFORMANCE | — |
-| PER_006 | PERFORMANCE / PERFORMANCE | MEDIUM | Customer actions trend | PASS rate change >= -10%; PARTIAL -10% to -30%; FAIL below -30% | PERFORMANCE | — |
-| PER_007 | PERFORMANCE / PERFORMANCE | MEDIUM | Website gets clicks (heuristic) | website set -> > 0 website clicks in the last 90 days | PERFORMANCE, PROFILE | — |
+| PER_001 | PERFORMANCE / PERFORMANCE | MEDIUM | Profile impressions trend | reported only (direction up/down/flat at +/-5%); never scored | PERFORMANCE | — |
+| PER_002 | PERFORMANCE / PERFORMANCE | MEDIUM | Impressions compared with last year | reported only; UNKNOWN without a year of history | PERFORMANCE | — |
+| PER_003 | PERFORMANCE / PERFORMANCE | MEDIUM | Calls trend | reported only | PERFORMANCE | — |
+| PER_004 | PERFORMANCE / PERFORMANCE | MEDIUM | Direction requests trend | reported only | PERFORMANCE | — |
+| PER_005 | PERFORMANCE / PERFORMANCE | MEDIUM | Website clicks trend | reported only | PERFORMANCE | — |
+| PER_006 | PERFORMANCE / PERFORMANCE | MEDIUM | Customer actions per 100 impressions | reported only | PERFORMANCE | — |
+| PER_007 | PERFORMANCE / PERFORMANCE | MEDIUM | Website gets clicks (heuristic) | website set and >= 50 impressions in 90 days -> > 0 website clicks | PERFORMANCE, PROFILE | — |
 | PER_008 | PERFORMANCE / PERFORMANCE | INFO | Where customers see the profile | reported only | PERFORMANCE | — |
-| PER_009 | PERFORMANCE / PERFORMANCE | INFO | Top search terms | reported only | PERFORMANCE | — |
-| PER_010 | PERFORMANCE / PERFORMANCE | MEDIUM | Discovery searches (heuristic) | PASS >= 30% non-brand; PARTIAL below | PERFORMANCE | — |
+| PER_011 | PERFORMANCE / PERFORMANCE | MEDIUM | Phone number gets calls (heuristic) | phone set and >= 50 impressions in 90 days -> > 0 call clicks | PERFORMANCE, PROFILE | — |
+| PER_012 | PERFORMANCE / PERFORMANCE | MEDIUM | Storefront gets direction requests (heuristic) | storefront address and >= 50 impressions in 90 days -> > 0 direction requests | PERFORMANCE, PROFILE | — |
+| PER_013 | PERFORMANCE / PERFORMANCE | INFO | Performance history available | reported only | PERFORMANCE | — |
+| PER_014 | PERFORMANCE / PERFORMANCE | INFO | Bookings through Google | reported only; NA when none recorded | PERFORMANCE | — |
 
 ## 4. Finding model
 
@@ -297,6 +339,13 @@ It never claims Google penalised the business.
   `local_relevance_insights`, `keyword_insights`, `thirty_day_plan` (weeks
   1–4), `sendlo_actions`. Every statement carries `finding_ids`.
 
+**AUDIT-2 (prompt `audit-3`):** the input lists `search_term_finding_ids`; the
+prompt adds rules for trends (state the change and period, never a cause; impressions
+are not positions), thresholded terms (no number), links (missing / not HTTPS only)
+and verification (restate only). The validator rejects the whole answer for any claim
+that a link is broken or does not work (`unverified_link_claim`) — Sendlo never opens
+links. Live 2026-10-10 on AUDIT-2 data: every run accepted as AI.
+
 ### Validator (`validate_analysis`)
 
 Output is rejected when any of the following holds:
@@ -345,7 +394,7 @@ Google Business Profile Content may be stored for at most 30 days (see
 
 | Tier | Columns | Contains | Lifetime |
 |---|---|---|---|
-| **Evidence (Google Content)** | `evidence`, `ai_analysis` | Measured Google values, business name/category/locality, review excerpts, keywords, and the AI/template narrative that quotes them | `evidence_expires_at` = earliest Google fetch of the run + `GMB_AUDIT_EVIDENCE_RETENTION_DAYS` (max 30). The sweep sets both to NULL; reads hide them as soon as they expire |
+| **Evidence (Google Content)** | `evidence`, `ai_analysis` | Measured Google values, business name/category/locality, review excerpts, keywords, the AUDIT-2 weekly Performance series (`evidence.performance`) and search-term tables (`evidence.search_keywords`), and the AI/template narrative that quotes them | `evidence_expires_at` = earliest Google fetch of the run + `GMB_AUDIT_EVIDENCE_RETENTION_DAYS` (max 30). The sweep sets both to NULL; reads hide them as soon as they expire |
 | **Result (Sendlo-generated)** | `findings`, scores, coverage, confidence, risk gate, `source_status`, versions, lifecycle | Outcomes, severities, fixed catalogue text | `result_expires_at` = completion + `GMB_AUDIT_RESULT_RETENTION_DAYS` (default **30**), then the row is deleted |
 
 Whether Sendlo-computed outcomes and scores may be kept longer than the
@@ -363,7 +412,7 @@ See `GMB_FRONTEND_INTEGRATION.md` §"GMB Deep Audit". Summary:
 | Method | Path | Notes |
 |---|---|---|
 | POST | `/api/v1/gmb/audits` | Body `{location_id}` only (extra fields → 422). **202**. While a run is active for that location it returns the same audit with `created: false`. 404 for an unknown or foreign location; 409 `ACCOUNT_DISCONNECTED` / `LOCATION_CONTENT_EXPIRED`. Rate limit 5/min/user. The location does **not** need to be enabled for automation |
-| GET | `/api/v1/gmb/audits/{audit_id}` | Status, `progress_pct`, `is_terminal`, result, `business` + `analysis` (only while evidence is retained), retention timestamps, disclaimer |
+| GET | `/api/v1/gmb/audits/{audit_id}` | Status, `progress_pct`, `is_terminal`, result, `business` + `analysis` + (AUDIT-2, additive) `performance` + `search_keywords` (only while evidence is retained; null for older audits), retention timestamps, disclaimer |
 | GET | `/api/v1/gmb/audits/{audit_id}/findings` | `?domain=` / `?outcome=` filters; `evidence` is null once expired |
 
 Clients poll `GET /gmb/audits/{id}` until `is_terminal`.
@@ -386,7 +435,10 @@ Clients poll `GET /gmb/audits/{id}` until `is_terminal`.
 
 | Setting | Default | Dependency |
 |---|---|---|
-| `GMB_AUDIT_PERFORMANCE_ENABLED` | false | Business Profile Performance API enabled in the Google Cloud project; verify live before turning on |
+| `GMB_AUDIT_PERFORMANCE_ENABLED` | false | Business Profile Performance API enabled in the Google Cloud project (enabled and live-verified for project `sendlo` 2026-10-10; set `true` in production with the AUDIT-2 release) |
+| `GMB_AUDIT_VERIFICATION_ENABLED` | true | My Business Verifications API enabled (done for `sendlo` 2026-10-10) |
+| `GMB_AUDIT_PLACE_ACTIONS_ENABLED` | true | My Business Place Actions API enabled (done for `sendlo` 2026-10-10) |
+| `GMB_AUDIT_KEYWORD_MAX_PAGES` | 3 | Search-term pages (100 each) per period |
 | `GMB_AUDIT_AI_PROVIDER` | template | Set to the remote chain in production (uses the existing provider keys) |
 | `GMB_AUDIT_RESULT_RETENTION_DAYS` | 30 | Legal/product decision |
 

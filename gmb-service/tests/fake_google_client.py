@@ -162,6 +162,11 @@ class FakeGoogleBusinessProfileClient:
         self.customer_media_count: int | None | Exception = 0
         self.daily_metrics: dict | Exception = {}
         self.keyword_pages: list = []  # [dict | Exception]
+        # GMB-AUDIT-2 (read-only Verifications / Place Actions)
+        self.voice_of_merchant: dict | Exception = {"hasVoiceOfMerchant": True, "hasBusinessAuthority": True}
+        self.verification_pages: list = []  # [dict | Exception]
+        self.action_link_pages: list = []
+        self.action_type_pages: list = []
         self.audit_call_log: list[str] = []
 
     async def close(self) -> None:
@@ -390,6 +395,20 @@ class FakeGoogleBusinessProfileClient:
         self, *, access_token: str, location_resource: str, start, end, page_token: str | None = None
     ) -> dict:
         return self._audit_page("list_search_keywords_monthly", self.keyword_pages, {})
+
+    async def get_voice_of_merchant_state(self, *, access_token: str, location_resource: str) -> dict:
+        return self._audit("get_voice_of_merchant_state", self.voice_of_merchant)
+
+    async def list_verifications(self, *, access_token: str, location_resource: str, page_token: str | None = None) -> dict:
+        return self._audit_page("list_verifications", self.verification_pages, {})
+
+    async def list_place_action_links(self, *, access_token: str, location_resource: str, page_token: str | None = None) -> dict:
+        return self._audit_page("list_place_action_links", self.action_link_pages, {})
+
+    async def list_place_action_types_for_location(
+        self, *, access_token: str, location_resource: str, page_token: str | None = None
+    ) -> dict:
+        return self._audit_page("list_place_action_types_for_location", self.action_type_pages, {})
 
 
 def invalid_request(*, status: int = 400, fields: tuple[str, ...] = (), message: str = "Invalid request"):

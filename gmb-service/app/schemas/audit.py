@@ -58,6 +58,10 @@ def audit_dict(audit: GmbAudit) -> dict:
         "result": None,
         "business": None,
         "analysis": None,
+        # GMB-AUDIT-2 (additive): evidence-tier chart/table data; null when
+        # expired or for audits run before it existed.
+        "performance": None,
+        "search_keywords": None,
         "analysis_source": audit.ai_status,
         "evidence_available": has_evidence,
         "evidence_expires_at": _iso(audit.evidence_expires_at),
@@ -80,6 +84,8 @@ def audit_dict(audit: GmbAudit) -> dict:
     if has_evidence:
         data["business"] = (audit.evidence or {}).get("business")
         data["analysis"] = audit.ai_analysis
+        data["performance"] = (audit.evidence or {}).get("performance")
+        data["search_keywords"] = (audit.evidence or {}).get("search_keywords")
     return data
 
 

@@ -6,4 +6,5 @@ from app.services.audit.checks import (  # noqa: F401
     profile,
     relevance_performance_risk,
     reputation,
+    verification_actions,
 )

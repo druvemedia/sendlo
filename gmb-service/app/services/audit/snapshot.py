@@ -26,6 +26,8 @@ class Source(str, enum.Enum):
     LOCAL_POSTS = "LOCAL_POSTS"
     MEDIA = "MEDIA"
     PERFORMANCE = "PERFORMANCE"
+    VERIFICATION = "VERIFICATION"  # GMB-AUDIT-2: Verifications API (read-only)
+    ACTION_LINKS = "ACTION_LINKS"  # GMB-AUDIT-2: Place Actions API (read-only)
     SENDLO_CONFIG = "SENDLO_CONFIG"
 
 
@@ -39,6 +41,8 @@ SOURCE_LABELS = {
     Source.LOCAL_POSTS: "Google Local Posts",
     Source.MEDIA: "Google Media",
     Source.PERFORMANCE: "Google Performance",
+    Source.VERIFICATION: "Google Business Profile verification",
+    Source.ACTION_LINKS: "Google booking and ordering links",
     Source.SENDLO_CONFIG: "Sendlo configuration",
 }
 
@@ -168,6 +172,7 @@ class AvailableAttribute:
     value_type: str | None
     group: str | None
     deprecated: bool
+    display_name: str | None = None
 
 
 @dataclass
@@ -245,7 +250,51 @@ class Performance:
     daily: dict[str, dict[date, int]] = field(default_factory=dict)  # metric -> {date: value}
     start: date | None = None
     end: date | None = None
-    keywords: list[Keyword] = field(default_factory=list)
+    # Search keywords keep Google's MONTHLY granularity: one total per term for
+    # each requested month range (never split into days).
+    keywords: list[Keyword] = field(default_factory=list)  # current period
+    keyword_months: tuple[date, date] | None = None  # (first month, last month) inclusive
+    previous_keywords: list[Keyword] | None = None  # the preceding equal period; None = not collected
+    previous_keyword_months: tuple[date, date] | None = None
+    # Google sorts terms by count with every exact count first (live-verified
+    # 2026-10-10), so a page cap only drops thresholded long-tail terms.
+    keywords_truncated: bool = False
+    previous_keywords_truncated: bool = False
+
+
+@dataclass
+class VerificationRecord:
+    method: str | None
+    state: str | None
+    create_time: datetime | None
+
+
+@dataclass
+class Verification:
+    """Verifications API state. `action` is Google's single recommended step to
+    gain/keep control of the listing, or None when it reports none."""
+
+    has_voice_of_merchant: bool = False
+    has_business_authority: bool = False
+    action: str | None = None  # WAIT_FOR_VOICE_OF_MERCHANT | VERIFY | RESOLVE_OWNERSHIP_CONFLICT | COMPLY_WITH_GUIDELINES
+    has_pending_verification: bool = False
+    compliance_reason: str | None = None  # RecommendationReason enum
+    history: list[VerificationRecord] | None = None  # None = history not collected
+
+
+@dataclass
+class ActionLink:
+    action_type: str
+    provider_type: str | None
+    uri: str
+    is_preferred: bool
+    is_editable: bool
+
+
+@dataclass
+class ActionLinks:
+    applicable_types: list[str] | None = None  # None = Google did not say which types apply
+    links: list[ActionLink] = field(default_factory=list)
 
 
 @dataclass
@@ -277,6 +326,8 @@ class AuditSnapshot:
     posts: Posts | None = None
     media: Media | None = None
     performance: Performance | None = None
+    verification: Verification | None = None
+    action_links: ActionLinks | None = None
     sendlo: SendloConfig | None = None
 
     def usable(self, source: Source) -> bool:
@@ -452,7 +503,8 @@ def parse_attributes(set_raw: dict, available_raw: list[dict]) -> Attributes:
         has_value = bool(a.get("values") or a.get("uriValues") or a.get("repeatedEnumValue"))
         values.append(AttributeValue(_attr_id(a["name"]), a.get("valueType"), has_value))
     available = [
-        AvailableAttribute(_attr_id(m["parent"]), m.get("valueType"), m.get("groupDisplayName"), bool(m.get("deprecated")))
+        AvailableAttribute(_attr_id(m["parent"]), m.get("valueType"), m.get("groupDisplayName"), bool(m.get("deprecated")),
+                           m.get("displayName") if isinstance(m.get("displayName"), str) else None)
         for m in available_raw or []
         if isinstance(m, dict) and m.get("parent")
     ]
@@ -538,3 +590,53 @@ def parse_keywords(raw_pages: list[dict]) -> list[Keyword]:
             value = (item.get("insightsValue") or {})
             keywords.append(Keyword(str(item["searchKeyword"]), _int_or_none(value.get("value")), _int_or_none(value.get("threshold"))))
     return keywords
+
+
+# ------------------------------------------------------------ GMB-AUDIT-2 parsing
+_VOM_ACTIONS = (
+    ("waitForVoiceOfMerchant", "WAIT_FOR_VOICE_OF_MERCHANT"),
+    ("verify", "VERIFY"),
+    ("resolveOwnershipConflict", "RESOLVE_OWNERSHIP_CONFLICT"),
+    ("complyWithGuidelines", "COMPLY_WITH_GUIDELINES"),
+)
+
+
+def parse_verification(state: dict, history_pages: list[dict] | None) -> Verification:
+    """Proto3 JSON omits false booleans, so an absent flag is False (never None)."""
+    state = state if isinstance(state, dict) else {}
+    action = next((code for key, code in _VOM_ACTIONS if isinstance(state.get(key), dict)), None)
+    verify = state.get("verify") if isinstance(state.get("verify"), dict) else {}
+    comply = state.get("complyWithGuidelines") if isinstance(state.get("complyWithGuidelines"), dict) else {}
+    history = None
+    if history_pages is not None:
+        history = []
+        for page in history_pages:
+            for v in (page or {}).get("verifications") or []:
+                if isinstance(v, dict):
+                    history.append(VerificationRecord(v.get("method"), v.get("state"), parse_time(v.get("createTime"))))
+    return Verification(
+        has_voice_of_merchant=state.get("hasVoiceOfMerchant") is True,
+        has_business_authority=state.get("hasBusinessAuthority") is True,
+        action=action,
+        has_pending_verification=verify.get("hasPendingVerification") is True,
+        compliance_reason=comply.get("recommendationReason") if isinstance(comply.get("recommendationReason"), str) else None,
+        history=history,
+    )
+
+
+def parse_action_links(link_pages: list[dict], type_pages: list[dict] | None) -> ActionLinks:
+    links = []
+    for page in link_pages:
+        for raw in (page or {}).get("placeActionLinks") or []:
+            if not isinstance(raw, dict) or not raw.get("placeActionType") or not isinstance(raw.get("uri"), str):
+                continue
+            links.append(ActionLink(str(raw["placeActionType"]), raw.get("providerType"), raw["uri"],
+                                    raw.get("isPreferred") is True, raw.get("isEditable") is True))
+    applicable = None
+    if type_pages is not None:
+        applicable = sorted({
+            str(m["placeActionType"])
+            for page in type_pages for m in (page or {}).get("placeActionTypeMetadata") or []
+            if isinstance(m, dict) and m.get("placeActionType") and m["placeActionType"] != "PLACE_ACTION_TYPE_UNSPECIFIED"
+        })
+    return ActionLinks(applicable_types=applicable, links=links)
