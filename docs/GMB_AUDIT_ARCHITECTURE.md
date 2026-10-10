@@ -346,6 +346,107 @@ and verification (restate only). The validator rejects the whole answer for any 
 that a link is broken or does not work (`unverified_link_claim`) — Sendlo never opens
 links. Live 2026-10-10 on AUDIT-2 data: every run accepted as AI.
 
+**AUDIT-3 (prompt `audit-4`)** — gaps found in the live AUDIT-2 analyses of 2026-10-10:
+
+- *Review privacy:* excerpts reach the AI with capitalised words outside the business's own vocabulary
+  replaced by `[name]` (over-redaction is the safe direction). A review theme that repeats 5+ consecutive
+  words of an excerpt (`quoted_review`) or contains `[name]` is dropped; the prompt requires a neutral
+  summary and forbids repeating one reviewer's allegation as fact.
+- *Risk first:* `finalize_analysis` (deterministic, after validation, AI and template alike) puts every
+  FAILED risk finding at priority 1 and week 1 of the plan, from its catalogue text. Live, Druve's
+  score-capping Google phone change had been left out of every priority.
+- *Priority facts:* each priority gains `confidence` (lowest cited finding), `sendlo_can_assist`,
+  `owner_action_required` (part of the fix is outside Sendlo) and `evidence` (cited details). Additive JSON.
+- *Trends:* the input has `performance_trends` (metric, change, exact periods, year-over-year). A statement
+  citing a trend finding that gives a cause (`because`, `due to`, `indicating`, `signaling`, …) is dropped
+  (`causal_claim`).
+- *Search terms:* a quoted phrase must occur in the cited findings' evidence (`unsupported_quote`); the
+  prompt forbids recommending brand terms as targets and asks to disclose that brand classification is
+  approximate.
+- *Industry:* `business.business_type` + neutral `industry_guidance` from Google's categories (salon_beauty,
+  restaurant_food, health_medical, professional_services, retail, home_services, other) — guidance for
+  phrasing only; every statement still cites findings.
+- *Duplicates:* a priority citing only findings an earlier priority already cites is dropped
+  (`duplicate_priority`).
+
+All new reasons are per-statement (droppable); the existing safety rules still reject the whole answer.
+
+**AUDIT-3.1 hardening:**
+
+- The verbatim-review check applies to every statement, not only review themes.
+- A cause given for a Performance change is dropped even when the statement cites another finding (detected
+  from the text: a traffic metric plus a change word plus causal wording).
+- Implicit comparisons in words (`doubled`, `halved`, `twice as`) are dropped (`unsupported_comparison`).
+- A search term Google hides behind a threshold may only be given that number as a bound ("fewer than 15");
+  otherwise `hidden_count`.
+- The forced risk cards are exactly the risk-gate findings (FAILED critical/high risk checks). A risk the AI
+  ranked lower moves to priority 1, and week 1 of the plan always holds a step for it.
+- Items in a section the audit has no data for (no review excerpts, no search terms) are dropped rather than
+  rejecting the answer.
+- If the executive summary loses every statement, or the overall interpretation fails a grounding rule, that
+  section alone is replaced by the deterministic text and listed in `analysis.deterministic_sections`. The
+  rest stays validated AI output. A safety failure there still rejects the whole answer.
+
+Superseded in AUDIT-3.2 (below): lowercase names are now caught when a cue identifies them.
+
+**AUDIT-3.2 (prompt `audit-5`) — final privacy and presentation hardening:**
+
+*Review-excerpt screening* (`prepare_excerpts`, before the prompt is built). Conservative entity
+detection, applied in order:
+
+1. Contact details: emails before links, so `name@domain` never leaves `name@`. The REV_021 builder now
+   uses the same order.
+2. Social handles (`@x`) and initials (`R.K.`, and 2–3-letter capitals that are not common abbreviations).
+3. Names in any case after a cue:
+   - honorifics before (`mr`, `dr`, `sir`, …) or after (`sir`, `ji`, `didi`, `bhaiya`, …);
+   - "thanks to / ask for / named X";
+   - a staff role ("stylist X");
+   - "X's work/haircut".
+4. Capitalised words outside the common and business vocabulary.
+5. A name found mid-sentence in one excerpt is redacted in all of them.
+
+Excerpts with letters outside the Latin script cannot be screened and are withheld. If fewer than 3
+excerpts remain, none are sent and themes are dropped. The validator accepts only the refs the AI was shown.
+
+**Not guaranteed:** a bare lowercase name with no cue ("loved how priya did it") can still reach the
+provider. Mitigations: the prompt rule, `[name]`/verbatim checks on output, reviewer names never read.
+Prompts, router logs and drop logs carry no review text (tested at DEBUG level); the OpenAI SDK itself
+logs request bodies at DEBUG, so `LOG_LEVEL=DEBUG` must not be used in production (it is `INFO`).
+
+*New statement-level rules* (droppable). Each is exempt when the phrase appears verbatim in the cited
+findings' own evidence, such as catalogue text or the real business name:
+
+- `brand_targeting`: advice to target, optimise for or capture brand searches / the business name, or to
+  add the name to the description, services or posts. Negated forms ("rather than brand searches") are
+  allowed.
+- `unverified_allegation`: serious accusations (fraud, theft, harassment, abuse, …) are never repeated.
+  Milder ones (rude, dirty, overcharged, …) are allowed only attributed in the same sentence ("some
+  reviews mention…").
+- `unsupported_claim`: superlatives about the business, claims about all or most customers, and outcome
+  promises ("will bring more customers").
+
+The overall interpretation follows the AUDIT-3.1 rule: if it fails a droppable rule, it is replaced by
+the template text. Hard safety rules (ranking, competitor, penalty, broken-link, contact detail) still
+reject the whole answer.
+
+*Metadata (additive):*
+
+- `analysis.deterministic_sections` is absent or a list drawn only from `executive_summary` and
+  `overall_interpretation`. A listed section must equal the template text exactly, or validation fails.
+- A forced risk priority or plan step carries `deterministic: true`, and its text must be the finding's
+  catalogue text.
+- Keys outside the AI schema are stripped from model output, so the model cannot supply this metadata or
+  the priority enrichment fields.
+- A whole-answer fallback is still `ai_status = TEMPLATE`, with no `deterministic_sections`.
+- Older records without these fields load unchanged.
+
+**Prompt-only rules:**
+
+- describe complaints neutrally beyond the vocabulary above;
+- mention the year-over-year change;
+- word exact periods;
+- don't invent services in words.
+
 ### Validator (`validate_analysis`)
 
 Output is rejected when any of the following holds:

@@ -19,6 +19,7 @@ chain post generation uses) — no second AI architecture.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from dataclasses import dataclass, field
@@ -30,7 +31,7 @@ from sendlo_shared.logging import get_logger
 
 logger = get_logger("gmb-service.audit_ai")
 
-AI_PROMPT_VERSION = "audit-3"
+AI_PROMPT_VERSION = "audit-5"
 MAX_TEXT = 600
 THEMES_CHECK = "REV_021"
 KEYWORD_CHECKS = ("KWD_001", "KWD_002", "KWD_003", "KWD_004", "REL_007")
@@ -130,7 +131,26 @@ SYSTEM_PROMPT = (
     "15. Search terms with `below_threshold` have no exact count — never give a number for them.\n"
     "16. Booking/ordering links: only say a link is missing or not a valid HTTPS link when a finding says so. "
     "Sendlo never opens links, so never say a link is broken or does not work.\n"
-    "17. Verification: restate only the state the cited finding reports; never speculate about why."
+    "17. Verification: restate only the state the cited finding reports; never speculate about why.\n"
+    "18. `review_themes`: summarise in your own words what several customers say. Never quote a review, never "
+    "copy its wording, never name or describe a person (staff or customer), and never repeat a specific "
+    "allegation from one review as fact — describe it neutrally (e.g. 'some reviews raise concerns about "
+    "reliability').\n"
+    "19. Performance: use `performance_trends`. For each trend you mention, state the metric, the change and its "
+    "exact period, and when a year-over-year comparison exists mention it too so the picture is not one-sided. "
+    "Describe what changed and what the owner could look at next — never say why it changed, never call a "
+    "decline a failure.\n"
+    "20. Search terms: a term shown as [business name] is a search for the business's own name — call it 'searches for "
+    "your business name' and never write the placeholder. Brand searches (terms containing the business name) are people already looking for the "
+    "business — never recommend targeting them. Only quote a search term exactly as it appears in a cited "
+    "finding; say when a count is hidden. Classifying brand vs non-brand is approximate — say so if you rely on it.\n"
+    "21. Industry: `business.business_type` and `business.industry_guidance` say what customers of this kind of "
+    "business usually look for. Use them to choose and phrase recommendations, but only for gaps a cited "
+    "finding shows — never claim the business offers or lacks something no finding states.\n"
+    "22. Never call the business the best, most popular, leading or well known; never say what all or most "
+    "customers think; never promise more calls, customers, bookings or visibility (say 'can help' instead). "
+    "Never repeat an accusation (fraud, theft, abuse, rudeness, dirt, overcharging) as fact — at most say that "
+    "some reviews raise concerns. `[name]` in a review excerpt marks a removed name: never write it."
 )
 
 
@@ -149,10 +169,165 @@ def _scrub(value, terms: list[str]):
     return value
 
 
+# ------------------------------------------------------- review-excerpt privacy (AUDIT-3 / 3.2)
+# Review text is screened before it reaches the AI provider. This is CONSERVATIVE ENTITY DETECTION, not a
+# guarantee: it removes contact details and the name patterns below, and withholds excerpts it cannot screen.
+# A bare lowercase name with no cue ("loved how priya did it") can still pass — see GMB_AUDIT_ARCHITECTURE.md.
+#
+# Words that may start a review sentence or follow a name cue (never a person's name). Any other capitalised
+# word in an excerpt that is not part of the business's own vocabulary is treated as a possible name.
+_COMMON_CAPITALISED = set("""
+i i'm i've i'd my me we our us you your he she they them their his her it its this that these those there here
+the a an and but or so if when then also very really just not no never always all every everyone everything
+great good excellent amazing awesome best nice lovely wonderful superb perfect fantastic brilliant outstanding
+bad poor worst terrible horrible awful rude highly totally absolutely definitely overall thank thanks loved love
+had have got went visited came recently today yesterday last first one two will would must should could can
+staff service services team owner manager place shop salon store ambience price prices value quality experience
+hair nails skin facial spa treatment clean friendly professional quick slow on in at for with to of from by
+sir madam mam ma'am ji didi bhaiya bhai mr mrs ms dr miss
+""".split())
+# Words that can follow a name cue ("thank you so much", "ask for a discount") — never redacted there.
+_NOT_A_NAME = _COMMON_CAPITALISED | set("""
+u ur yourself yourselves everybody guys folks ladies people again much more less lot lots whole entire kind
+help helping helped time patience support care work job advice suggestion suggestions booking appointment
+discount offer refund call calling is was are were be been being as about what who how why which do did does
+for and the a an to my your our their his her its him them me us one two such once
+""".split())
+# 2-3 letter all-caps words that are ordinary abbreviations, not initials.
+_ABBREVIATIONS = {"ok", "ac", "tv", "gst", "upi", "atm", "vip", "diy", "emi", "mrp", "faq", "ceo", "pm", "am",
+                  "id", "usa", "uk", "lol", "omg", "wow", "dj", "hr", "it", "spa", "asap"}
+_HONORIFIC_BEFORE = r"(?:mr|mrs|ms|mx|miss|dr|sir|madam|mam|ma'am)\.?"
+_HONORIFIC_AFTER = r"(?:sir|madam|mam|ma'am|ji|didi|di|bhaiya|bhaiyya|bhai|aunty|auntie|uncle|anna|akka|bro|sis)"
+_NAME_CUE = (r"(?:named|called|name\s+is|name's|ask(?:ed)?\s+for|thanks\s+to|thank\s+you|thankyou|thanks|kudos\s+to|"
+             r"shout\s*-?\s*out\s+to|hats\s+off\s+to|special\s+mention\s+to|grateful\s+to)")
+_ROLE_CUE = (r"(?:stylist|hairstylist|hairdresser|therapist|barber|beautician|artist|doctor|dentist|receptionist|"
+             r"manager|owner|waiter|waitress|chef|technician|trainer|consultant|teacher|instructor|nurse|driver)")
+_SKILL_NOUNS = r"(?:work|service|skills?|hands|touch|magic|cut|haircut|style|styling|massage|treatment|behaviou?r|attitude)"
+_WORD = r"[A-Za-z][A-Za-z'\-]*"
+# Ordinary English word endings; a word of 5+ letters with one after a cue is not treated as a name.
+_WORD_SUFFIXES = ("ed", "ing", "ly", "ness", "ful", "tion", "ment", "able", "ous", "self", "selves")
+#: An excerpt with letters outside the Latin script cannot be screened by these rules, so it is withheld.
+_UNSCREENABLE_RE = re.compile(r"[^\W\d_\u0000-ɏ]")
+#: Fewer screened excerpts than this -> none are sent (themes need several customers; REV_021 uses 3).
+_MIN_EXCERPTS = 3
+
+
+def _redact_names(text: str, keep: set[str]) -> str:
+    return _redact_excerpt(text, keep)[0]
+
+
+def _redact_excerpt(text: str, keep: set[str], also: set[str] = frozenset()) -> tuple[str, set[str]]:
+    """Returns `(screened text, lowercased words redacted as names)`. Layers, in order: contact details
+    (again — the REV_021 builder already removes them), social handles, initials, cue-based names in any
+    case (honorifics, 'thanks to X', 'stylist X', "X's work"), capitalised words outside the common and
+    business vocabulary, and every word in `also` (names found in another excerpt)."""
+    from app.services.audit.checks._util import EMAIL_RE, PHONE_RE, URL_RE
+
+    names: set[str] = set()
+    # Emails before links (a link pattern would take only the domain), then any "local-part@" left behind
+    # by an excerpt screened in the old order.
+    text = PHONE_RE.sub("[phone]", URL_RE.sub("[link]", EMAIL_RE.sub("[email]", text or "")))
+    text = re.sub(r"[\w.+-]+@(?=\[link\]|\s|$)", "[email]", text)
+    text = re.sub(r"(?<![\w@])@[\w.]{2,}", "[name]", text)
+    text = re.sub(r"\b[A-Z]\.(?:\s?[A-Z]\.)*", "[name]", text)
+
+    def maybe(word: str) -> str:
+        low = word.lower()
+        if low in _NOT_A_NAME or low in keep or len(low) >= 5 and low.endswith(_WORD_SUFFIXES):
+            return word
+        names.add(low)
+        return "[name]"
+
+    flags = re.IGNORECASE
+    text = re.sub(rf"\b({_HONORIFIC_BEFORE}\s+)({_WORD})", lambda m: m.group(1) + maybe(m.group(2)), text, flags=flags)
+    text = re.sub(rf"\b({_WORD})(\s+{_HONORIFIC_AFTER})\b", lambda m: maybe(m.group(1)) + m.group(2), text, flags=flags)
+    text = re.sub(rf"\b({_NAME_CUE}\s+)({_WORD})", lambda m: m.group(1) + maybe(m.group(2)), text, flags=flags)
+    text = re.sub(rf"\b({_ROLE_CUE}\s+)({_WORD})", lambda m: m.group(1) + maybe(m.group(2)), text, flags=flags)
+    text = re.sub(rf"\b({_WORD})('s\s+{_SKILL_NOUNS})\b", lambda m: maybe(m.group(1)) + m.group(2), text, flags=flags)
+
+    def capitalised(m: re.Match) -> str:
+        word = m.group(0)
+        low = word.lower()
+        if word.isupper() and len(word) <= 3:
+            return word if low in _ABBREVIATIONS else "[name]"
+        if low in _COMMON_CAPITALISED or low in keep:
+            return word
+        if not re.search(r"(^|[.!?])\s*$", m.string[: m.start()]):
+            names.add(low)  # mid-sentence capital: a likely name, redacted in the other excerpts too
+        return "[name]"
+
+    text = re.sub(r"\b[A-Z][a-zA-Z'\-]+\b", capitalised, text)
+    for word in also - keep - _NOT_A_NAME:
+        text = re.sub(rf"\b{re.escape(word)}\b", "[name]", text, flags=flags)
+    return text, names
+
+
+def _screenable(text: str) -> bool:
+    return not _UNSCREENABLE_RE.search(text or "")
+
+
+def ai_excerpt_refs(excerpts: list[dict]) -> list[str]:
+    """Refs of the excerpts the AI may see — the same rule `prepare_excerpts` applies, without needing the
+    business vocabulary, so the validator knows exactly which refs a theme may cite."""
+    refs = [e.get("ref") for e in excerpts if _screenable(e.get("text") or "")]
+    return refs if len(refs) >= _MIN_EXCERPTS else []
+
+
+def prepare_excerpts(excerpts: list[dict], keep: set[str]) -> list[dict]:
+    """Screened excerpts for the AI: unscreenable ones withheld, names found in any excerpt redacted in all."""
+    allowed = set(ai_excerpt_refs(excerpts))
+    kept = [e for e in excerpts if e.get("ref") in allowed]
+    found: set[str] = set()
+    for e in kept:
+        found |= _redact_excerpt(e.get("text") or "", keep)[1]
+    return [{"ref": e.get("ref"), "rating": e.get("rating"), "text": _redact_excerpt(e.get("text") or "", keep, found)[0]}
+            for e in kept]
+
+
+#: Business type from Google's own categories -> what customers of that kind of business usually look for.
+#: Neutral guidance only: no facts about the business and no numbers.
+_BUSINESS_TYPES: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("salon_beauty", ("salon", "beauty", "spa", "barber", "nail", "parlour", "parlor", "hair", "makeup", "cosmetic", "eyebrow", "waxing"),
+     "Customers compare services and prices, look for photos of results and the premises, and want to book easily."),
+    ("restaurant_food", ("restaurant", "cafe", "café", "coffee", "bakery", "bar", "food", "pizza", "takeaway", "caterer", "dhaba", "sweet"),
+     "Customers look at the menu, food and interior photos, opening hours, and ordering or reservation options."),
+    ("health_medical", ("doctor", "dentist", "dental", "clinic", "hospital", "physio", "therapist", "medical", "pharmacy", "diagnostic"),
+     "Customers look for the services offered, credentials, opening hours, and an easy way to book an appointment."),
+    ("professional_services", ("agency", "consultant", "lawyer", "attorney", "accountant", "marketing", "software", "design", "architect", "insurance", "service establishment", "company"),
+     "Clients look for a clear description of services, proof of quality in reviews, and an easy way to make contact."),
+    ("retail", ("store", "shop", "boutique", "supermarket", "dealer", "showroom", "mart"),
+     "Shoppers look for what is in stock, opening hours, photos of the store and products, and directions."),
+    ("home_services", ("plumber", "electrician", "contractor", "cleaning", "repair", "pest", "mover", "painter", "carpenter"),
+     "Customers look for the areas served, the services offered, response time and reviews about reliability."),
+)
+
+
+def business_type(categories: list[str]) -> tuple[str, str | None]:
+    text = " ".join(c.lower() for c in categories if c)
+    for code, words, guidance in _BUSINESS_TYPES:
+        if any(re.search(rf"\b{re.escape(w)}", text) for w in words):
+            return code, guidance
+    return "other", None
+
+
+def _performance_trends(findings: list[Finding]) -> list[dict]:
+    """The trend findings in one compact list (metric, change, exact periods, finding id)."""
+    out = []
+    for f in findings:
+        if f.check_id in _TREND_CHECKS and f.outcome == Outcome.OBSERVED:
+            out.append({"finding_id": f.finding_id, "metric": f.title, "detail": f.detail,
+                        **{k: f.values.get(k) for k in ("change_pct", "direction", "current_period", "previous_period",
+                                                         "last_year_period") if f.values.get(k) is not None}})
+    return out
+
+
 def build_ai_input(*, findings: list[Finding], score: AuditScore, primary_category: str | None,
                    locality: str | None, early_stage: bool, unavailable_sources: list[str],
-                   business_name: str | None = None) -> dict:
+                   business_name: str | None = None, categories: list[str] | None = None) -> dict:
     terms = [business_name] if business_name and len(business_name.strip()) > 2 else []
+    cats = [c for c in (categories or [primary_category]) if c]
+    btype, guidance = business_type(cats)
+    keep = set(re.findall(r"[a-z0-9]+", " ".join([*cats, locality or "", business_name or ""]).lower()))
     items = []
     excerpts: list[dict] = []
     for f in findings:
@@ -174,14 +349,18 @@ def build_ai_input(*, findings: list[Finding], score: AuditScore, primary_catego
         })
     search_term_ids = [f.finding_id for f in findings
                        if f.check_id in KEYWORD_CHECKS and f.outcome not in (Outcome.NA, Outcome.UNKNOWN)]
+    redacted = prepare_excerpts(excerpts, keep)
     return {
-        "business": {"primary_category": primary_category, "locality": locality, "early_stage_profile": early_stage},
+        "business": {"primary_category": primary_category, "locality": locality, "early_stage_profile": early_stage,
+                     "business_type": btype, "industry_guidance": guidance},
         "search_term_finding_ids": search_term_ids,
+        "performance_trends": _performance_trends(findings),
         "scores": _score_block(score, findings),
         "unavailable_data": unavailable_sources,
         "findings": items,
-        "review_excerpts": {"finding_id": next((f.finding_id for f in findings if f.check_id == THEMES_CHECK), None),
-                            "excerpts": _scrub(excerpts, terms)},
+        "review_excerpts": {"finding_id": next((f.finding_id for f in findings if f.check_id == THEMES_CHECK), None)
+                            if redacted else None,
+                            "excerpts": _scrub(redacted, terms)},
     }
 
 
@@ -228,6 +407,69 @@ _PENALTY_RE = re.compile(r"\bpenal(ty|ties|i[sz]ed?|i[sz]ing)\b|\bbanned\b|\bsus
 _UNVERIFIED_LINK_RE = re.compile(r"\b(broken|dead|not\s+working|doesn'?t\s+work|does\s+not\s+work)\b[^.]{0,40}\blinks?\b"
                                  r"|\blinks?\b[^.]{0,40}\b((is|are)\s+(broken|dead|not\s+working)|does\s+not\s+work|doesn'?t\s+work"
                                  r"|not\s+working)\b", re.IGNORECASE)
+# AUDIT-3: a Performance trend is an observation; the audit measures no cause.
+_CAUSAL_RE = re.compile(
+    r"\b(because|due\s+to|caused\s+by|as\s+a\s+result|resulted\s+(in|from)|driven\s+by|attributable|"
+    r"indicat(e|es|ing)|signal(s|ing|led)?|suggest(s|ing)?\s+that|points?\s+to|means\s+that|reasons?\s+(for|why))\b",
+    re.IGNORECASE,
+)
+# A quoted phrase: '...' or "..." or curly quotes, not an apostrophe inside a word (customers' / don't).
+_QUOTED_RE = re.compile(r"(?<![\w])['\"\u2018\u201c]([^'\"\u2018\u2019\u201c\u201d]{2,80})['\"\u2019\u201d](?![\w])")
+_TREND_CHECKS = ("PER_001", "PER_002", "PER_003", "PER_004", "PER_005", "PER_006")
+# Text that talks about a Performance change, whatever it cites (so a cause cannot be smuggled in by citing
+# another finding).
+_TREND_TEXT_RE = re.compile(
+    r"\b(impressions?|views?|traffic|calls?|clicks?|direction\s+requests?|bookings?|searches)\b[^.]{0,60}"
+    r"\b(fell|fall|falls|dropped|drop|drops|declined|decline|declines|decreased|decrease|rose|rise|rises|grew|grow|"
+    r"increased|increase|went\s+(up|down)|lower|higher)\b",
+    re.IGNORECASE,
+)
+# Numeric comparisons written as words cannot be grounded in evidence.
+_IMPLICIT_COMPARISON_RE = re.compile(
+    r"\b(doubled|tripled|quadrupled|halved|twice\s+as|three\s+times\s+(as|more)|half\s+as)\b", re.IGNORECASE)
+# AUDIT-3.2: advice to target the business's own name in search optimisation (brand searches are people
+# already looking for the business). Negated forms ("rather than brand searches") are allowed.
+_BRAND_TERM = (r"(?<!non-)(?<!non\s)\b(brand(ed)?(\s+(search(es)?|terms?|keywords?|quer(y|ies)|names?))?"
+               r"|(your\s+)?(own\s+)?business['’]?s?\s+name|your\s+(own\s+)?name)\b")
+_BRAND_TARGETING_RE = re.compile(
+    rf"\b(target(s|ed|ing)?|optimi[sz](e|es|ed|ing)\s+for|focus(es|ed|ing)?\s+on|prioriti[sz](e|es|ed|ing)|captur(e|es|ed|ing)"
+    rf"|go\s+after|bid(ding)?\s+on|aim(ing)?\s+(at|for))\b(?P<gap>[^.;!?]{{0,60}}?){_BRAND_TERM}"
+    rf"|\b(add|include|insert|repeat|put|use)\w*\s+(more\s+)?(brand(ed)?|business[- ]name)\s+(search(es)?|terms?|keywords?)\b"
+    rf"|\b(add|include|insert|repeat|put|stuff)\w*\s+your\s+(business\s+)?name\s+(in|into|to)\s+(your\s+)?"
+    rf"(description|services?|posts?|categor\w+|keywords?)\b",
+    re.IGNORECASE,
+)
+_NEGATION_RE = re.compile(r"\b(rather\s+than|instead\s+of|not|beyond|other\s+than|besides|apart\s+from|non)\b", re.IGNORECASE)
+# AUDIT-3.2: accusations from reviews. Serious ones are never repeated; milder ones only as what reviews say.
+_SERIOUS_ALLEGATION_RE = re.compile(
+    r"\b(scam\w*|fraud\w*|cheat\w*|stole|steal\w*|stolen|theft|thie(f|ves)|liars?|lied|illegal\w*|criminal\w*"
+    r"|harass\w*|assault\w*|molest\w*|racis\w*|discriminat\w*|abus(e|ed|es|ive)|extort\w*|drunk|bribe\w*)\b",
+    re.IGNORECASE)
+_MILD_ALLEGATION_RE = re.compile(
+    r"\b(rude\w*|dirty|unhygienic|unclean|filthy|overcharg\w*|rip(ped)?[- ]?offs?|unprofessional\w*|careless\w*"
+    r"|negligen\w*|damag(e|ed|es|ing)|ruin(ed|s)?|burn(t|ed|s)?|infect\w*|injur\w*|fake|misbehav\w*|disrespect\w*"
+    r"|arrogant|unsafe)\b",
+    re.IGNORECASE)
+_ATTRIBUTION_RE = re.compile(
+    r"\b(reviews?|reviewers?|customers?|clients?|guests?|visitors?|people)\b[^.;!?]{0,40}"
+    r"\b(mention\w*|rais\w*|report\w*|describ\w*|sa(y|ys|id)|complain\w*|felt|feel\w*|not(e|ed|es)|express\w*"
+    r"|shar(e|ed|es)|refer\w*|point(ed|s)?\s+out|wr(ite|ote|ites))\b|\bconcerns?\s+(about|over|around)\b",
+    re.IGNORECASE)
+# AUDIT-3.2: claims about the business or its customers that no finding can support, and outcome promises.
+_UNSUPPORTED_CLAIM_RE = re.compile(
+    r"\b(the\s+best(?!\s+(way|time|results?|practices?|option|fit|match|describes?|place\s+to\s+start))"
+    r"|best[- ](rated|reviewed|known|in\s+(town|the\s+(city|area|region)))|top[- ]rated|award[- ]winning"
+    r"|most\s+(popular|trusted|loved|recommended|reputed|famous)|market[- ]leader|industry[- ]leading"
+    r"|leading\s+(salon|business|provider|brand|clinic|restaurant|store|shop|agency|company)|well[- ]known|renowned"
+    r"|famous\s+for|trusted\s+by|loved\s+by"
+    r"|(all|every|most)\s+(of\s+)?(your\s+)?(customers?|clients?|guests?|visitors?|shoppers?|people)"
+    r"|will\s+(definitely\s+|certainly\s+|surely\s+)?(increase|boost|improve|grow|double|bring|attract|drive|generate|get)"
+    r"\s+(you\s+)?(more\s+)?(your\s+)?(calls?|traffic|customers?|clients?|bookings?|sales|revenue|visibility|views"
+    r"|clicks|leads|footfall|enquiries|inquiries|business))\b",
+    re.IGNORECASE)
+# A hidden keyword count may only be stated as a bound ("fewer than 15"), never as the count.
+_BOUND_RE = re.compile(r"\b(fewer|less|under|below|up\s+to|at\s+most)\b(\s+than)?\s*$", re.IGNORECASE)
+_VERBATIM_WORDS = 5  # a review theme may not copy this many consecutive words from an excerpt
 _CONTACT_RE = re.compile(r"https?://|www\.|[\w.+-]+@[\w-]+\.[\w.]+|\+?\d[\d\s().-]{8,}\d")
 # A thousands-grouped number ("1,466") is ONE number; a plain list ("1,2") is not grouped.
 _NUMBER_RE = re.compile(r"(?<![\w.])(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?")
@@ -271,6 +513,9 @@ class _Context:
     excerpt_refs: set[str]
     themes_id: str | None = None
     keyword_checks: set[str] = field(default_factory=set)
+    excerpt_words: list[list[str]] = field(default_factory=list)  # each review excerpt, normalized words
+    trend_ids: set[str] = field(default_factory=set)  # findings that are Performance trends (observations)
+    hidden_terms: dict[str, int | None] = field(default_factory=dict)  # search term -> Google's threshold
 
 
 def _check_text(text, ctx: _Context, ids: list[str], *, action: bool, where: str) -> None:
@@ -288,8 +533,25 @@ def _check_text(text, ctx: _Context, ids: list[str], *, action: bool, where: str
         raise AnalysisRejected(f"unverified_link_claim:{where}")
     if _CONTACT_RE.search(text):
         raise AnalysisRejected(f"contact_detail:{where}")
-    if "[business name]" in text.lower() or "[link]" in text.lower():
+    if "[business name]" in text.lower() or "[link]" in text.lower() or "[name]" in text.lower():
         raise AnalysisRejected(f"placeholder_leak:{where}")
+    if (ctx.trend_ids & set(ids) or _TREND_TEXT_RE.search(text)) and _CAUSAL_RE.search(text):
+        raise AnalysisRejected(f"causal_claim:{where}")
+    if _IMPLICIT_COMPARISON_RE.search(text):
+        raise AnalysisRejected(f"unsupported_comparison:{where}")
+    if _copies_excerpt(text, ctx.excerpt_words):
+        raise AnalysisRejected(f"quoted_review:{where}")
+    _check_hidden_counts(text, ctx, where)
+    evidence = " ".join(
+        json.dumps([ctx.by_id[i].detail, ctx.by_id[i].values, ctx.by_id[i].title, ctx.by_id[i].recommendation],
+                   ensure_ascii=False, default=str)
+        for i in ids if i in ctx.by_id
+    ).lower()
+    _check_claims(text, evidence, where)
+    if ids:
+        for quoted in _QUOTED_RE.findall(text):
+            if quoted.strip().lower() not in evidence:
+                raise AnalysisRejected(f"unsupported_quote:{where}")
     allowed = set(ctx.score_numbers) | {float(n) for n in _PERIOD_NUMBERS}
     if action:
         allowed |= {float(n) for n in _ACTION_NUMBERS}
@@ -299,6 +561,28 @@ def _check_text(text, ctx: _Context, ids: list[str], *, action: bool, where: str
     for n in _NUMBER_RE.findall(_ID_TOKEN_RE.sub(" ", text)):
         if _to_float(n) not in allowed:
             raise AnalysisRejected(f"unsupported_number:{where}")
+
+
+def _sentences(text: str) -> list[str]:
+    return [s for s in re.split(r"(?<=[.!?;])\s+", text) if s.strip()]
+
+
+def _check_claims(text: str, evidence: str, where: str) -> None:
+    """AUDIT-3.2 statement-level rules. A phrase that appears verbatim in the cited findings' own evidence
+    (catalogue text, the business's real name) is never a violation."""
+    def unsupported(m: re.Match | None) -> bool:
+        return m is not None and m.group(0).lower() not in evidence
+
+    for m in _BRAND_TARGETING_RE.finditer(text):
+        if not _NEGATION_RE.search(m.group("gap") or "") and unsupported(m):
+            raise AnalysisRejected(f"brand_targeting:{where}")
+    for sentence in _sentences(text):
+        if unsupported(_SERIOUS_ALLEGATION_RE.search(sentence)):
+            raise AnalysisRejected(f"unverified_allegation:{where}")
+        if unsupported(_MILD_ALLEGATION_RE.search(sentence)) and not _ATTRIBUTION_RE.search(sentence):
+            raise AnalysisRejected(f"unverified_allegation:{where}")
+    if unsupported(_UNSUPPORTED_CLAIM_RE.search(text)):
+        raise AnalysisRejected(f"unsupported_claim:{where}")
 
 
 def _check_ids(ids, ctx: _Context, where: str, *, outcomes: tuple[Outcome, ...] | None = None) -> list[str]:
@@ -352,6 +636,35 @@ def _check_review_theme(item, ctx: _Context, where: str) -> None:
     _check_text(item.get("text"), ctx, ids, action=False, where=f"{where}.text")
 
 
+def _check_hidden_counts(text: str, ctx: _Context, where: str) -> None:
+    """A search term Google reports only as 'below N' must never be given N (or any number) as its count;
+    the number may appear only as a bound right before it ('fewer than 15')."""
+    lowered = text.lower()
+    for term, threshold in ctx.hidden_terms.items():
+        if term not in lowered or threshold is None:
+            continue
+        for m in re.finditer(rf"(?<![\w.]){threshold}(?![\w])", text):
+            if not _BOUND_RE.search(text[: m.start()]):
+                raise AnalysisRejected(f"hidden_count:{where}")
+
+
+def _norm_words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", (text or "").lower())
+
+
+def _copies_excerpt(text: str, excerpts: list[list[str]]) -> bool:
+    """True when `text` repeats >= _VERBATIM_WORDS consecutive words of a review excerpt.
+    Themes must summarise in the owner-facing voice, never quote a customer."""
+    words = _norm_words(text)
+    if len(words) < _VERBATIM_WORDS:
+        return False
+    grams = {tuple(words[i:i + _VERBATIM_WORDS]) for i in range(len(words) - _VERBATIM_WORDS + 1)}
+    for ex in excerpts:
+        if any(tuple(ex[i:i + _VERBATIM_WORDS]) in grams for i in range(len(ex) - _VERBATIM_WORDS + 1)):
+            return True
+    return False
+
+
 def _check_plan_step(item, ctx: _Context, where: str) -> None:
     if not isinstance(item, dict) or not isinstance(item.get("week"), int) or not 1 <= item["week"] <= 4:
         raise AnalysisRejected("malformed_action_plan")
@@ -389,6 +702,16 @@ def _size_error(section: str) -> AnalysisRejected:
     return AnalysisRejected("malformed_action_plan" if section == "thirty_day_plan" else f"bad_list_size:{section}")
 
 
+def _hidden_terms(findings: list[Finding]) -> dict[str, int | None]:
+    out: dict[str, int | None] = {}
+    for f in findings:
+        for key in ("top_terms", "keywords"):
+            for row in f.values.get(key) or []:
+                if isinstance(row, dict) and row.get("below_threshold") and isinstance(row.get("keyword"), str):
+                    out[row["keyword"].lower()] = row.get("threshold")
+    return out
+
+
 def _build_context(parsed, findings: list[Finding], score: AuditScore) -> _Context:
     if not isinstance(parsed, dict):
         raise AnalysisRejected("malformed_structured_output")
@@ -398,10 +721,61 @@ def _build_context(parsed, findings: list[Finding], score: AuditScore) -> _Conte
     return _Context(
         by_id={f.finding_id: f for f in findings},
         score_numbers=_numbers_in(_score_block(score, findings)) | {100.0},
-        excerpt_refs={e.get("ref") for e in (themes.values.get("excerpts") or [])} if themes else set(),
+        # Only the excerpts the AI was actually shown (unscreenable ones are withheld) may back a theme.
+        excerpt_refs=set(ai_excerpt_refs(themes.values.get("excerpts") or [])) if themes else set(),
         themes_id=themes.finding_id if themes else None,
         keyword_checks={f.check_id for f in findings if f.check_id in KEYWORD_CHECKS and f.outcome not in (Outcome.NA, Outcome.UNKNOWN)},
+        excerpt_words=[_norm_words(e.get("text") or "") for e in (themes.values.get("excerpts") or [])] if themes else [],
+        trend_ids={f.finding_id for f in findings if f.check_id in _TREND_CHECKS},
+        hidden_terms=_hidden_terms(findings),
     )
+
+
+#: The only sections `sanitize_analysis` may replace wholesale with deterministic template text. An AI
+#: analysis lists the replaced ones in `deterministic_sections`; any other value is invalid.
+DETERMINISTIC_SECTIONS = ("executive_summary", "overall_interpretation")
+
+
+def _strip_to_schema(parsed: dict) -> dict:
+    """Only the keys the AI schema defines (top level and per item) — so a model can never supply Sendlo's own
+    metadata (`deterministic_sections`, a priority's `deterministic`/`confidence`/`evidence`, ...)."""
+    out = {}
+    for key, spec in AUDIT_AI_SCHEMA["properties"].items():
+        value = parsed.get(key)
+        props = (spec.get("items") or spec).get("properties") or {}
+        if spec.get("type") == "array" and isinstance(value, list):
+            value = [{k: v for k, v in it.items() if k in props} if isinstance(it, dict) else it for it in value]
+        elif spec.get("type") == "object" and isinstance(value, dict):
+            value = {k: v for k, v in value.items() if k in props}
+        out[key] = value
+    return out
+
+
+def _check_metadata(parsed: dict, findings: list[Finding], score: AuditScore) -> None:
+    """`deterministic_sections` names only sections that hold the exact template text; a `deterministic`
+    priority card / plan step holds only its single finding's fixed catalogue text."""
+    sections = parsed.get("deterministic_sections")
+    if sections is not None:
+        if (not isinstance(sections, list) or len(set(sections)) != len(sections)
+                or any(s not in DETERMINISTIC_SECTIONS for s in sections)):
+            raise AnalysisRejected("schema:deterministic_sections")
+        if sections:
+            template = template_analysis(findings=findings, score=score)
+            if any(parsed[s] != template[s] for s in sections):
+                raise AnalysisRejected("schema:deterministic_sections")
+    by_id = {f.finding_id: f for f in findings}
+    for p in parsed["top_priorities"]:
+        if isinstance(p, dict) and "deterministic" in p:
+            f = by_id.get((p.get("finding_ids") or [None])[0])
+            if (p["deterministic"] is not True or len(p["finding_ids"]) != 1 or f is None or p["title"] != f.title
+                    or p["recommended_action"] != f.recommendation[:MAX_TEXT]):
+                raise AnalysisRejected("schema:top_priorities.deterministic")
+    for step in parsed["thirty_day_plan"]:
+        if isinstance(step, dict) and "deterministic" in step:
+            f = by_id.get((step.get("finding_ids") or [None])[0])
+            if step["deterministic"] is not True or len(step["finding_ids"]) != 1 or f is None \
+                    or step["action"] != f.recommendation[:MAX_TEXT]:
+                raise AnalysisRejected("schema:thirty_day_plan.deterministic")
 
 
 def validate_analysis(parsed, *, findings: list[Finding], score: AuditScore) -> dict:
@@ -414,6 +788,7 @@ def validate_analysis(parsed, *, findings: list[Finding], score: AuditScore) -> 
             raise _size_error(section)
         for i, item in enumerate(items):
             check(item, ctx, f"{section}[{i}]")
+    _check_metadata(parsed, findings, score)
     return parsed
 
 
@@ -423,6 +798,15 @@ def validate_analysis(parsed, *, findings: list[Finding], score: AuditScore) -> 
 DROPPABLE_REASONS = (
     "unsupported_number", "miscategorised_citation", "uncited_statement", "unknown_finding_id",
     "unknown_review_ref", "unsupported_sendlo_action", "empty_text", "text_too_long",
+    # AUDIT-3: grounding of quotes, review privacy and trend interpretation — one statement, not the answer.
+    "unsupported_quote", "quoted_review", "causal_claim", "duplicate_priority",
+    # A placeholder in one statement (e.g. a brand search term the privacy scrub shows as "[business name]")
+    # invalidates that statement only; it is still never shown. The overall interpretation stays strict.
+    "placeholder_leak", "list_overflow",
+    # AUDIT-3.1
+    "unsupported_comparison", "hidden_count",
+    # AUDIT-3.2
+    "brand_targeting", "unverified_allegation", "unsupported_claim",
 )
 MAX_DROPPED_SHARE = 0.25
 
@@ -433,14 +817,31 @@ def sanitize_analysis(parsed, *, findings: list[Finding], score: AuditScore) -> 
     whole answer on any non-droppable failure, when more than `MAX_DROPPED_SHARE` of the statements fail,
     or when every top priority fails."""
     ctx = _build_context(parsed, findings, score)
-    _check_statement(parsed["overall_interpretation"], ctx, "overall_interpretation")
+    parsed = _strip_to_schema(parsed)
     cleaned = dict(parsed)
     dropped: list[str] = []
+    deterministic: list[str] = []
+    template: dict | None = None
     total = 1
+    try:
+        _check_statement(parsed["overall_interpretation"], ctx, "overall_interpretation")
+    except AnalysisRejected as exc:
+        if not exc.reason.startswith(DROPPABLE_REASONS):
+            raise  # a safety rule rejects the whole answer, as before
+        dropped.append(exc.reason)
+        template = template_analysis(findings=findings, score=score)
+        cleaned["overall_interpretation"] = template["overall_interpretation"]
+        deterministic.append("overall_interpretation")
     for section, (_min, max_items, check) in _SECTIONS.items():
         items = parsed[section]
-        if not isinstance(items, list) or len(items) > max_items(ctx):
+        if not isinstance(items, list):
             raise _size_error(section)
+        if len(items) > max_items(ctx):
+            # Too many items — or any item where the audit has no data for the section (no review excerpts,
+            # no search terms): the extras are removed and never shown, not the whole answer.
+            dropped.extend(f"list_overflow:{section}[{i}]" for i in range(max_items(ctx), len(items)))
+            total += len(items) - max_items(ctx)
+            items = items[: max_items(ctx)]
         total += len(items)
         kept = []
         for i, item in enumerate(items):
@@ -452,6 +853,17 @@ def sanitize_analysis(parsed, *, findings: list[Finding], score: AuditScore) -> 
                 dropped.append(exc.reason)
                 continue
             kept.append(item)
+        if section == "top_priorities":
+            # The same underlying problem twice: keep the earlier (higher) card only.
+            unique, seen = [], []
+            for p in sorted(kept, key=lambda p: p["priority"]):
+                ids = set(p["finding_ids"])
+                if any(ids <= earlier for earlier in seen):
+                    dropped.append(f"duplicate_priority:top_priorities[{p['priority']}]")
+                    continue
+                seen.append(ids)
+                unique.append(p)
+            kept = unique
         if section == "top_priorities" and items and not kept:
             raise AnalysisRejected("too_many_invalid_statements:top_priorities")
         if section == "top_priorities":
@@ -459,7 +871,69 @@ def sanitize_analysis(parsed, *, findings: list[Finding], score: AuditScore) -> 
         cleaned[section] = kept
     if len(dropped) > MAX_DROPPED_SHARE * total:
         raise AnalysisRejected("too_many_invalid_statements")
+    if not cleaned["executive_summary"]:
+        # Every summary statement failed a grounding rule: use the deterministic summary for this section
+        # only, and say so. The rest of the answer is independently validated AI output.
+        template = template or template_analysis(findings=findings, score=score)
+        cleaned["executive_summary"] = template["executive_summary"]
+        deterministic.append("executive_summary")
+    if deterministic:
+        cleaned["deterministic_sections"] = deterministic
     return validate_analysis(cleaned, findings=findings, score=score), dropped
+
+
+# ------------------------------------------------- deterministic finalisation (AUDIT-3)
+_MAX_PRIORITIES = 5
+_MAX_PLAN_STEPS = 12
+
+
+def finalize_analysis(analysis: dict, *, findings: list[Finding], score: AuditScore) -> dict:
+    """Deterministic facts added to an already-valid analysis (AI or template):
+
+    - every FAILED risk finding (the ones that cap the score) leads the top priorities and the 30-day plan,
+      using its fixed catalogue text, so a model can never leave the most urgent issue out;
+    - each priority gains `confidence` (lowest of its cited findings), `sendlo_can_assist` (a cited finding
+      has a Sendlo feature that helps today), `owner_action_required` (some part must be done by the owner
+      outside Sendlo, e.g. on Google) and `evidence` (the cited findings' measured detail).
+
+    The result must still pass `validate_analysis`; if it ever did not, the input is returned unchanged."""
+    by_id = {f.finding_id: f for f in findings}
+    order = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2, Severity.LOW: 3, Severity.INFO: 4}
+    # Exactly the findings that trigger the risk gate (scoring.py): FAILED critical/high risk checks.
+    risks = sorted((f for f in findings if f.domain == Domain.RISK and f.outcome == Outcome.FAIL
+                    and f.severity in (Severity.CRITICAL, Severity.HIGH)), key=lambda f: order[f.severity])
+    risk_ids = {f.finding_id for f in risks}
+    out = copy.deepcopy(analysis)
+    priorities = sorted(out.get("top_priorities") or [], key=lambda p: p["priority"])
+    cited = {i for p in priorities for i in p["finding_ids"]}
+    # Inserted cards and plan steps are fixed catalogue text, flagged `deterministic: true` (AUDIT-3.2).
+    forced = [{"priority": 0, "title": f.title, "why_it_matters": (f.detail or f.title)[:MAX_TEXT],
+               "recommended_action": f.recommendation[:MAX_TEXT], "finding_ids": [f.finding_id], "deterministic": True}
+              for f in risks if f.finding_id not in cited]
+    # A risk the AI did cite but ranked lower moves to the front (stable order otherwise).
+    risk_first = [p for p in priorities if risk_ids & set(p["finding_ids"])]
+    others = [p for p in priorities if not risk_ids & set(p["finding_ids"])]
+    priorities = (forced + risk_first + others)[:_MAX_PRIORITIES]
+    plan = list(out.get("thirty_day_plan") or [])
+    week_one = {i for step in plan if step["week"] == 1 for i in step["finding_ids"]}
+    plan = ([{"week": 1, "action": f.recommendation[:MAX_TEXT], "finding_ids": [f.finding_id], "deterministic": True}
+             for f in risks if f.finding_id not in week_one] + plan)[:_MAX_PLAN_STEPS]
+    enriched = []
+    for n, p in enumerate(priorities, start=1):
+        fs = [by_id[i] for i in p["finding_ids"] if i in by_id]
+        assist = any((f.sendlo_action or {}).get("type") == "SENDLO_AVAILABLE" for f in fs)
+        enriched.append({**p, "priority": n,
+                         "confidence": round(min((f.confidence for f in fs), default=0.0), 2),
+                         "sendlo_can_assist": assist,
+                         "owner_action_required": any((f.sendlo_action or {}).get("type") != "SENDLO_AVAILABLE" for f in fs),
+                         "evidence": [f.detail for f in fs if f.detail][:3]})
+    out["top_priorities"] = enriched
+    out["thirty_day_plan"] = plan
+    try:
+        return validate_analysis(out, findings=findings, score=score)
+    except AnalysisRejected as exc:
+        logger.warning("gmb_audit.finalize_rejected", extra={"reason": exc.reason})
+        return analysis
 
 
 # -------------------------------------------------------- template fallback
@@ -581,7 +1055,8 @@ class AuditAnalyzer:
 
     async def analyze(self, *, findings: list[Finding], score: AuditScore, ai_input: dict) -> AnalysisOutcome:
         def fallback(reason: str) -> AnalysisOutcome:
-            return AnalysisOutcome("TEMPLATE", template_analysis(findings=findings, score=score), reason)
+            template = finalize_analysis(template_analysis(findings=findings, score=score), findings=findings, score=score)
+            return AnalysisOutcome("TEMPLATE", template, reason)
 
         mode = self._settings.gmb_audit_ai_provider
         if mode in ("template", "none"):
@@ -630,4 +1105,5 @@ class AuditAnalyzer:
             # Reason codes only (rule + field path) — never statement text.
             logger.info("gmb_audit.ai_statements_dropped", extra={"count": len(accepted["dropped"]),
                                                                     "reasons": accepted["dropped"][:20]})
-        return AnalysisOutcome("AI", accepted["analysis"], None, rr.provider, rr.result.model or rr.model)
+        final = finalize_analysis(accepted["analysis"], findings=findings, score=score)
+        return AnalysisOutcome("AI", final, None, rr.provider, rr.result.model or rr.model)

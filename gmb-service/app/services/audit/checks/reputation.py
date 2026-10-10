@@ -303,7 +303,8 @@ def rev_020(snap: AuditSnapshot) -> Result:
 
 
 def _excerpt(text: str) -> str:
-    clean = PHONE_RE.sub("[phone]", EMAIL_RE.sub("[email]", URL_RE.sub("[link]", text.strip())))
+    # Emails before links: the link pattern would otherwise take only the domain and leave "name@".
+    clean = PHONE_RE.sub("[phone]", URL_RE.sub("[link]", EMAIL_RE.sub("[email]", text.strip())))
     return clean[:_EXCERPT_CHARS]
 
 

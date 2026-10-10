@@ -155,6 +155,8 @@ async def test_validator_rejections(mutation, reason):
     (_mutate(["review_themes", 0, "review_refs"], ["R99"]), "unknown_review_ref", "review_themes"),
     (_mutate(["sendlo_actions", 0, "feature"], "REVIEW_COLLECTOR"), "unsupported_sendlo_action", "sendlo_actions"),
     (_mutate(["domain_insights", 0, "domain"], "PHOTOS"), "miscategorised_citation", "domain_insights"),
+    # AUDIT-3: a placeholder in one statement drops that statement (still never shown).
+    (_mutate(["strengths", 0, "text"], "[business name] has a complete profile."), "placeholder_leak", "strengths"),
 ])
 async def test_sanitizer_drops_a_statement_that_fails_a_grounding_rule(mutation, reason, section):
     _, findings, score = _audit()
@@ -171,9 +173,8 @@ async def test_sanitizer_drops_a_statement_that_fails_a_grounding_rule(mutation,
     (_mutate(["opportunities", 0, "text"], "Your competitors post more often than you."), "competitor_claim"),
     (_mutate(["opportunities", 0, "text"], "Google penalized your profile for inactivity."), "penalty_claim"),
     (_mutate(["opportunities", 0, "text"], "Visit https://skyra.example to book."), "contact_detail"),
-    (_mutate(["strengths", 0, "text"], "[business name] has a complete profile."), "placeholder_leak"),
+    (_mutate(["overall_interpretation", "text"], "This will push you to the top of Google."), "ranking_language"),
     (_mutate(["thirty_day_plan", 0, "week"], 6), "malformed_action_plan"),
-    (_mutate(["overall_interpretation", "finding_ids"], []), "uncited_statement:overall_interpretation"),
     (lambda o: "not json", "malformed_structured_output"),
 ])
 async def test_sanitizer_still_rejects_safety_and_structure_failures_outright(mutation, reason):
@@ -184,12 +185,25 @@ async def test_sanitizer_still_rejects_safety_and_structure_failures_outright(mu
     assert exc.value.reason.startswith(reason)
 
 
-async def test_sanitizer_rejects_when_a_required_section_would_be_empty():
+async def test_an_unusable_summary_or_interpretation_is_replaced_deterministically_and_labelled():
+    """AUDIT-3.1: a grounding failure in a required section no longer discards the whole AI answer — that
+    section alone is replaced by the deterministic text and listed in `deterministic_sections`."""
     _, findings, score = _audit()
+    template = template_analysis(findings=findings, score=score)
     out = _valid_ai_output(findings, score)
     out["executive_summary"][0]["finding_ids"] = []  # the only summary statement
-    with pytest.raises(AnalysisRejected, match="bad_list_size:executive_summary"):
-        sanitize_analysis(out, findings=findings, score=score)
+    out["overall_interpretation"]["text"] = "[business name] has a complete profile."
+    cleaned, dropped = sanitize_analysis(out, findings=findings, score=score)
+    assert cleaned["executive_summary"] == template["executive_summary"]
+    assert cleaned["overall_interpretation"] == template["overall_interpretation"]
+    assert cleaned["deterministic_sections"] == ["overall_interpretation", "executive_summary"]
+    assert "[business name]" not in json.dumps(cleaned)
+    assert cleaned["top_priorities"] == out["top_priorities"]  # the validated AI priorities are kept
+    validate_analysis(cleaned, findings=findings, score=score)
+
+
+async def test_every_priority_failing_still_rejects():
+    _, findings, score = _audit()
     out = _valid_ai_output(findings, score)
     for p in out["top_priorities"]:
         p["finding_ids"] = []

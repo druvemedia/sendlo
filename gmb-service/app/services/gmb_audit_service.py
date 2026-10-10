@@ -180,6 +180,8 @@ class GmbAuditRunner:
             early_stage=snap.early_stage,
             unavailable_sources=unavailable,
             business_name=profile.title if profile else None,
+            categories=[c.display_name for c in ([profile.primary_category, *profile.additional_categories] if profile else [])
+                        if c and c.display_name],
         )
         analysis = await self._analyzer.analyze(findings=findings, score=score, ai_input=ai_input)
 
