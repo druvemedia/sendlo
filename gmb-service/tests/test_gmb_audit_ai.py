@@ -15,6 +15,7 @@ from app.services.audit.ai import (
     AnalysisRejected,
     AuditAnalyzer,
     build_ai_input,
+    sanitize_analysis,
     template_analysis,
     validate_analysis,
 )
@@ -146,6 +147,100 @@ async def test_validator_rejections(mutation, reason):
     assert exc.value.reason.startswith(reason)
 
 
+# --------------------------------------------------------------- sanitizer
+@pytest.mark.parametrize("mutation,reason,section", [
+    (_mutate(["strengths", 0, "finding_ids"], ["F-999"]), "unknown_finding_id", "strengths"),
+    (_mutate(["strengths", 0, "finding_ids"], []), "uncited_statement", "strengths"),
+    (_mutate(["top_priorities", 1, "why_it_matters"], "Your last live post was 52 days ago."), "unsupported_number", "top_priorities"),
+    (_mutate(["review_themes", 0, "review_refs"], ["R99"]), "unknown_review_ref", "review_themes"),
+    (_mutate(["sendlo_actions", 0, "feature"], "REVIEW_COLLECTOR"), "unsupported_sendlo_action", "sendlo_actions"),
+    (_mutate(["domain_insights", 0, "domain"], "PHOTOS"), "miscategorised_citation", "domain_insights"),
+])
+async def test_sanitizer_drops_a_statement_that_fails_a_grounding_rule(mutation, reason, section):
+    _, findings, score = _audit()
+    original = _valid_ai_output(findings, score)
+    out = mutation(copy.deepcopy(original))
+    cleaned, dropped = sanitize_analysis(out, findings=findings, score=score)
+    assert len(dropped) == 1 and dropped[0].startswith(reason)
+    assert len(cleaned[section]) == len(original[section]) - 1
+    assert validate_analysis(cleaned, findings=findings, score=score) is cleaned
+
+
+@pytest.mark.parametrize("mutation,reason", [
+    (_mutate(["executive_summary", 0, "text"], "Fixing this will help you rank higher on Google Maps."), "ranking_language"),
+    (_mutate(["opportunities", 0, "text"], "Your competitors post more often than you."), "competitor_claim"),
+    (_mutate(["opportunities", 0, "text"], "Google penalized your profile for inactivity."), "penalty_claim"),
+    (_mutate(["opportunities", 0, "text"], "Visit https://skyra.example to book."), "contact_detail"),
+    (_mutate(["strengths", 0, "text"], "[business name] has a complete profile."), "placeholder_leak"),
+    (_mutate(["thirty_day_plan", 0, "week"], 6), "malformed_action_plan"),
+    (_mutate(["overall_interpretation", "finding_ids"], []), "uncited_statement:overall_interpretation"),
+    (lambda o: "not json", "malformed_structured_output"),
+])
+async def test_sanitizer_still_rejects_safety_and_structure_failures_outright(mutation, reason):
+    _, findings, score = _audit()
+    out = mutation(copy.deepcopy(_valid_ai_output(findings, score)))
+    with pytest.raises(AnalysisRejected) as exc:
+        sanitize_analysis(out, findings=findings, score=score)
+    assert exc.value.reason.startswith(reason)
+
+
+async def test_sanitizer_rejects_when_a_required_section_would_be_empty():
+    _, findings, score = _audit()
+    out = _valid_ai_output(findings, score)
+    out["executive_summary"][0]["finding_ids"] = []  # the only summary statement
+    with pytest.raises(AnalysisRejected, match="bad_list_size:executive_summary"):
+        sanitize_analysis(out, findings=findings, score=score)
+    out = _valid_ai_output(findings, score)
+    for p in out["top_priorities"]:
+        p["finding_ids"] = []
+    with pytest.raises(AnalysisRejected, match="too_many_invalid_statements:top_priorities"):
+        sanitize_analysis(out, findings=findings, score=score)
+
+
+async def test_sanitizer_renumbers_priorities_after_a_drop():
+    _, findings, score = _audit()
+    out = _valid_ai_output(findings, score)
+    out["top_priorities"][0]["finding_ids"] = ["F-999"]
+    cleaned, _ = sanitize_analysis(out, findings=findings, score=score)
+    assert [p["priority"] for p in cleaned["top_priorities"]] == [1]
+    assert cleaned["top_priorities"][0]["title"] == "Post again on Google"
+
+
+async def test_a_true_number_cited_from_the_wrong_finding_is_rejected():
+    # Live failure mode: the review count is real, but the statement cites a profile finding.
+    _, findings, score = _audit()
+    out = _valid_ai_output(findings, score)
+    out["strengths"][0]["text"] = "Your last live post was 47 days ago."  # 47 belongs to PST_002, not PRF_001/CAT_001
+    with pytest.raises(AnalysisRejected, match="unsupported_number:strengths"):
+        validate_analysis(out, findings=findings, score=score)
+
+
+async def test_thousands_separators_are_one_number_but_never_hide_digits():
+    from app.services.audit.ai import _NUMBER_RE
+    assert _NUMBER_RE.findall("1,466 reviews, 4.8 average") == ["1,466", "4.8"]
+    assert _NUMBER_RE.findall("weeks 1,2 and 3") == ["1", "2", "3"]  # a list is not a grouped number
+    assert _NUMBER_RE.findall("1,23 and 1,2345") == ["1", "23", "1", "2345"]
+    _, findings, score = _audit()
+    out = _valid_ai_output(findings, score)
+    out["domain_insights"][0]["text"] = "Posting has gone quiet for 47,123 days."  # one number, 47123 — the real 47 can't vouch for it
+    with pytest.raises(AnalysisRejected, match="unsupported_number"):
+        validate_analysis(out, findings=findings, score=score)
+
+
+async def test_template_needs_no_sanitizing():
+    _, findings, score = _audit()
+    template = template_analysis(findings=findings, score=score)
+    cleaned, dropped = sanitize_analysis(copy.deepcopy(template), findings=findings, score=score)
+    assert dropped == [] and cleaned == template
+
+
+async def test_valid_thirty_day_plan_is_accepted():
+    _, findings, score = _audit()
+    out = _valid_ai_output(findings, score)
+    assert sanitize_analysis(out, findings=findings, score=score)[1] == []
+    assert [s["week"] for s in out["thirty_day_plan"]] == [1, 2]
+
+
 async def test_finding_and_review_ids_in_text_are_not_treated_as_numbers():
     _, findings, score = _audit()
     out = _valid_ai_output(findings, score)
@@ -252,12 +347,32 @@ async def test_second_provider_rescues_a_rejected_first_answer():
     assert outcome.status == "AI" and outcome.provider == "GEMINI"
 
 
-async def test_unsupported_number_from_every_provider_falls_back():
+async def test_one_unsupported_number_drops_only_that_statement():
     _, findings, score = _audit()
     bad = _valid_ai_output(findings, score)
     bad["domain_insights"][0]["text"] = "Your response rate is 37%."
+    outcome, *_ = await _analyze(_analyzer(ScriptedAdapter("OPENAI", [bad])))
+    assert outcome.status == "AI" and outcome.fallback_reason is None
+    assert outcome.analysis["domain_insights"] == []  # the unsupported statement is never shown
+    assert "37" not in json.dumps(outcome.analysis)
+    validate_analysis(outcome.analysis, findings=findings, score=score)
+
+
+async def test_too_many_invalid_statements_from_every_provider_falls_back():
+    _, findings, score = _audit()
+    bad = _valid_ai_output(findings, score)
+    for key in ("domain_insights", "opportunities", "strengths", "sendlo_actions"):
+        bad[key][0]["text"] = "Your response rate is 37%."
     outcome, *_ = await _analyze(_analyzer(ScriptedAdapter("OPENAI", [bad]), ScriptedAdapter("GEMINI", [copy.deepcopy(bad)])))
-    assert outcome.status == "TEMPLATE" and outcome.fallback_reason.startswith("unsupported_number")
+    assert outcome.status == "TEMPLATE" and outcome.fallback_reason == "too_many_invalid_statements"
+
+
+async def test_safety_language_in_one_statement_still_rejects_the_whole_answer():
+    _, findings, score = _audit()
+    bad = _valid_ai_output(findings, score)
+    bad["opportunities"][0]["text"] = "Your competitors post more often than you."
+    outcome, *_ = await _analyze(_analyzer(ScriptedAdapter("OPENAI", [bad])))
+    assert outcome.status == "TEMPLATE" and outcome.fallback_reason.startswith("competitor_claim")
 
 
 async def test_provider_failure_falls_back():

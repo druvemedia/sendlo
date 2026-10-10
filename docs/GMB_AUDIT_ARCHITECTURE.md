@@ -315,6 +315,15 @@ Output is rejected when any of the following holds:
 - **Sendlo actions:** an action not attached to a cited finding.
 - **Plan:** a malformed 30-day plan.
 
+**Per-statement grounding (`sanitize_analysis`, prompt `audit-2`).** A statement that
+fails only a grounding rule — an unsupported number, a wrong/uncited/unknown citation, an unknown
+review ref or Sendlo action — is dropped and never shown; the rest of the answer is kept. The whole
+answer is still rejected for any ranking/competitor/penalty/contact/placeholder language, any schema
+or list-size error, an invalid overall interpretation, more than 25% invalid statements, or when
+every top priority is invalid. The cleaned answer must then pass the strict `validate_analysis`.
+Dropped reason codes (never text) are logged as `gmb_audit.ai_statements_dropped`. Thousands
+separators are one number (`1,466`). Live replay 2026-10-10 (gpt-4o-mini, 3 audits × 3): 8/9 AI.
+
 A rejected answer uses the router's existing rule: exactly one more provider.
 If that also fails, a provider error occurs, or the configuration is
 unavailable, the result falls back to `template_analysis`. The template is

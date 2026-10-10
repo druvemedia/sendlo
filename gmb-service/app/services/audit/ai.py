@@ -5,6 +5,8 @@ AI ENRICHES the deterministic result; it is never a source of facts:
              redacted review excerpts carried by the REV_021 finding). No
              reviewer names, ids, tokens, raw Google payloads or business name.
   * output = strict JSON (`AUDIT_AI_SCHEMA`); every statement cites finding ids.
+  * `sanitize_analysis` drops single statements that fail a grounding rule
+    (number/citation); the cleaned answer must then pass `validate_analysis`.
   * `validate_analysis` rejects schema errors, unknown/miscategorised
     citations, numbers absent from the cited evidence, ranking/competitor/
     penalty language and contact details. Rejected output -> the router tries
@@ -19,7 +21,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.services.audit.engine import Finding
 from app.services.audit.registry import DOMAIN_LABELS, SENDLO_ACTIONS, Domain, Outcome, Severity
@@ -28,7 +30,7 @@ from sendlo_shared.logging import get_logger
 
 logger = get_logger("gmb-service.audit_ai")
 
-AI_PROMPT_VERSION = "audit-1"
+AI_PROMPT_VERSION = "audit-2"
 MAX_TEXT = 600
 THEMES_CHECK = "REV_021"
 KEYWORD_CHECKS = ("PER_009", "PER_010", "REL_007")
@@ -90,9 +92,15 @@ SYSTEM_PROMPT = (
     "measured values) and scores. Your job is to explain, prioritise and plan — NOT to discover new facts.\n"
     "STRICT RULES:\n"
     "1. Every statement must cite the finding ids it is based on in `finding_ids`. Cite only ids from the input, "
-    "and do not write ids inside the text itself.\n"
-    "2. Use only numbers that appear in the cited findings' detail/values or in the scores. Never estimate, "
-    "round differently, or invent a statistic.\n"
+    "and do not write ids inside the text itself. `finding_ids` is NEVER empty — this includes "
+    "`executive_summary` and `overall_interpretation`: cite the 1-3 findings that most drive what you say.\n"
+    "2. Use only numbers that appear in the cited findings' detail/values or in the scores, copied exactly and "
+    "written without thousands separators (1466, not 1,466). Never estimate, round differently or invent a "
+    "statistic, and never calculate a new number (no sums, differences, remainders, percentages or counts "
+    "that are not printed in the input). If a quantity you want is not printed, describe it in words "
+    "('most of your services', 'several reviews') instead. A number may only appear in a statement whose "
+    "`finding_ids` include the finding that number comes from — e.g. mentioning the review count or the "
+    "average rating means citing the review findings that show them.\n"
     "3. Never mention rankings, positions, '#1', 'top of Google/Maps', 'first page', SEO scores, or any promise "
     "that something will improve visibility or rank. Talk about profile health, completeness, coverage, local "
     "relevance and the business's own observed performance instead.\n"
@@ -101,7 +109,10 @@ SYSTEM_PROMPT = (
     "is not in a finding.\n"
     "6. Never invent services, categories, keywords, prices, phone numbers, emails or links.\n"
     "7. `strengths` cite only PASS findings. `top_priorities` cite only FAIL or PARTIAL findings; at most 5, "
-    "most important first (priority 1). `thirty_day_plan` uses weeks 1-4.\n"
+    "most important first (priority 1). `thirty_day_plan` uses weeks 1-4. Each `domain_insights` item cites "
+    "ONLY findings whose `domain` field equals that item's `domain` (PROFILE, CATEGORIES, SERVICES, REPUTATION, "
+    "PHOTOS, POSTS, LOCAL_RELEVANCE, PERFORMANCE, RISK are separate domains: photo findings are PHOTOS, not "
+    "PROFILE) — write a separate item for each domain.\n"
     "8. `review_themes` may only use the review excerpts provided; cite the theme finding id and the excerpt "
     "refs (R1, R2...) that support each theme. If there are no excerpts, return an empty list.\n"
     "9. `keyword_insights` may only use the search-term findings provided; empty list if there are none.\n"
@@ -202,10 +213,15 @@ _RANKING_RE = re.compile(
 _COMPETITOR_RE = re.compile(r"\bcompetitors?\b|\bcompetition\b|\brivals?\b", re.IGNORECASE)
 _PENALTY_RE = re.compile(r"\bpenal(ty|ties|i[sz]ed?|i[sz]ing)\b|\bbanned\b|\bsuspend(ed|ing|sion)?\b|\bblacklist", re.IGNORECASE)
 _CONTACT_RE = re.compile(r"https?://|www\.|[\w.+-]+@[\w-]+\.[\w.]+|\+?\d[\d\s().-]{8,}\d")
-_NUMBER_RE = re.compile(r"(?<![\w.])\d+(?:\.\d+)?")
+# A thousands-grouped number ("1,466") is ONE number; a plain list ("1,2") is not grouped.
+_NUMBER_RE = re.compile(r"(?<![\w.])(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?")
 _ID_TOKEN_RE = re.compile(r"\bF-\d{3}\b|\bR\d{1,2}\b")
 _ACTION_NUMBERS = {1, 2, 3, 4, 5, 7, 10, 12, 14, 20, 28, 30, 60, 90, 100, 250, 720}
 _PERIOD_NUMBERS = {28, 30, 90}
+
+
+def _to_float(token: str) -> float:
+    return float(token.replace(",", ""))
 
 
 class AnalysisRejected(Exception):
@@ -222,7 +238,7 @@ def _numbers_in(obj) -> set[float]:
         out.add(float(obj))
         out.add(float(round(obj)))
     elif isinstance(obj, str):
-        out |= {float(n) for n in _NUMBER_RE.findall(obj)}
+        out |= {_to_float(n) for n in _NUMBER_RE.findall(obj)}
     elif isinstance(obj, dict):
         for v in obj.values():
             out |= _numbers_in(v)
@@ -237,6 +253,8 @@ class _Context:
     by_id: dict[str, Finding]
     score_numbers: set[float]
     excerpt_refs: set[str]
+    themes_id: str | None = None
+    keyword_checks: set[str] = field(default_factory=set)
 
 
 def _check_text(text, ctx: _Context, ids: list[str], *, action: bool, where: str) -> None:
@@ -261,7 +279,7 @@ def _check_text(text, ctx: _Context, ids: list[str], *, action: bool, where: str
         f = ctx.by_id[fid]
         allowed |= _numbers_in(f.detail) | _numbers_in(f.values) | _numbers_in(f.title) | _numbers_in(f.recommendation)
     for n in _NUMBER_RE.findall(_ID_TOKEN_RE.sub(" ", text)):
-        if float(n) not in allowed:
+        if _to_float(n) not in allowed:
             raise AnalysisRejected(f"unsupported_number:{where}")
 
 
@@ -276,97 +294,154 @@ def _check_ids(ids, ctx: _Context, where: str, *, outcomes: tuple[Outcome, ...] 
     return ids
 
 
-def _statements(value, ctx, where, *, min_items=0, max_items=8, outcomes=None, action=False, allowed_checks=None) -> None:
-    if not isinstance(value, list) or not (min_items <= len(value) <= max_items):
-        raise AnalysisRejected(f"bad_list_size:{where}")
-    for i, item in enumerate(value):
-        if not isinstance(item, dict):
-            raise AnalysisRejected(f"schema:{where}")
-        ids = _check_ids(item.get("finding_ids"), ctx, f"{where}[{i}]", outcomes=outcomes)
-        if allowed_checks is not None and any(ctx.by_id[x].check_id not in allowed_checks for x in ids):
-            raise AnalysisRejected(f"miscategorised_citation:{where}[{i}]")
-        _check_text(item.get("text"), ctx, ids, action=action, where=f"{where}[{i}]")
+def _check_statement(item, ctx: _Context, where: str, *, outcomes=None, action=False, allowed_checks=None) -> None:
+    if not isinstance(item, dict):
+        raise AnalysisRejected(f"schema:{where}")
+    ids = _check_ids(item.get("finding_ids"), ctx, where, outcomes=outcomes)
+    if allowed_checks is not None and any(ctx.by_id[x].check_id not in allowed_checks for x in ids):
+        raise AnalysisRejected(f"miscategorised_citation:{where}")
+    _check_text(item.get("text"), ctx, ids, action=action, where=where)
+
+
+def _check_priority(item, ctx: _Context, where: str) -> None:
+    if not isinstance(item, dict) or not isinstance(item.get("priority"), int) or not 1 <= item["priority"] <= 5:
+        raise AnalysisRejected(f"schema:{where}")
+    ids = _check_ids(item.get("finding_ids"), ctx, where, outcomes=(Outcome.FAIL, Outcome.PARTIAL))
+    _check_text(item.get("title"), ctx, ids, action=False, where=f"{where}.title")
+    _check_text(item.get("why_it_matters"), ctx, ids, action=False, where=f"{where}.why_it_matters")
+    _check_text(item.get("recommended_action"), ctx, ids, action=True, where=f"{where}.recommended_action")
+
+
+def _check_domain_insight(item, ctx: _Context, where: str) -> None:
+    if not isinstance(item, dict) or item.get("domain") not in {d.value for d in Domain}:
+        raise AnalysisRejected(f"schema:{where}")
+    ids = _check_ids(item.get("finding_ids"), ctx, where)
+    if any(ctx.by_id[x].domain.value != item["domain"] for x in ids):
+        raise AnalysisRejected(f"miscategorised_citation:{where}")
+    _check_text(item.get("text"), ctx, ids, action=False, where=where)
+
+
+def _check_review_theme(item, ctx: _Context, where: str) -> None:
+    if not isinstance(item, dict) or item.get("sentiment") not in ("PRAISE", "COMPLAINT"):
+        raise AnalysisRejected(f"schema:{where}")
+    ids = _check_ids(item.get("finding_ids"), ctx, where)
+    if ctx.themes_id is None or ctx.themes_id not in ids:
+        raise AnalysisRejected(f"miscategorised_citation:{where}")
+    item_refs = item.get("review_refs")
+    if not isinstance(item_refs, list) or not item_refs or any(r not in ctx.excerpt_refs for r in item_refs):
+        raise AnalysisRejected(f"unknown_review_ref:{where}")
+    _check_text(item.get("theme"), ctx, ids, action=False, where=f"{where}.theme")
+    _check_text(item.get("text"), ctx, ids, action=False, where=f"{where}.text")
+
+
+def _check_plan_step(item, ctx: _Context, where: str) -> None:
+    if not isinstance(item, dict) or not isinstance(item.get("week"), int) or not 1 <= item["week"] <= 4:
+        raise AnalysisRejected("malformed_action_plan")
+    ids = _check_ids(item.get("finding_ids"), ctx, where)
+    _check_text(item.get("action"), ctx, ids, action=True, where=where)
+
+
+def _check_sendlo_action(item, ctx: _Context, where: str) -> None:
+    if not isinstance(item, dict):
+        raise AnalysisRejected(f"schema:{where}")
+    ids = _check_ids(item.get("finding_ids"), ctx, where)
+    keys = {(ctx.by_id[x].sendlo_action or {}).get("key") for x in ids}
+    if item.get("feature") not in SENDLO_ACTIONS or item.get("feature") not in keys:
+        raise AnalysisRejected(f"unsupported_sendlo_action:{where}")
+    _check_text(item.get("text"), ctx, ids, action=True, where=where)
+
+
+# section -> (min items, max items, per-item check). Max may depend on the audit (no excerpts -> no themes).
+_SECTIONS: dict[str, tuple] = {
+    "executive_summary": (1, lambda c: 5, lambda it, c, w: _check_statement(it, c, w)),
+    "strengths": (0, lambda c: 6, lambda it, c, w: _check_statement(it, c, w, outcomes=(Outcome.PASS,))),
+    "opportunities": (0, lambda c: 8, lambda it, c, w: _check_statement(it, c, w, action=True)),
+    "local_relevance_insights": (0, lambda c: 5, lambda it, c, w: _check_statement(it, c, w)),
+    "keyword_insights": (0, lambda c: 5 if c.keyword_checks else 0,
+                         lambda it, c, w: _check_statement(it, c, w, allowed_checks=c.keyword_checks)),
+    "top_priorities": (0, lambda c: 5, _check_priority),
+    "domain_insights": (0, lambda c: 10, _check_domain_insight),
+    "review_themes": (0, lambda c: 6 if c.excerpt_refs else 0, _check_review_theme),
+    "thirty_day_plan": (1, lambda c: 12, _check_plan_step),
+    "sendlo_actions": (0, lambda c: 6, _check_sendlo_action),
+}
+
+
+def _size_error(section: str) -> AnalysisRejected:
+    return AnalysisRejected("malformed_action_plan" if section == "thirty_day_plan" else f"bad_list_size:{section}")
+
+
+def _build_context(parsed, findings: list[Finding], score: AuditScore) -> _Context:
+    if not isinstance(parsed, dict):
+        raise AnalysisRejected("malformed_structured_output")
+    if any(k not in parsed for k in AUDIT_AI_SCHEMA["required"]):
+        raise AnalysisRejected("schema_missing_fields")
+    themes = next((f for f in findings if f.check_id == THEMES_CHECK and f.outcome == Outcome.OBSERVED), None)
+    return _Context(
+        by_id={f.finding_id: f for f in findings},
+        score_numbers=_numbers_in(_score_block(score, findings)) | {100.0},
+        excerpt_refs={e.get("ref") for e in (themes.values.get("excerpts") or [])} if themes else set(),
+        themes_id=themes.finding_id if themes else None,
+        keyword_checks={f.check_id for f in findings if f.check_id in KEYWORD_CHECKS and f.outcome not in (Outcome.NA, Outcome.UNKNOWN)},
+    )
 
 
 def validate_analysis(parsed, *, findings: list[Finding], score: AuditScore) -> dict:
-    """Returns the analysis unchanged when valid; raises `AnalysisRejected`."""
-    if not isinstance(parsed, dict):
-        raise AnalysisRejected("malformed_structured_output")
-    missing = [k for k in AUDIT_AI_SCHEMA["required"] if k not in parsed]
-    if missing:
-        raise AnalysisRejected("schema_missing_fields")
-    by_id = {f.finding_id: f for f in findings}
-    themes = next((f for f in findings if f.check_id == THEMES_CHECK and f.outcome == Outcome.OBSERVED), None)
-    refs = {e.get("ref") for e in (themes.values.get("excerpts") or [])} if themes else set()
-    ctx = _Context(by_id, _numbers_in(_score_block(score, findings)) | {100.0}, refs)
-
-    _statements(parsed["executive_summary"], ctx, "executive_summary", min_items=1, max_items=5)
-    _statements([parsed["overall_interpretation"]], ctx, "overall_interpretation", min_items=1, max_items=1)
-    _statements(parsed["strengths"], ctx, "strengths", max_items=6, outcomes=(Outcome.PASS,))
-    _statements(parsed["opportunities"], ctx, "opportunities", max_items=8, action=True)
-    _statements(parsed["local_relevance_insights"], ctx, "local_relevance_insights", max_items=5)
-    keyword_checks = {f.check_id for f in findings if f.check_id in KEYWORD_CHECKS and f.outcome not in (Outcome.NA, Outcome.UNKNOWN)}
-    _statements(parsed["keyword_insights"], ctx, "keyword_insights", max_items=5 if keyword_checks else 0,
-                allowed_checks=keyword_checks)
-
-    pri = parsed["top_priorities"]
-    if not isinstance(pri, list) or len(pri) > 5:
-        raise AnalysisRejected("bad_list_size:top_priorities")
-    for i, item in enumerate(pri):
-        if not isinstance(item, dict) or not isinstance(item.get("priority"), int) or not 1 <= item["priority"] <= 5:
-            raise AnalysisRejected(f"schema:top_priorities[{i}]")
-        ids = _check_ids(item.get("finding_ids"), ctx, f"top_priorities[{i}]", outcomes=(Outcome.FAIL, Outcome.PARTIAL))
-        _check_text(item.get("title"), ctx, ids, action=False, where=f"top_priorities[{i}].title")
-        _check_text(item.get("why_it_matters"), ctx, ids, action=False, where=f"top_priorities[{i}].why_it_matters")
-        _check_text(item.get("recommended_action"), ctx, ids, action=True, where=f"top_priorities[{i}].recommended_action")
-
-    di = parsed["domain_insights"]
-    if not isinstance(di, list) or len(di) > 10:
-        raise AnalysisRejected("bad_list_size:domain_insights")
-    for i, item in enumerate(di):
-        if not isinstance(item, dict) or item.get("domain") not in {d.value for d in Domain}:
-            raise AnalysisRejected(f"schema:domain_insights[{i}]")
-        ids = _check_ids(item.get("finding_ids"), ctx, f"domain_insights[{i}]")
-        if any(by_id[x].domain.value != item["domain"] for x in ids):
-            raise AnalysisRejected(f"miscategorised_citation:domain_insights[{i}]")
-        _check_text(item.get("text"), ctx, ids, action=False, where=f"domain_insights[{i}]")
-
-    rt = parsed["review_themes"]
-    if not isinstance(rt, list) or len(rt) > (6 if refs else 0):
-        raise AnalysisRejected("bad_list_size:review_themes")
-    for i, item in enumerate(rt):
-        if not isinstance(item, dict) or item.get("sentiment") not in ("PRAISE", "COMPLAINT"):
-            raise AnalysisRejected(f"schema:review_themes[{i}]")
-        ids = _check_ids(item.get("finding_ids"), ctx, f"review_themes[{i}]")
-        if themes is None or themes.finding_id not in ids:
-            raise AnalysisRejected(f"miscategorised_citation:review_themes[{i}]")
-        item_refs = item.get("review_refs")
-        if not isinstance(item_refs, list) or not item_refs or any(r not in refs for r in item_refs):
-            raise AnalysisRejected(f"unknown_review_ref:review_themes[{i}]")
-        _check_text(item.get("theme"), ctx, ids, action=False, where=f"review_themes[{i}].theme")
-        _check_text(item.get("text"), ctx, ids, action=False, where=f"review_themes[{i}].text")
-
-    plan = parsed["thirty_day_plan"]
-    if not isinstance(plan, list) or not 1 <= len(plan) <= 12:
-        raise AnalysisRejected("malformed_action_plan")
-    for i, item in enumerate(plan):
-        if not isinstance(item, dict) or not isinstance(item.get("week"), int) or not 1 <= item["week"] <= 4:
-            raise AnalysisRejected("malformed_action_plan")
-        ids = _check_ids(item.get("finding_ids"), ctx, f"thirty_day_plan[{i}]")
-        _check_text(item.get("action"), ctx, ids, action=True, where=f"thirty_day_plan[{i}]")
-
-    sa = parsed["sendlo_actions"]
-    if not isinstance(sa, list) or len(sa) > 6:
-        raise AnalysisRejected("bad_list_size:sendlo_actions")
-    for i, item in enumerate(sa):
-        if not isinstance(item, dict):
-            raise AnalysisRejected(f"schema:sendlo_actions[{i}]")
-        ids = _check_ids(item.get("finding_ids"), ctx, f"sendlo_actions[{i}]")
-        keys = {(by_id[x].sendlo_action or {}).get("key") for x in ids}
-        if item.get("feature") not in SENDLO_ACTIONS or item.get("feature") not in keys:
-            raise AnalysisRejected(f"unsupported_sendlo_action:sendlo_actions[{i}]")
-        _check_text(item.get("text"), ctx, ids, action=True, where=f"sendlo_actions[{i}]")
+    """Strict gate. Returns the analysis unchanged when EVERY statement is valid; raises `AnalysisRejected`."""
+    ctx = _build_context(parsed, findings, score)
+    _check_statement(parsed["overall_interpretation"], ctx, "overall_interpretation")
+    for section, (min_items, max_items, check) in _SECTIONS.items():
+        items = parsed[section]
+        if not isinstance(items, list) or not min_items <= len(items) <= max_items(ctx):
+            raise _size_error(section)
+        for i, item in enumerate(items):
+            check(item, ctx, f"{section}[{i}]")
     return parsed
+
+
+#: Grounding failures confined to ONE statement: that statement is dropped (never shown), the rest is kept.
+#: Every other failure — ranking/competitor/penalty/contact/placeholder language, schema or size errors,
+#: a bad overall interpretation — still rejects the whole answer.
+DROPPABLE_REASONS = (
+    "unsupported_number", "miscategorised_citation", "uncited_statement", "unknown_finding_id",
+    "unknown_review_ref", "unsupported_sendlo_action", "empty_text", "text_too_long",
+)
+MAX_DROPPED_SHARE = 0.25
+
+
+def sanitize_analysis(parsed, *, findings: list[Finding], score: AuditScore) -> tuple[dict, list[str]]:
+    """Drops statements that fail a grounding rule and returns `(analysis, dropped_reasons)`. The result is
+    then passed through the strict `validate_analysis`, so everything returned is fully valid. Rejects the
+    whole answer on any non-droppable failure, when more than `MAX_DROPPED_SHARE` of the statements fail,
+    or when every top priority fails."""
+    ctx = _build_context(parsed, findings, score)
+    _check_statement(parsed["overall_interpretation"], ctx, "overall_interpretation")
+    cleaned = dict(parsed)
+    dropped: list[str] = []
+    total = 1
+    for section, (_min, max_items, check) in _SECTIONS.items():
+        items = parsed[section]
+        if not isinstance(items, list) or len(items) > max_items(ctx):
+            raise _size_error(section)
+        total += len(items)
+        kept = []
+        for i, item in enumerate(items):
+            try:
+                check(item, ctx, f"{section}[{i}]")
+            except AnalysisRejected as exc:
+                if not exc.reason.startswith(DROPPABLE_REASONS):
+                    raise
+                dropped.append(exc.reason)
+                continue
+            kept.append(item)
+        if section == "top_priorities" and items and not kept:
+            raise AnalysisRejected("too_many_invalid_statements:top_priorities")
+        if section == "top_priorities":
+            kept = [{**p, "priority": n} for n, p in enumerate(sorted(kept, key=lambda p: p["priority"]), start=1)]
+        cleaned[section] = kept
+    if len(dropped) > MAX_DROPPED_SHARE * total:
+        raise AnalysisRejected("too_many_invalid_statements")
+    return validate_analysis(cleaned, findings=findings, score=score), dropped
 
 
 # -------------------------------------------------------- template fallback
@@ -504,13 +579,14 @@ class AuditAnalyzer:
         from sendlo_ai import AIOutputRejected, ProviderError
 
         rejections: list[str] = []
+        accepted: dict = {}
 
         def _validate(res) -> None:
             if res.finish_reason == "length":
                 rejections.append("truncated_output")
                 raise AIOutputRejected(malformed=True, reason="truncated_output")
             try:
-                validate_analysis(res.parsed, findings=findings, score=score)
+                accepted["analysis"], accepted["dropped"] = sanitize_analysis(res.parsed, findings=findings, score=score)
             except AnalysisRejected as exc:
                 rejections.append(exc.reason)
                 raise AIOutputRejected(malformed=exc.reason == "malformed_structured_output", reason=exc.reason) from exc
@@ -532,4 +608,8 @@ class AuditAnalyzer:
         except Exception:  # noqa: BLE001 - any AI failure -> deterministic report
             logger.exception("gmb_audit.ai_unexpected_error")
             return fallback("ai_unexpected_error")
-        return AnalysisOutcome("AI", rr.result.parsed, None, rr.provider, rr.result.model or rr.model)
+        if accepted.get("dropped"):
+            # Reason codes only (rule + field path) — never statement text.
+            logger.info("gmb_audit.ai_statements_dropped", extra={"count": len(accepted["dropped"]),
+                                                                    "reasons": accepted["dropped"][:20]})
+        return AnalysisOutcome("AI", accepted["analysis"], None, rr.provider, rr.result.model or rr.model)
