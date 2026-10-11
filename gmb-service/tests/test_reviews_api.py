@@ -38,11 +38,22 @@ def _reviews_api_env(monkeypatch):
     monkeypatch.setattr(deps, "redis_client", fresh_redis)
     monkeypatch.setattr(locations_router, "redis_client", fresh_redis)
     monkeypatch.setattr(reviews_router, "redis_client", fresh_redis)
+    # The app's lifespan closes `app.main.redis_client` on TestClient exit. Left as the process-wide singleton, it
+    # can hold a connection from an earlier test's (now closed) event loop -> "Event loop is closed" on close();
+    # see conftest.safe_close_redis_client. Give the lifespan this test's own client, like the routers above.
+    import app.core.redis as core_redis
+    import app.main as main_module
+
+    monkeypatch.setattr(main_module, "redis_client", fresh_redis)
+    # The rate-limit dependencies captured the shared singleton at import. Drop its pooled connections (sync,
+    # no loop calls — connections from a destroyed loop are dead anyway) so none leak in from earlier tests...
+    core_redis.redis_client._pool.reset()
     app.dependency_overrides[locations_router.discover_locations_rate_limit] = lambda: None
     app.dependency_overrides[locations_router.enable_location_rate_limit] = lambda: None
     app.dependency_overrides[locations_router.disable_location_rate_limit] = lambda: None
     app.dependency_overrides[reviews_router.manual_sync_rate_limit] = lambda: None
     yield
+    core_redis.redis_client._pool.reset()  # ...or out to later tests from this file's TestClient loops.
     app.dependency_overrides.pop(locations_router.discover_locations_rate_limit, None)
     app.dependency_overrides.pop(locations_router.enable_location_rate_limit, None)
     app.dependency_overrides.pop(locations_router.disable_location_rate_limit, None)
@@ -331,6 +342,11 @@ def test_manual_sync_is_rate_limited():
     owner_id = uuid.uuid4()
     location_id, _review_id, account_id = _seed_location_with_review(owner_id)
     app.dependency_overrides.pop(reviews_router.manual_sync_rate_limit, None)
+    # The limiter counts per client IP ("testclient" for every TestClient) in a real Redis that outlives the test:
+    # requests from an earlier run within the 60 s window would otherwise eat this test's quota. Start from zero.
+    import redis
+
+    redis.Redis.from_url(get_settings().redis_url).delete("ratelimit:gmb-reviews-sync:testclient")
     try:
         with TestClient(app) as client:
             responses = [

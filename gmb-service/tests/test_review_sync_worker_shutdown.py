@@ -19,7 +19,27 @@ import sys
 import time
 
 
+def _require_reachable_rabbitmq_host() -> None:
+    """The worker connects to the real broker on start. If RABBITMQ_URL names a host this environment cannot
+    resolve (e.g. a local .env pointing at the compose-only `rabbitmq`), fail with that cause instead of the
+    misleading "worker exited early". Not a skip: the test still needs a reachable broker."""
+    import socket
+    from urllib.parse import urlparse
+
+    from app.core.config import get_settings
+
+    url = urlparse(get_settings().rabbitmq_url)
+    try:
+        socket.getaddrinfo(url.hostname, url.port or 5672)
+    except OSError as exc:
+        raise AssertionError(
+            f"RabbitMQ host {url.hostname!r} from RABBITMQ_URL is not resolvable here ({exc}); "
+            "set RABBITMQ_URL to a reachable broker (CI does)"
+        ) from exc
+
+
 def test_sigterm_causes_graceful_shutdown_not_a_kill():
+    _require_reachable_rabbitmq_host()
     proc = subprocess.Popen(
         [sys.executable, "-m", "app.workers.review_sync_worker"],
         stdout=subprocess.PIPE,
