@@ -463,6 +463,37 @@ reject the whole answer.
   unchanged. Unfamiliar capitalised words at the start of a sentence are still over-redacted (known,
   safe direction).
 
+**AUDIT-3.4 (prompt `audit-7`)** — fixes from the 2026-10-11 Skyra report validation (audit `452db37e`):
+
+- *Year-on-year claims* (`unsupported_yoy`, droppable). Any sentence with year-on-year wording ("year on year",
+  "YoY", "last year", "same period last year", "a year ago", …) must meet three conditions:
+  - it cites a finding that holds a **computed** year-on-year comparison (`_YOY_METRICS`; today only `PER_002`,
+    profile impressions, and only when OBSERVED);
+  - it names that metric;
+  - it names no other metric (performance, calls, clicks, directions, customers, growth, …).
+
+  Fixed check text is exempt. A failing summary or interpretation falls back to the template text.
+  Naming a year from the last-year window (e.g. "September 2025") also counts as year-on-year wording.
+  When a sentence rests on the year-on-year finding alone, its direction words must match the computed
+  direction (up / down / flat). A sentence that also cites a 28-day trend is checked for metric only, because
+  both directions may legitimately appear in it.
+
+  Before this, "year-on-year performance has improved" (citing the 28-day trends) and "year-on-year metrics
+  indicate growth" (citing review and photo findings) were kept.
+
+  Prompt rule 19 no longer says "mention year-over-year too": it now limits the comparison to impressions.
+- *Photo categories.* The Google API only shows how photos are **tagged**. `PHO_003`/`005`/`006`/`007`/`012`
+  details now say exactly that, and add the count of owner photos with no category (`uncategorised_items`).
+  - Example: "0 photos tagged as Exterior; 296 owner photos have no category".
+  - The logo check asks the owner to confirm the logo shown in Google Business Profile.
+  - Outcomes, scores and recommendations are unchanged.
+- *Verified, unchanged:*
+  - Search-term values are totals for the requested month range (each month's unique viewers added
+    together), checked against Google's single-month responses.
+  - Service counts (1,108 = 104 standard + 1,004 custom) match Google's raw data.
+  - Coverage = the share of applicable checks evaluated, weighted by importance — not how much source data was
+    retrieved.
+
 ### Validator (`validate_analysis`)
 
 Output is rejected when any of the following holds:

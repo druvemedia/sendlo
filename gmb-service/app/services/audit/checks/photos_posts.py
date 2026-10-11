@@ -24,6 +24,19 @@ def _in_category(snap: AuditSnapshot, *cats: str) -> int:
     return sum(1 for m in snap.media.items if m.category in cats)
 
 
+def _uncategorised(snap: AuditSnapshot) -> int:
+    """Owner media Google holds without a specific category (ADDITIONAL / unspecified)."""
+    return sum(1 for m in snap.media.items if m.category in (None, "", "ADDITIONAL", "CATEGORY_UNSPECIFIED"))
+
+
+def _tag_detail(n: int, tag: str, snap: AuditSnapshot) -> str:
+    """AUDIT-3.4: the API only proves how photos are TAGGED. An untagged photo may still show the premises, the
+    team or the logo, so a zero says "0 tagged", plus how many photos carry no category at all."""
+    u = _uncategorised(snap)
+    text = f"{n} photo{'' if n == 1 else 's'} tagged as {tag}"
+    return text + (f"; {u} owner photo{' has' if u == 1 else 's have'} no category" if not n and u else "")
+
+
 def _storefront(snap: AuditSnapshot) -> bool:
     return bool(snap.profile and snap.profile.has_storefront_address)
 
@@ -52,7 +65,10 @@ def pho_002(snap: AuditSnapshot) -> Result:
        evidence=("logo_items",), recommendation="Upload your logo as the profile logo.", sources=M, sendlo_action="GOOGLE_MEDIA_WRITE")
 def pho_003(snap: AuditSnapshot) -> Result:
     n = _in_category(snap, "LOGO")
-    return Result(Outcome.PASS if n else Outcome.FAIL, "Logo set" if n else "No logo", {"logo_items": n}, 0.9 if snap.media.truncated else 1.0)
+    # The API shows which photo is TAGGED as the logo, not what Google's interface displays — say exactly that.
+    detail = "Logo set" if n else (_tag_detail(0, "Logo", snap) + " — check the logo shown in your Google Business Profile")
+    return Result(Outcome.PASS if n else Outcome.FAIL, detail, {"logo_items": n, "uncategorised_items": _uncategorised(snap)},
+                  0.9 if snap.media.truncated else 1.0)
 
 
 @check("PHO_004", domain=_PH, area="PHOTOS", severity=Severity.HIGH, title="Cover photo is set",
@@ -70,7 +86,8 @@ def pho_005(snap: AuditSnapshot) -> Result:
     if not _storefront(snap):
         return na("No storefront")
     n = _in_category(snap, "EXTERIOR")
-    return Result(Outcome.PASS if n else Outcome.FAIL, f"{n} exterior photos", {"exterior_items": n})
+    return Result(Outcome.PASS if n else Outcome.FAIL, _tag_detail(n, "Exterior", snap),
+                  {"exterior_items": n, "uncategorised_items": _uncategorised(snap)})
 
 
 @check("PHO_006", domain=_PH, area="PHOTOS", severity=Severity.LOW, title="Interior photos",
@@ -80,7 +97,8 @@ def pho_006(snap: AuditSnapshot) -> Result:
     if not _storefront(snap):
         return na("No storefront")
     n = _in_category(snap, "INTERIOR")
-    return Result(Outcome.PASS if n else Outcome.FAIL, f"{n} interior photos", {"interior_items": n})
+    return Result(Outcome.PASS if n else Outcome.FAIL, _tag_detail(n, "Interior", snap),
+                  {"interior_items": n, "uncategorised_items": _uncategorised(snap)})
 
 
 @check("PHO_007", domain=_PH, area="PHOTOS", severity=Severity.LOW, title="Work, team or product photos",
@@ -88,7 +106,8 @@ def pho_006(snap: AuditSnapshot) -> Result:
        evidence=("work_team_product_items",), recommendation="Add photos of your team, products or work.", sources=M, sendlo_action="GOOGLE_MEDIA_WRITE")
 def pho_007(snap: AuditSnapshot) -> Result:
     n = _in_category(snap, "AT_WORK", "TEAMS", "PRODUCT", "FOOD_AND_DRINK", "MENU")
-    return Result(Outcome.PASS if n else Outcome.FAIL, f"{n} team, work or product photos", {"work_team_product_items": n})
+    return Result(Outcome.PASS if n else Outcome.FAIL, _tag_detail(n, "team, work or product", snap),
+                  {"work_team_product_items": n, "uncategorised_items": _uncategorised(snap)})
 
 
 @check("PHO_008", domain=_PH, area="PHOTOS", severity=Severity.MEDIUM, title="Photos are fresh",
@@ -146,7 +165,8 @@ def pho_012(snap: AuditSnapshot) -> Result:
     if not snap.sendlo.has_logo:
         return na("No logo in Sendlo")
     g = _in_category(snap, "LOGO") > 0
-    return Result(Outcome.PASS if g else Outcome.FAIL, "Logo on Google" if g else "Logo in Sendlo but not on Google", {"sendlo_logo": True, "google_logo": g})
+    detail = "Logo on Google" if g else "Logo in Sendlo; no photo on Google is tagged as the logo"
+    return Result(Outcome.PASS if g else Outcome.FAIL, detail, {"sendlo_logo": True, "google_logo": g})
 
 
 # -------------------------------------------------------------------- POSTS

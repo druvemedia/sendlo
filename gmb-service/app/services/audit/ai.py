@@ -31,7 +31,7 @@ from sendlo_shared.logging import get_logger
 
 logger = get_logger("gmb-service.audit_ai")
 
-AI_PROMPT_VERSION = "audit-6"
+AI_PROMPT_VERSION = "audit-7"
 MAX_TEXT = 600
 THEMES_CHECK = "REV_021"
 KEYWORD_CHECKS = ("KWD_001", "KWD_002", "KWD_003", "KWD_004", "REL_007")
@@ -138,7 +138,9 @@ SYSTEM_PROMPT = (
     "reliability'). A complaint theme's `theme` title names a neutral topic ('Reliability', 'Professionalism "
     "concerns'), never an accusation ('Unprofessional staff').\n"
     "19. Performance: use `performance_trends`. For each trend you mention, state the metric, the change and its "
-    "exact period, and when a year-over-year comparison exists mention it too so the picture is not one-sided. "
+    "exact period. A year-over-year comparison exists ONLY for profile impressions (the 'Impressions compared with "
+    "last year' finding): mention it only as an impressions comparison, cite that finding, and never generalise it to "
+    "performance, calls, clicks, directions, customers or growth. "
     "Describe what changed and what the owner could look at next — never say why it changed, never call a "
     "decline a failure.\n"
     "20. Search terms: a term shown as [business name] is a search for the business's own name — call it 'searches for "
@@ -427,6 +429,25 @@ _TREND_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 # Numeric comparisons written as words cannot be grounded in evidence.
+# AUDIT-3.4: a year-on-year claim must cite a finding that really holds a year-on-year comparison, and talk only
+# about that finding's metric (today: PER_002, profile impressions). Wording, not numbers, so number grounding
+# alone cannot catch "year-on-year performance has improved".
+_YOY_RE = re.compile(
+    r"\b(year[\s-]*(on|over|to)[\s-]*year|yoy|y/y|last\s+year|previous\s+year|prior\s+year|a\s+year\s+(ago|earlier|before)"
+    r"|same\s+(period|time|weeks?|months?|days?)\s+(last|a|the\s+previous|the\s+prior)\s+year|annual(ly)?\s+(growth|increase|"
+    r"decline|change|comparison)|(12|twelve)\s+months\s+(ago|earlier|before))\b",
+    re.IGNORECASE)
+#: check id -> words that name the metric its year-on-year comparison covers.
+_YOY_METRICS: dict[str, tuple[str, ...]] = {"PER_002": ("impression", "views", "viewed", "shown", "seen", "visibility of your profile")}
+# Direction words: a year-on-year sentence citing only the year-on-year finding must agree with its direction.
+_UP_RE = re.compile(r"\b(rose|rise[sn]?|up|higher|increas\w*|grew|grow\w*|gain\w*|improv\w*|more)\b", re.IGNORECASE)
+_DOWN_RE = re.compile(r"\b(fell|fall\w*|down|lower|decreas\w*|declin\w*|drop\w*|fewer|less|dipped|dip)\b", re.IGNORECASE)
+# Any other metric named in a year-on-year sentence is a claim the comparison does not support.
+_OTHER_METRIC_RE = re.compile(
+    r"\b(performance|metrics?|kpis?|indicators?|calls?|clicks?|website|directions?|actions?|bookings?|conversions?|"
+    r"customers?|leads?|enquir\w*|inquir\w*|visits?|footfall|sales|revenue|(business|overall|your)\s+growth|"
+    r"business\s+(is|has)\s+grow\w*|reviews?|ratings?|search\s+terms?)\b",
+    re.IGNORECASE)
 _IMPLICIT_COMPARISON_RE = re.compile(
     r"\b(doubled|tripled|quadrupled|halved|twice\s+as|three\s+times\s+(as|more)|half\s+as)\b", re.IGNORECASE)
 # AUDIT-3.2: advice to target the business's own name in search optimisation (brand searches are people
@@ -518,6 +539,9 @@ class _Context:
     excerpt_words: list[list[str]] = field(default_factory=list)  # each review excerpt, normalized words
     trend_ids: set[str] = field(default_factory=set)  # findings that are Performance trends (observations)
     hidden_terms: dict[str, int | None] = field(default_factory=dict)  # search term -> Google's threshold
+    yoy_metrics: dict[str, tuple[str, ...]] = field(default_factory=dict)  # finding id -> metric words (computed YoY only)
+    yoy_direction: dict[str, str] = field(default_factory=dict)  # finding id -> "up" / "down" / "flat"
+    yoy_years: set[str] = field(default_factory=set)  # years of the last-year windows ("2025"): naming one is a YoY claim
 
 
 def _check_text(text, ctx: _Context, ids: list[str], *, action: bool, where: str) -> None:
@@ -558,6 +582,7 @@ def _check_text(text, ctx: _Context, ids: list[str], *, action: bool, where: str
         for i in ids if i in ctx.by_id
     ).lower()
     _check_claims(text, trusted, where)
+    _check_year_on_year(text, ctx, ids, trusted, where)
     if ids:
         for quoted in _QUOTED_RE.findall(text):
             if quoted.strip().lower() not in evidence:
@@ -593,6 +618,26 @@ def _check_claims(text: str, evidence: str, where: str) -> None:
             raise AnalysisRejected(f"unverified_allegation:{where}")
     if unsupported(_UNSUPPORTED_CLAIM_RE.search(text)):
         raise AnalysisRejected(f"unsupported_claim:{where}")
+
+
+def _check_year_on_year(text: str, ctx: _Context, ids: list[str], trusted: str, where: str) -> None:
+    """Every sentence with year-on-year wording must cite a computed year-on-year finding, name that finding's
+    metric, and name no other metric. A sentence copied verbatim from trusted text (fixed check text) is exempt."""
+    for sentence in _sentences(text):
+        names_old_year = any(re.search(rf"\b{y}\b", sentence) for y in ctx.yoy_years)
+        if not (_YOY_RE.search(sentence) or names_old_year) or sentence.strip().lower() in trusted:
+            continue
+        metrics = [ctx.yoy_metrics[i] for i in ids if i in ctx.yoy_metrics]
+        low = sentence.lower()
+        if not metrics or not any(w in low for words in metrics for w in words) or _OTHER_METRIC_RE.search(sentence):
+            raise AnalysisRejected(f"unsupported_yoy:{where}")
+        # When the sentence rests on the year-on-year finding alone, its direction must match the computed one.
+        # (A sentence that also cites a 28-day trend may legitimately carry both directions — prompt rule 19.)
+        if not ctx.trend_ids & (set(ids) - set(ctx.yoy_direction)):
+            directions = {ctx.yoy_direction[i] for i in ids if i in ctx.yoy_direction}
+            up, down = bool(_UP_RE.search(sentence)), bool(_DOWN_RE.search(sentence))
+            if ("up" in directions and down) or ("down" in directions and up) or ("flat" in directions and (up or down)):
+                raise AnalysisRejected(f"unsupported_yoy:{where}")
 
 
 def _check_ids(ids, ctx: _Context, where: str, *, outcomes: tuple[Outcome, ...] | None = None) -> list[str]:
@@ -738,6 +783,13 @@ def _build_context(parsed, findings: list[Finding], score: AuditScore) -> _Conte
         excerpt_words=[_norm_words(e.get("text") or "") for e in (themes.values.get("excerpts") or [])] if themes else [],
         trend_ids={f.finding_id for f in findings if f.check_id in _TREND_CHECKS},
         hidden_terms=_hidden_terms(findings),
+        # Only a comparison that was actually computed (OBSERVED) supports a year-on-year claim; UNKNOWN does not.
+        yoy_metrics={f.finding_id: _YOY_METRICS[f.check_id] for f in findings
+                     if f.check_id in _YOY_METRICS and f.outcome == Outcome.OBSERVED},
+        yoy_direction={f.finding_id: str(f.values.get("direction") or "") for f in findings
+                       if f.check_id in _YOY_METRICS and f.outcome == Outcome.OBSERVED},
+        yoy_years={str(d)[:4] for f in findings if f.check_id in _YOY_METRICS
+                   for d in ((f.values.get("last_year_period") or {}).get("from"), (f.values.get("last_year_period") or {}).get("to")) if d},
     )
 
 
@@ -815,6 +867,8 @@ DROPPABLE_REASONS = (
     "placeholder_leak", "list_overflow",
     # AUDIT-3.1
     "unsupported_comparison", "hidden_count",
+    # AUDIT-3.4
+    "unsupported_yoy",
     # AUDIT-3.2
     "brand_targeting", "unverified_allegation", "unsupported_claim",
 )
