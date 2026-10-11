@@ -1,4 +1,5 @@
-"""gmb-service log privacy: Google resource ids and paging/OAuth tokens never reach a log line.
+"""gmb-service log privacy: Google resource ids (incl. Places `places/…`), API keys and paging/OAuth tokens never
+reach a log line.
 
 `configure_gmb_logging` is the shared `configure_logging` plus, for gmb processes only:
 
@@ -21,7 +22,10 @@ from sendlo_shared.logging import configure_logging
 REDACTED = "<redacted>"
 
 _RESOURCE_RE = re.compile(
-    r"\b(accounts|locations|reviews|localPosts|media|verifications|placeActionLinks)/(?!<id>)[A-Za-z0-9_\-.:%]+")
+    r"\b(accounts|locations|reviews|localPosts|media|verifications|placeActionLinks|places)/(?!<id>)[A-Za-z0-9_\-.:%]+")
+# GMB-AUDIT-6.1: Google API keys (Places) wherever they appear, and the `X-Goog-Api-Key` header in any rendering.
+_GOOGLE_API_KEY_RE = re.compile(r"AIza[0-9A-Za-z_\-]{30,}")
+_API_KEY_HEADER_RE = re.compile(r"((?:\"|')?x-goog-api-key(?:\"|')?\s*[:=]\s*(?:\"|')?)[^\s\"',}]+", re.IGNORECASE)
 _QUERY_TOKEN_RE = re.compile(
     r"((?:pageToken|nextPageToken|page_token|access_token|refresh_token|id_token|client_secret|code|key)=)[^&\s\"'<>\\]+")
 _JSON_TOKEN_RE = re.compile(
@@ -39,6 +43,8 @@ QUIET_LOGGERS = {"httpx": logging.WARNING, "httpcore": logging.WARNING, "openai"
 
 def redact_google(text: str) -> str:
     text = _RESOURCE_RE.sub(r"\1/<id>", text)
+    text = _API_KEY_HEADER_RE.sub(rf"\1{REDACTED}", text)
+    text = _GOOGLE_API_KEY_RE.sub(REDACTED, text)
     text = _QUERY_TOKEN_RE.sub(rf"\1{REDACTED}", text)
     text = _JSON_TOKEN_RE.sub(rf"\1{REDACTED}", text)
     return _BEARER_RE.sub(rf"\1{REDACTED}", text)

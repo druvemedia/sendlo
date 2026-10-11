@@ -194,6 +194,7 @@ file (`sendlo_shared.health.run_heartbeat`) instead of `curl`.
 |---|---|---|---|---|
 | Meta / Instagram Graph API | instagram-service, webhook-service | OAuth, DM/reply sending, media | Instagram Login OAuth (business login), webhook HMAC | Token encrypted at rest (Fernet); one identity = one account |
 | Google (Business Profile) | gmb-service | OAuth, location discovery, review sync | Google OAuth 2.0, `offline`+`consent` | Polling only — legacy My Business API v4 has no webhook/push option; **review-read access is pending Google's separate API approval as of the last audited commit** |
+| Google Places API (New) | gmb-service | GMB-AUDIT-6.1 client only (no caller yet): public place search/details for future competitor features | Server API key (`GOOGLE_PLACES_API_KEY`, header-only) | Off by default (`GMB_PLACES_ENABLED=false`); fixed field masks; atomic daily request budget in Redis; see `docs/GMB_AUDIT_ARCHITECTURE.md` §13 |
 | Razorpay | payment-service | Checkout, subscriptions, refunds | API key + webhook HMAC | Concrete, non-interfaced `RazorpayProvider` class — no `PaymentProvider` abstraction exists yet (flagged in the service's own audit doc) |
 | MSG91 | auth-service | Phone OTP delivery | API key | — |
 | SMTP | auth-service, notification-service | Email (OTP, notifications) | Credentials | notification-service's email provider is real (`aiosmtplib`), fully implemented |

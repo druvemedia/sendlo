@@ -747,3 +747,38 @@ business appears in Google Search or Maps. This is enforced in three places:
 
 Audit responses and history items gain an additive `triggered_by: "OWNER" | "SCHEDULE"`.
 
+## 13. Google Places API (New) client (GMB-AUDIT-6.1, foundation only)
+
+`app/services/places_client.py` + `app/services/places_budget.py`. Nothing calls them yet: there are no routes,
+no tables, no worker and no UI (those are later GMB-AUDIT-6 phases). It is separate from
+`GoogleBusinessProfileClient`, which uses the owner's OAuth token; this client uses Sendlo's own server API key
+for public place data.
+
+- **Endpoints:** `POST /places:searchText` (location bias), `POST /places:searchNearby` (location restriction,
+  max 20, no paging), `GET /places/{id}`.
+- **Authentication:** only the `X-Goog-Api-Key` header, never a `key=` query parameter.
+- **Field masks:** fixed in code (`SEARCH_FIELD_MASK`, `DETAILS_FIELD_MASK`). Callers can't choose fields, and the
+  mask also fixes the billing tier, so review cost before changing one.
+- **Order of checks:** `GMB_PLACES_ENABLED` (default **false**; a key alone enables nothing) → key configured →
+  input validation → one unit of the daily budget → a single HTTP attempt.
+  - The attempt has a whole-request timeout plus a 3 s connect cap, never follows redirects, and caps the
+    response at 2 MiB.
+  - There are **no automatic retries**. Errors are `PlacesError.code`, and `retryable` is true only for rate
+    limit, 5xx, timeout and network errors.
+- **Budget:** `GMB_PLACES_DAILY_REQUEST_BUDGET` requests per UTC day for the whole service.
+  - Enforced by one atomic Redis Lua check-and-increment per request (key `gmb:places:budget:YYYY-MM-DD`,
+    2-day TTL), so concurrent requests can't exceed it.
+  - Exhausted → `PLACES_BUDGET_EXHAUSTED` (refused, never queued). Redis down → `PLACES_BUDGET_UNAVAILABLE`
+    (fail closed).
+  - Attempts are counted and never refunded.
+- **Privacy:**
+  - Log lines carry only the operation, outcome code, HTTP status, duration and result count.
+  - Exceptions carry a code only (Google's error text is dropped, with no exception chaining).
+  - Place objects exclude id, name and address from their repr.
+  - `log_privacy` also redacts `places/{id}`, Google API keys (`AIza…`) and `X-Goog-Api-Key` values.
+- **Parsing:** optional fields Google omits stay `None` and are never defaulted. Out-of-range ratings or counts and
+  non-http(s) URLs are dropped.
+- **Config:** `GOOGLE_PLACES_API_KEY` (a `SecretStr`; set only in the untracked `.env`, never `NEXT_PUBLIC_*`),
+  `GMB_PLACES_ENABLED`, `GMB_PLACES_BASE_URL` (must be https, no query or credentials),
+  `GMB_PLACES_TIMEOUT_SECONDS` (10), `GMB_PLACES_DAILY_REQUEST_BUDGET` (100).
+

@@ -7,7 +7,7 @@ and API credentials. All values are sourced from environment variables /
 
 from functools import lru_cache
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from sendlo_shared.config import BaseServiceSettings
 
 
@@ -641,6 +641,20 @@ class Settings(BaseServiceSettings):
     gmb_audit_schedule_batch_size: int = Field(default=20, ge=1, le=200, alias="GMB_AUDIT_SCHEDULE_BATCH_SIZE")
     gmb_audit_followup_batch_size: int = Field(default=50, ge=1, le=500, alias="GMB_AUDIT_FOLLOWUP_BATCH_SIZE")
 
+    # --- GMB-AUDIT-6.1: Google Places API (New) client (app/services/places_client.py) ---
+    # A server-side API key billed to Sendlo's Cloud project — never sent to a browser, never NEXT_PUBLIC_*.
+    # SecretStr: the value never appears in a repr, a settings dump or a traceback.
+    google_places_api_key: SecretStr = Field(default=SecretStr(""), alias="GOOGLE_PLACES_API_KEY")
+    # OFF by default and NOT implied by a key being present: every Places request is billed. Off -> the client
+    # refuses before any network call.
+    gmb_places_enabled: bool = Field(default=False, alias="GMB_PLACES_ENABLED")
+    gmb_places_base_url: str = Field(default="https://places.googleapis.com/v1", alias="GMB_PLACES_BASE_URL")
+    # Whole-request timeout (connect is capped lower inside the client).
+    gmb_places_timeout_seconds: float = Field(default=10.0, gt=0, le=30, alias="GMB_PLACES_TIMEOUT_SECONDS")
+    # Requests per UTC day across the whole service (atomic Redis counter). 0 refuses everything. Exhaustion
+    # refuses the request; nothing is queued for later.
+    gmb_places_daily_request_budget: int = Field(default=100, ge=0, le=100_000, alias="GMB_PLACES_DAILY_REQUEST_BUDGET")
+
     # --- AI-COMMON-5: cross-service provider-configuration read ---
     # Review Service remains the ONE persistent provider-config source of
     # truth (`review.ai_provider_configs`, admin-managed). GMB reads the
@@ -652,6 +666,18 @@ class Settings(BaseServiceSettings):
     review_service_url: str = Field(
         default="http://review-service:8000", alias="REVIEW_SERVICE_URL"
     )
+
+    @field_validator("gmb_places_base_url")
+    @classmethod
+    def _validate_places_base_url(cls, value: str) -> str:
+        """GMB-AUDIT-6.1: the API key travels in a header to this host, so it must be HTTPS (no query, no
+        fragment, no credentials) — a misconfiguration fails at startup, never by sending the key in clear."""
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(value)
+        if parts.scheme != "https" or not parts.hostname or parts.query or parts.fragment or parts.username:
+            raise ValueError("GMB_PLACES_BASE_URL must be an https:// URL without query, fragment or credentials")
+        return value.rstrip("/")
 
     @field_validator("review_service_url")
     @classmethod
