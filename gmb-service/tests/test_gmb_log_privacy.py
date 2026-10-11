@@ -173,3 +173,25 @@ def test_paged_request_urls_in_structured_fields_are_masked(isolated_logging, ca
     logging.getLogger("gmb-service.test").error("google_api.error", extra={"google_error": {"url": url}, "url": _redact_url(url)})
     out = capsys.readouterr().out
     assert "accounts/<id>/locations/<id>" in out and "pageToken=<redacted>" in out and _clean(out)
+
+
+def test_uvicorn_own_handlers_are_redacted_too(isolated_logging, capsys):
+    """uvicorn's CLI attaches plain-text handlers to its loggers (propagate=False) before the app is imported."""
+    import sys
+
+    err = logging.getLogger("uvicorn.error")
+    saved = (list(err.handlers), err.propagate)
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    err.handlers[:] = [handler]
+    err.propagate = False
+    try:
+        configure_gmb_logging("gmb-service.test", "INFO")
+        try:
+            raise RuntimeError(f"Exception in ASGI application for accounts/{ACCOUNT}/locations/{LOCATION}?pageToken={PAGE_TOKEN}")
+        except RuntimeError:
+            err.exception("Exception in ASGI application")
+        out = capsys.readouterr().out
+        assert "Exception in ASGI application" in out and "accounts/<id>/locations/<id>" in out and _clean(out)
+    finally:
+        err.handlers[:], err.propagate = saved

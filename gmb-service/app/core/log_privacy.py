@@ -29,6 +29,10 @@ _JSON_TOKEN_RE = re.compile(
     r"[^\"']+")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-~+/]+=*", re.IGNORECASE)
 
+#: Loggers that may own their own handlers (uvicorn's CLI installs plain-text handlers on these with
+#: propagate=False, so their lines never reach the root handler) — wrapped too, so nothing bypasses redaction.
+OWN_HANDLER_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+
 #: Third-party loggers capped for gmb processes (logger -> highest verbosity allowed).
 QUIET_LOGGERS = {"httpx": logging.WARNING, "httpcore": logging.WARNING, "openai": logging.INFO}
 
@@ -52,10 +56,11 @@ class RedactingFormatter(logging.Formatter):
 
 
 def install_log_privacy() -> None:
-    for handler in logging.getLogger().handlers:
-        formatter = handler.formatter or logging.Formatter()
-        if not isinstance(formatter, RedactingFormatter):
-            handler.setFormatter(RedactingFormatter(formatter))
+    for logger in (logging.getLogger(), *(logging.getLogger(n) for n in OWN_HANDLER_LOGGERS)):
+        for handler in logger.handlers:
+            formatter = handler.formatter or logging.Formatter()
+            if not isinstance(formatter, RedactingFormatter):
+                handler.setFormatter(RedactingFormatter(formatter))
     for name, level in QUIET_LOGGERS.items():
         logging.getLogger(name).setLevel(level)
 

@@ -45,6 +45,36 @@ all**, despite looking like they are from the settings surface:
   It answers "did the tests pass," not "how healthy is the system," which
   is what the rest of this document is about.
 
+### Rolling out GMB log privacy and rotation
+
+Production measurements, 2026-10-11 (read-only):
+
+| What | Value |
+|---|---|
+| Each GMB container log | 4 KB – 432 KB (containers recreated 2026-10-10 20:15 UTC) |
+| All container json logs | 501 MB in total; the largest is `outbox-worker` at 315 MB, outside this change |
+| Disk `/` | 69% used |
+| GMB log lines with `pageToken=` | 321 in 24 h |
+| `LOG_LEVEL` | `INFO` |
+
+Rotation caps each GMB container at 100 MB (20 MB × 5). Docker applies a logging driver only when a
+container is **created**. Existing log files are not rotated retroactively; they go when the container is
+recreated.
+
+Rollout, in a quiet window (no post publish or series run due; review sync between passes):
+
+1. Merge the change. `docker compose config` must show `logging` on exactly the 8 `gmb-*` services.
+2. Run `docker compose up -d --build` for the 8 GMB services only. No migration is needed.
+3. Watch the API through nginx. It can keep the old container IPs for about 7 minutes and return 502;
+   reload nginx if that persists.
+4. Verify:
+   - `docker inspect` shows `max-size=20m max-file=5` on all 8 GMB containers;
+   - 0 `pageToken=` and 0 `HTTP Request` lines in one hour;
+   - error lines show `accounts/<id>`;
+   - `LOG_LEVEL` is still `INFO`.
+
+Rollback: redeploy the previous commit and recreate the same 8 services.
+
 ## 2. Target observability stack
 
 This is filling in an existing, already-wired hook — not introducing a
