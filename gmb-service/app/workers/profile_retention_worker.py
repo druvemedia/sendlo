@@ -35,7 +35,8 @@ from app.core.config import Settings, get_settings
 from app.db.session import database
 from app.repositories.gmb_location_repository import GmbLocationRepository
 from sendlo_shared.health import run_heartbeat
-from sendlo_shared.logging import configure_logging, get_logger
+from app.core.log_privacy import configure_gmb_logging
+from sendlo_shared.logging import get_logger
 from sendlo_shared.utils import utcnow
 
 logger = get_logger("gmb-service.profile_retention_worker")
@@ -78,7 +79,7 @@ async def run_once(*, settings: Settings | None = None) -> int:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.profile-retention-worker", settings.log_level)
+    configure_gmb_logging(f"{settings.service_name}.profile-retention-worker", settings.log_level)
 
     heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=database.check_connection))
     logger.info(

@@ -9,6 +9,23 @@ all**, despite looking like they are from the settings surface:
   request/correlation-id context vars is live in every service —
   genuinely useful today, and the foundation any tracing work should sit
   on top of rather than replace.
+- **gmb-service log privacy** (gmb processes only; other services are
+  unchanged): every gmb entry point calls
+  `app.core.log_privacy.configure_gmb_logging`. This wraps the shared
+  formatter so each finished line is redacted before it is written:
+  - Google resource ids become `accounts/<id>`, `locations/<id>`, ….
+  - Page tokens, OAuth tokens and Bearer values become `<redacted>`.
+  - This covers the message, `extra` fields and tracebacks.
+
+  It also caps third-party loggers, even at `LOG_LEVEL=DEBUG`:
+  - `httpx`/`httpcore` at WARNING (httpx logs every request URL,
+    including `pageToken`, at INFO).
+  - `openai` at INFO (the SDK logs request bodies at DEBUG).
+
+  Google error messages, which the shared handler also returns in API
+  error bodies, carry the same masked URL. The 8 GMB containers use
+  `json-file` rotation (`x-gmb-logging`: 20 MB × 5 in
+  `docker-compose.yml`).
 - **`ENABLE_TRACING`/`ENABLE_METRICS` feature flags exist in
   `BaseServiceSettings`**, and `sendlo_shared.tracing`/`sendlo_shared.metrics`
   are real, imported modules — but both are **explicit no-op
@@ -27,6 +44,36 @@ all**, despite looking like they are from the settings surface:
   a coverage trend, a lint signal (none exists to run), or any dashboard.
   It answers "did the tests pass," not "how healthy is the system," which
   is what the rest of this document is about.
+
+### Rolling out GMB log privacy and rotation
+
+Production measurements, 2026-10-11 (read-only):
+
+| What | Value |
+|---|---|
+| Each GMB container log | 4 KB – 432 KB (containers recreated 2026-10-10 20:15 UTC) |
+| All container json logs | 501 MB in total; the largest is `outbox-worker` at 315 MB, outside this change |
+| Disk `/` | 69% used |
+| GMB log lines with `pageToken=` | 321 in 24 h |
+| `LOG_LEVEL` | `INFO` |
+
+Rotation caps each GMB container at 100 MB (20 MB × 5). Docker applies a logging driver only when a
+container is **created**. Existing log files are not rotated retroactively; they go when the container is
+recreated.
+
+Rollout, in a quiet window (no post publish or series run due; review sync between passes):
+
+1. Merge the change. `docker compose config` must show `logging` on exactly the 8 `gmb-*` services.
+2. Run `docker compose up -d --build` for the 8 GMB services only. No migration is needed.
+3. Watch the API through nginx. It can keep the old container IPs for about 7 minutes and return 502;
+   reload nginx if that persists.
+4. Verify:
+   - `docker inspect` shows `max-size=20m max-file=5` on all 8 GMB containers;
+   - 0 `pageToken=` and 0 `HTTP Request` lines in one hour;
+   - error lines show `accounts/<id>`;
+   - `LOG_LEVEL` is still `INFO`.
+
+Rollback: redeploy the previous commit and recreate the same 8 services.
 
 ## 2. Target observability stack
 

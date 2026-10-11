@@ -55,7 +55,8 @@ from app.services.ai.factory import get_reply_generator
 from app.services.gmb_reply_generation_service import GmbReplyGenerationService
 from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.health import run_heartbeat
-from sendlo_shared.logging import configure_logging, get_logger
+from app.core.log_privacy import configure_gmb_logging
+from sendlo_shared.logging import get_logger
 from sendlo_shared.utils import utcnow
 
 logger = get_logger("gmb-service.reply_automation_worker")
@@ -219,7 +220,7 @@ async def run_loop(*, settings: Settings, shutdown: asyncio.Event) -> None:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.reply-automation-worker", settings.log_level)
+    configure_gmb_logging(f"{settings.service_name}.reply-automation-worker", settings.log_level)
 
     heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=database.check_connection))
     logger.info(

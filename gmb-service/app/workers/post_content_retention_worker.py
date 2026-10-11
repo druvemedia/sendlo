@@ -49,7 +49,8 @@ from app.repositories.gmb_post_generation_attempt_repository import (
 )
 from app.repositories.gmb_post_google_action_repository import GmbPostGoogleActionRepository
 from sendlo_shared.health import run_heartbeat
-from sendlo_shared.logging import configure_logging, get_logger
+from app.core.log_privacy import configure_gmb_logging
+from sendlo_shared.logging import get_logger
 from sendlo_shared.utils import utcnow
 
 logger = get_logger("gmb-service.post_content_retention_worker")
@@ -144,7 +145,7 @@ async def run_image_sweep_once(*, settings: Settings | None = None, store=None) 
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.post-retention-worker", settings.log_level)
+    configure_gmb_logging(f"{settings.service_name}.post-retention-worker", settings.log_level)
 
     heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=database.check_connection))
     logger.info(

@@ -253,7 +253,8 @@ async def test_a_review_404_is_logged_without_the_review_resource_url_or_token(c
 
 @respx.mock
 async def test_non_review_404s_keep_their_existing_log_shape(caplog):
-    """Historical logging for every other resource is deliberately unchanged."""
+    """Every other resource keeps its log line and path shape; since log-privacy the Google ids in the path
+    are masked (`localPosts/<id>`), never logged verbatim."""
     import logging
 
     caplog.set_level(logging.INFO)
@@ -263,5 +264,8 @@ async def test_non_review_404s_keep_their_existing_log_shape(caplog):
     with pytest.raises(GoogleResourceNotFoundError):
         await client.get_local_post(access_token="t", post_resource=f"{_LOCATION_RESOURCE}/localPosts/p1")
 
-    assert "localPosts/p1" in " ".join(str(r.__dict__) for r in caplog.records)
+    # The client's own error record (httpx's request line is suppressed by configure_gmb_logging in production;
+    # see test_gmb_log_privacy.py).
+    logged = " ".join(str(r.__dict__) for r in caplog.records if r.getMessage() == "google_api.error")
+    assert "localPosts/<id>" in logged and "localPosts/p1" not in logged
     await client.close()

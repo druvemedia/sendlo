@@ -11,6 +11,14 @@ volumes:
   nginx-logs:
   minio-data:
 
+# Log rotation for the GMB services (log privacy): json-file is Docker's default driver, but without
+# limits each container's log grows forever. 5 x 20 MB = at most 100 MB per GMB container.
+x-gmb-logging: &gmb-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 x-service-defaults: &service-defaults
   networks:
     - sendlo-network
@@ -215,6 +223,7 @@ services:
       context: .
       dockerfile: gmb-service/Dockerfile
     container_name: sendlo-gmb-service
+    logging: *gmb-logging
     env_file:
       - ./gmb-service/.env
     expose:
@@ -232,6 +241,7 @@ services:
       context: .
       dockerfile: gmb-service/Dockerfile
     container_name: sendlo-gmb-review-sync-worker
+    logging: *gmb-logging
     command: ["python", "-m", "app.workers.review_sync_worker"]
     env_file:
       - ./gmb-service/.env
@@ -248,6 +258,7 @@ services:
       context: .
       dockerfile: gmb-service/Dockerfile
     container_name: sendlo-gmb-profile-retention-worker
+    logging: *gmb-logging
     command: ["python", "-m", "app.workers.profile_retention_worker"]
     env_file:
       - ./gmb-service/.env
@@ -265,6 +276,7 @@ services:
       context: .
       dockerfile: gmb-service/Dockerfile
     container_name: sendlo-gmb-reply-automation-worker
+    logging: *gmb-logging
     command: ["python", "-m", "app.workers.reply_automation_worker"]
     env_file:
       - ./gmb-service/.env
@@ -282,6 +294,7 @@ services:
       context: .
       dockerfile: gmb-service/Dockerfile
     container_name: sendlo-gmb-post-retention-worker
+    logging: *gmb-logging
     command: ["python", "-m", "app.workers.post_content_retention_worker"]
     env_file:
       - ./gmb-service/.env
@@ -300,6 +313,7 @@ services:
       context: .
       dockerfile: gmb-service/Dockerfile
     container_name: sendlo-gmb-post-schedule-worker
+    logging: *gmb-logging
     command: ["python", "-m", "app.workers.post_schedule_worker"]
     env_file:
       - ./gmb-service/.env
@@ -319,6 +333,7 @@ services:
       context: .
       dockerfile: gmb-service/Dockerfile
     container_name: sendlo-gmb-post-series-worker
+    logging: *gmb-logging
     command: ["python", "-m", "app.workers.post_series_worker"]
     env_file:
       - ./gmb-service/.env
@@ -335,6 +350,7 @@ services:
       context: .
       dockerfile: gmb-service/Dockerfile
     container_name: sendlo-gmb-audit-worker
+    logging: *gmb-logging
     command: ["python", "-m", "app.workers.gmb_audit_worker"]
     env_file:
       - ./gmb-service/.env

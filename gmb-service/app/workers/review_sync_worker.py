@@ -42,7 +42,8 @@ from app.services.oauth_service import GmbOAuthService
 from app.services.review_sync_service import ReviewSyncService
 from sendlo_shared.constants import DEFAULT_EVENTS_EXCHANGE
 from sendlo_shared.health import run_heartbeat
-from sendlo_shared.logging import configure_logging, get_logger
+from app.core.log_privacy import configure_gmb_logging
+from sendlo_shared.logging import get_logger
 from sendlo_shared.rabbitmq import (
     dead_letter_queue_arguments,
     declare_dead_letter_queue,
@@ -300,7 +301,7 @@ async def _log_review_discovered_dlq_depth(settings: Settings) -> None:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.review-sync-worker", settings.log_level)
+    configure_gmb_logging(f"{settings.service_name}.review-sync-worker", settings.log_level)
 
     await rabbitmq_client.connect()
     await _declare_review_discovered_queue(settings)
