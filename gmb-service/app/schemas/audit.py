@@ -63,6 +63,8 @@ def audit_dict(audit: GmbAudit) -> dict:
         "performance": None,
         "search_keywords": None,
         "analysis_source": audit.ai_status,
+        # GMB-AUDIT-5 (additive): who started this run — the owner, or their recurring schedule.
+        "triggered_by": "SCHEDULE" if getattr(audit, "scheduled_for", None) is not None else "OWNER",
         "evidence_available": has_evidence,
         "evidence_expires_at": _iso(audit.evidence_expires_at),
         "result_expires_at": _iso(audit.result_expires_at),
@@ -130,6 +132,8 @@ def audit_history_item(audit: GmbAudit, location) -> dict:
         "coverage_pct": round(100 * audit.coverage) if has_result and audit.coverage is not None else None,
         "confidence_label": _confidence_label(audit.confidence) if has_result else None,
         "analysis_source": audit.ai_status,
+        # GMB-AUDIT-5 (additive): who started this run — the owner, or their recurring schedule.
+        "triggered_by": "SCHEDULE" if getattr(audit, "scheduled_for", None) is not None else "OWNER",
         "evidence_available": evidence_available(audit, now),
         "report_available": terminal and has_result and audit.status in ("COMPLETED", "PARTIAL"),
         "result_expires_at": _iso(audit.result_expires_at),

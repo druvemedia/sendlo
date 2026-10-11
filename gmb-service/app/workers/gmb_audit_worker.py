@@ -7,9 +7,15 @@ any other worker. Every claim is a conditional UPDATE, so more than one replica
 is safe. Per pass (`run_once`):
 
   1. retention   — clear expired evidence tiers; delete expired result rows;
-  2. stale       — runs abandoned by a dead worker (claim older than the TTL)
+                   delete expired Action Center items (GMB-AUDIT-5);
+  2. schedules   — GMB-AUDIT-5, only when GMB_AUDIT_SCHEDULES_ENABLED: queue
+                   one audit per due recurring-schedule slot (row-locked,
+                   slot-unique — see `gmb_audit_schedule_service`);
+  3. stale       — runs abandoned by a dead worker (claim older than the TTL)
                    are re-queued, or failed once their attempts are used up;
-  3. queued      — QUEUED audits, oldest first, run with bounded concurrency.
+  4. queued      — QUEUED audits, oldest first, run with bounded concurrency;
+  5. follow-up   — GMB-AUDIT-5: each terminal audit, exactly once (claimed via
+                   `followup_at`): Action Center sync + schedule bookkeeping.
 
 It never writes to Google: the collector only reads (boundary-tested).
 """
@@ -25,12 +31,16 @@ from app.core.google_client import google_client
 from app.db.session import database
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.gmb_account_repository import GmbAccountRepository
+from app.repositories.gmb_audit_action_repository import GmbAuditActionRepository
+from app.repositories.gmb_audit_schedule_repository import GmbAuditScheduleRepository
 from app.repositories.gmb_audit_repository import GmbAuditRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_owner_service_repository import GmbOwnerServiceRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
 from app.services.audit.ai import AuditAnalyzer
 from app.services.audit.collector import AuditCollector
+from app.services.gmb_audit_action_service import sync_actions_for_audit
+from app.services.gmb_audit_schedule_service import record_scheduled_outcome, trigger_due_schedule
 from app.services.gmb_audit_service import GmbAuditRunner
 from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.health import run_heartbeat
@@ -79,9 +89,50 @@ async def run_retention(*, settings: Settings) -> tuple[int, int]:
         repo = GmbAuditRepository(session)
         cleared = await repo.clear_expired_evidence()
         deleted = await repo.delete_expired_results()
-    if cleared or deleted:
-        logger.info("gmb_audit.retention", extra={"evidence_cleared": cleared, "results_deleted": deleted})
+        actions_deleted = await GmbAuditActionRepository(session).delete_expired()
+    if cleared or deleted or actions_deleted:
+        logger.info("gmb_audit.retention", extra={"evidence_cleared": cleared, "results_deleted": deleted,
+                                                  "actions_deleted": actions_deleted})
     return cleared, deleted
+
+
+async def run_schedules(*, settings: Settings) -> int:
+    """GMB-AUDIT-5: queue audits for due recurring schedules (one transaction per schedule)."""
+    if not settings.gmb_audit_schedules_enabled:
+        return 0
+    async with database.session_scope() as session:
+        due = await GmbAuditScheduleRepository(session).list_due(limit=settings.gmb_audit_schedule_batch_size)
+    triggered = 0
+    for schedule_id in due:
+        try:
+            async with database.session_scope() as session:
+                outcome = await trigger_due_schedule(session, settings, schedule_id)
+            triggered += outcome != "not_due"
+        except Exception:  # noqa: BLE001 - one bad schedule must not stop the others
+            logger.exception("gmb_audit_schedule.trigger_failed", extra={"schedule_id": str(schedule_id)})
+    # Only real work counts: a schedule that keeps failing must not keep the loop from sleeping.
+    return triggered
+
+
+async def run_followups(*, settings: Settings) -> int:
+    """GMB-AUDIT-5: Action Center sync + schedule bookkeeping, once per terminal audit (oldest first)."""
+    async with database.session_scope() as session:
+        pending = await GmbAuditRepository(session).list_followup_pending(limit=settings.gmb_audit_followup_batch_size)
+    done = 0
+    for audit_id in pending:
+        try:
+            async with database.session_scope() as session:
+                audit = await GmbAuditRepository(session).claim_followup(audit_id)
+                if audit is None:
+                    continue  # another worker did it
+                counts = await sync_actions_for_audit(GmbAuditActionRepository(session), audit)
+                schedule_outcome = await record_scheduled_outcome(session, settings, audit)
+            done += 1
+            logger.info("gmb_audit.followup", extra={"audit_id": str(audit_id), "status": audit.status,
+                                                     "schedule_outcome": schedule_outcome, **counts})
+        except Exception:  # noqa: BLE001 - rolled back; retried next pass
+            logger.exception("gmb_audit.followup_failed", extra={"audit_id": str(audit_id)})
+    return done
 
 
 async def run_once(*, settings: Settings | None = None, **deps) -> int:
@@ -89,8 +140,8 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
     handled — 0 means nothing to do (the loop then sleeps)."""
     settings = settings or get_settings()
     await run_retention(settings=settings)
+    handled = await run_schedules(settings=settings)
 
-    handled = 0
     async with database.session_scope() as session:
         repo = GmbAuditRepository(session)
         stale = await repo.list_stale(ttl=timedelta(seconds=settings.gmb_audit_claim_ttl_seconds), limit=settings.gmb_audit_batch_size)
@@ -107,7 +158,7 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
     async with database.session_scope() as session:
         queued = await GmbAuditRepository(session).list_queued(limit=settings.gmb_audit_batch_size)
     if not queued:
-        return handled
+        return handled + await run_followups(settings=settings)
 
     semaphore = asyncio.Semaphore(settings.gmb_audit_concurrency)
 
@@ -121,7 +172,7 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
             logger.exception("gmb_audit.item_crashed", extra={"audit_id": str(audit_id)}, exc_info=result)
         else:
             logger.info("gmb_audit.item_processed", extra={"audit_id": str(audit_id), "outcome": result})
-    return handled + len(queued)
+    return handled + len(queued) + await run_followups(settings=settings)
 
 
 async def run_forever() -> None:
@@ -137,6 +188,7 @@ async def run_forever() -> None:
             "claim_ttl_seconds": settings.gmb_audit_claim_ttl_seconds,
             "performance_enabled": settings.gmb_audit_performance_enabled,
             "ai_provider": settings.gmb_audit_ai_provider,
+            "schedules_enabled": settings.gmb_audit_schedules_enabled,
         },
     )
     shutdown = asyncio.Event()

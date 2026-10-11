@@ -640,3 +640,110 @@ business appears in Google Search or Maps. This is enforced in three places:
 - the fixed catalogue text (tested);
 - the AI prompt and validator;
 - the disclaimer returned with every audit.
+
+## 12. Action Center and recurring audits (GMB-AUDIT-5)
+
+### Why new tables
+
+- **Owner state needs its own table.** Findings are written once into `gmb_audits.findings` and never edited, and the
+  whole row is deleted at `result_expires_at`. Owner state (status, completion, dismissal) and cross-audit tracking
+  cannot live there, so actions get `gmb_audit_actions`.
+- **Schedules need their own table.** Nothing described future runs, so schedules get `gmb_audit_schedules`.
+- **Audits gain three nullable columns:**
+  - `schedule_id` and `scheduled_for`: the slot identity, `UNIQUE (schedule_id, scheduled_for)`;
+  - `followup_at`: marks that the post-completion follow-up has run.
+- **Migration:** `a9d4e2f7c1b3` is additive only, with an exact downgrade.
+
+### Action Center
+
+- **Created only by the audit worker's follow-up,** once per terminal audit. It is claimed with
+  `UPDATE … SET followup_at = now() WHERE followup_at IS NULL` in the same transaction as the work. No API read ever
+  creates an action.
+- **Matching** is on **(user, location, `check_id`)**: the catalogue's stable id. It never uses display text or
+  `finding_id`, which is only a position in one run's catalogue. At most one live action exists per key
+  (a partial unique index where `verification <> 'VERIFIED_FIXED'`). Inserts use `ON CONFLICT DO NOTHING` and
+  updates lock the row, so concurrent follow-ups never duplicate.
+- **Per finding of a COMPLETED/PARTIAL audit** (FAILED audits change nothing):
+  - **FAIL / PARTIAL** (severity above INFO): raise an action, or refresh the live one. Refreshing updates the
+    catalogue snapshot and latest source, counts the detection, and sets `verification = STILL_DETECTED`.
+  - **PASS / NA:** the live action becomes `VERIFIED_FIXED`, which closes it. If the check fails again later, a
+    **new** action is raised.
+  - **UNKNOWN / OBSERVED:** no change.
+  - **Ordering:** an audit older than the action's `last_checked_at` never moves it.
+- **Two independent fields:**
+  - `status` (OPEN → IN_PROGRESS → COMPLETED / DISMISSED, with reopen) is changed **only by the owner**.
+    Every change is conditional on the version the owner saw.
+  - `verification` (PENDING / STILL_DETECTED / VERIFIED_FIXED) is changed **only by audits**.
+  - So "completed" means the owner says it's done; "verified fixed" means an audit confirmed it. A verified-fixed
+    action is read-only. A dismissed action stays dismissed when re-detected.
+- **Retention:**
+  - Actions store only value-free catalogue text, the owner's status and audit references. They store no
+    evidence and no AI text.
+  - `expires_at` is the latest applied audit's `result_expires_at`, so an action never outlives the results it
+    came from. The audit worker's retention step deletes expired actions, and reads hide them immediately.
+  - Audit references are `ON DELETE SET NULL`. The UI then says the source audit is no longer available.
+- **Never writes to Google.**
+
+### Recurring audits
+
+- **Cadence:** every 1, 2 or 4 weeks, on one weekday, at a local `HH:MM` in an explicit IANA zone.
+  - Nothing more frequent than weekly is allowed. Every option re-audits inside the 30-day result window.
+  - Slots use local-calendar arithmetic with the recurring-series DST rules: a spring-forward gap shifts the time
+    forward; a fall-back overlap takes the first instant.
+  - The server's own zone is never used.
+- **Trigger** (a worker step, gated by `GMB_AUDIT_SCHEDULES_ENABLED`, default **off**):
+  - It locks a due row with `FOR UPDATE SKIP LOCKED`, re-checking that it is ACTIVE and due inside the lock.
+  - It then checks the same eligibility as a manual audit and queues an ordinary audit tagged with the slot. In the
+    same transaction it advances `next_run_at` past now.
+  - Missed slots, for example while the worker was down, are not replayed: one run covers the overdue slot.
+  - If a manual audit is already running, the slot is SKIPPED.
+  - If the schedule is ineligible, it **pauses** with a reason (`ACCOUNT_DISCONNECTED`, `LOCATION_CONTENT_EXPIRED`,
+    `LOCATION_UNAVAILABLE`) and queues no audit, so there is never a retry loop.
+- **Outcome**, in the follow-up step:
+  - Only the schedule's current run updates it.
+  - Success resets `consecutive_failures`.
+  - FAILED increments it. `account_disconnected`, `google_auth_failed` and `location_unavailable` pause at once.
+    Otherwise `GMB_AUDIT_SCHEDULE_BREAKER_THRESHOLD` failures in a row (default 3) pause with
+    `CONSECUTIVE_FAILURES`.
+  - Retries inside one run are the audit worker's own bounded retries (`GMB_AUDIT_MAX_ATTEMPTS`).
+- **Pause and cancel:**
+  - Both are conditional updates. In the same transaction they **delete a scheduled run that is still QUEUED**,
+    which holds no data. Row locks make this exclusive with the worker's QUEUED → COLLECTING claim.
+  - A run the worker already claimed finishes normally.
+  - A pause issued while the worker holds the schedule row waits for the worker to commit, then withdraws the run
+    it just queued. This is tested.
+  - Cancel is terminal; a new schedule can then be created.
+- **Limits:**
+  - One non-cancelled schedule per location (partial unique index).
+  - `GMB_AUDIT_SCHEDULE_MAX_PER_USER` (default 10).
+  - Rate limits: create 10/min, update 20/min, state changes 10/min, action status 60/min.
+- **Cost transparency:** responses carry `usage.estimated_runs_per_month` (4.3 / 2.1 / 1.1) and `usage.uses_ai`
+  (whether `GMB_AUDIT_AI_PROVIDER` is a remote provider). The UI shows both before the owner enables a schedule.
+- **Logs:** `gmb_audit_schedule.*` and `gmb_audit.followup` carry Sendlo UUIDs, codes and counts only. They contain no
+  Google resource names, no tokens and no review text. This is tested.
+- **Inactivity:** an audit needs the location's Google Content to be within its 30-day window (`google_location_resource`
+  set). What happens depends on the location:
+  - **Enabled for automation, account connected:** `review_sync_worker` refreshes discovery and the profile every
+    `GMB_PROFILE_REFRESH_INTERVAL_DAYS` (7). The content never expires, so the schedule keeps running even if the
+    owner never signs in.
+  - **Not enabled** (audits don't require it), or a refresh keeps failing: the content expires 30 days after the
+    last discovery/profile fetch. At the first due slot after that, the trigger finds no usable content, queues
+    nothing, and pauses with `LOCATION_CONTENT_EXPIRED`. A run queued just before expiry fails `location_unavailable`
+    and pauses with the same reason.
+  - **Account disconnected / Google auth failed:** pauses `ACCOUNT_DISCONNECTED`.
+  - **Recovering:** the owner reconnects Google if needed, re-opens Locations (which re-runs discovery), then presses
+    Resume. Resume re-checks eligibility and schedules the next slot from now; it never runs a backlog.
+  - Expired content is never used, and nothing here extends the 30-day window.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/api/v1/gmb/actions?location_id=&view=open\|completed\|dismissed\|fixed\|all&page=&page_size=` | Owner's actions, severity first. 422 `INVALID_VIEW` |
+| GET | `/api/v1/gmb/actions/summary?location_id=` | `{open, completed, dismissed, fixed}` |
+| GET / PATCH | `/api/v1/gmb/actions/{id}` | PATCH `{status, dismiss_reason?, expected_version?}`. 409 `INVALID_STATUS_TRANSITION` / `VERSION_CONFLICT` / `ACTION_VERIFIED_FIXED`; 422 bad status/reason |
+| GET | `/api/v1/gmb/audit-schedules/options` | Cadences, usage estimate, whether schedules are enabled |
+| GET / POST | `/api/v1/gmb/locations/{id}/audit-schedule` | GET returns `data: null` when none. POST `{interval_weeks, weekday, local_time, time_zone}` returns **201**. 409 `SCHEDULES_DISABLED` / `SCHEDULE_EXISTS` / `SCHEDULE_LIMIT_REACHED` / `ACCOUNT_DISCONNECTED` / `LOCATION_CONTENT_EXPIRED` |
+| GET / PUT / DELETE | `/api/v1/gmb/audit-schedules/{id}` | PUT recomputes `next_run_at` (409 `VERSION_CONFLICT` / `SCHEDULE_CANCELLED`); DELETE cancels |
+| POST | `/api/v1/gmb/audit-schedules/{id}/pause` \| `/resume` | Idempotent. Resume re-checks eligibility and the feature flag |
+
+Audit responses and history items gain an additive `triggered_by: "OWNER" | "SCHEDULE"`.
+

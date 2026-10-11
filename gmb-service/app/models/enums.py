@@ -655,3 +655,58 @@ ACTIVE_AUDIT_STATUSES = (
     GmbAuditStatus.ANALYZING.value,
     GmbAuditStatus.AI_ANALYZING.value,
 )
+
+
+class GmbAuditActionStatus(str, Enum):
+    """GMB-AUDIT-5: the OWNER's lifecycle of an Action Center item. Only the owner moves it (never an audit):
+    OPEN <-> IN_PROGRESS, either -> COMPLETED | DISMISSED, and COMPLETED | DISMISSED -> OPEN (reopen).
+    COMPLETED means "the owner says they did it" — never that the issue is fixed; that is
+    `GmbAuditActionVerification.VERIFIED_FIXED`, set only by a later audit."""
+
+    OPEN = "OPEN"
+    IN_PROGRESS = "IN_PROGRESS"
+    COMPLETED = "COMPLETED"
+    DISMISSED = "DISMISSED"
+
+
+#: Allowed owner transitions (same-status requests are idempotent no-ops).
+AUDIT_ACTION_TRANSITIONS: dict[str, frozenset[str]] = {
+    "OPEN": frozenset({"IN_PROGRESS", "COMPLETED", "DISMISSED"}),
+    "IN_PROGRESS": frozenset({"OPEN", "COMPLETED", "DISMISSED"}),
+    "COMPLETED": frozenset({"OPEN"}),
+    "DISMISSED": frozenset({"OPEN"}),
+}
+
+#: Why an owner dismissed an action (codes only — no free text is stored).
+AUDIT_ACTION_DISMISS_REASONS = ("NOT_APPLICABLE", "ALREADY_HANDLED", "NOT_A_PRIORITY")
+
+
+class GmbAuditActionVerification(str, Enum):
+    """GMB-AUDIT-5: what LATER AUDITS say about the issue (independent of the owner's status).
+    PENDING        no audit has re-checked it since the action was raised;
+    STILL_DETECTED a later audit still found the issue (shown when the owner marked it COMPLETED);
+    VERIFIED_FIXED a later audit evaluated the same check and it now passes / no longer applies.
+                   Terminal for this action: if the issue comes back, a NEW action is raised."""
+
+    PENDING = "PENDING"
+    STILL_DETECTED = "STILL_DETECTED"
+    VERIFIED_FIXED = "VERIFIED_FIXED"
+
+
+class GmbAuditScheduleStatus(str, Enum):
+    """GMB-AUDIT-5: a location's recurring audit schedule. ACTIVE <-> PAUSED; CANCELLED is terminal (a new
+    schedule can then be created). Causes of an automatic pause are `paused_reason` codes, same convention
+    as `GmbPostSeriesStatus`: OWNER, ACCOUNT_DISCONNECTED, LOCATION_CONTENT_EXPIRED, LOCATION_UNAVAILABLE (no longer on the
+    owner's Google account), CONSECUTIVE_FAILURES."""
+
+    ACTIVE = "ACTIVE"
+    PAUSED = "PAUSED"
+    CANCELLED = "CANCELLED"
+
+
+AUDIT_SCHEDULE_PAUSE_REASONS = (
+    "OWNER", "ACCOUNT_DISCONNECTED", "LOCATION_CONTENT_EXPIRED", "LOCATION_UNAVAILABLE", "CONSECUTIVE_FAILURES",
+)
+#: Supported cadences, in weeks: weekly, fortnightly, every 4 weeks. Every option re-audits inside the 30-day
+#: result window; nothing more frequent than weekly is allowed (Google read quota + AI cost per run).
+AUDIT_SCHEDULE_INTERVAL_WEEKS = (1, 2, 4)

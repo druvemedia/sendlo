@@ -2010,3 +2010,48 @@ Both endpoints are authenticated. Ownership is resolved server-side from the JWT
 - The written analysis is included only while evidence is retained. It is re-checked against Sendlo's current accuracy rules: failing statements are withheld (never rewritten) and the report says how many.
 - Generated on request and never stored; no retention change.
 - Text: Latin, Greek, Cyrillic and Devanagari (Hindi, Marathi, ...) render correctly. Other scripts appear as U+FFFD, with a note in the report. The `filename` date is the UTC date of `completed_at` (falling back to `created_at`); a client that names the file itself should use the UTC date too (`toISOString().slice(0, 10)`).
+
+### 27.22 GMB-AUDIT-5 — Action Center & recurring audits (additive)
+
+Full contract, matching and retention rules: [`GMB_AUDIT_ARCHITECTURE.md`](GMB_AUDIT_ARCHITECTURE.md) §12. All
+endpoints are authenticated, owner-scoped from the token, and never call Google or AI.
+
+**Actions**
+
+- `GET /gmb/actions?location_id=&view=&page=&page_size=` (default view `open`) and `GET /gmb/actions/summary?location_id=`.
+- Each item has these fields:
+  - identity and catalogue text: `id`, `location_id`, `check_id`, `severity`, `impact_area`, `area`, `title`,
+    `recommendation`, `sendlo_action`, `last_outcome`;
+  - owner lifecycle: `status`, `status_changed_at`, `completed_at`, `dismissed_at`, `dismiss_reason`;
+  - audit verification: `verification`, `verified_at`, `verified_by_audit_id`;
+  - history: `first_detected_at`, `last_detected_at`, `times_detected`;
+  - `source {audit_id, finding_id, audit_available, first_audit_id, first_finding_id}`;
+  - `expires_at`, `version`.
+- `PATCH /gmb/actions/{id}` with `{status, dismiss_reason?, expected_version?}`; same status is a no-op. Allowed moves:
+  - OPEN → IN_PROGRESS / COMPLETED / DISMISSED;
+  - IN_PROGRESS → OPEN / COMPLETED / DISMISSED;
+  - COMPLETED → OPEN;
+  - DISMISSED → OPEN.
+- Dismiss reasons: `NOT_APPLICABLE`, `ALREADY_HANDLED`, `NOT_A_PRIORITY`.
+- **Show `status` and `verification` separately:** "Marked done" is not "Fixed". Only `VERIFIED_FIXED` means a later
+  audit confirmed the fix, and such an action is read-only (409 `ACTION_VERIFIED_FIXED`).
+- `source.audit_id` is null once that audit expired (30 days). Say so rather than linking.
+
+**Recurring audits**
+
+- `GET /gmb/audit-schedules/options` returns `{schedules_enabled, intervals[{interval_weeks, estimated_runs_per_month}],
+  weekdays, uses_ai, max_schedules}`. When `schedules_enabled` is false, don't offer set-up.
+- `GET /gmb/locations/{id}/audit-schedule` returns the schedule or `data: null`.
+- `POST` the same path with `{interval_weeks: 1|2|4, weekday: "MON".."SUN", local_time: "HH:MM", time_zone: IANA}`
+  returns **201**.
+- `PUT /gmb/audit-schedules/{id}` takes the same body plus `expected_version?`. `POST …/pause` and `POST …/resume`
+  change state. `DELETE` cancels; the schedule is then gone from the location GET.
+- Schedule fields:
+  - `status`, `paused_reason`, `interval_weeks`, `weekday`, `local_time`, `time_zone`;
+  - next run: `next_run_at` (UTC), `next_run_local` (local "YYYY-MM-DDTHH:MM"), `next_run_utc_offset`;
+  - last run: `last_run_at`, `last_run_status` (QUEUED | COMPLETED | PARTIAL | FAILED | SKIPPED | WITHDRAWN),
+    `last_run_reason`, `last_audit_id`;
+  - `consecutive_failures`, `runs_queued`, `usage {estimated_runs_per_month, uses_ai}`, `schedules_enabled`, `version`.
+- Show the next run from `next_run_local` + `time_zone`. Never re-convert it to the browser's zone.
+- Audit history items and audits gain optional `triggered_by: "OWNER" | "SCHEDULE"`.
+

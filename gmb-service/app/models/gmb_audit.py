@@ -93,6 +93,21 @@ class GmbAudit(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     evidence_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     evidence_cleared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # --- GMB-AUDIT-5 (Sendlo-owned bookkeeping) ---
+    # Set when a recurring schedule created this run: (schedule_id, scheduled_for) is the slot identity and is
+    # UNIQUE, so a retried / duplicated scheduler pass can never create a second audit for the same slot.
+    schedule_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        # use_alter: schedules also reference audits (last_audit_id) — breaks the FK cycle for SQLAlchemy.
+        ForeignKey(f"{Base.metadata.schema}.gmb_audit_schedules.id", ondelete="SET NULL", use_alter=True,
+                   name="fk_gmb_audits_schedule_id"),
+        nullable=True,
+    )
+    scheduled_for: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # When the post-completion follow-up (Action Center sync + schedule bookkeeping) ran for this terminal
+    # audit. NULL = not yet; the worker claims it with a conditional UPDATE, so it runs exactly once.
+    followup_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     __table_args__ = (
         # At most one running audit per location: duplicate POSTs and racing
         # workers can never start a second collection for the same location.
@@ -105,4 +120,16 @@ class GmbAudit(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Index("ix_gmb_audits_status_created", "status", "created_at"),
         Index("ix_gmb_audits_evidence_expires_at", "evidence_expires_at"),
         Index("ix_gmb_audits_result_expires_at", "result_expires_at"),
+        Index(
+            "uq_gmb_audits_schedule_slot",
+            "schedule_id",
+            "scheduled_for",
+            unique=True,
+            postgresql_where=text("schedule_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_gmb_audits_followup_pending",
+            "completed_at",
+            postgresql_where=text("followup_at IS NULL AND status IN ('COMPLETED','PARTIAL','FAILED')"),
+        ),
     )

@@ -110,7 +110,7 @@ Contact / Workspace model — see `03-data-architecture.md` and
 | `payment` | payment-service | `plans`, `subscriptions`, `payments`, `invoices`, `webhook_events` (outbox), `features`, `subscription_entitlement_overrides`, `audit_log` |
 | `analytics` | analytics-service | `raw_events`, `daily_workspace_metrics`, `daily_platform_metrics`, `daily_active_entities` |
 | `admin` | admin-service | `admin_users`, `admin_roles`, `permissions`, `role_permissions`, `admin_user_roles`, `admin_sessions`, `admin_audit_log`, `deletion_operations`, `deletion_operation_steps` |
-| `gmb` | gmb-service | `gmb_accounts`, `gmb_locations`, `gmb_reviews`, `gmb_automation_settings`, `gmb_business_context`, `oauth_states`, `gmb_audits` (GMB-AUDIT-1; this list predates the post/reply/series tables) |
+| `gmb` | gmb-service | `gmb_accounts`, `gmb_locations`, `gmb_reviews`, `gmb_automation_settings`, `gmb_business_context`, `oauth_states`, `gmb_audits` (GMB-AUDIT-1), `gmb_audit_actions` + `gmb_audit_schedules` (GMB-AUDIT-5) (this list predates the post/reply/series tables) |
 | `usage` | usage-service | `usage_periods`, `usage_ledger` |
 | `notification` | notification-service | `notification_templates`, `notification_template_versions`, `notification_rules`, `notification_deliveries`, `notification_campaigns`, `notification_preferences`, `device_tokens`, `in_app_notifications` |
 | `whatsapp` | whatsapp-service | `whatsapp_accounts`, `conversations`, `conversation_messages`, `whatsapp_unmatched_statuses` (`a2f8c1e6b9d4` — delivery statuses that arrived before their message existed), `whatsapp_outbound_sends` (`b7c4a1e8f2d9` — durable outbound intent; `UNIQUE(user_id, idempotency_key)`, partial-unique `wa_message_id`, enum `outbound_send_status_enum` = `QUEUED`/`SENDING`/`SENT`/`FAILED`/`UNKNOWN`) |
@@ -181,7 +181,7 @@ doc's original "21 workers" count; worker names verified against
 | `gmb-post-retention-worker` | gmb | GMB-7 Local Post content-retention sweep (GMB-12H-1: also clears expired Google resource ids in the `gmb_post_google_actions` audit trail) |
 | `gmb-post-schedule-worker` | gmb | GMB-10F one-time scheduled post publishing |
 | `gmb-post-series-worker` | gmb | GMB-10G recurring post-series materialization/generation |
-| `gmb-audit-worker` | gmb | GMB-AUDIT-1/2 Google Business Profile deep audit: claims queued audits, read-only Google collection (Business Information, v4 reviews/posts/media, Performance, Verifications, Place Actions), deterministic checks + AI analysis (template fallback), audit retention sweeps — see `docs/GMB_AUDIT_ARCHITECTURE.md` |
+| `gmb-audit-worker` | gmb | GMB-AUDIT-1/2 Google Business Profile deep audit: claims queued audits, read-only Google collection (Business Information, v4 reviews/posts/media, Performance, Verifications, Place Actions), deterministic checks + AI analysis (template fallback), audit retention sweeps; GMB-AUDIT-5: queues runs for due recurring audit schedules (only when `GMB_AUDIT_SCHEDULES_ENABLED`) and a once-per-audit follow-up (Action Center sync + schedule bookkeeping) — see `docs/GMB_AUDIT_ARCHITECTURE.md` §12 |
 | `review-event-publisher` | review | Drains `review.review_outbox` → publishes `review.*` funnel events |
 | `review-retention-worker` | review | RC-7: redacts aged sessions' customer content + weak identifiers; prunes long-PUBLISHED `review_outbox` rows (Postgres-only; deletes no session row) |
 

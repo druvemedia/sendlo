@@ -629,6 +629,18 @@ class Settings(BaseServiceSettings):
     gmb_audit_ai_chain_timeout_seconds: float = Field(default=120.0, gt=0, alias="GMB_AUDIT_AI_CHAIN_TIMEOUT_SECONDS")
     gmb_audit_ai_max_output_tokens: int = Field(default=4000, ge=500, alias="GMB_AUDIT_AI_MAX_OUTPUT_TOKENS")
 
+    # --- GMB-AUDIT-5: recurring audits + Action Center (see docs/GMB_AUDIT_ARCHITECTURE.md §12) ---
+    # Recurring audits are OFF until explicitly enabled: every scheduled run is a full audit (Google read calls
+    # and, when GMB_AUDIT_AI_PROVIDER is remote, one AI call). Off -> creating/resuming a schedule is refused
+    # (409 SCHEDULES_DISABLED) and the worker queues nothing; existing schedules stay as they are.
+    gmb_audit_schedules_enabled: bool = Field(default=False, alias="GMB_AUDIT_SCHEDULES_ENABLED")
+    # Cost guard: schedules per user (one per location is enforced separately by a unique index).
+    gmb_audit_schedule_max_per_user: int = Field(default=10, ge=1, le=100, alias="GMB_AUDIT_SCHEDULE_MAX_PER_USER")
+    # Circuit breaker: this many scheduled runs failing in a row auto-pauses the schedule.
+    gmb_audit_schedule_breaker_threshold: int = Field(default=3, ge=1, le=10, alias="GMB_AUDIT_SCHEDULE_BREAKER_THRESHOLD")
+    gmb_audit_schedule_batch_size: int = Field(default=20, ge=1, le=200, alias="GMB_AUDIT_SCHEDULE_BATCH_SIZE")
+    gmb_audit_followup_batch_size: int = Field(default=50, ge=1, le=500, alias="GMB_AUDIT_FOLLOWUP_BATCH_SIZE")
+
     # --- AI-COMMON-5: cross-service provider-configuration read ---
     # Review Service remains the ONE persistent provider-config source of
     # truth (`review.ai_provider_configs`, admin-managed). GMB reads the

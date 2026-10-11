@@ -28,6 +28,10 @@ class ActiveAuditExists(Exception):
     """The partial unique index rejected a second running audit for a location."""
 
 
+class ScheduleSlotTaken(Exception):
+    """GMB-AUDIT-5: an audit already exists for this (schedule_id, scheduled_for) slot."""
+
+
 class GmbAuditRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -105,7 +109,8 @@ class GmbAuditRepository:
         return [(r[0], r[1]) for r in (await self._session.execute(stmt)).all()]
 
     # ------------------------------------------------------------ writes
-    async def insert(self, *, user_id: uuid.UUID, location_id: uuid.UUID, engine_version: str, catalog_version: str) -> GmbAudit:
+    async def insert(self, *, user_id: uuid.UUID, location_id: uuid.UUID, engine_version: str, catalog_version: str,
+                     schedule_id: uuid.UUID | None = None, scheduled_for: datetime | None = None) -> GmbAudit:
         row = GmbAudit(
             user_id=user_id,
             gmb_location_id=location_id,
@@ -114,6 +119,8 @@ class GmbAuditRepository:
             engine_version=engine_version,
             catalog_version=catalog_version,
             attempt_count=0,
+            schedule_id=schedule_id,
+            scheduled_for=scheduled_for,
         )
         try:
             async with self._session.begin_nested():
@@ -122,6 +129,8 @@ class GmbAuditRepository:
         except IntegrityError as exc:
             if "uq_gmb_audits_active_per_location" in str(exc.orig):
                 raise ActiveAuditExists from exc
+            if "uq_gmb_audits_schedule_slot" in str(exc.orig):
+                raise ScheduleSlotTaken from exc
             raise
         return row
 
@@ -210,6 +219,45 @@ class GmbAuditRepository:
             .execution_options(synchronize_session=False)
         )
         return "requeued" if (await self._session.execute(requeue)).first() is not None else "lost"
+
+    # ------------------------------------------------- GMB-AUDIT-5 follow-up
+    async def list_followup_pending(self, *, limit: int) -> list[uuid.UUID]:
+        """Terminal audits whose post-completion follow-up has not run, oldest completion first (so Action
+        Center state is applied in the order the audits finished)."""
+        stmt = (
+            select(GmbAudit.id)
+            .where(GmbAudit.followup_at.is_(None),
+                   GmbAudit.status.in_((S.COMPLETED.value, S.PARTIAL.value, S.FAILED.value)))
+            .order_by(GmbAudit.completed_at, GmbAudit.id)
+            .limit(limit)
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def claim_followup(self, audit_id: uuid.UUID) -> GmbAudit | None:
+        """Mark the follow-up done and return the audit — in the caller's transaction, together with the work
+        it does. A racing worker blocks on the row and then matches nothing, so the follow-up runs once."""
+        stmt = (
+            update(GmbAudit)
+            .where(GmbAudit.id == audit_id, GmbAudit.followup_at.is_(None),
+                   GmbAudit.status.in_((S.COMPLETED.value, S.PARTIAL.value, S.FAILED.value)))
+            .values(followup_at=func.now())
+            .returning(GmbAudit.id)
+            .execution_options(synchronize_session=False)
+        )
+        if (await self._session.execute(stmt)).first() is None:
+            return None
+        return await self.get(audit_id)
+
+    async def withdraw_queued_for_schedule(self, schedule_id: uuid.UUID) -> int:
+        """Pause/cancel: remove a scheduled run that has not started (QUEUED rows hold no data). A run the
+        worker already claimed (COLLECTING...) is not touched and finishes normally — the row lock makes this
+        and the worker's QUEUED -> COLLECTING claim mutually exclusive."""
+        stmt = (
+            delete(GmbAudit)
+            .where(GmbAudit.schedule_id == schedule_id, GmbAudit.status == S.QUEUED.value)
+            .returning(GmbAudit.id)
+        )
+        return len((await self._session.execute(stmt)).all())
 
     # --------------------------------------------------------- retention
     async def clear_expired_evidence(self, *, limit: int = 500) -> int:
