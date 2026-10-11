@@ -7,6 +7,8 @@
 **/htmlcov/
 **/.venv/
 **/venv/
+# Local test virtualenvs (git-ignored, e.g. gmb-service/.venv_test) must never enter an image.
+**/.venv_test/
 **/.env
 **/tests/
 **/.git/

@@ -562,8 +562,46 @@ See `GMB_FRONTEND_INTEGRATION.md` §"GMB Deep Audit". Summary:
 | POST | `/api/v1/gmb/audits` | Body `{location_id}` only (extra fields → 422). **202**. While a run is active for that location it returns the same audit with `created: false`. 404 for an unknown or foreign location; 409 `ACCOUNT_DISCONNECTED` / `LOCATION_CONTENT_EXPIRED`. Rate limit 5/min/user. The location does **not** need to be enabled for automation |
 | GET | `/api/v1/gmb/audits/{audit_id}` | Status, `progress_pct`, `is_terminal`, result, `business` + `analysis` + (AUDIT-2, additive) `performance` + `search_keywords` (only while evidence is retained; null for older audits), retention timestamps, disclaimer |
 | GET | `/api/v1/gmb/audits/{audit_id}/findings` | `?domain=` / `?outcome=` filters; `evidence` is null once expired |
+| GET | `/api/v1/gmb/audits` | (GMB-AUDIT-4) Owned history, newest first: `?location_id=&status=&page=&page_size=` (≤50). Stored values only; expired results are not listed; foreign locations yield an empty page |
+| GET | `/api/v1/gmb/audits/{audit_id}/report.pdf` | (GMB-AUDIT-4) PDF of the stored audit. 404 unknown/foreign/expired; 409 `AUDIT_NOT_FINISHED` / `REPORT_NOT_AVAILABLE`; 20/min/user; 500 `REPORT_GENERATION_FAILED` |
 
 Clients poll `GET /gmb/audits/{id}` until `is_terminal`.
+
+### Audit history and PDF reports (GMB-AUDIT-4)
+
+- **Source of truth.** History items and reports present the stored scores, band, risk gate, coverage,
+  confidence, `source_status` and findings exactly as recorded. Nothing is rescored with a newer engine or
+  catalogue, and no Google or AI call is made (`app/services/audit/report.py`, `pdf_report.py`).
+- **Narrative re-check.** While evidence is retained, the stored narrative is re-run through the current
+  `sanitize_analysis` (including the AUDIT-3.4 year-on-year rule). Failing statements are withheld and
+  counted in the report; a narrative that cannot pass is omitted with a note. The stored row is not modified.
+- **Retention.** The PDF is built per request (reportlab, in a thread pool) and never stored, so neither
+  retention tier changes. Evidence-tier content (business name, evidence detail, narrative) appears only
+  while `evidence_available`; afterwards the report says so. The history name falls back to the
+  location's `display_name` only while `google_content_expires_at` is in the future.
+- **Ownership.** `GmbAuditRepository.list_owned` and the report path both require `audit.user_id` and the
+  owning account's `user_id` to match the caller, matching `get_owned`.
+- **No migration.** Existing indexes on `user_id` and `gmb_location_id` serve the history query.
+- **Fonts.** Noto Sans and Noto Sans Devanagari, bundled in `app/services/audit/fonts/` (SIL OFL 1.1; source,
+  versions and checksums in its `README.md`; about 1.2 MB). Devanagari is shaped with HarfBuzz (`uharfbuzz`),
+  so vowel signs, reph and conjuncts are drawn correctly. Latin text is deliberately not shaped, so it copies
+  and searches exactly as written.
+- **Script coverage.** Latin (including accented and Latin Extended), Greek, Cyrillic and Devanagari render
+  correctly. Any other script (for example Bengali, Tamil, Gurmukhi, Gujarati, Arabic, CJK or emoji) is drawn
+  as U+FFFD, and the report says how many characters were replaced. It never silently prints "?".
+- **Known limits.**
+  - Text extraction of shaped Devanagari is lossy. Copying or searching words with conjuncts, reph, a
+    pre-base ि or contextual vowel forms can drop or reorder characters, because reportlab has no
+    ToUnicode entry for those shaped glyphs. The page renders correctly, and simple words extract exactly.
+  - A single word that joins Devanagari and Latin letters with no space (e.g. `स्पा-Salon`) draws its
+    Devanagari part unshaped: legible, but conjuncts are not joined. reportlab shapes a whole word with one font.
+  - There is no italic face.
+  - PDF builds are serialised in-process: shaping mutates shared font state. A build takes about 0.01–0.4 s.
+- **Times.** Every time in the PDF is UTC and labelled "UTC" (e.g. `11 Oct 2026, 11:45 UTC`).
+  - Aware values are converted to UTC; naive values are treated as the stored UTC; nothing uses the
+    server's local zone.
+  - The download file is named by the same UTC date.
+  - The app's history list shows the viewer's device time zone and says that PDF reports use UTC.
 
 ## 9. Worker, retries and duplicate protection
 

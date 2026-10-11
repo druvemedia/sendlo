@@ -17,6 +17,11 @@ cryptography>=43.0.0
 # GMB-10D: deterministic thumbnail validation + logo composition.
 Pillow>=10.4
 
+# GMB-AUDIT-4: server-side PDF audit reports with bundled Noto fonts (app/services/audit/fonts). uharfbuzz
+# (binary wheels for linux x86_64/aarch64, no system libraries) shapes Devanagari text.
+reportlab>=4.5,<5
+uharfbuzz>=0.56,<1
+
 # GMB-10D: object storage client for generated thumbnails (also pulled in
 # by shared-lib's storage wrapper).
 minio>=7.2
@@ -35,6 +40,8 @@ python-multipart>=0.0.12
 
 pytest>=8.3.3
 pytest-asyncio>=0.24.0
+# GMB-AUDIT-4 tests: read back generated PDF reports.
+pypdf>=4.2
 pytest-cov>=5.0.0
 respx>=0.21.1
 tzdata>=2024.1

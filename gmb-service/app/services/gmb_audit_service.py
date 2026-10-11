@@ -18,8 +18,9 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from app.models.enums import GmbAuditStatus as S
+from app.models.enums import ACTIVE_AUDIT_STATUSES as ACTIVE_STATUSES, GmbAuditStatus as S
 from app.models.gmb_audit import GmbAudit
+from app.models.gmb_location import GmbLocation
 from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_audit_repository import ActiveAuditExists, GmbAuditRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
@@ -97,6 +98,24 @@ class GmbAuditService:
         if audit is None:
             raise NotFoundException("Audit not found")
         return audit
+
+    async def get_for_report(self, *, user_id: uuid.UUID, audit_id: uuid.UUID) -> tuple[GmbAudit, GmbLocation | None]:
+        """GMB-AUDIT-4: an owned, finished audit with a stored result (404 / 409 otherwise) and its location —
+        read without the expiry-clearing write (`now` omitted); names are guarded at presentation."""
+        from app.services.audit.report import is_reportable
+
+        audit = await self.get(user_id=user_id, audit_id=audit_id)
+        if audit.status in ACTIVE_STATUSES:
+            raise _conflict("This audit is still running; the report is available once it finishes", "AUDIT_NOT_FINISHED")
+        if not is_reportable(audit):
+            raise _conflict("This audit did not produce a result, so there is no report to download", "REPORT_NOT_AVAILABLE")
+        return audit, await self._locations.get_by_id(audit.gmb_location_id)
+
+    async def history(self, *, user_id: uuid.UUID, location_id: uuid.UUID | None, statuses: tuple[str, ...] | None,
+                      offset: int, limit: int) -> tuple[list[tuple[GmbAudit, GmbLocation]], int]:
+        """GMB-AUDIT-4: the caller's own audits (ownership enforced in the query, never from the request)."""
+        return await self._audits.list_owned(user_id=user_id, location_id=location_id, statuses=statuses,
+                                             offset=offset, limit=limit)
 
 
 def evidence_available(audit: GmbAudit, now: datetime | None = None) -> bool:

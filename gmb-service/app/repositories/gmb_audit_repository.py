@@ -53,6 +53,38 @@ class GmbAuditRepository:
         )
         return await self._session.scalar(stmt)
 
+    async def list_owned(
+        self,
+        *,
+        user_id: uuid.UUID,
+        location_id: uuid.UUID | None = None,
+        statuses: tuple[str, ...] | None = None,
+        offset: int = 0,
+        limit: int = 20,
+    ) -> tuple[list[tuple[GmbAudit, GmbLocation]], int]:
+        """GMB-AUDIT-4 history: the caller's audits, newest first, through the SAME ownership chain as
+        `get_owned` (created by this user AND the location still belongs to one of this user's accounts) —
+        so an audit of a location that moved to another account, or of another user, never appears. Rows
+        past their result retention are already deleted by the sweep; the `result_expires_at` guard hides any
+        the sweep has not reached yet. Returns `(rows, total)`; each row carries its location for naming."""
+        conditions = [GmbAudit.user_id == user_id, GmbAccount.user_id == user_id]
+        if location_id is not None:
+            conditions.append(GmbAudit.gmb_location_id == location_id)
+        if statuses:
+            conditions.append(GmbAudit.status.in_(statuses))
+        conditions.append((GmbAudit.result_expires_at.is_(None)) | (GmbAudit.result_expires_at > func.now()))
+        base = (
+            select(GmbAudit, GmbLocation)
+            .join(GmbLocation, GmbLocation.id == GmbAudit.gmb_location_id)
+            .join(GmbAccount, GmbAccount.id == GmbLocation.gmb_account_id)
+            .where(*conditions)
+        )
+        total = await self._session.scalar(select(func.count()).select_from(base.subquery()))
+        rows = (await self._session.execute(
+            base.order_by(GmbAudit.created_at.desc(), GmbAudit.id.desc()).offset(offset).limit(limit)
+        )).all()
+        return [(a, loc) for a, loc in rows], int(total or 0)
+
     async def get_active_for_location(self, location_id: uuid.UUID) -> GmbAudit | None:
         stmt = select(GmbAudit).where(
             GmbAudit.gmb_location_id == location_id, GmbAudit.status.in_(ACTIVE_AUDIT_STATUSES)

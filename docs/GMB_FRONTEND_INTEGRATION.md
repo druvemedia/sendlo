@@ -1983,3 +1983,30 @@ Architecture, check catalogue, scoring and retention: see [`GMB_AUDIT_ARCHITECTU
 **Language**
 
 - Never present the score as a Google ranking. Always show the returned `disclaimer`.
+
+### 27.21 GMB-AUDIT-4 — Audit history & PDF reports (additive)
+
+Both endpoints are authenticated. Ownership is resolved server-side from the JWT; the client never sends a tenant/user id. Neither endpoint calls Google or an AI provider, and nothing is recalculated: everything comes from the stored audit row.
+
+| Method | Path | Rate limit | Success |
+|---|---|---|---|
+| GET | `/gmb/audits?location_id=&status=&page=1&page_size=20` | — | 200, `data` = history items, `metadata.page/page_size/total` |
+| GET | `/gmb/audits/{audit_id}/report.pdf` | 20/60s per user (`gmb-audit-report`) | 200 `application/pdf` (binary, `Content-Disposition: attachment; filename="sendlo-gmb-audit-YYYY-MM-DD.pdf"`, `Cache-Control: no-store`) |
+
+**History**
+
+- Newest first (`created_at`, then `id`). `page` ≥ 1, `page_size` 1–50 (default 20). Both filters are optional.
+- `status` must be one of `QUEUED|COLLECTING|ANALYZING|AI_ANALYZING|COMPLETED|PARTIAL|FAILED`; anything else → **422** `INVALID_STATUS`.
+- A foreign or unknown `location_id` returns an empty page, not an error. Audits whose `result_expires_at` has passed are never listed.
+- Item fields: `id, location_id, location_name, location_name_available, status, is_terminal, failure_reason, created_at, completed_at, overall_score, overall_band, risk_gate, coverage_pct, confidence_label, analysis_source, evidence_available, report_available, result_expires_at`.
+  - Score fields are the stored values, or `null` when the audit has no result (running/failed) or the score was insufficient data. **Never render null as 0.**
+  - `location_name` is the name stored with the audit while its evidence is retained, otherwise the location's current name while Google Content is retained, otherwise `null` with `location_name_available: false`.
+  - `report_available` is true only for a finished `COMPLETED`/`PARTIAL` audit with a stored result. Show the PDF action only then.
+
+**PDF report**
+
+- Errors use the JSON envelope (not a PDF): **404** unknown, foreign or expired audit; **409** `AUDIT_NOT_FINISHED` (still running) or `REPORT_NOT_AVAILABLE` (failed, no result); **429** rate limited; **500** `REPORT_GENERATION_FAILED`.
+- Contents: business name (when retained), completion date (UTC, labelled e.g. `11 Oct 2026, 11:45 UTC`), status, stored overall score/band (or "Insufficient data"), risk cap, coverage/confidence, limited sources, per-area scores, the written analysis, top priorities, the 30-day plan, findings with recommendations, and the disclaimer. It contains no internal ids or tokens.
+- The written analysis is included only while evidence is retained. It is re-checked against Sendlo's current accuracy rules: failing statements are withheld (never rewritten) and the report says how many.
+- Generated on request and never stored; no retention change.
+- Text: Latin, Greek, Cyrillic and Devanagari (Hindi, Marathi, ...) render correctly. Other scripts appear as U+FFFD, with a note in the report. The `filename` date is the UTC date of `completed_at` (falling back to `created_at`); a client that names the file itself should use the UTC date too (`toISOString().slice(0, 10)`).

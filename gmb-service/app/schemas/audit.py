@@ -89,6 +89,53 @@ def audit_dict(audit: GmbAudit) -> dict:
     return data
 
 
+#: Statuses a history filter may name (the lifecycle in `GmbAuditStatus`).
+HISTORY_STATUSES = ("QUEUED", "COLLECTING", "ANALYZING", "AI_ANALYZING", "COMPLETED", "PARTIAL", "FAILED")
+
+
+def history_location_name(audit: GmbAudit, location, now: datetime) -> str | None:
+    """Google-sourced names are shown only inside their own retention: the audit's evidence tier first (what
+    the audit itself saw), else the location's cached Content while `google_content_expires_at` is in the
+    future. Expired names are never shown, and this read never writes."""
+    if evidence_available(audit, now):
+        name = ((audit.evidence or {}).get("business") or {}).get("name")
+        if name:
+            return name
+    if location is not None and location.display_name and location.google_content_expires_at \
+            and location.google_content_expires_at > now:
+        return location.display_name
+    return None
+
+
+def audit_history_item(audit: GmbAudit, location) -> dict:
+    """GMB-AUDIT-4: one row of the audit history — stored result-tier values only, exactly as recorded
+    (no recalculation). `report_available` = a finished audit with a stored result (PDF can be built)."""
+    now = datetime.now(timezone.utc)
+    terminal = audit.status not in ACTIVE_AUDIT_STATUSES
+    has_result = audit.findings is not None
+    name = history_location_name(audit, location, now)
+    return {
+        "id": str(audit.id),
+        "location_id": str(audit.gmb_location_id),
+        "location_name": name,
+        "location_name_available": name is not None,
+        "status": audit.status,
+        "is_terminal": terminal,
+        "failure_reason": audit.failure_reason,
+        "created_at": _iso(audit.created_at),
+        "completed_at": _iso(audit.completed_at),
+        "overall_score": audit.overall_score if has_result else None,
+        "overall_band": audit.overall_band if has_result else None,
+        "risk_gate": audit.risk_gate if has_result else None,
+        "coverage_pct": round(100 * audit.coverage) if has_result and audit.coverage is not None else None,
+        "confidence_label": _confidence_label(audit.confidence) if has_result else None,
+        "analysis_source": audit.ai_status,
+        "evidence_available": evidence_available(audit, now),
+        "report_available": terminal and has_result and audit.status in ("COMPLETED", "PARTIAL"),
+        "result_expires_at": _iso(audit.result_expires_at),
+    }
+
+
 def findings_list(audit: GmbAudit, *, domain: str | None = None, outcome: str | None = None) -> list[dict]:
     has_evidence = evidence_available(audit)
     evidence = (audit.evidence or {}).get("findings", {}) if has_evidence else {}
