@@ -31,7 +31,7 @@ from sendlo_shared.logging import get_logger
 
 logger = get_logger("gmb-service.audit_ai")
 
-AI_PROMPT_VERSION = "audit-5"
+AI_PROMPT_VERSION = "audit-6"
 MAX_TEXT = 600
 THEMES_CHECK = "REV_021"
 KEYWORD_CHECKS = ("KWD_001", "KWD_002", "KWD_003", "KWD_004", "REL_007")
@@ -135,7 +135,8 @@ SYSTEM_PROMPT = (
     "18. `review_themes`: summarise in your own words what several customers say. Never quote a review, never "
     "copy its wording, never name or describe a person (staff or customer), and never repeat a specific "
     "allegation from one review as fact — describe it neutrally (e.g. 'some reviews raise concerns about "
-    "reliability').\n"
+    "reliability'). A complaint theme's `theme` title names a neutral topic ('Reliability', 'Professionalism "
+    "concerns'), never an accusation ('Unprofessional staff').\n"
     "19. Performance: use `performance_trends`. For each trend you mention, state the metric, the change and its "
     "exact period, and when a year-over-year comparison exists mention it too so the picture is not one-sided. "
     "Describe what changed and what the owner could look at next — never say why it changed, never call a "
@@ -185,6 +186,7 @@ had have got went visited came recently today yesterday last first one two will 
 staff service services team owner manager place shop salon store ambience price prices value quality experience
 hair nails skin facial spa treatment clean friendly professional quick slow on in at for with to of from by
 sir madam mam ma'am ji didi bhaiya bhai mr mrs ms dr miss
+google maps
 """.split())
 # Words that can follow a name cue ("thank you so much", "ask for a discount") — never redacted there.
 _NOT_A_NAME = _COMMON_CAPITALISED | set("""
@@ -448,7 +450,7 @@ _SERIOUS_ALLEGATION_RE = re.compile(
 _MILD_ALLEGATION_RE = re.compile(
     r"\b(rude\w*|dirty|unhygienic|unclean|filthy|overcharg\w*|rip(ped)?[- ]?offs?|unprofessional\w*|careless\w*"
     r"|negligen\w*|damag(e|ed|es|ing)|ruin(ed|s)?|burn(t|ed|s)?|infect\w*|injur\w*|fake|misbehav\w*|disrespect\w*"
-    r"|arrogant|unsafe)\b",
+    r"|arrogant|unsafe|unreliab\w*)\b",
     re.IGNORECASE)
 _ATTRIBUTION_RE = re.compile(
     r"\b(reviews?|reviewers?|customers?|clients?|guests?|visitors?|people)\b[^.;!?]{0,40}"
@@ -547,7 +549,15 @@ def _check_text(text, ctx: _Context, ids: list[str], *, action: bool, where: str
                    ensure_ascii=False, default=str)
         for i in ids if i in ctx.by_id
     ).lower()
-    _check_claims(text, evidence, where)
+    # AUDIT-3.3: only trusted text may exempt a claim — fixed check text and Google's profile data (e.g. the
+    # real business name). Customer review wording (the REV_021 excerpts) never does: a complaint copied from a
+    # review is exactly what the allegation rule exists to stop.
+    trusted = " ".join(
+        json.dumps([ctx.by_id[i].detail, {} if ctx.by_id[i].check_id == THEMES_CHECK else ctx.by_id[i].values,
+                    ctx.by_id[i].title, ctx.by_id[i].recommendation], ensure_ascii=False, default=str)
+        for i in ids if i in ctx.by_id
+    ).lower()
+    _check_claims(text, trusted, where)
     if ids:
         for quoted in _QUOTED_RE.findall(text):
             if quoted.strip().lower() not in evidence:
@@ -568,8 +578,8 @@ def _sentences(text: str) -> list[str]:
 
 
 def _check_claims(text: str, evidence: str, where: str) -> None:
-    """AUDIT-3.2 statement-level rules. A phrase that appears verbatim in the cited findings' own evidence
-    (catalogue text, the business's real name) is never a violation."""
+    """AUDIT-3.2 statement-level rules. A phrase that appears verbatim in `evidence` — the cited findings'
+    trusted text (catalogue text, the business's real name; never review wording) — is never a violation."""
     def unsupported(m: re.Match | None) -> bool:
         return m is not None and m.group(0).lower() not in evidence
 

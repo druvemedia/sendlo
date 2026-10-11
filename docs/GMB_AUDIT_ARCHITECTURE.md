@@ -447,6 +447,22 @@ reject the whole answer.
 - word exact periods;
 - don't invent services in words.
 
+**AUDIT-3.3 (prompt `audit-6`)** — fixes for two issues found in the 2026-10-11 production verification
+(audit `c1defbc0`):
+
+- *Review wording never exempts a claim.* The verbatim-evidence exemption of the AUDIT-3.2 rules now uses
+  only trusted text: fixed check text and Google's profile data, such as the real business name. The
+  REV_021 review excerpts are left out.
+  - Before: a COMPLAINT theme titled "Unprofessional …" passed because a cited review used the word.
+  - Now: it is dropped (`unverified_allegation`).
+  - `unreliab*` joins the milder-allegation vocabulary.
+  - The prompt asks for neutral complaint-theme titles ("Professionalism concerns").
+  - The `unsupported_quote` check still uses the full evidence.
+- *"Google" is not a name.* `google` and `maps` are in the common-word list, so "found them on Google" is no
+  longer sent as "[name]" or spread to other excerpts. Name, initial, contact and handle screening is
+  unchanged. Unfamiliar capitalised words at the start of a sentence are still over-redacted (known,
+  safe direction).
+
 ### Validator (`validate_analysis`)
 
 Output is rejected when any of the following holds:
