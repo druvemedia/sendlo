@@ -298,11 +298,14 @@ _CLAIM_MAX_WORDS = 6
 # judged ("... paired with balayage" stays rejected). A `with`/`by` directly after
 # one is consumed instead of ending the claim. Production 2026-10-12 rejected a
 # grounded claim on the token "paired".
+# GMB-13D: "access" ("easy access to a hair spa") links the same way, with its
+# "to" consumed; a "to" anywhere else still ends the claim. Production rejected a
+# grounded claim on the token "access" the same day.
 _CLAIM_LINKING_WORDS = frozenset({
     "paired", "combined", "coupled", "followed", "complemented", "alongside", "plus",
-    "together", "along",
+    "together", "along", "access",
 })
-_CLAIM_LINK_PREPOSITIONS = frozenset({"with", "by"})
+_CLAIM_LINK_PREPOSITIONS = frozenset({"with", "by", "to"})
 _STEM_MIN_CHARS = 4
 
 # GMB-13A (F-1a): explicit British -> American spelling variants, applied to BOTH

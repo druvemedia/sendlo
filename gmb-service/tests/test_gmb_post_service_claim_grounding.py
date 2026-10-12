@@ -463,3 +463,54 @@ def test_the_six_word_window_is_unchanged_and_the_consumed_preposition_takes_no_
 
 def test_only_a_with_or_by_directly_after_the_link_is_consumed():
     assert _check(_with("We offer hair spa paired gently with balayage."), services=_SPA_AND_MASSAGE) == _REJECT
+
+
+# ======================================================================
+# GMB-13D: "access to" links like P-1's linking words (production 2026-10-12:
+# a grounded claim rejected on the token "access")
+# ======================================================================
+_SPA_TREATMENT = [BusinessService(name="Hair Spa Treatment")]
+
+
+def test_easy_access_to_a_grounded_service_passes():
+    assert _check(_with("We offer easy access to a hair spa."), services=_SPA_AND_MASSAGE) == _PASS
+
+
+def test_provides_access_to_a_grounded_service_passes():
+    assert _check(_with("Our salon provides access to expert hair spa treatments."),
+                  services=_SPA_TREATMENT) == _PASS
+
+
+@pytest.mark.parametrize("sentence", [
+    "We offer access to balayage.",
+    "We offer easy access to microblading.",
+    "Our salon provides access to balayage and hair spa.",
+])
+def test_access_to_an_unsupported_service_is_rejected(sentence):
+    assert _check(_with(sentence), services=_SPA_AND_MASSAGE) == _REJECT
+
+
+def test_access_to_reports_only_the_unsupported_service_token():
+    tokens = unsupported_service_diagnostics(
+        _parsed(_with("We offer easy access to microblading.")), _input(services=_SPA_AND_MASSAGE)
+    )
+    assert tokens == ("microblading",)
+
+
+def test_wheelchair_access_still_rejects_wheelchair():
+    body = _with("We offer wheelchair access.")
+    assert _check(body, services=_SPA_AND_MASSAGE) == _REJECT
+    assert unsupported_service_diagnostics(_parsed(body), _input(services=_SPA_AND_MASSAGE)) == ("wheelchair",)
+
+
+def test_a_to_not_directly_after_a_linking_word_still_ends_the_claim():
+    # Pre-existing boundary behaviour, pinned: the words after this "to" are not judged.
+    assert _check(_with("We offer hair spa to balayage lovers."), services=_SPA_AND_MASSAGE) == _PASS
+    # ...and a "to" separated from "access" is not consumed: it still ends the claim,
+    # so "balayage" after it stays unjudged (consuming it would reject).
+    assert _check(_with("We offer access easy to balayage."), services=_SPA_AND_MASSAGE) == _PASS
+
+
+def test_access_to_takes_one_slot_and_to_takes_none():
+    # easy, access, hair, spa, head, balayage = 6: "to" took no slot, so the sixth word is judged.
+    assert _check(_with("We offer easy access to hair spa head balayage."), services=_SPA_AND_MASSAGE) == _REJECT
