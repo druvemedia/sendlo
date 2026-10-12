@@ -395,3 +395,71 @@ async def test_failure_log_shape_is_unchanged_without_tokens(monkeypatch):
 
 def test_sparse_fixture_itself_still_passes():
     assert _check(_SPARSE) == _PASS
+
+
+# ======================================================================
+# GMB-13C: linking words between offerings behave like "and", not a boundary
+# (production 2026-10-12: a grounded claim rejected on the token "paired")
+# ======================================================================
+_SPA_AND_MASSAGE = [BusinessService(name="Hair Spa"), BusinessService(name="Head Massage")]
+_LINKS = [
+    "paired with", "combined with", "coupled with", "followed by", "complemented by",
+    "alongside", "plus", "together with", "along with",
+]
+
+
+@pytest.mark.parametrize("link", _LINKS)
+def test_a_linking_word_between_two_grounded_services_passes(link):
+    assert _check(_with(f"We offer hair spa {link} head massage."), services=_SPA_AND_MASSAGE) == _PASS
+
+
+@pytest.mark.parametrize("link", _LINKS)
+@pytest.mark.parametrize("invented", ["balayage", "microblading"])
+def test_a_linking_word_never_hides_an_unsupported_second_service(link, invented):
+    assert _check(_with(f"We offer hair spa {link} {invented}."), services=_SPA_AND_MASSAGE) == _REJECT
+
+
+@pytest.mark.parametrize("sentence", [
+    "We offer a hair spa paired with a relaxing head massage.",
+    "We offer a hair spa combined with a head massage.",
+    "Our salon provides a hair spa followed by a head massage.",
+    "Skyra Unisex Salon offers a hair spa along with a head massage.",
+])
+def test_natural_linking_sentences_with_grounded_services_pass(sentence):
+    assert _check(_with(sentence), services=_SPA_AND_MASSAGE) == _PASS
+
+
+@pytest.mark.parametrize("sentence", [
+    "We offer a hair spa paired with balayage.",
+    "We offer a hair spa combined with microblading.",
+    "Our salon provides a hair spa followed by microblading.",
+])
+def test_natural_linking_sentences_with_an_unsupported_service_are_rejected(sentence):
+    assert _check(_with(sentence), services=_SPA_AND_MASSAGE) == _REJECT
+
+
+def test_a_linking_word_is_never_reported_as_an_ungrounded_token():
+    tokens = unsupported_service_diagnostics(
+        _parsed(_with("We offer hair spa paired with balayage.")), _input(services=_SPA_AND_MASSAGE)
+    )
+    assert tokens == ("balayage",)
+
+
+def test_standalone_with_is_unchanged_and_still_ends_the_claim():
+    # Pre-existing boundary behaviour, pinned (not widened or narrowed by GMB-13C).
+    assert _check(_with("We offer hair spa with balayage."), services=_SPA_AND_MASSAGE) == _PASS
+    assert _check(_with("We offer hair spa designed for balayage lovers."), services=_SPA_AND_MASSAGE) == _PASS
+
+
+def test_the_six_word_window_is_unchanged_and_the_consumed_preposition_takes_no_slot():
+    # hair, spa, paired, head, massage, balayage = 6 words: "with" took no slot,
+    # so the sixth word is still judged.
+    assert _check(_with("We offer hair spa paired with head massage balayage."),
+                  services=_SPA_AND_MASSAGE) == _REJECT
+    # ...and a seventh word is still outside the window, exactly as before.
+    assert _check(_with("We offer hair spa paired with head massage and balayage."),
+                  services=_SPA_AND_MASSAGE) == _PASS
+
+
+def test_only_a_with_or_by_directly_after_the_link_is_consumed():
+    assert _check(_with("We offer hair spa paired gently with balayage."), services=_SPA_AND_MASSAGE) == _REJECT

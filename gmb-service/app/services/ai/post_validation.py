@@ -292,6 +292,17 @@ _DESCRIPTIVE_ADJECTIVES = frozenset({
     "stylish", "modern", "classic", "relaxing",
 })
 _CLAIM_MAX_WORDS = 6
+# GMB-13C: linking words between two offerings ("a hair spa paired with a head
+# massage") behave like "and", NOT like a boundary — they take one slot of the
+# window, are never content themselves, and the words after them are still
+# judged ("... paired with balayage" stays rejected). A `with`/`by` directly after
+# one is consumed instead of ending the claim. Production 2026-10-12 rejected a
+# grounded claim on the token "paired".
+_CLAIM_LINKING_WORDS = frozenset({
+    "paired", "combined", "coupled", "followed", "complemented", "alongside", "plus",
+    "together", "along",
+})
+_CLAIM_LINK_PREPOSITIONS = frozenset({"with", "by"})
 _STEM_MIN_CHARS = 4
 
 # GMB-13A (F-1a): explicit British -> American spelling variants, applied to BOTH
@@ -453,19 +464,25 @@ def _ungrounded_service_claim_words(body: str, inp: GMBPostGenerationInput) -> l
         if not _claim_is_about_the_business(body, match, inp):
             continue
         claimed: list[str] = []
+        after_link = False
         for word in _word_tokens(match.group(1)):
+            if after_link:
+                after_link = False
+                if word in _CLAIM_LINK_PREPOSITIONS:
+                    continue
             if not claimed and word in _CLAIM_LEADING_CONNECTIVES:
                 continue
             if word in _CLAIM_BOUNDARY_WORDS:
                 break
             claimed.append(word)
+            after_link = word in _CLAIM_LINKING_WORDS
             if len(claimed) >= _CLAIM_MAX_WORDS:
                 break
         content = [
             w for w in claimed
             if len(w) >= _MIN_WORD_CHARS and any(ch.isalpha() for ch in w)
             and w not in _NON_SUBSTANTIVE_WORDS and w not in _GENERIC_OFFERING_WORDS
-            and w not in _DESCRIPTIVE_ADJECTIVES
+            and w not in _DESCRIPTIVE_ADJECTIVES and w not in _CLAIM_LINKING_WORDS
         ]
         ungrounded = [w for w in content if not _is_grounded_word(_canonical_spelling(w), corpus_words)]
         if ungrounded:
