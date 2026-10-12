@@ -56,7 +56,7 @@ def cat_004(snap: AuditSnapshot) -> Result:
         return na()
     s_words = {w for w in words(s) if len(w) > 3}
     hit = any(s_words & set(words(c)) for c in cats)
-    return Result(Outcome.PASS if hit else Outcome.PARTIAL, "Sendlo category overlaps the Google categories" if hit else "Sendlo category does not match the Google categories",
+    return Result(Outcome.PASS if hit else Outcome.PARTIAL, "Your Sendlo business type shares a word with one of your Google categories" if hit else "Your Sendlo business type shares no words with your Google categories",
                   {"google_categories": cats, "sendlo_category": s}, confidence=0.6)
 
 
@@ -69,7 +69,7 @@ def cat_005(snap: AuditSnapshot) -> Result:
     if not structured or not snap.catalog.service_types:
         return na()
     foreign = sum(1 for s in structured if s.service_type_id not in snap.catalog.service_types)
-    return Result(Outcome.PASS if not foreign else Outcome.PARTIAL, f"{foreign} structured services outside your categories",
+    return Result(Outcome.PASS if not foreign else Outcome.PARTIAL, f"{foreign} services picked from Google's list don't belong to your categories",
                   {"foreign_service_types": foreign})
 
 
@@ -159,7 +159,7 @@ def svc_007(snap: AuditSnapshot) -> Result:
         return na()
     locality = snap.profile.locality
     stuffed = [n for n in names if (locality and contains_phrase(n, locality)) or any(contains_phrase(n, w) or (w.startswith("#") and w in n) for w in STUFFING_WORDS)]
-    return Result(Outcome.PASS if not stuffed else Outcome.PARTIAL, f"{len(stuffed)} service names look stuffed", {"stuffed_names": stuffed[:5]}, confidence=0.7)
+    return Result(Outcome.PASS if not stuffed else Outcome.PARTIAL, f"{len(stuffed)} service names include extra place or sales words", {"stuffed_names": stuffed[:5]}, confidence=0.7)
 
 
 @check("SVC_008", domain=Domain.SERVICES, area="SERVICES", severity=Severity.MEDIUM, title="Services you entered in Sendlo are on Google",

@@ -189,7 +189,7 @@ def rev_011(snap: AuditSnapshot) -> Result:
         return na("Too few replies to measure")
     median = round(statistics.median(gaps), 1)
     outcome = Outcome.PASS if median <= 2 else Outcome.PARTIAL if median <= 7 else Outcome.FAIL
-    return Result(outcome, f"Median reply time {median} days over {len(gaps)} replies", {"median_reply_days": median, "replies_measured": len(gaps)}, 0.7)
+    return Result(outcome, f"Typical reply time: {median} days (median of {len(gaps)} replies)", {"median_reply_days": median, "replies_measured": len(gaps)}, 0.7)
 
 
 @check("REV_012", domain=_D, area="REVIEWS", severity=Severity.HIGH, title="Replies accepted by Google",
@@ -212,7 +212,7 @@ def rev_013(snap: AuditSnapshot) -> Result:
     if not replied:
         return na()
     n = sum(1 for r in replied if r.reply_state == "PENDING")
-    return Result(Outcome.PASS if not n else Outcome.PARTIAL, f"{n} replies pending moderation", {"pending_replies": n})
+    return Result(Outcome.PASS if not n else Outcome.PARTIAL, f"{n} replies waiting for Google's approval (moderation)", {"pending_replies": n})
 
 
 @check("REV_014", domain=_D, area="REVIEWS", severity=Severity.MEDIUM, title="Share of recent negative reviews",

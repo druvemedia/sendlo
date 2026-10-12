@@ -47,7 +47,7 @@ def _label(action_type: str) -> str:
 def rsk_010(snap: AuditSnapshot) -> Result:
     v = snap.verification
     if v.action != "COMPLY_WITH_GUIDELINES":
-        return Result(Outcome.PASS, "Google reports no guideline-compliance action")
+        return Result(Outcome.PASS, "Google isn't asking you to take any steps to follow its guidelines")
     reason = _COMPLIANCE_REASONS.get(v.compliance_reason or "", "Google gave no specific reason")
     return Result(Outcome.FAIL, f"Google asks this location to comply with its guidelines: {reason}",
                   {"google_reason": v.compliance_reason})
@@ -68,13 +68,13 @@ def rsk_011(snap: AuditSnapshot) -> Result:
                   else "Google asks this location to verify")
         return Result(Outcome.FAIL, detail, values)
     if v.action == "RESOLVE_OWNERSHIP_CONFLICT":
-        return Result(Outcome.FAIL, "Google reports this location duplicates another location in good standing", values)
+        return Result(Outcome.FAIL, "Google says this location duplicates another listing that is in good standing", values)
     if v.action == "WAIT_FOR_VOICE_OF_MERCHANT":
-        return Result(Outcome.PARTIAL, "Google reports the location is under review; owner edits may wait until it completes", values)
+        return Result(Outcome.PARTIAL, "Google is reviewing this location. Your changes may wait until the review is done.", values)
     if v.action is None and v.has_voice_of_merchant:
         return Result(Outcome.PASS, "Verified and under owner control", values)
     if v.action == "COMPLY_WITH_GUIDELINES":
-        return na("Covered by the guideline-compliance check")
+        return na("Covered by the check on following Google's guidelines")
     return Result(Outcome.UNKNOWN, "Google did not report a verification state", values)
 
 
@@ -135,10 +135,10 @@ def act_001(snap: AuditSnapshot) -> Result:
 def act_002(snap: AuditSnapshot) -> Result:
     links = snap.action_links.links
     if not links:
-        return na("No action links")
+        return na("No booking or ordering links")
     invalid = [f"{_label(link.action_type)} ({host(link.uri) or 'unreadable link'})" for link in links if not _valid_https(link.uri)]
     return Result(Outcome.FAIL if invalid else Outcome.PASS,
-                  f"{len(invalid)} of {len(links)} action links are not valid HTTPS links",
+                  f"{len(invalid)} of {len(links)} booking or ordering links aren't complete, secure (https) addresses",
                   {"links_checked": len(links), "invalid_links": invalid})
 
 
@@ -152,10 +152,10 @@ def act_003(snap: AuditSnapshot) -> Result:
         by_type.setdefault(link.action_type, []).append(link)
     multi = {t: ls for t, ls in by_type.items() if len(ls) > 1}
     if not multi:
-        return na("No action has more than one link")
+        return na("No booking or ordering action has more than one link")
     missing = [_label(t) for t, ls in multi.items() if not any(link.is_preferred for link in ls)]
     return Result(Outcome.PASS if not missing else Outcome.PARTIAL,
-                  f"{len(missing)} of {len(multi)} actions with several links have no preferred link",
+                  f"{len(missing)} of {len(multi)} booking or ordering actions with several links have no preferred link",
                   {"actions_without_preferred": missing})
 
 
@@ -165,9 +165,9 @@ def act_003(snap: AuditSnapshot) -> Result:
 def act_004(snap: AuditSnapshot) -> Result:
     links = snap.action_links.links
     if not links:
-        return na("No action links")
+        return na("No booking or ordering links")
     rows = [{"action": _label(link.action_type),
              "provider": {"MERCHANT": "you", "AGGREGATOR_3P": "a booking/ordering partner"}.get(link.provider_type or "", "unknown"),
              "site": host(link.uri), "preferred": link.is_preferred} for link in links]
     merchant = sum(1 for link in links if link.provider_type == "MERCHANT")
-    return observed(f"{len(links)} action links: {merchant} added by you, {len(links) - merchant} from partners", links=rows)
+    return observed(f"{len(links)} booking or ordering links: {merchant} added by you, {len(links) - merchant} from partners", links=rows)

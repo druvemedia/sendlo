@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from app.services.audit.checks._util import contains_phrase, na, norm, observed, pct, words
+from app.services.audit.checks._util import contains_phrase, na, norm, observed, open_status_words, pct, words
 from app.services.audit.registry import Domain, Outcome, Result, Severity, check
 from app.services.audit.snapshot import AuditSnapshot, Source
 
@@ -481,7 +481,7 @@ def rsk_001(snap: AuditSnapshot) -> Result:
     s = snap.profile.open_status
     if not s:
         return Result(Outcome.UNKNOWN, "Open status not reported")
-    return Result(Outcome.FAIL if s == "CLOSED_PERMANENTLY" else Outcome.PASS, f"Open status: {s}", {"open_status": s})
+    return Result(Outcome.FAIL if s == "CLOSED_PERMANENTLY" else Outcome.PASS, f"Google shows the business as {open_status_words(s)}", {"open_status": s})
 
 
 @check("RSK_002", domain=_RSK, area="RISK", severity=Severity.HIGH, title="Business is not marked temporarily closed",
@@ -491,7 +491,7 @@ def rsk_002(snap: AuditSnapshot) -> Result:
     s = snap.profile.open_status
     if not s:
         return Result(Outcome.UNKNOWN, "Open status not reported")
-    return Result(Outcome.FAIL if s == "CLOSED_TEMPORARILY" else Outcome.PASS, f"Open status: {s}", {"open_status": s})
+    return Result(Outcome.FAIL if s == "CLOSED_TEMPORARILY" else Outcome.PASS, f"Google shows the business as {open_status_words(s)}", {"open_status": s})
 
 
 @check("RSK_003", domain=_RSK, area="RISK", severity=Severity.CRITICAL, title="Profile is verified and under owner control",
@@ -521,12 +521,12 @@ def rsk_004(snap: AuditSnapshot) -> Result:
 def rsk_005(snap: AuditSnapshot) -> Result:
     if snap.usable(Source.GOOGLE_UPDATED) and snap.google_updated is not None:
         diff = snap.google_updated.diff_fields
-        return Result(Outcome.FAIL if diff else Outcome.PASS, f"{len(diff)} profile fields changed by Google: {', '.join(diff) or 'none'}",
+        return Result(Outcome.FAIL if diff else Outcome.PASS, f"Google changed {len(diff)} detail{'' if len(diff) == 1 else 's'} on your profile: {', '.join(diff) or 'none'}",
                       {"fields_changed_by_google": diff})
     flag = snap.profile.has_google_updated
     if flag is None:
-        return Result(Outcome.UNKNOWN, "Google-update state not reported")
-    return Result(Outcome.FAIL if flag else Outcome.PASS, "Google has updated fields awaiting review" if flag else "No Google updates pending",
+        return Result(Outcome.UNKNOWN, "Google didn't say whether it changed anything on your profile")
+    return Result(Outcome.FAIL if flag else Outcome.PASS, "Google changed some details that are waiting for your review" if flag else "No changes from Google waiting for your review",
                   {"fields_changed_by_google": ["(unspecified)"] if flag else []}, 0.8)
 
 
@@ -537,11 +537,11 @@ def rsk_005(snap: AuditSnapshot) -> Result:
        sources=(Source.GOOGLE_UPDATED,))
 def rsk_012(snap: AuditSnapshot) -> Result:
     if snap.google_updated is None:
-        return Result(Outcome.UNKNOWN, "Google-update state not reported")
+        return Result(Outcome.UNKNOWN, "Google didn't say whether it changed anything on your profile")
     pending = snap.google_updated.pending_fields
     if not pending:
         return na("No edits awaiting review")
-    return observed(f"{len(pending)} profile fields awaiting Google review: {', '.join(pending)}", fields_pending_review=pending)
+    return observed(f"{len(pending)} detail{' you changed is' if len(pending) == 1 else 's you changed are'} waiting for Google's review: {', '.join(pending)}", fields_pending_review=pending)
 
 
 @check("RSK_006", domain=_RSK, area="RISK", severity=Severity.HIGH, title="Posting is allowed",
@@ -577,9 +577,9 @@ def rsk_007(snap: AuditSnapshot) -> Result:
 def rsk_008(snap: AuditSnapshot) -> Result:
     scope = snap.sendlo.account_scope
     if not scope:
-        return Result(Outcome.UNKNOWN, "Granted scope not recorded")
+        return Result(Outcome.UNKNOWN, "We have no record of the access you gave Sendlo")
     ok = "business.manage" in scope
-    return Result(Outcome.PASS if ok else Outcome.FAIL, "Business Profile access granted" if ok else "Business Profile access not granted", {"scope_ok": ok})
+    return Result(Outcome.PASS if ok else Outcome.FAIL, "Sendlo has access to your Business Profile" if ok else "Sendlo doesn't have access to your Business Profile", {"scope_ok": ok})
 
 
 @check("RSK_009", domain=_RSK, area="RISK", severity=Severity.MEDIUM, title="Sendlo data sync is healthy",

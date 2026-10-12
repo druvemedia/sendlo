@@ -47,7 +47,7 @@ def _storefront(snap: AuditSnapshot) -> bool:
        recommendation="Upload photos of your business, team and work.", sources=M, sendlo_action="GOOGLE_MEDIA_WRITE")
 def pho_001(snap: AuditSnapshot) -> Result:
     n = snap.media.owner_total or 0
-    return Result(Outcome.PASS if n else Outcome.FAIL, f"{n} owner photos and videos", {"owner_media": n})
+    return Result(Outcome.PASS if n else Outcome.FAIL, f"{n} photos and videos uploaded by you", {"owner_media": n})
 
 
 @check("PHO_002", domain=_PH, area="PHOTOS", severity=Severity.MEDIUM, title="Enough owner photos",
@@ -57,7 +57,7 @@ def pho_002(snap: AuditSnapshot) -> Result:
     n = snap.media.owner_total or 0
     if not n:
         return na("No owner photos (see PHO_001)")
-    return Result(Outcome.PASS if n >= 10 else Outcome.PARTIAL, f"{n} owner photos and videos", {"owner_media": n})
+    return Result(Outcome.PASS if n >= 10 else Outcome.PARTIAL, f"{n} photos and videos uploaded by you", {"owner_media": n})
 
 
 @check("PHO_003", domain=_PH, area="PHOTOS", severity=Severity.HIGH, title="Logo is set",
@@ -119,7 +119,7 @@ def pho_008(snap: AuditSnapshot) -> Result:
         return na()
     days = (snap.as_of - max(times)).days
     outcome = Outcome.PASS if days <= 90 else Outcome.PARTIAL if days <= 180 else Outcome.FAIL
-    return Result(outcome, f"Latest owner photo {days} days ago", {"days_since_last_photo": days})
+    return Result(outcome, f"Your newest photo was added {days} days ago", {"days_since_last_photo": days})
 
 
 @check("PHO_009", domain=_PH, area="PHOTOS", severity=Severity.LOW, title="Recent photo activity",
@@ -130,7 +130,7 @@ def pho_009(snap: AuditSnapshot) -> Result:
         return na()
     n = sum(1 for m in snap.media.items if m.create_time and (snap.as_of - m.create_time).days <= 90)
     outcome = Outcome.PASS if n >= 3 else Outcome.PARTIAL if n else Outcome.FAIL
-    return Result(outcome, f"{n} owner photos added in the last 90 days", {"photos_last_90_days": n})
+    return Result(outcome, f"You added {n} photos in the last 90 days", {"photos_last_90_days": n})
 
 
 @check("PHO_010", domain=_PH, area="PHOTOS", severity=Severity.LOW, title="Photo resolution",
@@ -154,7 +154,7 @@ def pho_011(snap: AuditSnapshot) -> Result:
     if customer is None or customer == 0:
         return na()
     outcome = Outcome.PASS if customer <= owner else Outcome.PARTIAL if customer <= 2 * owner else Outcome.FAIL
-    return Result(outcome, f"{owner} owner vs {customer} customer photos", {"owner_media": owner, "customer_media": customer})
+    return Result(outcome, f"{owner} photos from you, {customer} from customers", {"owner_media": owner, "customer_media": customer})
 
 
 @check("PHO_012", domain=_PH, area="PHOTOS", severity=Severity.MEDIUM, title="Logo you uploaded to Sendlo is on Google",
@@ -190,7 +190,7 @@ def pst_001(snap: AuditSnapshot) -> Result:
     n = len(_live(snap))
     if n == 0 and snap.early_stage:
         return observed("No Google posts yet — a good habit to start early", live_posts=0)
-    return Result(Outcome.PASS if n else Outcome.FAIL, f"{n} live posts", {"live_posts": n}, _conf(snap))
+    return Result(Outcome.PASS if n else Outcome.FAIL, f"{n} posts showing on your profile", {"live_posts": n}, _conf(snap))
 
 
 @check("PST_002", domain=_PS, area="POSTS", severity=Severity.HIGH, title="Latest post is recent",
@@ -200,10 +200,10 @@ def pst_001(snap: AuditSnapshot) -> Result:
 def pst_002(snap: AuditSnapshot) -> Result:
     live = _live(snap)
     if not live:
-        return na("No live posts")
+        return na("No posts showing on your profile")
     days = (snap.as_of - live[0].create_time).days
     outcome = Outcome.PASS if days <= 30 else Outcome.PARTIAL if days <= 60 else Outcome.FAIL
-    return Result(outcome, f"Last live post was {days} days ago", {"days_since_last_post": days})
+    return Result(outcome, f"Your latest post was {days} days ago", {"days_since_last_post": days})
 
 
 @check("PST_003", domain=_PS, area="POSTS", severity=Severity.MEDIUM, title="Posting activity over 90 days",
@@ -279,7 +279,7 @@ def pst_008(snap: AuditSnapshot) -> Result:
     n = sum(1 for p in last if p.cta_type)
     c = pct(n, len(last))
     outcome = Outcome.PASS if c >= 50 else Outcome.PARTIAL if c >= 20 else Outcome.FAIL
-    return Result(outcome, f"{n} of the last {len(last)} posts have a call-to-action", {"with_cta": n, "posts_checked": len(last)})
+    return Result(outcome, f"{n} of your last {len(last)} posts have a button", {"with_cta": n, "posts_checked": len(last)})
 
 
 @check("PST_009", domain=_PS, area="POSTS", severity=Severity.LOW, title="Post links point to your own website",
@@ -303,7 +303,7 @@ def pst_010(snap: AuditSnapshot) -> Result:
     if not calls:
         return na()
     ok = bool(snap.profile.primary_phone)
-    return Result(Outcome.PASS if ok else Outcome.FAIL, f"{calls} posts with a Call button; phone {'set' if ok else 'missing'}",
+    return Result(Outcome.PASS if ok else Outcome.FAIL, f"{calls} posts have a Call button; your main phone number is {'listed' if ok else 'missing'}",
                   {"call_buttons": calls, "has_primary_phone": ok})
 
 
@@ -329,7 +329,7 @@ def pst_012(snap: AuditSnapshot) -> Result:
         return na()
     median = int(statistics.median(lengths))
     outcome = Outcome.PASS if median >= 100 else Outcome.PARTIAL if median >= 50 else Outcome.FAIL
-    return Result(outcome, f"Median post length {median} characters", {"median_length": median})
+    return Result(outcome, f"Typical post length: {median} characters (median)", {"median_length": median})
 
 
 @check("PST_013", domain=_PS, area="POSTS", severity=Severity.MEDIUM, title="No phone numbers in post text",

@@ -1972,8 +1972,10 @@ Architecture, check catalogue, scoring and retention: see [`GMB_AUDIT_ARCHITECTU
 
 **Rendering rules**
 
-- Display `UNKNOWN` as "not evaluated (data unavailable)".
+- Display `UNKNOWN` as "not evaluated (data unavailable)" — the web app now says "We couldn't check this" (GMB-AUDIT-UX-2.1).
 - Display `OBSERVED` as an informational note. It is never a failure, e.g. "0 reviews" on a new profile.
+- GMB-AUDIT-UX-2.1 (display only, no contract change): the web app and PDF show plain-English titles, next steps and status words ("Looks good", "Needs fixing", "Partly met", "We couldn't check this", "Doesn't apply to you", "For your information") from a display-copy file keyed by `check_id`; `title`, `recommendation` and `current_state` in the API are unchanged. A client without the copy file keeps working with the API text. Other clients (e.g. mobile) can adopt the same file: `gmb-service/app/services/audit/display_copy.json`.
+- `evidence.detail` is free text for people, never for parsing. Audits run after GMB-AUDIT-UX-2.1 word some detail lines more plainly (e.g. "Latest owner photo 214 days ago" → "Your newest photo was added 214 days ago"); every number, `values` field and outcome is unchanged, and stored audits keep their original lines.
 
 **Retention**
 
@@ -2006,7 +2008,15 @@ Both endpoints are authenticated. Ownership is resolved server-side from the JWT
 **PDF report**
 
 - Errors use the JSON envelope (not a PDF): **404** unknown, foreign or expired audit; **409** `AUDIT_NOT_FINISHED` (still running) or `REPORT_NOT_AVAILABLE` (failed, no result); **429** rate limited; **500** `REPORT_GENERATION_FAILED`.
-- Contents: business name (when retained), completion date (UTC, labelled e.g. `11 Oct 2026, 11:45 UTC`), status, stored overall score/band (or "Insufficient data"), risk cap, coverage/confidence, limited sources, per-area scores, the written analysis, top priorities, the 30-day plan, findings with recommendations, and the disclaimer. It contains no internal ids or tokens.
+- Contents, in this order (GMB-AUDIT-UX-2, a report laid out for reading and printing):
+  1. **At a glance** (page 1): business name (when retained), completion date (UTC, labelled e.g. `11 Oct 2026, 11:45 UTC`), status, a health dial with the stored score and band (or "Not enough data to score" — never 0) and, when the risk gate caps the score, a mark at the cap with the capping check named; the stored result breakdown; the three things to fix first (the analysis's priorities in stored order, else the top issues); a map of every area with one mark per check; "Already working well" beside the 30-day plan; how the score works, coverage/confidence and limited sources.
+  2. **What to improve**: the top three as cards (what we found, why it matters only when the AI analysis or the catalogue gives a reason, next step), then every other failed or partly met check grouped by area and priority, in the audit's order.
+  3. The written summary, labelled AI or as the audit's own summary.
+  4. **Every check, area by area** with its actual result; each area's banner repeats on a continued page.
+  5. What we checked (every source and its state), then the disclaimer, word for word.
+- Every status has its own shape and fill as well as colour, and its words next to it, so the report reads in grayscale. AI-written text is marked "AI".
+- Wording (GMB-AUDIT-UX-2.1): titles, next steps, status words, area names and labels come from Sendlo's display copy (`gmb-service/app/services/audit/display_copy.json`, the same file as the web app's `src/lib/gmb-audit-copy.json`), applied when the report is drawn — the API values and stored audits are unchanged, and a check without copy shows its stored text. Check ids appear only as a cross-reference.
+- The PDF contains no internal ids or tokens.
 - The written analysis is included only while evidence is retained. It is re-checked against Sendlo's current accuracy rules: failing statements are withheld (never rewritten) and the report says how many.
 - Generated on request and never stored; no retention change.
 - Text: Latin, Greek, Cyrillic and Devanagari (Hindi, Marathi, ...) render correctly. Other scripts appear as U+FFFD, with a note in the report. The `filename` date is the UTC date of `completed_at` (falling back to `created_at`); a client that names the file itself should use the UTC date too (`toISOString().slice(0, 10)`).

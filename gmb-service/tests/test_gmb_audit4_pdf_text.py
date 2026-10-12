@@ -62,8 +62,9 @@ def test_bundled_fonts_and_shaping_are_active():
 def test_latin_accents_greek_cyrillic_extract_exactly_without_ligatures():
     samples = ["Café Ünïcödé — Łódź, Ærøskøbing & Zoë’s “Bistro”", "Ωmega Студия красоты", "Profile office efficiency"]
     text, _, _ = _render(_audit(business={"name": samples[0]}), [_finding(s, detail=s) for s in samples[1:]])
+    flat = " ".join(text.split())  # UX-2: the name is now a large title and may wrap; characters must still be exact
     for s in samples:
-        assert s in text
+        assert s in flat
     assert "ﬁ" not in text and "ﬃ" not in text and "�" not in text and "?" not in text
 
 
@@ -133,8 +134,11 @@ def test_long_hindi_and_english_text_wraps_and_breaks_across_pages():
     unbroken = "क" * 400 + "x" * 400  # no spaces at all: must still wrap inside the page
     findings = [_finding(f"समस्या {i} — Issue {i}", hindi + english, detail=unbroken if i == 0 else None) for i in range(60)]
     text, pages, _ = _render(findings=findings)
-    assert pages >= 8
-    assert "Issues found (60)" in text and "Issue 59" in text and "Page 8" in text
+    # UX-2 layout: every issue is listed under "What to improve" with its full next step, and again in the
+    # complete audit — so the long text must wrap and the report must break across several pages.
+    assert pages >= 5
+    assert "What to improve (60)" in text and "Issue 59" in text and f"Page {pages}" in text
+    assert text.count("A long English recommendation that must wrap") >= 60
 
 
 # ------------------------------------------------------------------------------------------- timestamps

@@ -1,0 +1,1167 @@
+{
+ "_comment": "GMB-AUDIT-UX-2.1 display copy (approved wording). Presentation only: the API, stored audits and AI input keep the catalogue text. Keep byte-identical with the other repo (Sendlo frontend src/lib/gmb-audit-copy.json <-> gmb-service app/services/audit/display_copy.json); both test suites pin the SHA-256.",
+ "version": "2026-10-12.ux21",
+ "checks": {
+  "ACT_001": {
+   "title": "Can customers book or order from your profile?",
+   "about": "Google shows which actions, such as booking an appointment, customers can take from your profile. Each can have a link.",
+   "about_kind": "what",
+   "next_step": "Add a booking or ordering link for each action Google offers your business.",
+   "next_step_kind": "action"
+  },
+  "ACT_002": {
+   "title": "Are your booking and ordering links complete, secure (https) addresses?",
+   "about": "Booking and ordering links should be complete, secure (https) web addresses. Sendlo doesn't open them.",
+   "about_kind": "what",
+   "next_step": "Replace any booking or ordering link that isn't a complete https:// address.",
+   "next_step_kind": "action"
+  },
+  "ACT_003": {
+   "title": "Have you chosen a preferred booking link?",
+   "about": "When an action has several links, choosing a preferred one tells Google which to show first.",
+   "about_kind": "why",
+   "next_step": "Mark your main booking or ordering link as preferred.",
+   "next_step_kind": "action"
+  },
+  "ACT_004": {
+   "title": "Who provides your booking links",
+   "about": "Which links you added yourself and which come from booking or ordering partners.",
+   "about_kind": "what",
+   "next_step": "Check that partner links go to your current booking or ordering page.",
+   "next_step_kind": "tip"
+  },
+  "ATT_001": {
+   "title": "Have you added details such as amenities and payments?",
+   "about": "Profile details describe things like amenities, payment methods, accessibility and service options.",
+   "about_kind": "what",
+   "next_step": "On your Google profile, answer the details that apply to your business.",
+   "next_step_kind": "action"
+  },
+  "ATT_002": {
+   "title": "How many of the available profile details you have answered",
+   "about": "How many of the details Google offers for your category you have answered.",
+   "about_kind": "what",
+   "next_step": "Answer more of the details Google offers for your category.",
+   "next_step_kind": "action"
+  },
+  "ATT_003": {
+   "title": "Have you added accessibility information?",
+   "about": "Accessibility information helps customers plan a visit.",
+   "about_kind": "why",
+   "next_step": "Answer the accessibility questions for your location on your Google profile.",
+   "next_step_kind": "action"
+  },
+  "ATT_004": {
+   "title": "Have you listed the payment methods you accept?",
+   "about": "The payment methods you accept.",
+   "about_kind": "what",
+   "next_step": "Add the payment methods you accept.",
+   "next_step_kind": "action"
+  },
+  "ATT_005": {
+   "title": "Have you listed your service options?",
+   "about": "Options such as delivery, takeaway, online appointments and on-site service.",
+   "about_kind": "what",
+   "next_step": "Answer the service options that apply, such as online appointments or delivery.",
+   "next_step_kind": "action"
+  },
+  "ATT_006": {
+   "title": "Have you added links such as booking or menu pages?",
+   "about": "Links to pages such as booking, menu or ordering.",
+   "about_kind": "what",
+   "next_step": "Add booking, menu or ordering links where they apply.",
+   "next_step_kind": "action"
+  },
+  "ATT_007": {
+   "title": "Are your booking and menu links filled in?",
+   "about": "Whether each of these links has a web address filled in.",
+   "about_kind": "what",
+   "next_step": "Fill in the empty links, or remove them.",
+   "next_step_kind": "action"
+  },
+  "ATT_008": {
+   "title": "Have you answered the appointment and ordering details?",
+   "about": "Details about appointments, reservations and ordering, when Google offers them for your category.",
+   "about_kind": "what",
+   "next_step": "Say whether customers need an appointment, can reserve, or can order.",
+   "next_step_kind": "action"
+  },
+  "CAT_001": {
+   "title": "Is your main category set?",
+   "about": "Your main category is the main way Google knows what kind of business you are.",
+   "about_kind": "why",
+   "next_step": "Choose the main category that best describes your business.",
+   "next_step_kind": "action"
+  },
+  "CAT_002": {
+   "title": "Do you use additional categories?",
+   "about": "Extra categories describe other things you really offer.",
+   "about_kind": "what",
+   "next_step": "Add extra categories for other parts of your business — only ones that truly apply.",
+   "next_step_kind": "action"
+  },
+  "CAT_003": {
+   "title": "Are your categories free of repeats?",
+   "about": "Extra categories shouldn't repeat your main category or each other.",
+   "about_kind": "what",
+   "next_step": "Remove repeated categories.",
+   "next_step_kind": "action"
+  },
+  "CAT_004": {
+   "title": "Does your Google category match your Sendlo settings?",
+   "about": "Your Google category matches the business type set in Sendlo.",
+   "about_kind": "what",
+   "next_step": "Check that your Google category matches what you do. If Sendlo's setting is the one that's out of date, update it in Sendlo.",
+   "next_step_kind": "action"
+  },
+  "CAT_005": {
+   "title": "Do your listed services belong to your categories?",
+   "about": "Services picked from Google's list should come from your own categories' lists.",
+   "about_kind": "what",
+   "next_step": "Review the services that don't belong to your current categories.",
+   "next_step_kind": "action"
+  },
+  "HRS_001": {
+   "title": "Are your opening hours set?",
+   "about": "Customers can see when you're open.",
+   "about_kind": "why",
+   "next_step": "Add your regular opening hours.",
+   "next_step_kind": "action"
+  },
+  "HRS_002": {
+   "title": "Are your opening hours entered correctly?",
+   "about": "No impossible, empty or overlapping times.",
+   "about_kind": "what",
+   "next_step": "Fix your opening hours so each day has correct times that don't overlap.",
+   "next_step_kind": "action"
+  },
+  "HRS_003": {
+   "title": "Are all opening periods longer than 2 hours?",
+   "about": "An opening period under 2 hours is often a typing mistake.",
+   "about_kind": "why",
+   "next_step": "Check any very short opening periods for mistakes.",
+   "next_step_kind": "action"
+  },
+  "HRS_004": {
+   "title": "Have you set holiday hours in advance?",
+   "about": "Holiday and special-event hours set ahead of time.",
+   "about_kind": "what",
+   "next_step": "Add hours for upcoming holidays and events.",
+   "next_step_kind": "action"
+  },
+  "HRS_005": {
+   "title": "Are your holiday hours up to date?",
+   "about": "Holiday hours that only cover past dates are out of date.",
+   "about_kind": "what",
+   "next_step": "Remove old holiday hours and add upcoming ones.",
+   "next_step_kind": "action"
+  },
+  "HRS_006": {
+   "title": "Have you set extra hours (such as delivery) where Google allows?",
+   "about": "Some kinds of business can add extra hours, such as delivery or takeaway.",
+   "about_kind": "what",
+   "next_step": "Add the extra hours Google offers for your category, if they apply to you.",
+   "next_step_kind": "action"
+  },
+  "HRS_007": {
+   "title": "Do your hours match your open or closed status?",
+   "about": "A closed business shouldn't show regular opening hours.",
+   "about_kind": "why",
+   "next_step": "Make your open or closed status and your opening hours agree.",
+   "next_step_kind": "action"
+  },
+  "KWD_001": {
+   "title": "Search terms customers used",
+   "about": "Search terms that showed your profile in the last 3 full months. Google hides the exact count for less common terms.",
+   "about_kind": "what",
+   "next_step": "Make sure your profile describes what people actually search for.",
+   "next_step_kind": "tip"
+  },
+  "KWD_002": {
+   "title": "Do people find you without searching for your name?",
+   "about": "How many of your top search terms don't include your business name — people finding you, not looking you up.",
+   "about_kind": "what",
+   "next_step": "Describe your services and area clearly so new customers can find you.",
+   "next_step_kind": "action"
+  },
+  "KWD_003": {
+   "title": "How your search terms changed",
+   "about": "Search terms with exact counts in both the last 3 full months and the 3 months before, plus new terms.",
+   "about_kind": "what",
+   "next_step": "Write about the topics people are searching for more often.",
+   "next_step_kind": "tip"
+  },
+  "KWD_004": {
+   "title": "Local searches (your area or “near me”)",
+   "about": "Top search terms that name your area or say “near me”.",
+   "about_kind": "what",
+   "next_step": "Mention the area you serve in your description and posts.",
+   "next_step_kind": "tip"
+  },
+  "PER_001": {
+   "title": "Times your profile was shown, compared with the previous 28 days",
+   "about": "How often your profile was shown on Google Search and Maps, counted as unique viewers per day: last 28 days compared with the 28 days before.",
+   "about_kind": "what",
+   "next_step": "Watch this over time. A change in a single period can have many causes.",
+   "next_step_kind": "tip"
+  },
+  "PER_002": {
+   "title": "Times your profile was shown, compared with last year",
+   "about": "The last 28 days compared with the same 28 days a year earlier.",
+   "about_kind": "what",
+   "next_step": "Allow for seasonal patterns before reacting to a change from last year.",
+   "next_step_kind": "tip"
+  },
+  "PER_003": {
+   "title": "Calls, compared with the previous 28 days",
+   "about": "Taps on the Call button: last 28 days compared with the 28 days before.",
+   "about_kind": "what",
+   "next_step": "Keep your phone number and hours correct so customers can call.",
+   "next_step_kind": "tip"
+  },
+  "PER_004": {
+   "title": "Direction requests, compared with the previous 28 days",
+   "about": "Direction requests: last 28 days compared with the 28 days before.",
+   "about_kind": "what",
+   "next_step": "If direction requests fall, check your map pin and address.",
+   "next_step_kind": "tip"
+  },
+  "PER_005": {
+   "title": "Website clicks, compared with the previous 28 days",
+   "about": "Clicks on your website link: last 28 days compared with the 28 days before.",
+   "about_kind": "what",
+   "next_step": "Make sure your website link works and your posts link to useful pages.",
+   "next_step_kind": "tip"
+  },
+  "PER_006": {
+   "title": "Customer actions per 100 views, compared with the previous 28 days",
+   "about": "Calls, direction requests and website clicks for every 100 times your profile was shown: last 28 days compared with the 28 days before.",
+   "about_kind": "what",
+   "next_step": "Good photos, posts and accurate details help people who see your profile take action.",
+   "next_step_kind": "tip"
+  },
+  "PER_007": {
+   "title": "Does your website link get clicks?",
+   "about": "You list a website, but it got no clicks in 90 days even though your profile was shown often enough to expect some.",
+   "about_kind": "what",
+   "next_step": "Check that your website link is correct and working.",
+   "next_step_kind": "action"
+  },
+  "PER_008": {
+   "title": "Where customers see your profile (Search or Maps, phone or computer)",
+   "about": "Where your profile was shown in the last 28 days: Search or Maps, phone or computer.",
+   "about_kind": "what",
+   "next_step": "Use this to decide where to focus — for example, photos for Maps or your description for Search.",
+   "next_step_kind": "tip"
+  },
+  "PER_011": {
+   "title": "Does your phone number get calls?",
+   "about": "You list a phone number, but the Call button wasn't used in 90 days even though your profile was shown often enough to expect some.",
+   "about_kind": "what",
+   "next_step": "Check that your phone number is correct and answered during opening hours.",
+   "next_step_kind": "action"
+  },
+  "PER_012": {
+   "title": "Do people ask for directions to your premises?",
+   "about": "You list a shop or office address, but nobody asked for directions in 90 days even though your profile was shown often enough to expect some.",
+   "about_kind": "what",
+   "next_step": "Check that your address and map pin point to the right place.",
+   "next_step_kind": "action"
+  },
+  "PER_013": {
+   "title": "Is past performance data available?",
+   "about": "How much day-by-day history Google returned, and which comparisons that allows.",
+   "about_kind": "what",
+   "next_step": "Comparisons become more reliable as more history builds up.",
+   "next_step_kind": "tip"
+  },
+  "PER_014": {
+   "title": "Bookings made through Google",
+   "about": "Bookings made from your profile through Reserve with Google in the last 90 days.",
+   "about_kind": "what",
+   "next_step": "If you take bookings, keep your booking link and availability up to date.",
+   "next_step_kind": "tip"
+  },
+  "PHO_001": {
+   "title": "Have you uploaded your own photos?",
+   "about": "Photos uploaded by your business.",
+   "about_kind": "what",
+   "next_step": "Upload photos of your business, team and work.",
+   "next_step_kind": "action"
+  },
+  "PHO_002": {
+   "title": "How many photos you have uploaded",
+   "about": "More photos show customers what to expect.",
+   "about_kind": "why",
+   "next_step": "Build up your gallery to at least 10 good photos.",
+   "next_step_kind": "action"
+  },
+  "PHO_003": {
+   "title": "Is your logo set?",
+   "about": "A logo helps people recognise your business on Google.",
+   "about_kind": "why",
+   "next_step": "Upload your logo as your profile logo.",
+   "next_step_kind": "action"
+  },
+  "PHO_004": {
+   "title": "Is your cover photo set?",
+   "about": "The cover photo is the first picture many customers see.",
+   "about_kind": "why",
+   "next_step": "Choose a strong cover photo.",
+   "next_step_kind": "action"
+  },
+  "PHO_005": {
+   "title": "Do you have outside photos?",
+   "about": "Outside photos help customers recognise your premises.",
+   "about_kind": "why",
+   "next_step": "Add photos of the outside of your premises.",
+   "next_step_kind": "action"
+  },
+  "PHO_006": {
+   "title": "Do you have inside photos?",
+   "about": "Photos of the inside of your premises.",
+   "about_kind": "what",
+   "next_step": "Add photos of the inside of your premises.",
+   "next_step_kind": "action"
+  },
+  "PHO_007": {
+   "title": "Do you have photos of your work, team or products?",
+   "about": "Photos of your team, products, food or work in progress.",
+   "about_kind": "what",
+   "next_step": "Add photos of your team, products or work.",
+   "next_step_kind": "action"
+  },
+  "PHO_008": {
+   "title": "How recent your newest photo is",
+   "about": "How long ago you last added a photo.",
+   "about_kind": "what",
+   "next_step": "Add new photos regularly.",
+   "next_step_kind": "action"
+  },
+  "PHO_009": {
+   "title": "Have you added photos in the last 90 days?",
+   "about": "Photos you added in the last 90 days.",
+   "about_kind": "what",
+   "next_step": "Add a few new photos every month.",
+   "next_step_kind": "action"
+  },
+  "PHO_010": {
+   "title": "Are your photos large enough (720 pixels or more)?",
+   "about": "Photos smaller than the 720 pixels Google recommends.",
+   "about_kind": "what",
+   "next_step": "Replace photos that are too small.",
+   "next_step_kind": "action"
+  },
+  "PHO_011": {
+   "title": "Do your own photos keep up with customer photos?",
+   "about": "When customer photos far outnumber yours, customers decide how your business looks.",
+   "about_kind": "why",
+   "next_step": "Add your own photos so your gallery shows your business the way you want.",
+   "next_step_kind": "action"
+  },
+  "PHO_012": {
+   "title": "Is the logo you gave Sendlo on Google?",
+   "about": "You have a logo in Sendlo, but Google shows none.",
+   "about_kind": "what",
+   "next_step": "Upload the same logo to your Google profile.",
+   "next_step_kind": "action"
+  },
+  "PRF_001": {
+   "title": "Is your business name set?",
+   "about": "Your profile shows a business name.",
+   "about_kind": "what",
+   "next_step": "Add your real business name to your Google profile.",
+   "next_step_kind": "action"
+  },
+  "PRF_002": {
+   "title": "Does your profile have a description?",
+   "about": "Customers can read what your business does.",
+   "about_kind": "why",
+   "next_step": "Write a description that explains what you offer and where.",
+   "next_step_kind": "action"
+  },
+  "PRF_003": {
+   "title": "Does your description use enough of the space Google allows?",
+   "about": "Google allows up to 750 characters.",
+   "about_kind": "what",
+   "next_step": "Make your description at least 250 characters long. Cover your services, your location and what makes you different.",
+   "next_step_kind": "action"
+  },
+  "PRF_004": {
+   "title": "Is your description free of links and contact details?",
+   "about": "Google's rules don't allow web addresses, phone numbers or email addresses in the description.",
+   "about_kind": "why",
+   "next_step": "Remove links, phone numbers and email addresses from your description. Add them in their own fields on your profile instead.",
+   "next_step_kind": "action"
+  },
+  "PRF_005": {
+   "title": "Is your description free of advertising language?",
+   "about": "Words like “best”, prices and ALL-CAPS text read like an advert.",
+   "about_kind": "why",
+   "next_step": "Describe your business with plain facts instead of sales claims.",
+   "next_step_kind": "action"
+  },
+  "PRF_006": {
+   "title": "Is your phone number listed?",
+   "about": "Customers can call you straight from your profile.",
+   "about_kind": "why",
+   "next_step": "Add your main phone number to your Google profile.",
+   "next_step_kind": "action"
+  },
+  "PRF_007": {
+   "title": "Does your phone number look right?",
+   "about": "A phone number with 7 to 15 digits.",
+   "about_kind": "what",
+   "next_step": "Check that the phone number on your profile is complete and correct.",
+   "next_step_kind": "action"
+  },
+  "PRF_008": {
+   "title": "Is your website listed?",
+   "about": "Customers can visit your website from your profile.",
+   "about_kind": "why",
+   "next_step": "Add your website to your Google profile.",
+   "next_step_kind": "action"
+  },
+  "PRF_009": {
+   "title": "Does your website link use a secure (https) address?",
+   "about": "Secure links avoid browser warnings.",
+   "about_kind": "why",
+   "next_step": "Link to the https:// version of your website.",
+   "next_step_kind": "action"
+  },
+  "PRF_010": {
+   "title": "Is your website your own site, not a social media page?",
+   "about": "A social media page or link-in-bio page is weaker than a website you own.",
+   "about_kind": "why",
+   "next_step": "If you have your own website, link to it instead of a social media page.",
+   "next_step_kind": "action"
+  },
+  "PRF_011": {
+   "title": "Is your address or service area set?",
+   "about": "Google needs to know where you are, or which areas you serve.",
+   "about_kind": "why",
+   "next_step": "Add your business address. If you visit customers instead, add the areas you serve.",
+   "next_step_kind": "action"
+  },
+  "PRF_012": {
+   "title": "Is your address complete?",
+   "about": "Street, area, region and postcode are all filled in.",
+   "about_kind": "what",
+   "next_step": "Fill in every part of your address on Google.",
+   "next_step_kind": "action"
+  },
+  "PRF_013": {
+   "title": "Do you list the areas you serve?",
+   "about": "Businesses that visit customers should list the areas they serve.",
+   "about_kind": "why",
+   "next_step": "List the towns or areas you serve.",
+   "next_step_kind": "action"
+  },
+  "PRF_014": {
+   "title": "Is your service area focused rather than very broad?",
+   "about": "A very wide service area is hard to justify to customers.",
+   "about_kind": "why",
+   "next_step": "Only include places you really serve.",
+   "next_step_kind": "action"
+  },
+  "PRF_015": {
+   "title": "Is your opening date set?",
+   "about": "The date your business opened.",
+   "about_kind": "what",
+   "next_step": "Add the date your business opened.",
+   "next_step_kind": "action"
+  },
+  "PRF_016": {
+   "title": "Does your profile language match your Sendlo settings?",
+   "about": "The language of your Google profile matches the language Sendlo writes in.",
+   "about_kind": "what",
+   "next_step": "Set Sendlo to the same language as your Google profile.",
+   "next_step_kind": "action"
+  },
+  "PRF_017": {
+   "title": "Does your business name match your Sendlo settings?",
+   "about": "The name on Google matches the name Sendlo uses in your content.",
+   "about_kind": "what",
+   "next_step": "Use the same business name in Sendlo as on Google.",
+   "next_step_kind": "action"
+  },
+  "PST_001": {
+   "title": "Do you have posts on Google?",
+   "about": "Posts currently showing on your profile.",
+   "about_kind": "what",
+   "next_step": "Start publishing posts on Google about your services, news and offers.",
+   "next_step_kind": "action"
+  },
+  "PST_002": {
+   "title": "How recent your latest post is",
+   "about": "Days since your newest post.",
+   "about_kind": "what",
+   "next_step": "Post something new, and keep posting on a regular schedule.",
+   "next_step_kind": "action"
+  },
+  "PST_003": {
+   "title": "How many posts you published in the last 90 days",
+   "about": "Posts from the last 90 days that are still showing.",
+   "about_kind": "what",
+   "next_step": "Try to post at least once every two weeks.",
+   "next_step_kind": "action"
+  },
+  "PST_004": {
+   "title": "How many posts you published in the last 30 days",
+   "about": "Posts from the last 30 days that are still showing.",
+   "about_kind": "what",
+   "next_step": "Post at least twice a month.",
+   "next_step_kind": "action"
+  },
+  "PST_005": {
+   "title": "Have you posted without long gaps?",
+   "about": "The longest gap between two posts in the last 90 days.",
+   "about_kind": "what",
+   "next_step": "Schedule posts ahead so there are no long quiet spells.",
+   "next_step_kind": "action"
+  },
+  "PST_006": {
+   "title": "Has Google accepted all your posts?",
+   "about": "Posts Google rejected in the last 90 days.",
+   "about_kind": "what",
+   "next_step": "Check rejected posts against Google's content rules before posting them again.",
+   "next_step_kind": "action"
+  },
+  "PST_007": {
+   "title": "Do your posts include a picture?",
+   "about": "How many of your last 10 posts include a photo or video.",
+   "about_kind": "what",
+   "next_step": "Add a picture to every post.",
+   "next_step_kind": "action"
+  },
+  "PST_008": {
+   "title": "Do your posts include a button (Book, Call, Learn more)?",
+   "about": "How many of your last 10 posts have a button, such as Book, Call or Learn more.",
+   "about_kind": "what",
+   "next_step": "Add a button, such as Book or Call, to your posts.",
+   "next_step_kind": "action"
+  },
+  "PST_009": {
+   "title": "Do post buttons link to your own website?",
+   "about": "Post buttons that link to a different website from the one on your profile.",
+   "about_kind": "what",
+   "next_step": "Make post buttons link to pages on your own website.",
+   "next_step_kind": "action"
+  },
+  "PST_010": {
+   "title": "Do “Call” buttons have a phone number behind them?",
+   "about": "“Call” buttons on posts when your profile has no phone number.",
+   "about_kind": "what",
+   "next_step": "Add a phone number to your profile, or change the post button.",
+   "next_step_kind": "action"
+  },
+  "PST_011": {
+   "title": "Is your latest post still current (not an ended event)?",
+   "about": "Your newest post is about an event that has already ended.",
+   "about_kind": "what",
+   "next_step": "Publish a new post so an ended event isn't the latest thing customers see.",
+   "next_step_kind": "action"
+  },
+  "PST_012": {
+   "title": "Do your posts say enough?",
+   "about": "The typical length of your last 10 posts.",
+   "about_kind": "what",
+   "next_step": "Give posts enough detail to be useful — at least 100 characters.",
+   "next_step_kind": "action"
+  },
+  "PST_013": {
+   "title": "Are your posts free of phone numbers?",
+   "about": "Google's rules don't allow phone numbers in the post text.",
+   "about_kind": "why",
+   "next_step": "Use the Call button instead of typing your number in the post.",
+   "next_step_kind": "action"
+  },
+  "PST_014": {
+   "title": "Is each post different?",
+   "about": "Posts with exactly the same text among your last 20.",
+   "about_kind": "what",
+   "next_step": "Write different posts instead of repeating the same text.",
+   "next_step_kind": "action"
+  },
+  "PST_015": {
+   "title": "Which kinds of posts you use",
+   "about": "Your mix of update, offer and event posts.",
+   "about_kind": "what",
+   "next_step": "Offers and events can give customers a timely reason to visit.",
+   "next_step_kind": "tip"
+  },
+  "REL_001": {
+   "title": "Does your description say what kind of business you are?",
+   "about": "Your description names your type of business in plain words.",
+   "about_kind": "what",
+   "next_step": "Mention your main type of business in your description.",
+   "next_step_kind": "action"
+  },
+  "REL_002": {
+   "title": "Does your description say where you are?",
+   "about": "Your town or area appears in your description.",
+   "about_kind": "what",
+   "next_step": "Mention the town or area you serve in your description.",
+   "next_step_kind": "action"
+  },
+  "REL_003": {
+   "title": "Does your description mention your services?",
+   "about": "At least one of your listed services appears in your description.",
+   "about_kind": "what",
+   "next_step": "Mention your key services in your description.",
+   "next_step_kind": "action"
+  },
+  "REL_004": {
+   "title": "Do your posts mention your services?",
+   "about": "Recent posts that mention one of your listed services.",
+   "about_kind": "what",
+   "next_step": "Write posts about specific services you offer.",
+   "next_step_kind": "action"
+  },
+  "REL_005": {
+   "title": "Do your posts mention your area?",
+   "about": "Recent posts that mention your town or area.",
+   "about_kind": "what",
+   "next_step": "Mention your area in some posts, such as local events or local customers.",
+   "next_step_kind": "action"
+  },
+  "REL_006": {
+   "title": "Do you list the services customers mention in reviews?",
+   "about": "Standard services for your category that recent reviews mention but your profile doesn't list.",
+   "about_kind": "what",
+   "next_step": "If you offer the services customers mention, add them to your profile.",
+   "next_step_kind": "action"
+  },
+  "REL_007": {
+   "title": "Does your profile use the words people search for?",
+   "about": "Search terms (other than your business name) that don't appear anywhere in your description, services or recent posts.",
+   "about_kind": "what",
+   "next_step": "Make sure the services and topics people search for are described on your profile.",
+   "next_step_kind": "action"
+  },
+  "REV_001": {
+   "title": "How many Google reviews you have",
+   "about": "How many Google reviews your profile has.",
+   "about_kind": "what",
+   "next_step": "Make asking happy customers for a review part of your routine.",
+   "next_step_kind": "action"
+  },
+  "REV_002": {
+   "title": "Your average star rating",
+   "about": "Your average star rating on Google.",
+   "about_kind": "what",
+   "next_step": "Fix the problems behind negative reviews, and keep asking happy customers for reviews.",
+   "next_step_kind": "action"
+  },
+  "REV_003": {
+   "title": "How recent your latest review is",
+   "about": "How long ago your latest review arrived.",
+   "about_kind": "what",
+   "next_step": "Keep new reviews coming by asking recent customers.",
+   "next_step_kind": "action"
+  },
+  "REV_004": {
+   "title": "New reviews: last 90 days compared with the 90 days before",
+   "about": "New reviews in the last 90 days compared with the 90 days before.",
+   "about_kind": "what",
+   "next_step": "Ask for a review after every visit or job.",
+   "next_step_kind": "action"
+  },
+  "REV_005": {
+   "title": "Did you get a new review in the last 30 days?",
+   "about": "At least one new review this month.",
+   "about_kind": "what",
+   "next_step": "Ask this month's customers for a review.",
+   "next_step_kind": "action"
+  },
+  "REV_006": {
+   "title": "How many of your reviews have a reply",
+   "about": "How many of your reviews have a reply from you.",
+   "about_kind": "what",
+   "next_step": "Reply to every review, good and bad.",
+   "next_step_kind": "action"
+  },
+  "REV_007": {
+   "title": "How many reviews from the last 90 days have a reply",
+   "about": "How many reviews from the last 90 days have a reply from you.",
+   "about_kind": "what",
+   "next_step": "Reply to new reviews within a few days.",
+   "next_step_kind": "action"
+  },
+  "REV_008": {
+   "title": "Have you replied to your 1–2 star reviews?",
+   "about": "1–2 star reviews that have no reply from you.",
+   "about_kind": "what",
+   "next_step": "Reply calmly and helpfully to every negative review.",
+   "next_step_kind": "action"
+  },
+  "REV_009": {
+   "title": "Are all 1–2 star reviews older than 7 days answered?",
+   "about": "1–2 star reviews left without a reply for more than 7 days.",
+   "about_kind": "what",
+   "next_step": "Reply to negative reviews within a week.",
+   "next_step_kind": "action"
+  },
+  "REV_010": {
+   "title": "Have you replied to 4–5 star reviews from the last 30 days?",
+   "about": "4–5 star reviews from the last 30 days with no reply.",
+   "about_kind": "what",
+   "next_step": "Thank customers who leave good reviews.",
+   "next_step_kind": "action"
+  },
+  "REV_011": {
+   "title": "How quickly you reply to reviews",
+   "about": "The typical (middle) number of days between a review and your reply. Google gives the time each reply was last edited.",
+   "about_kind": "what",
+   "next_step": "Try to reply within two days.",
+   "next_step_kind": "action"
+  },
+  "REV_012": {
+   "title": "Has Google accepted all your replies?",
+   "about": "Replies Google rejected or flagged for breaking its rules.",
+   "about_kind": "what",
+   "next_step": "Rewrite rejected replies so they follow Google's rules for review replies.",
+   "next_step_kind": "action"
+  },
+  "REV_013": {
+   "title": "No replies stuck waiting for Google's approval",
+   "about": "Replies still waiting for Google's approval.",
+   "about_kind": "what",
+   "next_step": "If replies stay waiting for a long time, check them against Google's rules.",
+   "next_step_kind": "action"
+  },
+  "REV_014": {
+   "title": "Share of recent reviews that are 1–2 stars",
+   "about": "How many of the last 90 days' reviews are 1–2 stars.",
+   "about_kind": "what",
+   "next_step": "Look for what keeps causing recent negative reviews, and fix it.",
+   "next_step_kind": "action"
+  },
+  "REV_015": {
+   "title": "Recent rating compared with your overall rating",
+   "about": "Your average rating over the last 90 days compared with your overall average.",
+   "about_kind": "what",
+   "next_step": "Look into what has changed recently for your customers.",
+   "next_step_kind": "action"
+  },
+  "REV_016": {
+   "title": "How your ratings spread across 1 to 5 stars",
+   "about": "How the reviews we read are spread across 1 to 5 stars.",
+   "about_kind": "what",
+   "next_step": "Use this to see whether problems are one-offs or keep coming up.",
+   "next_step_kind": "tip"
+  },
+  "REV_017": {
+   "title": "Do your replies say more than a quick “Thanks”?",
+   "about": "Replies shorter than 20 characters, such as “Thanks!”.",
+   "about_kind": "what",
+   "next_step": "Write replies that respond to what the customer actually said.",
+   "next_step_kind": "action"
+  },
+  "REV_018": {
+   "title": "Is each reply written for that customer?",
+   "about": "The same reply text used again and again.",
+   "about_kind": "what",
+   "next_step": "Write each reply for that customer instead of reusing the same text.",
+   "next_step_kind": "action"
+  },
+  "REV_019": {
+   "title": "Are your replies free of contact details?",
+   "about": "Phone numbers, emails or links inside your replies.",
+   "about_kind": "what",
+   "next_step": "Keep contact details out of review replies. Invite customers to get in touch instead.",
+   "next_step_kind": "action"
+  },
+  "REV_020": {
+   "title": "Have you looked again at reviews edited after your reply?",
+   "about": "Reviews the customer changed after you replied.",
+   "about_kind": "what",
+   "next_step": "Read edited reviews again and update your reply if needed.",
+   "next_step_kind": "action"
+  },
+  "REV_021": {
+   "title": "Review text used to find common themes",
+   "about": "Recent review texts, without reviewer details, used to find what customers praise and complain about.",
+   "about_kind": "what",
+   "next_step": "Use common themes to decide what to fix and what to highlight.",
+   "next_step_kind": "tip"
+  },
+  "RSK_001": {
+   "title": "Is your business shown as open (not permanently closed)?",
+   "about": "If Google shows your business as permanently closed, customers see it as no longer trading.",
+   "about_kind": "why",
+   "next_step": "If your business is open, change its status on your Google profile straight away.",
+   "next_step_kind": "action"
+  },
+  "RSK_002": {
+   "title": "Is your business shown as open (not temporarily closed)?",
+   "about": "A temporarily closed profile tells customers not to visit.",
+   "about_kind": "why",
+   "next_step": "Mark your business as open on your Google profile as soon as you reopen.",
+   "next_step_kind": "action"
+  },
+  "RSK_003": {
+   "title": "Is your profile verified and under your control?",
+   "about": "Google confirms that the profile is verified and that you can manage it.",
+   "about_kind": "what",
+   "next_step": "Finish Google's verification for this profile. Until it's verified, your changes may not show.",
+   "next_step_kind": "action"
+  },
+  "RSK_004": {
+   "title": "Is your listing free of a duplicate warning from Google?",
+   "about": "Whether Google marks this listing as a copy of another listing.",
+   "about_kind": "what",
+   "next_step": "Ask Google to sort out the duplicate, so customers see only one profile.",
+   "next_step_kind": "action"
+  },
+  "RSK_005": {
+   "title": "Have you reviewed the changes Google made to your profile?",
+   "about": "Details where Google now shows something different from what you entered, because Google or a member of the public suggested an edit.",
+   "about_kind": "what",
+   "next_step": "Open your Google profile, check each change, then accept or correct it.",
+   "next_step_kind": "action"
+  },
+  "RSK_006": {
+   "title": "Can this location publish posts?",
+   "about": "Whether Google lets this location publish posts.",
+   "about_kind": "what",
+   "next_step": "Posting isn't allowed right now. Check your profile's status with Google.",
+   "next_step_kind": "action"
+  },
+  "RSK_007": {
+   "title": "Is your business name free of extra place or category words?",
+   "about": "Names with extra place or category words, or very long names, may break Google's naming rules.",
+   "about_kind": "why",
+   "next_step": "Use only your real business name, without extra keywords or place names.",
+   "next_step_kind": "action"
+  },
+  "RSK_008": {
+   "title": "Does Sendlo have full access to your profile?",
+   "about": "Whether your Google connection lets Sendlo manage your Business Profile.",
+   "about_kind": "what",
+   "next_step": "Reconnect Google in Sendlo and allow access to your Business Profile.",
+   "next_step_kind": "action"
+  },
+  "RSK_009": {
+   "title": "Is Sendlo keeping your profile up to date?",
+   "about": "Whether Sendlo is syncing your reviews and profile details without problems.",
+   "about_kind": "what",
+   "next_step": "Reconnect Google. If syncing keeps failing, contact Sendlo support.",
+   "next_step_kind": "action"
+  },
+  "RSK_010": {
+   "title": "Is your profile clear of guideline actions from Google?",
+   "about": "Whether Google says you must take steps to follow its guidelines.",
+   "about_kind": "what",
+   "next_step": "Open your Google Business Profile and follow the steps Google shows.",
+   "next_step_kind": "action"
+  },
+  "RSK_011": {
+   "title": "Is your profile clear of verification or ownership actions?",
+   "about": "Whether Google says you must verify, sort out who owns the profile, or wait for a Google review.",
+   "about_kind": "what",
+   "next_step": "Complete the verification or ownership step shown in your Google Business Profile.",
+   "next_step_kind": "action"
+  },
+  "RSK_012": {
+   "title": "Your changes waiting for Google's review",
+   "about": "Changes you made that Google hasn't published yet.",
+   "about_kind": "what",
+   "next_step": "Google usually publishes these after it reviews them. Avoid editing the same details again in the meantime.",
+   "next_step_kind": "tip"
+  },
+  "SVC_001": {
+   "title": "Do you list your services?",
+   "about": "Services tell customers (and Google) what you offer.",
+   "about_kind": "why",
+   "next_step": "Add the services you offer to your Google profile.",
+   "next_step_kind": "action"
+  },
+  "SVC_002": {
+   "title": "How many services you list",
+   "about": "A fuller list covers more of what customers look for.",
+   "about_kind": "why",
+   "next_step": "List every service you offer, not just the main one.",
+   "next_step_kind": "action"
+  },
+  "SVC_003": {
+   "title": "Are your services fully listed?",
+   "about": "How many of the standard services Google suggests for your categories are on your profile.",
+   "about_kind": "what",
+   "next_step": "Add the standard services for your category that you actually offer.",
+   "next_step_kind": "action"
+  },
+  "SVC_004": {
+   "title": "Do your services have descriptions?",
+   "about": "A description explains each service.",
+   "about_kind": "why",
+   "next_step": "Add a short description to each service.",
+   "next_step_kind": "action"
+  },
+  "SVC_005": {
+   "title": "Do your service descriptions say enough?",
+   "about": "Very short descriptions don't tell customers much.",
+   "about_kind": "why",
+   "next_step": "Add more detail to short service descriptions.",
+   "next_step_kind": "action"
+  },
+  "SVC_006": {
+   "title": "Is each service listed only once?",
+   "about": "The same service listed twice.",
+   "about_kind": "what",
+   "next_step": "Remove repeated services.",
+   "next_step_kind": "action"
+  },
+  "SVC_007": {
+   "title": "Are your service names plain?",
+   "about": "Service names with added place names or sales words.",
+   "about_kind": "what",
+   "next_step": "Name services plainly. Don't add place names or words like “best”.",
+   "next_step_kind": "action"
+  },
+  "SVC_008": {
+   "title": "Are the services you gave Sendlo also on Google?",
+   "about": "Services you told Sendlo you offer that aren't on your Google profile.",
+   "about_kind": "what",
+   "next_step": "Add the services you listed in Sendlo to your Google profile.",
+   "next_step_kind": "action"
+  },
+  "SVC_009": {
+   "title": "Are the services your description mentions also listed?",
+   "about": "Standard services your description mentions that your service list doesn't include.",
+   "about_kind": "what",
+   "next_step": "Add the services your description already mentions to your service list.",
+   "next_step_kind": "action"
+  },
+  "SVC_010": {
+   "title": "Do your services show prices?",
+   "about": "Prices help customers decide.",
+   "about_kind": "why",
+   "next_step": "Add prices, or price ranges, to services where it makes sense.",
+   "next_step_kind": "action"
+  },
+  "VER_001": {
+   "title": "Your verification history",
+   "about": "The verifications Google has on record for this location, and how each was done.",
+   "about_kind": "what",
+   "next_step": "Keep the contact details you verified with up to date, in case Google asks again.",
+   "next_step_kind": "tip"
+  }
+ },
+ "outcomes": {
+  "FAIL": {
+   "label": "Needs fixing",
+   "one": "needs fixing",
+   "other": "need fixing",
+   "legend": "Needs fixing"
+  },
+  "PARTIAL": {
+   "label": "Partly met",
+   "one": "partly met",
+   "other": "partly met",
+   "legend": "Partly met"
+  },
+  "PASS": {
+   "label": "Looks good",
+   "one": "looks good",
+   "other": "look good",
+   "legend": "Looks good"
+  },
+  "UNKNOWN": {
+   "label": "We couldn't check this",
+   "one": "couldn't check",
+   "other": "couldn't check",
+   "legend": "Couldn't check"
+  },
+  "NA": {
+   "label": "Doesn't apply to you",
+   "one": "doesn't apply",
+   "other": "don't apply",
+   "legend": "Doesn't apply"
+  },
+  "OBSERVED": {
+   "label": "For your information",
+   "one": "for information",
+   "other": "for information",
+   "legend": "For information"
+  }
+ },
+ "priorities": {
+  "CRITICAL": "Urgent",
+  "HIGH": "High priority",
+  "MEDIUM": "Medium priority",
+  "LOW": "Low priority",
+  "INFO": ""
+ },
+ "bands": {
+  "EXCELLENT": {
+   "label": "Excellent",
+   "meaning": "Your profile is in great shape. It meets most of the checks we could run."
+  },
+  "GOOD": {
+   "label": "Good",
+   "meaning": "Your profile is in good shape. A few things could be better."
+  },
+  "NEEDS_ATTENTION": {
+   "label": "Needs attention",
+   "meaning": "Several important things are missing or out of date."
+  },
+  "POOR": {
+   "label": "Needs a lot of work",
+   "meaning": "Many things need fixing. Start with the steps below."
+  },
+  "ACTION_REQUIRED": {
+   "label": "Action required",
+   "meaning": "An urgent problem needs fixing first. Your score is held down until it's fixed."
+  },
+  "INSUFFICIENT_DATA": {
+   "label": "Not enough data to score",
+   "meaning": "We couldn't check enough of your profile to give it a score."
+  }
+ },
+ "areas": {
+  "RISK": {
+   "name": "Account & listing",
+   "description": "Things to sort out first: whether you're shown as open, verification, ownership, duplicates, changes Google made, and Sendlo's access."
+  },
+  "PROFILE": {
+   "name": "Profile basics",
+   "description": "Your basic details: name, phone, website, hours, address and description."
+  },
+  "CATEGORIES": {
+   "name": "Categories",
+   "description": "The categories that tell Google what kind of business you are."
+  },
+  "SERVICES": {
+   "name": "Services",
+   "description": "The services or products on your profile."
+  },
+  "REPUTATION": {
+   "name": "Reviews",
+   "description": "Your reviews and how you reply to them."
+  },
+  "PHOTOS": {
+   "name": "Photos",
+   "description": "Your photos and how recent they are."
+  },
+  "POSTS": {
+   "name": "Posts",
+   "description": "The updates and offers you publish on Google."
+  },
+  "LOCAL_RELEVANCE": {
+   "name": "What you do & where",
+   "description": "How clearly your profile and posts say what you offer and where, and what people searched for."
+  },
+  "PERFORMANCE": {
+   "name": "Customer actions",
+   "description": "Whether people call, visit your website or ask for directions."
+  }
+ },
+ "sources": {
+  "PROFILE": "Your Google profile",
+  "CATEGORIES": "Your categories",
+  "GOOGLE_UPDATED": "Changes Google made to your profile",
+  "ATTRIBUTES": "Profile details (payments, accessibility, options)",
+  "REVIEWS": "Your reviews",
+  "LOCAL_POSTS": "Your posts",
+  "MEDIA": "Your photos and videos",
+  "PERFORMANCE": "Customer actions on Google (views, calls, clicks, directions)",
+  "VERIFICATION": "Google verification",
+  "ACTION_LINKS": "Booking and ordering links",
+  "SENDLO_CONFIG": "Your Sendlo settings"
+ },
+ "source_names": {
+  "Google Business Profile": "PROFILE",
+  "Google Business Profile categories": "CATEGORIES",
+  "Google Business Profile (Google updates)": "GOOGLE_UPDATED",
+  "Google Attributes": "ATTRIBUTES",
+  "Google Reviews": "REVIEWS",
+  "Google Local Posts": "LOCAL_POSTS",
+  "Google Media": "MEDIA",
+  "Google Performance": "PERFORMANCE",
+  "Google Business Profile verification": "VERIFICATION",
+  "Google booking and ordering links": "ACTION_LINKS",
+  "Sendlo configuration": "SENDLO_CONFIG"
+ },
+ "source_states": {
+  "OK": "Read in full",
+  "TRUNCATED": "Partly read",
+  "UNAVAILABLE": "Not available",
+  "SKIPPED": "Not read",
+  "FAILED": "Couldn't read"
+ },
+ "source_reasons": {
+  "performance_api_not_enabled": "Google hasn't switched on customer-action data for Sendlo yet.",
+  "performance_permission_denied": "Google didn't let Sendlo read customer-action data.",
+  "permission_denied": "Google didn't let Sendlo read this.",
+  "not_found": "Google couldn't find this data for your profile.",
+  "rate_limited": "Google was limiting how much we could read at the time.",
+  "auth_expired": "Sendlo's access to Google had expired at the time.",
+  "google_error": "Google returned an error.",
+  "profile_unavailable": "Not read because your Google profile couldn't be read.",
+  "api_not_enabled": "Google hasn't switched on this data for Sendlo yet.",
+  "verification_disabled": "Verification details are turned off in Sendlo.",
+  "place_actions_disabled": "Booking and ordering links are turned off in Sendlo.",
+  "page_cap_reached": "We read only the most recent ones."
+ },
+ "sendlo_actions": {
+  "POST_CREATION": "Create a Google post with Sendlo",
+  "POST_SERIES": "Schedule regular posts with Sendlo",
+  "POST_IMAGES": "Add pictures to posts with Sendlo",
+  "POST_CTA": "Add a button (such as Book or Call) to posts",
+  "REVIEW_REPLIES": "Reply to reviews with Sendlo",
+  "REVIEW_AUTOMATION": "Reply to 4–5 star reviews automatically",
+  "REVIEW_COLLECTOR": "Get more reviews with Sendlo Review Collector",
+  "BUSINESS_CONTEXT": "Update your business details in Sendlo",
+  "OWNER_SERVICES": "Add your services to Sendlo",
+  "GOOGLE_SERVICES_WRITE": "Planned: add services to Google from Sendlo",
+  "GOOGLE_PROFILE_WRITE": "Planned: update your Google profile from Sendlo",
+  "GOOGLE_MEDIA_WRITE": "Planned: upload photos to Google from Sendlo"
+ },
+ "text": {
+  "health_heading": "Your profile health",
+  "score_explainer": "Your score shows how much of your Google profile is complete and up to date, out of 100. It's based on {n} checks. Important checks count for more, and a partly met check counts as half. Checks we couldn't do are left out — they never count as zero. Your score is not your position on Google Search or Maps.",
+  "cap_title": "Caps your health score — fix first",
+  "cap_body": "Your score can't go above {cap} until this is fixed.",
+  "coverage_label": "How much we could check",
+  "confidence_label": "How sure we are",
+  "coverage_note": "This is the share of checks we could do, with important checks counting for more. It isn't how much of your Google data we read.",
+  "partial_title": "Some Google data wasn't available",
+  "partial_body": "Some Google data wasn't available when we ran this audit, so a few checks couldn't be done. Those checks are left out of your score, not counted as zero.",
+  "no_area_score": "No score yet — this is not a zero. We didn't have enough data to score this area.",
+  "risk_not_scored": "This area isn't scored. A serious problem here caps your overall score until it's fixed.",
+  "no_score": "Not enough data to score. We couldn't check enough of your profile to give it a score.",
+  "plus_others": "Plus {na} that {na_verb} to you and {info} shown for your information.",
+  "unknown_missing": "We couldn't check this because Google didn't share the data this time. We'll try again in your next audit.",
+  "unknown_error": "We couldn't check this because of a problem on our side. We'll try again in your next audit.",
+  "next_pass": "Nothing to do. This already looks good.",
+  "next_na": "Nothing to do. This doesn't apply to your business.",
+  "next_unknown": "We couldn't check this because the data wasn't available. We'll try again in your next audit.",
+  "next_observed": "For your information only. It doesn't affect your score.",
+  "evidence_expired": "The details behind this finding are no longer available. We keep them for a limited time.",
+  "ai_written": "Written by AI from this audit's findings. Your score and checks come straight from the audit.",
+  "template_written": "From the audit's own summary.",
+  "template_unavailable": "Summary built from the audit's checks (the AI analysis wasn't available).",
+  "from_checks": "From audit checks",
+  "fix_first": "Fix these first",
+  "fix_first_note": "Start with these three. Open one to see what we found.",
+  "nothing_to_fix": "Nothing needs fixing right now.",
+  "working_well": "Already working well",
+  "area_by_area": "Area by area",
+  "each_mark": "Each mark is one check",
+  "next_step": "Your next step",
+  "plan": "Your 30-day plan",
+  "what_to_improve": "What to improve",
+  "every_check": "Every check, area by area",
+  "what_we_checked": "What we checked",
+  "what_we_checked_note": "What we could read from Google when this audit ran.",
+  "what_we_found": "What we found",
+  "why_this_matters": "Why this matters",
+  "what_we_look_at": "What we look at",
+  "what_you_can_do": "What you can do next",
+  "tip": "Tip",
+  "on_google": "You'll do this on your Google profile",
+  "sendlo_can_help": "Sendlo can help",
+  "questions_note": "Questions are written so that “yes” is the good answer."
+ }
+}

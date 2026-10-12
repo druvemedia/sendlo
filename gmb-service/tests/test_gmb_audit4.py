@@ -163,7 +163,7 @@ def test_history_and_report_use_stored_values_never_recalculated():
             assert item["overall_score"] == 42 and item["overall_band"] == "POOR" and item["report_available"] is True
             pdf = client.get(f"{API}/audits/{audit_id}/report.pdf", headers=_auth_header(owner))
             text, _ = _pdf_text(pdf.content)
-            assert "42 / 100" in text and "Poor" in text
+            assert "42" in text and "out of 100" in text and "Needs a lot of work" in text  # UX-2.1 label for POOR
     finally:
         _cleanup(loc)
 
@@ -182,13 +182,14 @@ def test_pdf_report_of_a_real_partial_audit():
             assert r.headers["cache-control"] == "no-store" and r.content.startswith(b"%PDF")
             text, pages = _pdf_text(r.content)
             assert "Google Business Profile health audit" in text and "Skyra Beauty Parlour" in text
-            assert "Completed with limited data" in text
-            # Partial collection is explained; Performance is "Insufficient data", never a 0 score.
-            assert "Coverage is the share of checks that could be evaluated" in text
-            assert "Performance" in text and "Insufficient data" in text and "Not enough data to score" in text
-            assert "Unavailable" in text and "Performance data isn" in text
-            assert "Issues found" in text and "Recommendation:" in text
-            assert "Summary" in text and "Evidence-based summary" in text  # TEMPLATE narrative, labelled as such
+            assert "Finished — some data wasn't available" in text
+            # Partial collection is explained; Customer actions has "no data", never a 0 score.
+            flat = " ".join(text.split())
+            assert "This is the share of checks we could do" in flat
+            assert "Customer actions" in text and "no data" in text and "Customer actions 0" not in flat
+            assert "Some Google data wasn't available" in flat and "Not available" in flat
+            assert "What to improve (" in text and "Next step:" in flat
+            assert "Summary" in text and "Summary built from the audit's checks" in flat  # TEMPLATE narrative, labelled as such
             assert "does not measure where your business appears" in text.replace("\n", " ")
             # No internal ids / Google resource names.
             assert audit_id not in text and loc not in text and "accounts/12345" not in text and "locations/67890" not in text
@@ -238,8 +239,8 @@ def test_pdf_after_evidence_expiry_keeps_the_result_and_says_what_is_gone():
             assert r.status_code == 200 and "Skyra Beauty Parlour" not in text
             assert "Business name not available" in flat
             assert "written analysis is no longer available" in flat
-            assert "Detailed evidence is no longer available" in flat
-            assert "Issues found" in text  # the result tier is still reported
+            assert "The details behind this finding are no longer available" in flat
+            assert "What to improve (" in text  # the result tier is still reported
     finally:
         _cleanup(loc)
 
@@ -279,7 +280,7 @@ def test_pdf_long_report_and_non_latin_text():
             r = client.get(f"{API}/audits/{audit_id}/report.pdf", headers=_auth_header(owner))
             assert r.status_code == 200
             text, pages = _pdf_text(r.content)
-            assert pages >= 10 and "Issues found (160)" in text and "Check number 159" in text
+            assert pages >= 10 and "What to improve (160)" in text and "Check number 159" in text
             # Devanagari now has its own bundled face (see test_gmb_audit4_pdf_text.py): nothing is replaced.
             assert "Salon ₹" in text and "\ufffd" not in text and "can't display" not in text
     finally:

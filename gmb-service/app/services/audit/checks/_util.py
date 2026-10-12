@@ -77,6 +77,15 @@ def band(value: float, *, pass_at: float, partial_at: float) -> Outcome:
     return Outcome.FAIL
 
 
+_OPEN_STATUS_WORDS = {"OPEN": "open", "CLOSED_PERMANENTLY": "permanently closed", "CLOSED_TEMPORARILY": "temporarily closed"}
+
+
+def open_status_words(status: str) -> str:
+    """Google's open-status code in words for evidence lines; any other code is shown as Google sent it.
+    The code itself stays in the evidence values (`open_status`)."""
+    return _OPEN_STATUS_WORDS.get(status, f"{status} (Google's open status)")
+
+
 def na(detail: str | None = None) -> Result:
     return Result(Outcome.NA, detail)
 

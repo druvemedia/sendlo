@@ -15,6 +15,7 @@ from app.services.audit.checks._util import (
     na,
     norm,
     observed,
+    open_status_words,
     pct,
 )
 from app.services.audit.registry import Domain, Outcome, Result, Severity, check
@@ -85,7 +86,7 @@ def prf_005(snap: AuditSnapshot) -> Result:
     letters = [c for c in d if c.isalpha()]
     caps = round(100 * sum(c.isupper() for c in letters) / len(letters)) if letters else 0
     bad = bool(terms) or caps >= 30
-    return Result(Outcome.PARTIAL if bad else Outcome.PASS, f"Promotional terms: {', '.join(terms) or 'none'}; capitals {caps}%",
+    return Result(Outcome.PARTIAL if bad else Outcome.PASS, f"Sales words found: {', '.join(terms) or 'none'}; {caps}% of letters in capitals",
                   {"promotional_terms": terms, "caps_ratio": caps}, confidence=0.7)
 
 
@@ -94,7 +95,7 @@ def prf_005(snap: AuditSnapshot) -> Result:
        evidence=("has_primary_phone",), recommendation="Add a primary phone number to your Google profile.", sources=P)
 def prf_006(snap: AuditSnapshot) -> Result:
     ok = bool(snap.profile.primary_phone)
-    return Result(Outcome.PASS if ok else Outcome.FAIL, "Primary phone set" if ok else "No primary phone", {"has_primary_phone": ok})
+    return Result(Outcome.PASS if ok else Outcome.FAIL, "Main phone number listed" if ok else "No main phone number", {"has_primary_phone": ok})
 
 
 @check("PRF_007", domain=_D, area="PROFILE", severity=Severity.MEDIUM, title="Phone number looks valid",
@@ -112,7 +113,7 @@ def prf_007(snap: AuditSnapshot) -> Result:
        evidence=("has_website",), recommendation="Add your website to your Google profile.", sources=P)
 def prf_008(snap: AuditSnapshot) -> Result:
     ok = bool(snap.profile.website)
-    return Result(Outcome.PASS if ok else Outcome.FAIL, "Website set" if ok else "No website", {"has_website": ok})
+    return Result(Outcome.PASS if ok else Outcome.FAIL, "Website listed" if ok else "No website", {"has_website": ok})
 
 
 @check("PRF_009", domain=_D, area="PROFILE", severity=Severity.MEDIUM, title="Website link uses HTTPS",
@@ -123,7 +124,7 @@ def prf_009(snap: AuditSnapshot) -> Result:
     if not w:
         return na()
     ok = w.lower().startswith("https://")
-    return Result(Outcome.PASS if ok else Outcome.FAIL, "Website link uses HTTPS" if ok else "Website link does not use HTTPS", {"https": ok})
+    return Result(Outcome.PASS if ok else Outcome.FAIL, "Your website link is secure (https)" if ok else "Your website link isn't secure (no https)", {"https": ok})
 
 
 @check("PRF_010", domain=_D, area="PROFILE", severity=Severity.LOW, title="Website is the business's own site",
@@ -135,7 +136,7 @@ def prf_010(snap: AuditSnapshot) -> Result:
     if not h:
         return na()
     social = any(h == s or h.endswith("." + s) for s in SOCIAL_HOSTS)
-    return Result(Outcome.PARTIAL if social else Outcome.PASS, f"Website host: {h}", {"website_host": h, "social_or_link_page": social})
+    return Result(Outcome.PARTIAL if social else Outcome.PASS, f"Your website: {h}", {"website_host": h, "social_or_link_page": social})
 
 
 @check("PRF_011", domain=_D, area="PROFILE", severity=Severity.CRITICAL, title="Address or service area is defined",
@@ -145,7 +146,7 @@ def prf_010(snap: AuditSnapshot) -> Result:
 def prf_011(snap: AuditSnapshot) -> Result:
     p = snap.profile
     ok = p.has_storefront_address or p.service_area_places > 0
-    return Result(Outcome.PASS if ok else Outcome.FAIL, "Location defined" if ok else "Neither address nor service area set",
+    return Result(Outcome.PASS if ok else Outcome.FAIL, "Your location is set" if ok else "Neither an address nor a service area is set",
                   {"has_address": p.has_storefront_address, "service_area_places": p.service_area_places})
 
 
@@ -169,7 +170,7 @@ def prf_012(snap: AuditSnapshot) -> Result:
        recommendation="List the towns or areas you serve.", sources=P)
 def prf_013(snap: AuditSnapshot) -> Result:
     if not snap.profile.service_area_type:
-        return na("Not a service-area business")
+        return na("Your profile isn't set up as a business that visits customers")
     n = snap.profile.service_area_places
     return Result(Outcome.PASS if n else Outcome.FAIL, f"{n} service areas listed", {"service_area_places": n})
 
@@ -190,7 +191,7 @@ def prf_014(snap: AuditSnapshot) -> Result:
 def prf_015(snap: AuditSnapshot) -> Result:
     d = snap.profile.opening_date
     if d and d > snap.as_of.date():
-        return observed(f"Opening date is in the future ({d.isoformat()}) — pre-launch profile", opening_date=d.isoformat())
+        return observed(f"Opening date is in the future ({d.isoformat()}), so the business hasn't opened yet", opening_date=d.isoformat())
     return Result(Outcome.PASS if d else Outcome.FAIL, f"Opening date: {d.isoformat()}" if d else "No opening date",
                   {"opening_date": d.isoformat() if d else None})
 
@@ -330,7 +331,7 @@ def hrs_007(snap: AuditSnapshot) -> Result:
         return Result(Outcome.UNKNOWN, "Open status not reported")
     closed = status.startswith("CLOSED")
     bad = closed and snap.profile.has_regular_hours
-    return Result(Outcome.PARTIAL if bad else Outcome.PASS, f"Status {status}; regular hours {'set' if snap.profile.has_regular_hours else 'not set'}",
+    return Result(Outcome.PARTIAL if bad else Outcome.PASS, f"Google shows the business as {open_status_words(status)}; regular hours {'set' if snap.profile.has_regular_hours else 'not set'}",
                   {"open_status": status, "has_regular_hours": snap.profile.has_regular_hours})
 
 
@@ -349,10 +350,10 @@ def _set_ids(snap) -> set[str]:
 def _group_check(snap: AuditSnapshot, predicate, label: str) -> Result:
     group = [a for a in _available(snap) if predicate(a)]
     if not group:
-        return na(f"No {label} attributes available for this category")
+        return na(f"Google offers no {label} details for your category")
     answered = sum(1 for a in group if a.name in _set_ids(snap))
     outcome = Outcome.PASS if answered else Outcome.FAIL
-    return Result(outcome, f"{answered} of {len(group)} {label} attributes answered", {"answered": answered, "available": len(group)}, confidence=0.7)
+    return Result(outcome, f"{answered} of {len(group)} {label} details answered", {"answered": answered, "available": len(group)}, confidence=0.7)
 
 
 def _is_accessibility(a) -> bool:
@@ -376,7 +377,7 @@ def _is_service_option(a) -> bool:
        evidence=("set_count",), recommendation="Answer the attributes that apply to your business in your Google profile.", sources=A)
 def att_001(snap: AuditSnapshot) -> Result:
     n = len(_set_ids(snap))
-    return Result(Outcome.PASS if n else Outcome.FAIL, f"{n} attributes set", {"set_count": n})
+    return Result(Outcome.PASS if n else Outcome.FAIL, f"{n} profile details answered", {"set_count": n})
 
 
 @check("ATT_002", domain=_D, area="ATTRIBUTES", severity=Severity.MEDIUM, title="Attribute coverage",
@@ -386,12 +387,12 @@ def att_001(snap: AuditSnapshot) -> Result:
 def att_002(snap: AuditSnapshot) -> Result:
     avail = _available(snap)
     if not avail:
-        return na("No attributes available")
+        return na("Google offers no profile details for this profile")
     answered = sum(1 for a in avail if a.name in _set_ids(snap))
     c = pct(answered, len(avail))
     outcome = Outcome.PASS if c >= 50 else Outcome.PARTIAL if c >= 20 else Outcome.FAIL
     unanswered = [a.display_name or a.name.replace("_", " ") for a in avail if a.name not in _set_ids(snap)]
-    return Result(outcome, f"{answered} of {len(avail)} available attributes answered ({c}%)",
+    return Result(outcome, f"{answered} of {len(avail)} available profile details answered ({c}%)",
                   {"answered": answered, "available": len(avail), "coverage_pct": c, "unanswered_examples": unanswered[:10]})
 
 
@@ -445,5 +446,5 @@ def att_007(snap: AuditSnapshot) -> Result:
     if not urls:
         return na()
     empty = sum(1 for v in urls if not v.has_value)
-    return Result(Outcome.PASS if not empty else Outcome.PARTIAL, f"{len(urls)} link attributes, {empty} empty",
+    return Result(Outcome.PASS if not empty else Outcome.PARTIAL, f"{len(urls)} link{'' if len(urls) == 1 else 's'} added, {empty} empty",
                   {"url_attributes": len(urls), "empty_url_attributes": empty})
