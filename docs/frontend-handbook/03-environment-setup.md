@@ -121,6 +121,25 @@ EXPO_PUBLIC_INSTAGRAM_OAUTH_REDIRECT_SCHEME=sendlo://instagram/callback
 EXPO_PUBLIC_RAZORPAY_KEY_ID=<razorpay-key-id>
 ```
 
+**Which host reaches your local backend** (added 2026-10-12). Nginx is published on host port
+`${NGINX_HTTP_PORT:-8010}` (`docker-compose.yml`). The root `.env.example` that the backend README tells you
+to copy sets `NGINX_HTTP_PORT=80`, so the gateway is on port 80 with the documented setup, and on `8010` if
+no root `.env` sets the variable. Ask whoever runs the backend which one applies. `<port>` below is that
+value; omit `:<port>` when it's 80.
+
+| Where the app runs | Base URL to use for the local gateway |
+|---|---|
+| iOS Simulator | `http://localhost:<port>` (the simulator shares the Mac's network) |
+| Android Emulator (AVD) | `http://10.0.2.2:<port>` (`10.0.2.2` is the emulator's alias for the host machine; `localhost` is the emulator itself) |
+| Physical device on the same Wi-Fi | `http://<your-machine-LAN-IP>:<port>`, and allow the port through the host firewall |
+
+These are local-dev URLs over plain HTTP. Android blocks cleartext HTTP by default and iOS App Transport
+Security blocks it too, so a development build needs the platform exception (Expo config plugin / dev
+client settings); confirm against your Expo SDK's docs. Never ship that exception in a release build, and
+never point a release build at anything but `https://api.sendlo.app`. OAuth flows that redirect through
+the backend (Instagram, GMB) also need the backend's own redirect URIs configured for the host you use;
+Google and Meta will not redirect to `10.0.2.2` or a LAN IP unless that exact URI is registered.
+
 ```bash
 # .env.production  (host verified live 2026-10-03 — see §3.1)
 EXPO_PUBLIC_API_URL=https://api.sendlo.app
@@ -191,7 +210,7 @@ each service's environment.
   ([integration ch12](../frontend-integration/12-whatsapp-service.md#realtime)).
 - No feature-flag service URL/key — the backend's only "feature flags" are its own internal `.env`
   toggles (e.g. `REQUIRE_INSTAGRAM_CONNECTION`); your frontend learns their *effect* at runtime through
-  the capability-gate error codes (see [Chapter 4](04-authentication-guide.md#capability-gates)), not
+  the capability-gate error codes (see [Chapter 4](04-authentication-guide.md#411-capability-gates)), not
   by reading a flag itself.
 - No **third-party** analytics/tracking SDK key (Mixpanel/Amplitude/GA-style) tied to a Sendlo backend
   service — if you add one of those, it's a frontend-only concern, unconnected to any backend endpoint.

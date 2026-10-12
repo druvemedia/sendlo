@@ -75,6 +75,17 @@ Rollout, in a quiet window (no post publish or series run due; review sync betwe
 
 Rollback: redeploy the previous commit and recreate the same 8 services.
 
+### Verified 2026-10-12 (repository audit)
+
+- `GET /health` always returns HTTP 200; `data.status` is `healthy`/`degraded`. The Docker API
+  healthcheck (`curl -f`) therefore never reports a degraded dependency.
+- Workers expose liveness only, through `/tmp/worker_healthy` (15 s touch, 60 s staleness).
+- Consumers log `dlq.depth` at startup; there is no continuous queue-depth metric.
+- `ENABLE_METRICS`/`ENABLE_TRACING` call no-op hooks; `ENABLE_RATE_LIMIT`/`ENABLE_REDIS_CACHE`/
+  `ENABLE_ANALYTICS` are never read.
+
+Operational detail: [`docs/operations/runbook.md` §5–7](../operations/runbook.md#5-health-signals).
+
 ## 2. Target observability stack
 
 This is filling in an existing, already-wired hook — not introducing a

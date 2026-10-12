@@ -142,6 +142,13 @@ type DeviceCredential =
   | { endpoint: string; keys: { p256dh: string; auth: string } }; // WEB (PushSubscription.toJSON() shape)
 ```
 
+> **Native tokens only (added 2026-10-12).** iOS delivery goes **directly to APNs** and Android to FCM
+> HTTP v1 (`app/providers/apns.py`, `fcm_android.py`); there is no Expo-push or FCM-for-iOS path. Send the
+> raw APNs token for `IOS` and the FCM registration token for `ANDROID`. In Expo that is
+> `getDevicePushTokenAsync()`, **not** `getExpoPushTokenAsync()`. The server does not validate the
+> `credential` contents, so a wrong token type is accepted here and only fails, silently, at send time.
+> See [handbook ch15 §15.9](../frontend-handbook/15-mobile-integration.md#159-push-notifications-which-token-to-register).
+
 Re-registering the same `(your JWT's user, device_id)` **upserts in place** — call this again whenever a
 token rotates (APNs/FCM tokens do rotate) rather than trying to delete-then-recreate; the server also
 auto-revalidates a previously-invalidated token on re-registration (see "why a token stops working"

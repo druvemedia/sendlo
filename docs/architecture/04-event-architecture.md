@@ -55,7 +55,12 @@ producer or a new consumer never requires touching any other producer or
 consumer, since the exchange is topic-routed and the registry is purely
 additive.
 
-## 2. Current event catalog (32 events, verified from `EVENT_REGISTRY`)
+## 2. Current event catalog (52 events, verified from `EVENT_REGISTRY`)
+
+> **Re-verified 2026-10-12 at `ee0f90d`** (SENDLO-BACKEND-DOC-AUDIT-1): `EVENT_REGISTRY` has 52 entries.
+> The rows down to "Entitlement" list 35 events (the earlier "32" heading undercounted them) and are
+> unchanged; the WhatsApp (2) and Review Collector (15) rows were added (35 + 2 + 15 = 52). Producer → queue → consumer topology,
+> queue names and DLQs are in [`docs/operations/runbook.md` §4](../operations/runbook.md#4-rabbitmq-topology).
 
 | Domain | Events |
 |---|---|
@@ -70,6 +75,9 @@ additive.
 | Subscription (v2) | `subscription.created`, `subscription.activated`, `subscription.renewed`, `subscription.cancelled`, `subscription.expired` |
 | Trial | `trial.started`, `trial.ended` |
 | Entitlement | `entitlement.changed`, `plan.free_changed` |
+| WhatsApp inbound | `whatsapp_message.received`, `whatsapp_message.status_updated` (published by webhook-service's outbox worker) |
+| Review Collector (customer funnel) | `review.page_viewed`, `review.session_started`, `review.rating_selected`, `review.service_selected`, `review.question_answered`, `review.questionnaire_completed`, `review.private_feedback_submitted`, `review.review_collected`, `review.review_generated`, `review.review_generation_failed`, `review.review_edited`, `review.review_copied`, `review.google_redirected` |
+| Review Collector (config-time) | `review.questionnaire_published`, `review.niche_questionnaire_published` |
 
 Every `subscription.*` and `entitlement.changed` event already carries a
 full "billing-fact snapshot" (plan name, billing interval, amount,
@@ -84,11 +92,16 @@ change or be deleted later.
 
 | Consumer | Bound events |
 |---|---|
-| `instagram-service` (4 workers) | `automation.matched`, `workflow.published`, `instagram_message.received`, `instagram_postback.received`, `entitlement.changed` |
+| `instagram-service` (4 workers) | `automation.matched`, `workflow.published`, `instagram_message.received`, `instagram_postback.received`, `entitlement.changed`, `plan.free_changed` |
 | `automation-service` (2 workers) | `comment.received`; `capability.changed`, `instagram_status.changed`, `entitlement.changed`, `plan.free_changed` |
 | `usage-service` | `automation.matched`, `dm.sent`, `public_reply.sent` |
-| `analytics-service` | all 27 events except the 5 GMB/`link.clicked`/reserved ones (full list in `00-current-state.md`) |
+| `analytics-service` | 28 events (`SUBSCRIBED_EVENT_NAMES` in `analytics-service/app/services/event_mapper.py`) — no `review.*`, `gmb.*`, `whatsapp_*`, `capability.changed`, `entitlement.changed`, `plan.free_changed`, `public_reply.sent` or `link.clicked` |
 | `notification-service` | 17 events, but only `workflow_step.failed` currently produces output (see §4) |
+| `whatsapp-service` | `whatsapp_message.received`, `whatsapp_message.status_updated` |
+| *(none)* | `gmb.review.discovered` — a durable queue is pre-declared by `gmb-review-sync-worker` but **nothing consumes it**, so it grows without bound (runbook §4). `gmb.status.changed`, all `review.*` and `link.clicked` have no bound queue at all and are dropped by the broker. |
+
+*(Consumer map re-verified 2026-10-12 at `ee0f90d`; it previously omitted `whatsapp-service`, the watermark
+consumer's `plan.free_changed` binding, and said analytics consumed 27 events.)*
 
 ## 4. Design gap this exposes, and how the target design closes it
 

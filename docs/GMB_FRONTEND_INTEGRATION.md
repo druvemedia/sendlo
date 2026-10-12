@@ -1927,7 +1927,7 @@ Architecture, check catalogue, scoring and retention: see [`GMB_AUDIT_ARCHITECTU
 
 | Method | Path | Rate limit | Success |
 |---|---|---|---|
-| POST | `/gmb/audits` body `{"location_id": "<uuid>"}` (any other field → 422) | 5/60s per user (`gmb-audit-create`) | **202**, `data` = audit + `created: true\|false` |
+| POST | `/gmb/audits` body `{"location_id": "<uuid>"}` (any other field → 422) | 5/60s per client IP (`gmb-audit-create`) | **202**, `data` = audit + `created: true\|false` |
 | GET | `/gmb/audits/{audit_id}` | — | 200, `data` = audit |
 | GET | `/gmb/audits/{audit_id}/findings?domain=&outcome=` | — | 200, `data` = `{audit_id, status, count, findings[]}` |
 
@@ -1993,7 +1993,7 @@ Both endpoints are authenticated. Ownership is resolved server-side from the JWT
 | Method | Path | Rate limit | Success |
 |---|---|---|---|
 | GET | `/gmb/audits?location_id=&status=&page=1&page_size=20` | — | 200, `data` = history items, `metadata.page/page_size/total` |
-| GET | `/gmb/audits/{audit_id}/report.pdf` | 20/60s per user (`gmb-audit-report`) | 200 `application/pdf` (binary, `Content-Disposition: attachment; filename="sendlo-gmb-audit-YYYY-MM-DD.pdf"`, `Cache-Control: no-store`) |
+| GET | `/gmb/audits/{audit_id}/report.pdf` | 20/60s per client IP (`gmb-audit-report`) | 200 `application/pdf` (binary, `Content-Disposition: attachment; filename="sendlo-gmb-audit-YYYY-MM-DD.pdf"`, `Cache-Control: no-store`) |
 
 **History**
 

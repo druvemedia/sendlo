@@ -32,7 +32,7 @@ stateDiagram-v2
 ```
 
 Step-by-step API calls (bodies/responses fully specified in
-[Chapter 5 §Registration](05-api-integration-guide.md#registration)):
+[Chapter 5 §Registration](05-api-integration-guide.md#post-authregisterstart)):
 
 1. `POST /register/start {name, email XOR phone}` → `{registration_id, next_step: "verify_otp"}`
 2. `POST /register/verify-otp {registration_id, channel, code}` → `{next_step}` — either
@@ -180,6 +180,13 @@ screen) on:
 
 Do **not** auto-logout on a `401` from an ordinary business endpoint before attempting exactly one
 silent refresh — an expired access token is the expected common case, not a security event.
+
+**Server-side revocation is not instant for access tokens.** Logout, revoke-all, password reset/change and
+admin suspension revoke *refresh* tokens/sessions only; an access token that was already issued keeps
+working on every service until its own `exp` (default 15 minutes), because services verify the JWT
+without a session lookup. Clear tokens locally first; see
+[Chapter 15 §15.10](15-mobile-integration.md#1510-session-lifetime-and-what-logged-out-means-server-side)
+for the full table. *(Added 2026-10-12, verified against `shared-lib/sendlo_shared/security/dependencies.py`.)*
 
 ## 4.10 Device sessions ("your devices")
 

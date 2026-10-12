@@ -7,6 +7,32 @@
 
 ---
 
+## 2026-10-12 — Backend-wide documentation coverage audit (SENDLO-BACKEND-DOC-AUDIT-1)
+
+**Backend change:** none (documentation only), verified at `main` @ `ee0f90d`. Report and coverage
+matrix: [`audits/backend-documentation-coverage.md`](audits/backend-documentation-coverage.md).
+
+**Breaking for already-in-progress client builds:** none. No contract changed. Clarifications that client
+code should act on:
+- iOS push must register the **native APNs token** (`getDevicePushTokenAsync`), not an Expo or
+  FCM-on-iOS token (handbook ch15 §15.9).
+- Access tokens remain valid until `exp` after logout or revoke-all (ch15 §15.10).
+- All rate limits are per client IP; GMB audit limits were wrongly documented as "per user".
+- There is no self-service account deletion endpoint (ch15 §15.12, ch18).
+
+**Docs added:** `README.md` (docs entry point), `audits/backend-documentation-coverage.md`,
+`operations/configuration-reference.md` (every setting, generated from code),
+`operations/runbook.md` (processes, migrations and heads, RabbitMQ topology, health, troubleshooting).
+
+**Docs updated:** handbook `03` (emulator/simulator/device networking), `04` (revocation note), `15`
+(§15.9–15.14), `18` (status rows), `23` (+19 GMB routes, 450 total); integration `00` (object storage),
+`11` (native push tokens); `GMB_AUDIT_ARCHITECTURE.md` and `GMB_FRONTEND_INTEGRATION.md` (rate-limit
+keying); architecture `00`, `04`, `09`, `12`, `README`; root `README.md`; `infra/nginx/README.md`;
+`ai-lib/README.md`. Four pre-existing broken anchors fixed: handbook `03` (→ ch04 §4.11) and `04`
+(→ ch05 `register/start`), integration `00` (§2.4 storage, ch01 §9 capability gate).
+
+---
+
 ## 2026-10-03 — Mobile documentation remediation (Phases A–D)
 
 **Backend change:** none in this pass (documentation only). Verified against `main` @ `9ce9b53`, then

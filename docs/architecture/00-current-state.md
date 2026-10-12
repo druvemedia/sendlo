@@ -2,18 +2,30 @@
 
 This is a code-verified inventory of the Sendlo backend as it exists today
 (audited 2026-08-22). It supersedes `docs/architecture.md`, which describes
-only 6 of the 10 services that now exist and is kept as historical record,
+only 6 of the 12 services that now exist and is kept as historical record,
 not current fact.
+
+> **Re-verified 2026-10-12 at `ee0f90d`** (SENDLO-BACKEND-DOC-AUDIT-1, repository-only — no runtime
+> was inspected). Corrected here: service count (12 + `ai-lib`), the diagram, each service's host-port /
+> exposure column (usage, notification, whatsapp and review are **publicly routed by Nginx**, not
+> internal-only), gmb-service's status, the analytics event count (28), MinIO's buckets, and the
+> integrations table. The full route/config/worker/event accounting behind this document is in
+> [`docs/audits/backend-documentation-coverage.md`](../audits/backend-documentation-coverage.md);
+> operations detail is in [`docs/operations/`](../operations/runbook.md).
 
 ## 1. System at a glance
 
 Sendlo today automates one thing end-to-end in production — **"comment a
 keyword on an Instagram post → receive a DM"** — plus billing, and has a
-second automation surface (GMB review-reply) mid-rollout. It is 10
+second automation surface (GMB review-reply) mid-rollout. It is 12
 independently-deployable FastAPI microservices sharing one Postgres
 instance (one schema per service), one RabbitMQ broker (one topic
-exchange), one Redis instance, and a shared library (`sendlo_shared`) that
-prevents the ten services from drifting into ten different conventions.
+exchange), one Redis instance, one MinIO instance, a shared library
+(`sendlo_shared`) that keeps the services on the same conventions, and a
+provider-neutral AI library (`ai-lib` / `sendlo_ai`) used by gmb-service and
+review-service. *(2026-10-12: GMB is now a broad surface — review replies,
+Local Posts, schedules/series, deep audits — and Review Collector and the
+WhatsApp inbox also exist; see §2.)*
 
 ```mermaid
 flowchart TB
@@ -26,7 +38,7 @@ flowchart TB
 
     Nginx["Nginx\n(single public entry point)"]
 
-    subgraph Services["FastAPI services (10)"]
+    subgraph Services["FastAPI services (12)"]
         Auth[auth-service :8015]
         IG[instagram-service :8016]
         Auto[automation-service :8017]
@@ -37,27 +49,29 @@ flowchart TB
         GMB[gmb-service :8022]
         Usage[usage-service]
         Notif[notification-service]
+        WA[whatsapp-service :8025]
+        Review[review-service :8026]
     end
 
-    PG[(PostgreSQL\n10 schemas, 1 instance)]
+    PG[(PostgreSQL\n12 schemas, 1 instance)]
     Redis[(Redis)]
     MQ[[RabbitMQ\nsendlo.events exchange]]
-    MinIO[(MinIO\navatars only)]
+    MinIO[(MinIO\navatars, business-images,\ngmb-logos, gmb-post-images)]
 
     Client -->|HTTPS| Nginx
     Meta -->|webhook| Nginx
     Razorpay -->|webhook| Nginx
 
-    Nginx --> Auth & IG & Auto & Webhook & Pay & Analytics & Admin & GMB & Usage & Notif
+    Nginx --> Auth & IG & Auto & Webhook & Pay & Analytics & Admin & GMB & Usage & Notif & WA & Review
 
     IG <-->|OAuth/Graph API| Meta
     GMB <-->|OAuth/My Business API| Google
     Pay <-->|OAuth/API| Razorpay
 
-    Auth & IG & Auto & Webhook & Pay & Analytics & Admin & GMB & Usage & Notif --> PG
-    Auth & IG & Auto & Webhook & Pay & Analytics & Admin & GMB & Usage & Notif --> Redis
-    Auth & IG & Auto & Webhook & Pay & Analytics & Admin & GMB & Usage & Notif -.-> MQ
-    Auth --> MinIO
+    Auth & IG & Auto & Webhook & Pay & Analytics & Admin & GMB & Usage & Notif & WA & Review --> PG
+    Auth & IG & Auto & Webhook & Pay & Analytics & Admin & GMB & Usage & Notif & WA & Review --> Redis
+    Auth & IG & Auto & Webhook & Pay & Analytics & Admin & GMB & Usage & Notif & WA & Review -.-> MQ
+    Auth & GMB & Review --> MinIO
 ```
 
 ## 2. Service inventory
@@ -69,13 +83,14 @@ flowchart TB
 | `automation-service` | 8017 | Automation rule CRUD, keyword matching, workflow **definition**/authoring, message templates | `automation` | Mature | **Yes** | With care; `automation.matched`/`workflow.published` have real consumers |
 | `webhook-service` | 8018 | Meta webhook signature verification + durable outbox → events | `webhook` | Mature, stable, narrow | **Yes** — Meta's only entry point | Low risk to extend (new event types), high risk to touch ingestion path |
 | `payment-service` | 8019 | Razorpay billing: checkout, subscriptions, invoices, refunds, plan/feature catalog | `payment` | Mature, has its own RUNBOOK | **Yes — real money** | Only with the RUNBOOK's operational discipline in mind |
-| `analytics-service` | 8020 | Consumes 27 event types, aggregates daily creator + platform metrics | `analytics` | Mature | Moderate — reporting only, not on any write path | Safe to extend (new consumed events), never safe to make it a dependency of a write path |
+| `analytics-service` | 8020 | Consumes 28 event types, aggregates daily creator + platform metrics | `analytics` | Mature | Moderate — reporting only, not on any write path | Safe to extend (new consumed events), never safe to make it a dependency of a write path |
 | `admin-service` | 8021 | Admin auth/RBAC, thin audited proxy to every service's `/internal/*` | `admin` | Mature | Moderate — internal tooling, not creator-facing | Safe to extend |
-| `gmb-service` | 8022 | Google Business Profile OAuth, location discovery, review sync (read-only) | `gmb` | **In progress** — Phase 1+2 of a longer plan; Phase 3/5/6 (AI reply, publishing) not built | Low today (no automated Google-facing writes yet) | Safe, but see risk below (legacy API access pending Google approval) |
-| `usage-service` | — (internal only) | Records/reports plan-usage consumption; not on the enforcement hot path | `usage` | Mature, narrower scope than its name suggests | Low — reporting only | Safe to extend |
-| `notification-service` | — (internal only) | Templates, rules, deliveries, campaigns, preferences, device tokens across email/in-app/push | `notification` | Code mature; **product integration thin** (see §7) | Low today (few live triggers) | Safe to extend — this is the natural place to wire new event→notification rules |
-| `whatsapp-service` | — (internal only, Nginx `/api/v1/whatsapp`) | Manual WhatsApp Business account connection, authenticated inbox/manual-reply, **durable queued outbound delivery** (`POST …/messages` → `201` + `QUEUED` row, delivered by `whatsapp-outbound-worker`; per-send status via `GET …/outbound/{id}`), realtime WebSocket stream; consumes `whatsapp_message.received` / `whatsapp_message.status_updated` | `whatsapp` | In progress — Phase 1A–1D + H3 outbound queue (`590a39a`) | Low today | Safe to extend — but note `POST …/messages` changed from a synchronous `200` + message to `201` + queued-send in `590a39a` (see `docs/frontend-integration/12-whatsapp-service.md`) |
-| `review-service` | — (internal only; Nginx `/api/v1/review` on the catch-all vhost + `/api/v1/r/*` on the `sendlo.one` vhost) | **Review Collector (RC-1 + RC-2 + RC-2 AI + RC-3 + RC-4 + RC-5 + RC-6):** businesses, versioned business context (owner + super-admin provenance), locations, campaigns (opaque public token); server-owned state machine — rating flow (RC-1) extended on the 4-5★ branch with a **data-driven niche/service/questionnaire engine** (RC-2): immutable `question_set_versions` pinned per session, service adopt-list per business, service-specific questions, answer validation + completion. **RC-2 AI** adds config-time questionnaire draft generation: a provider-abstracted generator (deterministic `template` provider ships; real LLM pending) drafts a DRAFT version, a human publishes it, and a business can have its own per-`(business, service)` questionnaire override resolved ahead of the global template. The generator is never invoked in the public flow. **RC-3** adds the two terminal steps of the same machine: `POST /r/{token}/feedback` (1-3★ / PRIVATE → `private_feedback`, `PRIVATE_FEEDBACK_SUBMITTED`) and `POST /r/{token}/words` (4-5★ / GOOGLE, after `QUESTIONNAIRE_COMPLETED` → `review_collections` holding the customer's own words as source content, `REVIEW_COLLECTED`); customer text is stored verbatim (`.strip()` only), never logged or put on the bus. **RC-4** adds customer-triggered AI review generation for the GOOGLE route only (`POST /r/{token}/review` + `/regenerate` + `GET` + `PUT /review/text`): a provider-abstracted `ReviewGenerator` (deterministic `template` stub ships; real LLM pending) turns the server-derived source (pinned questionnaire + answers + RC-3 words + business context) into a review; each attempt is an immutable `generated_reviews` row, `is_current` points at the latest success, customer edits live in `edited_text` separate from the immutable `generated_text` and the RC-3 `customer_words`. No new session state — a generation failure leaves `REVIEW_COLLECTED` untouched. **RC-5** adds the customer flow after generation (`POST /r/{token}/review/copy` + `/review/redirect` + `GET /review/handoff`): `/copy` returns the effective text (edit if present, else AI text) and records it; `/redirect` returns the campaign's configured Google review URL as JSON (client navigates — no HTTP 302) and records the handoff, snapshotting the URL. **Sendlo never submits to Google** — no Google API/OAuth/SDK/auto-post. One `review_handoffs` row per session, atomic `INSERT … ON CONFLICT` upsert for the copy/redirect counters; no new session state, no `review_sessions` write. Publishes 14 `review.*` events (13 funnel + `review.questionnaire_published`) via a transactional outbox. **RC-6** adds a **read-only owner analytics** surface — `GET /api/v1/review/analytics/{overview,funnel,campaigns,timeseries,ratings,services}` (creator JWT, scoped by `business.user_id`) computed **live** from review-service's own operational tables (no `analytics-service`, no new event, no worker): funnel counts, conversions, rating distribution, per-service and per-campaign performance, daily timeseries; UTC day buckets; content-free (counts/categories/dates only). **RC-7** adds operational retention via a dedicated `review-retention-worker` (Postgres-only): once past `retention_anchor_at + REVIEW_RETENTION_REDACT_AFTER_DAYS` (default 90d) a session's customer free-text (`customer_words`, `feedback_text`, `session_answers.text_value`, `generated_text`, `edited_text`) and weak identifiers (`ip_hash`/`device`/`referrer`/`session_token`) are redacted in place — **no session row is deleted**, so every RC-6 number stays computable (`reviews_edited` re-anchored on `edited_at`); plus pruning of `review_outbox` rows PUBLISHED > 14d (PENDING/FAILED retained). **RC-8** is two narrow, audit-driven fixes: RC-3's `/feedback`/`/words` completion now catches the `IntegrityError` a genuinely concurrent duplicate submission can raise (mirroring RC-4's existing race-handling pattern) so the losing request gets the documented idempotent 200 instead of a 500; `review-retention-worker`'s heartbeat now reflects real Postgres reachability (`is_healthy=database.check_connection`) instead of always reporting healthy. No schema, API, event, or route change. **RC-9** adds two narrow worker-operations fixes: `GET /health`'s `dependencies` gains an `outbox_publishing` boolean (threshold-based on `review_outbox` FAILED-row count and oldest-PENDING age, folded into the existing endpoint — no new route); both `review-event-publisher` and `review-retention-worker` now trap `SIGTERM` locally (`loop.add_signal_handler`, no `shared-lib` change) so `docker stop` triggers their existing graceful-shutdown path instead of an OS hard-kill. No Google API, no OAuth | `review` | **In progress** — RC-1…RC-9 of a longer plan (`docs/REVIEW_COLLECTOR_RC0_AUDIT.md`) | Low today | Safe to extend |
+| `gmb-service` | 8022 | Google Business Profile OAuth, location discovery, review sync, AI review-reply generation + publish (manual and consented `AUTO_4_5`), owner services, location logo, Local Posts (generate/edit/approve/publish/schedule/recurring series, optional AI images), owner-verified publication checks, deep audits (history, PDF report, Action Center, recurring schedules), guarded Places client (off) — 73 HTTP routes, 7 workers (re-verified 2026-10-12) | `gmb` | **Active, flag-gated** — several capabilities are off by default (`GMB_POST_IMAGE_MODE`, `GMB_POST_AUTO_APPROVAL_ENABLED`, `GMB_AUDIT_SCHEDULES_ENABLED`, `GMB_AUDIT_PERFORMANCE_ENABLED`, `GMB_PLACES_ENABLED`; see `docs/operations/configuration-reference.md` §4) | **Yes** — performs Google-facing writes (reply/post publish, unpublish, update) | With care; Google API access is per Cloud project and environment-specific (see `docs/GMB_FRONTEND_INTEGRATION.md`, `docs/GMB_AUDIT_ARCHITECTURE.md`) |
+| `usage-service` | — (no direct dev port; public via Nginx `/api/v1/usage`) | Records/reports plan-usage consumption; not on the enforcement hot path | `usage` | Mature, narrower scope than its name suggests | Low — reporting only | Safe to extend |
+| `notification-service` | — (no direct dev port; public via Nginx `/api/v1/notifications`) | Templates, rules, deliveries, campaigns, preferences, device tokens across email/in-app/push | `notification` | Code mature; **product integration thin** (see §7) | Low today (few live triggers) | Safe to extend — this is the natural place to wire new event→notification rules |
+| `whatsapp-service` | 8025 (dev); public via Nginx `/api/v1/whatsapp` + WebSocket `/api/v1/whatsapp/realtime/stream` | Manual WhatsApp Business account connection, authenticated inbox/manual-reply, **durable queued outbound delivery** (`POST …/messages` → `201` + `QUEUED` row, delivered by `whatsapp-outbound-worker`; per-send status via `GET …/outbound/{id}`), realtime WebSocket stream; consumes `whatsapp_message.received` / `whatsapp_message.status_updated` | `whatsapp` | In progress — Phase 1A–1D + H3 outbound queue (`590a39a`) | Low today | Safe to extend — but note `POST …/messages` changed from a synchronous `200` + message to `201` + queued-send in `590a39a` (see `docs/frontend-integration/12-whatsapp-service.md`) |
+| `review-service` | 8026 (dev); public via Nginx `/api/v1/review` on the catch-all vhost + `/api/v1/r/*` on the catch-all and `sendlo.one` vhosts | **Review Collector (RC-1 + RC-2 + RC-2 AI + RC-3 + RC-4 + RC-5 + RC-6):** businesses, versioned business context (owner + super-admin provenance), locations, campaigns (opaque public token); server-owned state machine — rating flow (RC-1) extended on the 4-5★ branch with a **data-driven niche/service/questionnaire engine** (RC-2): immutable `question_set_versions` pinned per session, service adopt-list per business, service-specific questions, answer validation + completion. **RC-2 AI** adds config-time questionnaire draft generation: a provider-abstracted generator (deterministic `template` provider ships; real LLM pending) drafts a DRAFT version, a human publishes it, and a business can have its own per-`(business, service)` questionnaire override resolved ahead of the global template. The generator is never invoked in the public flow. **RC-3** adds the two terminal steps of the same machine: `POST /r/{token}/feedback` (1-3★ / PRIVATE → `private_feedback`, `PRIVATE_FEEDBACK_SUBMITTED`) and `POST /r/{token}/words` (4-5★ / GOOGLE, after `QUESTIONNAIRE_COMPLETED` → `review_collections` holding the customer's own words as source content, `REVIEW_COLLECTED`); customer text is stored verbatim (`.strip()` only), never logged or put on the bus. **RC-4** adds customer-triggered AI review generation for the GOOGLE route only (`POST /r/{token}/review` + `/regenerate` + `GET` + `PUT /review/text`): a provider-abstracted `ReviewGenerator` (deterministic `template` stub ships; real LLM pending) turns the server-derived source (pinned questionnaire + answers + RC-3 words + business context) into a review; each attempt is an immutable `generated_reviews` row, `is_current` points at the latest success, customer edits live in `edited_text` separate from the immutable `generated_text` and the RC-3 `customer_words`. No new session state — a generation failure leaves `REVIEW_COLLECTED` untouched. **RC-5** adds the customer flow after generation (`POST /r/{token}/review/copy` + `/review/redirect` + `GET /review/handoff`): `/copy` returns the effective text (edit if present, else AI text) and records it; `/redirect` returns the campaign's configured Google review URL as JSON (client navigates — no HTTP 302) and records the handoff, snapshotting the URL. **Sendlo never submits to Google** — no Google API/OAuth/SDK/auto-post. One `review_handoffs` row per session, atomic `INSERT … ON CONFLICT` upsert for the copy/redirect counters; no new session state, no `review_sessions` write. Publishes 14 `review.*` events (13 funnel + `review.questionnaire_published`) via a transactional outbox. **RC-6** adds a **read-only owner analytics** surface — `GET /api/v1/review/analytics/{overview,funnel,campaigns,timeseries,ratings,services}` (creator JWT, scoped by `business.user_id`) computed **live** from review-service's own operational tables (no `analytics-service`, no new event, no worker): funnel counts, conversions, rating distribution, per-service and per-campaign performance, daily timeseries; UTC day buckets; content-free (counts/categories/dates only). **RC-7** adds operational retention via a dedicated `review-retention-worker` (Postgres-only): once past `retention_anchor_at + REVIEW_RETENTION_REDACT_AFTER_DAYS` (default 90d) a session's customer free-text (`customer_words`, `feedback_text`, `session_answers.text_value`, `generated_text`, `edited_text`) and weak identifiers (`ip_hash`/`device`/`referrer`/`session_token`) are redacted in place — **no session row is deleted**, so every RC-6 number stays computable (`reviews_edited` re-anchored on `edited_at`); plus pruning of `review_outbox` rows PUBLISHED > 14d (PENDING/FAILED retained). **RC-8** is two narrow, audit-driven fixes: RC-3's `/feedback`/`/words` completion now catches the `IntegrityError` a genuinely concurrent duplicate submission can raise (mirroring RC-4's existing race-handling pattern) so the losing request gets the documented idempotent 200 instead of a 500; `review-retention-worker`'s heartbeat now reflects real Postgres reachability (`is_healthy=database.check_connection`) instead of always reporting healthy. No schema, API, event, or route change. **RC-9** adds two narrow worker-operations fixes: `GET /health`'s `dependencies` gains an `outbox_publishing` boolean (threshold-based on `review_outbox` FAILED-row count and oldest-PENDING age, folded into the existing endpoint — no new route); both `review-event-publisher` and `review-retention-worker` now trap `SIGTERM` locally (`loop.add_signal_handler`, no `shared-lib` change) so `docker stop` triggers their existing graceful-shutdown path instead of an OS hard-kill. No Google API, no OAuth | `review` | **In progress** — RC-1…RC-9 of a longer plan (`docs/REVIEW_COLLECTOR_RC0_AUDIT.md`) | Low today | Safe to extend |
+| `ai-lib` (`sendlo_ai`) | n/a | Provider-neutral AI layer: OpenAI / Gemini / xAI text adapters, OpenAI / Gemini image adapters, sequential fallback router, error taxonomy. No prompts, no persistence, never reads env/DB itself | n/a | Active — installed into gmb-service and review-service images (`-e ../ai-lib`) | Indirectly (GMB/Review AI) | Additively; see `ai-lib/README.md` and `docs/AI_COMMON_ARCHITECTURE_AUDIT.md` |
 | `shared-lib` (`sendlo_shared`) | n/a | Config, DB, Redis, RabbitMQ, event bus, security, responses, logging, middleware, app factory | n/a | Mature | **Yes — every service depends on it** | Only additively; a breaking change here breaks every service at once |
 
 **Update (Phase 0B, CI Foundation):** a CI quality gate now exists —
@@ -130,10 +145,10 @@ All inter-service async communication flows through one topic exchange,
 **`sendlo.events`**, with one dead-letter exchange, **`sendlo.dlx`**. Every
 event is a typed Pydantic model in `shared-lib/sendlo_shared/event_bus/events.py`,
 registered in `EVENT_REGISTRY` by `event_name` (also the routing key). See
-`04-event-architecture.md` for the full catalog (32 events at the time of
-that doc; since extended additively — `whatsapp_message.*`, and seven
-`review.*` events: six customer-funnel events plus the config-time
-`review.questionnaire_published`) and how it extends to new domains. Idempotency is uniform: consumers acquire a
+`04-event-architecture.md` for the full catalog (52 events in `EVENT_REGISTRY`
+as of 2026-10-12, including 2 `whatsapp_message.*` and 15 `review.*`) and how it
+extends to new domains; queue names, DLQs and the producer → consumer map are in
+`docs/operations/runbook.md` §4. Idempotency is uniform: consumers acquire a
 Redis lock `event_processed:{queue_name}:{event_id}` (7-day TTL) before
 handling, released on failure so retried/redelivered messages aren't
 permanently blocked; `notification-service` deliberately opts out of this
@@ -169,7 +184,7 @@ doc's original "21 workers" count; worker names verified against
 | `subscription-worker` | payment | Reconciliation safety net (missed webhooks, grace/period sweeps) |
 | `gmb-review-sync-worker` | gmb | Polls Google for new/changed reviews; GMB-CONNECTION-1: also refreshes an enabled location's Google profile (`locations.get`) every `GMB_PROFILE_REFRESH_INTERVAL_DAYS`; GMB-RETENTION-1: also re-runs discovery for the account on the same cadence (once per account), because the Content clock now runs from the EARLIEST fetch of the Content a row holds — together they keep an enabled location's 30-day clock from running out |
 | `usage-event-consumer` | usage | Ledgers `automation.matched`/`dm.sent`/`public_reply.sent` |
-| `analytics-event-consumer` | analytics | Ingests 27 event types into `raw_events` |
+| `analytics-event-consumer` | analytics | Ingests 28 event types into `raw_events` |
 | `analytics-aggregation-worker` | analytics | Hourly rollup into daily metric tables |
 | `notification-event-consumer` | notification | Consumes 17 event types (see §7) |
 | `notification-scheduled-poller` | notification | Polls 3 peer services for "-soon" conditions |
@@ -193,13 +208,15 @@ file (`sendlo_shared.health.run_heartbeat`) instead of `curl`.
 | Provider | Used by | Purpose | Auth mechanism | Notes |
 |---|---|---|---|---|
 | Meta / Instagram Graph API | instagram-service, webhook-service | OAuth, DM/reply sending, media | Instagram Login OAuth (business login), webhook HMAC | Token encrypted at rest (Fernet); one identity = one account |
-| Google (Business Profile) | gmb-service | OAuth, location discovery, review sync | Google OAuth 2.0, `offline`+`consent` | Polling only — legacy My Business API v4 has no webhook/push option; **review-read access is pending Google's separate API approval as of the last audited commit** |
+| Google (Business Profile) | gmb-service | OAuth, location discovery, review sync, reply publish, Local Post publish/update/unpublish, audit collection (Business Information, v4 reviews/posts/media, Performance, Verifications, Place Actions) | Google OAuth 2.0, `offline`+`consent` | Polling only — My Business API v4 has no webhook/push option. API enablement/approval is per Cloud project; not verifiable from the repo (2026-10-12) |
+| Meta WhatsApp Cloud API | whatsapp-service (send), webhook-service (ingest) | Manual-reply sends; inbound message + status webhooks | Creator-supplied System User token (encrypted at rest), webhook HMAC (`META_APP_SECRET`) | No Embedded Signup; see `docs/frontend-integration/12-whatsapp-service.md` |
+| OpenAI / Google Gemini / xAI | review-service, gmb-service (via `ai-lib`) | Review drafts, questionnaire drafts, GMB replies/posts/audit narrative, optional post images | Server-side API keys per service (`REVIEW_*_API_KEY`, `GMB_*_API_KEY`) | Provider chain/model configured by Super Admin in review-service (`ai_provider_configs`); default providers are deterministic `template`/`none` |
 | Google Places API (New) | gmb-service | GMB-AUDIT-6.1 client only (no caller yet): public place search/details for future competitor features | Server API key (`GOOGLE_PLACES_API_KEY`, header-only) | Off by default (`GMB_PLACES_ENABLED=false`); fixed field masks; atomic daily request budget in Redis; see `docs/GMB_AUDIT_ARCHITECTURE.md` §13 |
 | Razorpay | payment-service | Checkout, subscriptions, refunds | API key + webhook HMAC | Concrete, non-interfaced `RazorpayProvider` class — no `PaymentProvider` abstraction exists yet (flagged in the service's own audit doc) |
 | MSG91 | auth-service | Phone OTP delivery | API key | — |
 | SMTP | auth-service, notification-service | Email (OTP, notifications) | Credentials | notification-service's email provider is real (`aiosmtplib`), fully implemented |
 | APNs / FCM / WebPush | notification-service | Push notifications | Provider credentials | Code-complete; **no live credentials configured in any environment audited** |
-| MinIO | auth-service | Avatar object storage | Access/secret key | The **only** object storage in the codebase; `docs/frontend-integration/00-overview.md` and `07-env-vars-best-practices-checklist.md` incorrectly state no object storage exists — see `13-compatibility-rules.md` |
+| MinIO | auth-service, review-service, gmb-service | Object storage: `avatars`, `business-images`, `gmb-logos`, `gmb-post-images` buckets (public reads via Nginx `/avatars/`, `/business-images/`, `/gmb-post-images/thumbnails/…`) | Access/secret key | The only object storage in the codebase (corrected 2026-10-12: previously listed as avatars-only) |
 
 There is no generic "integration" or "connector" framework today — each
 external provider is bespoke code inside the one service that needs it.
@@ -276,6 +293,7 @@ explicit, coordinated versioned change. See `10-api-architecture.md` and
 | **No tracing/metrics** | `sendlo_shared.tracing`/`metrics` are explicit no-op placeholders; `ENABLE_TRACING`/`ENABLE_METRICS` flags exist but do nothing | `12-observability.md` |
 | **No CI/CD** | ~~No pipeline configuration anywhere in the repo~~ — **resolved for the test-gate portion in Phase 0B**: a GitHub Actions workflow now runs every service's test suite on PRs/pushes to `main`. Deployment automation is still manual. | `11-infrastructure.md`, `12-observability.md`, `docs/ci-and-quality-gates.md` |
 | **GMB legacy API dependency** | Review sync depends on Google's legacy My Business API v4, reported in code as pending a separate access-approval request | `06-channel-architecture.md` |
+| **Audit findings 2026-10-12** | Client-controlled `X-Forwarded-For` defeats IP rate limits; webhook secrets not fail-closed when empty; literal dev `TOKEN_ENCRYPTION_KEY` defaults without a production guard (instagram, gmb); no creator self-service account deletion; unconsumed, unbounded `gmb_review_discovered_events` queue; `/health` always 200 | `docs/audits/backend-documentation-coverage.md` §5 |
 | **Missing referenced doc** | gmb-service's code repeatedly cites `docs/GMB_REVIEW_AUTOMATION_ARCHITECTURE.md` as its design source of truth; that file does not exist in the repo or git history | `13-compatibility-rules.md` |
 | **Stale docs** | `docs/architecture.md` (missing 4 services), `docs/frontend-integration/00-overview.md` and `07-env-vars-best-practices-checklist.md` (claim no object storage exists; false) | `13-compatibility-rules.md` |
 | **No `PaymentProvider` interface** | `RazorpayProvider` is a concrete class injected directly; Razorpay ID formats are baked into domain models — flagged as the one deferred piece before a second payment provider is added | `07-integration-architecture.md` |

@@ -21,6 +21,14 @@ standalone, proven equivalent to review-service's current behavior by its
 own test suite. review-service continues to use its own local
 `app/services/ai/` implementation unchanged until AI-COMMON-2.
 
+> **Current state (verified 2026-10-12 at `ee0f90d`):** the paragraph above
+> describes AI-COMMON-1 only. Today **review-service and gmb-service both
+> depend on this package** (`-e ../ai-lib` in their `requirements.txt`;
+> `COPY ai-lib /ai-lib` in their Dockerfiles) and import `sendlo_ai` (8 and 20
+> modules respectively). The package now also contains image adapters
+> (`openai_image_adapter.py`, `gemini_image_adapter.py`), `image_router.py`
+> and `image_catalog.py`. A change here ships with both services.
+
 ## Public API
 
 ```python

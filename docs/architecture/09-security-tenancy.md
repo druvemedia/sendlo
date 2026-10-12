@@ -55,6 +55,24 @@ per the no-code-changes constraint on this task.
   platform-operator surface over new domains (Contact Core, Integration
   connections).
 
+### 2a. Verified security behaviours and open findings (2026-10-12)
+
+The SENDLO-BACKEND-DOC-AUDIT-1 repository audit (`ee0f90d`) verified these in source and recorded
+them as findings. Details and recommended actions are in
+[`docs/audits/backend-documentation-coverage.md` §5](../audits/backend-documentation-coverage.md#5-findings).
+None has been changed in code.
+
+- **Client IP is client-influenced** (uvicorn `--forwarded-allow-ips=*` + Nginx-appended
+  `X-Forwarded-For`), which weakens every IP-keyed rate limit (F-01).
+- **Access tokens are stateless.** Logout, revoke-all, password reset and admin suspension stop refresh,
+  not access tokens already issued, which live until `exp` (F-02).
+- **Webhook HMAC secrets are not fail-closed when empty** (F-07). **instagram/gmb `TOKEN_ENCRYPTION_KEY`
+  default to a committed dev key with no production guard** (F-06). Only whatsapp-service rejects
+  placeholder secrets at startup.
+- **`/platform-analytics/*` has no auth dependency** (network perimeter only, F-18). `/{svc}/openapi.json`
+  is publicly routed and describes internal routes (F-14).
+- There is no creator self-service account deletion (F-03).
+
 ## 3. What's missing: tenant isolation
 
 There is currently **no Workspace/Organization/Tenant entity anywhere**.

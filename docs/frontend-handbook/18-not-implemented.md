@@ -16,18 +16,20 @@
 | Auth: email/phone + password, OTP-first registration, Google (auth-code + PKCE), refresh rotation, sessions list, password/email/phone change, avatar | **Implemented** | Yes | [Ch 4](04-authentication-guide.md), [Ch 5](05-api-integration-guide.md) |
 | Login **by phone OTP** (passwordless) | **Not implemented** — OTP is used only for registration, password reset and identifier change | — | §18.15 |
 | Revoke **one** session | **Not implemented** — only `POST /auth/sessions/revoke-all` | — | [Ch 4 §4.10](04-authentication-guide.md#410-device-sessions-your-devices) |
+| **Self-service account deletion** ("delete my account") | **Not implemented** — deletion exists only as Super Admin operations; required for App Store / Play release (added 2026-10-12) | — | [Ch 15 §15.12](15-mobile-integration.md#1512-account-deletion-not-available-to-creators) |
 | Instagram connect, media library, automations, workflows, message templates | **Implemented** | Yes | [Ch 5](05-api-integration-guide.md) |
 | Billing (plans, checkout, subscription, invoices) | **Implemented** (gaps in §18.2) | Yes | §18.2, [integration ch8](../frontend-integration/08-payment-service.md) |
 | Creator analytics + client event tracking | **Implemented** (gaps in §18.3) | Yes | §18.3, [integration ch9](../frontend-integration/09-analytics-service.md) |
 | Plan usage view | **Implemented** | Yes | [integration ch10](../frontend-integration/10-usage-service.md) |
 | In-app notifications, preferences, push device-token registration | **Implemented** | Yes | [integration ch11](../frontend-integration/11-notification-service.md) |
-| Push **delivery** to real devices (APNs/FCM) | **Partially implemented** — code complete, no credentials wired in any environment | Registration only | §18.4 |
+| Push **delivery** to real devices (APNs/FCM) | **Partially implemented** — code complete, no credentials wired in any environment. iOS uses direct APNs (register the native APNs token, not an Expo/FCM token) | Registration only | §18.4 · [Ch 15 §15.9](15-mobile-integration.md#159-push-notifications-which-token-to-register) |
 | **AI features** (GMB review replies, GMB Local Posts + thumbnails, Review Collector questionnaires and customer review drafts) | **Implemented** | Yes (GMB, console); customer flow is web | §18.6 |
 | **WhatsApp inbox**: connect, conversations, messages, mark-read, queued replies, per-send status | **Implemented** — queued-send contract **not yet deployed to production** (see [integration ch12](../frontend-integration/12-whatsapp-service.md#deployment-status)) | Yes | §18.8 |
 | **Realtime** WebSocket (WhatsApp inbox only) | **Implemented** | Yes | §18.14 |
 | **Pagination** | **Partially implemented** — 10 list endpoints paginate; all others return full arrays | Yes | §18.13 |
 | **File upload** (avatar, Review business logo + welcome image, GMB location logo) | **Implemented** for those four endpoints only | Yes | §18.5 |
 | Google Business Profile (OAuth, reviews, replies, posts, schedules, series, consent, owner services) | **Implemented** | Yes (deep link `sendlo://gmb/callback`) | [integration ch14](../frontend-integration/14-gmb.md) |
+| GMB **Deep Audit** (on-demand audits, history, PDF report, Action Center, recurring audit schedules) | **Implemented** — recurring schedules are off unless `GMB_AUDIT_SCHEDULES_ENABLED` (`409 SCHEDULES_DISABLED`); Performance data off unless `GMB_AUDIT_PERFORMANCE_ENABLED` (added 2026-10-12) | Yes (PDF is a binary download) | [`GMB_AUDIT_ARCHITECTURE.md`](../GMB_AUDIT_ARCHITECTURE.md) §8/§12 · [Ch 23](23-endpoint-index.md) |
 | Review Collector **console** (businesses, locations, campaigns, QR, context, services, questionnaires, analytics, inbox) | **Implemented** | Backend-capable; product scope for mobile not yet decided | [integration ch13](../frontend-integration/13-review-collector.md) |
 | Review Collector **customer flow** (`/api/v1/r/*`) | **Implemented** | **No — web only** (anonymous customer SPA on `sendlo.one`) | [integration ch13](../frontend-integration/13-review-collector.md) |
 | Super Admin (`/api/v1/admin/*`) | **Implemented** | **Not available** to creator clients | §18.10 |

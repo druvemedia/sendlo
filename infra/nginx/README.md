@@ -34,13 +34,29 @@ alongside this change):
 | Public path (via Nginx) | Proxies to |
 |---|---|
 | `/api/v1/auth/*` | `auth-service:8000` |
-| `/api/v1/oauth/*`, `/api/v1/accounts*`, `/api/v1/instagram/*` | `instagram-service:8000` |
-| `/api/v1/automation/*` | `automation-service:8000` |
-| `/api/v1/webhook/*` | `webhook-service:8000` |
-| `/auth/health`, `/instagram/health`, `/automation/health`, `/webhook/health` | each service's own `/health` |
-| `/auth/docs`, `/instagram/docs`, `/automation/docs`, `/webhook/docs` | each service's own `/docs` (Swagger UI) |
-| `/auth/openapi.json`, `/instagram/openapi.json`, `/automation/openapi.json`, `/webhook/openapi.json` | each service's own `/openapi.json` |
+| `/api/v1/oauth/*`, `/api/v1/accounts*`, `/api/v1/instagram/*`, `/api/v1/media*` | `instagram-service:8000` |
+| `/api/v1/automation*`, `/api/v1/message-templates*` | `automation-service:8000` |
+| `/api/v1/webhook*` (except below) | `webhook-service:8000` |
+| `/api/v1/webhook/razorpay`, `/api/v1/plans*`, `/api/v1/checkout*`, `/api/v1/subscription*`, `/api/v1/payments*`, `/api/v1/invoices*`, `/api/v1/billing*` | `payment-service:8000` |
+| `/api/v1/analytics*` | `analytics-service:8000` |
+| `/api/v1/admin*` | `admin-service:8000` |
+| `/api/v1/usage*` | `usage-service:8000` |
+| `/api/v1/notifications*` | `notification-service:8000` |
+| `/api/v1/gmb*` | `gmb-service:8000` |
+| `/api/v1/whatsapp*`; `= /api/v1/whatsapp/realtime/stream` (WebSocket, 3600 s read timeout) | `whatsapp-service:8000` |
+| `/api/v1/review*`; `/api/v1/r*` (90 s read timeout; also on the `sendlo.one` vhost) | `review-service:8000` |
+| `/avatars/`, `/business-images/`, `/gmb-post-images/thumbnails/<sha1>.jpg` (GET/HEAD only) | `minio:9000` (public object reads) |
+| `/{auth,instagram,automation,webhook,payment,analytics,admin-service,usage,notification-service,gmb,whatsapp,review}/health` | each service's own `/health` |
+| `/{same prefixes}/docs`, `/{same prefixes}/openapi.json` | each service's own Swagger UI / OpenAPI document |
 | `/nginx-health` | Nginx itself (does not touch any backend) |
+
+> **Updated 2026-10-12** (SENDLO-BACKEND-DOC-AUDIT-1) from the active server blocks in
+> `conf.d/sendlo.conf`. The table above previously listed only the original four services. Not routed on
+> purpose: `/api/v1/internal/*` and `/api/v1/platform-analytics/*` (service-to-service only). The public
+> `/openapi.json` documents nevertheless **describe** those internal routes. The commented-out HTTPS block
+> at the bottom of `sendlo.conf` does **not** yet contain the payment `/billing`, analytics, admin, usage,
+> notifications, gmb, whatsapp or review locations, so sync it before enabling. See
+> [`docs/operations/runbook.md` §6.4](../../docs/operations/runbook.md#64-nginx).
 
 `webhook-service` is proxied like every other service for consistency and
 so its `/webhook/health`/`/webhook/docs` work the same way, but note it's

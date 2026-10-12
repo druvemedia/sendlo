@@ -18,7 +18,7 @@ platform is going. Everything else is detail underneath one of those two.
 | [01-platform-architecture.md](01-platform-architecture.md) | The target platform architecture, and the modular-monolith-vs-microservices reasoning behind it. |
 | [02-domain-boundaries.md](02-domain-boundaries.md) | Bounded contexts / ownership map — current services mapped onto target domains. |
 | [03-data-architecture.md](03-data-architecture.md) | Database structure today, and how it evolves (schemas, universal contact tables, tenancy) without a rewrite. |
-| [04-event-architecture.md](04-event-architecture.md) | The existing event catalog (32 events, one exchange) and how it extends to new domains/channels. |
+| [04-event-architecture.md](04-event-architecture.md) | The existing event catalog (52 events as of 2026-10-12, one exchange) and how it extends to new domains/channels. |
 | [05-automation-architecture.md](05-automation-architecture.md) | Today's automation/workflow engine, and the target channel-independent flow engine. |
 | [06-channel-architecture.md](06-channel-architecture.md) | Channel adapter pattern; where WhatsApp/Instagram/GMB/future channels fit. |
 | [07-integration-architecture.md](07-integration-architecture.md) | Pluggable third-party connectors, workspace-owned, credential-isolated. |

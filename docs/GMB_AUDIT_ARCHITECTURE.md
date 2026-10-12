@@ -559,11 +559,11 @@ See `GMB_FRONTEND_INTEGRATION.md` §"GMB Deep Audit". Summary:
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/api/v1/gmb/audits` | Body `{location_id}` only (extra fields → 422). **202**. While a run is active for that location it returns the same audit with `created: false`. 404 for an unknown or foreign location; 409 `ACCOUNT_DISCONNECTED` / `LOCATION_CONTENT_EXPIRED`. Rate limit 5/min/user. The location does **not** need to be enabled for automation |
+| POST | `/api/v1/gmb/audits` | Body `{location_id}` only (extra fields → 422). **202**. While a run is active for that location it returns the same audit with `created: false`. 404 for an unknown or foreign location; 409 `ACCOUNT_DISCONNECTED` / `LOCATION_CONTENT_EXPIRED`. Rate limit 5/min per client IP (`gmb-audit-create`, shared IP-keyed limiter; corrected 2026-10-12). The location does **not** need to be enabled for automation |
 | GET | `/api/v1/gmb/audits/{audit_id}` | Status, `progress_pct`, `is_terminal`, result, `business` + `analysis` + (AUDIT-2, additive) `performance` + `search_keywords` (only while evidence is retained; null for older audits), retention timestamps, disclaimer |
 | GET | `/api/v1/gmb/audits/{audit_id}/findings` | `?domain=` / `?outcome=` filters; `evidence` is null once expired |
 | GET | `/api/v1/gmb/audits` | (GMB-AUDIT-4) Owned history, newest first: `?location_id=&status=&page=&page_size=` (≤50). Stored values only; expired results are not listed; foreign locations yield an empty page |
-| GET | `/api/v1/gmb/audits/{audit_id}/report.pdf` | (GMB-AUDIT-4) PDF of the stored audit. 404 unknown/foreign/expired; 409 `AUDIT_NOT_FINISHED` / `REPORT_NOT_AVAILABLE`; 20/min/user; 500 `REPORT_GENERATION_FAILED` |
+| GET | `/api/v1/gmb/audits/{audit_id}/report.pdf` | (GMB-AUDIT-4) PDF of the stored audit. 404 unknown/foreign/expired; 409 `AUDIT_NOT_FINISHED` / `REPORT_NOT_AVAILABLE`; 20/min per client IP; 500 `REPORT_GENERATION_FAILED` |
 
 Clients poll `GET /gmb/audits/{id}` until `is_terminal`.
 

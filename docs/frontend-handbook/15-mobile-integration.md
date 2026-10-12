@@ -277,3 +277,118 @@ export function trackEvent(eventName: ClientEventName, properties: Record<string
 - **Never send a business-critical signal through this helper.** `messages_sent`, automation counts, and
   revenue are derived exclusively from backend domain events; `trackEvent("button_clicked", { button:
   "send_dm" })` does not and will never make a DM count appear on the analytics dashboard.
+
+## 15.9 Push notifications: which token to register
+
+> Added 2026-10-12 (SENDLO-BACKEND-DOC-AUDIT-1). Verified against
+> `notification-service/app/providers/apns.py`, `fcm_android.py` and `app/schemas/device_token.py`.
+
+The backend talks to **APNs directly for iOS** and to **FCM HTTP v1 for Android**. It does not use the
+Expo push service, and it does not route iOS through FCM. Register the **native** token for each platform:
+
+| Platform | `platform` | `credential` | Where the Expo app gets it |
+|---|---|---|---|
+| iOS | `"IOS"` | `{ "device_token": "<APNs device token, hex>" }` | `Notifications.getDevicePushTokenAsync()` (`expo-notifications`) → `data` when `type === "ios"` |
+| Android | `"ANDROID"` | `{ "registration_token": "<FCM registration token>" }` | `Notifications.getDevicePushTokenAsync()` → `data` when `type === "android"` |
+
+Do **not** send:
+- an **Expo push token** (`ExponentPushToken[…]` from `getExpoPushTokenAsync()`), or
+- an **FCM token obtained on iOS** (for example React Native Firebase `messaging().getToken()` on iOS).
+
+The server stores `credential` as an opaque JSON object without validating its contents, so a wrong token
+type is accepted at registration (`200`). It only fails at send time, when APNs rejects it and the server
+marks the device `is_valid=false` with no signal back to the app.
+
+Firebase still has a supporting role on mobile (FCM transport on Android, Crashlytics, Analytics, Remote
+Config). Sendlo Auth stays the only primary sign-in; there is no Firebase Auth integration in the backend.
+
+Other rules:
+- `APNS_USE_SANDBOX` (server, default `true`) selects `api.sandbox.push.apple.com`. TestFlight and App
+  Store builds produce production-environment tokens, so the server must run with `false` for them. A
+  sandbox/production mismatch also fails silently at send time. Agree the value with backend per
+  environment.
+- Re-register on every launch/foreground: it's an upsert keyed on `(user, device_id)`.
+- **On logout, call `DELETE /notifications/device-tokens/{id}` before `POST /auth/logout`.** The delete
+  needs a valid access token, and auth-service's logout does not touch device tokens. Skipping this keeps
+  sending the previous user's notifications to the device.
+- Push delivery is **not live in any environment** yet (no APNs/FCM credentials provisioned; see
+  [integration ch11](../frontend-integration/11-notification-service.md)). Registration works now.
+
+## 15.10 Session lifetime and what "logged out" means server-side
+
+> Added 2026-10-12. Verified against `auth-service/app/services/auth_service.py` and
+> `shared-lib/sendlo_shared/security/dependencies.py`.
+
+Access tokens are **stateless**. Every service checks only the signature, expiry, `iss`, `aud` and
+`type` claims; none looks up the session row. The refresh token is the only thing tied to a server-side
+session. Consequences for the app:
+
+| Server event | Refresh token | Access tokens already issued |
+|---|---|---|
+| `POST /auth/logout` (this device) | Revoked | **Stay valid until `exp`** (default 15 min) |
+| `POST /auth/sessions/revoke-all` | All revoked, including this device | Stay valid until `exp` on every device |
+| `POST /auth/password/reset` | All revoked | Stay valid until `exp` |
+| `POST /auth/password/change` | All except the current session revoked | Stay valid until `exp` |
+| Account suspended or deleted by an admin | Next `/auth/refresh` → `401` (`Account is no longer active`) | Stay valid until `exp` on services that don't load the user. auth-service's own `/auth/me` returns `401` (`Account no longer exists`) for a deleted user. |
+| Refresh-token reuse detected | Session revoked | Stay valid until `exp` |
+
+What to do in the app:
+- Treat logout as **client-side first**: delete both tokens from `expo-secure-store` and clear caches, then
+  call `/auth/logout`, best effort, while the access token is still valid.
+- Don't treat a successful `revoke-all` on device A as an instant kick on device B. B is signed out at its
+  next refresh, up to `expires_in` seconds later.
+- A `401` from `/auth/refresh` is terminal for any reason. Hard-logout (§4.9).
+
+## 15.11 Rate limits and `429` on mobile networks
+
+> Added 2026-10-12. See [operations runbook §6.3](../operations/runbook.md#63-client-ip-rate-limits-and-x-forwarded-for).
+
+Every endpoint-level rate limit is keyed on the **client IP**, not the user. Auth limits per IP:
+register `5/60s`, login and Google callback `10/60s`, OTP send/resend/forgot/identifier change `10/60s`,
+avatar upload `10/3600s`. On top of these, per-identifier limits apply: 10 failed logins per identifier
+per 15 min, and per OTP channel and identifier a 60 s resend cooldown, 5 codes per day and 5 wrong attempts
+per code. There is also a 20-codes-per-day-per-IP OTP cap.
+
+Many phones on a carrier network share one public IP (CGNAT). They share the per-IP buckets, so a user can
+hit `429` without having made many requests. Handle every `429` as "try again shortly": show the
+envelope's `message`, back off, and never auto-retry in a tight loop. The response has **no
+`Retry-After` header**. Login's own lockout message (`Too many failed login attempts. Try again later.`)
+lasts up to 15 minutes.
+
+## 15.12 Account deletion: not available to creators
+
+> Added 2026-10-12.
+
+There is **no creator-facing "delete my account" endpoint**. auth-service exposes none, and the only
+deletion paths are Super Admin operations (`DELETE /api/v1/admin/users/{id}` soft-delete,
+`POST /api/v1/admin/users/{id}/hard-delete` purge), which a creator app must never call. Apple App Store
+Review Guideline 5.1.1(v) requires apps that support account creation to let users start account deletion
+in the app, and Google Play has a similar data-deletion requirement. **A store release needs a backend
+decision first:** either a new self-service endpoint, or an in-app request flow that a human fulfils. Do
+not ship a "Delete account" button that only logs out. Tracked as finding F-03 in the
+[coverage audit](../audits/backend-documentation-coverage.md#5-findings).
+
+## 15.13 Backend outages as the app sees them
+
+> Added 2026-10-12. Derived from code; not exercised against a live outage.
+
+- auth-service publishes events inside the request. If RabbitMQ is unavailable, `register/set-password`,
+  `login`, `google/callback` and password/identifier changes return `500`. A failed
+  `register/set-password` has already consumed the registration session, so a retry returns `404`. Send
+  the user back to the start of registration with a "something went wrong, please try again" message,
+  not a dead end.
+- GMB AI calls can return `504` from the proxy while the work still completes. Re-read before retrying
+  ([integration ch14](../frontend-integration/14-gmb.md)).
+- `GET /{service}/health` returns `200` even when degraded. Do not use it as an app-side "is the backend
+  up" probe; rely on the result of real calls.
+
+## 15.14 Which endpoints the mobile app may call
+
+The authoritative list is [Chapter 23 §1](23-endpoint-index.md#1-creator-endpoints-mobile-and-web): 207
+creator routes, including the WhatsApp WebSocket, regenerated from code on 2026-10-12. Never call §2
+(`/api/v1/r/*`, which is the web-only customer collector, or the OAuth redirect targets), §3
+(`/api/v1/admin/*`), §4 (`/api/v1/internal/*`, `/api/v1/platform-analytics/*`) or §5 (webhooks) from the
+app. The 2026-10-12 additions to §1 are the GMB Deep Audit, PDF report, Action Center and recurring-audit
+routes. The PDF (`GET /gmb/audits/{id}/report.pdf`) is binary `application/pdf`, not the JSON envelope:
+download it to a file (e.g. `expo-file-system`) with the `Authorization` header, then hand it to the OS
+share or preview sheet.

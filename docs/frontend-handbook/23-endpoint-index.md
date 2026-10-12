@@ -1,29 +1,37 @@
 # 23. Endpoint Index (generated)
 
-> **Generated 2026-10-04 from `main` @ `ce3da4a`.** Every row comes from the service's own FastAPI
-> OpenAPI schema (`app.openapi()` per service, imported in a throwaway virtualenv) plus the one
-> WebSocket route (`whatsapp-service/app/api/v1/realtime.py`), which OpenAPI doesn't list. No path
-> was written by hand. "Purpose" is the OpenAPI operation summary (derived from the handler name).
-> **Auth** comes from the route's security scheme plus its path family. **Routed** means a matching
-> location exists in `infra/nginx/conf.d/sendlo.conf`'s active server block.
+> **Regenerated 2026-10-12 from `main` @ `ee0f90d`** (SENDLO-BACKEND-DOC-AUDIT-1). Previous snapshot:
+> 2026-10-04 @ `ce3da4a`. Every row comes from the service's own registered FastAPI routes
+> (`app.main:app` imported per service with no lifespan, so no database, broker or external API is
+> contacted) cross-checked against `app.openapi()`, which matched the registered HTTP operations 1:1, plus
+> the one WebSocket route (`whatsapp-service/app/api/v1/realtime.py`), which OpenAPI doesn't list. No
+> path was written by hand. "Purpose" is the OpenAPI operation summary (derived from the handler name).
+> **Auth** comes from the dependencies resolved on the route plus its path family. **Routed** means a
+> matching location exists in `infra/nginx/conf.d/sendlo.conf`'s active server block.
 >
-> Production base URL: `https://api.sendlo.app` (verified live 2026-10-03, see [Chapter 3](03-environment-setup.md)).
+> **Delta since `ce3da4a`:** +19 `gmb-service` creator routes (GMB-12I-1 post verification, GMB-AUDIT-1/4
+> audits + PDF report, GMB-AUDIT-5 Action Center + recurring audit schedules). No route was removed or
+> changed path. Method and counting rules are in
+> [`docs/audits/backend-documentation-coverage.md`](../audits/backend-documentation-coverage.md) §3.
 >
-> To regenerate after backend changes: import each service's `app.main:app`, dump `app.openapi()`,
-> and classify paths exactly as described in §0. Re-run it whenever a router changes; this file is a
-> snapshot, not a live view.
+> Production base URL: `https://api.sendlo.app` (verified live 2026-10-03, see [Chapter 3](03-environment-setup.md);
+> not re-probed in the 2026-10-12 audit, which was repository-only).
+>
+> To regenerate after backend changes: import each service's `app.main:app`, walk `app.routes` (FastAPI
+> ≥0.13x wraps included routers lazily — walk `_IncludedRouter.effective_candidates()`), and classify paths
+> exactly as described in §0. Re-run it whenever a router changes; this file is a snapshot, not a live view.
 
 ## 0. Categories and counts
 
 | Category | Who may call it | Count |
 |---|---|---|
-| [1. Creator endpoints](#1-creator-endpoints-mobile-and-web) | Signed-in creator apps (**mobile and web**), Bearer JWT unless noted | 188 |
+| [1. Creator endpoints](#1-creator-endpoints-mobile-and-web) | Signed-in creator apps (**mobile and web**), Bearer JWT unless noted | 207 |
 | [2. Public web-only endpoints](#2-public-web-only-endpoints) | Browsers only: the anonymous customer collector, and OAuth redirect targets | 20 |
 | [3. Admin-only endpoints](#3-admin-only-endpoints) | Super Admin console (admin JWT + RBAC) — **never** the creator app | 111 |
 | [4. Internal endpoints](#4-internal-endpoints) | Service-to-service only; **not routed by Nginx** | 107 |
 | [5. Webhooks](#5-webhooks) | Meta / Razorpay only | 4 |
 | [6. Ops](#6-ops) | Monitoring | 1 |
-| **Total** | | **431** |
+| **Total** | | **450** |
 
 Each service also exposes an unversioned `GET /health`, routed publicly as `/{service}/health` (not listed below).
 
@@ -154,13 +162,30 @@ analytics events.
 | GET | `/api/v1/notifications/{notification_id}` | Bearer JWT | Get Notification | [I-11](../frontend-integration/11-notification-service.md) |
 | POST | `/api/v1/notifications/{notification_id}/read` | Bearer JWT | Mark Read | [I-11](../frontend-integration/11-notification-service.md) |
 
-### gmb-service (52)
+### gmb-service (71)
 
 | Method | Path | Auth | Purpose | Docs |
 |---|---|---|---|---|
 | GET | `/api/v1/gmb/accounts` | Bearer JWT | List Accounts | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | POST | `/api/v1/gmb/accounts/{account_id}/disconnect` | Bearer JWT | Disconnect | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | GET | `/api/v1/gmb/accounts/{account_id}/locations` | Bearer JWT | List Locations | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| GET | `/api/v1/gmb/actions` | Bearer JWT | List Actions | [GMB audit §12](../GMB_AUDIT_ARCHITECTURE.md#12-action-center-and-recurring-audits-gmb-audit-5) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| GET | `/api/v1/gmb/actions/summary` | Bearer JWT | Action Summary | [GMB audit §12](../GMB_AUDIT_ARCHITECTURE.md#12-action-center-and-recurring-audits-gmb-audit-5) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| GET | `/api/v1/gmb/actions/{action_id}` | Bearer JWT | Get Action | [GMB audit §12](../GMB_AUDIT_ARCHITECTURE.md#12-action-center-and-recurring-audits-gmb-audit-5) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| PATCH | `/api/v1/gmb/actions/{action_id}` | Bearer JWT | Update Action | [GMB audit §12](../GMB_AUDIT_ARCHITECTURE.md#12-action-center-and-recurring-audits-gmb-audit-5) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| GET | `/api/v1/gmb/audit-schedules/options` | Bearer JWT | Get Schedule Options | [GMB audit §12](../GMB_AUDIT_ARCHITECTURE.md#12-action-center-and-recurring-audits-gmb-audit-5) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| DELETE | `/api/v1/gmb/audit-schedules/{schedule_id}` | Bearer JWT | Cancel Schedule | [GMB audit §12](../GMB_AUDIT_ARCHITECTURE.md#12-action-center-and-recurring-audits-gmb-audit-5) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| GET | `/api/v1/gmb/audit-schedules/{schedule_id}` | Bearer JWT | Get Schedule | [GMB audit §12](../GMB_AUDIT_ARCHITECTURE.md#12-action-center-and-recurring-audits-gmb-audit-5) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| PUT | `/api/v1/gmb/audit-schedules/{schedule_id}` | Bearer JWT | Update Schedule | [GMB audit §12](../GMB_AUDIT_ARCHITECTURE.md#12-action-center-and-recurring-audits-gmb-audit-5) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| POST | `/api/v1/gmb/audit-schedules/{schedule_id}/pause` | Bearer JWT | Pause Schedule | [GMB audit §12](../GMB_AUDIT_ARCHITECTURE.md#12-action-center-and-recurring-audits-gmb-audit-5) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| POST | `/api/v1/gmb/audit-schedules/{schedule_id}/resume` | Bearer JWT | Resume Schedule | [GMB audit §12](../GMB_AUDIT_ARCHITECTURE.md#12-action-center-and-recurring-audits-gmb-audit-5) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| GET | `/api/v1/gmb/audits` | Bearer JWT | List Audits | [GMB audit §8](../GMB_AUDIT_ARCHITECTURE.md#8-api) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| POST | `/api/v1/gmb/audits` | Bearer JWT | Create Audit | [GMB audit §8](../GMB_AUDIT_ARCHITECTURE.md#8-api) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| GET | `/api/v1/gmb/audits/{audit_id}` | Bearer JWT | Get Audit | [GMB audit §8](../GMB_AUDIT_ARCHITECTURE.md#8-api) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| GET | `/api/v1/gmb/audits/{audit_id}/findings` | Bearer JWT | Get Audit Findings | [GMB audit §8](../GMB_AUDIT_ARCHITECTURE.md#8-api) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| GET | `/api/v1/gmb/audits/{audit_id}/report.pdf` | Bearer JWT | Download Audit Report | [GMB audit §8](../GMB_AUDIT_ARCHITECTURE.md#8-api) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| GET | `/api/v1/gmb/locations/{location_id}/audit-schedule` | Bearer JWT | Get Location Schedule | [GMB audit §12](../GMB_AUDIT_ARCHITECTURE.md#12-action-center-and-recurring-audits-gmb-audit-5) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| POST | `/api/v1/gmb/locations/{location_id}/audit-schedule` | Bearer JWT | Create Schedule | [GMB audit §12](../GMB_AUDIT_ARCHITECTURE.md#12-action-center-and-recurring-audits-gmb-audit-5) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | GET | `/api/v1/gmb/locations/{location_id}/automation` | Bearer JWT | Get Automation Settings | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | PUT | `/api/v1/gmb/locations/{location_id}/automation` | Bearer JWT | Update Automation Settings | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | POST | `/api/v1/gmb/locations/{location_id}/automation/consent` | Bearer JWT | Grant Automation Consent | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
@@ -199,10 +224,12 @@ analytics events.
 | POST | `/api/v1/gmb/posts/{post_id}/approve` | Bearer JWT | Approve Post | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | DELETE | `/api/v1/gmb/posts/{post_id}/google` | Bearer JWT | Unpublish Post From Google | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | POST | `/api/v1/gmb/posts/{post_id}/google-update` | Bearer JWT | Update Post On Google | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| POST | `/api/v1/gmb/posts/{post_id}/mark-not-published` | Bearer JWT | Mark Post Not Published | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | POST | `/api/v1/gmb/posts/{post_id}/publish` | Bearer JWT | Publish Post | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | DELETE | `/api/v1/gmb/posts/{post_id}/schedule` | Bearer JWT | Cancel Post Schedule | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | POST | `/api/v1/gmb/posts/{post_id}/schedule` | Bearer JWT | Schedule Post | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | PUT | `/api/v1/gmb/posts/{post_id}/schedule` | Bearer JWT | Reschedule Post | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
+| POST | `/api/v1/gmb/posts/{post_id}/verify-publication` | Bearer JWT | Verify Post Publication | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | GET | `/api/v1/gmb/reviews/{review_id}` | Bearer JWT | Get Review | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | GET | `/api/v1/gmb/reviews/{review_id}/reply` | Bearer JWT | Get Reply | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | POST | `/api/v1/gmb/reviews/{review_id}/reply` | Bearer JWT | Generate Reply | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |

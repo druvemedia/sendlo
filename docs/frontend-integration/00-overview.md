@@ -122,8 +122,11 @@ Meta/Instagram ──webhook POST──▶ webhook-service ──publish──�
                                                   calls the Graph API to send the DM)
 ```
 
-There is **no database or storage layer the frontend touches directly** — no MinIO/S3 object storage
-and no media/file service exist in this backend (see [§2.5](#25-storage-minios3)). Redis is used only
+There is **no database or storage layer the frontend touches directly**. *(Corrected 2026-10-12: MinIO
+object storage **does** exist — buckets `avatars`, `business-images`, `gmb-logos`, `gmb-post-images` —
+but clients only upload through the owning service's multipart endpoint and only read the public image
+URLs those services return (served via Nginx `/avatars/`, `/business-images/`, `/gmb-post-images/…`). See
+[§2.5](#24-storage-minios3) and [architecture/00-current-state §6](../architecture/00-current-state.md#6-external-integrations).)* Redis is used only
 as backend-internal cache/rate-limit/idempotency state; RabbitMQ is used only for backend-internal
 event delivery. The frontend never connects to Postgres, Redis, or RabbitMQ directly.
 
@@ -287,7 +290,7 @@ dependency (not per-endpoint). In order, it requires:
    account with a **non-expired** token.
 
 This is enforced entirely from **Redis**, not from claims embedded in the JWT — see
-[Authentication → Capability Gate](01-authentication.md#capability-gate) for why, and for the exact
+[Authentication → Capability Gate](01-authentication.md#9-the-capability-gate) for why, and for the exact
 403 response shapes the frontend must special-case.
 
 ### 3.5 `webhook-service`
