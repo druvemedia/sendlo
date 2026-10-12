@@ -241,3 +241,68 @@ async def test_terminal_rejection_on_the_fallback_provider_also_stops():
     with pytest.raises(ProviderError) as exc:
         await _run(_router((a, "x"), (b, "y"), (c, "z")), validate=_validate)
     assert exc.value.detail == "unrelated_topic" and c.calls == 0
+
+
+# ----------------------------------------------------------------------
+# GMB-13A (F-3): `will_fallback` is a log field only, and reports a fallback
+# only when the chain actually has another plan after the failing one.
+# ----------------------------------------------------------------------
+def _capture(monkeypatch) -> list[tuple[str, dict]]:
+    from sendlo_ai import router as router_module
+
+    logged: list[tuple[str, dict]] = []
+    monkeypatch.setattr(router_module.logger, "warning", lambda event, extra=None, **_: logged.append((event, extra)))
+    return logged
+
+
+def _reject(_res):
+    raise AIOutputRejected(reason="unsupported_service")
+
+
+async def test_single_provider_validation_rejection_logs_no_fallback(monkeypatch):
+    logged = _capture(monkeypatch)
+    a = _FakeAdapter("OPENAI", outcomes=[_ok("bad")])
+    with pytest.raises(ProviderError) as exc:
+        await _run(_router((a, "x")), validate=_reject)
+    assert exc.value.kind is AIErrorKind.VALIDATION_ERROR and a.calls == 1
+    rejected = [extra for event, extra in logged if event == "ai_router.output_rejected"]
+    assert [e["will_fallback"] for e in rejected] == [False]
+    exhausted = [extra for event, extra in logged if event == "ai_router.chain_exhausted"]
+    assert exhausted[0]["attempts"] == 1
+
+
+async def test_multiple_providers_validation_rejection_logs_the_fallback_that_happens(monkeypatch):
+    logged = _capture(monkeypatch)
+    a = _FakeAdapter("OPENAI", outcomes=[_ok("bad-a")])
+    b = _FakeAdapter("GEMINI", outcomes=[_ok("bad-b")])
+    with pytest.raises(ProviderError):
+        await _run(_router((a, "x"), (b, "y")), validate=_reject)
+    assert (a.calls, b.calls) == (1, 1)  # control flow unchanged: exactly one fallback
+    rejected = [(extra["provider"], extra["will_fallback"]) for event, extra in logged
+                if event == "ai_router.output_rejected"]
+    assert rejected == [("OPENAI", True)]
+    assert [extra["provider"] for event, extra in logged if event == "ai_router.output_rejected_final"] == ["GEMINI"]
+
+
+async def test_transient_failure_on_the_last_plan_logs_no_fallback(monkeypatch):
+    logged = _capture(monkeypatch)
+    a = _FakeAdapter("OPENAI", outcomes=[ProviderError(AIErrorKind.RATE_LIMITED, provider="OPENAI")])
+    b = _FakeAdapter("GEMINI", outcomes=[ProviderError(AIErrorKind.SERVER_ERROR, provider="GEMINI")])
+    with pytest.raises(ProviderError):
+        await _run(_router((a, "x"), (b, "y")))
+    assert (a.calls, b.calls) == (1, 1)
+    failed = [(extra["provider"], extra["will_fallback"]) for event, extra in logged
+              if event == "ai_router.provider_failed"]
+    assert failed == [("OPENAI", True), ("GEMINI", False)]
+
+
+async def test_timeout_after_the_output_fallback_logs_no_fallback(monkeypatch):
+    logged = _capture(monkeypatch)
+    a = _FakeAdapter("OPENAI", outcomes=[_ok("bad")])
+    b = _FakeAdapter("GEMINI", outcomes=[("sleep", 5)])
+    c = _FakeAdapter("XAI", outcomes=[_ok("good")])
+    with pytest.raises(ProviderError) as exc:
+        await _run(_router((a, "x"), (b, "y"), (c, "z"), per=1.0, chain=10.0), validate=_reject)
+    assert exc.value.kind is AIErrorKind.TIMEOUT and c.calls == 0
+    failed = [extra["will_fallback"] for event, extra in logged if event == "ai_router.provider_failed"]
+    assert failed == [False]

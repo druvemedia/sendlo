@@ -334,6 +334,7 @@ class GmbPostGenerationService:
                 # GMB-11E: set only for an output the validator rejected.
                 rejection_reason=getattr(exc, "rejection_reason", None),
                 finish_reason=getattr(exc, "finish_reason", None),
+                rejection_tokens=getattr(exc, "rejection_tokens", ()),
             )
         except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - explicit for clarity
             return await self._fail(
@@ -404,6 +405,7 @@ class GmbPostGenerationService:
         cause: Exception,
         rejection_reason: str | None = None,
         finish_reason: str | None = None,
+        rejection_tokens: tuple[str, ...] = (),
     ) -> GmbPostGenerationAttempt:
         """Persist a FAILED attempt row, COMMIT it (so the failure survives
         the 502), then raise. Mirrors `GmbReplyGenerationService._fail`.
@@ -432,11 +434,13 @@ class GmbPostGenerationService:
             failed_at=now,
         )
         await self._db.commit()
-        logger.warning(
-            "gmb_post_generation.failed",
-            extra={"location_id": str(location.id), "error_kind": error_kind,
-                   "rejection_reason": rejection_reason, "finish_reason": finish_reason},
-        )
+        extra = {"location_id": str(location.id), "error_kind": error_kind,
+                 "rejection_reason": rejection_reason, "finish_reason": finish_reason}
+        if rejection_tokens:
+            # GMB-13A (F-2): already sanitised and bounded by the validator; log only,
+            # never persisted (no column) and never in the API response.
+            extra["rejection_tokens"] = list(rejection_tokens)
+        logger.warning("gmb_post_generation.failed", extra=extra)
         if rejection_reason == UNRELATED_TOPIC:
             # GMB-12G-1: the model judged the owner's manual topic unrelated to the
             # business. The FAILED row above is the record (and the key of the

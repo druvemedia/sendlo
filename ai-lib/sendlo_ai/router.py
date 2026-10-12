@@ -106,7 +106,11 @@ class ProviderRouter:
         output_fallback_used = False
         attempts = 0
 
-        for plan in self._plans:
+        for index, plan in enumerate(self._plans):
+            # Log-only: whether the chain has another plan after this one. The
+            # `will_fallback` log fields below report a fallback only when one can
+            # actually happen (the chain deadline may still cut it short).
+            has_next = index + 1 < len(self._plans)
             remaining = deadline - utcnow().timestamp()
             if remaining <= 0.5:
                 last_error = ProviderError(
@@ -145,7 +149,8 @@ class ProviderRouter:
                 logger.warning(
                     "ai_router.provider_failed",
                     extra={**ctx, "error_kind": AIErrorKind.TIMEOUT.value,
-                           "elapsed_s": round(utcnow().timestamp() - t0, 2), "will_fallback": True},
+                           "elapsed_s": round(utcnow().timestamp() - t0, 2),
+                           "will_fallback": has_next and not output_fallback_used},
                 )
                 if output_fallback_used:
                     break
@@ -163,7 +168,7 @@ class ProviderRouter:
                 logger.warning(
                     "ai_router.provider_failed",
                     extra={**ctx, "error_kind": pe.kind.value, "elapsed_s": elapsed,
-                           "will_fallback": not output_fallback_used},
+                           "will_fallback": has_next and not output_fallback_used},
                 )
                 if output_fallback_used:
                     break
@@ -194,7 +199,7 @@ class ProviderRouter:
                     output_fallback_used = True
                     logger.warning(
                         "ai_router.output_rejected",
-                        extra={**ctx, "error_kind": kind.value, "will_fallback": True},
+                        extra={**ctx, "error_kind": kind.value, "will_fallback": has_next},
                     )
                     continue
 

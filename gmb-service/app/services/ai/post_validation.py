@@ -134,6 +134,10 @@ def _grounded_corpus_text(inp: GMBPostGenerationInput) -> str:
         *inp.preferred_phrases,
         # GMB-11C: the location's own synced services are supplied business facts.
         *(f"{svc.name} {svc.description or ''}" for svc in inp.services),
+        # GMB-13A (F-7): the owner's REQUESTED CTA is owner-supplied THIS POST input,
+        # sent to the model as `requested_cta`. The GENERATED `cta_text` is model
+        # output and never grounds anything.
+        inp.cta_text or "",
     ]
     return " ".join(parts).lower()
 
@@ -276,8 +280,158 @@ _GENERIC_OFFERING_WORDS = frozenset({
     "recommendations", "warm", "welcoming", "calm",
     "wide", "full", "broad", "whole", "complete", "extensive", "diverse",
 })
+# GMB-13A (F-1c): ordinary descriptive adjectives — how a service feels, never a
+# service, technique, product or result in itself. Reviewed and closed on purpose:
+# an unknown word after a claim verb is still judged, and every NOUN of the claim
+# ("balayage", "microblading") must still be grounded. Deliberately absent: words
+# that are themselves a checkable claim (safe, hygienic, organic, affordable,
+# certified, painless, permanent ...).
+_DESCRIPTIVE_ADJECTIVES = frozenset({
+    "gentle", "quick", "easy", "simple", "thorough", "fresh", "natural", "natural-looking",
+    "long-lasting", "lasting", "soft", "smooth", "subtle", "vibrant", "bold", "beautiful",
+    "stylish", "modern", "classic", "relaxing",
+})
 _CLAIM_MAX_WORDS = 6
 _STEM_MIN_CHARS = 4
+
+# GMB-13A (F-1a): explicit British -> American spelling variants, applied to BOTH
+# the grounding corpus and the claimed words, for comparison only (the post text is
+# never rewritten). A closed word list, not a suffix rule or fuzzy match: "colour"
+# grounds "color", but nothing here can make a different word look grounded.
+_SPELLING_VARIANTS = {
+    "colour": "color", "colours": "colors", "coloured": "colored", "colouring": "coloring",
+    "colourist": "colorist", "colourists": "colorists", "colourful": "colorful",
+    "favourite": "favorite", "favourites": "favorites",
+    "centre": "center", "centres": "centers",
+    "organise": "organize", "organised": "organized", "organising": "organizing",
+    "recognise": "recognize", "recognised": "recognized",
+    "specialised": "specialized", "personalise": "personalize",
+    "moisturise": "moisturize", "moisturising": "moisturizing",
+    "moisturiser": "moisturizer", "moisturisers": "moisturizers",
+    "flavour": "flavor", "flavours": "flavors", "grey": "gray",
+    "jewellery": "jewelry", "programme": "program", "programmes": "programs",
+    "neighbourhood": "neighborhood", "practise": "practice", "licence": "license",
+    "catalogue": "catalog", "tyre": "tire", "tyres": "tires",
+    "paediatric": "pediatric", "orthopaedic": "orthopedic",
+}
+
+
+def _canonical_spelling(word: str) -> str:
+    return _SPELLING_VARIANTS.get(word, word)
+
+
+# GMB-13A (F-1b): who the claim is about. "offers"/"provides"/"to offer" also
+# appear in general guidance the prompt explicitly allows ("Sunlight provides
+# vitamin D", "A good conditioner provides lasting moisture"), which is not a
+# claim about this business. The sentence text BEFORE the claimed offering
+# (including the claim verb's own words, e.g. "we" in "we offer") decides it, and
+# anything ambiguous is treated as a business claim — never a bypass:
+#   * first-person words ("we", "our", "I") -> business;
+#   * a word of the business name -> business;
+#   * an anaphoric word ("it", "this", "they", "here" ...) -> ambiguous -> business;
+#   * a business-role noun ("salon", "team", "stylists" ...) -> business, unless an
+#     indefinite determiner just before it makes it generic ("a good salon");
+#   * nothing before the verb ("Offers balayage.") -> the implied subject is the
+#     business.
+# GMB-13B (R-1): FAIL CLOSED. With none of the signals above, the subject is
+# still judged a business claim unless it is CONFIDENTLY general: the determiner
+# nearest before the verb is a general one ("a", "an", "many", "some" ...), or
+# there is none at all (a bare generic noun: "Sunlight provides ..."). A specific
+# determiner ("the", "your", "every", "that" ...) or any possessive ("Skyra's",
+# "Kolkata's") makes it a business claim, and so does an offering word in the
+# subject ("A new service offers ..."). An unlisted noun ("The gym offers ...")
+# can therefore never bypass the check.
+# Only a sentence whose subject is clearly something else is not a service claim.
+_FIRST_PERSON_WORDS = frozenset({
+    "we", "we're", "we’re", "we've", "we’ve", "we'll", "we’ll", "we'd", "we’d",
+    "us", "our", "ours", "i", "i'm", "i’m", "my",
+})
+_ANAPHORIC_SUBJECT_WORDS = frozenset({
+    "it", "its", "it's", "it’s", "this", "these", "those", "they", "they're", "they’re",
+    "their", "here",
+})
+_BUSINESS_ROLE_NOUNS = frozenset({
+    "salon", "salons", "studio", "studios", "clinic", "clinics", "spa", "spas", "parlour",
+    "parlor", "team", "staff", "crew", "stylist", "stylists", "therapist", "therapists",
+    "technician", "technicians", "artist", "artists", "expert", "experts", "specialist",
+    "specialists", "professional", "professionals", "business", "shop", "store", "boutique",
+    "centre", "center", "practice", "office", "agency", "firm", "company", "restaurant",
+    "cafe", "café", "kitchen", "chef", "chefs", "doctor", "doctors", "dentist", "dentists",
+    "owner", "owners",
+})
+_INDEFINITE_DETERMINERS = frozenset({
+    "a", "an", "any", "every", "each", "another", "many", "most", "some", "other", "few",
+    "several", "no", "such",
+})
+_SENTENCE_START_RE = re.compile(r"[.!?…।\n]")
+
+
+_GENERAL_DETERMINERS = frozenset({
+    "a", "an", "many", "most", "some", "several", "few", "other", "such", "both",
+})
+_SPECIFIC_DETERMINERS = frozenset({
+    "the", "your", "yours", "you", "you're", "you’re", "you'll", "you’ll", "you've", "you’ve",
+    "every", "each", "any", "all", "that", "whose", "his", "her",
+})
+# Relative pronouns are skipped by the determiner scan, so "Choose a stylist who
+# offers ..." is judged by "a stylist".
+_SCAN_TRANSPARENT_WORDS = frozenset({"who", "which"})
+# A generic-looking subject that names something on offer is still a business claim.
+_OFFERING_CONTEXT_WORDS = frozenset({
+    "service", "services", "package", "packages", "menu", "menus", "session", "sessions",
+    "appointment", "appointments", "visit", "visits", "booking", "bookings", "membership",
+    "memberships", "class", "classes", "course", "courses", "deal", "deals", "offer",
+    "offers", "special", "specials", "new", "newest", "latest",
+})
+_POSSESSIVE_SUFFIXES = ("'s", "’s")
+
+
+def _without_possessive(token: str) -> str:
+    """"skyra's"/"skyra’s" -> "skyra". Comparison only; a bare "'s" is kept."""
+    for suffix in _POSSESSIVE_SUFFIXES:
+        if token.endswith(suffix) and len(token) > len(suffix):
+            return token[: -len(suffix)]
+    return token
+
+
+def _subject_is_confidently_general(subject: list[str]) -> bool:
+    """`subject`: the sentence's words before the claim verb (verb excluded)."""
+    if any(t in _OFFERING_CONTEXT_WORDS for t in subject):
+        return False
+    for token in reversed(subject):
+        if token in _SCAN_TRANSPARENT_WORDS:
+            continue
+        if token in _SPECIFIC_DETERMINERS or _without_possessive(token) != token:
+            return False
+        if token in _GENERAL_DETERMINERS:
+            return True
+    return True  # a bare generic noun phrase: "Sunlight provides ..."
+
+
+def _claim_is_about_the_business(body: str, match: re.Match, inp: GMBPostGenerationInput) -> bool:
+    start = _sentence_start(body, match.start())
+    subject = _word_tokens(body[start:match.start()])
+    if not subject:
+        return True  # bare verb at the sentence start: "Offers balayage."
+    # Up to the claimed offering, so the verb's own subject ("we offer") counts.
+    tokens = _word_tokens(body[start:match.start(1)])
+    name_words = {
+        w for w in _word_tokens(inp.business_name)
+        if len(w) >= _MIN_WORD_CHARS and w not in _NON_SUBSTANTIVE_WORDS
+    }
+    for i, token in enumerate(tokens):
+        base = _without_possessive(token)
+        if token in _FIRST_PERSON_WORDS or token in _ANAPHORIC_SUBJECT_WORDS or base in name_words:
+            return True
+        if base in _BUSINESS_ROLE_NOUNS and not _INDEFINITE_DETERMINERS.intersection(tokens[max(0, i - 2):i]):
+            return True
+    return not _subject_is_confidently_general(subject)
+
+
+def _sentence_start(body: str, pos: int) -> int:
+    """Index where the sentence containing `pos` begins."""
+    starts = [m.end() for m in _SENTENCE_START_RE.finditer(body, 0, pos)]
+    return starts[-1] if starts else 0
 
 
 def _is_grounded_word(word: str, corpus_words: set[str]) -> bool:
@@ -291,9 +445,13 @@ def _is_grounded_word(word: str, corpus_words: set[str]) -> bool:
     )
 
 
-def _check_unsupported_service_claim(body: str, inp: GMBPostGenerationInput) -> str | None:
-    corpus_words = set(_word_tokens(_grounded_corpus_text(inp)))
+def _ungrounded_service_claim_words(body: str, inp: GMBPostGenerationInput) -> list[str]:
+    """The ungrounded content words of the FIRST unsupported business service
+    claim in `body` (as written, case-folded), or [] when every claim is grounded."""
+    corpus_words = {_canonical_spelling(w) for w in _word_tokens(_grounded_corpus_text(inp))}
     for match in _SERVICE_CLAIM_RE.finditer(body):
+        if not _claim_is_about_the_business(body, match, inp):
+            continue
         claimed: list[str] = []
         for word in _word_tokens(match.group(1)):
             if not claimed and word in _CLAIM_LEADING_CONNECTIVES:
@@ -307,10 +465,37 @@ def _check_unsupported_service_claim(body: str, inp: GMBPostGenerationInput) -> 
             w for w in claimed
             if len(w) >= _MIN_WORD_CHARS and any(ch.isalpha() for ch in w)
             and w not in _NON_SUBSTANTIVE_WORDS and w not in _GENERIC_OFFERING_WORDS
+            and w not in _DESCRIPTIVE_ADJECTIVES
         ]
-        if any(not _is_grounded_word(w, corpus_words) for w in content):
-            return "unsupported_service"
-    return None
+        ungrounded = [w for w in content if not _is_grounded_word(_canonical_spelling(w), corpus_words)]
+        if ungrounded:
+            return ungrounded
+    return []
+
+
+def _check_unsupported_service_claim(body: str, inp: GMBPostGenerationInput) -> str | None:
+    return "unsupported_service" if _ungrounded_service_claim_words(body, inp) else None
+
+
+# GMB-13A (F-2): log-safe diagnostics for an `unsupported_service` rejection — at
+# most this many words, each cut to this length and stripped to word characters.
+# Only the offending words of the claim, never the body, prompt or business context.
+_DIAGNOSTIC_MAX_TOKENS = 3
+_DIAGNOSTIC_TOKEN_MAX_CHARS = 32
+
+
+def unsupported_service_diagnostics(parsed: dict | None, inp: GMBPostGenerationInput) -> tuple[str, ...]:
+    """The sanitised ungrounded words behind an `unsupported_service` verdict for
+    this output, or () when there are none. For logs only."""
+    body = parsed.get("body") if isinstance(parsed, dict) else None
+    if not isinstance(body, str):
+        return ()
+    words = _ungrounded_service_claim_words(body.strip(), inp)
+    cleaned = (
+        "".join(ch for ch in w if ch.isalnum() or ch in _KEPT_WORD_PUNCTUATION)[:_DIAGNOSTIC_TOKEN_MAX_CHARS]
+        for w in words[:_DIAGNOSTIC_MAX_TOKENS]
+    )
+    return tuple(w for w in cleaned if w)
 
 
 # --- GMB-11E: unsupported business-change claims ---
