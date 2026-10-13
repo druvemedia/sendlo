@@ -59,7 +59,7 @@ from app.repositories.review_session_repository import ReviewSessionRepository
 from app.repositories.session_questionnaire_repository import SessionQuestionnaireRepository
 from app.services.ai.input import GroundedAnswer, ReviewGenerationInput
 from app.services.ai.port import ReviewGenerator
-from app.services.ai.review_validation import validate_review_output
+from app.services.ai.review_validation import REVIEW_REJECTION_REASONS, validate_review_output
 from app.services.campaign_resolver import CampaignContext, load_flow_session
 from sendlo_ai import AIErrorKind, ProviderError, is_retryable_hint
 from sendlo_shared.event_bus import (
@@ -298,6 +298,7 @@ class ReviewGenerationService:
                 error_kind=exc.kind.value, provider=exc.provider, model=exc.model,
                 public_message="Review generation failed",
                 retryable=is_retryable_hint(exc.kind), cause=exc,
+                rejection_reason=_safe_rejection_reason(exc),
             )
         except (TimeoutError, asyncio.TimeoutError) as exc:  # noqa: UP041 - explicit for clarity
             return await self._fail(
@@ -322,16 +323,18 @@ class ReviewGenerationService:
                 provider=getattr(result, "provider", None), model=getattr(result, "model", None),
                 public_message="Review generation returned an unusable response",
                 retryable=False, cause=None,
+                rejection_reason=_allowlisted(shape_error),
             )
 
         text = (result.text or "").strip()
-        ok, _reason = self._validate_output(text, inp)
+        ok, reason = self._validate_output(text, inp)
         if not ok:
             return await self._fail(
                 ctx, session, collection, inp, attempt, version_ids, service_ids,
                 error_kind="OUTPUT_VALIDATION", provider=result.provider, model=result.model,
                 public_message="Review generation returned an unusable response",
                 retryable=True, cause=None,
+                rejection_reason=_allowlisted(reason),
             )
 
         # --- success ---
@@ -397,6 +400,7 @@ class ReviewGenerationService:
     async def _fail(
         self, ctx, session, collection, inp, attempt, version_ids, service_ids,
         *, error_kind, provider, model, public_message, retryable, cause,
+        rejection_reason: str | None = None,
     ) -> GenerationOutcome:
         """Persist a FAILED attempt row + a content-free failed event,
         COMMIT them (so the failure survives the 502), then raise. The
@@ -432,14 +436,12 @@ class ReviewGenerationService:
             )
         )
         await self._db.commit()
-        logger.warning(
-            "review_generation.failed",
-            extra={
-                "session_id": str(session.id),
-                "attempt": attempt,
-                "error_kind": error_kind,
-            },
-        )
+        extra = {"session_id": str(session.id), "attempt": attempt, "error_kind": error_kind}
+        if rejection_reason is not None:
+            # RC-FIX-2: a fixed token from `_SAFE_REJECTION_REASONS` (or
+            # "unavailable") — never the review text or an exception message.
+            extra["rejection_reason"] = rejection_reason
+        logger.warning("review_generation.failed", extra=extra)
         # `retryable` is a coarse UI hint only — never the internal
         # `error_kind`. Carried in the envelope's `errors` list.
         raise ExternalServiceException(
@@ -653,6 +655,28 @@ def _classify_provider_error(exc: Exception) -> str:
     if any(w in text for w in ("connection", "connect", "unavailable", "network", "dns", "refused")):
         return "PROVIDER_UNAVAILABLE"
     return "PROVIDER_ERROR"
+
+
+# RC-FIX-2: the only values `rejection_reason` may take in the failure log —
+# the validator's own reasons, the router generator's fallback token, and
+# `_result_shape_error`'s fixed tokens. Anything else becomes "unavailable".
+_SAFE_REJECTION_REASONS = REVIEW_REJECTION_REASONS | {
+    "review_validation_failed", "null", "no_text", "no_provider", "no_model",
+}
+_OUTPUT_REJECTION_KINDS = (AIErrorKind.VALIDATION_ERROR, AIErrorKind.MALFORMED_OUTPUT)
+
+
+def _allowlisted(reason: str | None) -> str:
+    return reason if reason in _SAFE_REJECTION_REASONS else "unavailable"
+
+
+def _safe_rejection_reason(exc: ProviderError) -> str | None:
+    """The validator's reason for an output rejection. The router carries it
+    as `ProviderError.detail`; for every other kind `detail` is an adapter
+    string, so it is never read (None — not an output rejection)."""
+    if exc.kind not in _OUTPUT_REJECTION_KINDS:
+        return None
+    return _allowlisted(exc.detail)
 
 
 def _result_shape_error(result) -> str | None:

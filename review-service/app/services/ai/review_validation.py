@@ -18,9 +18,9 @@ _WORD_RE = re.compile(r"[a-z]{4,}")
 
 # "Your words" is optional — a customer may submit nothing, one word, or a
 # full paragraph (collector product requirement). Below this many unique,
-# substantive (4+-letter) CUSTOMER-EXPERIENCE tokens — customer_words +
-# questionnaire answers + selected services, business context deliberately
-# excluded, see `_customer_experience_tokens` — the 0.35 overlap ratio
+# substantive (4+-letter) CUSTOMER-SUPPLIED tokens — customer_words +
+# questionnaire answers; selected service names and business context
+# deliberately excluded, see `_customer_experience_tokens` — the 0.35 overlap ratio
 # stops being a meaningful signal: even a perfectly faithful review still
 # has to supply its own grammar, transitions and sentiment framing, and
 # with this little verbatim material to draw from it can never plausibly
@@ -38,10 +38,17 @@ _WORD_RE = re.compile(r"[a-z]{4,}")
 # side.
 _MIN_GROUNDING_TOKENS_FOR_OVERLAP_CHECK = 8
 
+# RC-FIX-1: every reason `validate_review_output` can return. Used (with the
+# router generator's own fallback) as the allowlist for the failure log's
+# `rejection_reason`, so only these fixed tokens are ever logged.
+REVIEW_REJECTION_REASONS = frozenset(
+    {"empty", "too_short", "too_long", "control_chars", "low_input_overlap"}
+)
+
 
 def _customer_experience_tokens(inp: ReviewGenerationInput) -> set[str]:
-    """CUSTOMER EXPERIENCE evidence ONLY — customer_words, questionnaire
-    answers, selected services. Never business context (business_name,
+    """CUSTOMER-SUPPLIED evidence ONLY — customer_words and questionnaire
+    answers. Never business context (business_name,
     niche, location_name, areas_served, terminology, emphasize): those
     describe the business, not what this customer did, so they must never
     make an empty/near-empty customer_words review look "sufficiently
@@ -49,8 +56,16 @@ def _customer_experience_tokens(inp: ReviewGenerationInput) -> set[str]:
     name or a detailed location string. Used solely to decide whether the
     overlap check below is statistically meaningful — see
     `_MIN_GROUNDING_TOKENS_FOR_OVERLAP_CHECK`.
+
+    RC-FIX-1: selected service names are NOT counted here. They are catalog
+    labels the customer ticked, not words the customer supplied — counting
+    them let a thin-input session with many services (production: failure
+    rate rising from 22% at one service to 100% at eight) cross the
+    threshold on service names alone and face the overlap check that thin
+    input can never meet. Services remain in the overlap CORPUS below, so a
+    review that names them is still credited whenever the check does apply.
     """
-    parts = [inp.customer_words or "", *[a.answer_text for a in inp.qa], *inp.services]
+    parts = [inp.customer_words or "", *[a.answer_text for a in inp.qa]]
     return set(_WORD_RE.findall(" ".join(parts).lower()))
 
 
