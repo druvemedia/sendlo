@@ -27,6 +27,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_admin_service_caller, get_admin_user_service, get_service_caller
 from app.db.session import get_db
+from app.models.enums import IdentityProvider
+from app.repositories.user_identity_repository import UserIdentityRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.auth import (
     AdminDeleteUserRequest,
@@ -40,6 +42,20 @@ from sendlo_shared.responses import ResponseMetadata, success_response
 from sendlo_shared.security import AdminServiceCaller
 
 router = APIRouter()
+
+
+async def _user_views(db: AsyncSession, users) -> list[dict]:
+    """`UserResponse`s with `apple_linked` resolved in one batch query."""
+    apple_ids = await UserIdentityRepository(db).user_ids_with_provider(
+        IdentityProvider.APPLE, [user.id for user in users]
+    )
+    return [
+        UserResponse.from_user(user, apple_linked=user.id in apple_ids).model_dump(mode="json") for user in users
+    ]
+
+
+async def _user_view(db: AsyncSession, user) -> dict:
+    return (await _user_views(db, [user]))[0]
 
 
 @router.get("/users/{user_id}/contact-info")
@@ -72,7 +88,7 @@ async def list_users(
     items, total = await UserRepository(db).list_page(
         offset=(page - 1) * page_size, limit=page_size, search=search
     )
-    data = [UserResponse.from_user(item).model_dump(mode="json") for item in items]
+    data = await _user_views(db, items)
     return success_response(data=data, metadata=ResponseMetadata(page=page, page_size=page_size, total=total))
 
 
@@ -85,7 +101,7 @@ async def get_user(
     user = await UserRepository(db).get_by_id(user_id, include_deleted=True)
     if user is None:
         raise NotFoundException("User not found")
-    return success_response(data=UserResponse.from_user(user).model_dump(mode="json"))
+    return success_response(data=await _user_view(db, user))
 
 
 @router.patch("/users/{user_id}")
@@ -96,7 +112,9 @@ async def admin_update_user(
     service: AdminUserService = Depends(get_admin_user_service),
 ) -> dict:
     user = await service.update_profile(user_id=user_id, name=payload.name, phone=payload.phone)
-    return success_response(data=UserResponse.from_user(user).model_dump(mode="json"), message="User updated")
+    apple_linked = await service.is_apple_linked(user.id)
+    data = UserResponse.from_user(user, apple_linked=apple_linked).model_dump(mode="json")
+    return success_response(data=data, message="User updated")
 
 
 @router.patch("/users/{user_id}/status")
@@ -108,7 +126,9 @@ async def admin_set_user_status(
 ) -> dict:
     user = await service.set_active(user_id=user_id, is_active=payload.is_active, reason=payload.reason)
     message = "User activated" if payload.is_active else "User suspended"
-    return success_response(data=UserResponse.from_user(user).model_dump(mode="json"), message=message)
+    apple_linked = await service.is_apple_linked(user.id)
+    data = UserResponse.from_user(user, apple_linked=apple_linked).model_dump(mode="json")
+    return success_response(data=data, message=message)
 
 
 @router.delete("/users/{user_id}")
@@ -119,7 +139,9 @@ async def admin_delete_user(
     service: AdminUserService = Depends(get_admin_user_service),
 ) -> dict:
     user = await service.soft_delete(user_id=user_id, reason=payload.reason)
-    return success_response(data=UserResponse.from_user(user).model_dump(mode="json"), message="User deleted")
+    apple_linked = await service.is_apple_linked(user.id)
+    data = UserResponse.from_user(user, apple_linked=apple_linked).model_dump(mode="json")
+    return success_response(data=data, message="User deleted")
 
 
 @router.post("/users/{user_id}/restore")
@@ -129,7 +151,9 @@ async def admin_restore_user(
     service: AdminUserService = Depends(get_admin_user_service),
 ) -> dict:
     user = await service.restore(user_id=user_id)
-    return success_response(data=UserResponse.from_user(user).model_dump(mode="json"), message="User restored")
+    apple_linked = await service.is_apple_linked(user.id)
+    data = UserResponse.from_user(user, apple_linked=apple_linked).model_dump(mode="json")
+    return success_response(data=data, message="User restored")
 
 
 @router.delete("/users/{user_id}/purge")

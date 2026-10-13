@@ -10,22 +10,31 @@ password) — the whole in-progress flow lives in Redis
 formed, by `register_set_password`, which also auto-logs the new user in.
 """
 
+import hashlib
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import jwt as pyjwt
+from sqlalchemy.exc import IntegrityError
 from user_agents import parse as parse_user_agent
 
 from app.core.config import Settings
-from app.models.enums import AvatarSource
+from app.models.enums import AvatarSource, IdentityProvider
 from app.models.user import User
 from app.repositories.login_attempt_repository import LoginAttemptRepository
 from app.repositories.session_repository import SessionRepository, hash_refresh_token
+from app.repositories.user_identity_repository import UserIdentityRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.auth import TokenResponse
+from app.services.apple_identity_client import (
+    AppleIdentity,
+    AppleIdentityClient,
+    InvalidAppleCredential,
+)
 from app.services.avatar_service import AvatarService
+from app.services.credentials import compute_has_credential
 from app.services.email_sender import EmailSender
-from app.services.google_oauth_client import GoogleOAuthClient
+from app.services.google_oauth_client import GoogleOAuthClient, GoogleProfile
 from app.services.otp_service import Channel, OtpService
 from app.services.registration_session import RegistrationSessionStore
 from sendlo_shared.event_bus import (
@@ -37,6 +46,8 @@ from sendlo_shared.event_bus import (
 )
 from sendlo_shared.exceptions import (
     ConflictException,
+    ForbiddenException,
+    NotFoundException,
     RateLimitException,
     UnauthorizedException,
     ValidationException,
@@ -62,6 +73,21 @@ BRUTE_FORCE_WINDOW = timedelta(minutes=15)
 BRUTE_FORCE_MAX_FAILURES = 10
 
 _PENDING_CHANGE_TTL_SECONDS = 600
+
+# Sign in with Apple — stable, documented error codes (`errors[0].code`).
+ACCOUNT_LINK_REQUIRED = "ACCOUNT_LINK_REQUIRED"
+APPLE_EMAIL_REQUIRED = "APPLE_EMAIL_REQUIRED"
+APPLE_NOT_LINKED = "APPLE_NOT_LINKED"
+APPLE_ALREADY_LINKED = "APPLE_ALREADY_LINKED"
+REAUTHENTICATION_REQUIRED = "REAUTHENTICATION_REQUIRED"
+_ACCOUNT_LINK_REQUIRED_MESSAGE = (
+    "An account with this email already exists. Sign in with your existing method, "
+    "then link your Apple ID from your account's security settings."
+)
+_APPLE_EMAIL_REQUIRED_MESSAGE = (
+    "Apple did not share a verified email address, which Sendlo needs to create an account. "
+    "Remove Sendlo under Apple ID > Sign in with Apple, then try again and share your email."
+)
 
 
 def _resolve_channel(identifier: str) -> Channel:
@@ -99,9 +125,15 @@ class AuthService:
         avatar_service: AvatarService,
         redis_client: RedisClient,
         event_publisher: EventPublisher | None = None,
+        identity_repo: UserIdentityRepository | None = None,
+        apple_client: AppleIdentityClient | None = None,
     ) -> None:
         self._settings = settings
         self._users = user_repo
+        # Defaults to the same session/transaction as `user_repo`, so user +
+        # identity writes always commit or roll back together.
+        self._identities = identity_repo if identity_repo is not None else UserIdentityRepository(user_repo.session)
+        self._apple = apple_client
         self._sessions = session_repo
         self._login_attempts = login_attempt_repo
         self._otp = otp_service
@@ -155,7 +187,7 @@ class AuthService:
                 user_id=str(user.id),
                 email_verified=user.email_verified_at is not None,
                 phone_verified=user.phone_verified_at is not None,
-                has_credential=user.password_hash is not None or user.google_id is not None,
+                has_credential=await compute_has_credential(user, self._identities),
             )
         )
 
@@ -405,6 +437,19 @@ class AuthService:
             normalized_email = normalize_email(profile.email)
             existing = await self._users.get_by_email(normalized_email, include_deleted=True)
             if existing is not None:
+                # Security fix: auto-linking a Google identity to an existing
+                # Sendlo account by email is only safe when Google itself
+                # asserts that the Google account owns that email. Without
+                # this, any Google identity presenting an unverified email
+                # could take over the matching Sendlo account. Checked
+                # first, before any check on the existing account, and
+                # rejected with the same generic message as every other
+                # credential failure — so the response carries no signal
+                # about whether the matching account is active, suspended,
+                # deleted, or unverified.
+                if not profile.email_verified:
+                    logger.warning("auth.google_link_rejected_unverified_email")
+                    raise UnauthorizedException(INVALID_CREDENTIALS_MESSAGE)
                 self._reject_if_inactive(existing)
                 if existing.email_verified_at is None:
                     raise ConflictException(
@@ -419,17 +464,7 @@ class AuthService:
                     user_id=user.id,
                 )
             else:
-                user = await self._users.create_verified_user(
-                    name=profile.name or normalized_email,
-                    email=normalized_email,
-                    phone=None,
-                    password_hash=None,
-                    google_id=profile.sub,
-                    email_verified=profile.email_verified,
-                )
-                await self._publish(
-                    UserRegisteredEvent(user_id=str(user.id), email=user.email, phone=user.phone)
-                )
+                user = await self._create_google_user(profile=profile, normalized_email=normalized_email)
 
         await self._sync_google_avatar(user, picture_url=profile.picture)
         await self._publish_capability_changed(user)
@@ -444,6 +479,36 @@ class AuthService:
             )
         )
         return new_session.tokens
+
+    async def _create_google_user(self, *, profile: GoogleProfile, normalized_email: str) -> User:
+        """First-time Google sign-in. Two concurrent first logins for the
+        same Google account (a double-tapped button, a retried request)
+        both pass the "not found" lookups above; the loser's insert then
+        violates `ix_users_google_id`. Inside a savepoint that is recoverable:
+        re-read the winner's row and log in as it, instead of a 500.
+        """
+        try:
+            async with self._users.savepoint():
+                user = await self._users.create_verified_user(
+                    name=profile.name or normalized_email,
+                    email=normalized_email,
+                    phone=None,
+                    password_hash=None,
+                    google_id=profile.sub,
+                    email_verified=profile.email_verified,
+                )
+        except IntegrityError:
+            winner = await self._users.get_by_google_id(profile.sub, include_deleted=True)
+            if winner is None:
+                # The conflict was on the email, not the Google subject — a
+                # different account claimed this email concurrently. Not
+                # safe to guess; the client can simply retry.
+                raise ConflictException("Sign-in could not be completed. Please try again.") from None
+            self._reject_if_inactive(winner)
+            return winner
+
+        await self._publish(UserRegisteredEvent(user_id=str(user.id), email=user.email, phone=user.phone))
+        return user
 
     async def _sync_google_avatar(self, user: User, *, picture_url: str | None) -> None:
         """Best-effort: a broken/unreachable Google picture must never fail
@@ -479,6 +544,338 @@ class AuthService:
             message="Your Google account was unlinked from your Sendlo account.",
             user_id=user.id,
         )
+
+    # ------------------------------------------------------------------
+    # Sign in with Apple
+    # ------------------------------------------------------------------
+    def _require_apple(self) -> AppleIdentityClient:
+        """Defense in depth behind the route-level flag check: with the flag
+        off, no Apple code path can authenticate anyone."""
+        if self._apple is None or not self._apple.is_enabled:
+            raise NotFoundException("Not Found")
+        return self._apple
+
+    async def _verify_apple_credential_once(self, *, identity_token: str, raw_nonce: str) -> AppleIdentity:
+        """Full token verification, then one-time use: the SHA-256 of the
+        token is claimed atomically (Redis SET NX, the same primitive as
+        every other idempotency/dedup lock in this codebase) for as long as
+        the token could still be accepted. A replay — the same token posted
+        twice, e.g. a retried request or an intercepted one — fails even
+        though its signature, audience and nonce are all still valid.
+        Claimed only *after* verification, so junk tokens consume nothing.
+        """
+        apple = self._require_apple()
+        identity = await apple.verify_identity_token(identity_token, raw_nonce=raw_nonce)
+        acceptable_until = identity.issued_at + self._settings.apple_id_token_max_age_seconds
+        ttl = max(1, int(acceptable_until - datetime.now(timezone.utc).timestamp()) + 60)
+        token_digest = hashlib.sha256(identity_token.encode("utf-8")).hexdigest()
+        if not await self._redis.acquire_idempotency_lock(f"apple-id-token:{token_digest}", ttl_seconds=ttl):
+            logger.warning("apple.identity_token_replayed")
+            raise InvalidAppleCredential()
+        return identity
+
+    async def login_with_apple(
+        self,
+        *,
+        identity_token: str,
+        authorization_code: str,
+        raw_nonce: str,
+        given_name: str | None = None,
+        family_name: str | None = None,
+        ip_address: str | None = None,
+        device_id: str | None = None,
+        device_name: str | None = None,
+        user_agent: str | None = None,
+    ) -> TokenResponse:
+        """Returning Apple ID -> its linked account. New Apple ID -> a new
+        account, but never merged into an existing one by email (409
+        ACCOUNT_LINK_REQUIRED — linking is an explicit, authenticated step,
+        `link_apple`). Issues the standard Sendlo session either way."""
+        apple_identity = await self._verify_apple_credential_once(
+            identity_token=identity_token, raw_nonce=raw_nonce
+        )
+
+        linked = await self._identities.get_by_subject(
+            provider=IdentityProvider.APPLE, provider_subject=apple_identity.sub
+        )
+        if linked is not None:
+            user = await self._users.get_by_id(linked.user_id, include_deleted=True)
+            if user is None:
+                raise InvalidAppleCredential()
+            self._reject_if_inactive(user)
+            # Returning sign-in: the name/email Apple sends (or, usually,
+            # doesn't) never overwrites the account's own profile.
+        else:
+            user = await self._register_with_apple(
+                apple_identity=apple_identity,
+                authorization_code=authorization_code,
+                given_name=given_name,
+                family_name=family_name,
+            )
+
+        await self._publish_capability_changed(user)
+        new_session = await self._issue_new_session(
+            user=user, login_method="APPLE", ip_address=ip_address,
+            device_id=device_id, device_name=device_name, user_agent=user_agent,
+        )
+        await self._publish(
+            UserLoggedInEvent(
+                user_id=str(user.id), session_id=new_session.session_id,
+                ip_address=ip_address, auth_method="APPLE",
+            )
+        )
+        logger.info("user.logged_in", extra={"user_id": str(user.id)})
+        return new_session.tokens
+
+    async def _register_with_apple(
+        self,
+        *,
+        apple_identity: AppleIdentity,
+        authorization_code: str,
+        given_name: str | None,
+        family_name: str | None,
+    ) -> User:
+        # `users.email` is required, so a brand-new account needs a usable
+        # email — and since it becomes the account's verified email, only
+        # one Apple itself asserts as verified (a private-relay address
+        # counts: Apple verifies those too).
+        if apple_identity.email is None or not apple_identity.email_verified:
+            raise ValidationException(
+                _APPLE_EMAIL_REQUIRED_MESSAGE,
+                errors=[{"code": APPLE_EMAIL_REQUIRED, "message": _APPLE_EMAIL_REQUIRED_MESSAGE}],
+            )
+        normalized_email = normalize_email(apple_identity.email)
+
+        existing = await self._users.get_by_email(normalized_email, include_deleted=True)
+        if existing is not None:
+            # Never auto-merge on email equality. Suspended/deleted accounts
+            # fail exactly like every other credential failure.
+            self._reject_if_inactive(existing)
+            raise self._account_link_required()
+
+        # Before any row exists: fail the whole sign-up if Apple can't hand
+        # us a refresh token, so no Apple identity is ever stored that we
+        # couldn't later revoke on unlink/account deletion.
+        apple = self._require_apple()
+        grant = await apple.exchange_authorization_code(authorization_code, client_id=apple_identity.audience)
+        if grant.sub != apple_identity.sub:
+            logger.warning("apple.code_subject_mismatch")
+            await self._revoke_apple_token_quietly(grant.refresh_token, client_id=apple_identity.audience)
+            raise InvalidAppleCredential()
+
+        name = _apple_display_name(given_name, family_name) or normalized_email.split("@", 1)[0]
+        try:
+            async with self._users.savepoint():
+                user = await self._users.create_verified_user(
+                    name=name,
+                    email=normalized_email,
+                    phone=None,
+                    password_hash=None,
+                    google_id=None,
+                    email_verified=True,
+                )
+                await self._identities.create(
+                    user_id=user.id,
+                    provider=IdentityProvider.APPLE,
+                    provider_subject=apple_identity.sub,
+                    provider_client_id=apple_identity.audience,
+                    email_at_link=normalized_email,
+                    is_private_email=apple_identity.is_private_email,
+                    provider_refresh_token=grant.refresh_token,
+                )
+        except IntegrityError:
+            # Lost a concurrent first-sign-in race. Our own refresh token is
+            # now an orphan (the winner stored its own) — revoke it.
+            await self._revoke_apple_token_quietly(grant.refresh_token, client_id=apple_identity.audience)
+            winner = await self._identities.get_by_subject(
+                provider=IdentityProvider.APPLE, provider_subject=apple_identity.sub
+            )
+            if winner is None:
+                # The collision was on the email: another account claimed it
+                # concurrently. Same rule as above — never merge.
+                raise self._account_link_required() from None
+            user = await self._users.get_by_id(winner.user_id, include_deleted=True)
+            if user is None:
+                raise InvalidAppleCredential() from None
+            self._reject_if_inactive(user)
+            return user
+
+        await self._publish(UserRegisteredEvent(user_id=str(user.id), email=user.email, phone=user.phone))
+        logger.info("user.registered", extra={"user_id": str(user.id)})
+        return user
+
+    @staticmethod
+    def _account_link_required() -> ConflictException:
+        return ConflictException(
+            _ACCOUNT_LINK_REQUIRED_MESSAGE,
+            errors=[{"code": ACCOUNT_LINK_REQUIRED, "message": _ACCOUNT_LINK_REQUIRED_MESSAGE}],
+        )
+
+    async def _revoke_apple_token_quietly(self, refresh_token: str | None, *, client_id: str) -> None:
+        """Only for tokens nothing references (a lost race / rejected grant)
+        — a failure here is logged, never raised, never reported as success."""
+        if not refresh_token or self._apple is None:
+            return
+        try:
+            await self._apple.revoke_refresh_token(refresh_token, client_id=client_id)
+        except Exception as exc:  # noqa: BLE001 - best-effort cleanup only
+            logger.warning("apple.orphan_token_revocation_failed", extra={"error_type": type(exc).__name__})
+
+    async def _require_recent_authentication(
+        self, *, user: User, session_id: uuid.UUID, current_password: str | None
+    ) -> None:
+        """Step-up check before attaching a new sign-in method to an account.
+
+        A bearer access token alone is not treated as recent authentication.
+        Accounts with a password must re-enter it. Accounts without one
+        (Google-only) must be on a session that a real credential login
+        created within `APPLE_LINK_REAUTH_MAX_AGE_SECONDS` — `sessions.
+        created_at` is set at login and never moved by refresh-token
+        rotation, so it marks when the user last actually authenticated on
+        this device. 403, not 401: a 401 makes clients refresh-and-retry,
+        which would just replay a one-time Apple credential.
+        """
+        if user.password_hash is not None:
+            if not current_password or not verify_password(current_password, user.password_hash):
+                raise ForbiddenException(
+                    "Re-enter your current password to continue.",
+                    errors=[{"code": REAUTHENTICATION_REQUIRED, "message": "Current password is required or incorrect."}],
+                )
+            return
+
+        session_record = await self._sessions.get_by_id(session_id)
+        max_age = timedelta(seconds=self._settings.apple_link_reauth_max_age_seconds)
+        if (
+            session_record is None
+            or session_record.revoked_at is not None
+            or session_record.user_id != user.id
+            or datetime.now(timezone.utc) - session_record.created_at > max_age
+        ):
+            raise ForbiddenException(
+                "Sign in again to continue.",
+                errors=[{"code": REAUTHENTICATION_REQUIRED, "message": "A recent sign-in is required."}],
+            )
+
+    async def link_apple(
+        self,
+        *,
+        user_id: uuid.UUID,
+        session_id: uuid.UUID,
+        identity_token: str,
+        authorization_code: str,
+        raw_nonce: str,
+        current_password: str | None = None,
+    ) -> None:
+        """Explicitly attach an Apple ID to the signed-in account. Email
+        equality plays no part: the Apple ID's email may differ from the
+        account's, or be a private-relay address."""
+        self._require_apple()
+        user = await self.get_current_user(user_id=user_id)
+        self._reject_if_inactive(user)
+        await self._require_recent_authentication(user=user, session_id=session_id, current_password=current_password)
+
+        try:
+            apple_identity = await self._verify_apple_credential_once(
+                identity_token=identity_token, raw_nonce=raw_nonce
+            )
+        except InvalidAppleCredential:
+            raise ForbiddenException(
+                "Invalid Apple credential",
+                errors=[{"code": "INVALID_APPLE_CREDENTIAL", "message": "Invalid Apple credential"}],
+            ) from None
+
+        already = await self._identities.get_by_subject(
+            provider=IdentityProvider.APPLE, provider_subject=apple_identity.sub
+        )
+        if already is not None:
+            if already.user_id == user.id:
+                return  # idempotent: this exact Apple ID is already linked here
+            raise self._apple_already_linked()
+        if await self._identities.get_for_user(user_id=user.id, provider=IdentityProvider.APPLE) is not None:
+            raise ConflictException(
+                "A different Apple ID is already linked to this account. Unlink it first.",
+                errors=[{"code": APPLE_ALREADY_LINKED, "message": "A different Apple ID is already linked."}],
+            )
+
+        apple = self._require_apple()
+        try:
+            grant = await apple.exchange_authorization_code(authorization_code, client_id=apple_identity.audience)
+        except InvalidAppleCredential:
+            raise ForbiddenException(
+                "Invalid Apple credential",
+                errors=[{"code": "INVALID_APPLE_CREDENTIAL", "message": "Invalid Apple credential"}],
+            ) from None
+        if grant.sub != apple_identity.sub:
+            logger.warning("apple.code_subject_mismatch")
+            await self._revoke_apple_token_quietly(grant.refresh_token, client_id=apple_identity.audience)
+            raise ForbiddenException(
+                "Invalid Apple credential",
+                errors=[{"code": "INVALID_APPLE_CREDENTIAL", "message": "Invalid Apple credential"}],
+            )
+
+        try:
+            async with self._users.savepoint():
+                await self._identities.create(
+                    user_id=user.id,
+                    provider=IdentityProvider.APPLE,
+                    provider_subject=apple_identity.sub,
+                    provider_client_id=apple_identity.audience,
+                    email_at_link=normalize_email(apple_identity.email) if apple_identity.email else None,
+                    is_private_email=apple_identity.is_private_email,
+                    provider_refresh_token=grant.refresh_token,
+                )
+        except IntegrityError:
+            await self._revoke_apple_token_quietly(grant.refresh_token, client_id=apple_identity.audience)
+            raise self._apple_already_linked() from None
+
+        # Deliberately no `AuthSecurityEvent` here: its `action` is a closed
+        # Literal in shared-lib that notification-service and
+        # analytics-service validate strictly, so adding "APPLE_LINKED"
+        # requires redeploying those consumers in step (see
+        # docs/frontend-integration/01-authentication.md §5). The security
+        # notice email and this log line carry the signal meanwhile.
+        logger.info("auth.apple_linked", extra={"notify_user_id": str(user.id)})
+        await self._publish_capability_changed(user)
+        await self._notify_best_effort(
+            to=user.email, message="An Apple ID was linked to your Sendlo account.", user_id=user.id
+        )
+
+    @staticmethod
+    def _apple_already_linked() -> ConflictException:
+        message = "This Apple ID is already linked to a different Sendlo account."
+        return ConflictException(message, errors=[{"code": APPLE_ALREADY_LINKED, "message": message}])
+
+    async def unlink_apple(self, *, user_id: uuid.UUID) -> None:
+        """Same preconditions as `unlink_google`, generalised: another
+        sign-in method must remain, plus a verified recovery identifier.
+        Apple access is revoked *first*; if Apple can't be reached the
+        unlink fails (502) with nothing changed, so it is safe to retry and
+        is never reported as done while Apple still honors the token."""
+        self._require_apple()
+        user = await self.get_current_user(user_id=user_id)
+        identity = await self._identities.get_for_user(user_id=user.id, provider=IdentityProvider.APPLE)
+        if identity is None:
+            raise ValidationException(
+                "No Apple ID is linked to this account",
+                errors=[{"code": APPLE_NOT_LINKED, "message": "No Apple ID is linked to this account"}],
+            )
+        if user.password_hash is None and user.google_id is None:
+            raise ValidationException("Set a password before unlinking your Apple ID")
+        if user.email_verified_at is None and user.phone_verified_at is None:
+            raise ValidationException("Add a verified recovery identifier before unlinking your Apple ID")
+
+        if identity.provider_refresh_token:
+            await self._apple.revoke_refresh_token(identity.provider_refresh_token, client_id=identity.provider_client_id)
+
+        await self._identities.delete(identity)
+        logger.info("auth.apple_unlinked", extra={"notify_user_id": str(user.id)})
+        await self._publish_capability_changed(user)
+        await self._notify_best_effort(
+            to=user.email, message="An Apple ID was unlinked from your Sendlo account.", user_id=user.id
+        )
+
+    async def is_apple_linked(self, *, user_id: uuid.UUID) -> bool:
+        return await self._identities.get_for_user(user_id=user_id, provider=IdentityProvider.APPLE) is not None
 
     # ------------------------------------------------------------------
     # Password reset / change
@@ -801,6 +1198,16 @@ class AuthService:
             expires_in=self._settings.access_token_expire_minutes * 60,
         )
         return _NewSession(tokens=tokens, session_id=str(session_id))
+
+
+def _apple_display_name(given_name: str | None, family_name: str | None) -> str | None:
+    """Apple only sends the name on the very first authorization, and only
+    to the client (never in the identity token) — so it is client-supplied,
+    cosmetic profile data: sanitized, length-capped, never used for any
+    identity or authorization decision."""
+    parts = [sanitize_text(part) for part in (given_name, family_name) if part]
+    name = " ".join(part for part in parts if part).strip()
+    return name[:255] or None
 
 
 class _NewSession:

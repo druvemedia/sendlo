@@ -5,13 +5,35 @@ service. All values are sourced from environment variables / `.env` — never
 hardcode secrets.
 """
 
+import re
 from functools import lru_cache
 
-from pydantic import Field
-from sendlo_shared.config import BaseServiceSettings
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+from pydantic import Field, model_validator
+from pydantic_settings import SettingsConfigDict
+from sendlo_shared.config import BaseServiceSettings, Environment
+
+# A valid but PUBLIC, development-only Fernet key (same convention as
+# instagram/gmb/whatsapp-service's `TOKEN_ENCRYPTION_KEY` defaults). Only
+# ever encrypts `auth.user_identities.provider_refresh_token`, which is
+# only written when Apple Sign-In is enabled — and enabling it in
+# production with this key is rejected at startup (see
+# `_validate_apple_sign_in`). Generate a real one per environment with:
+#   python -c "from sendlo_shared.security.encryption import generate_encryption_key as g; print(g())"
+_DEV_TOKEN_ENCRYPTION_KEY = "E5R7hh6ImRMljz8iSEwSjJQ5WYby6A-Ffv7SruAwido="
+
+# Apple Team IDs and Key IDs are both 10-character uppercase alphanumerics.
+_APPLE_TEN_CHAR_ID = re.compile(r"^[A-Z0-9]{10}$")
 
 
 class Settings(BaseServiceSettings):
+    # Merged with BaseServiceSettings' config. A settings ValidationError's
+    # text otherwise embeds the full input — every env-sourced value,
+    # secrets included (APPLE_PRIVATE_KEY, JWT_SECRET_KEY, ...) — into the
+    # startup crash log.
+    model_config = SettingsConfigDict(hide_input_in_errors=True)
+
     service_name: str = Field(default="auth-service", alias="SERVICE_NAME")
     postgres_schema: str = Field(default="auth", alias="POSTGRES_SCHEMA")
 
@@ -71,6 +93,74 @@ class Settings(BaseServiceSettings):
         default="http://localhost/avatars", alias="AVATAR_PUBLIC_BASE_URL"
     )
     avatar_max_bytes: int = Field(default=5 * 1024 * 1024, alias="AVATAR_MAX_BYTES")
+
+    # --- Provider token encryption at rest ---
+    token_encryption_key: str = Field(default=_DEV_TOKEN_ENCRYPTION_KEY, alias="TOKEN_ENCRYPTION_KEY")
+
+    # --- Sign in with Apple (native iOS, identity token + authorization code) ---
+    # Off by default: while disabled, every /auth/apple/* route responds 404
+    # and none of the settings below are required, so password/Google auth
+    # are unaffected by missing Apple configuration.
+    apple_sign_in_enabled: bool = Field(default=False, alias="APPLE_SIGN_IN_ENABLED")
+    apple_team_id: str = Field(default="", alias="APPLE_TEAM_ID")
+    # Comma-separated exact allow-list of accepted identity-token audiences
+    # (the iOS bundle ID; a web Services ID only if a web flow is added).
+    apple_client_ids: str = Field(default="", alias="APPLE_CLIENT_IDS")
+    # A Sign in with Apple key created for this purpose — never the
+    # `secrets/AuthKey_*.p8` file tracked in git (see
+    # docs/architecture/09-security-tenancy.md). PEM contents; literal "\n"
+    # sequences are accepted so the key fits a single env-var line.
+    apple_key_id: str = Field(default="", alias="APPLE_KEY_ID")
+    apple_private_key: str = Field(default="", alias="APPLE_PRIVATE_KEY", repr=False)
+    # A native identity token is posted to the backend immediately after
+    # Apple issues it; anything older than this is refused regardless of
+    # its own `exp`. Also bounds the replay-protection record's lifetime.
+    apple_id_token_max_age_seconds: int = Field(default=600, alias="APPLE_ID_TOKEN_MAX_AGE_SECONDS")
+    # Step-up for linking Apple to an existing account when the account has
+    # no password to re-enter: the current session must have been created
+    # by a real credential login within this window.
+    apple_link_reauth_max_age_seconds: int = Field(default=600, alias="APPLE_LINK_REAUTH_MAX_AGE_SECONDS")
+
+    @property
+    def apple_client_id_list(self) -> list[str]:
+        return [value.strip() for value in self.apple_client_ids.split(",") if value.strip()]
+
+    @property
+    def apple_private_key_pem(self) -> str:
+        return self.apple_private_key.replace("\\n", "\n").strip()
+
+    @model_validator(mode="after")
+    def _validate_apple_sign_in(self) -> "Settings":
+        """Fail fast at startup when Apple Sign-In is enabled but not usable,
+        rather than failing on a user's first sign-in. Never includes any
+        configured value in the error (WA-0 convention, whatsapp-service).
+        No-op while disabled.
+        """
+        if not self.apple_sign_in_enabled:
+            return self
+
+        if not _APPLE_TEN_CHAR_ID.match(self.apple_team_id):
+            raise ValueError("Apple Sign-In configuration error: APPLE_TEAM_ID is missing or malformed.")
+        if not _APPLE_TEN_CHAR_ID.match(self.apple_key_id):
+            raise ValueError("Apple Sign-In configuration error: APPLE_KEY_ID is missing or malformed.")
+        if not self.apple_client_id_list:
+            raise ValueError("Apple Sign-In configuration error: APPLE_CLIENT_IDS must list at least one client ID.")
+        try:
+            key = load_pem_private_key(self.apple_private_key_pem.encode("utf-8"), password=None)
+        except (ValueError, TypeError):
+            raise ValueError(
+                "Apple Sign-In configuration error: APPLE_PRIVATE_KEY is missing or not a valid PEM private key."
+            ) from None
+        if not isinstance(key, ec.EllipticCurvePrivateKey) or key.curve.name != "secp256r1":
+            raise ValueError("Apple Sign-In configuration error: APPLE_PRIVATE_KEY must be a P-256 (ES256) key.")
+        if self.environment == Environment.PRODUCTION and self.token_encryption_key == _DEV_TOKEN_ENCRYPTION_KEY:
+            raise ValueError(
+                "Production configuration error: TOKEN_ENCRYPTION_KEY must not use the "
+                "development/default value when Apple Sign-In is enabled."
+            )
+        if self.apple_id_token_max_age_seconds <= 0 or self.apple_link_reauth_max_age_seconds <= 0:
+            raise ValueError("Apple Sign-In configuration error: max-age settings must be positive.")
+        return self
 
 
 @lru_cache
