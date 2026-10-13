@@ -22,7 +22,7 @@ Wire this into `AuthProvider` on boot (read → hydrate `authStore` → attempt 
 `authStore.setTokens`/`clear` (persist on every token update, delete on logout) — see
 [Chapter 7 §7.7](07-state-management.md#77-persistent-storage--what-gets-persisted-what-doesnt).
 
-## 15.2 Google Sign-In (Expo) — web works, native blocked
+## 15.2 Google Sign-In (Expo) — web works, native pending device test
 
 > Rewritten 2026-10-14 against `main` @ `ab8c4da` (backend) and the mobile repo's current working tree.
 
@@ -34,7 +34,7 @@ redeems it with the Web client secret and returns a normal Sendlo `TokenResponse
 **Web application** client id and an HTTPS redirect URI registered on that client; post `code`,
 `redirect_uri` (the exact one used) and `code_verifier`.
 
-**iOS / Android native: blocked — do not ship yet.** The supported native path is the Google Sign-In SDK
+**iOS / Android native: backend ready, not verified — do not ship yet.** The supported native path is the Google Sign-In SDK
 (`@react-native-google-signin/google-signin`, already a dependency in the mobile repo's working tree):
 
 ```ts
@@ -49,11 +49,12 @@ const res = await GoogleSignin.signIn();
 // then GoogleSignin.signOut() — no Google session needs to outlive the exchange
 ```
 
-Backend blocker: a native `serverAuthCode` must be redeemed with an **empty** `redirect_uri`, but
-auth-service replaces an empty `redirect_uri` with its configured `GOOGLE_REDIRECT_URI`
-(`google_oauth_client.py`, `redirect_uri or settings.google_redirect_uri`). Until auth-service forwards an
-explicit `""` (a small backend change, not yet made) and a device test passes, keep the native button
-behind `EXPO_PUBLIC_NATIVE_GOOGLE_SIGN_IN=false`.
+A native `serverAuthCode` must be redeemed with an **empty** `redirect_uri`. Since 2026-10-14 auth-service
+forwards an explicit `""` to Google unchanged (only an omitted/`null` field falls back to
+`GOOGLE_REDIRECT_URI`); before that it substituted the web redirect URI. What is still missing is proof:
+keep the native button behind `EXPO_PUBLIC_NATIVE_GOOGLE_SIGN_IN=false` until a development build signs in
+on a real iOS and Android device against a backend running this fix, with the production Google Cloud
+project's Web, iOS and Android clients.
 
 Client setup needed for native (none of it is backend configuration):
 - Google Cloud project that owns the Web client: add an **iOS** OAuth client (bundle id
@@ -134,11 +135,11 @@ staging backend; every EAS profile points at production, where it is off).
 
 | | Google — web | Google — native iOS/Android | Apple — iOS |
 |---|---|---|---|
-| Backend implementation | Done | **Blocked:** explicit empty `redirect_uri` not forwarded | Done (flag off) |
+| Backend implementation | Done | Done (empty `redirect_uri` forwarded since 2026-10-14; not deployed yet) | Done (flag off) |
 | Documentation | Done | Done (blocker documented) | Done |
 | Provider configuration | Web client configured in prod (values not inspected) | iOS + Android OAuth clients: unverified | Apple Developer capability, Services/App ID, new key: **not done** |
 | Native mobile integration | n/a | In progress in mobile working tree, switched off | Not started (UI placeholders only) |
-| Automated tests (backend) | Pass | Pass for current behaviour; no test for `redirect_uri=""` | Pass (client, service, API) |
+| Automated tests (backend) | Pass | Pass, incl. omitted/null/empty/explicit `redirect_uri` at client, service and API level | Pass (client, service, API) |
 | End-to-end verification | Not re-run in this audit | Not done | Not done (impossible until Apple config exists) |
 | Production | Deployed version predates the verified-email fix (prod at `9ebcad9`) | Not usable | Code not deployed; migration `7527306e842a` not applied; flag must stay off |
 

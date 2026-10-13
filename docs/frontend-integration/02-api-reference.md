@@ -219,7 +219,8 @@ same status code, cannot be distinguished from the response alone).
 // Request
 {
   code: string;               // Google authorization code
-  redirect_uri?: string;      // must match what was used to obtain `code`; falls back to server config
+  redirect_uri?: string | null; // sent to Google as-is; omitted/null → server's GOOGLE_REDIRECT_URI;
+                                //   "" stays "" (native SDK serverAuthCode)
   code_verifier?: string;     // PKCE — mobile only. Omit entirely on web; never store this value.
   device_id?: string;
   device_name?: string;
@@ -252,11 +253,12 @@ must keep omitting this field — sending it changes nothing for web since Googl
 `expires_in` = `ACCESS_TOKEN_EXPIRE_MINUTES × 60` (code default 15 min → 900; refresh tokens default to
 30 days). Call `GET /me` next for the profile — no auth endpoint returns the user.
 
-**Native mobile (not yet usable):** the native Google Sign-In SDK's `serverAuthCode` goes to this same
-endpoint as `{"code": "<serverAuthCode>", "redirect_uri": "", "device_id": "...", "device_name": "..."}`
-with no `code_verifier`. Today the backend treats `""` like an omitted `redirect_uri` and substitutes
-`GOOGLE_REDIRECT_URI`, so this is **blocked until auth-service forwards an explicit empty
-`redirect_uri`** (see [Authentication §4](01-authentication.md#4-google-sign-in)).
+**Native mobile (backend ready, not yet verified end to end):** the native Google Sign-In SDK's
+`serverAuthCode` goes to this same endpoint as
+`{"code": "<serverAuthCode>", "redirect_uri": "", "device_id": "...", "device_name": "..."}` with no
+`code_verifier`. Since 2026-10-14 the empty `redirect_uri` is forwarded to Google unchanged (before, it
+was replaced by `GOOGLE_REDIRECT_URI`). Whether Google accepts the exchange still has to be confirmed
+with the real OAuth clients on a device (see [Authentication §4](01-authentication.md#4-google-sign-in)).
 
 **Failure**: `401` (invalid Google id_token — bad signature/issuer/audience/expiry, or no email claim;
 **also** `401 "Invalid credentials"` when Google's email matches an existing account but Google does not

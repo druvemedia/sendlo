@@ -134,9 +134,9 @@ markers for anything the generic brief expects but this backend doesn't support 
 - [ ] `expo-secure-store` for refresh token
 - [ ] Web Google: authorization-code flow (not id-token-only) to `POST /auth/google/callback`, HTTPS
       `redirect_uri` on the Web client, `code_verifier` only when PKCE was used
-- [ ] Native Google: Google Sign-In SDK `serverAuthCode` (Web client as `webClientId`) — **blocked** on the
-      backend's empty-`redirect_uri` handling; keep switched off until fixed and device-tested
-      ([Chapter 15 §15.2](15-mobile-integration.md#152-google-sign-in-expo--web-works-native-blocked))
+- [ ] Native Google: Google Sign-In SDK `serverAuthCode` (Web client as `webClientId`) posted with
+      `redirect_uri: ""` (backend forwards it since 2026-10-14); keep switched off until device-tested
+      ([Chapter 15 §15.2](15-mobile-integration.md#152-google-sign-in-expo--web-works-native-pending-device-test))
 - [ ] No `expo-auth-session` custom-scheme (`sendlo://`) Google redirect on native
 - [ ] Sign in with Apple (iOS): nonce = SHA-256 hex sent to Apple, raw value to the API; single-use
       tokens; `409 ACCOUNT_LINK_REQUIRED` / `422 APPLE_EMAIL_REQUIRED` handled; button hidden on `404`

@@ -74,13 +74,13 @@ backend deliberately returns the identical message for both.
 Uses the **authorization-code flow**: the client obtains a one-time `code` from Google and hands it to
 Sendlo, which redeems it server-side with the **Web application** client's secret (the app never holds
 a secret). Current status (2026-10-14; details and setup in
-[Chapter 15 §15.2](15-mobile-integration.md#152-google-sign-in-expo--web-works-native-blocked)):
+[Chapter 15 §15.2](15-mobile-integration.md#152-google-sign-in-expo--web-works-native-pending-device-test)):
 
 - **Web:** implemented — Google redirect with an HTTPS `redirect_uri` on the Web client, optionally with
   PKCE (`code_verifier` is accepted and forwarded only when present).
 - **Native iOS/Android:** the native Google Sign-In SDK's `serverAuthCode` (configured with the Web
-  client as `webClientId`) to the same endpoint — **blocked** until auth-service forwards an explicit
-  empty `redirect_uri` to Google instead of substituting `GOOGLE_REDIRECT_URI`.
+  client as `webClientId`) to the same endpoint with `redirect_uri: ""` — the backend forwards the empty
+  value to Google since 2026-10-14; **not yet verified on a device**, so keep it switched off.
 - **`expo-auth-session` with a `sendlo://` redirect on native:** not supported — don't build it.
 
 ```mermaid
@@ -88,7 +88,7 @@ sequenceDiagram
     participant App
     participant Google
     participant Auth as auth-service
-    App->>Google: obtain authorization code (web: redirect flow; native: SDK serverAuthCode — blocked, see above)
+    App->>Google: obtain authorization code (web: redirect flow; native: SDK serverAuthCode + redirect_uri "" — unverified, see above)
     App->>Auth: POST /google/callback {code, redirect_uri, code_verifier?}
     Auth->>Google: exchange code (+ code_verifier if present) -> verified id_token (server-side)
     alt existing Google-linked user

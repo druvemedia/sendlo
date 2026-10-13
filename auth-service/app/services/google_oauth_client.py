@@ -98,7 +98,12 @@ class GoogleOAuthClient:
             "code": code,
             "client_id": self._settings.google_client_id,
             "client_secret": self._settings.google_client_secret,
-            "redirect_uri": redirect_uri or self._settings.google_redirect_uri,
+            # `None` (field omitted / JSON null) falls back to the configured
+            # web redirect URI. An explicit "" is forwarded as-is: the native
+            # Google Sign-In SDK's `serverAuthCode` was issued without a
+            # redirect URI and must be redeemed with an empty one — the old
+            # `redirect_uri or ...` silently replaced it with the web URI.
+            "redirect_uri": redirect_uri if redirect_uri is not None else self._settings.google_redirect_uri,
             "grant_type": "authorization_code",
         }
         # PKCE (mobile only) — the web flow never sends this, and Google

@@ -164,7 +164,7 @@ sends Google tokens to Sendlo). There is one endpoint for every platform:
 | Client | How it gets the `code` | Status (audited 2026-10-14) |
 |---|---|---|
 | Web | Google authorization redirect (`@react-oauth/google` / `expo-auth-session` on web) with an HTTPS `redirect_uri` registered on the Web client | **Implemented** — the production web path (server side covered by automated tests; end-to-end sign-in in production was not re-run for this audit) |
-| iOS / Android (native SDK) | `@react-native-google-signin/google-signin` with `webClientId` = the Web client and `offlineAccess: true`, which returns a `serverAuthCode` | **Blocked on the backend.** Such codes must be redeemed with an empty `redirect_uri`, but auth-service currently replaces an empty `redirect_uri` with `GOOGLE_REDIRECT_URI` (`google_oauth_client.py`: `redirect_uri or settings.google_redirect_uri`). Needs a small backend change (forward an explicit `""`), then end-to-end verification on devices |
+| iOS / Android (native SDK) | `@react-native-google-signin/google-signin` with `webClientId` = the Web client and `offlineAccess: true`, which returns a `serverAuthCode` | **Backend ready, unverified end to end.** Post the code with `redirect_uri: ""`; auth-service forwards that empty value to Google unchanged (fixed 2026-10-14 — it used to be replaced by `GOOGLE_REDIRECT_URI`). Not yet tested against the real Google OAuth configuration on a device |
 | iOS / Android (`expo-auth-session` + custom scheme) | Browser redirect to `sendlo://…` | **Not supported** — the Web client rejects custom-scheme redirects; don't build this |
 
 Request (web):
@@ -179,14 +179,19 @@ POST /api/v1/auth/google/callback
 }
 ```
 
-`redirect_uri` must exactly match whatever URI the frontend used when it originally requested the
-code from Google (Google validates this server-side during the token exchange); if omitted, the
-backend falls back to `GOOGLE_REDIRECT_URI` from its own config.
+`redirect_uri` is sent to Google exactly as given and must match whatever the client used when it
+obtained the code (Google validates it during the exchange):
+
+| `redirect_uri` in the request | Sent to Google |
+|---|---|
+| omitted or `null` | `GOOGLE_REDIRECT_URI` from auth-service config |
+| `""` (empty string) | `""` — required for native Google Sign-In SDK `serverAuthCode`s |
+| any other string | that string, unchanged (web) |
 
 **PKCE**: the endpoint also accepts an optional `code_verifier`, forwarded to Google only when present.
 Send it only if the authorization request carried a `code_challenge` (e.g. `expo-auth-session`, which
 enables PKCE by default). Codes from the native Google Sign-In SDK are not PKCE codes — omit the field.
-Web flows without PKCE keep omitting it. See [frontend handbook §15.2](../frontend-handbook/15-mobile-integration.md#152-google-sign-in-expo--web-works-native-blocked).
+Web flows without PKCE keep omitting it. See [frontend handbook §15.2](../frontend-handbook/15-mobile-integration.md#152-google-sign-in-expo--web-works-native-pending-device-test).
 
 **Configuration (auth-service):** `GOOGLE_CLIENT_ID` (the Web application client; it is also the only
 accepted id_token audience — there is no allow-list), `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`

@@ -231,6 +231,33 @@ def test_google_callback_creates_account_and_logs_in(client, monkeypatch):
     assert me.json()["data"]["google_linked"] is True
 
 
+@pytest.mark.parametrize(
+    ("body_extra", "expected"),
+    [({}, None), ({"redirect_uri": None}, None), ({"redirect_uri": ""}, ""), ({"redirect_uri": "https://app.example/cb"}, "https://app.example/cb")],
+    ids=["omitted", "null", "empty-string", "explicit"],
+)
+def test_google_callback_preserves_redirect_uri_through_the_request_path(client, monkeypatch, body_extra, expected):
+    """Native Google Sign-In posts `redirect_uri: ""`. Request validation,
+    the route and the service must hand that empty string to the OAuth
+    client unchanged — distinct from an omitted/null field (None), which is
+    the only case that falls back to GOOGLE_REDIRECT_URI."""
+    profile = GoogleProfile(
+        sub=f"g-api-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=True, name="Ada Creator"
+    )
+    captured: dict = {}
+
+    async def fake_exchange_code(self, *, code, redirect_uri=None, code_verifier=None):
+        captured["redirect_uri"] = redirect_uri
+        return profile
+
+    monkeypatch.setattr(GoogleOAuthClient, "exchange_code", fake_exchange_code)
+
+    response = client.post("/api/v1/auth/google/callback", json={"code": "auth-code", **body_extra})
+
+    assert response.status_code == 200
+    assert captured["redirect_uri"] == expected
+
+
 def test_google_callback_forwards_code_verifier_for_pkce(client, monkeypatch):
     """Mobile PKCE: a caller-supplied code_verifier must reach the OAuth
     client's exchange_code call untouched."""

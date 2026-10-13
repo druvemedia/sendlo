@@ -303,3 +303,35 @@ async def test_missing_email_claim_is_rejected_cleanly_not_a_key_error():
     with pytest.raises(UnauthorizedException):
         await client.exchange_code(code="auth-code-123")
     await client.close()
+
+
+# ------------------------------------------------------------------
+# redirect_uri handling (native Google Sign-In serverAuthCode)
+# ------------------------------------------------------------------
+def _sent_redirect_uri(route) -> list[str]:
+    from urllib.parse import parse_qs
+
+    form = parse_qs(route.calls.last.request.content.decode(), keep_blank_values=True)
+    return form["redirect_uri"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({}, "http://localhost:8000/callback"),  # omitted -> configured GOOGLE_REDIRECT_URI
+        ({"redirect_uri": None}, "http://localhost:8000/callback"),  # explicit None/JSON null -> fallback too
+        ({"redirect_uri": ""}, ""),  # native SDK serverAuthCode: empty must reach Google as empty
+        ({"redirect_uri": "https://app.example/cb"}, "https://app.example/cb"),  # web: exact value
+    ],
+    ids=["omitted", "none", "empty-string", "explicit"],
+)
+async def test_redirect_uri_sent_to_google(kwargs, expected):
+    route = _mock_token_endpoint(_sign_id_token())
+    client = _make_client()
+
+    await client.exchange_code(code="auth-code-123", **kwargs)
+
+    assert _sent_redirect_uri(route) == [expected]
+    await client.close()

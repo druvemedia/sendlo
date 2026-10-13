@@ -495,6 +495,20 @@ async def test_concurrent_first_google_login_email_collision_is_a_clean_conflict
         await service.login_with_google(code="auth-code")
 
 
+@pytest.mark.parametrize("redirect_uri", [None, "", "https://app.example/cb"], ids=["omitted", "empty", "explicit"])
+async def test_login_with_google_passes_redirect_uri_through_unchanged(db_session, redis_client, redirect_uri):
+    """The service must not normalise `""` to `None` (or vice versa): the
+    distinction decides whether the OAuth client falls back to the
+    configured web redirect URI."""
+    profile = GoogleProfile(sub=f"g-ru-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=True, name="Ada")
+    fake_google = FakeGoogleOAuthClient(profile=profile)
+    service, _, _ = _make_service(db_session, redis_client, google_client=fake_google)
+
+    await service.login_with_google(code="auth-code", redirect_uri=redirect_uri)
+
+    assert fake_google.exchange_calls[-1]["redirect_uri"] == redirect_uri
+
+
 async def test_login_with_google_forwards_code_verifier_for_pkce(db_session, redis_client):
     """Mobile PKCE: the service must pass code_verifier straight through
     to the OAuth client untouched, and not require it (web omits it)."""
