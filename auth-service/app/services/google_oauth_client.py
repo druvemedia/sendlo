@@ -25,7 +25,6 @@ import jwt
 from jwt import PyJWKClient
 
 from app.core.config import Settings
-from app.utils.claims import claim_is_true
 from sendlo_shared.exceptions import ExternalServiceException, UnauthorizedException
 from sendlo_shared.logging import get_logger
 
@@ -145,19 +144,10 @@ class GoogleOAuthClient:
         if payload.get("iss") not in _VALID_ISSUERS:
             raise UnauthorizedException("Invalid Google identity token issuer")
 
-        # A token without an email (the `email` scope wasn't granted) used to
-        # surface as a raw KeyError/500; every caller needs an email.
-        email = payload.get("email")
-        if not email:
-            raise UnauthorizedException("Invalid Google identity token: missing email claim")
-
         return GoogleProfile(
             sub=payload["sub"],
-            email=email,
-            # Strict: only an unambiguous `true` counts as verified — a
-            # missing claim or a string "false" must never read as verified
-            # (`bool("false")` is True). See `app.utils.claims`.
-            email_verified=claim_is_true(payload.get("email_verified")),
+            email=payload["email"],
+            email_verified=bool(payload.get("email_verified", False)),
             name=payload.get("name", ""),
             # Present whenever the `profile` scope is granted — the same
             # scope already required for `name`, so no additional consent

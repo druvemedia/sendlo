@@ -79,48 +79,6 @@ class GoogleCallbackRequest(BaseModel):
     device_name: str | None = Field(default=None, max_length=255)
 
 
-class AppleFullName(BaseModel):
-    """Apple returns the user's name to the *client* only, and only on the
-    first authorization — optional, cosmetic, never trusted for identity."""
-
-    model_config = {"extra": "forbid"}
-
-    given_name: str | None = Field(default=None, max_length=100)
-    family_name: str | None = Field(default=None, max_length=100)
-
-
-class AppleCallbackRequest(BaseModel):
-    """Native Sign in with Apple. `extra="forbid"`: the backend derives the
-    Apple subject, email and verification state from the verified identity
-    token only — a client-supplied `sub`/`email`/`email_verified`/`user_id`
-    is rejected outright rather than silently ignored.
-
-    `raw_nonce`: the random value the app generated for this sign-in; the
-    app must have passed its lowercase-hex SHA-256 to Apple as the request
-    nonce.
-    """
-
-    model_config = {"extra": "forbid"}
-
-    identity_token: str = Field(min_length=1, max_length=8192)
-    authorization_code: str = Field(min_length=1, max_length=1024)
-    raw_nonce: str = Field(min_length=16, max_length=256)
-    full_name: AppleFullName | None = None
-    device_id: str | None = Field(default=None, max_length=255)
-    device_name: str | None = Field(default=None, max_length=255)
-
-
-class AppleLinkRequest(BaseModel):
-    model_config = {"extra": "forbid"}
-
-    identity_token: str = Field(min_length=1, max_length=8192)
-    authorization_code: str = Field(min_length=1, max_length=1024)
-    raw_nonce: str = Field(min_length=16, max_length=256)
-    # Required when the account has a password (step-up re-authentication);
-    # omitted for password-less accounts, which instead need a recent login.
-    current_password: str | None = Field(default=None, max_length=128)
-
-
 class ForgotPasswordRequest(BaseModel):
     identifier: str = Field(min_length=1, max_length=255)
 
@@ -181,15 +139,12 @@ class UserResponse(BaseModel):
     email_verified: bool
     phone_verified: bool
     google_linked: bool
-    # Sign in with Apple (additive). Computed from `auth.user_identities`,
-    # so callers pass it in explicitly — see `from_user`.
-    apple_linked: bool = False
     created_at: datetime
 
     model_config = {"from_attributes": True}
 
     @classmethod
-    def from_user(cls, user, *, apple_linked: bool = False) -> "UserResponse":
+    def from_user(cls, user) -> "UserResponse":
         return cls(
             id=user.id,
             name=user.name,
@@ -201,7 +156,6 @@ class UserResponse(BaseModel):
             email_verified=user.email_verified_at is not None,
             phone_verified=user.phone_verified_at is not None,
             google_linked=user.google_id is not None,
-            apple_linked=apple_linked,
             created_at=user.created_at,
         )
 

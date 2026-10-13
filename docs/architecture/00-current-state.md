@@ -78,7 +78,7 @@ flowchart TB
 
 | Service | Port | Purpose | Schema | Status | Production-critical | Safe to change |
 |---|---|---|---|---|---|---|
-| `auth-service` | 8015 | Registration, login, JWT issuance, OTP verification, Google OAuth, Sign in with Apple (backend only, flag `APPLE_SIGN_IN_ENABLED` off by default), sessions, avatar | `auth` | Mature, complete | **Yes** — every other service depends on its JWTs | With care; sole JWT issuer for the whole platform |
+| `auth-service` | 8015 | Registration, login, JWT issuance, OTP verification, Google OAuth, sessions, avatar | `auth` | Mature, complete | **Yes** — every other service depends on its JWTs | With care; sole JWT issuer for the whole platform |
 | `instagram-service` | 8016 | Meta OAuth, token lifecycle, Graph API, DM/reply sending, workflow **execution** engine, media sync | `instagram` | Mature, actively evolved | **Yes** — real user-facing automation | With care; heaviest test suite, most consumers |
 | `automation-service` | 8017 | Automation rule CRUD, keyword matching, workflow **definition**/authoring, message templates | `automation` | Mature | **Yes** | With care; `automation.matched`/`workflow.published` have real consumers |
 | `webhook-service` | 8018 | Meta webhook signature verification + durable outbox → events | `webhook` | Mature, stable, narrow | **Yes** — Meta's only entry point | Low risk to extend (new event types), high risk to touch ingestion path |
@@ -118,7 +118,7 @@ Contact / Workspace model — see `03-data-architecture.md` and
 
 | Schema | Owning service | Key tables |
 |---|---|---|
-| `auth` | auth-service | `users`, `sessions`, `login_attempts`, `user_identities` (Sign in with Apple links, ADR 0009; revision `7527306e842a`) |
+| `auth` | auth-service | `users`, `sessions`, `login_attempts` |
 | `instagram` | instagram-service | `instagram_accounts`, `oauth_states`, `message_deliveries`, `workflow_versions`, `workflow_executions`, `workflow_execution_steps`, `creator_media` |
 | `automation` | automation-service | `automations`, `workflows`, `workflow_steps`, `message_templates` |
 | `webhook` | webhook-service | `events` (doubles as transactional outbox) |
@@ -214,7 +214,6 @@ file (`sendlo_shared.health.run_heartbeat`) instead of `curl`.
 | Google Places API (New) | gmb-service | GMB-AUDIT-6.1 client only (no caller yet): public place search/details for future competitor features | Server API key (`GOOGLE_PLACES_API_KEY`, header-only) | Off by default (`GMB_PLACES_ENABLED=false`); fixed field masks; atomic daily request budget in Redis; see `docs/GMB_AUDIT_ARCHITECTURE.md` §13 |
 | Razorpay | payment-service | Checkout, subscriptions, refunds | API key + webhook HMAC | Concrete, non-interfaced `RazorpayProvider` class — no `PaymentProvider` abstraction exists yet (flagged in the service's own audit doc) |
 | MSG91 | auth-service | Phone OTP delivery | API key | — |
-| Sign in with Apple | auth-service | Native iOS sign-in: identity-token verification (Apple JWKS), authorization-code exchange, token revocation on unlink/hard delete | Team ID + Key ID + ES256 private key (`APPLE_*`), client-secret JWT per call | Implemented 2026-10-14, **off by default**; no Apple Developer credentials configured in any environment audited; mobile client not built |
 | SMTP | auth-service, notification-service | Email (OTP, notifications) | Credentials | notification-service's email provider is real (`aiosmtplib`), fully implemented |
 | APNs / FCM / WebPush | notification-service | Push notifications | Provider credentials | Code-complete; **no live credentials configured in any environment audited** |
 | MinIO | auth-service, review-service, gmb-service | Object storage: `avatars`, `business-images`, `gmb-logos`, `gmb-post-images` buckets (public reads via Nginx `/avatars/`, `/business-images/`, `/gmb-post-images/thumbnails/…`) | Access/secret key | The only object storage in the codebase (corrected 2026-10-12: previously listed as avatars-only) |

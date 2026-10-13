@@ -18,21 +18,6 @@ with the project owner, independent of the architecture work here. **No
 change was made to these files or to `.gitignore` as part of this audit**,
 per the no-code-changes constraint on this task.
 
-**Re-verified 2026-10-14 (Sign in with Apple implementation), file not opened:**
-`secrets/AuthKey_T6LY796BV4.p8` is still tracked (added in `836367a`; earlier
-in pushed commit `5cc87ff`, per `docs/NOTIFICATION_PLATFORM_IMPLEMENTATION_PLAN.md`),
-and the `.gitignore` patterns for it are still commented out. Repository docs
-describe it as an APNs auth key, inferred from its shape only. An Apple `.p8`
-key can be enabled for APNs **and/or Sign in with Apple** — which services it
-is enabled for can only be checked in the Apple Developer account
-(Certificates, Identifiers & Profiles › Keys › `T6LY796BV4`). No code or
-config references it. The new Sign in with Apple integration deliberately
-does **not** use it: `APPLE_PRIVATE_KEY` must be a newly created key, injected
-as a secret, and the auth-service docs/`.env.example` say so. Owner action
-still required (unchanged by this work, needs its own approved plan): revoke
-`T6LY796BV4` in the Apple Developer account (after replacing any APNs use),
-then decide on history cleanup and the `.gitignore` fix.
-
 ## 2. Current state (reused as-is)
 
 - **JWTs carry identity, not authorization.** `sendlo_shared.security.jwt`
@@ -86,8 +71,7 @@ None has been changed in code.
   placeholder secrets at startup.
 - **`/platform-analytics/*` has no auth dependency** (network perimeter only, F-18). `/{svc}/openapi.json`
   is publicly routed and describes internal routes (F-14).
-- There is no creator self-service account deletion (F-03). Sign in with Apple (2026-10-14, off by
-  default) adds Apple token revocation to the existing admin hard-delete step only.
+- There is no creator self-service account deletion (F-03).
 
 ## 3. What's missing: tenant isolation
 
@@ -205,30 +189,3 @@ creation/revocation, Flow publish, Contact merge) should get its own
 commit independent of the triggering transaction's own rollback. This is
 not a new central "audit service" — the existing convention is
 per-service, and that convention should continue.
-
-## Sign in with Apple — security controls (added 2026-10-14)
-
-auth-service, behind `APPLE_SIGN_IN_ENABLED` (default off; routes `404` while off). See ADR 0009 and
-`docs/frontend-integration/01-authentication.md` §4A.
-
-- **Token verification:** RS256 only (algorithm checked before any key lookup, so `none`/HMAC tokens
-  never trigger a fetch); key selected by `kid` from Apple's JWKS, cached 1h, at most one refetch per 60s
-  for unknown `kid`s; exact issuer; exact audience allow-list (single-string `aud` only); `exp` with 60s
-  skew; `iat` not in the future and no older than `APPLE_ID_TOKEN_MAX_AGE_SECONDS`.
-- **Nonce + replay:** `nonce` claim must equal SHA-256(raw nonce) (constant-time compare), mandatory;
-  each verified token is claimed once in Redis (`acquire_idempotency_lock`, TTL bounded by the max age).
-- **Identity:** resolved only by Apple `sub`; never merged by email (`409 ACCOUNT_LINK_REQUIRED`);
-  linking requires re-authentication; DB unique constraints + savepoints make concurrent first sign-ins
-  converge on one account.
-- **Secrets:** Apple refresh tokens Fernet-encrypted at rest (`TOKEN_ENCRYPTION_KEY`), never returned or
-  logged; client-secret JWTs minted per call (5-minute lifetime); identity tokens, codes, refresh tokens
-  and the private key never appear in logs or error messages (fixed client-facing messages; only short
-  reason codes are logged). Settings validation errors no longer echo env values (`hide_input_in_errors`).
-- **Revocation:** on unlink (Apple first; failure aborts the unlink, `502`, nothing changed) and on admin
-  hard delete (before the row is deleted; failure fails the saga step, retryable). Soft delete does not
-  revoke (it is reversible).
-- **Known limitations:** no Apple server-to-server notification endpoint yet (consent-revoked /
-  account-delete / email-disabled are not processed); `AuthSecurityEvent` is not emitted for Apple
-  link/unlink (consumer-compatibility, see the auth guide §4A.6); per-IP rate limits share the
-  `auth-login` scope and inherit the client-IP derivation behind Nginx.
-

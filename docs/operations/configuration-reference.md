@@ -65,7 +65,6 @@ Defaults are the **code** defaults. A deployment's `.env` may differ.
 | `REVIEW_AI_PROVIDER` | review | `none` | `template`/`none` select built-in behaviour. Enabled rows in `review.ai_provider_configs` with a matching env key engage the real `ProviderRouter` regardless (authoritative). |
 | `REVIEW_QUESTIONNAIRE_AI_PROVIDER` | review | `template` | `none` disables questionnaire draft generation. Config-time only; never used in the public customer flow. |
 | `REVIEW_AI_PROVIDER_ZERO_RETENTION` | review | `false` | Assertion only. The app cannot enforce provider-side retention. |
-| `APPLE_SIGN_IN_ENABLED` | auth | `false` | Off: every `/api/v1/auth/apple/*` route returns `404` and no `APPLE_*` setting is required. On: `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_CLIENT_IDS` and a P-256 `APPLE_PRIVATE_KEY` must be valid or the service refuses to start (added 2026-10-14). |
 | `APNS_USE_SANDBOX` | notification | `true` | Uses the APNs sandbox host. Must be `false` for App Store / TestFlight builds' production tokens. |
 
 ### Inert or no-op base flags
@@ -85,15 +84,7 @@ secrets are shown only as *(empty)* or *(placeholder — must be set)*.
 
 Verified behaviour that deployers need to know:
 
-- **`auth-service` refuses to start with Apple Sign-In enabled but misconfigured** (added 2026-10-14):
-  missing/malformed `APPLE_TEAM_ID`/`APPLE_KEY_ID`, empty `APPLE_CLIENT_IDS`, an `APPLE_PRIVATE_KEY` that is
-  not a P-256 PEM, or — with `ENVIRONMENT=production` — the development `TOKEN_ENCRYPTION_KEY`. Errors name
-  the setting, never its value; auth-service `Settings` also sets `hide_input_in_errors` so a settings
-  validation error never echoes env values into logs. `APPLE_PRIVATE_KEY` must be a key created for Sign
-  in with Apple — **never** the `secrets/AuthKey_*.p8` file tracked in git. The PEM may be given on one line
-  with literal `\n` separators.
-- **Only `whatsapp-service` refuses to start with placeholder secrets** (unconditionally in production;
-  auth-service's guard above applies only while Apple Sign-In is enabled). With `ENVIRONMENT=production` its
+- **Only `whatsapp-service` refuses to start with placeholder secrets.** With `ENVIRONMENT=production` its
   `Settings` validator rejects the development `TOKEN_ENCRYPTION_KEY`, `JWT_SECRET_KEY` and known
   `ADMIN_SERVICE_CREDENTIAL` placeholders
   ([`whatsapp-service/app/core/config.py`](../../whatsapp-service/app/core/config.py)). No other service has
@@ -120,7 +111,7 @@ Verified behaviour that deployers need to know:
 |---|---|---|
 | `admin-service` | 21 | 1 |
 | `analytics-service` | 7 | 0 |
-| `auth-service` | 38 | 0 |
+| `auth-service` | 30 | 0 |
 | `automation-service` | 6 | 0 |
 | `gmb-service` | 165 | 81 |
 | `instagram-service` | 41 | 17 |
@@ -223,7 +214,7 @@ Source: [`analytics-service/app/core/config.py`](../../analytics-service/app/cor
 | `CLIENT_EVENT_RATE_LIMIT_PER_MINUTE` | int | `120` |  | yes |
 | `CLIENT_EVENT_BATCH_MAX_SIZE` | int | `50` |  | yes |
 
-### `auth-service` — 38 service-specific settings (0 absent from `.env.example`)
+### `auth-service` — 30 service-specific settings (0 absent from `.env.example`)
 
 Source: [`auth-service/app/core/config.py`](../../auth-service/app/core/config.py) (each field's comment there explains what it controls).
 
@@ -259,14 +250,6 @@ Source: [`auth-service/app/core/config.py`](../../auth-service/app/core/config.p
 | `MINIO_AVATARS_BUCKET` | str | `"avatars"` |  | yes |
 | `AVATAR_PUBLIC_BASE_URL` | str | `"http://localhost/avatars"` |  | yes |
 | `AVATAR_MAX_BYTES` | int | `5242880` |  | yes |
-| `TOKEN_ENCRYPTION_KEY` | str | *(public development Fernet key — must be set)* | yes | yes |
-| `APPLE_SIGN_IN_ENABLED` | bool | `false` |  | yes |
-| `APPLE_TEAM_ID` | str | `""` |  | yes |
-| `APPLE_CLIENT_IDS` | str (comma-separated) | `""` |  | yes |
-| `APPLE_KEY_ID` | str | `""` |  | yes |
-| `APPLE_PRIVATE_KEY` | str (PEM) | *(empty)* | yes | yes |
-| `APPLE_ID_TOKEN_MAX_AGE_SECONDS` | int | `600` |  | yes |
-| `APPLE_LINK_REAUTH_MAX_AGE_SECONDS` | int | `600` |  | yes |
 
 ### `automation-service` — 6 service-specific settings (0 absent from `.env.example`)
 

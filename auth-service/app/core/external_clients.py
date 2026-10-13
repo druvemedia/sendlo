@@ -8,7 +8,6 @@ Each is closed on shutdown in `main.py`'s lifespan.
 """
 
 from app.core.config import get_settings
-from app.services.apple_identity_client import AppleIdentityClient
 from app.services.avatar_service import AvatarService
 from app.services.avatar_storage import MinioAvatarStorage
 from app.services.email_sender import EmailSender
@@ -20,8 +19,5 @@ settings = get_settings()
 email_sender = EmailSender(settings)
 sms_sender = SmsSender(settings)
 google_oauth_client = GoogleOAuthClient(settings)
-# Constructed unconditionally (it does no I/O until used); every Apple code
-# path checks `apple_identity_client.is_enabled` (APPLE_SIGN_IN_ENABLED).
-apple_identity_client = AppleIdentityClient(settings)
 avatar_storage = MinioAvatarStorage(settings)
 avatar_service = AvatarService(settings, storage=avatar_storage)

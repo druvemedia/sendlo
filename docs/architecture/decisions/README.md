@@ -15,7 +15,6 @@ alternatives considered.
 | [0006](0006-flow-versioning.md) | Published flow versions are immutable; in-flight executions pin to their starting version |
 | [0007](0007-modular-monolith-first.md) | New tightly-coupled domain data starts as one modular-monolith service, not several microservices |
 | [0008](0008-tenancy-backfill-strategy.md) | Tenancy is introduced via an implicit personal workspace, not a forced migration |
-| [0009](0009-external-identity-linking.md) | External sign-in identities (Sign in with Apple) live in `auth.user_identities`, resolved by provider subject, never merged by email |
 
 New ADRs go here when a future decision is genuinely load-bearing — not
 for routine implementation choices, which belong in code comments or PR

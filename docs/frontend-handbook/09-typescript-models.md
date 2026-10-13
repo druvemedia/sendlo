@@ -26,7 +26,6 @@ export interface User {
   email_verified: boolean;
   phone_verified: boolean;
   google_linked: boolean;
-  apple_linked: boolean;      // additive (Sign in with Apple) — treat as optional/false on older backends
   created_at: string;         // ISO 8601
 }
 // NOTE: there is no `has_password`/`has_credential` field here. See §9.7 below.
@@ -38,7 +37,7 @@ export interface Session {
   device_name: string | null;
   browser: string | null;
   os: string | null;
-  login_method: "EMAIL_PASSWORD" | "PHONE_PASSWORD" | "GOOGLE" | "APPLE";
+  login_method: "EMAIL_PASSWORD" | "PHONE_PASSWORD" | "GOOGLE";
   created_at: string;
   last_seen_at: string | null;
   is_current: boolean;

@@ -33,19 +33,12 @@ don't need a second signal for the same underlying fact.
 
 import uuid
 
-from app.models.enums import IdentityProvider
 from app.models.user import User
 from app.repositories.session_repository import SessionRepository
-from app.repositories.user_identity_repository import UserIdentityRepository
 from app.repositories.user_repository import UserRepository
-from app.services.apple_identity_client import AppleIdentityClient
-from app.services.credentials import compute_has_credential
 from sendlo_shared.event_bus import CapabilityChangedEvent, EventPublisher
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
-from sendlo_shared.logging import get_logger
 from sendlo_shared.validators import normalize_phone, sanitize_text
-
-logger = get_logger("auth-service.admin_user_service")
 
 
 class AdminUserService:
@@ -55,14 +48,10 @@ class AdminUserService:
         user_repo: UserRepository,
         session_repo: SessionRepository,
         event_publisher: EventPublisher | None = None,
-        identity_repo: UserIdentityRepository | None = None,
-        apple_client: AppleIdentityClient | None = None,
     ) -> None:
         self._users = user_repo
         self._sessions = session_repo
         self._events = event_publisher
-        self._identities = identity_repo if identity_repo is not None else UserIdentityRepository(user_repo.session)
-        self._apple = apple_client
 
     async def _publish(self, event) -> None:
         if self._events is not None:
@@ -74,12 +63,9 @@ class AdminUserService:
                 user_id=str(user.id),
                 email_verified=user.email_verified_at is not None,
                 phone_verified=user.phone_verified_at is not None,
-                has_credential=await compute_has_credential(user, self._identities),
+                has_credential=user.password_hash is not None or user.google_id is not None,
             )
         )
-
-    async def is_apple_linked(self, user_id: uuid.UUID) -> bool:
-        return await self._identities.get_for_user(user_id=user_id, provider=IdentityProvider.APPLE) is not None
 
     async def get_user(self, user_id: uuid.UUID) -> User:
         user = await self._users.get_by_id(user_id, include_deleted=True)
@@ -190,38 +176,5 @@ class AdminUserService:
         user = await self._users.get_by_id(user_id, include_deleted=True)
         if user is None:
             return
-        # Before the row goes: `user_identities` cascades with it, taking the
-        # only copy of the Apple refresh token we'd need to revoke later.
-        await self._revoke_provider_tokens(user)
         await self._sessions.revoke_all_for_user(user.id)
         await self._users.hard_delete(user)
-
-    async def _revoke_provider_tokens(self, user: User) -> None:
-        """Sign in with Apple: revoke Apple's grant when the account is
-        permanently deleted (Apple's account-deletion guidance).
-
-        A revocation failure raises (`AppleProviderUnavailable`, 502), which
-        fails this saga step *before* anything is deleted — admin-service's
-        deletion saga records the step as failed and it is retried; this
-        method is idempotent, so a retry simply tries again. A successfully
-        revoked token is cleared immediately, so a later retry after a
-        partial failure never re-revokes it.
-
-        Only if Apple Sign-In is not configured at all (the flag was turned
-        off after identities were created) is revocation skipped — logged
-        loudly rather than blocking a permanent deletion forever on a
-        provider integration that no longer exists. Soft delete does NOT
-        revoke: it is reversible (`restore`), and revocation is not.
-        """
-        for identity in await self._identities.list_for_user(user.id):
-            if identity.provider != IdentityProvider.APPLE or not identity.provider_refresh_token:
-                continue
-            if self._apple is None or not self._apple.is_enabled:
-                logger.warning(
-                    "admin.apple_revocation_skipped_unconfigured", extra={"notify_user_id": str(user.id)}
-                )
-                continue
-            await self._apple.revoke_refresh_token(
-                identity.provider_refresh_token, client_id=identity.provider_client_id
-            )
-            await self._identities.set_refresh_token(identity, refresh_token=None)

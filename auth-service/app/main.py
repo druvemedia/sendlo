@@ -11,7 +11,7 @@ from fastapi import FastAPI
 
 from app.api.router import api_router
 from app.core.config import get_settings
-from app.core.external_clients import apple_identity_client, avatar_service, google_oauth_client, sms_sender
+from app.core.external_clients import avatar_service, google_oauth_client, sms_sender
 from app.core.rabbitmq import rabbitmq_client
 from app.core.redis import redis_client
 from app.db.session import database
@@ -30,7 +30,6 @@ async def lifespan(app: FastAPI):
     await redis_client.close()
     await sms_sender.close()
     await google_oauth_client.close()
-    await apple_identity_client.close()
     await avatar_service.close()
     await database.dispose()
 

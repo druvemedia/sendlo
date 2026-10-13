@@ -47,7 +47,6 @@ everywhere else; `metadata.request_id` is set on error responses (corrected 2026
 | `email_verified` | `boolean` | no | no (derived from `email_verified_at is not null`) | Feeds the capability gate |
 | `phone_verified` | `boolean` | no | no (derived) | Feeds the capability gate; **false is normal** for a Google-only account |
 | `google_linked` | `boolean` | no | no (derived from `google_id is not null`) | Toggle `google/callback` (link) / `google/unlink` |
-| `apple_linked` | `boolean` | no | no (derived from a linked Apple ID in `auth.user_identities`) | Additive (Sign in with Apple). Toggle `apple/link` / `apple/unlink`; always `false` while the feature is disabled |
 | `created_at` | `string` (ISO 8601) | no | no | |
 
 ```ts
@@ -61,7 +60,6 @@ interface User {
   email_verified: boolean;
   phone_verified: boolean;
   google_linked: boolean;
-  apple_linked: boolean;      // additive — treat as optional/false on older backends
   created_at: string;
 }
 ```
@@ -78,7 +76,7 @@ interface Session {
   device_name: string | null;  // client-supplied at login, free-form
   browser: string | null;      // server-parsed from User-Agent
   os: string | null;           // server-parsed from User-Agent
-  login_method: "EMAIL_PASSWORD" | "PHONE_PASSWORD" | "GOOGLE" | "APPLE";
+  login_method: "EMAIL_PASSWORD" | "PHONE_PASSWORD" | "GOOGLE";
   created_at: string;
   last_seen_at: string | null; // updated on every /refresh for this session
   is_current: boolean;         // true iff this session's id === the calling request's own JWT sid

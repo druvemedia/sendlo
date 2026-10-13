@@ -189,13 +189,6 @@ about the web flow above changes. See [Chapter 15 of the frontend handbook](../f
 2. Looks up an existing user by Google's `sub` claim.
    - **Found** → logs them in directly.
    - **Not found**, but an account already exists with that Google-reported email:
-     - If **Google's own `email_verified` claim is not `true`** (false, missing, or anything other
-       than an unambiguous true) → `401 "Invalid credentials"` — the same generic message as every
-       other credential failure, and checked before anything about the existing account, so the
-       response reveals nothing about that account's state. **Security fix (2026-10):** previously
-       this case auto-linked, which let a Google identity with an unverified email attach itself to
-       someone else's Sendlo account. Only linking *by email* is affected — an already-linked Google
-       account (found by `sub`) keeps signing in exactly as before.
      - If that existing account's email is **not yet verified** → `409 Conflict`
        `"An account with this email already exists but is not yet verified"`. The frontend should route
        the user to complete email verification on their existing (password-based, presumably) account
@@ -205,10 +198,7 @@ about the web flow above changes. See [Chapter 15 of the frontend handbook](../f
        login proceeds.
    - **Not found at all** → a brand-new account is created with `email_verified` set from **Google's own
      `email_verified` claim** (not hardcoded true — a Workspace account can report false), no phone, no
-     password. (Unchanged by the 2026-10 fix. Note the residual signal: with an unverified Google
-     email, "no matching account" succeeds while "matching account" returns 401.)
-   - Two concurrent first sign-ins for the same Google account (double tap, retried request) resolve to
-     the same new account — the losing request no longer fails with a 500.
+     password.
 3. A session/token pair is issued exactly like password login, with `login_method: "GOOGLE"`.
 
 ### 4.2 Frontend implications of a Google-only account
@@ -236,91 +226,6 @@ step; it's the same authenticated change-phone endpoint pair used post-registrat
 Frontend: don't show an "unlink Google" action at all until you know (from `GET /auth/me`,
 `google_linked: true`) it's linked, and disable/hide it if the user has no password yet — or better,
 force a "set a password first" interstitial when they try.
-
-## 4A. Sign in with Apple (native iOS)
-
-**Behind a feature flag, off by default.** While `APPLE_SIGN_IN_ENABLED=false`, every
-`/auth/apple/*` route returns `404` exactly like a route that doesn't exist. Backend only — no mobile
-client implements this yet. Full endpoint contracts: [API reference](02-api-reference.md#sign-in-with-apple).
-
-### 4A.1 Client flow (iOS, AuthenticationServices / `expo-apple-authentication`)
-
-1. Generate a fresh random **raw nonce** (≥ 16 chars; e.g. 32 random bytes, base64url) per attempt.
-2. Start Apple's sign-in with scopes `FULL_NAME` + `EMAIL`, passing as the request `nonce` the
-   **lowercase hex SHA-256 of the raw nonce** (not the raw nonce itself).
-3. Post `identity_token`, `authorization_code`, the **raw** nonce and (if Apple returned it) the name to
-   `POST /auth/apple/callback`. Apple returns the name — and sometimes the email — only on the user's
-   **first** authorization, so send whatever you got; omit `full_name` otherwise.
-4. On `200`, store tokens exactly as for password/Google login (same `TokenResponse`, same refresh
-   rotation, `login_method: "APPLE"` in sessions/login history).
-
-Each identity token is **single-use**: a second submission of the same token fails (`401`), even if
-the first request failed for another reason (409/422/502). Retry by restarting the Apple flow with a
-new nonce — never by resending the same body. Add `/auth/apple/callback` to the client's
-"don't refresh-and-retry on 401" list, like `/auth/login`.
-
-### 4A.2 What happens server-side
-
-1. The identity token is verified: RS256 signature against Apple's published keys (by `kid`), issuer
-   exactly `https://appleid.apple.com`, audience in the configured allow-list (`APPLE_CLIENT_IDS` —
-   the iOS bundle ID), not expired, issued no more than `APPLE_ID_TOKEN_MAX_AGE_SECONDS` (default 600)
-   ago, and `nonce` == SHA-256(raw nonce). Then the token is claimed once (Redis) to block replay.
-2. The account is resolved by Apple's stable subject (`sub`) — **never by email**:
-   - **Linked Apple ID** → that account signs in (suspended/deleted → `401 "Invalid credentials"`).
-     Name/email sent on a returning sign-in never change the profile.
-   - **New Apple ID, no verified email in the token** → `422` `APPLE_EMAIL_REQUIRED` (`users.email` is
-     required). The user can remove Sendlo under Settings › Apple ID › Sign in with Apple and try
-     again, sharing an email.
-   - **New Apple ID whose email matches an existing account** → `409` `ACCOUNT_LINK_REQUIRED`.
-     **Never auto-merged.** Route the user to sign in with their existing method, then link Apple
-     from security settings (§4A.4). (This reveals that the email has an account — to someone Apple
-     has just verified owns that email.)
-   - **New Apple ID, verified email, no conflict** → the authorization code is exchanged with Apple
-     (Sendlo keeps Apple's refresh token, encrypted, solely to revoke it later), then a new account is
-     created: `email_verified: true`, no phone, no password, name from `full_name` or the email's
-     local part. A private-relay address (`…@privaterelay.appleid.com`) is a normal email here.
-3. A standard Sendlo session is issued (`login_method: "APPLE"`).
-
-### 4A.3 Apple-only accounts and the capability gate
-
-Same as a Google-only account (§4.2): `phone_verified: false` until the user adds a phone via
-`phone/change/start` + `verify`. A linked Apple ID **does** count as a credential (`has_credential` /
-no `PASSWORD_NOT_SET`), but is not evidence of a verified phone. Security-notice emails to a
-private-relay address only arrive once Sendlo's sending domain is registered with Apple (operational
-prerequisite, see §4A.6).
-
-### 4A.4 Linking an Apple ID to an existing account
-
-`POST /auth/apple/link` (authenticated) with a fresh Apple credential. Requires **re-authentication**:
-- account has a password → send `current_password`;
-- password-less (Google-only) account → the current session must come from a login within
-  `APPLE_LINK_REAUTH_MAX_AGE_SECONDS` (default 600); otherwise `403 REAUTHENTICATION_REQUIRED` —
-  sign in again, then retry.
-
-The Apple ID's email plays no part (it may differ, or be a relay address). An Apple ID linked to
-another account → `409 APPLE_ALREADY_LINKED`; one Apple ID per account. Failures on this route are
-`403`, never `401`, so a client's refresh-and-retry never replays the one-time Apple credential.
-
-### 4A.5 Unlinking
-
-`POST /auth/apple/unlink` (authenticated). Requires another sign-in method to remain (a password or a
-linked Google account) and a verified email or phone — otherwise `422`. Sendlo revokes the token with
-Apple **first**; if Apple is unreachable the unlink fails with `502` and nothing changes (safe to
-retry). On success the Apple ID no longer signs in to this account.
-
-### 4A.6 Not yet in place (blockers before enabling in production)
-
-- Apple Developer configuration (Sign in with Apple capability on the App ID, a dedicated Sign in with
-  Apple key) and production secret injection — none of which is in this repository.
-- Registering Sendlo's email sending domain/address for Apple's private relay.
-- The mobile implementation.
-- **Creator self-service account deletion** (App Store Guideline 5.1.1(v)). Apple token revocation is
-  wired into the existing admin hard-delete step (`DELETE /internal/users/{id}/purge`), but no
-  creator-facing deletion exists — see `docs/frontend-handbook/15-mobile-integration.md` §15.12.
-- `AuthSecurityEvent` (`auth.security_event`) is **not** published for Apple link/unlink: its
-  `action` is a closed set that notification-service and analytics-service validate strictly, so
-  adding `APPLE_LINKED`/`APPLE_UNLINKED` needs those consumers redeployed in the same release. The
-  security-notice email is still sent.
 
 ## 5. Password reset (forgotten password) vs. password change (logged in)
 
@@ -510,10 +415,7 @@ conflict *prevention*, surfaced as `409 Conflict` at each of these call sites:
 
 - `/register/start`, `/register/add-identifier` — identifier already belongs to another account.
 - `/google/callback` — Google's email matches an existing, verified account → **auto-links** (not a
-  conflict) only when Google reports that email as verified (otherwise `401`, see §4.1); if the
-  existing account's email isn't verified yet it **is** a `409`.
-- `/apple/callback` — **never auto-links.** A new Apple ID whose email matches any existing account is
-  `409 ACCOUNT_LINK_REQUIRED`; linking is the explicit, re-authenticated `/apple/link` (§4A.4).
+  conflict) unless that account's email isn't verified yet, in which case it **is** a `409`.
 - `/email/change/start`, `/phone/change/start` — target identifier already belongs to another account.
 
 There is no path anywhere for a user to combine two separate Sendlo accounts into one (e.g. "I signed
