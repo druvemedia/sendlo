@@ -7,16 +7,23 @@ rather than constructing repositories or decoding JWTs themselves — keeps
 
 import uuid
 
-from fastapi import Depends
+from fastapi import Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.core.external_clients import avatar_service, email_sender, google_oauth_client, sms_sender
+from app.core.external_clients import (
+    apple_identity_client,
+    avatar_service,
+    email_sender,
+    google_oauth_client,
+    sms_sender,
+)
 from app.core.rabbitmq import event_publisher
 from app.core.redis import redis_client
 from app.db.session import get_db
 from app.repositories.login_attempt_repository import LoginAttemptRepository
 from app.repositories.session_repository import SessionRepository
+from app.repositories.user_identity_repository import UserIdentityRepository
 from app.repositories.user_repository import UserRepository
 from app.services.admin_user_service import AdminUserService
 from app.services.auth_service import AuthService
@@ -35,10 +42,21 @@ otp_service = OtpService(redis_client, settings, email_sender=email_sender, sms_
 registration_sessions = RegistrationSessionStore(redis_client, settings)
 
 
+def require_apple_sign_in_enabled() -> None:
+    """While `APPLE_SIGN_IN_ENABLED` is off, every /auth/apple/* route is
+    indistinguishable from a route that doesn't exist (same 404 the app
+    returns for any unknown path). Listed first in each route's
+    dependencies, so a disabled route consumes no rate-limit budget."""
+    if not settings.apple_sign_in_enabled:
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
 def get_auth_service(db: AsyncSession = Depends(get_db)) -> AuthService:
     return AuthService(
         settings=settings,
         user_repo=UserRepository(db),
+        identity_repo=UserIdentityRepository(db),
+        apple_client=apple_identity_client,
         session_repo=SessionRepository(db),
         login_attempt_repo=LoginAttemptRepository(db),
         otp_service=otp_service,
@@ -88,4 +106,6 @@ def get_admin_user_service(db: AsyncSession = Depends(get_db)) -> AdminUserServi
         user_repo=UserRepository(db),
         session_repo=SessionRepository(db),
         event_publisher=event_publisher,
+        identity_repo=UserIdentityRepository(db),
+        apple_client=apple_identity_client,
     )

@@ -80,6 +80,27 @@ scheme Android is moving away from accepting. **Verify this against the current 
 implementation time** — this is Google Cloud Console + Expo config, not a backend contract, so it can
 be finalized independently of anything in this repo.
 
+## 15.2A Sign in with Apple (iOS) — backend ready, flag off
+
+> Added 2026-10-14. Backend only; no mobile implementation exists yet.
+
+auth-service exposes `POST /auth/apple/callback`, `/auth/apple/link` and `/auth/apple/unlink`, all `404`
+until `APPLE_SIGN_IN_ENABLED` is turned on server-side. Contract:
+[Authentication §4A](../frontend-integration/01-authentication.md#4a-sign-in-with-apple-native-ios) and the
+[API reference](../frontend-integration/02-api-reference.md#sign-in-with-apple). Mobile essentials:
+
+- Native flow (`expo-apple-authentication` on iOS; needs `ios.usesAppleSignIn` + a development build).
+  The identity token's audience is the bundle ID (`com.druvemedia.mobileapp` today), which must be in the
+  server's `APPLE_CLIENT_IDS`; an Expo Go build's audience differs and will be rejected.
+- Nonce: generate a raw nonce per attempt, pass `sha256_hex(raw)` (lowercase hex, e.g. `expo-crypto`
+  `digestStringAsync(SHA256, raw)`) as the Apple request `nonce`, send the **raw** value as `raw_nonce`.
+- Identity tokens are single-use. Never resend the same body; on any failure restart the Apple flow.
+  Add `/auth/apple/callback` to the API client's no-refresh paths (it returns `401` for bad credentials).
+- `409 ACCOUNT_LINK_REQUIRED` → tell the user to sign in with their existing method, then link Apple from
+  security settings (`/auth/apple/link`, which needs `current_password` or a recent login → `403
+  REAUTHENTICATION_REQUIRED`). `422 APPLE_EMAIL_REQUIRED` → explain that an email must be shared with Sendlo.
+- Treat user cancellation as a no-op. `GET /auth/me` gains `apple_linked`.
+
 ## 15.3 Instagram OAuth (Expo)
 
 > **Updated**: `/oauth/connect` now takes `{ platform: "ios" | "android" }` — pass the real platform,
@@ -367,6 +388,12 @@ in the app, and Google Play has a similar data-deletion requirement. **A store r
 decision first:** either a new self-service endpoint, or an in-app request flow that a human fulfils. Do
 not ship a "Delete account" button that only logs out. Tracked as finding F-03 in the
 [coverage audit](../audits/backend-documentation-coverage.md#5-findings).
+
+Sign in with Apple raises the stakes: Apple asks apps offering it to revoke the user's Apple tokens via
+its REST API on account deletion. That revocation is already wired into the existing admin hard-delete
+step (auth-service `DELETE /internal/users/{id}/purge`, run by admin-service's deletion saga — it fails
+and is retryable if Apple can't be reached, and deletes nothing in that case). It is **not** a creator
+self-service path; the decision above still blocks an iOS submission.
 
 ## 15.13 Backend outages as the app sees them
 

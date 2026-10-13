@@ -12,10 +12,13 @@ from app.api.deps import (
     get_current_session_id,
     get_current_token,
     get_current_user_id,
+    require_apple_sign_in_enabled,
 )
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.schemas.auth import (
+    AppleCallbackRequest,
+    AppleLinkRequest,
     ChangeEmailStartRequest,
     ChangePasswordRequest,
     ChangePhoneStartRequest,
@@ -200,6 +203,62 @@ async def google_unlink(
 
 
 # ------------------------------------------------------------------
+# Sign in with Apple (native iOS) — 404 unless APPLE_SIGN_IN_ENABLED
+# ------------------------------------------------------------------
+@router.post(
+    "/apple/callback",
+    dependencies=[Depends(require_apple_sign_in_enabled), Depends(login_rate_limit)],
+)
+async def apple_callback(
+    payload: AppleCallbackRequest,
+    request: Request,
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    tokens: TokenResponse = await auth_service.login_with_apple(
+        identity_token=payload.identity_token,
+        authorization_code=payload.authorization_code,
+        raw_nonce=payload.raw_nonce,
+        given_name=payload.full_name.given_name if payload.full_name else None,
+        family_name=payload.full_name.family_name if payload.full_name else None,
+        ip_address=_client_ip(request),
+        device_id=payload.device_id,
+        device_name=payload.device_name,
+        user_agent=request.headers.get("user-agent"),
+    )
+    return success_response(message="Login successful", data=tokens.model_dump())
+
+
+@router.post(
+    "/apple/link",
+    dependencies=[Depends(require_apple_sign_in_enabled), Depends(login_rate_limit)],
+)
+async def apple_link(
+    payload: AppleLinkRequest,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    current_session_id: uuid.UUID = Depends(get_current_session_id),
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    await auth_service.link_apple(
+        user_id=user_id,
+        session_id=current_session_id,
+        identity_token=payload.identity_token,
+        authorization_code=payload.authorization_code,
+        raw_nonce=payload.raw_nonce,
+        current_password=payload.current_password,
+    )
+    return success_response(message="Apple ID linked")
+
+
+@router.post("/apple/unlink", dependencies=[Depends(require_apple_sign_in_enabled)])
+async def apple_unlink(
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    await auth_service.unlink_apple(user_id=user_id)
+    return success_response(message="Apple ID unlinked")
+
+
+# ------------------------------------------------------------------
 # Password reset / change
 # ------------------------------------------------------------------
 @router.post("/password/forgot", dependencies=[Depends(otp_rate_limit)])
@@ -366,12 +425,19 @@ async def me(
 ) -> dict:
     """Return the authenticated user's profile."""
     user = await auth_service.get_current_user(user_id=user_id)
-    return success_response(data=UserResponse.from_user(user).model_dump(mode="json"))
+    return success_response(data=await _user_view(auth_service, user))
 
 
 # ------------------------------------------------------------------
 # Profile Management (name + avatar)
 # ------------------------------------------------------------------
+async def _user_view(auth_service: AuthService, user) -> dict:
+    """`UserResponse` for the caller's own account, including the
+    identity-table-backed `apple_linked` flag."""
+    apple_linked = await auth_service.is_apple_linked(user_id=user.id)
+    return UserResponse.from_user(user, apple_linked=apple_linked).model_dump(mode="json")
+
+
 async def _read_capped(file: UploadFile, *, max_bytes: int) -> bytes:
     """Streams the upload in chunks so an oversized/lying-about-its-size
     file is rejected before it's fully buffered in memory — same reasoning
@@ -397,7 +463,7 @@ async def update_profile(
     auth_service: AuthService = Depends(get_auth_service),
 ) -> dict:
     user = await auth_service.update_profile_name(user_id=user_id, name=payload.name)
-    return success_response(message="Profile updated", data=UserResponse.from_user(user).model_dump(mode="json"))
+    return success_response(message="Profile updated", data=await _user_view(auth_service, user))
 
 
 @router.post("/me/avatar", dependencies=[Depends(avatar_rate_limit)])
@@ -408,7 +474,7 @@ async def upload_avatar(
 ) -> dict:
     raw_bytes = await _read_capped(file, max_bytes=settings.avatar_max_bytes)
     user = await auth_service.upload_avatar(user_id=user_id, raw_bytes=raw_bytes)
-    return success_response(message="Avatar updated", data=UserResponse.from_user(user).model_dump(mode="json"))
+    return success_response(message="Avatar updated", data=await _user_view(auth_service, user))
 
 
 @router.delete("/me/avatar")
@@ -417,4 +483,4 @@ async def delete_avatar(
     auth_service: AuthService = Depends(get_auth_service),
 ) -> dict:
     user = await auth_service.remove_avatar(user_id=user_id)
-    return success_response(message="Avatar removed", data=UserResponse.from_user(user).model_dump(mode="json"))
+    return success_response(message="Avatar removed", data=await _user_view(auth_service, user))
