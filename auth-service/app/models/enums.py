@@ -16,3 +16,16 @@ class AvatarSource(StrEnum):
 
     GOOGLE = "GOOGLE"
     UPLOADED = "UPLOADED"
+
+
+class IdentityProvider(StrEnum):
+    """External identity providers stored in `auth.user_identities`.
+
+    Stored as a plain string column (not a native Postgres enum) so adding
+    a provider later is a code change, not an `ALTER TYPE` migration.
+    Google is deliberately NOT here: Google identities live on
+    `users.google_id` exactly as before and are not migrated (see
+    docs/architecture/decisions/0009-external-identity-linking.md).
+    """
+
+    APPLE = "APPLE"

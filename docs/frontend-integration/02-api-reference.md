@@ -258,6 +258,96 @@ recovery identifier before unlinking..."`).
 
 ---
 
+### Sign in with Apple
+
+All three routes respond **`404`** (same body as an unknown route) unless `APPLE_SIGN_IN_ENABLED=true`
+on auth-service. Behaviour and client flow: [Authentication §4A](01-authentication.md#4a-sign-in-with-apple-native-ios).
+Error codes are in `errors[0].code`.
+
+#### `POST /apple/callback`
+
+| | |
+|---|---|
+| Auth | None |
+| Rate limit | 10 req / 60s per IP (`auth-login` scope, shared with `/login` and `/google/callback`) |
+
+```ts
+// Request — unknown fields are rejected (422): the backend never accepts a client-supplied
+// sub / email / email_verified / user_id; those come only from the verified identity token.
+{
+  identity_token: string;        // Apple identityToken (JWT), ≤ 8192 chars
+  authorization_code: string;    // Apple authorizationCode, ≤ 1024 chars
+  raw_nonce: string;             // 16–256 chars; Apple's request nonce must be sha256_hex(raw_nonce)
+  full_name?: {                  // first authorization only; cosmetic
+    given_name?: string | null;  // ≤ 100
+    family_name?: string | null; // ≤ 100
+  } | null;
+  device_id?: string;
+  device_name?: string;
+}
+```
+
+**Success — `200`**: identical shape to `/login` (`TokenResponse`); the session's `login_method` is
+`"APPLE"`.
+
+**Failure**:
+
+| Status | `errors[0].code` | When |
+|---|---|---|
+| `401` | `INVALID_APPLE_CREDENTIAL` (`"Invalid Apple credential"`) | Bad signature / unknown key, wrong issuer or audience, expired or too old, nonce mismatch or missing, **replayed token**, or Apple rejected the authorization code (`invalid_grant`) |
+| `401` | `UNAUTHORIZED` (`"Invalid credentials"`) | The Apple ID's account (or the account owning its email) is suspended or deleted |
+| `409` | `ACCOUNT_LINK_REQUIRED` | New Apple ID whose email belongs to an existing account — never auto-merged |
+| `422` | `APPLE_EMAIL_REQUIRED` | New Apple ID and the token carries no email Apple marks verified |
+| `422` | `VALIDATION_ERROR` | Body validation (missing field, size limit, unknown field) |
+| `429` | `RATE_LIMITED` | IP rate limit |
+| `502` | `APPLE_PROVIDER_UNAVAILABLE` | Apple's keys/token endpoint unreachable or erroring; no account is created |
+
+---
+
+#### `POST /apple/link`
+
+| | |
+|---|---|
+| Auth | **Required** |
+| Rate limit | 10 req / 60s per IP (`auth-login` scope) |
+
+```ts
+{
+  identity_token: string;
+  authorization_code: string;
+  raw_nonce: string;
+  current_password?: string;   // required if the account has a password (step-up)
+}
+```
+
+**Success — `200`**: `{"success": true, "message": "Apple ID linked", "data": null}` (also `200`, no-op,
+if this exact Apple ID is already linked to the caller).
+
+**Failure** (`403`, never `401`, so clients don't refresh-and-retry a one-time Apple credential):
+`403 REAUTHENTICATION_REQUIRED` (wrong/missing `current_password`, or — password-less account — the
+session is older than `APPLE_LINK_REAUTH_MAX_AGE_SECONDS`), `403 INVALID_APPLE_CREDENTIAL`,
+`409 APPLE_ALREADY_LINKED` (the Apple ID belongs to another account, or a different Apple ID is
+already linked here), `502 APPLE_PROVIDER_UNAVAILABLE`. `401` only for a missing/invalid Sendlo access
+token.
+
+---
+
+#### `POST /apple/unlink`
+
+| | |
+|---|---|
+| Auth | **Required** |
+
+No request body. Revokes the stored Apple token with Apple, then removes the link.
+
+**Success — `200`**: `{"success": true, "message": "Apple ID unlinked", "data": null}`
+
+**Failure**: `422 APPLE_NOT_LINKED`, `422` (`"Set a password before unlinking your Apple ID"` — no
+other sign-in method would remain — or `"Add a verified recovery identifier..."`),
+`502 APPLE_PROVIDER_UNAVAILABLE` (Apple revocation failed; **nothing was changed**, retry later).
+
+---
+
 ### Password reset / change
 
 #### `POST /password/forgot`
@@ -362,7 +452,7 @@ Array<{
   device_name: string | null;
   browser: string | null;     // parsed from User-Agent at login time
   os: string | null;
-  login_method: string;       // "EMAIL_PASSWORD" | "PHONE_PASSWORD" | "GOOGLE"
+  login_method: string;       // "EMAIL_PASSWORD" | "PHONE_PASSWORD" | "GOOGLE" | "APPLE"
   created_at: string;         // ISO 8601
   last_seen_at: string | null;
   is_current: boolean;

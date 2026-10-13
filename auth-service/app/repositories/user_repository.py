@@ -19,6 +19,12 @@ class UserRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    @property
+    def session(self) -> AsyncSession:
+        """Lets a sibling repository share this unit of work (same
+        transaction) without the caller re-plumbing the session."""
+        return self._session
+
     def savepoint(self):
         """A SAVEPOINT scope for an insert that may lose a uniqueness race
         (concurrent first-time OAuth sign-in for the same provider subject).
