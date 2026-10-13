@@ -22,84 +22,125 @@ Wire this into `AuthProvider` on boot (read → hydrate `authStore` → attempt 
 `authStore.setTokens`/`clear` (persist on every token update, delete on logout) — see
 [Chapter 7 §7.7](07-state-management.md#77-persistent-storage--what-gets-persisted-what-doesnt).
 
-## 15.2 Google Login (Expo) — PKCE
+## 15.2 Google Sign-In (Expo) — web works, native blocked
 
-Because auth-service uses the **authorization-code flow** (see
-[Chapter 4 §4.4](04-authentication-guide.md#44-google-sign-in)), Expo apps should use
-`expo-auth-session`'s **authorization code** grant (not the implicit/id-token-only grant), with the
-**same "Web application" Google OAuth client id** the backend is configured with — plus **PKCE**,
-which `AuthRequest`/`useAuthRequest` generates automatically for `ResponseType.Code` (`usePKCE`
-defaults to `true`; verify against the installed `expo-auth-session` version, since PKCE defaults have
-shifted across major versions):
+> Rewritten 2026-10-14 against `main` @ `ab8c4da` (backend) and the mobile repo's current working tree.
+
+Every client sends Google's one-time **authorization code** to `POST /auth/google/callback`; auth-service
+redeems it with the Web client secret and returns a normal Sendlo `TokenResponse`. Never send Google's
+`id_token` or access token to Sendlo, and never put a client secret in the app.
+
+**Web (react-native-web / browser): implemented.** `expo-auth-session` code flow with PKCE against the
+**Web application** client id and an HTTPS redirect URI registered on that client; post `code`,
+`redirect_uri` (the exact one used) and `code_verifier`.
+
+**iOS / Android native: blocked — do not ship yet.** The supported native path is the Google Sign-In SDK
+(`@react-native-google-signin/google-signin`, already a dependency in the mobile repo's working tree):
 
 ```ts
-import * as AuthSession from "expo-auth-session";
-import * as WebBrowser from "expo-web-browser";
-
-WebBrowser.maybeCompleteAuthSession();
-
-const discovery = { authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth" };
-
-function useGoogleAuthRequest() {
-  return AuthSession.useAuthRequest(
-    {
-      clientId: env.googleClientId,
-      redirectUri: env.googleRedirectUri, // see redirect URI note below — do not use a bare custom scheme
-      scopes: ["openid", "email", "profile"],
-      responseType: AuthSession.ResponseType.Code,
-      usePKCE: true, // generates request.codeVerifier + a code_challenge sent to Google
-    },
-    discovery
-  );
-}
-
-// on result.type === "success":
-//   useGoogleCallback().mutate({
-//     code: result.params.code,
-//     redirect_uri: env.googleRedirectUri,
-//     code_verifier: request.codeVerifier, // from the AuthRequest object returned by useAuthRequest
-//   })
+GoogleSignin.configure({
+  webClientId: GOOGLE_WEB_CLIENT_ID,   // the Web client — its id is the id_token audience the backend checks
+  iosClientId: GOOGLE_IOS_CLIENT_ID,   // iOS only
+  offlineAccess: true,                 // makes signIn() return a serverAuthCode
+  scopes: ["openid", "email", "profile"],
+});
+const res = await GoogleSignin.signIn();
+// POST /auth/google/callback { code: res.data.serverAuthCode, redirect_uri: "", device_id, device_name }
+// then GoogleSignin.signOut() — no Google session needs to outlive the exchange
 ```
 
-Do **not** attempt to send Google's `id_token` directly to the backend — auth-service's
-`/google/callback` expects an authorization **code** (+ optional `code_verifier`) and performs the
-token exchange itself server-side with a client secret the mobile app never holds.
+Backend blocker: a native `serverAuthCode` must be redeemed with an **empty** `redirect_uri`, but
+auth-service replaces an empty `redirect_uri` with its configured `GOOGLE_REDIRECT_URI`
+(`google_oauth_client.py`, `redirect_uri or settings.google_redirect_uri`). Until auth-service forwards an
+explicit `""` (a small backend change, not yet made) and a device test passes, keep the native button
+behind `EXPO_PUBLIC_NATIVE_GOOGLE_SIGN_IN=false`.
 
-### Redirect URI — do not use `auth.expo.io` or a bare custom scheme
+Client setup needed for native (none of it is backend configuration):
+- Google Cloud project that owns the Web client: add an **iOS** OAuth client (bundle id
+  `com.druvemedia.mobileapp`) and **Android** OAuth clients for package `com.druvemedia.mobileapp`, one per
+  signing-certificate SHA-1 (local debug keystore, EAS build credentials, Play App Signing key).
+- iOS: the reversed iOS client id as a URL scheme (the SDK's Expo config plugin), set at prebuild.
+- A development build — the SDK is a native module; Expo Go can't load it.
+- `google-services.json` in the mobile repo is for push and its package (`com.sendlo.mobile`) doesn't
+  match the app; Google Sign-In doesn't need it.
 
-The redirect URI must be an **HTTPS** URL (Google's "Web application" client type doesn't accept a
-bare custom scheme like `sendlo://...` — those are documented as increasingly restricted on Android
-specifically, due to app-impersonation risk) — and Expo's own hosted `auth.expo.io` proxy is
-deprecated. The current recommended pattern is an **HTTPS App Link (Android) / Universal Link
-(iOS)**: a real HTTPS URL your domain owns, verified via Digital Asset Links (Android) /
-`apple-app-site-association` (iOS), that the OS hands directly to the app instead of opening a
-browser tab — `expo-auth-session`'s `makeRedirectUri()` supports this when `associatedDomains`
-(iOS) / the equivalent Android intent filter is configured in `app.json`. This keeps the redirect
-URI HTTPS (satisfying Google's Web-client requirement) without relying on a deprecated proxy or a
-scheme Android is moving away from accepting. **Verify this against the current Expo/Google docs at
-implementation time** — this is Google Cloud Console + Expo config, not a backend contract, so it can
-be finalized independently of anything in this repo.
+**Do not use `expo-auth-session` with a custom-scheme redirect (`sendlo://…`) on native.** The Web client
+rejects custom schemes, and an installed-app client would mint codes the backend can't redeem.
 
 ## 15.2A Sign in with Apple (iOS) — backend ready, flag off
 
-> Added 2026-10-14. Backend only; no mobile implementation exists yet.
+> Added 2026-10-14. Backend on `main` (`ab8c4da`), **disabled** (`APPLE_SIGN_IN_ENABLED=false`, every
+> `/auth/apple/*` route is `404`). No mobile implementation exists yet. Contract:
+> [Authentication §4A](../frontend-integration/01-authentication.md#4a-sign-in-with-apple-native-ios),
+> [API reference](../frontend-integration/02-api-reference.md#sign-in-with-apple).
 
-auth-service exposes `POST /auth/apple/callback`, `/auth/apple/link` and `/auth/apple/unlink`, all `404`
-until `APPLE_SIGN_IN_ENABLED` is turned on server-side. Contract:
-[Authentication §4A](../frontend-integration/01-authentication.md#4a-sign-in-with-apple-native-ios) and the
-[API reference](../frontend-integration/02-api-reference.md#sign-in-with-apple). Mobile essentials:
+**Packages and config (verify with `npx expo install` at implementation time — none is installed today):**
+`expo-apple-authentication` (SDK 57 releases exist on npm) and `expo-crypto` (currently only a transitive
+dependency — make it direct). In `app.json`: `"ios": { "usesAppleSignIn": true }` and the
+`expo-apple-authentication` plugin, then a new development/EAS build so the
+`com.apple.developer.applesignin` entitlement is in the provisioning profile. iOS only: don't show the
+button on Android or web.
 
-- Native flow (`expo-apple-authentication` on iOS; needs `ios.usesAppleSignIn` + a development build).
-  The identity token's audience is the bundle ID (`com.druvemedia.mobileapp` today), which must be in the
-  server's `APPLE_CLIENT_IDS`; an Expo Go build's audience differs and will be rejected.
-- Nonce: generate a raw nonce per attempt, pass `sha256_hex(raw)` (lowercase hex, e.g. `expo-crypto`
-  `digestStringAsync(SHA256, raw)`) as the Apple request `nonce`, send the **raw** value as `raw_nonce`.
-- Identity tokens are single-use. Never resend the same body; on any failure restart the Apple flow.
-  Add `/auth/apple/callback` to the API client's no-refresh paths (it returns `401` for bad credentials).
-- `409 ACCOUNT_LINK_REQUIRED` → tell the user to sign in with their existing method, then link Apple from
-  security settings (`/auth/apple/link`, which needs `current_password` or a recent login → `403
-  REAUTHENTICATION_REQUIRED`). `422 APPLE_EMAIL_REQUIRED` → explain that an email must be shared with Sendlo.
-- Treat user cancellation as a no-op. `GET /auth/me` gains `apple_linked`.
+**Flow:**
+
+```ts
+import * as AppleAuthentication from "expo-apple-authentication";
+import * as Crypto from "expo-crypto";
+
+if (!(await AppleAuthentication.isAvailableAsync())) return;      // hide the button
+
+const rawNonce = Crypto.randomUUID() + Crypto.randomUUID();        // fresh per attempt, 16–256 chars
+const hashedNonce = await Crypto.digestStringAsync(
+  Crypto.CryptoDigestAlgorithm.SHA256, rawNonce);                  // must be lowercase hex
+const cred = await AppleAuthentication.signInAsync({
+  requestedScopes: [
+    AppleAuthentication.AppleAuthenticationScope.FULL_NAME,
+    AppleAuthentication.AppleAuthenticationScope.EMAIL,
+  ],
+  nonce: hashedNonce,                                              // Apple puts this in the token's `nonce`
+});
+
+// POST /auth/apple/callback
+// { identity_token: cred.identityToken, authorization_code: cred.authorizationCode,
+//   raw_nonce: rawNonce,                                          // the RAW value, not the hash
+//   full_name: cred.fullName ? { given_name: cred.fullName.givenName, family_name: cred.fullName.familyName } : null,
+//   device_id, device_name }
+// 200 → establishSession(tokens), exactly like password/Google login.
+```
+
+- Apple returns the name, and sometimes the email, **only on the first authorization**. Send what you
+  get; the backend never overwrites a profile on later sign-ins.
+- An identity token is **single-use**: never resend a body; on any failure, restart the Apple flow with a new
+  nonce. Add `/auth/apple/callback` to the API client's no-refresh paths (`isBypassRefreshPath`), like
+  `/auth/login`.
+- Error handling: `ERR_REQUEST_CANCELED` → no-op. `401 INVALID_APPLE_CREDENTIAL` → generic "couldn't sign
+  in with Apple". `409 ACCOUNT_LINK_REQUIRED` → "sign in with your existing method, then link Apple in
+  Security". `422 APPLE_EMAIL_REQUIRED` → explain that an email must be shared (Settings › Apple ID › Sign
+  in with Apple › Sendlo › stop using, then retry). `502 APPLE_PROVIDER_UNAVAILABLE` → retry later.
+  `404` → feature off on this backend; hide the button.
+- Linking (Security screen): same Apple flow, then `POST /auth/apple/link` with `current_password` if the
+  account has one. `403 REAUTHENTICATION_REQUIRED` → ask for the password, or sign in again for
+  password-less accounts. Unlink: `POST /auth/apple/unlink`; show it only when `GET /me` has
+  `apple_linked: true`.
+- Logout is unchanged (`POST /auth/logout`, clear secure storage). There is no Apple session to sign out of.
+- Private-relay emails (`…@privaterelay.appleid.com`) are normal account emails. Delivery to them needs
+  Sendlo's sending domain registered with Apple (backend/ops prerequisite).
+
+**Testing:** unit-test with `expo-apple-authentication` mocked in `jest/setup.ts`. Device testing needs a
+development build signed with the Sign in with Apple entitlement and a backend with the flag on (there is no
+staging backend; every EAS profile points at production, where it is off).
+
+## 15.2B Provider readiness matrix (2026-10-14)
+
+| | Google — web | Google — native iOS/Android | Apple — iOS |
+|---|---|---|---|
+| Backend implementation | Done | **Blocked:** explicit empty `redirect_uri` not forwarded | Done (flag off) |
+| Documentation | Done | Done (blocker documented) | Done |
+| Provider configuration | Web client configured in prod (values not inspected) | iOS + Android OAuth clients: unverified | Apple Developer capability, Services/App ID, new key: **not done** |
+| Native mobile integration | n/a | In progress in mobile working tree, switched off | Not started (UI placeholders only) |
+| Automated tests (backend) | Pass | Pass for current behaviour; no test for `redirect_uri=""` | Pass (client, service, API) |
+| End-to-end verification | Not re-run in this audit | Not done | Not done (impossible until Apple config exists) |
+| Production | Deployed version predates the verified-email fix (prod at `9ebcad9`) | Not usable | Code not deployed; migration `7527306e842a` not applied; flag must stay off |
 
 ## 15.3 Instagram OAuth (Expo)
 

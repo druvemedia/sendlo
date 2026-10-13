@@ -232,7 +232,31 @@ send `code_challenge` to Google's authorization endpoint, then hand `code_verifi
 must keep omitting this field — sending it changes nothing for web since Google only requires
 `code_verifier` when the original authorization request carried a matching `code_challenge`.
 
-**Success — `200`**: identical shape to `/login`.
+**Success — `200`**: identical shape to `/login`:
+
+```json
+{
+  "success": true,
+  "message": "Login successful",
+  "data": {
+    "access_token": "<sendlo-access-jwt>",
+    "refresh_token": "<sendlo-refresh-jwt>",
+    "token_type": "bearer",
+    "expires_in": 900
+  },
+  "errors": [],
+  "metadata": null
+}
+```
+
+`expires_in` = `ACCESS_TOKEN_EXPIRE_MINUTES × 60` (code default 15 min → 900; refresh tokens default to
+30 days). Call `GET /me` next for the profile — no auth endpoint returns the user.
+
+**Native mobile (not yet usable):** the native Google Sign-In SDK's `serverAuthCode` goes to this same
+endpoint as `{"code": "<serverAuthCode>", "redirect_uri": "", "device_id": "...", "device_name": "..."}`
+with no `code_verifier`. Today the backend treats `""` like an omitted `redirect_uri` and substitutes
+`GOOGLE_REDIRECT_URI`, so this is **blocked until auth-service forwards an explicit empty
+`redirect_uri`** (see [Authentication §4](01-authentication.md#4-google-sign-in)).
 
 **Failure**: `401` (invalid Google id_token — bad signature/issuer/audience/expiry, or no email claim;
 **also** `401 "Invalid credentials"` when Google's email matches an existing account but Google does not
@@ -289,6 +313,36 @@ Error codes are in `errors[0].code`.
 
 **Success — `200`**: identical shape to `/login` (`TokenResponse`); the session's `login_method` is
 `"APPLE"`.
+
+```json
+// Request (placeholders)
+{
+  "identity_token": "<apple-identityToken-jwt>",
+  "authorization_code": "<apple-authorizationCode>",
+  "raw_nonce": "<random-string-16-to-256-chars>",
+  "full_name": { "given_name": "Ada", "family_name": "Lovelace" },
+  "device_id": "<stable-device-uuid>",
+  "device_name": "iPhone 15"
+}
+
+// 409 — new Apple ID, email already registered
+{
+  "success": false,
+  "message": "An account with this email already exists. Sign in with your existing method, then link your Apple ID from your account's security settings.",
+  "data": null,
+  "errors": [{ "code": "ACCOUNT_LINK_REQUIRED", "message": "<same text>" }],
+  "metadata": { "request_id": "<uuid>", "...": "..." }
+}
+
+// 422 — body validation (unknown field, size limit, missing field): no `code`, one entry per field
+{
+  "success": false,
+  "message": "Validation failed",
+  "data": null,
+  "errors": [{ "field": "body.email", "message": "Extra inputs are not permitted", "type": "extra_forbidden" }],
+  "metadata": { "request_id": "<uuid>", "...": "..." }
+}
+```
 
 **Failure**:
 

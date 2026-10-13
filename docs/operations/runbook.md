@@ -60,7 +60,10 @@ call live Meta APIs. Do not run them in production.
   There are no cross-schema foreign keys (see [00-current-state §3](../architecture/00-current-state.md#3-database)).
 - **Migrations never run automatically.** No Dockerfile, entrypoint or app startup calls Alembic. Each
   service has its own Alembic history and version table in its own schema.
-- Apply migrations before the new code takes traffic: `docker compose exec <service> alembic upgrade head`.
+- Apply migrations before the new code takes traffic. **A migration that ships with the release must run
+  from the new image**, not the running container (which doesn't contain the new revision file): build first,
+  then `docker compose run --rm --no-deps <service> alembic upgrade head`. `docker compose exec <service>
+  alembic …` is only right for inspecting (`alembic current`) or for migrations already in the running image.
   Check state with `alembic current` and `alembic history`. The same discipline is spelled out for
   payments in [payment-service/RUNBOOK.md](../../payment-service/RUNBOOK.md).
 
@@ -70,7 +73,7 @@ Migration heads at `ee0f90d` (parsed from `alembic/versions/*.py`; every service
 |---|---|---|
 | admin-service | 14 | `e2b6a4d91f73` |
 | analytics-service | 1 | `a0e1c9f3b2d4` |
-| auth-service | 4 | `c2e6f4a8d915` |
+| auth-service | 5 | `7527306e842a` (added 2026-10-14, `auth.user_identities`; production was still at `c2e6f4a8d915` on 2026-10-14) |
 | automation-service | 11 | `d3a6f8c2b715` |
 | gmb-service | 31 | `a9d4e2f7c1b3` |
 | instagram-service | 19 | `e8f2a4c6b910` |
@@ -101,6 +104,27 @@ an operational responsibility outside this repo and are **unverified**.
 
 No deployment automation exists in the repo; CI only runs tests (see
 [ci-and-quality-gates.md](../ci-and-quality-gates.md)).
+
+### 3.1 auth-service release with migration `7527306e842a` (Google fix + dormant Apple backend)
+
+- **What the migration does:** `CREATE TABLE auth.user_identities` (FK to `auth.users` `ON DELETE CASCADE`,
+  two unique constraints) + one index. No existing table or row is modified. Creating the FK briefly locks
+  `auth.users` against writes; on a small table this is milliseconds, but run it outside peak sign-up time.
+- **Order matters:** the new code queries `user_identities` on `GET /auth/me` and every profile/admin user
+  response, so **new code against an un-migrated schema returns 500s**. Old code ignores the table, so
+  migrate first (from the new image), then recreate the container.
+- **No Apple configuration is needed.** With `APPLE_SIGN_IN_ENABLED` absent/false, no `APPLE_*` variable or
+  `TOKEN_ENCRYPTION_KEY` is read for validation and every `/api/v1/auth/apple/*` route is `404`.
+- **Rollback:** redeploy the previous image; leave the table (old code ignores it). Only run
+  `alembic downgrade c2e6f4a8d915` if the migration itself is faulty **and** no identity rows exist
+  (`select count(*) from auth.user_identities` = 0): downgrading after Apple-only accounts exist locks them
+  out and discards the tokens needed for revocation.
+- **Already migrated?** If `alembic current` already shows `7527306e842a`, skip the upgrade (it is a no-op)
+  and confirm the table/constraints exist before recreating the container.
+- **Post-deploy checks:** `GET /auth/health` → `data.status: healthy`; `POST /api/v1/auth/apple/callback`
+  → `404`; `POST /api/v1/auth/google/callback` with a bogus code → `502 EXTERNAL_SERVICE_ERROR` (route
+  alive, Google reached, nothing written); a real web Google sign-in and `GET /api/v1/auth/me` showing
+  `apple_linked: false`; container logs free of `Traceback`/`ERROR` for auth-service.
 
 ## 4. RabbitMQ topology
 

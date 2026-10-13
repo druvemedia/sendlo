@@ -71,32 +71,31 @@ backend deliberately returns the identical message for both.
 
 ## 4.4 Google Sign-In
 
-Uses the **authorization-code flow**: your app obtains a `code` from Google, then hands it to Sendlo,
-which exchanges it server-side (using a client secret your app never sees). This means your Google
-OAuth client must be registered as a **"Web application"** type in Google Cloud Console, even for the
-mobile app — see [Chapter 15 §15.2](15-mobile-integration.md#152-google-login-expo--pkce) for why
-that's still correct even though Google's own native-app guidance nudges toward platform-specific
-clients for *other* integration patterns.
+Uses the **authorization-code flow**: the client obtains a one-time `code` from Google and hands it to
+Sendlo, which redeems it server-side with the **Web application** client's secret (the app never holds
+a secret). Current status (2026-10-14; details and setup in
+[Chapter 15 §15.2](15-mobile-integration.md#152-google-sign-in-expo--web-works-native-blocked)):
 
-Mobile additionally uses **PKCE** on top of the same flow: the app generates a `code_verifier`/
-`code_challenge` pair, sends `code_challenge` to Google at authorization time, then sends
-`code_verifier` to `/google/callback` alongside `code`. This defends against a malicious app on the
-same device intercepting the authorization code via the redirect — the backend's client secret
-already protects the token exchange itself, but PKCE additionally protects the *code in transit back
-to the app*, which is the part a confidential-client secret alone doesn't cover. `code_verifier` is
-**optional** on this endpoint — omit it entirely for web, exactly as before.
+- **Web:** implemented — Google redirect with an HTTPS `redirect_uri` on the Web client, optionally with
+  PKCE (`code_verifier` is accepted and forwarded only when present).
+- **Native iOS/Android:** the native Google Sign-In SDK's `serverAuthCode` (configured with the Web
+  client as `webClientId`) to the same endpoint — **blocked** until auth-service forwards an explicit
+  empty `redirect_uri` to Google instead of substituting `GOOGLE_REDIRECT_URI`.
+- **`expo-auth-session` with a `sendlo://` redirect on native:** not supported — don't build it.
 
 ```mermaid
 sequenceDiagram
     participant App
     participant Google
     participant Auth as auth-service
-    App->>Google: obtain authorization code (web: @react-oauth/google; Expo: expo-auth-session + PKCE)
+    App->>Google: obtain authorization code (web: redirect flow; native: SDK serverAuthCode — blocked, see above)
     App->>Auth: POST /google/callback {code, redirect_uri, code_verifier?}
     Auth->>Google: exchange code (+ code_verifier if present) -> verified id_token (server-side)
     alt existing Google-linked user
         Auth-->>App: 200 tokens (login)
-    else email matches an existing VERIFIED account
+    else email matches an existing account AND Google says the email is not verified
+        Auth-->>App: 401 "Invalid credentials" (never auto-linked; 2026-10 security fix)
+    else email matches an existing VERIFIED account (Google email verified)
         Auth-->>App: 200 tokens (auto-links Google to that account)
     else email matches an existing UNVERIFIED account
         Auth-->>App: 409 Conflict — route user to verify their existing account first
@@ -110,6 +109,16 @@ sequenceDiagram
 "add and verify your phone" screen reachable **after** Google sign-in completes — this is the same
 `phone/change/start` + `phone/change/verify` pair used post-registration, not a special Google-only
 endpoint. See [Chapter 6](06-screen-flows.md) for exactly where this screen sits in the flow.
+
+### 4.4A Sign in with Apple (iOS)
+
+Backend implemented on `main` but **disabled** (`APPLE_SIGN_IN_ENABLED=false` → every `/auth/apple/*`
+route is `404`); not deployed, no Apple Developer configuration yet, no mobile implementation. Unlike
+Google, a new Apple ID whose email matches an existing account is **never auto-linked** (`409
+ACCOUNT_LINK_REQUIRED`); linking is the explicit, re-authenticated `POST /auth/apple/link`. Same
+"no phone yet" onboarding consequence as Google. Contract:
+[Authentication §4A](../frontend-integration/01-authentication.md#4a-sign-in-with-apple-native-ios); Expo
+steps: [Chapter 15 §15.2A](15-mobile-integration.md#152a-sign-in-with-apple-ios--backend-ready-flag-off).
 
 ## 4.5 Password reset vs. password change — two different flows
 
@@ -214,7 +223,7 @@ flowchart TD
     B -- no --> R1["403 EMAIL_NOT_VERIFIED"]
     B -- yes --> C{"phone_verified?"}
     C -- no --> R2["403 PHONE_NOT_VERIFIED"]
-    C -- yes --> D{"has password or linked Google?"}
+    C -- yes --> D{"has password, linked Google or linked Apple?"}
     D -- no --> R3["403 PASSWORD_NOT_SET"]
     D -- yes --> E{"Instagram connected?\n(if REQUIRE_INSTAGRAM_CONNECTION)"}
     E -- no --> R4["403 INSTAGRAM_NOT_CONNECTED"]
@@ -227,7 +236,7 @@ flowchart TD
 |---|---|---|
 | `EMAIL_NOT_VERIFIED` | Account's email isn't verified | Route to email verification |
 | `PHONE_NOT_VERIFIED` | Account's phone isn't verified — **the case every Google-only signup hits** | Route to `phone/change/start` → `verify` |
-| `PASSWORD_NOT_SET` | No password and no linked Google | Route to "set a password" |
+| `PASSWORD_NOT_SET` | No password, no linked Google and no linked Apple ID | Route to "set a password" |
 | `INSTAGRAM_NOT_CONNECTED` | No connected Instagram account | Route to the Instagram connect flow |
 | `INSTAGRAM_RECONNECT_REQUIRED` | Was connected, token has since expired | Route to reconnect (same connect flow) |
 
@@ -241,6 +250,7 @@ form open).
 
 There is **no "merge two accounts" flow**. What exists is conflict *prevention*: a `409 Conflict` any
 time a registration/change flow would create a duplicate email/phone, and *automatic linking* when a
-Google sign-in's email matches an existing **verified** account. If a user ends up wanting to combine
+Google sign-in's email matches an existing **verified** account **and Google reports that email as
+verified**. Apple never auto-links (`409 ACCOUNT_LINK_REQUIRED`, then explicit `POST /auth/apple/link`). If a user ends up wanting to combine
 two separate Sendlo accounts, that is **not implemented in backend** — do not build a frontend flow
 implying it's possible.

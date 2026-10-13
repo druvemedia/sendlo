@@ -132,11 +132,15 @@ markers for anything the generic brief expects but this backend doesn't support 
 
 ## Mobile (Expo)
 - [ ] `expo-secure-store` for refresh token
-- [ ] `expo-auth-session` authorization-code + PKCE Google flow (not id-token-only) — send
-      `code_verifier` alongside `code` to `POST /auth/google/callback`; see
-      [Chapter 15 §15.2](15-mobile-integration.md#152-google-login-expo--pkce)
-- [ ] Google redirect URI is an HTTPS App Link/Universal Link (not `auth.expo.io`, not a bare
-      custom scheme) — verified against current Google Cloud Console + Expo requirements
+- [ ] Web Google: authorization-code flow (not id-token-only) to `POST /auth/google/callback`, HTTPS
+      `redirect_uri` on the Web client, `code_verifier` only when PKCE was used
+- [ ] Native Google: Google Sign-In SDK `serverAuthCode` (Web client as `webClientId`) — **blocked** on the
+      backend's empty-`redirect_uri` handling; keep switched off until fixed and device-tested
+      ([Chapter 15 §15.2](15-mobile-integration.md#152-google-sign-in-expo--web-works-native-blocked))
+- [ ] No `expo-auth-session` custom-scheme (`sendlo://`) Google redirect on native
+- [ ] Sign in with Apple (iOS): nonce = SHA-256 hex sent to Apple, raw value to the API; single-use
+      tokens; `409 ACCOUNT_LINK_REQUIRED` / `422 APPLE_EMAIL_REQUIRED` handled; button hidden on `404`
+      ([Chapter 15 §15.2A](15-mobile-integration.md#152a-sign-in-with-apple-ios--backend-ready-flag-off))
 - [ ] `expo-web-browser` `openAuthSessionAsync` for both Google and Instagram OAuth
 - [ ] Deep-link scheme registered and handled for Instagram callback
 - [ ] `AppState` resume handling (proactive refresh + `qk.sessions`/`qk.instagramStatus` invalidation)

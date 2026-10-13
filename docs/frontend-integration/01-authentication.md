@@ -156,10 +156,18 @@ POST /api/v1/auth/login
 
 ## 4. Google Sign-In
 
-Sendlo uses the **authorization-code flow**, not the client-side "One Tap" ID-token flow — your
-frontend obtains an authorization `code` from Google (via `@react-oauth/google`, `expo-auth-session`,
-or platform-native Google Sign-In configured for the **web/server** client type, not "installed app"),
-then exchanges it with Sendlo:
+Sendlo uses the **authorization-code flow**, not the client-side "One Tap" ID-token flow: the client
+obtains a one-time authorization `code` from Google and posts it to Sendlo, which redeems it
+server-side with the **Web application** client's secret (the client never holds a secret and never
+sends Google tokens to Sendlo). There is one endpoint for every platform:
+
+| Client | How it gets the `code` | Status (audited 2026-10-14) |
+|---|---|---|
+| Web | Google authorization redirect (`@react-oauth/google` / `expo-auth-session` on web) with an HTTPS `redirect_uri` registered on the Web client | **Implemented** — the production web path (server side covered by automated tests; end-to-end sign-in in production was not re-run for this audit) |
+| iOS / Android (native SDK) | `@react-native-google-signin/google-signin` with `webClientId` = the Web client and `offlineAccess: true`, which returns a `serverAuthCode` | **Blocked on the backend.** Such codes must be redeemed with an empty `redirect_uri`, but auth-service currently replaces an empty `redirect_uri` with `GOOGLE_REDIRECT_URI` (`google_oauth_client.py`: `redirect_uri or settings.google_redirect_uri`). Needs a small backend change (forward an explicit `""`), then end-to-end verification on devices |
+| iOS / Android (`expo-auth-session` + custom scheme) | Browser redirect to `sendlo://…` | **Not supported** — the Web client rejects custom-scheme redirects; don't build this |
+
+Request (web):
 
 ```json
 POST /api/v1/auth/google/callback
@@ -175,11 +183,21 @@ POST /api/v1/auth/google/callback
 code from Google (Google validates this server-side during the token exchange); if omitted, the
 backend falls back to `GOOGLE_REDIRECT_URI` from its own config.
 
-**Mobile (PKCE)**: the same endpoint additionally accepts an optional `code_verifier` — the mobile
-app generates a PKCE `code_verifier`/`code_challenge` pair, sends `code_challenge` to Google at
-authorization time, then includes `code_verifier` here. This defends against a malicious app on the
-same device intercepting the redirected authorization code. Web never sends this field and nothing
-about the web flow above changes. See [Chapter 15 of the frontend handbook](../frontend-handbook/15-mobile-integration.md#152-google-login-expo--pkce) for the full mobile flow.
+**PKCE**: the endpoint also accepts an optional `code_verifier`, forwarded to Google only when present.
+Send it only if the authorization request carried a `code_challenge` (e.g. `expo-auth-session`, which
+enables PKCE by default). Codes from the native Google Sign-In SDK are not PKCE codes — omit the field.
+Web flows without PKCE keep omitting it. See [frontend handbook §15.2](../frontend-handbook/15-mobile-integration.md#152-google-sign-in-expo--web-works-native-blocked).
+
+**Configuration (auth-service):** `GOOGLE_CLIENT_ID` (the Web application client; it is also the only
+accepted id_token audience — there is no allow-list), `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`
+(fallback when `redirect_uri` is omitted). Native apps additionally need an **iOS** OAuth client and an
+**Android** OAuth client (package `com.druvemedia.mobileapp` + signing-certificate SHA-1, one per
+signing key: debug, EAS, Play App Signing) **in the same Google Cloud project**; those are client-side
+only and are never configured on the backend.
+
+**Sessions:** every provider ends in the same canonical Sendlo session — `TokenResponse` from
+`_issue_new_session`, refresh rotation with reuse detection (§6), logout per session (§7). Google
+tokens are never stored or returned; the Google login only proves identity once.
 
 ### 4.1 What happens server-side
 
@@ -240,8 +258,11 @@ force a "set a password first" interstitial when they try.
 ## 4A. Sign in with Apple (native iOS)
 
 **Behind a feature flag, off by default.** While `APPLE_SIGN_IN_ENABLED=false`, every
-`/auth/apple/*` route returns `404` exactly like a route that doesn't exist. Backend only — no mobile
-client implements this yet. Full endpoint contracts: [API reference](02-api-reference.md#sign-in-with-apple).
+`/auth/apple/*` route returns `404` exactly like a route that doesn't exist. Backend implemented and
+tested (on `main` since `ab8c4da`); **not enabled in any environment, not deployed, no Apple Developer
+configuration, no mobile implementation, no end-to-end test against Apple.** Full endpoint contracts:
+[API reference](02-api-reference.md#sign-in-with-apple). Expo implementation steps and the
+per-provider readiness matrix: [frontend handbook §15.2A–15.2B](../frontend-handbook/15-mobile-integration.md#152a-sign-in-with-apple-ios--backend-ready-flag-off).
 
 ### 4A.1 Client flow (iOS, AuthenticationServices / `expo-apple-authentication`)
 

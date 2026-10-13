@@ -85,6 +85,11 @@ secrets are shown only as *(empty)* or *(placeholder — must be set)*.
 
 Verified behaviour that deployers need to know:
 
+- **Google OAuth (`auth-service`):** `GOOGLE_CLIENT_ID` must be the **Web application** client — it is the
+  only accepted id_token audience (no allow-list) and the client whose secret (`GOOGLE_CLIENT_SECRET`)
+  redeems every code, including future native-SDK codes. `GOOGLE_REDIRECT_URI` is used only when a request
+  omits `redirect_uri` (today an explicit empty string is treated the same way — the native-Google blocker
+  in the auth guide §4). iOS/Android OAuth clients are app-side only; nothing about them is configured here.
 - **`auth-service` refuses to start with Apple Sign-In enabled but misconfigured** (added 2026-10-14):
   missing/malformed `APPLE_TEAM_ID`/`APPLE_KEY_ID`, empty `APPLE_CLIENT_IDS`, an `APPLE_PRIVATE_KEY` that is
   not a P-256 PEM, or — with `ENVIRONMENT=production` — the development `TOKEN_ENCRYPTION_KEY`. Errors name
