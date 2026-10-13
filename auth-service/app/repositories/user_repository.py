@@ -19,6 +19,15 @@ class UserRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    def savepoint(self):
+        """A SAVEPOINT scope for an insert that may lose a uniqueness race
+        (concurrent first-time OAuth sign-in for the same provider subject).
+        If the block raises `IntegrityError`, only the savepoint is rolled
+        back — the request's outer transaction stays usable, so the caller
+        can re-read the winning row instead of failing the whole request.
+        """
+        return self._session.begin_nested()
+
     async def create_verified_user(
         self,
         *,

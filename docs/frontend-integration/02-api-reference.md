@@ -234,9 +234,12 @@ must keep omitting this field — sending it changes nothing for web since Googl
 
 **Success — `200`**: identical shape to `/login`.
 
-**Failure**: `401` (invalid Google id_token — bad signature/issuer), `409 Conflict` (`"An account with
-this email already exists but is not yet verified"`), `502 EXTERNAL_SERVICE_ERROR` (Google's token
-endpoint failed or didn't return an `id_token`).
+**Failure**: `401` (invalid Google id_token — bad signature/issuer/audience/expiry, or no email claim;
+**also** `401 "Invalid credentials"` when Google's email matches an existing account but Google does not
+report that email as verified — no auto-link, see [Authentication §4.1](01-authentication.md#41-what-happens-server-side)),
+`409 Conflict` (`"An account with this email already exists but is not yet verified"`, or a rare
+`"Sign-in could not be completed. Please try again."` when a concurrent sign-up claimed the same email),
+`502 EXTERNAL_SERVICE_ERROR` (Google's token endpoint failed or didn't return an `id_token`).
 
 ---
 

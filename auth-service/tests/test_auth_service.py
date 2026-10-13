@@ -349,6 +349,152 @@ async def test_login_with_google_rejects_unverified_existing_email(db_session, r
         await service_second.login_with_google(code="second-code")
 
 
+# ------------------------------------------------------------------
+# Google account-linking security fix: auto-link by email requires
+# Google's own verified-email claim.
+# ------------------------------------------------------------------
+async def test_google_unverified_email_never_links_to_an_existing_account(db_session, redis_client):
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    _, email, _ = await _register_full(service, email_sender, sms_sender)
+
+    attacker = GoogleProfile(sub=f"g-attacker-{uuid.uuid4().hex[:8]}", email=email, email_verified=False, name="Eve")
+    service_g, google_notices, _ = _make_service(
+        db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=attacker)
+    )
+
+    with pytest.raises(UnauthorizedException) as exc_info:
+        await service_g.login_with_google(code="auth-code")
+
+    # Same generic message as every other credential failure.
+    assert exc_info.value.message == "Invalid credentials"
+    victim = await UserRepository(db_session).get_by_email(email)
+    assert victim.google_id is None
+    assert await UserRepository(db_session).get_by_google_id(attacker.sub) is None
+    assert google_notices.security_notices == []
+
+
+async def test_google_unverified_email_rejection_is_identical_for_suspended_accounts(db_session, redis_client):
+    """No account-state signal: an unverified Google email matching a
+    suspended account fails exactly like one matching an active account."""
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    _, email, _ = await _register_full(service, email_sender, sms_sender)
+    user = await UserRepository(db_session).get_by_email(email)
+    await _suspend(db_session, user.id)
+
+    profile = GoogleProfile(sub=f"g-x-{uuid.uuid4().hex[:8]}", email=email, email_verified=False, name="Eve")
+    service_g, _, _ = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=profile))
+
+    with pytest.raises(UnauthorizedException) as exc_info:
+        await service_g.login_with_google(code="auth-code")
+    assert exc_info.value.message == "Invalid credentials"
+
+
+async def test_google_verified_email_still_links_to_existing_account(db_session, redis_client):
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    _, email, _ = await _register_full(service, email_sender, sms_sender)
+
+    profile = GoogleProfile(sub=f"g-ok-{uuid.uuid4().hex[:8]}", email=email, email_verified=True, name="Ada")
+    service_g, notices, _ = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=profile))
+
+    tokens = await service_g.login_with_google(code="auth-code")
+
+    assert tokens.access_token
+    linked = await UserRepository(db_session).get_by_email(email)
+    assert linked.google_id == profile.sub
+    assert notices.security_notices[-1]["message"] == "Your Google account was linked to your Sendlo account."
+
+
+async def test_already_linked_google_subject_logs_in_regardless_of_email_verified(db_session, redis_client):
+    """The fix only gates *linking by email*. An identity that is already
+    linked is resolved by its Google subject and must keep working."""
+    sub = f"g-linked-{uuid.uuid4().hex[:8]}"
+    first = GoogleProfile(sub=sub, email=_unique_email(), email_verified=True, name="Ada")
+    service, _, _ = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=first))
+    await service.login_with_google(code="first")
+
+    later = GoogleProfile(sub=sub, email=first.email, email_verified=False, name="Ada")
+    service_later, _, _ = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=later))
+
+    tokens = await service_later.login_with_google(code="second")
+    assert tokens.access_token
+
+
+async def test_google_new_registration_with_unverified_email_is_unchanged(db_session, redis_client):
+    """Documented behavior preserved: no matching account -> a new account
+    is created, with `email_verified` taken from Google (here: false)."""
+    profile = GoogleProfile(sub=f"g-unv-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=False, name="Ada")
+    service, _, _ = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=profile))
+
+    tokens = await service.login_with_google(code="auth-code")
+
+    assert tokens.access_token
+    user = await UserRepository(db_session).get_by_google_id(profile.sub)
+    assert user.email_verified_at is None
+
+
+class _RacingUserRepository(UserRepository):
+    """Simulates losing a first-login race: the first `get_by_google_id`
+    misses (as it would for both concurrent requests), but by insert time
+    the other request's row already exists."""
+
+    def __init__(self, session) -> None:
+        super().__init__(session)
+        self._google_misses = 1
+        self._email_misses = 0
+
+    async def get_by_google_id(self, google_id, *, include_deleted=False):
+        if self._google_misses:
+            self._google_misses -= 1
+            return None
+        return await super().get_by_google_id(google_id, include_deleted=include_deleted)
+
+    async def get_by_email(self, email, *, include_deleted=False):
+        if self._email_misses:
+            self._email_misses -= 1
+            return None
+        return await super().get_by_email(email, include_deleted=include_deleted)
+
+
+async def test_concurrent_first_google_login_resolves_to_the_winner_not_a_500(db_session, redis_client):
+    sub = f"g-race-{uuid.uuid4().hex[:8]}"
+    email = _unique_email()
+    winner = await UserRepository(db_session).create_verified_user(
+        name="Ada", email=email, google_id=sub, email_verified=True
+    )
+
+    profile = GoogleProfile(sub=sub, email=_unique_email(), email_verified=True, name="Ada")
+    service, _, _ = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=profile))
+    service._users = _RacingUserRepository(db_session)
+
+    tokens = await service.login_with_google(code="auth-code")
+
+    payload = decode_token(
+        tokens.access_token,
+        secret_key=get_settings().jwt_secret_key,
+        algorithm=get_settings().jwt_algorithm,
+        issuer=get_settings().jwt_issuer,
+        audience=get_settings().jwt_audience,
+    )
+    assert payload.sub == str(winner.id)
+    # The outer transaction is still usable after the savepoint rollback.
+    assert await UserRepository(db_session).get_by_google_id(sub) is not None
+
+
+async def test_concurrent_first_google_login_email_collision_is_a_clean_conflict(db_session, redis_client):
+    email = _unique_email()
+    await UserRepository(db_session).create_verified_user(name="Other", email=email, email_verified=True)
+
+    profile = GoogleProfile(sub=f"g-race2-{uuid.uuid4().hex[:8]}", email=email, email_verified=True, name="Ada")
+    service, _, _ = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=profile))
+    racing = _RacingUserRepository(db_session)
+    racing._google_misses = 2
+    racing._email_misses = 1
+    service._users = racing
+
+    with pytest.raises(ConflictException):
+        await service.login_with_google(code="auth-code")
+
+
 async def test_login_with_google_forwards_code_verifier_for_pkce(db_session, redis_client):
     """Mobile PKCE: the service must pass code_verifier straight through
     to the OAuth client untouched, and not require it (web omits it)."""

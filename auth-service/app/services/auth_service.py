@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import jwt as pyjwt
+from sqlalchemy.exc import IntegrityError
 from user_agents import parse as parse_user_agent
 
 from app.core.config import Settings
@@ -25,7 +26,7 @@ from app.repositories.user_repository import UserRepository
 from app.schemas.auth import TokenResponse
 from app.services.avatar_service import AvatarService
 from app.services.email_sender import EmailSender
-from app.services.google_oauth_client import GoogleOAuthClient
+from app.services.google_oauth_client import GoogleOAuthClient, GoogleProfile
 from app.services.otp_service import Channel, OtpService
 from app.services.registration_session import RegistrationSessionStore
 from sendlo_shared.event_bus import (
@@ -405,6 +406,19 @@ class AuthService:
             normalized_email = normalize_email(profile.email)
             existing = await self._users.get_by_email(normalized_email, include_deleted=True)
             if existing is not None:
+                # Security fix: auto-linking a Google identity to an existing
+                # Sendlo account by email is only safe when Google itself
+                # asserts that the Google account owns that email. Without
+                # this, any Google identity presenting an unverified email
+                # could take over the matching Sendlo account. Checked
+                # first, before any check on the existing account, and
+                # rejected with the same generic message as every other
+                # credential failure — so the response carries no signal
+                # about whether the matching account is active, suspended,
+                # deleted, or unverified.
+                if not profile.email_verified:
+                    logger.warning("auth.google_link_rejected_unverified_email")
+                    raise UnauthorizedException(INVALID_CREDENTIALS_MESSAGE)
                 self._reject_if_inactive(existing)
                 if existing.email_verified_at is None:
                     raise ConflictException(
@@ -419,17 +433,7 @@ class AuthService:
                     user_id=user.id,
                 )
             else:
-                user = await self._users.create_verified_user(
-                    name=profile.name or normalized_email,
-                    email=normalized_email,
-                    phone=None,
-                    password_hash=None,
-                    google_id=profile.sub,
-                    email_verified=profile.email_verified,
-                )
-                await self._publish(
-                    UserRegisteredEvent(user_id=str(user.id), email=user.email, phone=user.phone)
-                )
+                user = await self._create_google_user(profile=profile, normalized_email=normalized_email)
 
         await self._sync_google_avatar(user, picture_url=profile.picture)
         await self._publish_capability_changed(user)
@@ -444,6 +448,36 @@ class AuthService:
             )
         )
         return new_session.tokens
+
+    async def _create_google_user(self, *, profile: GoogleProfile, normalized_email: str) -> User:
+        """First-time Google sign-in. Two concurrent first logins for the
+        same Google account (a double-tapped button, a retried request)
+        both pass the "not found" lookups above; the loser's insert then
+        violates `ix_users_google_id`. Inside a savepoint that is recoverable:
+        re-read the winner's row and log in as it, instead of a 500.
+        """
+        try:
+            async with self._users.savepoint():
+                user = await self._users.create_verified_user(
+                    name=profile.name or normalized_email,
+                    email=normalized_email,
+                    phone=None,
+                    password_hash=None,
+                    google_id=profile.sub,
+                    email_verified=profile.email_verified,
+                )
+        except IntegrityError:
+            winner = await self._users.get_by_google_id(profile.sub, include_deleted=True)
+            if winner is None:
+                # The conflict was on the email, not the Google subject — a
+                # different account claimed this email concurrently. Not
+                # safe to guess; the client can simply retry.
+                raise ConflictException("Sign-in could not be completed. Please try again.") from None
+            self._reject_if_inactive(winner)
+            return winner
+
+        await self._publish(UserRegisteredEvent(user_id=str(user.id), email=user.email, phone=user.phone))
+        return user
 
     async def _sync_google_avatar(self, user: User, *, picture_url: str | None) -> None:
         """Best-effort: a broken/unreachable Google picture must never fail

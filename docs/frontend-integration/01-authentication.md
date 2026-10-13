@@ -189,6 +189,13 @@ about the web flow above changes. See [Chapter 15 of the frontend handbook](../f
 2. Looks up an existing user by Google's `sub` claim.
    - **Found** → logs them in directly.
    - **Not found**, but an account already exists with that Google-reported email:
+     - If **Google's own `email_verified` claim is not `true`** (false, missing, or anything other
+       than an unambiguous true) → `401 "Invalid credentials"` — the same generic message as every
+       other credential failure, and checked before anything about the existing account, so the
+       response reveals nothing about that account's state. **Security fix (2026-10):** previously
+       this case auto-linked, which let a Google identity with an unverified email attach itself to
+       someone else's Sendlo account. Only linking *by email* is affected — an already-linked Google
+       account (found by `sub`) keeps signing in exactly as before.
      - If that existing account's email is **not yet verified** → `409 Conflict`
        `"An account with this email already exists but is not yet verified"`. The frontend should route
        the user to complete email verification on their existing (password-based, presumably) account
@@ -198,7 +205,10 @@ about the web flow above changes. See [Chapter 15 of the frontend handbook](../f
        login proceeds.
    - **Not found at all** → a brand-new account is created with `email_verified` set from **Google's own
      `email_verified` claim** (not hardcoded true — a Workspace account can report false), no phone, no
-     password.
+     password. (Unchanged by the 2026-10 fix. Note the residual signal: with an unverified Google
+     email, "no matching account" succeeds while "matching account" returns 401.)
+   - Two concurrent first sign-ins for the same Google account (double tap, retried request) resolve to
+     the same new account — the losing request no longer fails with a 500.
 3. A session/token pair is issued exactly like password login, with `login_method: "GOOGLE"`.
 
 ### 4.2 Frontend implications of a Google-only account
@@ -415,7 +425,8 @@ conflict *prevention*, surfaced as `409 Conflict` at each of these call sites:
 
 - `/register/start`, `/register/add-identifier` — identifier already belongs to another account.
 - `/google/callback` — Google's email matches an existing, verified account → **auto-links** (not a
-  conflict) unless that account's email isn't verified yet, in which case it **is** a `409`.
+  conflict) only when Google reports that email as verified (otherwise `401`, see §4.1); if the
+  existing account's email isn't verified yet it **is** a `409`.
 - `/email/change/start`, `/phone/change/start` — target identifier already belongs to another account.
 
 There is no path anywhere for a user to combine two separate Sendlo accounts into one (e.g. "I signed
