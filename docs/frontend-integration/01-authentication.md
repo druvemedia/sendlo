@@ -196,7 +196,7 @@ Web flows without PKCE keep omitting it. See [frontend handbook §15.2](../front
 **Configuration (auth-service):** `GOOGLE_CLIENT_ID` (the Web application client; it is also the only
 accepted id_token audience — there is no allow-list), `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`
 (fallback when `redirect_uri` is omitted). Native apps additionally need an **iOS** OAuth client and an
-**Android** OAuth client (package `com.druvemedia.mobileapp` + signing-certificate SHA-1, one per
+**Android** OAuth client (package `com.sendlo.mobile` + signing-certificate SHA-1, one per
 signing key: debug, EAS, Play App Signing) **in the same Google Cloud project**; those are client-side
 only and are never configured on the backend.
 
@@ -289,7 +289,7 @@ new nonce — never by resending the same body. Add `/auth/apple/callback` to th
 
 1. The identity token is verified: RS256 signature against Apple's published keys (by `kid`), issuer
    exactly `https://appleid.apple.com`, audience in the configured allow-list (`APPLE_CLIENT_IDS` —
-   the iOS bundle ID), not expired, issued no more than `APPLE_ID_TOKEN_MAX_AGE_SECONDS` (default 600)
+   the iOS bundle ID, `com.sendlo.mobile`), not expired, issued no more than `APPLE_ID_TOKEN_MAX_AGE_SECONDS` (default 600)
    ago, and `nonce` == SHA-256(raw nonce). Then the token is claimed once (Redis) to block replay.
 2. The account is resolved by Apple's stable subject (`sub`) — **never by email**:
    - **Linked Apple ID** → that account signs in (suspended/deleted → `401 "Invalid credentials"`).

@@ -58,12 +58,14 @@ project's Web, iOS and Android clients.
 
 Client setup needed for native (none of it is backend configuration):
 - Google Cloud project that owns the Web client: add an **iOS** OAuth client (bundle id
-  `com.druvemedia.mobileapp`) and **Android** OAuth clients for package `com.druvemedia.mobileapp`, one per
+  `com.sendlo.mobile`) and **Android** OAuth clients for package `com.sendlo.mobile`, one per
   signing-certificate SHA-1 (local debug keystore, EAS build credentials, Play App Signing key).
 - iOS: the reversed iOS client id as a URL scheme (the SDK's Expo config plugin), set at prebuild.
 - A development build — the SDK is a native module; Expo Go can't load it.
-- `google-services.json` in the mobile repo is for push and its package (`com.sendlo.mobile`) doesn't
-  match the app; Google Sign-In doesn't need it.
+- The app identifier is `com.sendlo.mobile` on both platforms (`ios.bundleIdentifier` and
+  `android.package` in `app.json`; updated 2026-10-14, replacing `com.druvemedia.mobileapp`).
+  `google-services.json` in the mobile repo is for push and uses the same package; Google Sign-In doesn't
+  need it.
 
 **Do not use `expo-auth-session` with a custom-scheme redirect (`sendlo://…`) on native.** The Web client
 rejects custom schemes, and an installed-app client would mint codes the backend can't redeem.
@@ -81,6 +83,13 @@ dependency — make it direct). In `app.json`: `"ios": { "usesAppleSignIn": true
 `expo-apple-authentication` plugin, then a new development/EAS build so the
 `com.apple.developer.applesignin` entitlement is in the provisioning profile. iOS only: don't show the
 button on Android or web.
+
+**Apple Developer setup:** App ID `com.sendlo.mobile` with the Sign in with Apple capability, and a Sign in
+with Apple key. The backend's `APPLE_CLIENT_IDS` must be exactly `com.sendlo.mobile` — it is the identity
+token's audience, so a build with any other bundle ID gets `401 INVALID_APPLE_CREDENTIAL`. The key was
+rotated on 2026-10-14 after the previous key (`R4KK9RXS66`) was exposed; `APPLE_KEY_ID` and
+`APPLE_PRIVATE_KEY` must come from the new key (see
+[security §1](../architecture/09-security-tenancy.md#1-urgent-non-architectural-finding-first)).
 
 **Flow:**
 
@@ -137,7 +146,7 @@ staging backend; every EAS profile points at production, where it is off).
 |---|---|---|---|
 | Backend implementation | Done | Done (empty `redirect_uri` forwarded since 2026-10-14; not deployed yet) | Done (flag off) |
 | Documentation | Done | Done (blocker documented) | Done |
-| Provider configuration | Web client configured in prod (values not inspected) | iOS + Android OAuth clients: unverified | Apple Developer capability, Services/App ID, new key: **not done** |
+| Provider configuration | Web client configured in prod (values not inspected) | iOS + Android OAuth clients: unverified | App ID `com.sendlo.mobile`; key rotated 2026-10-14 (old `R4KK9RXS66` replaced); capability and backend env not verified |
 | Native mobile integration | n/a | In progress in mobile working tree, switched off | Not started (UI placeholders only) |
 | Automated tests (backend) | Pass | Pass, incl. omitted/null/empty/explicit `redirect_uri` at client, service and API level | Pass (client, service, API) |
 | End-to-end verification | Not re-run in this audit | Not done | Not done (impossible until Apple config exists) |

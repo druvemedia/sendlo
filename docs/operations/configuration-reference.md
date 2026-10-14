@@ -95,8 +95,10 @@ Verified behaviour that deployers need to know:
   not a P-256 PEM, or — with `ENVIRONMENT=production` — the development `TOKEN_ENCRYPTION_KEY`. Errors name
   the setting, never its value; auth-service `Settings` also sets `hide_input_in_errors` so a settings
   validation error never echoes env values into logs. `APPLE_PRIVATE_KEY` must be a key created for Sign
-  in with Apple — **never** the `secrets/AuthKey_*.p8` file tracked in git. The PEM may be given on one line
-  with literal `\n` separators.
+  in with Apple — **never** a `secrets/AuthKey_*.p8` file tracked in git. The key was rotated on 2026-10-14
+  (the previous key `R4KK9RXS66` was exposed); `APPLE_KEY_ID` and `APPLE_PRIVATE_KEY` must both come from
+  the replacement key. `APPLE_CLIENT_IDS` is `com.sendlo.mobile` (the iOS bundle ID). The PEM may be given
+  on one line with literal `\n` separators.
 - **Only `whatsapp-service` refuses to start with placeholder secrets** (unconditionally in production;
   auth-service's guard above applies only while Apple Sign-In is enabled). With `ENVIRONMENT=production` its
   `Settings` validator rejects the development `TOKEN_ENCRYPTION_KEY`, `JWT_SECRET_KEY` and known

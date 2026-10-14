@@ -33,6 +33,17 @@ still required (unchanged by this work, needs its own approved plan): revoke
 `T6LY796BV4` in the Apple Developer account (after replacing any APNs use),
 then decide on history cleanup and the `.gitignore` fix.
 
+**Update 2026-10-14 (Sign in with Apple key rotation):** a Sign in with Apple
+key, `R4KK9RXS66`, was exposed (part of it was printed in a compose
+parse error) and then committed to git as `secrets/AuthKey_R4KK9RXS66.p8`
+in `8db1cc5`, which is pushed. The owner reports the key has been rotated.
+Treat `R4KK9RXS66` as compromised: confirm it is revoked in the Apple
+Developer account, and make sure no environment's `APPLE_KEY_ID` /
+`APPLE_PRIVATE_KEY` still uses it. The replacement key is supplied only as
+a secret in the auth-service environment and must not be added to
+`secrets/`. The file stays tracked until the history cleanup and
+`.gitignore` fix above are done.
+
 ## 2. Current state (reused as-is)
 
 - **JWTs carry identity, not authorization.** `sendlo_shared.security.jwt`
