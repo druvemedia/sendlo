@@ -422,9 +422,14 @@ class GmbPostSeriesService:
     async def _cancel_future(self, series_id: uuid.UUID, *, reason: str) -> int:
         """Future occurrences that are not PUBLISHING become CANCELLED (their 10F
         schedules cancelled through the existing CAS). A generation in flight loses
-        its claim token, so its finalisation fails and the draft is discarded."""
+        its claim token, so its finalisation fails and the draft is discarded.
+
+        The open rows are LOCKED for the rest of the caller's transaction (the series
+        row is already locked: lock order series -> occurrences, as everywhere): a
+        `claim_generation` committing between this read and the CAS below would
+        otherwise leave a GENERATING slot behind in a paused/cancelled series."""
         count = 0
-        for occ in await self._series.list_open_for_series(series_id):
+        for occ in await self._series.list_open_for_series(series_id, lock=True):
             if occ.status == O.PUBLISHING.value:
                 continue
             if occ.status == O.SCHEDULED.value and occ.post_id is not None:

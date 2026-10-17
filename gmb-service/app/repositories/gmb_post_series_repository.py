@@ -177,8 +177,16 @@ class GmbPostSeriesRepository:
         )
         return list(await self._session.scalars(stmt)), total
 
-    async def list_open_for_series(self, series_id: uuid.UUID) -> list[GmbPostSeriesOccurrence]:
+    async def list_open_for_series(self, series_id: uuid.UUID, *, lock: bool = False) -> list[GmbPostSeriesOccurrence]:
+        """`lock=True` row-locks the returned occurrences (`FOR NO KEY UPDATE`, the lock an
+        UPDATE takes) until the transaction ends, so a caller that then transitions them
+        by status-CAS cannot miss a concurrent `claim_generation`: a claim already
+        in flight is waited for and its GENERATING row is returned; a later claim waits
+        and then re-checks its WHERE against the committed result. NO KEY: foreign-key
+        checks (e.g. a generation attempt row referencing the slot) are not blocked."""
         stmt = select(Occ).where(Occ.series_id == series_id, Occ.status.in_(OPEN_OCCURRENCE_STATUSES)).order_by(Occ.occurrence_date).execution_options(populate_existing=True)
+        if lock:
+            stmt = stmt.with_for_update(key_share=True)
         return list(await self._session.scalars(stmt))
 
     async def open_count(self, series_id: uuid.UUID) -> int:
