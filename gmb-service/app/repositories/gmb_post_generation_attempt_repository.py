@@ -10,13 +10,54 @@ model's module docstring).
 import uuid
 from datetime import datetime, timedelta
 
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import and_, case, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.enums import GmbPostGenerationStatus, GmbPostSeriesOccurrenceStatus, GmbPostWorkflowStatus
+from app.models.enums import (
+    GmbPostGenerationStatus,
+    GmbPostGoogleAction,
+    GmbPostGoogleActionOutcome,
+    GmbPostSeriesOccurrenceStatus,
+    GmbPostWorkflowStatus,
+)
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
+from app.models.gmb_post_google_action import GmbPostGoogleActionRecord
 from app.models.gmb_post_series import GmbPostSeriesOccurrence
 from app.services.post_topic_selection import TOPIC_KIND_MANUAL
+
+# --- POST-MGMT-1: the owner-facing post list views -------------------------
+# The single definition of which workflow states each list view contains.
+# `None` = every usable post. A post is in exactly one of the non-"all" views:
+# "pending" is APPROVED (approved, waiting for / scheduled to publish — never
+# shown as published). "published" is publication HISTORY, not a workflow state
+# (POST-MGMT-3, see `published_history_predicate`): it may also hold a post whose
+# editable state moved on (e.g. EDITED after the owner edited a live post), so it
+# is the one view that can overlap another.
+_W = GmbPostWorkflowStatus
+POST_LIST_VIEWS: dict[str, tuple[str, ...] | None] = {
+    # "all" = every usable post except the ones the owner discarded.
+    "all": None,
+    "drafts": (_W.GENERATED.value, _W.EDITED.value),
+    "pending": (_W.APPROVED.value,),
+    "published": None,  # publication history — `published_history_predicate`
+    "attention": (_W.PUBLISH_FAILED.value, _W.PUBLISH_UNKNOWN.value),
+    "removed": (_W.UNPUBLISHED.value,),
+    "discarded": (_W.DISCARDED.value,),
+}
+_PUBLISHED_ORDER_VIEWS = frozenset({"published", "removed"})
+
+
+def usable_post_predicate():
+    """A row the owner can act on: the AI generation SUCCEEDED and its current
+    text (the owner's edit, else the generated body) is not blank. FAILED
+    attempts — the "empty drafts" — have no text and are excluded; they stay
+    stored with their error details. Image progress never affects this."""
+    model = GmbPostGenerationAttempt
+    effective_body = func.coalesce(model.edited_body, model.body, "")
+    return and_(
+        model.status == GmbPostGenerationStatus.SUCCEEDED,
+        func.length(func.btrim(effective_body)) > 0,
+    )
 
 # GMB-11D: a series draft the owner never took past editing, whose slot was then
 # skipped/cancelled/expired, was abandoned — it is not part of the location's
@@ -28,6 +69,30 @@ _ABANDONED_OCCURRENCE_STATUSES = (
 )
 _UNAPPROVED_WORKFLOW_STATUSES = (GmbPostWorkflowStatus.GENERATED.value, GmbPostWorkflowStatus.EDITED.value)
 _TEMPLATE_PROVIDER = "template"
+
+
+def published_history_predicate():
+    """POST-MGMT-3: the post has a Google-confirmed publication that was not
+    later removed from Google. `published_at` is only ever set from a confirmed
+    publication (`_mark_published`, or a verification that found the post on
+    Google) and is never cleared — an owner edit keeps it — so it is the
+    publication record; nothing here infers or fabricates one. A removal is the
+    append-only `gmb_post_google_actions` GOOGLE_DELETE/SUCCEEDED row recorded at
+    or after that publication (needed because an edit clears `google_deleted_at`);
+    a later re-publication (newer `published_at`) counts again. UNPUBLISHED and
+    DISCARDED rows are never history (discard refuses any published post)."""
+    model, action = GmbPostGenerationAttempt, GmbPostGoogleActionRecord
+    removed_after_publication = exists().where(
+        action.post_id == model.id,
+        action.action == GmbPostGoogleAction.GOOGLE_DELETE.value,
+        action.outcome == GmbPostGoogleActionOutcome.SUCCEEDED.value,
+        action.created_at >= model.published_at,
+    )
+    return and_(
+        model.published_at.is_not(None),
+        model.workflow_status.not_in((_W.UNPUBLISHED.value, _W.DISCARDED.value)),
+        ~removed_after_publication,
+    )
 
 
 class GmbPostGenerationAttemptRepository:
@@ -87,19 +152,37 @@ class GmbPostGenerationAttemptRepository:
         return await self._session.scalar(stmt)
 
     async def list_for_location(
-        self, *, gmb_location_id: uuid.UUID, offset: int, limit: int
+        self, *, gmb_location_id: uuid.UUID, offset: int, limit: int, view: str | None = None
     ) -> tuple[list[GmbPostGenerationAttempt], int]:
-        filters = [GmbPostGenerationAttempt.gmb_location_id == gmb_location_id]
+        """`view=None` keeps the original contract: every attempt row, newest
+        created first. A `view` (POST-MGMT-1, one of `POST_LIST_VIEWS`) lists
+        only usable posts — a FAILED generation attempt (no text; kept for
+        operations, still readable by id) never appears — filtered to that
+        view's workflow states, with Published/Removed ordered by publication."""
+        model = GmbPostGenerationAttempt
+        filters = [model.gmb_location_id == gmb_location_id]
+        order = [model.created_at.desc(), model.id.desc()]
+        if view is not None:
+            filters.append(usable_post_predicate())
+            statuses = POST_LIST_VIEWS[view]
+            if view == "published":
+                filters.append(published_history_predicate())
+            elif statuses is not None:
+                filters.append(model.workflow_status.in_(statuses))
+            else:
+                filters.append(model.workflow_status != _W.DISCARDED.value)
+            if view in _PUBLISHED_ORDER_VIEWS:
+                order = [model.published_at.desc().nulls_last(), model.created_at.desc(), model.id.desc()]
         total = int(
             await self._session.scalar(
-                select(func.count()).select_from(GmbPostGenerationAttempt).where(*filters)
+                select(func.count()).select_from(model).where(*filters)
             )
             or 0
         )
         stmt = (
-            select(GmbPostGenerationAttempt)
+            select(model)
             .where(*filters)
-            .order_by(GmbPostGenerationAttempt.created_at.desc())
+            .order_by(*order)
             .offset(offset)
             .limit(limit)
         )
@@ -166,8 +249,13 @@ class GmbPostGenerationAttemptRepository:
 
         Included: SUCCEEDED attempts at THIS location only. Excluded: FAILED
         attempts (no post), `template`-provider stub output (dev/CI only, never
-        real content), and series drafts the owner never approved whose slot
-        was skipped/cancelled/expired (abandoned). Ordered by database
+        real content), series drafts the owner never approved whose slot
+        was skipped/cancelled/expired (abandoned), and POST-MGMT-2 `DISCARDED`
+        posts (the owner set them aside; never published — a restored post is
+        back in review and counts again). Topic ROTATION
+        (`get_last_used_at_for_topic_keys`) still counts a discarded post as a
+        use, exactly as it counts an abandoned draft, so the service the owner
+        just rejected is not proposed again first. Ordered by database
         `created_at`, ties broken by id — deterministic, never client time.
         """
         a, o = GmbPostGenerationAttempt, GmbPostSeriesOccurrence
@@ -186,6 +274,7 @@ class GmbPostGenerationAttemptRepository:
                 a.gmb_location_id == gmb_location_id,
                 a.status == GmbPostGenerationStatus.SUCCEEDED,
                 or_(a.provider.is_(None), a.provider != _TEMPLATE_PROVIDER),
+                a.workflow_status.is_distinct_from(GmbPostWorkflowStatus.DISCARDED.value),
                 # Written as an explicit OR (never NOT(... AND ...)): a post with no
                 # occurrence has a NULL `o.status`, which must INCLUDE the post.
                 or_(

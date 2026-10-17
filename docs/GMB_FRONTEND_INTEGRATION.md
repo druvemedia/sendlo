@@ -174,6 +174,8 @@ All paths below are relative to `/api/v1` (i.e. prepend `/api/v1` for the real U
 | POST | `/gmb/posts/{post_id}/publish` | Publish approved post to Google (no body). GMB-10F: also supersedes an active schedule (§27.14) | ✅ | 10/60s (`gmb-post-publish`) | 200 |
 | POST | `/gmb/posts/{post_id}/google-update` | GMB-12H-1 — approve new content AND apply it in place to a PUBLISHED post's existing Google post (§27.17) | ✅ | `{title, body, cta_text, cta_action_type, cta_url}` · 10/60s (`gmb-post-google-update`) | 200 |
 | DELETE | `/gmb/posts/{post_id}/google` | GMB-12H-1 — delete the exact live Google post; post becomes `UNPUBLISHED` (idempotent, §27.17) | ✅ | none · 10/60s (`gmb-post-google-unpublish`) | 200 |
+| POST | `/gmb/posts/{post_id}/discard` | POST-MGMT-2 — set an unpublished post aside; post becomes `DISCARDED` (row kept, active schedule cancelled) (§8 "Discard and restore") | ✅ | none · 30/60s (`gmb-post-discard`) | 200 |
+| POST | `/gmb/posts/{post_id}/restore` | POST-MGMT-2 — `DISCARDED` → `GENERATED`/`EDITED` (back to review; never approves, schedules or publishes) | ✅ | none · 30/60s (`gmb-post-discard`) | 200 |
 | POST | `/gmb/posts/{post_id}/verify-publication` | GMB-12I-1 — "Check Google" for a PUBLISH_UNKNOWN post (read-only on Google, §27.19) | ✅ | none · 5/60s (`gmb-post-verify-publication`) | 200 |
 | POST | `/gmb/posts/{post_id}/mark-not-published` | GMB-12I-1 — after a recent NOT_FOUND check, owner-confirmed PUBLISH_UNKNOWN → PUBLISH_FAILED (§27.19) | ✅ | `{confirm: true}` · 5/60s (`gmb-post-mark-not-published`) | 200 |
 | POST | `/gmb/posts/{post_id}/schedule` | GMB-10F — schedule an APPROVED Update post once, for a future local time (§27.14) | ✅ | `{scheduled_for_local, time_zone?}` · 10/60s (`gmb-post-schedule`) | 200 |
@@ -453,7 +455,8 @@ Behavior the frontend can rely on, and what it must not assume:
 | `provider` | string | yes | |
 | `model` | string | yes | |
 | `created_at` | datetime | no | |
-| `workflow_status` | string | **yes** | `"GENERATED" \| "EDITED" \| "APPROVED" \| "PUBLISHED" \| "PUBLISH_FAILED" \| "PUBLISH_UNKNOWN"` — see §8 |
+| `status` | string enum | no | POST-MGMT-1 (additive): the AI generation outcome, `"SUCCEEDED" \| "FAILED"`. A `FAILED` attempt has no text and `workflow_status: null` — it is not a draft; see §8 "List views" |
+| `workflow_status` | string | **yes** | `"GENERATED" \| "EDITED" \| "APPROVED" \| "PUBLISHED" \| "PUBLISH_FAILED" \| "PUBLISH_UNKNOWN" \| "UNPUBLISHED" \| "DISCARDED"` (POST-MGMT-2) — `null` on a `FAILED` attempt; see §8 |
 | `edited_title` | string | yes | owner's edit, or `null` if never edited |
 | `edited_body` | string | yes | " |
 | `edited_cta_text` | string | yes | " |
@@ -526,6 +529,10 @@ GENERATED → EDITED → APPROVED → PUBLISHED
 GMB-12H-1 (explicit owner actions on a PUBLISHED post, §27.17):
 PUBLISHED ── POST .../google-update ──→ PUBLISHED   (same Google post, changed in place)
 PUBLISHED ── DELETE .../google ───────→ UNPUBLISHED (edit-only; a new version becomes a NEW Google post)
+
+POST-MGMT-2 (explicit owner actions on an unpublished post):
+GENERATED / EDITED / APPROVED / PUBLISH_FAILED ── POST .../discard ──→ DISCARDED
+DISCARDED ── POST .../restore ──→ EDITED (if the owner edited it) else GENERATED
 ```
 
 | State | Meaning | Allowed actions | Disallowed | Endpoint | Error if wrong | UI recommendation |
@@ -535,6 +542,7 @@ PUBLISHED ── DELETE .../google ───────→ UNPUBLISHED (edit-on
 | `APPROVED` | Owner froze approved content | Edit (reverts to `EDITED`), Publish | **Approve again** | `POST .../posts/{id}/publish` | **Approve → `409 CONFLICT`** ("This post has already been approved. Edit it to approve a new version.") | "Publish" CTA enabled only for `post_type: "UPDATE"` (see §9) |
 | `PUBLISHED` | Google confirmed the post was created matching approved content | Edit (reverts to `EDITED`, **clears** the stored Google resource reference so a future publish creates a brand-new post — **unchanged by GMB-12H-1**). GMB-12H-1: **Update on Google** when `can_update_on_google`, **Unpublish from Google** when `can_unpublish_from_google` (§27.17) | Publish again is an idempotent no-op, **Approve blocked** | `PUT .../posts/{id}`, `POST .../posts/{id}/google-update`, `DELETE .../posts/{id}/google` | **Approve → `409 CONFLICT`** ("This post has already been approved. Edit it to approve a new version.") | Show "Published" and warn that a normal edit does **not** change the live Google post; offer the two GMB-12H-1 actions only from the backend flags |
 | `UNPUBLISHED` | GMB-12H-1: the owner removed the live post from Google (or Google reported it already gone). `google_deleted_at` is set | **Edit only** (→ `EDITED`; publishing that new version creates a NEW Google post) | Approve, Publish, Update on Google → `409`. Unpublish again → idempotent `200` no-op | `PUT .../posts/{id}` | Approve/Publish → `409 CONFLICT`; `google-update` → `409` `reason: NOT_PUBLISHED` | Show "Removed from Google" with `google_deleted_at`; offer Edit only |
+| `DISCARDED` | POST-MGMT-2: the owner set the post aside. The row and its text are kept | **Restore only** (→ `GENERATED`/`EDITED`) | Edit, Approve, Publish, Discard again → `409` ("This post was discarded. Restore it first.") | `POST .../posts/{id}/restore` | Restore from any other state → `409` ("Only a discarded post can be restored.") | Show "Discarded"; offer Restore only. Distinct from "Removed from Google" |
 | `PUBLISH_FAILED` | A publish attempt **definitively** failed (Google explicitly rejected, or content mismatch after a confirmed create) | Edit, **Retry publish** (always safe — a resource id, if any, is reconciled first) | **Approve blocked** | `POST .../posts/{id}/publish` | **Approve → `409 CONFLICT`** ("This post has already been approved. Edit it to approve a new version.") | Show `publish_error`; "Retry publish" always safe |
 | `PUBLISH_UNKNOWN` | **Ambiguous** create outcome — Google *may* have created the post, Sendlo has no resource id to check | **Edit**, and (GMB-12I-1) **Check Google** / **Mark as not published** (§27.19) | **Approve is blocked. Publish is blocked outright — do not offer a "retry" button.** | `PUT .../posts/{id}` | Both **Approve** and Publish → `409` with the **identical** message: *"This post's previous publish outcome could not be confirmed and requires manual verification (check Google Business Profile directly) before it can be edited and republished — it cannot be retried automatically."* (the backend reuses this exact string for both endpoints — a single source of truth, not two messages to keep in sync) | **Show a clear warning**: "We couldn't confirm whether this post was created on Google. Check Google Business Profile directly before editing and republishing. Editing creates a new attempt and does not fix or remove any post that may already exist." Never auto-retry, never silently offer "Publish" — or "Approve" — again. |
 
@@ -543,6 +551,79 @@ PUBLISHED ── DELETE .../google ───────→ UNPUBLISHED (edit-on
 **`approve()` is also blocked from `PUBLISH_UNKNOWN`, server-side (GMB-I3) — this is not optional, and it is not merely a recovery convenience.** Before this was enforced, `approve()` had no state guard at all: a caller could move a `PUBLISH_UNKNOWN` post straight to `APPROVED` without ever calling `edit()` — the only method that clears the (already-`null`) `google_post_resource_id` — and the very next `publish()` call would then see no resource id, treat it as a first attempt, and issue a **second, blind `create_local_post` call**, risking a genuine duplicate Google post. `POST .../posts/{id}/approve` now independently checks `workflow_status` and rejects `PUBLISH_UNKNOWN` with `409` before touching anything, exactly like `publish()` already did — **`edit()` is the only way out of `PUBLISH_UNKNOWN`, full stop, and the backend itself now guarantees this, not just the frontend's hidden button.** Never build a UI or client-side flow that tries to approve-then-publish out of this state; it will always fail, by design.
 
 **Approve is server-enforced, not just frontend-hidden, for every other state too (GMB-I3).** The same independent backend check applies to `APPROVED`/`PUBLISHED`/`PUBLISH_FAILED` above — a stale client or direct API caller gets the identical `409` a fresh client would, and the post's `workflow_status`/`approved_*`/`google_post_resource_id` are left completely untouched by the rejected call. The frontend still hides the Approve control outside `GENERATED`/`EDITED` as a UX nicety, but that is defense in depth on top of the backend's own guard, never a substitute for it.
+
+### List views — `GET /gmb/locations/{id}/posts?status=` (POST-MGMT-1, additive)
+
+`status` is an optional query parameter alongside `page`/`page_size`. **Omitted = the original contract,
+unchanged**: every attempt row of the location, newest created first, including `FAILED` generation attempts
+(the "empty drafts": no text, `workflow_status: null`). Existing callers (e.g. the mobile app) are unaffected.
+
+With `status`, the list holds only **usable posts** — the AI generation `SUCCEEDED` and the current text
+(`edited_body`, else `body`) is not blank — so failed attempts never appear in any view. They stay stored with
+their error details and are still readable through `GET /gmb/posts/{id}`. An image still generating
+(`image_status: "PENDING"`) never hides a post. `drafts`, `pending`, `attention`, `removed` and `discarded`
+are workflow-state views and never overlap. `published` is publication **history** (POST-MGMT-3, below): a
+post whose `workflow_status` is `PUBLISHED` appears only there, and a published post whose state later moved
+on (e.g. `EDITED`) appears there **and** in its workflow view. Every post in `all` is in `published` or in one
+of the workflow views:
+
+| `status=` | `workflow_status` values | Order | UI label |
+|---|---|---|---|
+| `all` | every usable post | newest created | All |
+| `drafts` | `GENERATED`, `EDITED` (not yet approved by the owner) | newest created | Drafts |
+| `pending` | `APPROVED` (approved; waiting or scheduled to publish — **not** published) | newest created | Pending |
+| `published` | Publication history (POST-MGMT-3): `published_at` set (Google confirmed a publication) and not removed from Google since — whatever the current `workflow_status` (`PUBLISHED`, or e.g. `EDITED` after the owner edited a live post) | **newest `published_at`**, then created | Published |
+| `attention` | `PUBLISH_FAILED`, `PUBLISH_UNKNOWN` | newest created | Needs attention |
+| `removed` | `UNPUBLISHED` (published, later removed from Google) | newest `published_at` | Removed from Google |
+| `discarded` | `DISCARDED` (POST-MGMT-2; set aside by the owner, never published) | newest created | Discarded |
+
+`all` excludes `DISCARDED` posts. The unfiltered (no `status`) list still returns every row, including
+`DISCARDED` ones — a client on the original contract sees the raw `workflow_status` value and should render an
+unknown value as-is.
+
+Any other value → `422`. `metadata.total` counts the filtered set, so pagination is per view. Ownership and
+location scoping are unchanged (another owner's location → `404`).
+
+**Published history after an edit (POST-MGMT-3).** Editing a `PUBLISHED` post moves it to `EDITED` (a new
+version to approve and publish) but its earlier version stays live on Google, and `published_at` is kept. Such
+a post stays in `published` (and is also in `drafts`/`pending`/`attention` per its state); render its real
+`workflow_status` badge next to "Published {published_at}". A post leaves `published` only when it is removed
+from Google (a successful `DELETE .../google` recorded after its publication). If the new version is
+published, `published_at` becomes that newer publication time — the row stores the latest publication only;
+there is no per-publication history.
+
+**History.** Every post Sendlo has published keeps its row: text, the `approved_*` snapshot, CTA,
+`published_at` and location. The content-retention sweep clears only `google_post_resource_id` after 30 days;
+thumbnails expire after 90 days (`image_status: "EXPIRED"`). So the `published` view pages through **all**
+Sendlo-published posts. Posts created directly on Google Business Profile (or by another tool) are **not** in
+this list; Sendlo does not import them.
+
+### Discard and restore (POST-MGMT-2, additive)
+
+`POST /gmb/posts/{id}/discard` and `POST /gmb/posts/{id}/restore` take no body and return the updated post.
+Both are owner-only (another owner's post → `404`, no token → `401`) and share the `gmb-post-discard` limit
+(30/60s). Nothing is ever deleted: a discarded post keeps its row, text, image and history, and is listed under
+`status=discarded`.
+
+| From | Discard | Why |
+|---|---|---|
+| `GENERATED`, `EDITED`, `APPROVED`, `PUBLISH_FAILED` | ✅ → `DISCARDED` | Never live on Google |
+| `PUBLISHED`, `UNPUBLISHED`, or **any post with `published_at` set** (e.g. edited after publishing) | `409` — "Only an unpublished post can be discarded. A published post keeps its history; remove it from Google instead." | Publication history is kept; use **Unpublish from Google** (→ `UNPUBLISHED`) to take a live post down. Discarded and Removed from Google are separate states |
+| `PUBLISH_UNKNOWN` | `409` — "This post's publication couldn't be confirmed. Check Google first; it can't be discarded until its status is known." | Reconcile first (§27.19 Check Google / Mark as not published → `PUBLISH_FAILED`, then discard) |
+
+- **Schedules.** Discarding cancels the post's active one-time schedule (`schedule` becomes `null` in the
+  response). If the scheduler is already publishing it, discard → `409` ("This post is being published by its
+  schedule right now and cannot be discarded; …") and nothing changes; re-read the post.
+- **Series.** If the post fills an active slot of a post series (awaiting approval or scheduled), that slot is
+  skipped (`OWNER_SKIPPED`), the same as the owner skipping it. Ended slots are left alone.
+- **Restore** returns the post to review: `EDITED` if the owner had edited it, else `GENERATED`. It must be
+  approved again. Restore never approves, schedules or publishes, and it clears any stale Google link fields.
+- **AI history.** A discarded post is left out of the recent posts the AI is shown when writing the next post;
+  it still counts for service rotation (so the service the owner just rejected isn't proposed again first). A
+  restored post counts again.
+- **Frontend.** Offer Discard only in the four discardable states and only when `published_at` is null, ask for confirmation, and never retry
+  automatically. Offer Restore only for `DISCARDED`. Write only the returned post to the cache and re-read the
+  list views (the post moves between views).
 
 ---
 

@@ -420,6 +420,10 @@ class GmbPostWorkflowStatus(str, Enum):
     # resource id is cleared. `approve()`/`publish()` reject it; `edit()` is
     # still allowed and leads to a NEW Google post on the next publish.
     UNPUBLISHED = "UNPUBLISHED"
+    # POST-MGMT-2: the owner set an unpublished post aside (`discard`). The row is
+    # kept; `restore` returns it to GENERATED/EDITED. Never reached from a post that
+    # is or was live on Google (PUBLISHED/UNPUBLISHED) or whose outcome is unknown.
+    DISCARDED = "DISCARDED"
 
 
 class GmbPostGoogleAction(str, Enum):

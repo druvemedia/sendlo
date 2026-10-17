@@ -27,6 +27,7 @@ from app.api.deps import (
 )
 from app.core.redis import redis_client
 from app.schemas.post import (
+    GmbPostListView,
     GmbPostEditRequest,
     GmbPostGenerateRequest,
     GmbPostGoogleUpdateRequest,
@@ -61,6 +62,9 @@ post_edit_rate_limit = build_rate_limit_dependency(
 )
 post_approve_rate_limit = build_rate_limit_dependency(
     redis_client, limit=30, window_seconds=60, scope="gmb-post-approve"
+)
+post_discard_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=30, window_seconds=60, scope="gmb-post-discard"
 )
 # Publishing is a real Google WRITE — the most conservative bound of any
 # post action, same posture as `reply.py`'s `reply_publish_rate_limit`.
@@ -147,6 +151,11 @@ async def list_posts(
     location_id: uuid.UUID,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
+    # POST-MGMT-1 (additive): an owner-facing view. Omitted = the original
+    # contract (every attempt row, newest created first). Given = usable posts
+    # only (no failed/empty generation attempts) in that view's states; see
+    # `POST_LIST_VIEWS`.
+    view: GmbPostListView | None = Query(default=None, alias="status"),
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: GmbPostGenerationService = Depends(get_post_generation_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
@@ -154,7 +163,8 @@ async def list_posts(
 ) -> dict:
     offset = (page - 1) * page_size
     posts, total = await service.list_for_location(
-        user_id=user_id, location_id=location_id, offset=offset, limit=page_size
+        user_id=user_id, location_id=location_id, offset=offset, limit=page_size,
+        view=view.value if view is not None else None,
     )
     latest = await schedules.latest_for_posts([p.id for p in posts])
     refs = await series.refs_for_posts([p.id for p in posts])
@@ -244,6 +254,35 @@ async def approve_post(
     # approval has already committed and this hook never raises into it; the series
     # worker's idempotent backstop retries anything that did not schedule here.
     await series.on_post_approved(post_id)
+    return success_response(data=await _post_payload(row, schedules, series))
+
+
+@router.post("/gmb/posts/{post_id}/discard", dependencies=[Depends(post_discard_rate_limit)])
+async def discard_post(
+    post_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: GmbPostPublishingService = Depends(get_post_publishing_service),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+    series: GmbPostSeriesService = Depends(get_post_series_service),
+) -> dict:
+    """POST-MGMT-2: sets an unpublished post aside (kept, never deleted). Never
+    calls Google. A recurring-series draft then gives up its slot (skipped)."""
+    row = await service.discard(user_id=user_id, post_id=post_id)
+    await series.on_post_discarded(user_id=user_id, post_id=post_id)
+    return success_response(data=await _post_payload(row, schedules, series))
+
+
+@router.post("/gmb/posts/{post_id}/restore", dependencies=[Depends(post_discard_rate_limit)])
+async def restore_post(
+    post_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: GmbPostPublishingService = Depends(get_post_publishing_service),
+    schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
+    series: GmbPostSeriesService = Depends(get_post_series_service),
+) -> dict:
+    """POST-MGMT-2: returns a discarded post to review (GENERATED/EDITED). It must
+    be approved again; nothing is published or scheduled."""
+    row = await service.restore(user_id=user_id, post_id=post_id)
     return success_response(data=await _post_payload(row, schedules, series))
 
 

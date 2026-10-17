@@ -264,8 +264,10 @@ force a "set a password first" interstitial when they try.
 
 **Behind a feature flag, off by default.** While `APPLE_SIGN_IN_ENABLED=false`, every
 `/auth/apple/*` route returns `404` exactly like a route that doesn't exist. Backend implemented and
-tested (on `main` since `ab8c4da`); **not enabled in any environment, not deployed, no Apple Developer
-configuration, no mobile implementation, no end-to-end test against Apple.** Full endpoint contracts:
+tested (on `main` since `ab8c4da`). As of 2026-10-14 the route is **deployed in production** (an
+unauthenticated `GET /api/v1/auth/apple/callback` answers `405`, not `404`), but whether the flag is on there
+is unverified. Apple Developer configuration is unverified; the mobile implementation exists in the mobile
+repo's working tree, switched off; **no end-to-end test against Apple yet.** Full endpoint contracts:
 [API reference](02-api-reference.md#sign-in-with-apple). Expo implementation steps and the
 per-provider readiness matrix: [frontend handbook §15.2A–15.2B](../frontend-handbook/15-mobile-integration.md#152a-sign-in-with-apple-ios--backend-ready-flag-off).
 

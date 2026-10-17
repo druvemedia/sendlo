@@ -150,6 +150,40 @@ async def test_failed_template_and_abandoned_series_drafts_are_excluded(db_sessi
     ]
 
 
+async def test_discarded_posts_are_excluded_and_restored_ones_return(db_session):
+    """POST-MGMT-2: a discarded post never reaches the model's recent-history block — including a
+    discarded series draft (discard skips its slot, but DISCARDED is not GENERATED/EDITED, so the
+    abandoned-draft rule alone would have let it back in). Published history is untouched."""
+    loc = await _skyra(db_session, service_items=[_HAIR_COLORING])
+    series = await insert_series(db_session, loc)
+    skipped = await insert_occurrence(db_session, series, date(2026, 10, 1), status="SKIPPED")
+
+    await _post(db_session, loc, minutes=1, title="kept: published", workflow_status="PUBLISHED")
+    await _post(db_session, loc, minutes=2, title="dropped: discarded draft", workflow_status="DISCARDED")
+    await _post(db_session, loc, minutes=3, title="dropped: discarded series draft", workflow_status="DISCARDED",
+                series_occurrence_id=skipped.id)
+    restored = await _post(db_session, loc, minutes=4, title="dropped then restored", workflow_status="DISCARDED")
+
+    assert [h.title for h in await _history_for(db_session, loc)] == ["kept: published"]
+
+    restored.workflow_status = "GENERATED"  # what restore does
+    await db_session.flush()
+    titles = [h.title for h in await _history_for(db_session, loc)]  # (+ the post the first call generated)
+    assert "dropped then restored" in titles and "kept: published" in titles
+    assert not {"dropped: discarded draft", "dropped: discarded series draft"} & set(titles)
+
+
+async def test_topic_rotation_still_counts_a_discarded_post_as_a_use(db_session):
+    """Rotation recency is unchanged by POST-MGMT-2: a discarded post still marks its service as
+    recently used (as an abandoned draft does), so the rejected service is not re-proposed first."""
+    loc = await _skyra(db_session, service_items=[_HAIR_COLORING])
+    row = await _post(db_session, loc, minutes=9, workflow_status="DISCARDED", topic_key="svc:hair-coloring")
+    used = await GmbPostGenerationAttemptRepository(db_session).get_last_used_at_for_topic_keys(
+        gmb_location_id=loc.location_id, topic_keys=["svc:hair-coloring"]
+    )
+    assert used == {"svc:hair-coloring": row.created_at}
+
+
 async def test_owner_edited_content_replaces_the_generated_content(db_session):
     loc = await _skyra(db_session, service_items=[_HAIR_COLORING])
     await _post(db_session, loc, minutes=1, workflow_status="APPROVED",

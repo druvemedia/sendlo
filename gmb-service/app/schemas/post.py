@@ -36,7 +36,9 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field
 from app.core.config import get_settings
 from app.schemas.post_schedule import GmbPostScheduleResponse
 from app.schemas.post_series import GmbPostSeriesRef
-from app.models.enums import GmbPostCtaActionType, GmbPostType
+from enum import Enum
+
+from app.models.enums import GmbPostCtaActionType, GmbPostGenerationStatus, GmbPostType
 from sendlo_shared.utils import utcnow
 
 
@@ -61,6 +63,21 @@ class GmbPublicationCheck(BaseModel):
     can_mark_not_published: bool
 
 
+
+class GmbPostListView(str, Enum):
+    """POST-MGMT-1: the owner-facing views of `GET /gmb/locations/{id}/posts?status=`.
+    Which workflow states each contains is defined once, in
+    `gmb_post_generation_attempt_repository.POST_LIST_VIEWS`."""
+
+    ALL = "all"
+    DRAFTS = "drafts"
+    PENDING = "pending"
+    PUBLISHED = "published"
+    ATTENTION = "attention"
+    REMOVED = "removed"
+    DISCARDED = "discarded"
+
+
 class GmbPostResponse(BaseModel):
     id: UUID
     gmb_location_id: UUID
@@ -71,9 +88,12 @@ class GmbPostResponse(BaseModel):
     provider: str | None
     model: str | None
     created_at: datetime
+    # POST-MGMT-1 (additive): the AI generation outcome, SUCCEEDED | FAILED. A
+    # FAILED attempt has no text and no workflow state — it is not a draft.
+    status: GmbPostGenerationStatus
 
     # --- GMB-6: owner workflow ---
-    workflow_status: str | None  # GENERATED | EDITED | APPROVED | PUBLISHED | PUBLISH_FAILED | PUBLISH_UNKNOWN | UNPUBLISHED
+    workflow_status: str | None  # GENERATED | EDITED | APPROVED | PUBLISHED | PUBLISH_FAILED | PUBLISH_UNKNOWN | UNPUBLISHED | DISCARDED
     edited_title: str | None
     edited_body: str | None
     edited_cta_text: str | None

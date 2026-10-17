@@ -230,11 +230,11 @@ class GmbPostGenerationService:
         return row
 
     async def list_for_location(
-        self, *, user_id: uuid.UUID, location_id: uuid.UUID, offset: int, limit: int
+        self, *, user_id: uuid.UUID, location_id: uuid.UUID, offset: int, limit: int, view: str | None = None
     ) -> tuple[list[GmbPostGenerationAttempt], int]:
         await self._load_owned_location(user_id=user_id, location_id=location_id)
         return await self._attempts.list_for_location(
-            gmb_location_id=location_id, offset=offset, limit=limit
+            gmb_location_id=location_id, offset=offset, limit=limit, view=view
         )
 
     # ------------------------------------------------------------------

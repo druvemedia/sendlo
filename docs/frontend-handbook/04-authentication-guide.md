@@ -113,7 +113,8 @@ endpoint. See [Chapter 6](06-screen-flows.md) for exactly where this screen sits
 ### 4.4A Sign in with Apple (iOS)
 
 Backend implemented on `main` but **disabled** (`APPLE_SIGN_IN_ENABLED=false` → every `/auth/apple/*`
-route is `404`); not deployed, no Apple Developer configuration yet, no mobile implementation. Unlike
+route is `404`). The route is deployed in production (flag state unverified); Apple Developer configuration
+is unverified; the mobile implementation exists but is switched off (§15.2A). Unlike
 Google, a new Apple ID whose email matches an existing account is **never auto-linked** (`409
 ACCOUNT_LINK_REQUIRED`); linking is the explicit, re-authenticated `POST /auth/apple/link`. Same
 "no phone yet" onboarding consequence as Google. Contract:

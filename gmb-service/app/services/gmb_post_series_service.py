@@ -507,6 +507,21 @@ class GmbPostSeriesService:
         await self._db.commit()
         return await self._series.get_series(series.id)
 
+    async def on_post_discarded(self, *, user_id: uuid.UUID, post_id: uuid.UUID) -> None:
+        """POST-MGMT-2: a discarded series draft gives up its slot. An active
+        occurrence (awaiting approval or scheduled) is skipped through `skip`, so it
+        ends as an owner skip instead of later expiring (which would count towards
+        the series breaker). An ended occurrence is left alone. Never raises into
+        the already-committed discard: a conflict is logged."""
+        occ = (await self.refs_for_posts([post_id])).get(post_id)
+        if occ is None or occ.status not in (O.AWAITING_APPROVAL.value, O.SCHEDULED.value):
+            return
+        try:
+            await self.skip(user_id=user_id, series_id=occ.series_id, occurrence_id=occ.id)
+        except (ConflictException, NotFoundException):
+            await self._db.rollback()
+            logger.warning("gmb_post_series.discard_skip_failed", extra={"occurrence_id": str(occ.id)})
+
     async def skip(self, *, user_id: uuid.UUID, series_id: uuid.UUID, occurrence_id: uuid.UUID) -> GmbPostSeriesOccurrence:
         await self._owned_series(user_id, series_id)
         for _ in range(3):

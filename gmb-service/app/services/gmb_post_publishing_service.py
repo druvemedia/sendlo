@@ -250,6 +250,31 @@ _APPROVABLE_WORKFLOW_STATES = {
 # question HAS already been approved, possibly published, at least once).
 _APPROVE_ALREADY_PAST_DRAFT_MESSAGE = "This post has already been approved. Edit it to approve a new version."
 
+# POST-MGMT-2: discard / restore. Only a post that is not, and never was, live on
+# Google can be discarded; a PUBLISH_UNKNOWN post must be reconciled first (its
+# Google outcome may be a live post). PUBLISHED/UNPUBLISHED keep their history and
+# use "Remove from Google" instead.
+_DISCARDABLE_WORKFLOW_STATES = {
+    GmbPostWorkflowStatus.GENERATED.value,
+    GmbPostWorkflowStatus.EDITED.value,
+    GmbPostWorkflowStatus.APPROVED.value,
+    GmbPostWorkflowStatus.PUBLISH_FAILED.value,
+}
+_NOT_DISCARDABLE_MESSAGE = (
+    "Only an unpublished post can be discarded. A published post keeps its history; "
+    "remove it from Google instead."
+)
+_DISCARD_UNKNOWN_MESSAGE = (
+    "This post's publication couldn't be confirmed. Check Google first; "
+    "it can't be discarded until its status is known."
+)
+_DISCARDED_MESSAGE = "This post was discarded. Restore it first."
+_NOT_DISCARDED_MESSAGE = "Only a discarded post can be restored."
+_DISCARD_WHILE_PUBLISHING_MESSAGE = (
+    "This post is being published by its schedule right now and cannot be discarded; "
+    "check its status again in a moment"
+)
+
 # GMB-6 FIX-A / GMB-I3-PHASE-1: the ONE wording `_locked_post` raises
 # whenever `workflow_status == PUBLISH_UNKNOWN`, regardless of which
 # operation (`publish()` originally, now `approve()` too) triggered it —
@@ -426,6 +451,13 @@ class GmbPostPublishingService:
             if backend_ok and acquired:
                 await self._release_lock(lock_key)
             raise NotFoundException("Generated post not found")
+        # POST-MGMT-2: a discarded post is set aside — every action except `restore`
+        # (the only caller that lists DISCARDED) is refused, including `edit`.
+        discarded = GmbPostWorkflowStatus.DISCARDED.value
+        if post.workflow_status == discarded and (allowed_statuses is None or discarded not in allowed_statuses):
+            if backend_ok and acquired:
+                await self._release_lock(lock_key)
+            raise ConflictException(_DISCARDED_MESSAGE)
         if allowed_statuses is not None and post.workflow_status not in allowed_statuses:
             if backend_ok and acquired:
                 await self._release_lock(lock_key)
@@ -534,6 +566,76 @@ class GmbPostPublishingService:
             await self._attempts.save(post)
             await self._db.commit()
             logger.info("gmb_post_publishing.edited", extra={"post_id": str(post.id)})
+            return post
+        finally:
+            if should_release:
+                await self._release_lock(lock_key)
+
+    async def discard(self, *, user_id: uuid.UUID, post_id: uuid.UUID) -> GmbPostGenerationAttempt:
+        """POST-MGMT-2: the owner sets an unpublished post aside. The row is kept
+        (never deleted); an ACTIVE one-time schedule is cancelled first, exactly as
+        `edit` does, and refused while the scheduler is publishing it. Never calls
+        Google. Approved content and every timestamp are left as they are.
+
+        A post that has EVER been published (`published_at` set — e.g. a published
+        post the owner then edited, whose earlier version is still live on Google)
+        is refused too: discarding must never hide a publication from history."""
+        post, lock_key, should_release = await self._locked_post(
+            user_id=user_id,
+            post_id=post_id,
+            allowed_statuses=_DISCARDABLE_WORKFLOW_STATES,
+            invalid_status_message=_NOT_DISCARDABLE_MESSAGE,
+            publish_unknown_message=_DISCARD_UNKNOWN_MESSAGE,
+        )
+        try:
+            if post.published_at is not None:
+                raise ConflictException(_NOT_DISCARDABLE_MESSAGE)
+            if self._schedules is not None:
+                await self._attempts.lock_for_update(post.id)
+                # The row is now locked and refreshed: a scheduled publish may have
+                # completed between the status check above and this lock.
+                if post.workflow_status not in _DISCARDABLE_WORKFLOW_STATES or post.published_at is not None:
+                    raise ConflictException(_NOT_DISCARDABLE_MESSAGE)
+                outcome = await self._schedules.cancel_scheduled_for_post(
+                    post.id,
+                    reason="OWNER_CANCELLED",
+                    message="The post was discarded, so its schedule was cancelled",
+                )
+                if outcome == "publishing":
+                    raise ConflictException(_DISCARD_WHILE_PUBLISHING_MESSAGE)
+            post.workflow_status = GmbPostWorkflowStatus.DISCARDED.value
+            await self._attempts.save(post)
+            await self._db.commit()
+            logger.info("gmb_post_publishing.discarded", extra={"post_id": str(post.id)})
+            return post
+        finally:
+            if should_release:
+                await self._release_lock(lock_key)
+
+    async def restore(self, *, user_id: uuid.UUID, post_id: uuid.UUID) -> GmbPostGenerationAttempt:
+        """POST-MGMT-2: a discarded post goes back to review — EDITED if the owner
+        had edited it, else GENERATED — so it must be approved again and is never
+        published or scheduled by this. Like `edit`, any stale Google link from an
+        earlier failed attempt is cleared, so a later publish creates a fresh post."""
+        post, lock_key, should_release = await self._locked_post(
+            user_id=user_id,
+            post_id=post_id,
+            allowed_statuses={GmbPostWorkflowStatus.DISCARDED.value},
+            invalid_status_message=_NOT_DISCARDED_MESSAGE,
+        )
+        try:
+            post.workflow_status = (
+                GmbPostWorkflowStatus.EDITED.value if post.edited_body is not None else GmbPostWorkflowStatus.GENERATED.value
+            )
+            post.google_post_resource_id = None
+            post.google_post_content_expires_at = None
+            post.google_create_started_at = None
+            post.google_media_status = None
+            post.google_updated_at = None
+            post.google_deleted_at = None
+            await self._attempts.save(post)
+            await self._db.commit()
+            logger.info("gmb_post_publishing.restored", extra={"post_id": str(post.id)})
             return post
         finally:
             if should_release:
