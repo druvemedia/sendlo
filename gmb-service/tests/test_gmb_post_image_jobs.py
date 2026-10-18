@@ -305,7 +305,8 @@ async def test_worker_failure_keeps_the_text_and_records_a_typed_failure(db_sess
     assert (row.image_provider, row.image_model) == ("GEMINI", "g-img")  # last provider tried
     assert row.image_rejection_reason is None  # a refusal is not an output rejection
     assert row.image_latency_ms is not None and store[1].objects == {}
-    assert await _run_jobs(db_session, settings, gen, store=store) == 0 and gen.calls == 1  # FAILED is final
+    # FAILED is final. 2 calls = the refused call + Fix A's single scene-only retry, in ONE run; never a third.
+    assert await _run_jobs(db_session, settings, gen, store=store) == 0 and gen.calls == 2
 
 
 async def test_template_mode_stays_synchronous_even_on_the_api_path(db_session):

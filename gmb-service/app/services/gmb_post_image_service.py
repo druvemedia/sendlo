@@ -58,9 +58,11 @@ Idempotency / retries:
     retention worker.
   * No automatic retry loop around the provider chain: the only "retry" inside
     a run is the provider fallback chain (`sendlo_ai.ImageRouter`, one attempt
-    per provider, one extra on rejected output). Stale recovery re-runs only a
-    run that never finished; a FAILED image is final. Image work never
-    regenerates text.
+    per provider, one extra on rejected output) plus, after a provider
+    `SAFETY_REFUSAL` only, ONE more call with the scene-only prompt (no people;
+    `build_image_prompt(scene_only=True)`), inside the same run's chain-timeout
+    budget. Stale recovery re-runs only a run that never finished; a FAILED
+    image is final. Image work never regenerates text.
 """
 
 from __future__ import annotations
@@ -118,6 +120,9 @@ _PUBLISHED_STATES = frozenset({
     GmbPostWorkflowStatus.UNPUBLISHED.value,  # GMB-12H-1: it already went to Google
 })
 _UNRESOLVED = object()  # "the caller did not say which service was selected"
+# Fix A: the scene-only retry after a SAFETY_REFUSAL is attempted only if at
+# least this much of the run's chain-timeout budget is left.
+_MIN_SAFE_SCENE_SECONDS = 5.0
 # GMB-12G-2 statuses whose metadata also describes the normalised ORIGINAL logo.
 _ORIGINAL_IS_USABLE = frozenset({STATUS_TRANSPARENT_ORIGINAL, STATUS_BACKGROUND_KEPT})
 
@@ -332,8 +337,17 @@ class GmbPostImageService:
         def _elapsed_ms() -> int:
             return int((time.monotonic() - started) * 1000)
 
+        scene_only = False
         try:
-            generated = await generator.generate(build_image_prompt(inp))
+            try:
+                generated = await generator.generate(build_image_prompt(inp))
+            except ProviderError as pe:
+                if pe.kind is not AIErrorKind.SAFETY_REFUSAL:
+                    raise
+                # Fix A: exactly ONE more call, with the no-people scene-only prompt.
+                generated = await self._generate_scene_only(generator, inp, refusal=pe, started=started,
+                                                            post_id=attempt.id)
+                scene_only = True
         except ProviderError as pe:
             await self._finish(
                 attempt, token, GmbPostImageStatus.FAILED, error_kind=pe.kind.value,
@@ -400,9 +414,28 @@ class GmbPostImageService:
                 "post_id": str(attempt.id), "provider": generated.provider, "logo": composed.logo_applied,
                 "logo_corner": composed.logo_corner, "logo_treatment": composed.logo_treatment,
                 "latency_ms": attempt.image_latency_ms, "provider_attempts": generated.attempts,
-                "run": attempt.image_attempt_count,
+                "run": attempt.image_attempt_count, "scene_only": scene_only,
             },
         )
+
+    async def _generate_scene_only(self, generator, inp, *, refusal: ProviderError, started: float, post_id):
+        """Fix A: the single retry after a provider `SAFETY_REFUSAL`, with the
+        scene-only prompt. Bounded by what is left of this run's chain timeout, so
+        the run never outlives the lock TTL or the stale-run threshold. Raises a
+        `ProviderError`: the original refusal when there is no time left, a TIMEOUT
+        when the retry overruns, or whatever the retry itself raised (a second
+        refusal stays `SAFETY_REFUSAL`)."""
+        remaining = float(self._settings.gmb_post_image_chain_timeout_seconds) - (time.monotonic() - started)
+        if remaining < _MIN_SAFE_SCENE_SECONDS:
+            logger.info("gmb_post_image.safety_retry_skipped", extra={"post_id": str(post_id), "reason": "no_time_left"})
+            raise refusal
+        logger.info("gmb_post_image.safety_retry", extra={"post_id": str(post_id), "provider": refusal.provider})
+        try:
+            return await asyncio.wait_for(generator.generate(build_image_prompt(inp, scene_only=True)), timeout=remaining)
+        except (TimeoutError, asyncio.TimeoutError):  # noqa: UP041
+            raise ProviderError(
+                AIErrorKind.TIMEOUT, provider=refusal.provider, model=refusal.model, detail="safety retry deadline"
+            ) from None
 
     # ------------------------------------------------------------------
     def _image_input(self, attempt, *, location, context, service: BusinessService | None) -> GMBPostImageInput:

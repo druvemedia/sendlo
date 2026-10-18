@@ -133,7 +133,31 @@ _REQUIREMENTS = (
 )
 
 
-def build_image_prompt(inp: GMBPostImageInput) -> str:
+# Fix A (2026-10-18): the ONE retry after a provider SAFETY_REFUSAL uses this
+# scene-only variant. Production refusals were all body-treatment topics (back
+# massage, argan oil spa): the provider declines to render bodies/skin, so the
+# variant depicts the service through its setting and objects, with no people.
+_PEOPLE_RULE = (
+    "- No political content. No identifiable private individuals or customer personal "
+    "information; if people appear they must be generic and non-identifying.\n"
+)
+_SCENE_ONLY_PEOPLE_RULE = (
+    "- No political content. No people of any kind: no human figures, faces, hands, bodies or "
+    "body parts, no exposed skin, and no one giving or receiving a treatment.\n"
+)
+assert _PEOPLE_RULE in _REQUIREMENTS  # the scene-only variant must replace exactly this rule
+_SCENE_ONLY_REQUIREMENTS = _REQUIREMENTS.replace(_PEOPLE_RULE, _SCENE_ONLY_PEOPLE_RULE)
+_SCENE_ONLY_USE = (
+    "- Show the SUBJECT only through its environment: the room or setting where the service "
+    "takes place, its equipment, towels and linens, products, decor, lighting and ambience. "
+    "The image contains no people."
+)
+
+
+def build_image_prompt(inp: GMBPostImageInput, *, scene_only: bool = False) -> str:
+    """`scene_only=False` is the normal prompt (unchanged). `scene_only=True` is
+    the same grounded data and requirements, but depicting the service through its
+    setting and objects only — no people, bodies or skin (the safety retry)."""
     lines = [
         "Create one image to be used as the thumbnail of a local business's Google "
         "Business Profile post.",
@@ -152,6 +176,8 @@ def build_image_prompt(inp: GMBPostImageInput) -> str:
     if inp.mood:
         lines.append(f"MOOD: {json.dumps(inp.mood, ensure_ascii=False)}")
     lines += ["", "How to use the data:", "- SUBJECT is what the image depicts."]
+    if scene_only:
+        lines.append(_SCENE_ONLY_USE)
     if inp.service_name:
         lines.append(
             "- SERVICE and SERVICE DETAILS are the only facts about what this business offers; "
@@ -162,5 +188,5 @@ def build_image_prompt(inp: GMBPostImageInput) -> str:
             "- BUSINESS TYPE is background context only (setting and style). Never use it to add "
             "services, products, treatments or equipment that the SUBJECT does not name."
         )
-    lines += ["", _REQUIREMENTS]
+    lines += ["", _SCENE_ONLY_REQUIREMENTS if scene_only else _REQUIREMENTS]
     return "\n".join(lines)
