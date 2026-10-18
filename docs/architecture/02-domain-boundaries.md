@@ -23,6 +23,7 @@ might cross a boundary that shouldn't be crossed.
 | Usage | `usage-service` | Recording/reporting consumption against plan limits | Enforcing limits (enforcement is a synchronous Redis gate called by the producing service directly) |
 | Notifications | `notification-service` | Templated, multi-channel (email/in-app/push) system notifications, triggered by events or schedules | Customer-facing conversational messaging (that's a Channel's job, even if it happens to use email/SMS) |
 | Analytics | `analytics-service` | Ingesting and aggregating domain events for reporting | Being a dependency of any write path — it must always be safe to fall behind or be down |
+| Advertising (**proposed**, not implemented) | `ads-service` (new, see `15-ads-architecture.md`) | Owner-owned Google Ads / Meta ad-account connections, campaign briefs/plans/creatives, the central ad-budget authority and ledger, platform publishing, performance sync, bounded optimization | Organic channel messaging/posting (Instagram, GMB); Sendlo's own billing (payment-service); storing Google Business Profile API Content |
 | AI | AI Gateway (new) | Provider-abstracted generation/embedding calls, used by GMB reply-drafting and future Flow AI nodes | Deciding when to use AI (that's the caller's business logic) |
 
 ## 2. Allowed dependency directions

@@ -133,6 +133,7 @@ already working.
 | 33 | Redis | Existing | Exists |
 | 34 | RabbitMQ | Existing | Exists |
 | 35 | MinIO / object storage | Existing (avatars only today) | Exists, generalize to a shared client if a second use case appears |
+| 36 | AI Ads Manager (Google Ads / Meta Ads) | **Proposed** new `ads-service` — see `15-ads-architecture.md`, ADRs 0010–0012 | Proposed, not implemented (2026-10-18) |
 
 **Note on Invoice (#27):** `payment-service` already owns an `invoices`
 table mirroring Razorpay-generated invoices for subscription billing. A

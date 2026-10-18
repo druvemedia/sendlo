@@ -29,6 +29,7 @@ platform is going. Everything else is detail underneath one of those two.
 | [12-observability.md](12-observability.md) | Current gaps (tracing/metrics are no-ops, no CI/CD) and the target observability stack. |
 | [13-compatibility-rules.md](13-compatibility-rules.md) | The hard rules, and concrete examples of what's already drifted and why that matters. |
 | [14-future-extension-guide.md](14-future-extension-guide.md) | Cookbook: how to add a new channel / integration / business object / node type without touching the core. |
+| [15-ads-architecture.md](15-ads-architecture.md) | **Proposed, not implemented (2026-10-18):** AI Ads Manager — `ads-service`, Google Ads / Meta adapters, central budget authority, publishing outbox, optimization guardrails. Readiness report: [`../ADS_MANAGER_READINESS_REPORT.md`](../ADS_MANAGER_READINESS_REPORT.md). |
 | [decisions/](decisions/) | ADRs for the load-bearing decisions. |
 
 ## How this was produced

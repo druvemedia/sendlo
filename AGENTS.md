@@ -182,3 +182,56 @@ tolerate), **stop and say so explicitly** rather than making it silently.
   stage (none existed in the codebase to reuse) and no deployment
   automation — see `docs/ci-and-quality-gates.md`. Don't assume a merge is
   gated by anything beyond tests passing plus manual review.
+
+## 13. AI Ads Manager (Google Ads / Meta Ads) — PROPOSED, NOT IMPLEMENTED
+
+**What exists today: nothing.** As of 2026-10-18 (`c344c8b`) there is no
+advertising code, schema, route, event, worker, dependency or credential
+anywhere in this repository. Everything below is a **proposal** awaiting
+explicit owner approval (`Approved — start implementation.`). Do not
+write ads code before that approval, and then only within the approved
+phase.
+
+Read first: [`docs/ADS_MANAGER_READINESS_REPORT.md`](docs/ADS_MANAGER_READINESS_REPORT.md)
+(audit evidence, platform research, risks, phases, open decisions) and
+[`docs/architecture/15-ads-architecture.md`](docs/architecture/15-ads-architecture.md)
+(design). ADRs 0010–0012 are **Proposed**, not Accepted.
+
+Rules for any future ads work:
+
+- **Placement.** Proposed home is a new `ads-service` (schema `ads`). Do not
+  add ads scopes, tables or logic to `instagram-service`, `gmb-service`,
+  `payment-service` or `automation-service` (§5).
+- **Existing OAuth grants are not ads grants.** Instagram uses Instagram
+  Login (`graph.instagram.com`) and cannot call the Meta Marketing API;
+  GMB holds only `business.manage`. Ads needs its own Google (`adwords`)
+  and Meta (Facebook Login for Business, `ads_management`/`ads_read`)
+  grants, stored only in `ads-service`.
+- **Central budget authority.** Only the Budget Authority writes budget
+  pools, allocations and ledger entries, in one Postgres transaction with
+  the pool row locked; the ledger is append-only with unique idempotency
+  keys. No agent, worker or adapter allocates money on its own. Redis is
+  never the source of truth for money.
+- **Never raise an authorized budget** without an owner approval record.
+  Autopilot must have no code path to do so.
+- **Every platform write goes through the durable `platform_operations`
+  outbox**, created paused then enabled, with `UNKNOWN` outcomes resolved by
+  reading platform state — never blindly retried (WhatsApp outbound pattern).
+- **LLMs propose, deterministic code decides.** LLM output is
+  schema-bound and validated; an LLM never decides spend, authorization,
+  tenant access, policy clearance or publishing, and never sees credentials.
+- **No invented business claims.** Prices, offers, guarantees, statistics
+  and testimonials must come from owner-confirmed brief facts.
+- **Do not copy Google Business Profile API Content into `ads`** (30-day,
+  in-project-only policy; see `gmb-service/app/models/gmb_location.py`).
+  Owner-authored context is reusable via new `/internal` reads.
+- **No real spend in tests or development.** Use Google Ads test accounts
+  and Meta development-tier test ad accounts only; nothing that mutates a
+  real ad account runs in CI.
+- **Do not claim exact real-time spend caps** in code, docs or UI copy;
+  platforms overdeliver within documented limits and report with delay.
+- **Secrets:** a separate `ADS_TOKEN_ENCRYPTION_KEY`, never committed,
+  never logged, never returned by an API, never in an event or prompt.
+- **External prerequisites** (Google Cloud project access level, brand
+  verification, Meta App Review / Business Verification / Tech Provider)
+  are tracked in the readiness report §13; don't assume they're done.

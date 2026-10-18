@@ -16,6 +16,9 @@ alternatives considered.
 | [0007](0007-modular-monolith-first.md) | New tightly-coupled domain data starts as one modular-monolith service, not several microservices |
 | [0008](0008-tenancy-backfill-strategy.md) | Tenancy is introduced via an implicit personal workspace, not a forced migration |
 | [0009](0009-external-identity-linking.md) | External sign-in identities (Sign in with Apple) live in `auth.user_identities`, resolved by provider subject, never merged by email |
+| [0010](0010-ads-service-boundary.md) | **Proposed:** advertising lives in one new `ads-service`, separate from channel services |
+| [0011](0011-central-ad-budget-authority.md) | **Proposed:** one central Budget Authority with a durable Postgres ledger controls every ad-budget allocation |
+| [0012](0012-ads-autonomy-and-llm-boundary.md) | **Proposed:** LLMs propose, deterministic code decides; ads autonomy is granted, bounded and revocable |
 
 New ADRs go here when a future decision is genuinely load-bearing — not
 for routine implementation choices, which belong in code comments or PR
