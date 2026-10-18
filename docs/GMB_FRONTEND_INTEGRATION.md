@@ -2146,3 +2146,20 @@ endpoints are authenticated, owner-scoped from the token, and never call Google 
 - Show the next run from `next_run_local` + `time_zone`. Never re-convert it to the browser's zone.
 - Audit history items and audits gain optional `triggered_by: "OWNER" | "SCHEDULE"`.
 
+
+### 27.23 POST-SAFE-1 — a failed publish that may have left a Google post (additive)
+
+A `PUBLISH_FAILED` post is one of two very different cases, and until now a client could not tell them apart:
+
+| Case | What happened | Stored Google link | Edit then publish |
+|---|---|---|---|
+| Google rejected the request (403, invalid field, rate limit…) | Nothing was created on Google | none | safe — creates the one and only post |
+| Google created a post but its content didn't confirm (`REJECTED`, different `summary`, CTA mismatch) | A post **may be live** on Google | kept (internal) | **duplicate** — `edit()`/`restore()` clear the link, so the next publish creates a second post |
+
+Changes:
+
+- **`GmbPostResponse.google_post_may_exist: bool`** (computed, read-only, on every post endpoint): `true` iff `workflow_status == "PUBLISH_FAILED"` and a Google resource id is stored. The id itself stays hidden.
+- **`PUT /gmb/posts/{id}`** and **`POST /gmb/posts/{id}/discard`** now answer **`409`** with `errors[0].reason == "GOOGLE_POST_MAY_EXIST"` while that flag is true, and change nothing (the stored link is kept). Discard is included because discard → restore clears the link just like edit.
+- **Retry is unchanged and safe:** `POST /gmb/posts/{id}/publish` on such a post reconciles against the stored id (one `GET`) and never creates; it becomes `PUBLISHED` if Google's copy matches the approved text, else stays `PUBLISH_FAILED`.
+
+Client rule: when `google_post_may_exist` is `true`, offer only "Try again" (publish the approved text) and point the owner to their Google profile; do not offer Edit or Discard. A deliberate "remove the Google copy, then edit" path is a later phase. Tests: `tests/test_gmb_post_publishing_service.py` (POST-SAFE-1 block) and `test_failed_post_with_google_copy_refuses_edit_and_discard_over_http`.

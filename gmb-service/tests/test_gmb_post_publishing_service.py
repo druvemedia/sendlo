@@ -1450,3 +1450,112 @@ async def test_publish_from_publish_unknown_remains_blocked(db_session):
 
     assert str(exc_info.value) == _PUBLISH_UNKNOWN_MESSAGE
     assert client.create_local_post_calls == calls_before
+
+
+# ----------------------------------------------------------------------
+# POST-SAFE-1: a failed publish that left a Google post must never be edited
+# (or discarded and restored) into a second Google post.
+# ----------------------------------------------------------------------
+async def _publish_failed_with_google_copy(db_session, owner_id, *, client: FakeGoogleBusinessProfileClient | None = None):
+    """Google CREATED a post (a resource id is persisted) but its content didn't
+    match the approved text, so the attempt is a definitive PUBLISH_FAILED while
+    a post may be live on Google."""
+    client = client or FakeGoogleBusinessProfileClient()
+    pub_service, post, client = await _approved_post(db_session, owner_id, client=client)
+    location = await GmbLocationRepository(db_session).get_by_id(post.gmb_location_id)
+    client.create_local_post_queue[location.google_location_resource] = [
+        {"name": f"{location.google_location_resource}/localPosts/copy-1", "summary": "Not what was approved", "state": "LIVE"}
+    ]
+    with pytest.raises(ExternalServiceException):
+        await pub_service.publish(user_id=owner_id, post_id=post.id)
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.workflow_status == "PUBLISH_FAILED"
+    assert reloaded.google_post_resource_id == f"{location.google_location_resource}/localPosts/copy-1"
+    return pub_service, reloaded, client
+
+
+def _dump(post) -> dict:
+    from app.schemas.post import GmbPostResponse
+
+    return GmbPostResponse.model_validate(post).model_dump(mode="json")
+
+
+async def test_post_response_google_post_may_exist_true_false_cases(db_session):
+    _svc, with_copy, _c = await _publish_failed_with_google_copy(db_session, uuid.uuid4())
+    _svc, no_copy, _c = await _publish_failed_post(db_session, uuid.uuid4())
+    _svc, published, _c = await _published_post(db_session, uuid.uuid4())
+    _svc, approved, _c = await _approved_post(db_session, uuid.uuid4())
+
+    assert _dump(with_copy)["google_post_may_exist"] is True
+    assert _dump(no_copy)["google_post_may_exist"] is False
+    assert _dump(published)["google_post_may_exist"] is False
+    assert _dump(approved)["google_post_may_exist"] is False
+    assert "google_post_resource_id" not in _dump(with_copy)  # still never exposed
+
+
+async def test_edit_publish_failed_with_resource_id_is_refused_and_keeps_id(db_session):
+    owner_id = uuid.uuid4()
+    pub_service, post, _client = await _publish_failed_with_google_copy(db_session, owner_id)
+    resource_id = post.google_post_resource_id
+
+    with pytest.raises(ConflictException) as excinfo:
+        await pub_service.edit(user_id=owner_id, post_id=post.id, title=None, body="A different version.", cta_text=None)
+    assert excinfo.value.errors[0]["reason"] == "GOOGLE_POST_MAY_EXIST"
+
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.workflow_status == "PUBLISH_FAILED"
+    assert reloaded.google_post_resource_id == resource_id
+    assert reloaded.edited_body is None
+
+
+async def test_discard_publish_failed_with_resource_id_is_refused_and_keeps_id(db_session):
+    """discard → restore clears the Google link, so it would bypass the edit guard."""
+    owner_id = uuid.uuid4()
+    pub_service, post, _client = await _publish_failed_with_google_copy(db_session, owner_id)
+
+    with pytest.raises(ConflictException) as excinfo:
+        await pub_service.discard(user_id=owner_id, post_id=post.id)
+    assert excinfo.value.errors[0]["reason"] == "GOOGLE_POST_MAY_EXIST"
+
+    reloaded = await GmbPostGenerationAttemptRepository(db_session).get_owned_by_user(post_id=post.id, user_id=owner_id)
+    assert reloaded.workflow_status == "PUBLISH_FAILED"
+    assert reloaded.google_post_resource_id is not None
+
+
+async def test_edit_publish_failed_without_resource_id_still_allowed(db_session):
+    owner_id = uuid.uuid4()
+    pub_service, post, _client = await _publish_failed_post(db_session, owner_id)
+    assert post.google_post_resource_id is None
+
+    edited = await pub_service.edit(user_id=owner_id, post_id=post.id, title=None, body="A corrected version.", cta_text=None)
+    assert edited.workflow_status == "EDITED"
+
+
+async def test_discard_publish_failed_without_resource_id_still_allowed(db_session):
+    owner_id = uuid.uuid4()
+    pub_service, post, _client = await _publish_failed_post(db_session, owner_id)
+
+    discarded = await pub_service.discard(user_id=owner_id, post_id=post.id)
+    assert discarded.workflow_status == "DISCARDED"
+
+
+async def test_retry_publish_failed_with_resource_id_never_creates_again(db_session):
+    """The safe path the app offers: retry the approved text. It reconciles
+    against the stored id (GET) and never issues a second create."""
+    owner_id = uuid.uuid4()
+    pub_service, post, client = await _publish_failed_with_google_copy(db_session, owner_id)
+    assert client.create_local_post_calls == 1
+
+    # Google's copy still doesn't match → definitive failure again, no create.
+    with pytest.raises(ExternalServiceException):
+        await pub_service.publish(user_id=owner_id, post_id=post.id)
+    assert client.create_local_post_calls == 1
+    assert client.get_local_post_call_log == [post.google_post_resource_id]
+
+    # Google's copy now matches the approved text → PUBLISHED, still no create.
+    client.get_local_post_queue[post.google_post_resource_id] = [
+        {"name": post.google_post_resource_id, "summary": _APPROVED_BODY, "state": "LIVE"}
+    ]
+    published = await pub_service.publish(user_id=owner_id, post_id=post.id)
+    assert published.workflow_status == "PUBLISHED"
+    assert client.create_local_post_calls == 1

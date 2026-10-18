@@ -159,6 +159,15 @@ class GmbPostResponse(BaseModel):
 
     @computed_field  # type: ignore[prop-decorator]
     @property
+    def google_post_may_exist(self) -> bool:
+        """POST-SAFE-1 (additive, read-only): a failed publish left a Google post
+        that may be live (the resource id stays internal). While true, edit and
+        discard are refused with 409 `GOOGLE_POST_MAY_EXIST`; retrying the
+        approved text stays safe (it reconciles, never creates)."""
+        return self.workflow_status == "PUBLISH_FAILED" and bool(self.google_post_resource_id)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
     def can_update_on_google(self) -> bool:
         return self.can_unpublish_from_google and self.post_type == GmbPostType.UPDATE
 

@@ -269,6 +269,31 @@ _DISCARD_UNKNOWN_MESSAGE = (
     "it can't be discarded until its status is known."
 )
 _DISCARDED_MESSAGE = "This post was discarded. Restore it first."
+
+# POST-SAFE-1: a PUBLISH_FAILED post that still holds a Google resource id is one
+# where Google DID create a post whose content didn't confirm (REJECTED, a
+# different summary, or a CTA mismatch) — that post may be live. `edit()` and
+# `restore()` both clear the resource id, so editing it (or discarding then
+# restoring it) and publishing again would create a SECOND Google post. Until a
+# deliberate path exists (remove the Google copy first, or update it in place),
+# both are refused; retrying the approved text stays safe because `publish()`
+# reconciles against the stored id and never creates blindly.
+GOOGLE_POST_MAY_EXIST_REASON = "GOOGLE_POST_MAY_EXIST"
+_GOOGLE_POST_MAY_EXIST_MESSAGE = (
+    "Google may already show a version of this post, so it can't be changed or set aside "
+    "here — that could create a duplicate. Retry publishing the same text, or check your "
+    "Google Business Profile first."
+)
+
+
+def google_post_may_exist(post: GmbPostGenerationAttempt) -> bool:
+    """POST-SAFE-1: True when a failed publish left a Google post that may be live."""
+    return post.workflow_status == GmbPostWorkflowStatus.PUBLISH_FAILED.value and bool(post.google_post_resource_id)
+
+
+def _refuse_if_google_post_may_exist(post: GmbPostGenerationAttempt) -> None:
+    if google_post_may_exist(post):
+        raise _action_error(ConflictException, _GOOGLE_POST_MAY_EXIST_MESSAGE, GOOGLE_POST_MAY_EXIST_REASON)
 _NOT_DISCARDED_MESSAGE = "Only a discarded post can be restored."
 _DISCARD_WHILE_PUBLISHING_MESSAGE = (
     "This post is being published by its schedule right now and cannot be discarded; "
@@ -517,6 +542,7 @@ class GmbPostPublishingService:
             user_id=user_id, post_id=post_id, allowed_statuses=None
         )
         try:
+            _refuse_if_google_post_may_exist(post)
             ok, reason = validate_edited_post_body(body, max_chars=self._settings.gmb_post_ai_output_max_chars)
             if not ok:
                 raise ValidationException(f"Invalid post body ({reason})")
@@ -536,6 +562,7 @@ class GmbPostPublishingService:
                 # to change, so the old approval and its time no longer apply).
                 # Refused while the scheduler is publishing.
                 await self._attempts.lock_for_update(post.id)
+                _refuse_if_google_post_may_exist(post)  # the row was just refreshed
                 outcome = await self._schedules.cancel_scheduled_for_post(
                     post.id,
                     reason="POST_EDITED",
@@ -590,12 +617,16 @@ class GmbPostPublishingService:
         try:
             if post.published_at is not None:
                 raise ConflictException(_NOT_DISCARDABLE_MESSAGE)
+            # POST-SAFE-1: restore() clears the Google link, so discard → restore →
+            # publish would bypass the edit guard and create a duplicate.
+            _refuse_if_google_post_may_exist(post)
             if self._schedules is not None:
                 await self._attempts.lock_for_update(post.id)
                 # The row is now locked and refreshed: a scheduled publish may have
                 # completed between the status check above and this lock.
                 if post.workflow_status not in _DISCARDABLE_WORKFLOW_STATES or post.published_at is not None:
                     raise ConflictException(_NOT_DISCARDABLE_MESSAGE)
+                _refuse_if_google_post_may_exist(post)
                 outcome = await self._schedules.cancel_scheduled_for_post(
                     post.id,
                     reason="OWNER_CANCELLED",

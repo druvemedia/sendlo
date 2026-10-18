@@ -588,3 +588,40 @@ def test_ambiguous_publish_with_cta_blocks_retry_over_http(fake_client):
         second = client.post(f"/api/v1/gmb/posts/{post_id}/publish", headers=_auth_header(owner_id))
         assert second.status_code == 409
     assert fake_client.create_local_post_calls == 1
+
+
+def test_failed_post_with_google_copy_refuses_edit_and_discard_over_http(fake_client):
+    """POST-SAFE-1 over HTTP: the flag is exposed, edit and discard answer 409
+    GOOGLE_POST_MAY_EXIST, and nothing changes."""
+    from app.api.v1.posts import post_discard_rate_limit
+
+    app.dependency_overrides[post_discard_rate_limit] = lambda: None
+    try:
+        owner_id = uuid.uuid4()
+        seeded = _seed_enabled_location(owner_id, fake_client)
+        location = asyncio.run(_location_resource_for(seeded["location_id"]))
+        fake_client.create_local_post_queue[location] = [
+            {"name": f"{location}/localPosts/copy-1", "summary": "Not what was approved", "state": "LIVE"}
+        ]
+        with TestClient(app) as client:
+            post_id = _generate_and_approve_via_http(client, seeded["location_id"], owner_id)
+            assert client.post(f"/api/v1/gmb/posts/{post_id}/publish", headers=_auth_header(owner_id)).status_code == 502
+
+            before = client.get(f"/api/v1/gmb/posts/{post_id}", headers=_auth_header(owner_id)).json()["data"]
+            assert before["workflow_status"] == "PUBLISH_FAILED"
+            assert before["google_post_may_exist"] is True
+
+            edit = client.put(f"/api/v1/gmb/posts/{post_id}", json={"body": "A different version."}, headers=_auth_header(owner_id))
+            assert edit.status_code == 409
+            assert edit.json()["errors"][0]["reason"] == "GOOGLE_POST_MAY_EXIST"
+
+            discard = client.post(f"/api/v1/gmb/posts/{post_id}/discard", headers=_auth_header(owner_id))
+            assert discard.status_code == 409
+            assert discard.json()["errors"][0]["reason"] == "GOOGLE_POST_MAY_EXIST"
+
+            after = client.get(f"/api/v1/gmb/posts/{post_id}", headers=_auth_header(owner_id)).json()["data"]
+            assert after["workflow_status"] == "PUBLISH_FAILED"
+            assert after["google_post_may_exist"] is True
+        assert fake_client.create_local_post_calls == 1
+    finally:
+        app.dependency_overrides.pop(post_discard_rate_limit, None)
