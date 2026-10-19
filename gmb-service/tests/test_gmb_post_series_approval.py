@@ -202,7 +202,14 @@ def test_approve_endpoint_triggers_the_schedule_hook():
     assert resp.status_code == 200, resp.text
     data = resp.json()["data"]
     assert data["workflow_status"] == "APPROVED"
-    assert data["series"] == {"series_id": seeded["series_id"], "occurrence_id": str(seeded["occ_id"]), "occurrence_date": seeded["occ_date"]}
+    ref = data["series"]
+    # The slot's identity (unchanged contract)…
+    assert {k: ref[k] for k in ("series_id", "occurrence_id", "occurrence_date")} == {
+        "series_id": seeded["series_id"], "occurrence_id": str(seeded["occ_id"]), "occurrence_date": seeded["occ_date"],
+    }
+    # …plus (GMB-C2-3, additive) its state after the approval hook scheduled it, and its time.
+    assert ref["status"] == "SCHEDULED" and ref["series_status"] == "ACTIVE"
+    assert ref["scheduled_local"] and ref["scheduled_for"] and ref["time_zone"]
 
     async def _check_and_cleanup():
         async with database.session_scope() as session:

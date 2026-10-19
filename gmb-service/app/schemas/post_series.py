@@ -15,9 +15,12 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, computed_field
 
+from app.core.config import get_settings
 from app.models.enums import GmbPostCtaActionType
 from app.services.schedule_time import utc_offset_at
+from app.services.series_generation_state import generation_state
 from app.services.series_recurrence import weekday_labels
+from sendlo_shared.utils import utcnow
 
 FrequencyUnit = Literal["DAY", "WEEK"]
 Weekday = Literal["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
@@ -163,18 +166,61 @@ class GmbPostSeriesOccurrenceResponse(BaseModel):
     generation_block_reason: str | None = None
     created_at: datetime
     updated_at: datetime
+    # GMB-C2-1 (additive, read-only): the persisted generation bookkeeping, so clients
+    # never estimate it. `generation_claimed_at` is when the CURRENT claim was taken
+    # (a stale-claim takeover refreshes it); `next_generation_at` is the earliest
+    # time a failed try is retried. The claim token is never exposed.
+    generation_attempts: int = 0
+    generation_claimed_at: datetime | None = None
+    next_generation_at: datetime | None = None
 
     @computed_field  # type: ignore[prop-decorator]
     @property
     def utc_offset(self) -> str:
         return utc_offset_at(self.scheduled_for, self.time_zone)
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def generation_state(self) -> str | None:
+        """GMB-C2-1: queued | retry_scheduled | running | stale | unknown for
+        PENDING_GENERATION / GENERATING (null otherwise) — see
+        `app/services/series_generation_state.py`. Uses the deployment's real
+        `GMB_POST_SERIES_CLAIM_TTL_SECONDS`, the same TTL the worker's stale-claim
+        recovery uses."""
+        return generation_state(
+            status=self.status,
+            generation_claimed_at=self.generation_claimed_at,
+            next_generation_at=self.next_generation_at,
+            claim_ttl_seconds=get_settings().gmb_post_series_claim_ttl_seconds,
+            now=utcnow(),
+        )
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def generation_max_attempts(self) -> int:
+        """The deployment's per-occurrence generation attempt limit
+        (`GMB_POST_SERIES_GENERATION_MAX_ATTEMPTS`), for "attempt N of M"."""
+        return get_settings().gmb_post_series_generation_max_attempts
+
     model_config = ConfigDict(from_attributes=True)
 
 
 class GmbPostSeriesRef(BaseModel):
-    """Additive `series` field on `GmbPostResponse`: which series/slot a post belongs to."""
+    """Additive `series` field on `GmbPostResponse`: which series/slot a post belongs to.
+
+    GMB-C2-3 (additive): the slot's own current state and time — read in the SAME
+    query that finds the slot (no extra round trip, no N+1) — so a client can tell
+    whether the series will still schedule this post without reading occurrences.
+    `series_status` is the parent series' status (ACTIVE | PAUSED | COMPLETED |
+    CANCELLED), needed because a slot cancelled by a pause can be revived on resume.
+    Time fields mean exactly what they mean on `GmbPostSeriesOccurrenceResponse`."""
 
     series_id: UUID
     occurrence_id: UUID
     occurrence_date: date
+    status: str | None = None
+    failure_reason: str | None = None
+    scheduled_local: str | None = None
+    scheduled_for: datetime | None = None
+    time_zone: str | None = None
+    series_status: str | None = None

@@ -285,6 +285,10 @@ class GmbPostSeriesService:
     async def refs_for_posts(self, post_ids: list[uuid.UUID]) -> dict[uuid.UUID, GmbPostSeriesOccurrence]:
         return await self._series.occurrences_for_posts(post_ids)
 
+    async def series_refs_for_posts(self, post_ids: list[uuid.UUID]) -> dict[uuid.UUID, tuple[GmbPostSeriesOccurrence, str]]:
+        """GMB-C2-3: `post_id -> (occurrence, parent series status)`, one query per page."""
+        return await self._series.occurrence_refs_for_posts(post_ids)
+
     # ============================================================== owner: update
     async def _validated_approval_mode(self, location_id: uuid.UUID, value) -> str:
         """GMB-12H-2: AUTO only while the location has an active, current post
@@ -517,9 +521,19 @@ class GmbPostSeriesService:
         occurrence (awaiting approval or scheduled) is skipped through `skip`, so it
         ends as an owner skip instead of later expiring (which would count towards
         the series breaker). An ended occurrence is left alone. Never raises into
-        the already-committed discard: a conflict is logged."""
+        the already-committed discard: a conflict is logged.
+
+        GMB-C2-2/B1: the slot is also found through the draft's own
+        `series_occurrence_id`, i.e. before the worker linked it. Such a slot can still
+        be PENDING_GENERATION or GENERATING: it is skipped too (both are states `skip`
+        already allows), otherwise the worker would link — or, through
+        `draft_for_occurrence`, re-link — the discarded draft and the slot would expire
+        unapproved. A slot cancelled by a PAUSE is already ended; `revive_paused` keeps it
+        from coming back for a discarded draft."""
         occ = (await self.refs_for_posts([post_id])).get(post_id)
-        if occ is None or occ.status not in (O.AWAITING_APPROVAL.value, O.SCHEDULED.value):
+        if occ is None or occ.status not in (
+            O.AWAITING_APPROVAL.value, O.SCHEDULED.value, O.GENERATING.value, O.PENDING_GENERATION.value,
+        ):
             return
         try:
             await self.skip(user_id=user_id, series_id=occ.series_id, occurrence_id=occ.id)

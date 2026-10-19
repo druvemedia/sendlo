@@ -138,6 +138,14 @@ class GmbPostResponse(BaseModel):
     # route layer, never a column here.
     series: GmbPostSeriesRef | None = None
 
+    # --- GMB-C2-2 (additive, read-only): the occurrence this draft was generated
+    # for, straight from the post's own column. It is written in the SAME commit as
+    # the draft (`GmbPostGenerationService.generate`), so it is present from the
+    # moment the draft exists — before the worker links the slot to it — and a client
+    # can tell the draft and the slot are the same work. NULL for an ordinary post.
+    # (A partial unique index allows at most one SUCCEEDED draft per occurrence.)
+    series_occurrence_id: UUID | None = None
+
     # --- GMB-12H-1 (additive, read-only): live Google post actions ---
     # Timestamps of the last confirmed in-place Google update and of the
     # confirmed unpublish. The resource id itself stays internal (excluded);

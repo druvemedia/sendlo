@@ -163,10 +163,35 @@ class GmbPostSeriesRepository:
         """One query for a whole page of posts (no N+1). Includes a draft whose
         occurrence link was set by generation (`series_occurrence_id`) OR by
         `post_id`."""
+        return {post_id: occ for post_id, (occ, _status) in (await self.occurrence_refs_for_posts(post_ids)).items()}
+
+    async def occurrence_refs_for_posts(
+        self, post_ids: list[uuid.UUID]
+    ) -> dict[uuid.UUID, tuple[GmbPostSeriesOccurrence, str]]:
+        """GMB-C2-2/C2-3: `post_id -> (occurrence, parent series status)` in ONE query.
+
+        A post is matched to its slot by EITHER link: the slot's `post_id` (set when
+        the worker links the draft) OR the post's own `series_occurrence_id` (written
+        in the same commit as the draft, so it exists before the link — closing the
+        window in which a just-written draft looked like an ordinary post). Both point
+        at the same slot by construction (only one SUCCEEDED draft per occurrence;
+        the worker only ever links that draft); if they ever disagreed, the slot's
+        own `post_id` link wins."""
         if not post_ids:
             return {}
-        stmt = select(Occ).where(Occ.post_id.in_(post_ids)).execution_options(populate_existing=True)
-        return {o.post_id: o for o in await self._session.scalars(stmt)}
+        A = GmbPostGenerationAttempt
+        stmt = (
+            select(A.id, Occ, GmbPostSeries.status)
+            .join(Occ, or_(Occ.post_id == A.id, Occ.id == A.series_occurrence_id))
+            .join(GmbPostSeries, GmbPostSeries.id == Occ.series_id)
+            .where(A.id.in_(post_ids))
+            .execution_options(populate_existing=True)
+        )
+        refs: dict[uuid.UUID, tuple[GmbPostSeriesOccurrence, str]] = {}
+        for post_id, occ, series_status in (await self._session.execute(stmt)).all():
+            if post_id not in refs or occ.post_id == post_id:
+                refs[post_id] = (occ, series_status)
+        return refs
 
     async def list_for_series(self, series_id: uuid.UUID, *, offset: int, limit: int, status: str | None = None):
         cond = [Occ.series_id == series_id] + ([Occ.status == status] if status else [])
@@ -233,11 +258,26 @@ class GmbPostSeriesRepository:
     async def revive_paused(self, series_id: uuid.UUID, *, pattern_version: int, min_lead: timedelta) -> int:
         """Resume: occurrences cancelled by a PAUSE whose slot is still safely in
         the future come back (their draft, if any, is kept). Strictly future —
-        never a backfill."""
+        never a backfill.
+
+        B1: a slot whose draft the owner DISCARDED while the series was paused stays
+        cancelled. Discarding a series draft gives up its slot (`on_post_discarded`
+        skips an active one); a paused slot is already ended, so it is simply never
+        revived — otherwise it would come back pointing at a discarded post (or, with
+        no `post_id` yet, regenerate into it through `draft_for_occurrence`, since the
+        one-SUCCEEDED-draft-per-occurrence index keeps that draft as the slot's only
+        draft) and then expire, counting toward the NO_APPROVALS breaker. Both links
+        are checked: the slot's `post_id` and the draft's own `series_occurrence_id`."""
+        A = GmbPostGenerationAttempt
+        has_discarded_draft = exists().where(
+            or_(A.id == Occ.post_id, A.series_occurrence_id == Occ.id),
+            A.status == "SUCCEEDED",
+            A.workflow_status == "DISCARDED",
+        )
         stmt = (
             update(Occ)
             .where(Occ.series_id == series_id, Occ.status == O.CANCELLED.value, Occ.failure_reason == "SERIES_PAUSED",
-                   Occ.scheduled_for > func.now() + min_lead)
+                   Occ.scheduled_for > func.now() + min_lead, ~has_discarded_draft)
             .values(
                 status=case((Occ.post_id.is_(None), O.PENDING_GENERATION.value), else_=O.AWAITING_APPROVAL.value),
                 schedule_id=None, failure_reason=None, failure_message=None, generation_lock_token=None,

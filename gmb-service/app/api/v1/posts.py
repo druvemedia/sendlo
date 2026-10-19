@@ -106,10 +106,23 @@ post_schedule_cancel_rate_limit = build_rate_limit_dependency(
 )
 
 
-def _series_ref(occ) -> GmbPostSeriesRef | None:
-    if occ is None:
+def _series_ref(ref) -> GmbPostSeriesRef | None:
+    """`ref` is `(occurrence, parent series status)` from `series_refs_for_posts`.
+    GMB-C2-3: carries the slot's own state and time (already loaded with it)."""
+    if ref is None:
         return None
-    return GmbPostSeriesRef(series_id=occ.series_id, occurrence_id=occ.id, occurrence_date=occ.occurrence_date)
+    occ, series_status = ref
+    return GmbPostSeriesRef(
+        series_id=occ.series_id,
+        occurrence_id=occ.id,
+        occurrence_date=occ.occurrence_date,
+        status=occ.status,
+        failure_reason=occ.failure_reason,
+        scheduled_local=occ.scheduled_local,
+        scheduled_for=occ.scheduled_for,
+        time_zone=occ.time_zone,
+        series_status=getattr(series_status, "value", series_status),
+    )
 
 
 async def _post_payload(row, schedules: GmbPostScheduleService, series: GmbPostSeriesService) -> dict:
@@ -119,7 +132,7 @@ async def _post_payload(row, schedules: GmbPostScheduleService, series: GmbPostS
     dto = GmbPostResponse.model_validate(row)
     schedule = await schedules.latest_for_post(row.id)
     dto.schedule = GmbPostScheduleResponse.model_validate(schedule) if schedule is not None else None
-    dto.series = _series_ref((await series.refs_for_posts([row.id])).get(row.id))
+    dto.series = _series_ref((await series.series_refs_for_posts([row.id])).get(row.id))
     return dto.model_dump(mode="json")
 
 
@@ -167,7 +180,7 @@ async def list_posts(
         view=view.value if view is not None else None,
     )
     latest = await schedules.latest_for_posts([p.id for p in posts])
-    refs = await series.refs_for_posts([p.id for p in posts])
+    refs = await series.series_refs_for_posts([p.id for p in posts])  # one query for the page
     items = []
     for p in posts:
         dto = GmbPostResponse.model_validate(p)
