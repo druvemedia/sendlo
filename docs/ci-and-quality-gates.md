@@ -131,7 +131,7 @@ So each place that talks to MinIO gets the value explicitly:
 | --- | --- | --- |
 | `minio` container | Compose | `${MINIO_ROOT_PASSWORD:?}` interpolation, from workflow `env:` |
 | auth-service / review-service **tests** | natively on the runner | `MINIO_SECRET_KEY=${{ env.MINIO_ROOT_PASSWORD }}` → `$GITHUB_ENV` |
-| admin-service job's **sibling containers** | Compose, `env_file` | `MINIO_SECRET_KEY=…` appended to the CI-generated `<svc>/.env`, only where that service's `.env.example` defines the key (today: auth-service) |
+| admin-service job's **sibling containers** | Compose, `env_file` | `MINIO_SECRET_KEY=…` appended to the CI-generated `<svc>/.env`, only where that service's `.env.example` defines the key (today: auth-service, review-service) |
 
 The sibling append mirrors `ADMIN_SERVICE_CREDENTIAL`'s (last occurrence
 wins). Without it, the sibling auth-service kept `.env.example`'s
@@ -145,7 +145,7 @@ reaches that path, which is why it went unnoticed.
 | --- | --- | --- | --- |
 | shared-lib-tests | `up -d --wait` | redis, rabbitmq | no |
 | service-tests (all) | `up -d --wait` | postgres, redis, rabbitmq, minio | no |
-| service-tests (admin-service) | `run --rm <svc> alembic upgrade head`, then `up -d --wait` | 8 siblings (+ infra via `depends_on`) | yes; generated from `.env.example` in the same step |
+| service-tests (admin-service) | `run --rm <svc> alembic upgrade head`, then `up -d --wait` | 9 siblings, incl. review-service (+ infra via `depends_on`) | yes; generated from `.env.example` in the same step |
 
 All use `$COMPOSE_FILES` and the default project name `sendlo`, and all
 need only `MINIO_ROOT_PASSWORD` from the environment. On failure, both

@@ -246,10 +246,17 @@ jobs:
       # placeholder and be rejected by the CI MinIO. Only appended where
       # .env.example already defines the key, so no other sibling gains a
       # setting it never had.
+      # review-service is a sibling for tests/test_review_admin_api.py
+      # (GAP-1/GAP-2): it proxies to review-service's real
+      # `/internal/review/*` API *and* reads/inserts `review.services` /
+      # `review.businesses` directly in the shared Postgres. Both depend on
+      # this loop — the container for the proxy calls, and its
+      # `alembic upgrade head` for the `review` schema (admin-service's own
+      # migration step below only creates `admin.*`).
       - name: (admin-service only) Prepare and start sibling services
         if: matrix.service == 'admin-service'
         run: |
-          for svc in auth-service payment-service usage-service notification-service analytics-service automation-service instagram-service whatsapp-service; do
+          for svc in auth-service payment-service usage-service notification-service analytics-service automation-service instagram-service whatsapp-service review-service; do
             cp "$svc/.env.example" "$svc/.env"
             echo "ADMIN_SERVICE_CREDENTIAL=${{ env.ADMIN_SERVICE_CREDENTIAL_CI }}" >> "$svc/.env"
             if grep -q '^MINIO_SECRET_KEY=' "$svc/.env.example"; then
@@ -257,17 +264,17 @@ jobs:
             fi
             docker compose ${{ env.COMPOSE_FILES }} run --rm "$svc" alembic upgrade head
           done
-          docker compose ${{ env.COMPOSE_FILES }} up -d --wait auth-service payment-service usage-service notification-service analytics-service automation-service instagram-service whatsapp-service
+          docker compose ${{ env.COMPOSE_FILES }} up -d --wait auth-service payment-service usage-service notification-service analytics-service automation-service instagram-service whatsapp-service review-service
 
       # docker-compose.override.yml already publishes auth/payment/analytics/
-      # automation/instagram on their usual dev ports; usage-service and
+      # automation/instagram/whatsapp/review on their usual dev ports; usage-service and
       # notification-service have none by design (see docker-compose.ci.yml),
       # hence the CI-only ports there — no docker-compose.ci.yml change is
       # needed for automation-service/instagram-service specifically, since
       # their dev ports (8017/8016) already exist in docker-compose.override.yml,
       # which is already part of ${{ env.COMPOSE_FILES }} for every job.
       #
-      # ADMIN_SERVICE_CREDENTIAL: the 7 sibling containers above already got
+      # ADMIN_SERVICE_CREDENTIAL: the sibling containers above already got
       # `ADMIN_SERVICE_CREDENTIAL_CI` appended to their own `.env` file in
       # the step above. admin-service itself runs natively here, not in a
       # container, so it needs the identical value supplied the same way
@@ -285,6 +292,7 @@ jobs:
             echo "AUTOMATION_SERVICE_URL=http://localhost:8017"
             echo "INSTAGRAM_SERVICE_URL=http://localhost:8016"
             echo "WHATSAPP_SERVICE_URL=http://localhost:8025"
+            echo "REVIEW_SERVICE_URL=http://localhost:8026"
             echo "ADMIN_SERVICE_CREDENTIAL=${{ env.ADMIN_SERVICE_CREDENTIAL_CI }}"
           } >> "$GITHUB_ENV"
 
