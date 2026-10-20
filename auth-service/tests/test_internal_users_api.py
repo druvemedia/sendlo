@@ -97,7 +97,7 @@ async def _seed_user(name: str = "Lifecycle User") -> uuid.UUID:
 @pytest.mark.asyncio
 async def test_admin_update_user_name_and_phone(client):
     user_id = await _seed_user()
-    unique_phone = f"+1415555{uuid.uuid4().int % 10000:04d}"
+    unique_phone = f"+9198{uuid.uuid4().int % 10**8:08d}"  # see _unique_phone in test_auth_api.py
 
     response = client.patch(
         f"/api/v1/internal/users/{user_id}", headers=_admin_headers(), json={"name": "Renamed", "phone": unique_phone}

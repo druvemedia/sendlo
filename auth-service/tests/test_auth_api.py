@@ -74,7 +74,9 @@ def _unique_email() -> str:
 
 
 def _unique_phone() -> str:
-    return f"+1415555{uuid.uuid4().int % 10000:04d}"
+    # 10^8-wide, disjoint from fixed +1415555xxxx numbers: API tests commit
+    # their users, so a 10k-wide range collided across tests (~9% per run).
+    return f"+9198{uuid.uuid4().int % 10**8:08d}"
 
 
 def _register_full_via_api(client, captured, *, name="Ada", password="correcthorse123"):
