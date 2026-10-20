@@ -2172,7 +2172,7 @@ All changes are additive response fields (no migration: every value comes from e
 
 | Field | Type | Meaning |
 |---|---|---|
-| `generation_attempts` | int | Generation tries made for this slot so far |
+| `generation_attempts` | int | Generation tries already made for this slot (incremented when a worker claims it, so while a retry waits it counts tries **used** — show "1 of 3 tries used", not "Attempt 1 of 3") |
 | `generation_claimed_at` | datetime \| null | When the current worker claim was taken (a stale-claim takeover refreshes it) |
 | `next_generation_at` | datetime \| null | Earliest time a failed try is retried |
 | `generation_max_attempts` | int (computed) | `GMB_POST_SERIES_GENERATION_MAX_ATTEMPTS` |
@@ -2190,10 +2190,16 @@ All changes are additive response fields (no migration: every value comes from e
 
 The claim token is never exposed. Clients must treat any other value as unknown.
 
+**Clocks (C2.1).** `generation_claimed_at` and `next_generation_at` are stamped on the **database** clock (`now()` / `db_now()`), and the worker's stale-claim recovery (`generation_claimed_at < now() - ttl`) and retry selection (`next_generation_at <= now()`) also use the database clock. `generation_state` is computed when the response is serialized, against the **API server's** clock (`utcnow()`). Clock skew between the two only shifts the moment a claim first reads `stale` (or a retry reads `queued`) relative to what the worker actually does — the cautious "taking longer" label may appear slightly early or late. It never makes a slot fail, and the worker's own decisions use the database clock alone.
+
 **C2-2 — stable post ↔ slot identity.** `GmbPostResponse.series_occurrence_id` (UUID \| null) is the slot a draft was written for, written in the SAME commit as the draft — so it exists before the worker links the slot to the post. Post → slot lookups (`series` on every post endpoint, and discard's slot handling) now match by either link: the slot's `post_id` or the draft's `series_occurrence_id` (they always agree; the slot's own link wins). At most one `SUCCEEDED` draft per occurrence is still enforced by `uq_gmb_post_attempts_series_occurrence_succeeded`. Client rule: a slot row is the same work as any post whose `series_occurrence_id` (or `series.occurrence_id`) equals the slot's `id` — show the post, not the slot.
 
 **C2-3 — `series` on a post gains the slot's state**, loaded in the same single query (no N+1): `status`, `failure_reason`, `scheduled_local`, `scheduled_for`, `time_zone`, and `series_status` (the parent series: `ACTIVE | PAUSED | COMPLETED | CANCELLED`). A client can tell whether the series will still schedule a draft without reading occurrences: `EXPIRED` / `SKIPPED` / `CANCELLED` slots never will; a `CANCELLED` slot with `failure_reason: "SERIES_PAUSED"` can only come back while `series_status` is `PAUSED` and `scheduled_for` is more than the generation lead (`GMB_POST_SERIES_MIN_GENERATION_LEAD_SECONDS`) away.
 
 **B1 — discard vs. pause/resume.** Discarding a series draft gives up its slot: besides `AWAITING_APPROVAL` / `SCHEDULED`, a slot found through the draft's `series_occurrence_id` that is still `PENDING_GENERATION` / `GENERATING` is now skipped too (`OWNER_SKIPPED`), so the worker can't link the discarded draft. A slot already cancelled by a pause stays cancelled on resume when its draft (by either link) is `DISCARDED` (`revive_paused`), instead of coming back pointing at the discarded post and then expiring into the `NO_APPROVALS` breaker. No new state or transition.
 
-Tests: `tests/test_gmb_post_series_c2.py`; `test_approve_endpoint_triggers_the_schedule_hook` asserts the extended `series` reference.
+What restore brings back (C2.1 wording): discarded while the series is **active**, the slot is skipped, so restore returns the draft only — the date never comes back. Discarded while the series is **paused**, the pause-cancelled slot is left as it is; the check above runs at resume time, so:
+- restored **before** resume, the draft is no longer `DISCARDED`, and resume revives the slot like any other paused slot (only if `scheduled_for` is still more than the generation lead away). A slot the draft was already linked to returns as `AWAITING_APPROVAL` with that draft. A never-linked slot returns as `PENDING_GENERATION`, and the worker links the restored draft (`draft_for_occurrence`) instead of writing a new one. Either way the draft must be approved again, exactly as after any resume;
+- restored **after** resume, the slot stays `CANCELLED` and restore returns the draft only.
+
+Tests: `tests/test_gmb_post_series_c2.py` (state, identity, B1 at the repository/service level); `tests/test_gmb_post_series_c2_http.py` (C2.1: `GET /gmb/posts/{id}` and the occurrences endpoint over HTTP, and the lost-link-CAS → discard → resume / restore-before-resume sequences); `test_approve_endpoint_triggers_the_schedule_hook` asserts the extended `series` reference.

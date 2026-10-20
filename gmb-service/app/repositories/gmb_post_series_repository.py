@@ -267,7 +267,12 @@ class GmbPostSeriesRepository:
         no `post_id` yet, regenerate into it through `draft_for_occurrence`, since the
         one-SUCCEEDED-draft-per-occurrence index keeps that draft as the slot's only
         draft) and then expire, counting toward the NO_APPROVALS breaker. Both links
-        are checked: the slot's `post_id` and the draft's own `series_occurrence_id`."""
+        are checked: the slot's `post_id` and the draft's own `series_occurrence_id`.
+
+        The check is made HERE, at resume time: a draft the owner RESTORED before
+        resuming is no longer discarded, so its slot is revived like any other (the
+        date comes back; a never-linked slot is then linked to that same draft by
+        `draft_for_occurrence`). Restored after resume, the slot stays cancelled."""
         A = GmbPostGenerationAttempt
         has_discarded_draft = exists().where(
             or_(A.id == Occ.post_id, A.series_occurrence_id == Occ.id),

@@ -80,7 +80,10 @@ async def test_fresh_chain_data_bearing_upgrade_downgrade_and_reupgrade():
     )
     await _q("insert into gmb.gmb_business_context (id, gmb_location_id, language) values (:i, :l, 'en')", i=ctx_id, l=location_id)
 
-    _alembic("upgrade", "head")
+    # Exactly this migration — not "head": later migrations were added on top of 10F,
+    # so "head" no longer means `d5f2a8c1e703` (and the downgrade below must undo 10F
+    # alone). `test_alembic_migration_graph` checks the pin is a real adjacent edge.
+    _alembic("upgrade", _HEAD)
     assert await _has_table() and await _has_context_column()
     assert (await _q("select version_num from gmb.alembic_version"))[0][0] == _HEAD
     # existing data is intact and the new column defaults to NULL
@@ -103,6 +106,6 @@ async def test_fresh_chain_data_bearing_upgrade_downgrade_and_reupgrade():
     assert (await _q("select workflow_status from gmb.gmb_post_generation_attempts where id=:i", i=post_id))[0][0] == "APPROVED"
     assert (await _q("select language from gmb.gmb_business_context where id=:i", i=ctx_id))[0][0] == "en"
 
-    _alembic("upgrade", "head")  # and back again
+    _alembic("upgrade", _HEAD)  # and back again
     assert await _has_table() and await _has_context_column()
     assert (await _q("select version_num from gmb.alembic_version"))[0][0] == _HEAD

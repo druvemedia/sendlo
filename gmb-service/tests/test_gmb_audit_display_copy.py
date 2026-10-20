@@ -24,12 +24,48 @@ from app.services.audit.engine import run_checks
 from app.services.audit.registry import Outcome
 
 #: The frontend's `src/lib/gmb-audit-copy.json` must hash to the same value (its test pins it too). Changing the
-#: copy means regenerating BOTH files and updating BOTH pins.
+#: copy means regenerating BOTH files and updating BOTH pins. The digest is of the file's canonical, LF-terminated bytes
+#: — exactly the blob Git stores (`.gitattributes` pins `eol=lf` for it).
 COPY_SHA256 = "2945b924b23a9bb10c4486960f3b9efa479284afa42d415599e3872a5899e47d"
 
 
+def _canonical(raw: bytes) -> bytes:
+    """The committed LF bytes of a checkout. The ONLY difference tolerated is a whole-file CRLF checkout (a Windows
+    clone made with `core.autocrlf=true` before the `eol=lf` attribute existed); mixed endings or a stray CR are
+    rejected, and every other byte must match the pin exactly."""
+    lf = raw.replace(b"\r\n", b"\n")
+    assert b"\r" not in lf, "display_copy.json contains a stray carriage return"
+    assert raw.count(b"\r\n") in (0, lf.count(b"\n")), "display_copy.json mixes CRLF and LF line endings"
+    return lf
+
+
 def test_copy_file_is_the_approved_shared_version():
-    assert hashlib.sha256(Path(D.COPY_PATH).read_bytes()).hexdigest() == COPY_SHA256
+    assert hashlib.sha256(_canonical(Path(D.COPY_PATH).read_bytes())).hexdigest() == COPY_SHA256
+
+
+def test_the_pin_is_line_ending_independent_but_still_exact():
+    lf = _canonical(Path(D.COPY_PATH).read_bytes())
+    crlf = lf.replace(b"\n", b"\r\n")
+    # The same approved copy, checked out either way, hashes to the one pinned digest…
+    assert hashlib.sha256(_canonical(lf)).hexdigest() == COPY_SHA256
+    assert hashlib.sha256(_canonical(crlf)).hexdigest() == COPY_SHA256
+    # …while any content change still fails, in either line-ending form.
+    edited = lf.replace(b"Looks good", b"Looks fine", 1)
+    assert edited != lf
+    assert hashlib.sha256(_canonical(edited)).hexdigest() != COPY_SHA256
+    assert hashlib.sha256(_canonical(edited.replace(b"\n", b"\r\n"))).hexdigest() != COPY_SHA256
+    # A partly converted file is never accepted as the approved one.
+    mixed = crlf[: crlf.index(b"\r\n") + 2] + lf.split(b"\n", 1)[1]  # first line CRLF, the rest LF
+    with pytest.raises(AssertionError, match="mixes CRLF and LF"):
+        _canonical(mixed)
+    with pytest.raises(AssertionError, match="stray carriage return"):
+        _canonical(lf.replace(b"\n", b"\r", 1))
+
+
+def test_git_checks_the_copy_out_with_lf_on_every_platform():
+    attributes = Path(__file__).resolve().parents[2] / ".gitattributes"
+    rules = attributes.read_text(encoding="utf-8").splitlines() if attributes.exists() else []
+    assert "gmb-service/app/services/audit/display_copy.json text eol=lf" in rules
 
 
 def test_every_catalogue_check_has_complete_copy_and_nothing_extra():

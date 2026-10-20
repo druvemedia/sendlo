@@ -27,6 +27,16 @@ Values (only for the two pre-draft statuses; ``None`` for every other status):
 A retry time that has already passed means the slot is claimable again, so it is
 ``queued``. Boundaries: a claim exactly ``ttl`` old is still ``running`` (the worker
 recovers claims strictly older than the TTL, `generation_claimed_at < now - ttl`).
+
+Clocks (GMB-C2.1): the inputs are stamped on the DATABASE clock — `claim_generation`
+and a stale takeover set `generation_claimed_at = now()`, `_generation_failed` sets
+`next_generation_at` from `db_now()`, and the worker's recovery and candidate
+selection compare against the database's `now()`. The caller passes ``now`` from the
+API server's clock (`utcnow()` in `GmbPostSeriesOccurrenceResponse`). Skew between
+the two only moves the instant a claim reads ``stale`` (or a retry reads ``queued``)
+relative to what the worker will actually do — at most a cautious "taking longer"
+label shown early or late; it never makes a slot fail, and the worker's own
+decisions use the database clock alone.
 """
 
 from __future__ import annotations

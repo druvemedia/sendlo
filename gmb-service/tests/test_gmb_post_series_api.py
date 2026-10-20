@@ -22,6 +22,7 @@ from app.db.session import database
 from app.main import app
 from sendlo_shared.redis import RedisClient
 from tests.fake_google_client import FakeGoogleBusinessProfileClient
+from tests.series_test_utils import start_date_in
 from tests.test_gmb_post_publish_api import _auth_header, _seed_enabled_location
 
 _LIMITS = (series_create_rate_limit, series_update_rate_limit, series_state_rate_limit, series_skip_rate_limit)
@@ -204,9 +205,11 @@ def test_timezone_fallback_and_missing():
     owner = uuid.uuid4()
     with TestClient(app) as client:
         seeded = _seed_enabled_location(owner, deps.google_client)
-        no_zone = {"frequency_unit": "DAY", "interval": 1, "local_time": "09:00", "start_date": str(TODAY)}
+        # The series falls back to the context's Asia/Kolkata, so its start date must be valid THERE.
+        start = start_date_in("Asia/Kolkata")
+        no_zone = {"frequency_unit": "DAY", "interval": 1, "local_time": "09:00", "start_date": str(start)}
         missing = client.post(f"/api/v1/gmb/locations/{seeded['location_id']}/post-series", json=no_zone, headers=_auth_header(owner))
-        assert missing.status_code == 422
+        assert missing.status_code == 422 and "time_zone is required" in missing.text
         client.put(f"/api/v1/gmb/locations/{seeded['location_id']}/context", json={"time_zone": "Asia/Kolkata"}, headers=_auth_header(owner))
         ok = client.post(f"/api/v1/gmb/locations/{seeded['location_id']}/post-series", json=no_zone, headers=_auth_header(owner))
     assert ok.status_code == 200 and ok.json()["data"]["time_zone"] == "Asia/Kolkata"

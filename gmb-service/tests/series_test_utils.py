@@ -26,7 +26,7 @@ from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_post_series_repository import GmbPostSeriesRepository
 from app.services.ai.post_input import GMBPostGenerationResult
-from app.services.series_recurrence import resolve_occurrence
+from app.services.series_recurrence import local_today, resolve_occurrence
 from app.workers.post_series_worker import build_series_service
 from sendlo_shared.redis import RedisClient
 from tests.image_test_utils import make_store
@@ -97,6 +97,20 @@ async def seed_location(session, *, enabled: bool = True, connected: bool = True
 
 def series_settings(**overrides) -> Settings:
     return schedule_settings(**overrides)
+
+
+def start_date_in(time_zone: str, *, now: datetime | None = None) -> date:
+    """A `start_date` that is valid for a series in `time_zone` whatever the clock.
+
+    The service rejects a start date before TODAY IN THE SERIES TIMEZONE, taken
+    from the DATABASE clock (`local_today(await db_now(), zone)` in `create`), so a
+    test must not use the runner's `date.today()` for a non-UTC series: for
+    Asia/Kolkata that date is "yesterday" every day from 18:30 to 24:00 UTC.
+    Tomorrow in the zone is always valid — even if the test crosses the zone's
+    midnight, or the runner's clock (the default `now`) differs from the database's
+    by less than a day. Pass the database's `now` where a session is at hand."""
+    now = now or datetime.now(timezone.utc)
+    return local_today(now, time_zone) + timedelta(days=1)
 
 
 async def graph(session, *, generator=None, store=None, settings=None, redis=None, image_service_factory=None):

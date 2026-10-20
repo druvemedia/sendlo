@@ -24,7 +24,7 @@ from app.models.business_context import GmbBusinessContext
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_post_series import GmbPostSeries, GmbPostSeriesOccurrence
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
-from tests.series_test_utils import graph, insert_occurrence, insert_series, seed_location, series_settings
+from tests.series_test_utils import graph, insert_occurrence, insert_series, seed_location, series_settings, start_date_in
 
 pytestmark = pytest.mark.asyncio
 
@@ -125,12 +125,30 @@ async def test_create_cta_uses_existing_structured_validation(db_session):
 async def test_create_timezone_defaults_from_context_then_422_if_absent(db_session):
     loc = await _loc(db_session)
     svc = await graph(db_session)
-    with pytest.raises(ValidationException):
-        await svc.create(user_id=loc.owner_id, location_id=loc.location_id, data=_create_data(time_zone=None))
+    # The series falls back to the context's Asia/Kolkata, so its start date must be valid THERE —
+    # on the database clock, which is the one `create` validates against.
+    from app.repositories.gmb_post_series_repository import GmbPostSeriesRepository
+
+    start = start_date_in("Asia/Kolkata", now=await GmbPostSeriesRepository(db_session).db_now())
+    with pytest.raises(ValidationException, match="time_zone is required"):
+        await svc.create(user_id=loc.owner_id, location_id=loc.location_id, data=_create_data(time_zone=None, start_date=start))
     db_session.add(GmbBusinessContext(gmb_location_id=loc.location_id, time_zone="Asia/Kolkata"))
     await db_session.flush()
-    row = await svc.create(user_id=loc.owner_id, location_id=loc.location_id, data=_create_data(time_zone=None))
-    assert row.time_zone == "Asia/Kolkata"
+    row = await svc.create(user_id=loc.owner_id, location_id=loc.location_id, data=_create_data(time_zone=None, start_date=start))
+    assert row.time_zone == "Asia/Kolkata" and row.start_date == start
+
+
+@pytest.mark.parametrize("utc_time", ["00:00", "12:00", "18:29", "18:30", "18:37", "23:59"])
+async def test_start_date_in_is_valid_in_the_series_timezone_at_any_utc_time(utc_time):
+    """Regression (C2.1): the runner's UTC date is "yesterday" in Asia/Kolkata from 18:30 UTC."""
+    from app.services.series_recurrence import local_today
+
+    hour, minute = map(int, utc_time.split(":"))
+    now = datetime(2026, 10, 20, hour, minute, tzinfo=timezone.utc)
+    kolkata_today = local_today(now, "Asia/Kolkata")
+    assert start_date_in("Asia/Kolkata", now=now) == kolkata_today + timedelta(days=1)
+    # Exactly the window the old `date.today()` start date fell into.
+    assert (now.date() < kolkata_today) == (utc_time >= "18:30")
 
 
 async def test_create_invalid_timezone_rejected(db_session):

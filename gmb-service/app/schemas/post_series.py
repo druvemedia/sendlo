@@ -170,6 +170,9 @@ class GmbPostSeriesOccurrenceResponse(BaseModel):
     # never estimate it. `generation_claimed_at` is when the CURRENT claim was taken
     # (a stale-claim takeover refreshes it); `next_generation_at` is the earliest
     # time a failed try is retried. The claim token is never exposed.
+    # `generation_attempts` counts tries already MADE (incremented when a worker
+    # claims the slot), so while a retry waits it is the number of tries used.
+    # Both timestamps are on the DATABASE clock (see `generation_state` below).
     generation_attempts: int = 0
     generation_claimed_at: datetime | None = None
     next_generation_at: datetime | None = None
@@ -186,7 +189,9 @@ class GmbPostSeriesOccurrenceResponse(BaseModel):
         PENDING_GENERATION / GENERATING (null otherwise) — see
         `app/services/series_generation_state.py`. Uses the deployment's real
         `GMB_POST_SERIES_CLAIM_TTL_SECONDS`, the same TTL the worker's stale-claim
-        recovery uses."""
+        recovery uses. `now` is the API server's clock while the claim/retry times
+        and the worker's recovery use the database clock; skew only shifts when
+        `stale` first appears (never a failure) — see that module's "Clocks" note."""
         return generation_state(
             status=self.status,
             generation_claimed_at=self.generation_claimed_at,
@@ -199,7 +204,7 @@ class GmbPostSeriesOccurrenceResponse(BaseModel):
     @property
     def generation_max_attempts(self) -> int:
         """The deployment's per-occurrence generation attempt limit
-        (`GMB_POST_SERIES_GENERATION_MAX_ATTEMPTS`), for "attempt N of M"."""
+        (`GMB_POST_SERIES_GENERATION_MAX_ATTEMPTS`), for "N of M tries used"."""
         return get_settings().gmb_post_series_generation_max_attempts
 
     model_config = ConfigDict(from_attributes=True)
