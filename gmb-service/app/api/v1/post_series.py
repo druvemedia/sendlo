@@ -10,7 +10,7 @@ Approval of a generated occurrence draft is NOT here: it is the existing
 
 import uuid
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query, Response
 
 from app.api.deps import get_current_user_id, get_post_series_service
 from app.core.redis import redis_client
@@ -22,6 +22,7 @@ from app.schemas.post_series import (
     GmbPostSeriesUpdateRequest,
 )
 from app.services.gmb_post_series_service import GmbPostSeriesService
+from app.services.series_idempotency import validate_key
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import ResponseMetadata, success_response
 
@@ -42,11 +43,24 @@ def _series(row) -> dict:
 async def create_series(
     location_id: uuid.UUID,
     body: GmbPostSeriesCreateRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: GmbPostSeriesService = Depends(get_post_series_service),
 ) -> dict:
-    row = await service.create(user_id=user_id, location_id=location_id, data=body.model_dump())
-    return success_response(message="Post series created", data=_series(row))
+    """Optional `Idempotency-Key` (see `app.services.series_idempotency`): with it, a resend of the
+    same request returns the ORIGINAL 200 response (same series id; `Idempotent-Replayed: true`) and
+    creates nothing; the same key with a different body is a 409 `IDEMPOTENCY_KEY_MISMATCH`.
+    Without it the request is processed as before — with no duplicate protection."""
+    key = validate_key(idempotency_key)
+    if key is None:
+        row = await service.create(user_id=user_id, location_id=location_id, data=body.model_dump())
+        return success_response(message="Post series created", data=_series(row))
+    result = await service.create_idempotent(user_id=user_id, location_id=location_id, data=body.model_dump(), idempotency_key=key)
+    response.status_code = result.status
+    if result.replayed:
+        response.headers["Idempotent-Replayed"] = "true"
+    return success_response(message="Post series created", data=result.body)
 
 
 @router.get("/gmb/locations/{location_id}/post-series")

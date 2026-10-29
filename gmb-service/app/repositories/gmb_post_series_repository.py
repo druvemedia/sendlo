@@ -26,7 +26,7 @@ from app.models.enums import (
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 from app.models.gmb_post_schedule import GmbPostSchedule
-from app.models.gmb_post_series import GmbPostSeries, GmbPostSeriesOccurrence
+from app.models.gmb_post_series import GmbPostSeries, GmbPostSeriesCreateKey, GmbPostSeriesOccurrence
 
 Occ = GmbPostSeriesOccurrence
 ACTIVE = S.ACTIVE.value
@@ -70,6 +70,28 @@ class GmbPostSeriesRepository:
         defaults = dict(status=ACTIVE, version=1, pattern_version=1, consecutive_failures=0, consecutive_unapproved=0)
         defaults.update(fields)
         row = GmbPostSeries(**defaults)
+        self._session.add(row)
+        await self._session.flush()
+        return row
+
+    # ======================================================= create idempotency
+    async def get_create_key(self, *, user_id: uuid.UUID, location_id: uuid.UUID, key_hash: str) -> GmbPostSeriesCreateKey | None:
+        """The committed record for this key in this scope, if any. `populate_existing` so a
+        row committed by a concurrent request since this session last looked is read fresh."""
+        return await self._session.scalar(
+            select(GmbPostSeriesCreateKey)
+            .where(
+                GmbPostSeriesCreateKey.user_id == user_id,
+                GmbPostSeriesCreateKey.gmb_location_id == location_id,
+                GmbPostSeriesCreateKey.key_hash == key_hash,
+            )
+            .execution_options(populate_existing=True)
+        )
+
+    async def insert_create_key(self, **fields) -> GmbPostSeriesCreateKey:
+        """Flushed at once, so the unique scope index is checked INSIDE the caller's
+        transaction (an `IntegrityError` here means a concurrent request won the key)."""
+        row = GmbPostSeriesCreateKey(**fields)
         self._session.add(row)
         await self._session.flush()
         return row

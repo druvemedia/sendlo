@@ -33,6 +33,7 @@ disconnected account pauses it too — never an automatic rediscovery.
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 from sqlalchemy import func
@@ -84,11 +85,28 @@ from app.services.series_recurrence import (
     validate_pattern,
     weekday_numbers,
 )
+from app.schemas.post_series import GmbPostSeriesResponse
+from app.services.series_idempotency import IdempotencyKeyMismatch, key_hash, request_fingerprint
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
 from sendlo_shared.logging import get_logger
 from sendlo_shared.utils import utcnow
 
 logger = get_logger("gmb-service.post_series")
+
+
+@dataclass(frozen=True)
+class SeriesCreateResult:
+    """An idempotent create's answer: the response `data` and status — the original ones on a replay."""
+
+    body: dict
+    status: int
+    replayed: bool
+
+
+@dataclass(frozen=True)
+class _CreateKey:
+    hash: str
+    fingerprint: str
 
 _PAUSE_MESSAGES = {
     "LOCATION_DISABLED": "This location is not enabled; enable it, then resume",
@@ -216,9 +234,44 @@ class GmbPostSeriesService:
 
     # ============================================================== owner: create
     async def create(self, *, user_id: uuid.UUID, location_id: uuid.UUID, data: dict) -> GmbPostSeries:
+        """Create WITHOUT an `Idempotency-Key` — unchanged behaviour, and NO duplicate protection:
+        a client that resends after a lost reply may create a second series."""
+        return await self._create(user_id=user_id, location_id=location_id, data=data, key=None)
+
+    async def create_idempotent(
+        self, *, user_id: uuid.UUID, location_id: uuid.UUID, data: dict, idempotency_key: str
+    ) -> SeriesCreateResult:
+        """Create with an `Idempotency-Key` (already validated by `validate_key`). The first
+        request with a key creates the series and records it in the SAME transaction; a later one
+        with the same key and the same request replays that original response (same series id) and
+        creates nothing; the same key with a different request is `IdempotencyKeyMismatch` (409).
+        Only a COMMITTED create is ever recorded — a refused or rolled-back one leaves the key unused."""
+        key = _CreateKey(hash=key_hash(idempotency_key), fingerprint=request_fingerprint(data))
+        return await self._create(user_id=user_id, location_id=location_id, data=data, key=key)
+
+    async def _replay(self, user_id: uuid.UUID, location_id: uuid.UUID, key: "_CreateKey") -> SeriesCreateResult | None:
+        record = await self._series.get_create_key(user_id=user_id, location_id=location_id, key_hash=key.hash)
+        if record is None:
+            return None
+        if record.request_fingerprint != key.fingerprint:
+            raise IdempotencyKeyMismatch()
+        return SeriesCreateResult(body=record.response_body, status=record.response_status, replayed=True)
+
+    async def _create(self, *, user_id: uuid.UUID, location_id: uuid.UUID, data: dict, key: "_CreateKey | None"):
+        # Ownership is checked on EVERY request, replays included: a key never reveals another
+        # owner's series (and the record's scope includes the user and the location anyway).
         location = await self._locations.get_owned_by_user(location_id=location_id, user_id=user_id, now=utcnow())
         if location is None:
             raise NotFoundException("Google Business Profile location not found")
+        # A plain value, not `location.id`: a rollback below expires every loaded instance (even with
+        # `expire_on_commit=False`), and touching an expired attribute in an async session is a lazy
+        # load that fails (`MissingGreenlet`) — exactly where the race path re-reads the winner.
+        owned_location_id = location.id
+        # A replay answers BEFORE any validation: the original request was valid when it ran, and
+        # re-validating now (a start date since passed, the cap reached by this very series, a
+        # location since disabled) would wrongly refuse a request that already succeeded.
+        if key is not None and (replay := await self._replay(user_id, owned_location_id, key)) is not None:
+            return replay
         reason, _account = await self._eligibility(location)
         if reason:
             raise ConflictException(_PAUSE_MESSAGES[reason])
@@ -251,6 +304,18 @@ class GmbPostSeriesService:
 
         # Atomic active-series cap: the count is only meaningful under this row lock.
         await self._series.lock_location(location.id)
+        if key is not None:
+            # Under the location lock: a concurrent request with the same key that committed while
+            # this one was validating is seen here (each statement reads the latest committed data),
+            # so it is replayed instead of creating a second series.
+            try:
+                replay = await self._replay(user_id, owned_location_id, key)
+            except IdempotencyKeyMismatch:
+                await self._db.rollback()
+                raise
+            if replay is not None:
+                await self._db.rollback()  # nothing was written; releases the lock
+                return replay
         limit = self._settings.gmb_post_series_active_limit_per_location
         if await self._series.count_active_for_location(location.id) >= limit:
             raise ConflictException(f"A location can have at most {limit} active recurring series; pause or cancel one first")
@@ -263,9 +328,33 @@ class GmbPostSeriesService:
             topic_mode=mode, topic=topic, details=details, cta_text=_clean(tpl.get("cta_text")),
             cta_action_type=cta_action, cta_url=tpl.get("cta_url"), approval_mode=approval_mode,
         )
+        result: SeriesCreateResult | None = None
+        if key is not None:
+            await self._db.refresh(row)  # server-default timestamps, so the stored body is the real response
+            body = GmbPostSeriesResponse.from_row(row).model_dump(mode="json")
+            try:
+                # Same transaction as the series: both commit together or neither does.
+                await self._series.insert_create_key(
+                    user_id=user_id, gmb_location_id=owned_location_id, key_hash=key.hash, request_fingerprint=key.fingerprint,
+                    series_id=row.id, response_status=200, response_body=body,
+                )
+            except IntegrityError:
+                # The unique scope index caught a concurrent winner the lock did not (defence in
+                # depth — e.g. under REPEATABLE READ, where the re-check above reads the transaction's
+                # old snapshot): roll back this request's series FIRST, then read the committed winner
+                # in a fresh transaction and answer as it (or 409 on a different body).
+                await self._db.rollback()
+                replay = await self._replay(user_id, owned_location_id, key)
+                if replay is not None:
+                    return replay
+                raise ConflictException("This request is already being processed; retry it with the same Idempotency-Key")
+            result = SeriesCreateResult(body=body, status=200, replayed=False)
         await self._db.commit()
-        logger.info("gmb_post_series.created", extra={"series_id": str(row.id), "location_id": str(location.id)})
-        return row
+        logger.info(
+            "gmb_post_series.created",
+            extra={"series_id": str(row.id), "location_id": str(location.id), "idempotent": key is not None},
+        )
+        return result if result is not None else row
 
     # ============================================================== owner: reads
     async def get(self, *, user_id: uuid.UUID, series_id: uuid.UUID) -> GmbPostSeries:

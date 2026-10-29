@@ -38,8 +38,8 @@ compare-and-swap claim (PENDING_GENERATION -> GENERATING), never a Redis lock.
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, SmallInteger, String, Text
-from sqlalchemy.dialects.postgresql import ARRAY, UUID as PG_UUID
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, SmallInteger, String, Text, func
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -137,4 +137,42 @@ class GmbPostSeriesOccurrence(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Index("ix_gmb_post_series_occurrences_series_date_desc", "series_id", occurrence_date.desc()),
         Index("ix_gmb_post_series_occurrences_post_id", "post_id"),
         Index("ix_gmb_post_series_occurrences_schedule_id", "schedule_id"),
+    )
+
+
+class GmbPostSeriesCreateKey(Base, UUIDPrimaryKeyMixin):
+    """Idempotency record for ONE successful series creation (`Idempotency-Key` on
+    `POST /gmb/locations/{id}/post-series`). See `app.services.series_idempotency`.
+
+    Written in the SAME transaction as the series it created, so it exists exactly when that
+    series does: a rolled-back create leaves no record behind (the key stays usable), and a
+    committed one can always be replayed. Scope = (user_id, gmb_location_id, key_hash), unique —
+    the database, not a lock, is the final guarantee that one key creates at most one series.
+
+    `key_hash` is the SHA-256 of the key (the key itself is never stored). `response_body` is the
+    exact `data` the original 200 returned, replayed verbatim (the original series id and
+    snapshot — the series' current state is read with GET). Retention: kept for the life of the
+    series (cascade-deleted with it); there is no purge job, and any future one must keep at least
+    30 days.
+    """
+
+    __tablename__ = "gmb_post_series_create_keys"
+
+    # auth-service user id — no cross-schema FK (same convention as `GmbPostSeries.created_by_user_id`).
+    user_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    gmb_location_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey(f"{Base.metadata.schema}.gmb_locations.id", ondelete="CASCADE"), nullable=False
+    )
+    key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_fingerprint: Mapped[str] = mapped_column(String(80), nullable=False)
+    series_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey(f"{Base.metadata.schema}.gmb_post_series.id", ondelete="CASCADE"), nullable=False
+    )
+    response_status: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    response_body: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        Index("uq_gmb_post_series_create_keys_scope", "user_id", "gmb_location_id", "key_hash", unique=True),
+        Index("ix_gmb_post_series_create_keys_series_id", "series_id"),
     )
