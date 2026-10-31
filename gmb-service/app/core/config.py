@@ -444,6 +444,63 @@ class Settings(BaseServiceSettings):
         default=20, alias="GMB_LOGO_UPLOAD_RATE_LIMIT_PER_HOUR"
     )
 
+    # --- GMB-PHOTOS-1: owner-uploaded business photos, published to the location's
+    # Google media (`accounts.locations.media`, uploaded from BYTES — no public URL).
+    # Off by default: uploads are refused and the worker makes no Google call. ---
+    gmb_location_photos_enabled: bool = Field(default=False, alias="GMB_LOCATION_PHOTOS_ENABLED")
+    # A PRIVATE bucket of its own (never the public thumbnail bucket, never the logo bucket).
+    minio_gmb_location_photos_bucket: str = Field(
+        default="gmb-location-photos", alias="MINIO_GMB_LOCATION_PHOTOS_BUCKET"
+    )
+    # Files per upload request. Nginx caps a request body at 20 MB
+    # (infra/nginx/nginx.conf), so clients send larger sets as several batches.
+    gmb_location_photo_max_files_per_batch: int = Field(
+        default=10, ge=1, le=50, alias="GMB_LOCATION_PHOTO_MAX_FILES_PER_BATCH"
+    )
+    # Raw bytes accepted per file (enforced while streaming). The STORED/uploaded
+    # file is a re-encoded JPEG that must satisfy Google's own limits below.
+    gmb_location_photo_upload_max_bytes: int = Field(
+        default=15 * 1024 * 1024, alias="GMB_LOCATION_PHOTO_UPLOAD_MAX_BYTES"
+    )
+    # Longest side accepted on input (header check, before any decode) and stored (shrink-only).
+    gmb_location_photo_max_input_dimension: int = Field(
+        default=10000, alias="GMB_LOCATION_PHOTO_MAX_INPUT_DIMENSION"
+    )
+    gmb_location_photo_max_dimension: int = Field(default=3072, alias="GMB_LOCATION_PHOTO_MAX_DIMENSION")
+    # Google Business Profile photo requirements (JPG/PNG, 10 KB - 5 MB, >= 250 px).
+    gmb_location_photo_min_dimension: int = Field(default=250, ge=250, alias="GMB_LOCATION_PHOTO_MIN_DIMENSION")
+    gmb_location_photo_min_bytes: int = Field(default=10_240, ge=10_240, alias="GMB_LOCATION_PHOTO_MIN_BYTES")
+    gmb_location_photo_max_bytes: int = Field(
+        default=5 * 1024 * 1024, le=5 * 1024 * 1024, alias="GMB_LOCATION_PHOTO_MAX_BYTES"
+    )
+    gmb_location_photo_upload_rate_limit_per_hour: int = Field(
+        default=30, alias="GMB_LOCATION_PHOTO_UPLOAD_RATE_LIMIT_PER_HOUR"
+    )
+    # Byte upload to Google's media upload endpoint (`media:startUpload` -> this).
+    gmb_media_upload_base_url: str = Field(
+        default="https://mybusiness.googleapis.com/upload/v1/media", alias="GMB_MEDIA_UPLOAD_BASE_URL"
+    )
+    gmb_media_upload_timeout_seconds: float = Field(default=60.0, alias="GMB_MEDIA_UPLOAD_TIMEOUT_SECONDS")
+    # Worker (`app/workers/location_photo_worker.py`).
+    gmb_location_photo_poll_interval_seconds: float = Field(
+        default=10.0, alias="GMB_LOCATION_PHOTO_POLL_INTERVAL_SECONDS"
+    )
+    gmb_location_photo_batch_size: int = Field(default=10, ge=1, alias="GMB_LOCATION_PHOTO_BATCH_SIZE")
+    gmb_location_photo_concurrency: int = Field(default=2, ge=1, alias="GMB_LOCATION_PHOTO_CONCURRENCY")
+    # A claim older than this belongs to a dead worker. Must exceed one full run:
+    # token refresh + startUpload + byte upload + create (HTTP timeouts above).
+    gmb_location_photo_claim_ttl_seconds: int = Field(
+        default=300, ge=120, alias="GMB_LOCATION_PHOTO_CLAIM_TTL_SECONDS"
+    )
+    # Automatic attempts for TRANSIENT failures before a create was sent (429/5xx/network).
+    gmb_location_photo_max_attempts: int = Field(default=3, ge=1, le=10, alias="GMB_LOCATION_PHOTO_MAX_ATTEMPTS")
+    gmb_location_photo_retry_base_seconds: int = Field(default=60, ge=1, alias="GMB_LOCATION_PHOTO_RETRY_BASE_SECONDS")
+    gmb_location_photo_sync_max_pages: int = Field(default=10, ge=1, le=50, alias="GMB_LOCATION_PHOTO_SYNC_MAX_PAGES")
+    # Sendlo's private copy is deleted this long after the photo is on Google (or removed).
+    gmb_location_photo_local_retention_days: int = Field(
+        default=30, ge=1, alias="GMB_LOCATION_PHOTO_LOCAL_RETENTION_DAYS"
+    )
+
     # --- GMB-11G: owner service catalog (Sendlo-owned, never written to Google) ---
     # Sendlo product limit on owner-entered services per location (all rows,
     # active or not), same convention as GMB_POST_SERIES_ACTIVE_LIMIT_PER_LOCATION.

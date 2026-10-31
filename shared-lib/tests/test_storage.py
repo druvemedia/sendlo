@@ -320,3 +320,37 @@ async def test_stat_reports_size_and_content_type_and_never_raises():
     info = await storage.stat(key="thumbnails/x.jpg")
     assert (info.size, info.content_type) == (1234, "image/jpeg")
     assert await storage.stat(key="boom") is None  # absent/unreadable => None, nothing leaked
+
+
+# --- GMB-PHOTOS-1: exists (tri-state, to CONFIRM a delete) ---------------
+@pytest.mark.asyncio
+async def test_exists_is_true_false_or_undetermined_and_never_raises():
+    from types import SimpleNamespace
+
+    from minio.error import S3Error
+
+    def s3(code):
+        return S3Error(None, code, "msg", "res", "req", "host")
+
+    outcomes = {
+        "present": SimpleNamespace(size=1),
+        "gone": s3("NoSuchKey"),
+        "no-bucket": s3("NoSuchBucket"),
+        "denied": s3("AccessDenied"),
+        "network": ConnectionError("timed out: secret internals"),
+    }
+
+    class _C:
+        def stat_object(self, bucket, key):
+            result = outcomes[key]
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+    storage = _storage()
+    storage._client = _C()
+    assert await storage.exists(key="present") is True
+    assert await storage.exists(key="gone") is False
+    assert await storage.exists(key="no-bucket") is False
+    assert await storage.exists(key="denied") is None  # an error is NOT proof of absence
+    assert await storage.exists(key="network") is None

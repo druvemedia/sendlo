@@ -17,6 +17,7 @@ from app.models.gmb_owner_service import GmbOwnerService
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 from app.models.gmb_post_google_action import GmbPostGoogleActionRecord
 from app.models.gmb_post_schedule import GmbPostSchedule
+from app.models.gmb_location_photo import GmbLocationPhoto, GmbLocationPhotoBatch
 from app.models.gmb_post_series import GmbPostSeries, GmbPostSeriesCreateKey, GmbPostSeriesOccurrence
 from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
 from app.models.gmb_review import GmbReview
@@ -34,6 +35,8 @@ __all__ = [
     "GmbAutomationSettings",
     "GmbBusinessContext",
     "GmbLocation",
+    "GmbLocationPhoto",
+    "GmbLocationPhotoBatch",
     "GmbOwnerService",
     "GmbPostGenerationAttempt",
     "GmbPostAutomationConsent",

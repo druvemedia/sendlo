@@ -44,6 +44,10 @@ class FakeMinio:
         self.uploads = 0
         self.deleted: list[str] = []
         self.fail_upload = False
+        # GMB-PHOTOS-1 delete-confirmation knobs (default: a real delete).
+        self.delete_raises = False  # the delete call itself errors
+        self.delete_is_noop = False  # returns normally but the object stays
+        self.exists_answer = "real"  # "real" | None (undetermined) | Exception | "hang"
 
     async def upload(self, *, key, data, content_type):
         await self.store(key=key, data=data, content_type=content_type)
@@ -71,7 +75,23 @@ class FakeMinio:
 
     async def delete(self, *, key):
         self.deleted.append(key)
-        self.objects.pop(key, None)
+        if self.delete_raises:
+            raise RuntimeError("minio down: secret-credential-should-not-leak")
+        if not self.delete_is_noop:
+            self.objects.pop(key, None)
+
+    async def exists(self, *, key):
+        """Mirrors `MinioObjectStorage.exists`: True / False / None (undetermined)."""
+        answer = self.exists_answer
+        if answer == "real":
+            return key in self.objects
+        if answer == "hang":
+            import asyncio
+
+            await asyncio.sleep(3600)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
 
 def make_store(settings: Settings | None = None) -> tuple[MinioPostImageStore, FakeMinio]:

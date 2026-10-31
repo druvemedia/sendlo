@@ -10,7 +10,11 @@ from app.services.audit.collector import _AUDIT_GOOGLE_METHODS
 from app.services.google_client import GoogleBusinessProfileClient
 
 ROOT = Path(__file__).resolve().parents[1] / "app"
-WRITE_METHODS = {"create_local_post", "patch_local_post", "delete_local_post", "update_review_reply"}
+WRITE_METHODS = {
+    "create_local_post", "patch_local_post", "delete_local_post", "update_review_reply",
+    # GMB-PHOTOS-1: location media writes.
+    "start_media_upload", "upload_media_bytes", "create_location_media", "delete_location_media",
+}
 AUDIT_FILES = [
     *sorted((ROOT / "services" / "audit").rglob("*.py")),
     ROOT / "services" / "gmb_audit_service.py",

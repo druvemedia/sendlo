@@ -16,14 +16,14 @@ Related: [configuration reference](configuration-reference.md) ·
 
 ## 1. Process inventory (`docker-compose.yml`)
 
-48 Compose services:
+49 Compose services:
 
 | Kind | Count | Names |
 |---|---|---|
 | Infrastructure | 4 | `postgres` (16-alpine), `redis` (7-alpine, AOF on), `rabbitmq` (3.13-management), `minio` (pinned release) |
 | Edge | 1 | `nginx` (1.27-alpine). The only port published in production mode: `${NGINX_HTTP_PORT:-8010}:80` |
 | HTTP APIs | 12 | `auth-service`, `instagram-service`, `automation-service`, `webhook-service`, `payment-service`, `analytics-service`, `admin-service`, `usage-service`, `notification-service`, `gmb-service`, `whatsapp-service`, `review-service` |
-| Workers | 31 | Listed with roles in [00-current-state §5](../architecture/00-current-state.md#5-background-workers) |
+| Workers | 32 | Listed with roles in [00-current-state §5](../architecture/00-current-state.md#5-background-workers) |
 
 - Every API container runs `uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers
   --forwarded-allow-ips=*` (each service's `Dockerfile`). Read §6.3 before relying on client IPs.

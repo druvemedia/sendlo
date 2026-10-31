@@ -21,10 +21,14 @@ from dataclasses import dataclass
 
 from minio import Minio
 from minio.deleteobjects import DeleteObject
+from minio.error import S3Error
 
 from sendlo_shared.logging import get_logger
 
 logger = get_logger("sendlo_shared.storage")
+
+# S3/MinIO error codes that authoritatively mean "the object is not there".
+_ABSENT_CODES = frozenset({"NoSuchKey", "NoSuchObject", "NoSuchBucket"})
 
 
 def bucket_read_only_policy(bucket: str) -> str:
@@ -139,6 +143,24 @@ class MinioObjectStorage:
         except Exception:  # noqa: BLE001 - missing/unreadable => "not there"
             return None
         return ObjectInfo(size=int(info.size), content_type=getattr(info, "content_type", None))
+
+    async def exists(self, *, key: str) -> bool | None:
+        """Tri-state existence check, for callers that must CONFIRM a delete (unlike
+        `stat`, which folds "absent" and "lookup failed" into one `None`): `True` when
+        MinIO returned the object's metadata, `False` only on MinIO's authoritative
+        "no such key/bucket" answer, `None` when it could not be determined (network,
+        auth, any other error). Never raises; never logs a private bucket's key."""
+        try:
+            await asyncio.to_thread(self._client.stat_object, self._bucket, key)
+            return True
+        except S3Error as exc:
+            if exc.code in _ABSENT_CODES:
+                return False
+            logger.warning("storage.exists_failed", extra={**self._log_context(key), "code": exc.code})
+            return None
+        except Exception:  # noqa: BLE001 - undetermined, never surfaced
+            logger.warning("storage.exists_failed", extra=self._log_context(key))
+            return None
 
     async def store(self, *, key: str, data: bytes, content_type: str) -> None:
         """Uploads without returning any URL — the write path for a PRIVATE

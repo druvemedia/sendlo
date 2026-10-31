@@ -58,6 +58,7 @@ Defaults are the **code** defaults. A deployment's `.env` may differ.
 | `GMB_REPLY_AI_PROVIDER`, `GMB_POST_AI_PROVIDER`, `GMB_AUDIT_AI_PROVIDER` | gmb | `template` | `template`/`none` are deterministic (no AI call). Any other value means "remote": provider chain and models come from review-service's Super Admin AI configuration; only the API keys (`GMB_OPENAI_API_KEY`, `GMB_GEMINI_API_KEY`, `GMB_XAI_API_KEY`) are local. |
 | `GMB_POST_IMAGE_MODE` | gmb | `off` | `off`: no post images are generated. Remote mode uses Super Admin's central image configuration. Needs `MINIO_*` and a reachable `GMB_POST_IMAGE_PUBLIC_BASE_URL`. |
 | `GMB_POST_AUTO_APPROVAL_ENABLED` | gmb | `false` | Global kill switch for consented auto-approval of series posts. Off: the system never approves; already auto-approved schedules fail at fire time. |
+| `GMB_LOCATION_PHOTOS_ENABLED` | gmb | `false` | GMB-PHOTOS-1 business photos. Off: `POST /gmb/locations/{id}/photos`, retry, Google delete and sync return `409 FEATURE_DISABLED`; `gmb-location-photo-worker` makes no Google call (it still runs the photo retention sweeps). Listing, preview and local delete stay available. Needs `MINIO_*`. |
 | `GMB_AUDIT_PERFORMANCE_ENABLED` | gmb | `false` | Off: the audit's Performance domain is `UNAVAILABLE` / `INSUFFICIENT_DATA` (never a zero score). Turn on only after the Performance API is enabled in the Google Cloud project. |
 | `GMB_AUDIT_VERIFICATION_ENABLED`, `GMB_AUDIT_PLACE_ACTIONS_ENABLED` | gmb | `true` | Off: those audit collectors are skipped. |
 | `GMB_AUDIT_SCHEDULES_ENABLED` | gmb | `false` | Off: creating/resuming a schedule returns `409 SCHEDULES_DISABLED`; the worker queues no scheduled runs; existing schedules are untouched. |
@@ -288,7 +289,7 @@ Source: [`automation-service/app/core/config.py`](../../automation-service/app/c
 | `REQUIRE_INSTAGRAM_CONNECTION` | bool | `true` |  | yes |
 | `CAPABILITY_EVENTS_QUEUE` | str | `"capability_events"` |  | yes |
 
-### `gmb-service` — 165 service-specific settings (81 absent from `.env.example`)
+### `gmb-service` — 185 service-specific settings (81 absent from `.env.example`)
 
 Source: [`gmb-service/app/core/config.py`](../../gmb-service/app/core/config.py) (each field's comment there explains what it controls).
 
@@ -384,6 +385,26 @@ Source: [`gmb-service/app/core/config.py`](../../gmb-service/app/core/config.py)
 | `GMB_LOGO_MAX_DIMENSION` | int | `512` |  | **no** |
 | `GMB_LOGO_MIN_DIMENSION` | int | `16` |  | **no** |
 | `GMB_LOGO_UPLOAD_RATE_LIMIT_PER_HOUR` | int | `20` |  | **no** |
+| `GMB_LOCATION_PHOTOS_ENABLED` | bool | `false` |  | yes |
+| `MINIO_GMB_LOCATION_PHOTOS_BUCKET` | str | `"gmb-location-photos"` |  | yes |
+| `GMB_LOCATION_PHOTO_MAX_FILES_PER_BATCH` | int | `10` |  | yes |
+| `GMB_LOCATION_PHOTO_UPLOAD_MAX_BYTES` | int | `15728640` |  | yes |
+| `GMB_LOCATION_PHOTO_MAX_INPUT_DIMENSION` | int | `10000` |  | yes |
+| `GMB_LOCATION_PHOTO_MAX_DIMENSION` | int | `3072` |  | yes |
+| `GMB_LOCATION_PHOTO_MIN_DIMENSION` | int | `250` |  | yes |
+| `GMB_LOCATION_PHOTO_MIN_BYTES` | int | `10240` |  | yes |
+| `GMB_LOCATION_PHOTO_MAX_BYTES` | int | `5242880` |  | yes |
+| `GMB_LOCATION_PHOTO_UPLOAD_RATE_LIMIT_PER_HOUR` | int | `30` |  | yes |
+| `GMB_MEDIA_UPLOAD_BASE_URL` | str | `"https://mybusiness.googleapis.com/upload/v1/media"` |  | yes |
+| `GMB_MEDIA_UPLOAD_TIMEOUT_SECONDS` | float | `60.0` |  | yes |
+| `GMB_LOCATION_PHOTO_POLL_INTERVAL_SECONDS` | float | `10.0` |  | yes |
+| `GMB_LOCATION_PHOTO_BATCH_SIZE` | int | `10` |  | yes |
+| `GMB_LOCATION_PHOTO_CONCURRENCY` | int | `2` |  | yes |
+| `GMB_LOCATION_PHOTO_CLAIM_TTL_SECONDS` | int | `300` |  | yes |
+| `GMB_LOCATION_PHOTO_MAX_ATTEMPTS` | int | `3` |  | yes |
+| `GMB_LOCATION_PHOTO_RETRY_BASE_SECONDS` | int | `60` |  | yes |
+| `GMB_LOCATION_PHOTO_SYNC_MAX_PAGES` | int | `10` |  | yes |
+| `GMB_LOCATION_PHOTO_LOCAL_RETENTION_DAYS` | int | `30` |  | yes |
 | `GMB_OWNER_SERVICES_MAX_PER_LOCATION` | int | `100` |  | **no** |
 | `GMB_OWNER_SERVICES_WRITE_RATE_LIMIT_PER_MINUTE` | int | `30` |  | **no** |
 | `GMB_POST_PUBLISH_LOCK_TTL_MARGIN_SECONDS` | int | `40` |  | **no** |

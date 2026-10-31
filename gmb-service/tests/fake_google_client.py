@@ -6,6 +6,7 @@ enough to exercise `GmbOAuthService`/`LocationService` end to end.
 """
 
 import uuid
+from datetime import datetime, timezone
 
 from sendlo_shared.exceptions import ExternalServiceException
 
@@ -168,6 +169,20 @@ class FakeGoogleBusinessProfileClient:
         self.action_link_pages: list = []
         self.action_type_pages: list = []
         self.audit_call_log: list[str] = []
+        # --- GMB-PHOTOS-1: location media (startUpload -> bytes -> create; delete; list).
+        # Each `*_queue` is a list of (value | Exception) consumed one per call; an empty
+        # queue succeeds realistically. `media_call_log` records (method, detail) in order.
+        self.start_media_upload_queue: list = []
+        self.upload_media_bytes_queue: list = []
+        self.create_location_media_queue: list = []
+        self.delete_location_media_queue: list = []
+        # media_name -> queue of (dict | Exception); empty -> {"name": media_name, "mediaFormat": "PHOTO"}
+        self.get_location_media_queue: dict[str, list] = {}
+        self.location_media_pages: list = []  # [(items, next_token) | Exception]
+        self.media_call_log: list[tuple[str, str]] = []
+        self.uploaded_media_bytes: list[bytes] = []
+        self.created_media: list[dict] = []
+        self.media_access_tokens: list[str] = []
 
     async def close(self) -> None:
         pass
@@ -343,6 +358,55 @@ class FakeGoogleBusinessProfileClient:
                 raise item
         return None
 
+
+    # ------------------------------------------------------------------ GMB-PHOTOS-1
+    def _media_next(self, queue: list, default):
+        if queue:
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        return default
+
+    async def start_media_upload(self, *, access_token: str, location_resource: str) -> str:
+        self.media_call_log.append(("start_media_upload", location_resource))
+        self.media_access_tokens.append(access_token)
+        return self._media_next(self.start_media_upload_queue, f"upload-ref-{uuid.uuid4().hex[:12]}")
+
+    async def upload_media_bytes(self, *, access_token: str, upload_resource: str, data: bytes, content_type: str) -> None:
+        self.media_call_log.append(("upload_media_bytes", upload_resource))
+        self.media_access_tokens.append(access_token)
+        self._media_next(self.upload_media_bytes_queue, None)
+        self.uploaded_media_bytes.append(data)
+
+    async def create_location_media(
+        self, *, access_token: str, location_resource: str, upload_resource: str, category: str
+    ) -> dict:
+        self.media_call_log.append(("create_location_media", category))
+        self.media_access_tokens.append(access_token)
+        default = {
+            "name": f"{location_resource}/media/fake-{len(self.created_media) + 1}",
+            "mediaFormat": "PHOTO", "locationAssociation": {"category": category},
+            "createTime": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        }
+        item = self._media_next(self.create_location_media_queue, default)
+        self.created_media.append(item)
+        return item
+
+    async def delete_location_media(self, *, access_token: str, media_name: str) -> None:
+        self.media_call_log.append(("delete_location_media", media_name))
+        self._media_next(self.delete_location_media_queue, None)
+
+    async def get_location_media(self, *, access_token: str, media_name: str) -> dict:
+        self.media_call_log.append(("get_location_media", media_name))
+        return self._media_next(self.get_location_media_queue.setdefault(media_name, []),
+                                {"name": media_name, "mediaFormat": "PHOTO"})
+
+    async def list_location_media_page(
+        self, *, access_token: str, location_resource: str, page_size: int = 100, page_token: str | None = None
+    ) -> tuple[list[dict], str | None]:
+        self.media_call_log.append(("list_location_media_page", page_token or ""))
+        return self._media_next(self.location_media_pages, ([], None))
 
     # ------------------------------------------------------------------ audit
     def _audit(self, name: str, value):

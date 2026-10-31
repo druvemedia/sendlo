@@ -714,3 +714,37 @@ AUDIT_SCHEDULE_PAUSE_REASONS = (
 #: Supported cadences, in weeks: weekly, fortnightly, every 4 weeks. Every option re-audits inside the 30-day
 #: result window; nothing more frequent than weekly is allowed (Google read quota + AI cost per run).
 AUDIT_SCHEDULE_INTERVAL_WEEKS = (1, 2, 4)
+
+
+class GmbLocationPhotoStatus(str, Enum):
+    """GMB-PHOTOS-1: an owner-uploaded business photo.
+
+    QUEUED     stored privately in Sendlo, waiting for the worker;
+    UPLOADING  claimed by a worker run (`claim_token`);
+    PUBLISHED  Google created the media item (`google_media_name` is kept for at most
+               the 30-day Content window, then cleared — the photo stays PUBLISHED);
+    FAILED     no Google media item exists; `failure_retryable` says whether the owner
+               can retry (a definitive Google rejection or invalid file is permanent);
+    UNKNOWN    the `media.create` outcome is ambiguous (timeout / 5xx / a worker died
+               after sending it): Google MAY have created the photo. Never retried
+               automatically — `media.create` has no idempotency key, so a blind retry
+               could publish a duplicate. Only an explicit owner retry that accepts the
+               duplicate risk moves it on;
+    REMOVED    no longer on Google — deleted by the owner through Sendlo, or found
+               missing by a sync (removed outside Sendlo)."""
+
+    QUEUED = "QUEUED"
+    UPLOADING = "UPLOADING"
+    PUBLISHED = "PUBLISHED"
+    FAILED = "FAILED"
+    UNKNOWN = "UNKNOWN"
+    REMOVED = "REMOVED"
+
+
+#: `MediaItem.locationAssociation.category` values accepted for bulk upload. COVER and
+#: PROFILE (LOGO is a deprecated alias of PROFILE) are single-slot images that REPLACE the
+#: current one, so they are deliberately not offered by a bulk upload.
+GMB_LOCATION_PHOTO_CATEGORIES = (
+    "ADDITIONAL", "EXTERIOR", "INTERIOR", "PRODUCT", "AT_WORK", "FOOD_AND_DRINK",
+    "MENU", "COMMON_AREA", "ROOMS", "TEAMS",
+)

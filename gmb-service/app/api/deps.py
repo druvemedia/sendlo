@@ -16,6 +16,7 @@ from app.repositories.gmb_audit_action_repository import GmbAuditActionRepositor
 from app.repositories.gmb_audit_repository import GmbAuditRepository
 from app.repositories.gmb_audit_schedule_repository import GmbAuditScheduleRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_location_photo_repository import GmbLocationPhotoRepository
 from app.repositories.gmb_owner_service_repository import GmbOwnerServiceRepository
 from app.repositories.gmb_post_generation_attempt_repository import (
     GmbPostGenerationAttemptRepository,
@@ -45,6 +46,8 @@ from app.services.gmb_post_publishing_service import GmbPostPublishingService
 from app.services.gmb_post_schedule_service import GmbPostScheduleService
 from app.services.gmb_post_series_service import GmbPostSeriesService
 from app.services.gmb_reply_generation_service import GmbReplyGenerationService
+from app.services.image.photo_storage import LocationPhotoStore
+from app.services.location_photo_service import GmbLocationPhotoService
 from app.services.location_service import LocationService
 from app.services.oauth_service import GmbOAuthService
 from app.services.gmb_post_publication_verification import GmbPostPublicationVerificationService
@@ -192,6 +195,31 @@ def get_logo_service(db: AsyncSession = Depends(get_db)) -> GmbLogoService:
         location_repo=GmbLocationRepository(db),
         context_repo=BusinessContextRepository(db),
         store=_get_post_image_store(),
+    )
+
+
+_location_photo_store: LocationPhotoStore | None = None
+
+
+def _get_location_photo_store() -> LocationPhotoStore:
+    """GMB-PHOTOS-1: lazily-created process singleton for the PRIVATE photo bucket
+    (its own MinIO client; never the thumbnail/logo store)."""
+    global _location_photo_store
+    if _location_photo_store is None:
+        _location_photo_store = LocationPhotoStore(settings)
+    return _location_photo_store
+
+
+def get_location_photo_service(db: AsyncSession = Depends(get_db)) -> GmbLocationPhotoService:
+    return GmbLocationPhotoService(
+        db=db,
+        settings=settings,
+        location_repo=GmbLocationRepository(db),
+        account_repo=GmbAccountRepository(db),
+        photo_repo=GmbLocationPhotoRepository(db),
+        store=_get_location_photo_store(),
+        oauth_service=get_oauth_service(db),
+        google_client=google_client,
     )
 
 

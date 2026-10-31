@@ -136,5 +136,7 @@ def test_replays_go_through_the_same_auth_and_rate_limit_as_every_create():
 
 def test_migration_is_the_single_head_after_the_audit_schedules_revision():
     script = ScriptDirectory.from_config(Config(str(_ROOT / "alembic.ini")))
-    assert script.get_heads() == ["c6e2f9a4b8d1"]
+    heads = script.get_heads()
+    assert len(heads) == 1  # one linear chain; later revisions (e.g. GMB-PHOTOS-1) build on this one
+    assert "c6e2f9a4b8d1" in {rev.revision for rev in script.walk_revisions("base", heads[0])}
     assert script.get_revision("c6e2f9a4b8d1").down_revision == "a9d4e2f7c1b3"

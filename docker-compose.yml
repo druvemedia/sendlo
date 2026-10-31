@@ -356,6 +356,24 @@ services:
       - ./gmb-service/.env
     healthcheck: *worker-healthcheck
 
+  # GMB-PHOTOS-1: owner business photos. A DB-scan worker (no RabbitMQ) that uploads
+  # QUEUED photos from the PRIVATE `gmb-location-photos` bucket to the location's Google
+  # media (startUpload -> bytes -> media.create) and runs the photo retention sweeps —
+  # see gmb-service/app/workers/location_photo_worker.py. Uploads only while
+  # GMB_LOCATION_PHOTOS_ENABLED=true. Separate process (same image) so slow Google
+  # uploads never affect the API; safe to run more than one replica (conditional claims).
+  gmb-location-photo-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: gmb-service/Dockerfile
+    container_name: sendlo-gmb-location-photo-worker
+    logging: *gmb-logging
+    command: ["python", "-m", "app.workers.location_photo_worker"]
+    env_file:
+      - ./gmb-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- WhatsApp Channel (Phase 1A-1D) ---
   # Manual connection (System User access token + WABA id + phone_number_id,
   # pasted in directly — no Embedded Signup yet), an authenticated

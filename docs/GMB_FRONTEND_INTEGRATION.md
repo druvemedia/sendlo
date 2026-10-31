@@ -2213,3 +2213,44 @@ What restore brings back (C2.1 wording): discarded while the series is **active*
 - restored **after** resume, the slot stays `CANCELLED` and restore returns the draft only.
 
 Tests: `tests/test_gmb_post_series_c2.py` (state, identity, B1 at the repository/service level); `tests/test_gmb_post_series_c2_http.py` (C2.1: `GET /gmb/posts/{id}` and the occurrences endpoint over HTTP, and the lost-link-CAS → discard → resume / restore-before-resume sequences); `test_approve_endpoint_triggers_the_schedule_hook` asserts the extended `series` reference.
+
+### 27.25 GMB-PHOTOS-1 — owner business photos, bulk upload to the location's Google photos (backend-only; no frontend yet)
+
+Behind `GMB_LOCATION_PHOTOS_ENABLED` (default **off** → upload, retry, Google delete and sync return `409` reason `FEATURE_DISABLED`; listing, preview and local delete still work). Every route is owner-scoped: an unknown or foreign location/photo is `404`. Rate limits below are counted **per client IP address**, not per authenticated user (the shared `build_rate_limit_dependency` keys on the client IP); exceeding one is `429`. Photos are uploaded to Google **from bytes** by `gmb-location-photo-worker` — never from a public URL — so the request only validates, stores privately and queues.
+
+| Method | Path | Purpose | Rate limit | Success |
+|---|---|---|---|---|
+| POST | `/gmb/locations/{location_id}/photos` | Bulk upload (multipart) | `GMB_LOCATION_PHOTO_UPLOAD_RATE_LIMIT_PER_HOUR`/h per client IP address (`gmb-photo-upload`) | `202` |
+| GET | `/gmb/locations/{location_id}/photo-batches/{batch_id}` | One upload's per-file results + current progress | — | `200` |
+| GET | `/gmb/locations/{location_id}/photos?status=&page=&page_size=` | Photos uploaded through Sendlo, newest first | — | `200` (paginated) |
+| GET | `/gmb/locations/{location_id}/photos/{photo_id}/image` | Owner-only preview (raw `image/jpeg`, `Cache-Control: private, no-store`) | — | `200` / `404` once the private copy is gone |
+| POST | `/gmb/locations/{location_id}/photos/{photo_id}/retry` | Re-queue a failed upload; body `{"accept_duplicate_risk": true}` required for `UNKNOWN` | 30/60s | `200` |
+| DELETE | `/gmb/locations/{location_id}/photos/{photo_id}?keep_on_google=false` | Delete Sendlo's record + private copy only (never Google) | 30/60s | `200` `{private_copy_deleted}` |
+| DELETE | `/gmb/locations/{location_id}/photos/{photo_id}/google` | Delete the photo from Google; body `{"confirm": true}` | 10/60s | `200` (repeat = no-op) |
+| POST | `/gmb/locations/{location_id}/photos/sync` | Read-only check: Sendlo photos Google confirms gone (`media.get` 404) → `REMOVED` | 5/60s | `200` `{checked, still_on_google, removed, not_checked, google_media_total}` |
+
+**Upload request.** `multipart/form-data`: one or more `files` parts (≤ `GMB_LOCATION_PHOTO_MAX_FILES_PER_BATCH`, default 10) and optional `category` — one of `ADDITIONAL` (default), `EXTERIOR`, `INTERIOR`, `PRODUCT`, `AT_WORK`, `FOOD_AND_DRINK`, `MENU`, `COMMON_AREA`, `ROOMS`, `TEAMS` (`COVER`/`PROFILE` are single-slot replacements and are not offered for bulk upload). Optional `Idempotency-Key` header (same rules as series creation): a resend with the same files returns the original batch with `Idempotent-Replayed: true`; the same key with other files is `409 IDEMPOTENCY_KEY_MISMATCH`. **Nginx caps one request body at 20 MB** — send larger sets as several requests (each its own batch and key).
+
+Per file: JPEG, PNG or WEBP; ≤ 15 MB raw; short edge ≥ 250 px. Every accepted file is decoded and re-encoded to a metadata-free JPEG (EXIF/GPS removed, orientation applied, transparency flattened onto white, long edge ≤ 3072 px, 10 KB–5 MB — Google's limits). One bad file never fails the others. Rejection `reason`s: `empty`, `too_large_file`, `markup_not_image`, `not_an_image`, `corrupt_image`, `unsupported_format`, `too_small`, `too_large_dimensions`, `too_many_pixels`, `too_complex`, `too_little_detail`, `duplicate` (same file already uploaded for this location, or twice in one request), `storage_unavailable`. Each comes with an owner-facing `message`.
+
+```json
+{"batch_id": "…", "location_id": "…", "category": "INTERIOR", "file_count": 3, "created_at": "…", "replayed": false,
+ "accepted": [{"id": "…", "batch_index": 0, "status": "QUEUED", "filename": "front.jpg", "width": 3072, "height": 2304,
+               "size_bytes": 812345, "category": "INTERIOR", "failure_reason": null, "can_retry": false,
+               "can_delete_from_google": false, "may_be_on_google": false, "has_local_copy": true, "…": "…"}],
+ "rejected": [{"index": 2, "filename": "logo.svg", "reason": "markup_not_image", "message": "The file is not a valid image"}],
+ "progress": {"queued": 1, "uploading": 0, "published": 0, "failed": 0, "unknown": 0, "removed": 0,
+              "accepted": 1, "rejected": 1, "done": false}}
+```
+
+**Photo `status`.** `QUEUED` → `UPLOADING` → `PUBLISHED`; or `FAILED` (`failure_retryable` says whether **Retry** applies; `GOOGLE_REJECTED` and `LOCAL_COPY_MISSING` are permanent); or `UNKNOWN` — Google may or may not have added the photo (the request timed out after it was sent). `UNKNOWN` is never retried automatically, because Google offers no way to make that call idempotent: show "check your Google profile first", and only offer **Retry anyway** (`accept_duplicate_risk: true`) after the owner confirms it is not there. `REMOVED` = deleted from Google through Sendlo (`removal_source: OWNER`) or found missing by **Sync** (`SYNC`). Poll the batch (e.g. every 5–10 s while `progress.done` is false) or the list.
+
+**Deleting.** `DELETE …/photos/{id}` removes only Sendlo's copy and is refused with `409 PHOTO_ON_GOOGLE` for a `PUBLISHED`/`UNKNOWN` photo unless `keep_on_google=true` (after which Sendlo can no longer remove it from Google), and with `409 PHOTO_UPLOADING` while uploading. `DELETE …/photos/{id}/google` needs `{"confirm": true}` (`422 CONFIRMATION_REQUIRED`), works only while `can_delete_from_google` is true, and reports Google errors as `502` with a `reason` (`GOOGLE_PERMISSION_DENIED`, `GOOGLE_AUTH_FAILED`, `GOOGLE_RATE_LIMITED`, `GOOGLE_UNAVAILABLE`, `LOCATION_UNAVAILABLE`). Sendlo keeps a published photo's Google reference for 30 days (Business Profile API Content policy); after that `can_delete_from_google` is false (`409 GOOGLE_REFERENCE_EXPIRED`) and the photo must be removed in Google Business Profile directly. Sendlo's private copy is deleted `GMB_LOCATION_PHOTO_LOCAL_RETENTION_DAYS` (30) after publication/removal (`has_local_copy` becomes false; preview `404`).
+
+Never returned: storage keys, Google media resource names or URLs, OAuth details. Other `409` reasons: `LOCATION_NOT_READY` (location not enabled/synced with Google), `ACCOUNT_DISCONNECTED`, `NOT_RETRYABLE`, `DUPLICATE_RISK_NOT_ACCEPTED`, `LOCAL_COPY_MISSING`, `NOT_ON_GOOGLE`, `LOCATION_MISMATCH`, `LIST_INCOMPLETE` (sync could not read every page; nothing changed).
+
+**Sync semantics.** A photo is marked `REMOVED` only when Google's `media.get` for that exact item returns 404 — never because it is missing from the media list alone (Google documents no consistency guarantee for that list). Photos published in the last 10 minutes are not judged (`not_checked`). Any inconclusive Google answer (timeout, 401/403, 429, 5xx, an unexpected item) aborts the whole sync with `502` and a `reason`, and nothing is changed. Removals are applied in one transaction, only to photos still in the state the sync started from.
+
+**Local delete result.** `private_copy_deleted: false` means the record was removed but the stored file could not be confirmed deleted; it is logged for operators (`gmb_photo.orphaned_private_copy`) and needs no owner action.
+
+Tests: `tests/test_gmb_location_photo_api.py`, `tests/test_gmb_location_photo_worker.py`, `tests/test_gmb_location_photo_normalizer.py`, `tests/test_gmb_location_media_client.py`, `tests/test_gmb_location_photo_boundary.py`, `tests/test_gmb_location_photo_storage_integration.py` (real MinIO, env-gated), `tests/test_gmb_location_photos_migration.py` (env-gated).

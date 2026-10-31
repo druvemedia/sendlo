@@ -12,6 +12,7 @@ from app.api.v1.audits import router as audits_router
 from app.api.v1.audit_center import router as audit_center_router
 from app.api.v1.automation_settings import router as automation_settings_router
 from app.api.v1.business_context import router as business_context_router
+from app.api.v1.location_photos import router as location_photos_router
 from app.api.v1.locations import router as locations_router
 from app.api.v1.oauth import router as oauth_router
 from app.api.v1.owner_services import router as owner_services_router
@@ -38,3 +39,5 @@ api_router.include_router(post_series_router, tags=["gmb-post-series"])
 # GMB-AUDIT-1: Google Business Profile deep audit.
 api_router.include_router(audits_router, tags=["gmb-audits"])
 api_router.include_router(audit_center_router, tags=["gmb-audit-center"])
+# GMB-PHOTOS-1: owner business photos -> Google location media.
+api_router.include_router(location_photos_router, tags=["gmb-location-photos"])

@@ -68,7 +68,7 @@ and `respx`-mocked HTTP, never a live Google server — see
 """
 
 import re
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -1144,6 +1144,105 @@ class GoogleBusinessProfileClient:
         )
         total = data.get("totalMediaItemCount") if isinstance(data, dict) else None
         return int(total) if isinstance(total, (int, str)) and str(total).isdigit() else None
+
+    # ------------------------------------------------------------------
+    # GMB-PHOTOS-1: owner business photos -> the location's Google media,
+    # uploaded from BYTES (Google: "There's only support to upload media from
+    # bytes for locations"), so no public URL is ever involved:
+    #   1. `media:startUpload`            -> MediaItemDataRef {resourceName}
+    #   2. POST {upload base}/{resourceName}?upload_type=media  (the bytes)
+    #   3. `media.create` {mediaFormat: PHOTO, locationAssociation, dataRef}
+    # Only `app/services/location_photo_service.py` calls these (boundary-tested).
+    # Steps 1-2 create nothing visible; only step 3 creates a media item, and it
+    # has no idempotency key — see `GmbLocationPhotoStatus.UNKNOWN`.
+    # ------------------------------------------------------------------
+    _PHOTO_MEDIA_FIELDS = ("name", "mediaFormat", "createTime", "locationAssociation")
+
+    async def start_media_upload(self, *, access_token: str, location_resource: str) -> str:
+        """`POST {gmb_reviews_base_url}/{accounts/a/locations/l}/media:startUpload`
+        (empty body) -> the `MediaItemDataRef.resourceName` to upload bytes to."""
+        url = f"{self._settings.gmb_reviews_base_url}/{location_resource}/media:startUpload"
+        body = await self._request("POST", url, headers=self._auth_headers(access_token), classify_errors=True)
+        name = body.get("resourceName") if isinstance(body, dict) else None
+        if not isinstance(name, str) or not name or len(name) > 1024 or any(c in name for c in "?#\\ \t\r\n"):
+            raise ExternalServiceException("Google media:startUpload returned no usable resourceName")
+        return name
+
+    async def upload_media_bytes(
+        self, *, access_token: str, upload_resource: str, data: bytes, content_type: str
+    ) -> None:
+        """`POST {gmb_media_upload_base_url}/{resourceName}?upload_type=media` with the
+        raw bytes as the body (Google's documented byte-upload step)."""
+        url = f"{self._settings.gmb_media_upload_base_url}/{quote(upload_resource, safe='/')}"
+        await self._request(
+            "POST",
+            url,
+            params={"upload_type": "media"},
+            content=data,
+            headers={**self._auth_headers(access_token), "Content-Type": content_type},
+            timeout=self._settings.gmb_media_upload_timeout_seconds,
+            classify_errors=True,
+            classify_invalid_request=True,
+        )
+
+    async def create_location_media(
+        self, *, access_token: str, location_resource: str, upload_resource: str, category: str
+    ) -> dict:
+        """`media.create` from the uploaded bytes. Returns the created `MediaItem`
+        (its `name` is "accounts/{a}/locations/{l}/media/{m}"). A 400/422 is a
+        DEFINITIVE rejection (`GoogleInvalidRequestError`): nothing was created."""
+        url = f"{self._settings.gmb_reviews_base_url}/{location_resource}/media"
+        return await self._request(
+            "POST",
+            url,
+            json={
+                "mediaFormat": "PHOTO",
+                "locationAssociation": {"category": category},
+                "dataRef": {"resourceName": upload_resource},
+            },
+            headers=self._auth_headers(access_token),
+            classify_errors=True,
+            classify_invalid_request=True,
+        )
+
+    async def delete_location_media(self, *, access_token: str, media_name: str) -> None:
+        """`DELETE {gmb_reviews_base_url}/{accounts/a/locations/l/media/m}`. A 404
+        raises `GoogleResourceNotFoundError`; the caller decides that counts as gone."""
+        url = f"{self._settings.gmb_reviews_base_url}/{media_name}"
+        await self._request("DELETE", url, headers=self._auth_headers(access_token), classify_errors=True)
+
+    async def get_location_media(self, *, access_token: str, media_name: str) -> dict:
+        """`GET {gmb_reviews_base_url}/{accounts/a/locations/l/media/m}` (`media.get`) —
+        the per-item confirmation photo sync needs before treating a photo as gone. A 404
+        raises `GoogleResourceNotFoundError`; every other failure raises its classified
+        type. Returns only the identifying fields (an unexpected body yields `{}`, which
+        the caller treats as inconclusive)."""
+        url = f"{self._settings.gmb_reviews_base_url}/{media_name}"
+        body = await self._request("GET", url, headers=self._auth_headers(access_token), classify_errors=True)
+        if not isinstance(body, dict):
+            return {}
+        return {k: body.get(k) for k in self._PHOTO_MEDIA_FIELDS if k in body}
+
+    async def list_location_media_page(
+        self, *, access_token: str, location_resource: str, page_size: int = 100, page_token: str | None = None
+    ) -> tuple[list[dict], str | None]:
+        """ONE page of `accounts.locations.media.list` for photo sync — only the
+        identifying fields (never `googleUrl`/`thumbnailUrl`/insights). Separate from
+        the audit-only `list_media_page` (boundary-tested to stay audit-only)."""
+        url = f"{self._settings.gmb_reviews_base_url}/{location_resource}/media"
+        params: dict[str, str | int] = {"pageSize": page_size}
+        if page_token:
+            params["pageToken"] = page_token
+        body = await self._request(
+            "GET", url, params=params, headers=self._auth_headers(access_token), classify_errors=True
+        )
+        if not isinstance(body, dict):
+            return [], None
+        items = body.get("mediaItems") or []
+        trimmed = [
+            {k: m.get(k) for k in self._PHOTO_MEDIA_FIELDS if k in m} for m in items if isinstance(m, dict)
+        ]
+        return trimmed, body.get("nextPageToken") or None
 
     async def fetch_daily_metrics(
         self, *, access_token: str, location_resource: str, metrics: list[str], start, end
