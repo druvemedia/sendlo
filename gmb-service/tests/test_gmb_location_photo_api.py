@@ -644,3 +644,10 @@ async def test_local_delete_confirms_a_deleted_private_copy(env):
     async with _client() as c:
         resp = await c.delete(f"{_base(loc.id)}/photos/{pid}", headers=_auth(owner))
     assert resp.json()["data"] == {"private_copy_deleted": True} and env.bucket.objects == {}
+
+
+async def test_openapi_describes_upload_files_as_binary_so_swagger_shows_a_file_picker():
+    schemas = app.openapi()["components"]["schemas"]
+    body = next(s for s in schemas.values() if s.get("properties", {}).get("files") and "category" in s["properties"])
+    assert body["properties"]["files"]["type"] == "array"
+    assert body["properties"]["files"]["items"] == {"type": "string", "format": "binary"}

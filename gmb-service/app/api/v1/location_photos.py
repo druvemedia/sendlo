@@ -8,8 +8,10 @@ location/photo is a 404) and nested under the location. Uploading is asynchronou
 """
 
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, Header, Query, Response, UploadFile
+from pydantic import WithJsonSchema
 
 from app.api.deps import get_current_user_id, get_location_photo_service
 from app.core.config import get_settings
@@ -50,6 +52,12 @@ photo_sync_rate_limit = build_rate_limit_dependency(
 )
 
 
+# FastAPI describes an UploadFile as `contentMediaType: application/octet-stream`, which
+# Swagger UI shows as a text box inside an array; `format: binary` gives it a file picker.
+# Docs only — validation is unchanged.
+PhotoFile = Annotated[UploadFile, WithJsonSchema({"type": "string", "format": "binary"})]
+
+
 def _photo(row) -> dict:
     return LocationPhotoResponse.of(row).public()
 
@@ -62,7 +70,7 @@ def _photo(row) -> dict:
 async def upload_photos(
     location_id: uuid.UUID,
     response: Response,
-    files: list[UploadFile] = File(...),
+    files: list[PhotoFile] = File(...),
     category: str = Form(default="ADDITIONAL"),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user_id: uuid.UUID = Depends(get_current_user_id),
