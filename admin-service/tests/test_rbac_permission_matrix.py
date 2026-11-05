@@ -50,6 +50,11 @@ ALL_PERMISSION_CODES = {
     # platform-wide Review Collector configuration, not read-alongside-
     # operational-data visibility.
     "review_ai.read", "review_ai.manage", "review_catalog.read", "review_catalog.manage", "review_context.manage",
+    # Sendlo V1.1 account deletion, migration f8c2d6a1b4e9 — approve/reject
+    # a user's deletion request. Deliberate decision: zero explicit grants
+    # (absent from every EXPECTED_MATRIX role below), SUPER_ADMIN implicit,
+    # same as `users.hard_delete`.
+    "users.deletion_requests.review",
 }
 
 # role -> exact set of permission codes it should hold (SUPER_ADMIN excluded — see module docstring).
@@ -193,6 +198,26 @@ async def test_only_super_admin_can_hard_delete_users(db_session, role_name):
     service = RbacService(RbacRepository(db_session))
 
     assert await service.has_permission(admin_id, "users.hard_delete") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role_name", ["ADMIN", "SUPPORT", "OPERATIONS", "ANALYST", "FINANCE"])
+async def test_only_super_admin_can_review_deletion_requests(db_session, role_name):
+    """Sendlo V1.1: approving or rejecting a user's account deletion request
+    is SUPER_ADMIN-only (f8c2d6a1b4e9, zero explicit grants) — including
+    ADMIN/SUPPORT/OPERATIONS, which hold `users.restore`/`users.suspend`."""
+    admin_id = await _create_admin_with_role(db_session, role_name)
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, "users.deletion_requests.review") is False
+
+
+@pytest.mark.asyncio
+async def test_super_admin_can_review_deletion_requests(db_session):
+    admin_id = await _create_admin_with_role(db_session, "SUPER_ADMIN")
+    service = RbacService(RbacRepository(db_session))
+
+    assert await service.has_permission(admin_id, "users.deletion_requests.review") is True
 
 
 @pytest.mark.asyncio

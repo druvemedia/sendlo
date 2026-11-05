@@ -33,8 +33,9 @@ don't need a second signal for the same underlying fact.
 
 import uuid
 
-from app.models.enums import IdentityProvider
+from app.models.enums import DeletionRequestStatus, IdentityProvider
 from app.models.user import User
+from app.repositories.account_deletion_request_repository import AccountDeletionRequestRepository
 from app.repositories.session_repository import SessionRepository
 from app.repositories.user_identity_repository import UserIdentityRepository
 from app.repositories.user_repository import UserRepository
@@ -57,12 +58,22 @@ class AdminUserService:
         event_publisher: EventPublisher | None = None,
         identity_repo: UserIdentityRepository | None = None,
         apple_client: AppleIdentityClient | None = None,
+        deletion_request_repo: AccountDeletionRequestRepository | None = None,
+        avatar_storage=None,
     ) -> None:
+        # Strict-deletion storage handle (`MinioObjectStorage`); None in unit
+        # tests that don't exercise avatar cleanup.
+        self._avatar_storage = avatar_storage
         self._users = user_repo
         self._sessions = session_repo
         self._events = event_publisher
         self._identities = identity_repo if identity_repo is not None else UserIdentityRepository(user_repo.session)
         self._apple = apple_client
+        self._deletion_requests = (
+            deletion_request_repo
+            if deletion_request_repo is not None
+            else AccountDeletionRequestRepository(user_repo.session)
+        )
 
     async def _publish(self, event) -> None:
         if self._events is not None:
@@ -168,6 +179,12 @@ class AdminUserService:
 
     async def restore(self, *, user_id: uuid.UUID) -> User:
         user = await self.get_user(user_id)
+        # Sendlo V1.1 (final audit B8, §4.8 R7): `users.restore` is held by
+        # ADMIN, SUPPORT and OPERATIONS — it must not revive an account whose
+        # owner has an open deletion request. Enforced here, in the service
+        # that owns the state, not only in admin-service.
+        if await self._deletion_requests.get_open_for_user(user.id) is not None:
+            raise ConflictException("User has an open account deletion request; restore is not allowed")
         if user.deleted_at is None:
             raise ConflictException("User is not deleted")
 
@@ -186,10 +203,47 @@ class AdminUserService:
     # required so a saga step can be safely retried after a partial
     # failure without needing to first check whether it already succeeded.
     # ------------------------------------------------------------------
+    async def _refuse_before_deleting(self, user_id: uuid.UUID, *, action: str) -> None:
+        """§4.8 R6/R7: while the user's deletion request is PENDING or
+        APPROVED nothing irreversible may happen — the user can still
+        cancel. Only DELETING (or no open request: the manual admin path)
+        may proceed."""
+        open_request = await self._deletion_requests.get_open_for_user(user_id)
+        if open_request is not None and open_request.status != DeletionRequestStatus.DELETING.value:
+            raise ConflictException(
+                f"User has a {open_request.status} account deletion request; {action} is not allowed yet"
+            )
+
+    async def purge_avatar_objects(self, *, user_id: uuid.UUID) -> dict:
+        """Sendlo V1.1.3 saga step `auth-service:avatar-object`: delete every
+        avatar object under `{user_id}/` (current AND orphaned earlier
+        uploads) with strict deletion — raises on any storage failure, so
+        the step is retried rather than reported done. Idempotent: works
+        after the user row is gone (the prefix is the user id)."""
+        await self._refuse_before_deleting(user_id, action="avatar deletion")
+        if self._avatar_storage is None:
+            raise ConflictException("Avatar storage is not configured; avatar objects cannot be verified deleted")
+        deleted = await self._avatar_storage.delete_prefix_strict(prefix=f"{user_id}/")
+        user = await self._users.get_by_id(user_id, include_deleted=True)
+        if user is not None and user.avatar_url is not None:
+            await self._users.clear_avatar(user)
+        return {"avatar_objects_deleted": deleted}
+
     async def hard_delete(self, *, user_id: uuid.UUID) -> None:
         user = await self._users.get_by_id(user_id, include_deleted=True)
         if user is None:
             return
+        # Sendlo V1.1 (§4.8 R6/R7): while the user's deletion request is
+        # PENDING or APPROVED, nothing irreversible may happen — the user can
+        # still cancel. Only a request that has entered DELETING (the
+        # worker's point of no return) may reach this purge step.
+        await self._refuse_before_deleting(user.id, action="permanent deletion")
+        # Sendlo V1.1.3: avatar objects go before the row (idempotent; the
+        # account-deletion saga already ran this as its own step — this also
+        # covers the manual USER_HARD_DELETE path, which previously left
+        # avatar files behind).
+        if self._avatar_storage is not None:
+            await self._avatar_storage.delete_prefix_strict(prefix=f"{user.id}/")
         # Before the row goes: `user_identities` cascades with it, taking the
         # only copy of the Apple refresh token we'd need to revoke later.
         await self._revoke_provider_tokens(user)

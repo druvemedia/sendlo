@@ -31,3 +31,16 @@ async def purge_user_whatsapp_data(
     admin-service."""
     result = await service.purge_user(user_id)
     return success_response(data=result, message="WhatsApp data purged")
+
+
+@router.get("/users/{user_id}/phone-number-ids")
+async def list_user_phone_number_ids(
+    user_id: uuid.UUID,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminPurgeService = Depends(get_admin_purge_service),
+) -> dict:
+    """Sendlo V1.1.3: the WhatsApp phone-number ids owned by `user_id` —
+    read by admin-service's account-deletion worker before this service's
+    purge, so webhook-service can delete those numbers' raw events.
+    Admin-service credential only."""
+    return success_response(data={"phone_number_ids": await service.list_phone_number_ids(user_id)})

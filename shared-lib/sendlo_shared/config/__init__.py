@@ -84,6 +84,22 @@ class BaseServiceSettings(BaseSettings):
         default="change-me-in-production", alias="ADMIN_SERVICE_CREDENTIAL"
     )
 
+    # --- Account-restriction enforcement (Sendlo V1.1, §5.7.8 fallback) ---
+    # Read only by the six outbound-action services through
+    # `sendlo_shared.account_restrictions`. OFF by default: then the gate
+    # answers ALLOW without any call, so this code ships dark. Must be ON in
+    # all six services before auth-service's ACCOUNT_DELETION_ENABLED is.
+    account_restriction_enforcement_enabled: bool = Field(
+        default=False, alias="ACCOUNT_RESTRICTION_ENFORCEMENT_ENABLED"
+    )
+    account_restriction_auth_url: str = Field(
+        default="http://auth-service:8000", alias="ACCOUNT_RESTRICTION_AUTH_URL"
+    )
+    account_restriction_refresh_seconds: float = Field(default=15.0, alias="ACCOUNT_RESTRICTION_REFRESH_SECONDS")
+    account_restriction_max_staleness_seconds: float = Field(
+        default=60.0, alias="ACCOUNT_RESTRICTION_MAX_STALENESS_SECONDS"
+    )
+
     # --- CORS ---
     # GAP-8 (Review Collector final integration): the code-level fallback
     # used to be `["*"]`. Combined with `app_factory.py`'s

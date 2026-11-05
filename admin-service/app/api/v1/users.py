@@ -142,6 +142,9 @@ async def hard_delete_user(
     Records are retained/anonymized per service according to the approved
     plan (financial records in payment-service are never deleted) — this
     is a real, audited, irreversible action, gated accordingly."""
+    # Sendlo V1.1: refuse (409, audited) while the user has an open account
+    # deletion request — checked before any purge call is made.
+    await service.ensure_no_open_deletion_request(user_id=uuid.UUID(user_id), admin_id=admin_id)
     operation = await service.start(user_id=uuid.UUID(user_id), admin_id=admin_id, reason=payload.reason)
     _, steps = await service.get_operation(operation.id)
     response.headers["Location"] = f"/api/v1/admin/operations/{operation.id}"

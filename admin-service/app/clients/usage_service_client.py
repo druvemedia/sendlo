@@ -67,3 +67,9 @@ class UsageServiceClient:
             action_id=action_id,
             params=params,
         )
+
+    # Sendlo V1.1.3 account-deletion saga step `usage-service`.
+    async def purge_user(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "DELETE", f"/api/v1/internal/users/{user_id}/purge", admin_user_id=admin_user_id, action_id=action_id
+        )

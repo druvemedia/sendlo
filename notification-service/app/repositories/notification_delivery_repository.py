@@ -9,7 +9,7 @@ exact nested-savepoint-plus-IntegrityError-catch idiom
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,20 +47,38 @@ class NotificationDeliveryRepository:
         # or `retry` resetting the row to PENDING).
         await self._session.refresh(delivery)
 
-    async def list_dispatchable(self, *, channel: Channel, limit: int) -> list[NotificationDelivery]:
+    async def list_dispatchable(
+        self, *, channel: Channel, limit: int, restricted_user_ids: set[str] | frozenset | None = frozenset()
+    ) -> list[NotificationDelivery]:
         """The dispatch worker's sweep query — PENDING rows whose backoff
         window (if any) has elapsed. `FAILED` is always terminal in this
         service's state machine (either a permanent-provider-failure or an
         exhausted-retries outcome) and is never picked up here; a human
         retry (`POST /deliveries/{id}/retry`) resets a `FAILED` row back to
-        `PENDING` first, per plan §6a/§13."""
+        `PENDING` first, per plan §6a/§13.
+
+        Sendlo V1.1 §5.7 (`restricted_user_ids`): a set → end-user rows of
+        those users are excluded IN the query (left PENDING, untouched);
+        `None` (restriction state UNKNOWN) → only rows with no end-user
+        recipient (admin recipients) are returned: fail closed for users,
+        admin alerting keeps working. Empty (default) → no restriction filter."""
         now = datetime.now(timezone.utc)
+        if restricted_user_ids is None:
+            restriction_filter = NotificationDelivery.recipient_user_id.is_(None)
+        elif not restricted_user_ids:
+            restriction_filter = true()
+        else:
+            restriction_filter = or_(
+                NotificationDelivery.recipient_user_id.is_(None),
+                NotificationDelivery.recipient_user_id.not_in([uuid.UUID(u) for u in restricted_user_ids]),
+            )
         stmt = (
             select(NotificationDelivery)
             .where(
                 NotificationDelivery.channel == channel,
                 NotificationDelivery.status == DeliveryStatus.PENDING,
                 or_(NotificationDelivery.next_retry_at.is_(None), NotificationDelivery.next_retry_at <= now),
+                restriction_filter,
             )
             .order_by(NotificationDelivery.created_at)
             .limit(limit)

@@ -23,3 +23,10 @@ class WhatsAppServiceClient:
         return await self._client.request(
             "DELETE", f"/api/v1/internal/users/{user_id}/purge", admin_user_id=admin_user_id, action_id=action_id
         )
+
+    # Sendlo V1.1.3: read BEFORE whatsapp-service's own purge.
+    async def list_phone_number_ids(self, *, admin_user_id: str, action_id: str, user_id: str) -> list[str]:
+        result = await self._client.request(
+            "GET", f"/api/v1/internal/users/{user_id}/phone-number-ids", admin_user_id=admin_user_id, action_id=action_id
+        )
+        return list(result["data"]["phone_number_ids"])

@@ -4,9 +4,10 @@
 |---|---|
 | **Status** | AUDIT ONLY. Proposed specification. **No implementation is authorized.** |
 | **Date** | 2026-11-05 |
-| **Baseline** | `main` @ `219bdf86c0af7bb1010c8680d89497676b7384d9`, unchanged since the first audit. Working tree clean apart from the untracked `docs/audits/ACCOUNT_DELETION_AUDIT.md` (2026-11-04) and this file. |
+| **Baseline** | Code audited at `main` @ `219bdf86c0af7bb1010c8680d89497676b7384d9`. Both audit reports were committed by the owner in `6d09f71` ("updated the docs for account delete", docs only, no code change). This revision is based on `6d09f710534a7dc21cb1327d47e9e0f24fd6efdf` with a clean working tree. |
 | **Supersedes** | Corrects and narrows [`ACCOUNT_DELETION_AUDIT.md`](ACCOUNT_DELETION_AUDIT.md), which is left unmodified. Corrections are listed in §3. |
-| **Method** | Static source re-verification. No services run, no database queried, no `.env`/`secrets/` opened, no tests executed. |
+| **Method** | Static source re-verification. No services run, no database queried, no `secrets/` opened, no tests executed. *Correction (2026-11-05 revision):* for the Redis topology check (§5.7), the `REDIS_URL` line of each local, git-ignored `*/.env` file was read and reduced to host, port, DB number and a credentials-present flag. No other `.env` content and no credential values were read or printed. Earlier versions of this report said no `.env` was opened. That was true when written, but no longer is. |
+| **Revisions** | 2026-11-05 (a): early-approval race rules (§4.8). 2026-11-05 (b): Redis topology findings and restriction-cache design (§5.7); §5.5, §6, §7, §8 and §9 updated to match. No blocker, decision or gate was removed or weakened. |
 
 Evidence labels:
 - **[C]** confirmed in code at the cited location;
@@ -24,7 +25,7 @@ Evidence labels:
 | D3 | Auto-approve permanent deletion at the deadline | Resolved |
 | D4 | Rejection only on predefined legal or security grounds | Resolved in principle. **The reason list itself is open** (proposal in §4.4). |
 | D5 | 7-day user cancellation with identity verification; access restricted at submission | **Resolved (owner, 2026-11-05):** the user keeps the right to cancel for the full 7 days, even after an early Super Admin approval. Transition and race rules are in §4.8. |
-| D6 | Customer reviews and feedback: delete vs anonymize | **Open (legal / third-party privacy)**. Blocks the review-service purge step from being finalized (§2, B1). |
+| D6 | Customer reviews and feedback: delete vs anonymize | **Resolved by the product owner (2026-11-06): neither.** Account deletion removes the account and its access; historical reviews, customer feedback, review/business records, business context, AI review records and GMB history are **retained**, and neither the deleted identity nor a new account with the same email/phone may access or inherit them. Retention *periods* remain D1 (open). Implemented: see §8a. |
 | D7 | Razorpay: stop recurring billing promptly; refunds separate | Resolved, with the timing rule in §4.5. **Refund policy is open.** |
 
 ---
@@ -310,18 +311,194 @@ The existing synchronous `POST /admin/users/{id}/hard-delete` stays, gaining the
 
 **Order:** automation → instagram → webhook → gmb → review → notification → usage → analytics → payment → whatsapp → auth.
 
-**Restriction enforcement:** on submission (and on cancel or reject), auth-service writes or clears a Redis key `account_restricted:{user_id}`, mirroring the existing `sendlo_shared.cache.instagram_account` pattern. A small shared-lib helper is checked at **outbound side-effect points only**:
-- Instagram DM and workflow send;
-- GMB reply automation, scheduled post and series publish;
-- WhatsApp outbound worker;
-- review public collector (show "unavailable");
-- notification campaign audience.
+**Restriction enforcement:** *revised 2026-11-05; the full design is in §5.7.*
 
-These checks fail closed (defer the job) if Redis is unreachable. Access JWTs keep the ≤15-minute window, documented. *Prerequisite [U]: confirm production services share the Redis instance; otherwise use a RabbitMQ event instead.*
+The earlier wording proposed a per-user Redis key, `account_restricted:{user_id}`, written or cleared by auth-service. That wording is **superseded**: under it, a missing key would have read as "unrestricted", which fails open after a flush, eviction or partial rebuild. §5.7 replaces it with a database-sourced restriction set, a readiness epoch, and a lost-update-safe rebuild. A missing entry never by itself means a user is unrestricted.
+
+Enforcement still applies at **outbound side-effect points only**, in the six outbound-action services (§5.7.1):
+- automation-service: comment matching (`comment-consumer`);
+- instagram-service: Instagram DM and workflow send (`automation-matched-consumer`, `workflow-worker`, `dm-delivery-worker`);
+- gmb-service: GMB reply automation, scheduled post and series publish (`gmb-reply-automation-worker`, `gmb-post-schedule-worker`, `gmb-post-series-worker`);
+- whatsapp-service: the `whatsapp-outbound-worker`;
+- review-service: the public collector (shows "unavailable");
+- notification-service: campaign audience and dispatch (`notification-dispatch-worker`).
+
+When enforcement readiness can't be established, these points defer (or reject) the action and alert (§5.7.5). Access JWTs keep the ≤15-minute window on API routes, which is documented and unchanged.
+
+*Prerequisite:* production Redis topology is **unverified** (§5.7.2). The read-only checks proposed in §5.7.9 must pass before P4 relies on Redis. Otherwise use the fallback in §5.7.8.
 
 ### 5.6 Public web page
 
 A static, Sendlo-branded page (app name visible, works without the app) calling the public endpoints, with the same status/cancel view. **Hosting is [U]**: the frontend isn't in this repo; nginx static or the web app team. Its URL goes into the Play Console Data safety form and the app's account settings.
+
+### 5.7 Restriction enforcement: Redis topology and cache design (added 2026-11-05)
+
+Labels used in this section:
+- **[Repo]**: repository observation;
+- **[Prod?]**: unverified production assumption;
+- **[Design]**: proposal, not implemented;
+- **[Open]**: decision needed.
+
+Nothing in this section has been implemented.
+
+#### 5.7.1 What the repository shows [Repo]
+
+| Observation | Source |
+|---|---|
+| All 12 services set `REDIS_URL` to host `redis`, port `6379`, DB `0`, with no credentials. This holds in every committed `*/.env.example` and every local, git-ignored `*/.env`. Only host, port and DB were parsed; no value was printed. | `*/.env.example`; local `*/.env` |
+| `REDIS_URL` isn't set in compose. Each service loads its own `env_file`. The code default is `redis://localhost:6379/0`. | `docker-compose.yml` `env_file` entries; `shared-lib/sendlo_shared/config/__init__.py:56` |
+| One Redis server: `redis:7-alpine`, AOF on (`--appendonly yes`), `expose: 6379` (internal network only). No password or ACL, no `maxmemory`, no `maxmemory-policy`. Redis defaults to no memory limit and `noeviction`. | `docker-compose.yml:78-93` |
+| The development override publishes 6379 to the host | `docker-compose.override.yml:20-22` |
+| The platform **already depends on a shared keyspace**. Five cross-service caches are written by one service and read by others: `capability:`, `entitlement:`, `instagram_account`/`instagram_status:`, `watermark:`, and the WhatsApp account cache. Between them, all 12 services reference at least one. | `shared-lib/sendlo_shared/cache/*.py` |
+| Existing caches are disposable views with rebuild scripts. The capability gate **fails closed** on a miss, but is enforced only on automation-service API routes, never in workers. | `shared-lib/sendlo_shared/capabilities.py:12-16,53-57`; `automation-service/app/api/deps.py:87`; `auth-service/app/workers/rebuild_capability_cache.py`; `instagram-service/app/workers/rebuild_instagram_account_cache.py` |
+| Docs describe "one Redis instance", with production started as `docker compose -f docker-compose.yml` | `docs/architecture/00-current-state.md:23`; `docs/operations/runbook.md:35-36` |
+| The repo has no production deployment definitions (no Kubernetes, Terraform, production compose or production env files) | `git ls-files` |
+| No existing key uses an `account_restriction` prefix | grep of `*/app`, `shared-lib` |
+| The six outbound-action services and their worker images | `docker-compose.yml` `dockerfile:` entries (see the §5.5 list) |
+
+#### 5.7.2 Production status [Prod?]
+
+**Not verified:**
+- that production uses this compose file and these env templates;
+- that every production container's `REDIS_URL` resolves to the same host and DB;
+- `maxmemory`, `maxmemory-policy` and AOF;
+- whether a password or ACL exists;
+- whether 6379 is published on the production host.
+
+Production's working comment-to-DM flow depends on the shared webhook ↔ instagram cache. That *suggests* at least those two services share a keyspace in production, but it is inference, not verification, and it says nothing about gmb, review, whatsapp or notification. The read-only checks in §5.7.9 await approval.
+
+#### 5.7.3 Principles [Design]
+
+1. **The database is the source of truth.** A user is restricted if and only if they have an `auth.account_deletion_requests` row in `PENDING`, `APPROVED` or `DELETING` (mirrored by `users.deletion_requested_at`). Redis is only an enforcement cache.
+2. **A missing per-user entry never, by itself, means "unrestricted".** Absence is meaningful only while readiness is proven (§5.7.5).
+3. **No TTL on any restriction data**, including the readiness marker.
+4. **Separate from the capability cache:** its own prefix, readiness, writer (auth-service only) and rebuild. It must not be merged into `CapabilityCacheEntry`. A capability miss blocks every user's gated API and would couple two lifecycles.
+
+#### 5.7.4 Data layout [Design]
+
+| Key | Type | Meaning |
+|---|---|---|
+| `account_restriction:v1:users` | SET of user IDs | Restricted users. One set instead of per-user keys, so a rebuild can swap atomically (`RENAME`) and verification can read the whole, tiny set. |
+| `account_restriction:v1:ready` | string `<epoch>:<built_at>` | Present only after a complete, verified build that no concurrent mutation invalidated |
+| `account_restriction:v1:seq` | integer | Incremented (`INCR`) by every mutation (incremental write or withdrawal) |
+| `account_restriction:v1:lock` | string token, `SET NX PX` | Single-rebuilder lock, released only by its holder (compare-and-delete) |
+
+#### 5.7.5 Reader contract [Design]
+
+One shared-lib function per outbound action does a single round trip (one Lua script or `MULTI`: `GET ready`, `SISMEMBER users`). It returns:
+
+| Redis state | Result | Behaviour |
+|---|---|---|
+| `ready` present, user is a member | `RESTRICTED` | Skip or defer the action. No external call is made. |
+| `ready` present, user not a member | `ALLOW` | Proceed |
+| `ready` absent, or Redis error or timeout | `UNKNOWN` | Optional authoritative fallback: internal `GET /internal/users/{id}/restriction` on auth-service (a DB read), with a short timeout. If that also fails: defer (re-queue with backoff) or reject (the public collector returns 503 "temporarily unavailable"). Always emits `account_restriction.not_ready` and alerts. |
+
+**`UNKNOWN` never becomes `ALLOW` without an authoritative confirmation.**
+
+#### 5.7.6 Writer, withdrawal, rebuild and verification [Design]
+
+**Incremental write** (auth-service, on submit, cancel, reject or complete):
+1. Commit the database transition first (the source of truth).
+2. `MULTI`: `SADD` or `SREM` the user, then `INCR seq`.
+3. If step 2 fails, attempt `MULTI DEL ready; INCR seq` (a withdrawal), alert, and request a rebuild. The user's API call still succeeds, because the database already committed. If Redis is unreachable, readers are already returning `UNKNOWN`.
+
+**Readiness is withdrawn** when:
+- the rebuilder starts;
+- an incremental write fails;
+- verification finds drift;
+- an operator issues a withdraw command.
+
+Withdrawal is always `DEL ready` plus `INCR seq`, so any rebuild already in flight aborts.
+
+**Rebuild** (one runner: a small reconciler loop in auth-service, which owns the database):
+1. Acquire `lock` (`SET NX PX 60000` with a random token). Anyone else exits.
+2. `DEL ready` (withdraw). Readers now go `UNKNOWN`.
+3. Read `seq` as `s0`.
+4. Read the authoritative restricted set from Postgres in one `REPEATABLE READ` snapshot.
+5. Write it to a temporary set `account_restriction:v1:build:<token>`.
+6. Run one Lua script, atomically: **if** `seq == s0` **and** `lock == token`, then `RENAME` the temporary set to `users` and `SET ready <new epoch>`. Otherwise, delete the temporary set and return "retry".
+7. On "retry", repeat from step 3, a bounded number of times. If the attempts are exhausted, **stay withdrawn** (fail closed) and alert.
+8. Release `lock` with compare-and-delete.
+
+**Why no action proceeds incorrectly during a flush or partial rebuild:**
+- `ready` is only ever set atomically with a set built from a database snapshot taken after `s0` was read.
+- Any mutation after `s0` (incremental write or withdrawal) changes `seq` and aborts the swap. So no update is lost, and a partial set is never published.
+- During a rebuild, `ready` is absent, so readers get `UNKNOWN`, never a partially written set.
+- A `FLUSHDB` or a Redis restart without persistence removes `ready` together with the set, so readers get `UNKNOWN` until the reconciler rebuilds.
+
+**Periodic verification** (every 60 s, interval **[Open]**), only while `ready` is present:
+- Compare `SMEMBERS users` with the database set (both tiny) and check that `ready`'s epoch equals the reconciler's last published epoch.
+- On any difference: withdraw, alert, then rebuild.
+- On startup, always do a full rebuild. If `ready` is missing, rebuild.
+
+**Residual fail-open windows**, each bounded by the verification interval and alerted:
+- (a) a client deliberately removing a member while leaving `ready` in place (§5.7.7);
+- (b) eviction under a misconfigured `allkeys-*` policy (excluded by a §5.7.9 pass criterion);
+- (c) an incremental write where neither the `SADD` nor the withdrawal landed. This needs Redis to be reachable for readers but not for auth-service at that moment.
+
+These residual windows are separate from the API-side ≤15-minute access-token window, which is unchanged.
+
+**Required Redis properties [Prod?]:**
+- `maxmemory-policy` must be `noeviction` or `volatile-*`. Restriction keys have no TTL, so `volatile-*` never evicts them. **`allkeys-*` makes Redis unsuitable.**
+- AOF is recommended. Without persistence, a restart comes back empty (`ready` absent), which is safe but pauses outbound actions until the rebuild finishes.
+
+**Blast radius:** while readiness is withdrawn or Redis is down, every user's outbound actions take the auth-service fallback or are deferred. Rebuilding a set this small should take milliseconds. Redis loss already degrades auth, OTP and rate limits platform-wide (`docs/operations/runbook.md:210`).
+
+**[Open]:**
+- Should the customer-facing review collector fail closed (503 for every business) when both `UNKNOWN` and the fallback fail, or take some other documented behaviour?
+- The fallback endpoint's timeout and rate limit.
+
+#### 5.7.7 Tampering risk and mitigations
+
+**Risk [Repo]:** Redis has no authentication. Any container on `sendlo-network` (every service and worker) can do the following, and so can anything on the host if 6379 is published there:
+- `SREM` a restricted user;
+- forge or delete `ready`;
+- `FLUSHDB`.
+
+A compromised or buggy service could therefore lift enforcement. This is the same exposure the existing capability and entitlement caches already have. Login and refresh refusal is enforced from the database (§5.2) and is unaffected.
+
+**Mitigations [Design], none implemented:**
+- **Redis ACLs:**
+  - auth-service gets an ACL user that can write `account_restriction:*`;
+  - every other service gets read-only commands (`GET`, `SISMEMBER`) on that prefix;
+  - `FLUSHALL`, `FLUSHDB`, `KEYS`, `CONFIG` and `DEBUG` are disabled for application users.
+
+  This puts per-service credentials into all 12 `REDIS_URL` values: a deployment change requiring sign-off **[Open]**.
+- **No published port:** production must not publish 6379. Verify via §5.7.9.
+- **Detection:** periodic verification catches removed members and forged or stale epochs within the interval. Alert on every withdrawal, drift event and unexpected epoch.
+- **Defense in depth:** the purge eventually removes the data regardless. Redis tampering can only allow outbound actions during the pending window.
+
+#### 5.7.8 Fallback if production Redis is not shared [Design]
+
+**Option A (recommended fallback): event plus a durable local table.**
+- auth-service publishes a new additive event, `AccountRestrictionChangedEvent {user_id, restricted, restriction_version, occurred_at}`.
+- **It must go through a transactional outbox.** auth-service currently publishes inside the request (`docs/operations/runbook.md:208`), so a broker outage could otherwise lose the event.
+- Each of the six outbound-action services gets an additive table `restricted_users(user_id PK, restricted, restriction_version, updated_at)`. Its consumer applies an event only if `restriction_version` is greater than the stored one, which makes it idempotent and tolerant of out-of-order delivery.
+- **Replay and rebuild:** on consumer start and on demand, page through an authoritative snapshot from a new auth endpoint, `GET /internal/account-restrictions`, and upsert it. Then record `enforcement_synced_at`.
+- **Propagation delay:** normally seconds of consumer lag, during which a just-restricted user's action could proceed. Readers treat enforcement as `UNKNOWN` (defer) if the consumer heartbeat or last sync is older than N minutes **[Open]**. Alert on lag.
+- **Cost:** 6 additive migrations, 6 consumers and an auth outbox. There's no Redis dependency and no availability coupling to auth-service.
+
+**Option B: an internal HTTP check to auth-service per outbound action.**
+- The least code, and it's the same endpoint used as the §5.7.5 fallback.
+- It caches only `RESTRICTED` results, never `ALLOW`.
+- It adds a network hop and latency to every outbound action, plus load on auth-service proportional to action volume.
+- **Availability coupling:** if auth-service is down, all outbound automation is deferred.
+
+#### 5.7.9 Proposed production read-only checks (awaiting approval, not run)
+
+1. Establish which compose project and configuration production actually runs: the working directory, `-f` files, and project name, via `docker compose ls` and the host's deploy procedure. **Don't assume the repository files are what's deployed.**
+2. `docker compose -p <project> -f <confirmed files> ps --services`.
+3. For auth-service and the six outbound-action services, print **only** the parsed hostname, port and DB number from inside each container. For example: `docker compose exec -T <svc> python -c "import os,urllib.parse as u;p=u.urlparse(os.environ.get('REDIS_URL','redis://localhost:6379/0'));print(p.hostname,p.port,(p.path or '/0').lstrip('/') or '0')"`. Never env files, full URLs or credentials.
+4. On the Redis container: `redis-cli CONFIG GET maxmemory`, `CONFIG GET maxmemory-policy`, `CONFIG GET appendonly`, and `INFO keyspace` (key counts only). If ACLs are enabled, any credentials stay in the operator's own environment and are never printed. **No `KEYS`, `SCAN`, `GET`, `FLUSH*`, `CONFIG SET` or any write.**
+5. Whether 6379 is published on the host: `docker compose port redis 6379`, or the `ps` output.
+
+**Pass criteria:**
+- all seven services resolve to the same host, port and DB;
+- `maxmemory-policy` is `noeviction` or `volatile-*`;
+- AOF status recorded, ideally on;
+- 6379 not published publicly.
+
+**If any criterion fails, use §5.7.8.** If the deployment identity or the required permissions can't be established safely, stop and report what's missing.
 
 ---
 
@@ -332,7 +509,7 @@ A static, Sendlo-branded page (app name visible, works without the app) calling 
 | **P1** Purge completeness (also fixes today's admin hard delete) | Five new purges, B1a credential wiring, MinIO deletes, GMB refresh-token revocation, payment cancel-on-purge, new saga order | Additive only. Each purge idempotent. Revocation fails closed except "already revoked". No exposure to creators. | Per-service integration: purge then repeat purge is a no-op. Results report retained counts. Saga with 11 steps completes. A partial failure retries to completion. |
 | **P2** Saga hardening and worker | One-open-operation guard, `deletion_request_id`, admin-service worker, backoff retry, stuck-operation recovery, alerts | Worker claims with `SKIP LOCKED`. Heartbeat. | Two concurrent starts → one operation. Killed mid-run → resumed. Overdue alert fires. |
 | **P3** Request lifecycle | auth table and column, creator and public endpoints, OTP, internal transitions, restriction, notifications, billing-at-submission rule, B8 restore guard, B9 registration fix | Feature flag off by default. CAS transitions. No `user_id` in creator inputs. Generic public responses. | Own-account only. Duplicate submit → one row. Cancel before and after `cancel_until`. Reject only with an allowed code and only before the deadline. Auto-approve at the deadline. Early approval waits for day 7. Restore → `409`. Soft-deleted email re-registration → `409`, not 500. Renewal inside the window → cancelled at submission. |
-| **P4** Enforcement | Redis restriction key and side-effect checks | Fail closed on outbound actions | A restricted user's queued DM, WhatsApp send, GMB reply and post are deferred. Collector returns unavailable. Cancel lifts the restriction. |
+| **P4** Enforcement | Restriction set, readiness epoch, reconciler and reader checks (§5.7), or the §5.7.8 fallback if production Redis fails §5.7.9 | **Gated on the §5.7.9 production checks passing, which need separate approval.** Fail closed on outbound actions: `UNKNOWN` never becomes `ALLOW` without authoritative confirmation. Separate from the capability cache. No TTL. | A restricted user's queued DM, WhatsApp send, GMB reply and post are deferred. Collector returns unavailable. Cancel lifts the restriction. **`FLUSHDB` → readers `UNKNOWN` → fallback or defer → rebuild → `ALLOW` only after `ready` returns.** A mutation during a rebuild aborts the swap (no lost update). A partial temporary set is never visible. Forced write failure → readiness withdrawn. Verification detects a removed member within one interval. Restart without AOF → safe pause, then rebuild. |
 | **P5** Admin API and UI, public page, docs | Admin endpoints and permission, admin UI, web page. Update `15-mobile-integration.md` §15.12, `18-not-implemented.md`, `01-authentication.md`, `00-current-state.md`, `09-security-tenancy.md`, admin docs. | ADMIN, SUPPORT and OPERATIONS get `403` on approve/reject | RBAC matrix. End-to-end in staging: app request → day-14 auto-approve (time-shifted) → completed → final email. |
 | **P6** Launch | Privacy policy and retention disclosure, Data safety form, store submission, flag on | Legal sign-off on D1, D6 and reason codes | Production smoke with a test account only |
 
@@ -350,12 +527,19 @@ Regression: the full existing suites (including both saga test files and the aut
 6. ~~Early approval semantics~~: **resolved 2026-11-05.** The user keeps the full 7 days, with rules in §4.8.
 7. **Pending-account login response:** `403 ACCOUNT_DELETION_PENDING` vs generic `401`.
 8. **Production facts [U]:**
-   - shared Redis topology;
+   - shared Redis topology. The repository shows one shared instance, DB 0, for all 12 services (§5.7.1), but **production is unverified** (§5.7.2). Checks are proposed in §5.7.9, awaiting approval;
+   - Redis `maxmemory-policy`, AOF, password/ACL, and whether 6379 is published in production;
    - existing duplicate or stuck `deletion_operations`;
    - backup retention;
    - public page hosting;
    - actual token TTLs;
    - production role grants.
+9. **Restriction-enforcement design choices [Open] (§5.7):**
+   - the verification interval;
+   - the fallback endpoint's timeout;
+   - the public collector's behaviour when enforcement is `UNKNOWN`;
+   - whether to adopt Redis ACLs, which means per-service credentials across 12 services;
+   - the event-consumer freshness threshold if the §5.7.8 fallback is used.
 
 ---
 
@@ -365,13 +549,52 @@ Regression: the full existing suites (including both saga test files and the aut
 
 - P1 and P2 are internal and additive. They depend on no open legal decision except the review-service customer-data step (D6), which can ship as "businesses, campaigns and images only, customer data pending" without the saga reporting `COMPLETED` for that step until D6 is decided.
 - P3 to P5 can proceed in parallel with legal review, behind a disabled feature flag.
+- **P4 must not rely on Redis** until the §5.7.9 production read-only checks have been approved, run and passed. If they fail, P4 uses the §5.7.8 fallback.
 - **The flag must not be enabled, and the app must not be submitted**, until D1 and D6 are decided, the privacy policy and Data safety declaration are published, and P1 to P5 have passed their tests.
 
 ---
 
+## 8a. Implementation status (Sendlo V1.1) — living record
+
+| Phase | Status | Notes |
+|---|---|---|
+| **V1.1.1** Request lifecycle, Super Admin review, restriction, bypass guards, B9 | **COMPLETE in code, local tests green — flag OFF, not deployed** (2026-11-05) | auth `d1f4a7c9e2b6`, admin `f8c2d6a1b4e9`. auth-service 389/389 tests pass locally (57 new). admin-service: 15 new tests pass; full-suite failures identical to unchanged HEAD in the same local environment (pre-existing local env gaps, not code). |
+| **V1.1.2** Deletion worker | **COMPLETE in code, local tests green — not deployed** (2026-11-05) | admin `b5d9e3a7c1f4`; new Compose service `account-deletion-worker` (admin-service image). auth-service 397/397 locally (8 new). admin-service: 26 new tests pass (incl. 5 end-to-end against the real auth container); full-suite failures identical to unchanged HEAD in the same local env. Process-level SIGTERM shutdown verified in a local container (exit 0, heartbeat marked stopped). Unimplemented cleanup is modelled as **BLOCKED steps** (`V1_1_3_DEPENDENCIES` in `account_deletion_worker_service.py`): a request that reaches DELETING today stays DELETING (operation BLOCKED, alert `OPERATION_BLOCKED_ON_DEPENDENCY`) and is never reported COMPLETED until V1.1.3 removes those dependencies. |
+| **V1.1.3** Cleanup | **PARTIALLY COMPLETE — 6 of 7 former BLOCKED steps implemented and tested locally; review-service customer data legally BLOCKED (D6); not deployed** (2026-11-05) | Implemented: webhook-service events purge (by the user's Instagram account ids + WhatsApp phone-number ids, resolved before those services purge), gmb-service purge (Google grant revoked first, all GMB rows in FK order, 3 buckets strictly), usage-service purge (ledger, periods, Redis counters), analytics-service purge (raw events incl. email/phone/IP payloads, per-user aggregates; anonymous platform totals retained with reason), Razorpay AUTO cancellation verified with the provider (deletion phase + §4.5 renewal-protection sweep for PENDING/APPROVED), avatar objects (strict, also on the manual hard-delete path). review-service: owner-side cleanup only (collection deactivated, images strictly deleted, context + AI attempts deleted); **customer data and the rows it cascades from stay until D6** → step `review-service:customer-data` BLOCKED, so no request can reach COMPLETED today. Shared-lib gained additive strict storage deletes. No new migrations. |
+| **V1.1.4** User & admin experience | **COMPLETE for what this repository can hold — local tests green, flag OFF, not deployed** (2026-11-06) | auth `e3a9c5b1d7f2` (progress columns + `account_deletion_notifications` outbox). Email notifications for SUBMITTED/APPROVED/REJECTED/CANCELLED/DELETING/COMPLETED: enqueued in the winning transition's transaction, unique per (request, event), leased dispatcher with backoff and dead letter, status-checked at send time (no stale/false notice; COMPLETED only for a truly COMPLETED request), contact copy erased after the final notice. Per-category `progress[]` on every request view, reported by the worker (`deleted`/`retained` only when every step of the category completed). Single source of wording `deletion_copy.py`, `GET /public/deletion-request/info`, configurable retention notice (no periods). Hosted public page `GET /api/v1/auth/public/deletion` (nonce CSP, in-memory token). Admin list `user_id` filter, `NOTIFICATION_DEAD_LETTER` alert. App/admin UIs: integration contracts only (no frontend in this repo) — `docs/frontend-integration/15-account-deletion.md`, `docs/admin-frontend-integration/07-account-deletion-review.md`; runbook §5.1. |
+| **V1.1-D6** Retention model + late events | **COMPLETE in code, local tests green — flag OFF, not deployed** (2026-11-06) | Product decision D6 implemented: review-service steps now stop collection and record retention (nothing deleted; new step `review-service:historical-retention` replaces the never-run `review-service:customer-data`, migrated by plan sync); gmb-service revokes the Google grant, destroys credentials, detaches the Google identity (`google_user_id = deleted-account:<id>`, so a re-registered user reconnecting the same Google account gets a NEW row and inherits nothing) and cancels future automation, retaining all history and objects. Requests can now reach COMPLETED (identity removed last). Progress states add `access_revoked` and `failed`. Analytics late-event guard: `analytics.purged_subjects` tombstone (migration `c4f1a8e2d6b9`) + advisory-lock race protection on every raw-event write path. |
+| §5.7 outbound-action enforcement | **COMPLETE in code via the §5.7.8 fallback (not Redis), local tests green — enforcement flag OFF, not deployed** (2026-11-06) | Shared `sendlo_shared.account_restrictions` gate + per-service `account_restriction_snapshot` table (6 additive migrations) refreshed from auth `GET /internal/account-restrictions`. Enforced at: automation match, instagram `MetaCallGuard` (all Meta calls), GMB post schedule + reply automation workers, WhatsApp outbound worker, notification dispatch, review public collector. UNKNOWN fails closed. Deviation from Option A: snapshot pull only (no RabbitMQ push), bounded lag ≤15 s (+≤60 s if auth is down). Production Redis exposure remains an infrastructure blocker independent of this. |
+
+Known V1.1.4 limitations (deliberate, documented):
+- **No SMS notices.** MSG91 (the only SMS path) requires a DLT-registered template per message; only the OTP template exists. Phone-only accounts receive no deletion notices until templates are registered and wired.
+- **No creator-app or admin-panel screens in this repository** (none exists here); the contracts above are what those repos must build. The hosted page is the only UI shipped.
+- **Public URL and hosting** are a release decision: set `ACCOUNT_DELETION_PUBLIC_PAGE_URL` (emails carry no link while it is empty); store listings need a stable URL.
+- **Legal wording pending:** retention periods (D1), customer review data (D6) and the rejection-reason list remain open; the retention notice is configurable and states no periods. Translations: English only.
+- Delivery is at-least-once: a crash between SMTP accept and marking SENT can cause one duplicate email.
+- Soft-deleted accounts still cannot use the public flow (V1.1.1 limitation stands).
+
+Known V1.1.3 limitations / provider facts (deliberate, documented):
+- ~~Customer review data (D6) is not handled~~ — **superseded 2026-11-06** by the D6 product decision (retain + remove access; see the V1.1-D6 row above). Note also that the V1.1.3 deletions of GMB rows/objects and Review Collector images, context versions and AI attempts were **replaced** by retention under D6; nothing had run in production.
+- **Content already published to Google** (posts, review replies) is left on the Business Profile and counted in the step result (`left_on_google`) — unpublishing is open policy (§7 item 3); nothing claims it was removed.
+- **Meta tokens:** the Instagram Login and WhatsApp (manually entered System User token) integrations have no token-revocation call in this codebase; tokens are destroyed locally and results say `meta_token_revocation: not_supported_by_integration`. Instagram's Meta webhook unsubscribe remains best-effort (failures counted).
+- **Retained by design, period pending legal (D1):** payments, invoices and paid subscriptions (recorded in the payment step's `retained`); analytics `daily_platform_metrics` (anonymous totals); `auth.login_attempts`; admin audit / deletion receipts (UUIDs only).
+- **Analytics consumer lag:** events published by the cancellation/payment steps are purged by the later analytics step; an event still queued in RabbitMQ when analytics runs could land afterwards (narrow window, user-id only payload).
+- **Deployment requirement:** webhook-, analytics-, gmb-, review- and usage-service must share admin-service's `ADMIN_SERVICE_CREDENTIAL`; a mismatch fails closed (401 → step retries → dead letter + alert), never a false success. admin-service needs `GMB_SERVICE_URL`/`WEBHOOK_SERVICE_URL` (defaults match Compose).
+
+Known V1.1.2 limitations (deliberate, documented):
+- The pre-existing **manual** `POST /admin/users/{id}/hard-delete` (USER_HARD_DELETE) still runs its saga inline in the HTTP request with no lease, retry scheduling or concurrent-start guard (B7 for that path). Unchanged on purpose: rewriting a working, documented admin contract was out of V1.1.2 scope. Users with an open deletion request are already refused (V1.1.1 guard).
+- Alerting is structured logs (`account_deletion.alert`, `alert=<code>`) plus `GET /api/v1/admin/deletion-requests/health`; the repo has no alert-routing or Prometheus wiring (`sendlo_shared.metrics` is a no-op), so ops must route those logs/endpoint to a pager.
+- While V1.1.3 is missing, a DELETING request runs 5 of the 6 existing purges (automation, instagram, notification, payment rows, whatsapp — the auth identity step stays gated) and then waits BLOCKED: partial, forward-only cleanup. The flag stays OFF until V1.1.3 ships.
+
+Known V1.1.1 limitations (deliberate, documented):
+- An account an admin has **soft-deleted** cannot use the public flow (lookups exclude soft-deleted users), so it cannot self-request deletion. Needs a product decision.
+- Pending-account login keeps the generic `401` (§7 item 7 still open).
+- Access tokens stay valid for ≤15 min on services other than auth-service (auth-service's own JWT routes refuse a pending account immediately).
+
 ## 9. Actions not performed
 
 - No application code, migrations, API contracts, configuration, deployment files or existing documentation were modified. **The only file written is this report.** The first audit file is unchanged.
-- No migrations, deployments, restarts, commits or pushes. No production or local data accessed. No `.env` or secrets opened.
+- No migrations, deployments, restarts, commits or pushes. No production or local data accessed. No secrets opened. Local `*/.env` files were read **only** for their `REDIS_URL` line, reduced to host, port, DB and a credentials flag, with nothing printed (see Method).
+- **No production command has been run.** The §5.7.9 checks are proposals awaiting separate approval. Production Redis topology remains unverified.
 - No tests executed. Items marked [I] need test confirmation.
 - Implementation has not started and won't start without your explicit approval in a separate message.

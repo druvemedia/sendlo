@@ -82,3 +82,9 @@ class EmailSender:
         future admin resend action) shouldn't be denied that signal.
         """
         await self._send(to=to, subject="Sendlo security notice", body=message)
+
+    async def send_notice(self, *, to: str, subject: str, body: str) -> None:
+        """Sendlo V1.1.4 account-deletion notices (own subject per event).
+        Raises `ExternalServiceException` on failure so the durable dispatcher
+        can retry; the address is masked in the failure log by `_send`."""
+        await self._send(to=to, subject=subject, body=body)

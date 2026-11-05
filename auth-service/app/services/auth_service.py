@@ -203,10 +203,15 @@ class AuthService:
         channel: Channel = "email" if email is not None else "phone"
         identifier = _normalize_identifier(channel, email if email is not None else phone)
 
+        # `include_deleted=True`: a soft-deleted account still holds its
+        # email/phone in the unique indexes (`app/models/user.py`), so it
+        # must count as "taken" here — otherwise registration proceeds
+        # through OTP and only fails at `create_verified_user` (final audit
+        # B9). Same rule in `register_add_identifier`.
         existing = (
-            await self._users.get_by_email(identifier)
+            await self._users.get_by_email(identifier, include_deleted=True)
             if channel == "email"
-            else await self._users.get_by_phone(identifier)
+            else await self._users.get_by_phone(identifier, include_deleted=True)
         )
         if existing is not None:
             raise ConflictException(f"An account with this {channel} already exists")
@@ -261,9 +266,9 @@ class AuthService:
 
         identifier = _normalize_identifier(channel, email if email is not None else phone)
         existing = (
-            await self._users.get_by_email(identifier)
+            await self._users.get_by_email(identifier, include_deleted=True)
             if channel == "email"
-            else await self._users.get_by_phone(identifier)
+            else await self._users.get_by_phone(identifier, include_deleted=True)
         )
         if existing is not None:
             raise ConflictException(f"An account with this {channel} already exists")
@@ -289,13 +294,21 @@ class AuthService:
 
         validate_password_strength(password)
 
-        user = await self._users.create_verified_user(
-            name=session["name"],
-            email=session["email"],
-            phone=session["phone"],
-            password_hash=hash_password(password),
-            email_verified=True,
-        )
+        # The duplicate checks at start/add-identifier run minutes earlier;
+        # the unique indexes are the real arbiter. A lost race (another
+        # registration, or an account soft-deleted in between) becomes a
+        # clean 409 instead of an unhandled IntegrityError → 500 (B9).
+        try:
+            async with self._users.savepoint():
+                user = await self._users.create_verified_user(
+                    name=session["name"],
+                    email=session["email"],
+                    phone=session["phone"],
+                    password_hash=hash_password(password),
+                    email_verified=True,
+                )
+        except IntegrityError as exc:
+            raise ConflictException("An account with this email or phone already exists") from exc
         await self._registrations.delete(registration_id)
         await self._publish(UserRegisteredEvent(user_id=str(user.id), email=user.email, phone=user.phone))
         await self._publish_capability_changed(user)
@@ -358,6 +371,14 @@ class AuthService:
             await self._record_failed_login(user, normalized, channel, ip_address, "inactive")
             raise UnauthorizedException(INVALID_CREDENTIALS_MESSAGE)
 
+        # Sendlo V1.1: an account with an open deletion request is
+        # restricted on every authentication path. Same generic message as
+        # any other credential failure (final audit §7 item 7: whether to
+        # return a distinct `ACCOUNT_DELETION_PENDING` is still open).
+        if user.deletion_requested_at is not None:
+            await self._record_failed_login(user, normalized, channel, ip_address, "deletion_pending")
+            raise UnauthorizedException(INVALID_CREDENTIALS_MESSAGE)
+
         if user.password_hash is None or not verify_password(password, user.password_hash):
             await self._record_failed_login(user, normalized, channel, ip_address, "invalid_password")
             raise UnauthorizedException(INVALID_CREDENTIALS_MESSAGE)
@@ -393,7 +414,7 @@ class AuthService:
         §7's scenario #7/#9). Same generic message as every other credential
         failure — no account-enumeration signal distinguishing "suspended"
         from "wrong password" from "doesn't exist"."""
-        if user.deleted_at is not None or not user.is_active:
+        if user.deleted_at is not None or not user.is_active or user.deletion_requested_at is not None:
             raise UnauthorizedException(INVALID_CREDENTIALS_MESSAGE)
 
     async def _record_failed_login(
@@ -1063,7 +1084,7 @@ class AuthService:
             raise UnauthorizedException("Refresh token has expired")
 
         user = await self._users.get_by_id(session_record.user_id)
-        if user is None or not user.is_active:
+        if user is None or not user.is_active or user.deletion_requested_at is not None:
             raise UnauthorizedException("Account is no longer active")
 
         new_refresh_token = create_refresh_token(
@@ -1111,6 +1132,11 @@ class AuthService:
         user = await self._users.get_by_id(user_id)
         if user is None:
             raise UnauthorizedException("Account no longer exists")
+        # Sendlo V1.1: closes auth-service's own share of the ≤15-minute
+        # access-token window — every JWT-authenticated /auth/* route that
+        # loads the current user refuses once deletion has been requested.
+        if user.deletion_requested_at is not None:
+            raise UnauthorizedException("Account deletion is pending")
         return user
 
     # ------------------------------------------------------------------

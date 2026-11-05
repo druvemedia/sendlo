@@ -206,3 +206,38 @@ async def test_purge_user_does_not_delete_another_users_outbound_sends(db_sessio
     assert remaining is not None
     assert remaining.user_id == account_b.user_id
     await redis_client.close()
+
+
+# ---------------------------------------------------------------------------
+# Sendlo V1.1.3
+# ---------------------------------------------------------------------------
+async def test_phone_number_ids_are_resolvable_before_purge_and_gone_after(db_session):
+    redis_client = RedisClient(isolated_redis_url())
+    await redis_client.client.flushdb()
+    account = await _seed_full_account(db_session, redis_client)
+    service = _make_service(db_session, redis_client)
+
+    assert await service.list_phone_number_ids(account.user_id) == [account.phone_number_id]
+    result = await service.purge_user(account.user_id)
+    assert result["meta_token_revocation"] == "not_supported_by_integration"
+    assert await service.list_phone_number_ids(account.user_id) == []
+    await redis_client.close()
+
+
+async def test_cache_failure_now_fails_the_purge_before_anything_is_deleted(db_session):
+    """Previously best-effort and AFTER the row deletes (a retry could never
+    fix a stale cache entry). Now: strict, first — nothing is deleted."""
+    redis_client = RedisClient(isolated_redis_url())
+    await redis_client.client.flushdb()
+    account = await _seed_full_account(db_session, redis_client)
+    service = _make_service(db_session, redis_client)
+
+    async def broken_delete(key):
+        raise ConnectionError("redis down")
+
+    redis_client.delete = broken_delete
+    with pytest.raises(ConnectionError):
+        await service.purge_user(account.user_id)
+    assert await WhatsAppAccountRepository(db_session).list_for_user(account.user_id) != []
+    assert await ConversationRepository(db_session).count_for_user(account.user_id) == 1
+    await redis_client.close()

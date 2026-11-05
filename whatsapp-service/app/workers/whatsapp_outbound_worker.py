@@ -94,6 +94,7 @@ import httpx
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as SATimeoutError
 
+from app.core.account_restriction import restriction_gate
 from app.core.config import Settings, get_settings
 from app.core.redis import redis_client
 from app.core.whatsapp_client import whatsapp_client
@@ -899,12 +900,20 @@ async def run_once(*, settings: Settings | None = None) -> int:
         ]
     )
 
-    async with database.session_scope() as session:
-        queued_ids = [
-            row.id for row in await WhatsAppOutboundSendRepository(session).list_queued(
-                limit=settings.whatsapp_outbound_batch_size
-            )
-        ]
+    # Sendlo V1.1 §5.7: never send for an owner with an open account-
+    # deletion request; when restriction state is UNKNOWN, send nothing this
+    # pass (fail closed — rows stay QUEUED).
+    restricted = await restriction_gate.restricted_set()
+    if restricted is None:
+        logger.warning("whatsapp_outbound_worker.deferred_restriction_unknown")
+        queued_ids = []
+    else:
+        async with database.session_scope() as session:
+            queued_ids = [
+                row.id for row in await WhatsAppOutboundSendRepository(session).list_queued(
+                    limit=settings.whatsapp_outbound_batch_size, exclude_user_ids=restricted
+                )
+            ]
     queued_processed = sum(
         [
             await _safe_item(_process_one(outbound_send_id), operation="process_queued", outbound_send_id=outbound_send_id)

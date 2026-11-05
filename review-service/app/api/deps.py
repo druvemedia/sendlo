@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.external_clients import business_image_service
+from app.services.admin_purge_service import AdminPurgeService
 from app.core.redis import redis_client
 from app.db.session import get_db
 from app.repositories.business_context_repository import BusinessContextRepository
@@ -320,3 +321,8 @@ business_image_upload_rate_limit = build_rate_limit_dependency(
     window_seconds=3600,
     scope="review-business-image-upload",
 )
+
+
+def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeService:
+    """Sendlo V1.1 account-deletion saga steps (D6: stop collection, retain history)."""
+    return AdminPurgeService(session=db)

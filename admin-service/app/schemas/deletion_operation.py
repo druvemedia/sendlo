@@ -26,6 +26,11 @@ class DeletionOperationStepResponse(BaseModel):
     completed_at: datetime | None
     error: str | None
     result: dict | None
+    # Sendlo V1.1.2 (additive): worker retry state. 0 / null for manual
+    # USER_HARD_DELETE steps.
+    attempts: int = 0
+    next_attempt_at: datetime | None = None
+    error_code: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -39,3 +44,6 @@ class DeletionOperationResponse(BaseModel):
     started_at: datetime
     completed_at: datetime | None
     steps: list[DeletionOperationStepResponse]
+    # Sendlo V1.1.2 (additive): set only on ACCOUNT_DELETION_REQUEST operations.
+    deletion_request_id: str | None = None
+    request_completed_at: datetime | None = None

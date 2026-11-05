@@ -187,6 +187,73 @@ Events published with **no bound queue**, which the broker drops as unroutable: 
 | `/nginx-health` | Nginx | Nginx itself only |
 | Metrics / tracing | — | **Not implemented.** `ENABLE_METRICS`/`ENABLE_TRACING` are no-ops (see [configuration reference §4](configuration-reference.md#inert-or-no-op-base-flags)) |
 
+### 5.1 Account deletion pipeline (Sendlo V1.1)
+
+Feature flag: `ACCOUNT_DELETION_ENABLED` on auth-service, default **false**. While it is false, every
+creator/public deletion endpoint and the hosted page return 404.
+
+- **Process:** `account-deletion-worker` (admin-service image, `python -m app.workers.account_deletion_worker`).
+  - Each pass runs these steps in order:
+    1. Auto-approves PENDING requests at the 14-day deadline.
+    2. Starts APPROVED requests whose `cancel_until` has passed.
+    3. Runs the purge steps, with the auth identity step last.
+    4. Pushes per-category progress to auth-service.
+    5. Dispatches due user notifications.
+  - Every transition is judged by the auth DB clock.
+  - Safe to run as several replicas: leases, `SKIP LOCKED`, fenced writes.
+- **Health:** `GET /api/v1/admin/deletion-requests/health` (`users.read`) returns `status`
+  `ok|degraded|down`, worker heartbeats, request/operation/step counts and `alerts[]`.
+- **Alerts:** structured log `account_deletion.alert alert=<code>`. Route these to a pager; the repo has no
+  alert routing. Codes:
+  - `WORKER_NOT_RUNNING`, `WORKER_PASS_ERRORS`, `REQUEST_STATS_UNAVAILABLE`.
+  - `REVIEW_DEADLINE_OVERDUE`, `DELETION_START_OVERDUE`.
+  - `OPERATION_STALE_CLAIM`, `OPERATION_STUCK`, `OPERATION_DEAD_LETTER`.
+  - `STEPS_RETRYING` (informational).
+  - `OPERATION_BLOCKED_ON_DEPENDENCY` (informational; should not occur since D6, when no step is blocked).
+  - `COMPLETION_UNCONFIRMED`, `RENEWAL_PROTECTION_FAILED`.
+  - `NOTIFICATION_DEAD_LETTER`.
+- **Dead step:** fix the cause, then a SUPER_ADMIN calls `POST /api/v1/admin/operations/{id}/retry
+  {service}`. BLOCKED steps refuse (409).
+- **D6 (2026-11-06): access removed, history retained.** `gmb-service` revokes the Google grant,
+  destroys credentials, sets `google_user_id = deleted-account:<row id>` (so a reconnect of the same
+  Google identity creates a NEW account row) and cancels future automation; it deletes only OAuth
+  state. `review-service` deactivates collection; `review-service:historical-retention` verifies and
+  records. Nothing in either service is deleted. The auth identity step still runs last.
+- **Analytics late events:** the analytics step writes a pseudonymous tombstone
+  (`analytics.purged_subjects`, SHA-256 of the user id) under an advisory lock; every `raw_events`
+  write path refuses events naming it (`raw_event.dropped_purged_subject`). Covers queued events,
+  later saga steps and DLQ replays. Retention of the tombstone is D1 (open).
+- **Restriction enforcement (§5.7.8 fallback, not Redis):** each outbound service keeps
+  `<schema>.account_restriction_snapshot`, refreshed from auth `GET /internal/account-restrictions`
+  (peer credential). Settings on all six services: `ACCOUNT_RESTRICTION_ENFORCEMENT_ENABLED` (default
+  **false**; must be true everywhere before `ACCOUNT_DELETION_ENABLED`), `ACCOUNT_RESTRICTION_AUTH_URL`,
+  `ACCOUNT_RESTRICTION_REFRESH_SECONDS` (15), `ACCOUNT_RESTRICTION_MAX_STALENESS_SECONDS` (60). Log
+  `account_restriction.not_ready` = state UNKNOWN: outbound work for users is held (Instagram calls
+  deferred, GMB posts/replies and WhatsApp sends skipped for the pass, user notifications held, review
+  collector 503). Alert on it.
+- **Notifications** (auth table `account_deletion_notifications`):
+  - One row per (request, event), written in the same transaction as the winning transition.
+  - Sent by email through auth-service SMTP. `POST /internal/deletion-requests/notifications/dispatch`
+    is called by the worker.
+  - Failures back off up to 6 h. After `ACCOUNT_DELETION_NOTIFICATION_MAX_ATTEMPTS` (8) a row goes
+    DEAD, which raises the alert.
+  - A row whose event no longer matches the request status is SKIPPED, so no stale or false notice
+    goes out.
+  - No SMS: MSG91 needs a DLT template that does not exist yet.
+- **auth-service settings** (V1.1.4; see `.env.example`):
+  - `ACCOUNT_DELETION_PUBLIC_PAGE_URL`: link in emails; no link while empty.
+  - `ACCOUNT_DELETION_SUPPORT_CONTACT`.
+  - `ACCOUNT_DELETION_NOTICE_TIMEZONE` (default `Asia/Kolkata`; UTC is always shown too).
+  - `ACCOUNT_DELETION_RETENTION_NOTICE`: legal text, **no periods until legal sets them**.
+  - `ACCOUNT_DELETION_NOTIFICATION_MAX_ATTEMPTS`, `ACCOUNT_DELETION_NOTIFICATION_LEASE_SECONDS`.
+- **Migrations:**
+  - auth `d1f4a7c9e2b6` (V1.1.1) → `e3a9c5b1d7f2` (V1.1.4: progress columns and notification outbox).
+  - admin `f8c2d6a1b4e9` → `b5d9e3a7c1f4`.
+  - analytics `c4f1a8e2d6b9` (purged_subjects).
+  - `account_restriction_snapshot`: review `e1a7c3f9b2d5`, automation `e2b8d4a1c3f6`, instagram
+    `e3c9a5b2d4f7`, gmb `e4d1b6c3a5f8`, whatsapp `e5e2c7d4b6a9`, notification `e6f3d8e5c7b1`.
+  - All additive. Apply them before starting the new code and the worker.
+
 ## 6. Cross-cutting behaviour on-call should know
 
 ### 6.1 Request IDs and logs

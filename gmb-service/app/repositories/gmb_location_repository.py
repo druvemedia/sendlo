@@ -167,7 +167,9 @@ class GmbLocationRepository:
         )
         return list(await self._session.scalars(stmt))
 
-    async def list_enabled_for_reply_automation(self, *, now: datetime, limit: int) -> list[GmbLocation]:
+    async def list_enabled_for_reply_automation(
+        self, *, now: datetime, limit: int, exclude_user_ids: set[str] | None = None
+    ) -> list[GmbLocation]:
         """GMB-9F: locations where automatic review-reply generation and
         publishing MAY be eligible right now — enabled, belongs to a
         still-connected account, has a resolvable
@@ -202,6 +204,8 @@ class GmbLocationRepository:
                 GmbAutomationSettings.reply_mode == GmbReplyMode.AUTO_4_5.value,
                 GmbReplyAutomationConsent.effective_from <= now,
             )
+            # Sendlo V1.1 §5.7: restricted owners excluded IN the query.
+            .where(GmbAccount.user_id.not_in([uuid.UUID(u) for u in exclude_user_ids]) if exclude_user_ids else True)
             .order_by(GmbLocation.id)
             .limit(limit)
         )

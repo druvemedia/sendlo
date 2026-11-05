@@ -56,6 +56,7 @@ from app.services.gmb_reply_generation_service import GmbReplyGenerationService
 from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.health import run_heartbeat
 from app.core.log_privacy import configure_gmb_logging
+from app.core.account_restriction import restriction_gate
 from sendlo_shared.logging import get_logger
 from sendlo_shared.utils import utcnow
 
@@ -151,9 +152,16 @@ async def run_pass(*, settings: Settings | None = None) -> tuple[int, int]:
     settings = settings or get_settings()
     now = utcnow()
 
+    # Sendlo V1.1 §5.7: restricted owners are excluded in the query; when
+    # restriction state is UNKNOWN nothing is replied to this pass (fail closed).
+    restricted = await restriction_gate.restricted_set()
+    if restricted is None:
+        logger.warning("gmb_reply_automation.deferred_restriction_unknown")
+        return 0, 0
+
     async with database.session_scope() as session:
         locations = await GmbLocationRepository(session).list_enabled_for_reply_automation(
-            now=now, limit=settings.gmb_reply_automation_batch_size
+            now=now, limit=settings.gmb_reply_automation_batch_size, exclude_user_ids=restricted
         )
         candidates: list[tuple[uuid.UUID, uuid.UUID]] = []
         for location in locations:

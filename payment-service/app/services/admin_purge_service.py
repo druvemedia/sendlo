@@ -49,4 +49,23 @@ class AdminPurgeService:
             "subscriptions_found": len(subscription_ids),
             "subscriptions_deleted": subscriptions_deleted,
             "subscriptions_retained_payment_history": len(referenced),
+            # Sendlo V1.1.3 (additive): the legal-retention record for what
+            # this step deliberately keeps. The retention PERIOD is an open
+            # legal decision (final audit §7 item 1 / D1) — recorded as such,
+            # never invented.
+            "retained": {
+                "payments": {
+                    "reason": "financial/accounting record (tax and dispute obligations)",
+                    "period": "pending legal decision (D1)",
+                },
+                "subscriptions_with_payment_history": {
+                    "count": len(referenced),
+                    "reason": "billing context of retained payments (FK payments.subscription_id)",
+                    "period": "pending legal decision (D1)",
+                },
+                "invoices": {
+                    "reason": "financial/accounting record",
+                    "period": "pending legal decision (D1)",
+                },
+            },
         }

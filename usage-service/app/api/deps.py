@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.redis import redis_client
+from app.services.admin_purge_service import AdminPurgeService
 from app.db.session import get_db
 from app.repositories.usage_ledger_repository import UsageLedgerRepository
 from app.repositories.usage_period_repository import UsagePeriodRepository
@@ -51,3 +52,8 @@ get_admin_service_caller = build_admin_service_auth_dependency(
 # peer-service data read with no acting-admin concept (same reasoning as
 # payment-service's `get_service_caller`, Gate 6).
 get_service_caller = build_service_auth_dependency(expected_credential=settings.admin_service_credential)
+
+
+def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeService:
+    """Sendlo V1.1.3 account-deletion purge (admin-service saga step)."""
+    return AdminPurgeService(session=db, redis_client=redis_client)

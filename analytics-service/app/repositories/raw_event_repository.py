@@ -12,7 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.raw_event import RawEvent
 from app.services.event_mapper import EventDimensions
+from app.services.purged_subjects import names_a_purged_subject
 from sendlo_shared.event_bus import BaseEvent
+from sendlo_shared.logging import get_logger
+
+logger = get_logger("analytics-service.raw_event_repository")
 
 
 class RawEventRepository:
@@ -24,7 +28,18 @@ class RawEventRepository:
         no-op, not an error) if `event.event_id` already exists — the
         durable half of this service's idempotency guarantee, alongside
         `EventConsumer`'s Redis pre-check (see `RawEvent`'s docstring).
+
+        Also `False` when the event names a user purged by account deletion
+        (`app/services/purged_subjects.py`): a late or replayed event must
+        never recreate that user's personal data.
         """
+        payload = event.model_dump(mode="json")
+        if await names_a_purged_subject(
+            self._session,
+            (dimensions.workspace_id, dimensions.actor_id, dimensions.entity_id, payload.get("user_id")),
+        ):
+            logger.info("raw_event.dropped_purged_subject", extra={"event_name": event.event_name})
+            return False
         stmt = (
             pg_insert(RawEvent)
             .values(
@@ -43,7 +58,7 @@ class RawEventRepository:
                 source=dimensions.source,
                 entity_type=dimensions.entity_type,
                 entity_id=dimensions.entity_id,
-                properties=event.model_dump(mode="json"),
+                properties=payload,
                 event_metadata={"correlation_id": event.correlation_id},
             )
             .on_conflict_do_nothing(index_elements=["event_id"])
@@ -67,7 +82,10 @@ class RawEventRepository:
         """Client-side (web/mobile) product event — see
         `app/services/client_event_service.py` for the allowlist and the
         "never business-critical" rule `product_area="product_usage"`
-        exists to uphold."""
+        exists to uphold. Refused (`False`) for a purged subject, like `record`."""
+        if await names_a_purged_subject(self._session, (workspace_id, actor_id, properties.get("user_id"))):
+            logger.info("raw_event.dropped_purged_subject", extra={"event_name": event_name})
+            return False
         stmt = (
             pg_insert(RawEvent)
             .values(

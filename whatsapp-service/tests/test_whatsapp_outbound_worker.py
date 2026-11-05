@@ -1369,3 +1369,43 @@ async def test_mark_unknown_race_emits_persistence_race_event():
 
     row = await _get(send_id)
     assert row.status == OutboundSendStatus.SENT  # untouched — mark_unknown's None was a real race
+
+
+# ---------------------------------------------------------------------------
+# Sendlo V1.1 §5.7 — account-restriction enforcement (gate stubbed; the gate
+# itself is integration-tested in review-service)
+# ---------------------------------------------------------------------------
+class _StubGate:
+    def __init__(self, restricted):
+        self._restricted = restricted
+
+    async def restricted_set(self):
+        return self._restricted
+
+
+@respx.mock
+async def test_restricted_owner_message_is_not_sent_and_stays_queued(monkeypatch):
+    restricted_user, restricted_conv, restricted_phone = await _seed()
+    free_user, free_conv, free_phone = await _seed()
+    blocked = respx.post(_send_url(restricted_phone)).mock(return_value=httpx.Response(200, json={"messages": [{"id": "x"}]}))
+    respx.post(_send_url(free_phone)).mock(return_value=httpx.Response(200, json={"messages": [{"id": "wamid.free"}]}))
+    restricted_send = await _create_queued(restricted_user, restricted_conv)
+    free_send = await _create_queued(free_user, free_conv)
+    monkeypatch.setattr(worker_module, "restriction_gate", _StubGate({str(restricted_user)}))
+
+    await run_once()
+
+    assert (await _get(restricted_send)).status == OutboundSendStatus.QUEUED and not blocked.called
+    assert (await _get(free_send)).status == OutboundSendStatus.SENT
+
+
+@respx.mock
+async def test_unknown_restriction_state_sends_nothing(monkeypatch):
+    user_id, conversation_id, phone_number_id = await _seed()
+    route = respx.post(_send_url(phone_number_id)).mock(return_value=httpx.Response(200, json={"messages": [{"id": "x"}]}))
+    send_id = await _create_queued(user_id, conversation_id)
+    monkeypatch.setattr(worker_module, "restriction_gate", _StubGate(None))
+
+    await run_once()
+
+    assert (await _get(send_id)).status == OutboundSendStatus.QUEUED and not route.called

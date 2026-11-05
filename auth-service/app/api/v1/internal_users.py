@@ -156,6 +156,18 @@ async def admin_restore_user(
     return success_response(data=data, message="User restored")
 
 
+@router.delete("/users/{user_id}/avatar-objects")
+async def admin_purge_user_avatar_objects(
+    user_id: uuid.UUID,
+    _caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminUserService = Depends(get_admin_user_service),
+) -> dict:
+    """Sendlo V1.1.3: saga step `auth-service:avatar-object` — strict,
+    idempotent deletion of every avatar object under `{user_id}/`. 409 while
+    the user's deletion request is still PENDING/APPROVED."""
+    return success_response(data=await service.purge_avatar_objects(user_id=user_id), message="Avatar objects deleted")
+
+
 @router.delete("/users/{user_id}/purge")
 async def admin_purge_user(
     user_id: uuid.UUID,

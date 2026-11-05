@@ -342,9 +342,10 @@ retry). On success the Apple ID no longer signs in to this account.
   Apple key) and production secret injection — none of which is in this repository.
 - Registering Sendlo's email sending domain/address for Apple's private relay.
 - The mobile implementation.
-- **Creator self-service account deletion** (App Store Guideline 5.1.1(v)). Apple token revocation is
-  wired into the existing admin hard-delete step (`DELETE /internal/users/{id}/purge`), but no
-  creator-facing deletion exists — see `docs/frontend-handbook/15-mobile-integration.md` §15.12.
+- **Creator self-service account deletion** (App Store Guideline 5.1.1(v)) is implemented behind
+  `ACCOUNT_DELETION_ENABLED`, which is **OFF**. See [ch15](15-account-deletion.md). Apple token
+  revocation runs in the auth purge step (`DELETE /internal/users/{id}/purge`), which the deletion worker
+  runs last. The flag, a public URL and the legal wording are open release items.
 - `AuthSecurityEvent` (`auth.security_event`) is **not** published for Apple link/unlink: its
   `action` is a closed set that notification-service and analytics-service validate strictly, so
   adding `APPLE_LINKED`/`APPLE_UNLINKED` needs those consumers redeployed in the same release. The

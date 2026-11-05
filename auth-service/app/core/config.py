@@ -121,6 +121,39 @@ class Settings(BaseServiceSettings):
     # by a real credential login within this window.
     apple_link_reauth_max_age_seconds: int = Field(default=600, alias="APPLE_LINK_REAUTH_MAX_AGE_SECONDS")
 
+    # --- Account deletion (Sendlo V1.1, docs/audits/ACCOUNT_DELETION_FINAL_AUDIT.md) ---
+    # OFF by default. While off, the creator-facing and public deletion
+    # routes respond 404 (indistinguishable from an unknown path), so no new
+    # request can be created. Admin-review and worker-facing internal routes
+    # are deliberately NOT gated: a request created while the flag was on
+    # must still reach a final outcome if the flag is later turned off —
+    # turning a feature off must never strand a user's deletion request.
+    account_deletion_enabled: bool = Field(default=False, alias="ACCOUNT_DELETION_ENABLED")
+    # Lifetime of the OTP-verified public `deletion_token` (status / create /
+    # cancel without a JWT, since sessions are revoked at submission).
+    account_deletion_session_ttl_seconds: int = Field(default=900, alias="ACCOUNT_DELETION_SESSION_TTL_SECONDS")
+    # --- V1.1.4: user-facing wording and notifications ---
+    # Public status/cancel page URL put in emails. Empty → the emails say how
+    # to reach it without a link (never a guessed URL).
+    account_deletion_public_page_url: str = Field(default="", alias="ACCOUNT_DELETION_PUBLIC_PAGE_URL")
+    account_deletion_support_contact: str = Field(default="", alias="ACCOUNT_DELETION_SUPPORT_CONTACT")
+    # Timezone deadlines are shown in, in emails (pages use the viewer's own).
+    account_deletion_notice_timezone: str = Field(default="Asia/Kolkata", alias="ACCOUNT_DELETION_NOTICE_TIMEZONE")
+    # Final legal language is pending (final audit §7 item 1, D1): the default
+    # states what is retained WITHOUT inventing periods; override per counsel.
+    account_deletion_retention_notice: str = Field(
+        default=(
+            "Some records are kept after deletion where the law or legitimate needs require it: payment and "
+            "invoice records (accounting and tax), and minimal security logs. They are kept only as long as "
+            "required; the exact periods are being finalised and will be published in our privacy policy."
+        ),
+        alias="ACCOUNT_DELETION_RETENTION_NOTICE",
+    )
+    account_deletion_notification_max_attempts: int = Field(default=8, alias="ACCOUNT_DELETION_NOTIFICATION_MAX_ATTEMPTS")
+    account_deletion_notification_lease_seconds: int = Field(
+        default=300, alias="ACCOUNT_DELETION_NOTIFICATION_LEASE_SECONDS"
+    )
+
     @property
     def apple_client_id_list(self) -> list[str]:
         return [value.strip() for value in self.apple_client_ids.split(",") if value.strip()]

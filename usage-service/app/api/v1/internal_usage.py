@@ -21,7 +21,8 @@ from datetime import date as date_type
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import get_admin_service_caller, get_service_caller, get_usage_query_service
+from app.api.deps import get_admin_purge_service, get_admin_service_caller, get_service_caller, get_usage_query_service
+from app.services.admin_purge_service import AdminPurgeService
 from app.services.usage_query_service import UsageQueryService
 from sendlo_shared.exceptions import ValidationException
 from sendlo_shared.period import DateRange, InvalidPeriodError, resolve_period
@@ -86,3 +87,16 @@ async def get_user_usage(
 ) -> dict:
     metrics = await service.get_summary(user_id)
     return success_response(data=[m.model_dump(mode="json") for m in metrics])
+
+
+@router.delete("/users/{user_id}/purge")
+async def purge_user_usage(
+    user_id: uuid.UUID,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminPurgeService = Depends(get_admin_purge_service),
+) -> dict:
+    """Sendlo V1.1.3: one step of admin-service's account-deletion saga
+    (`app/services/admin_purge_service.py`). Admin-service credential only;
+    idempotent; never called directly by a human."""
+    result = await service.purge_user(user_id)
+    return success_response(data=result, message="Usage data purged")

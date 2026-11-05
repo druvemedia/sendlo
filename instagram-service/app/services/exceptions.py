@@ -34,3 +34,17 @@ class WorkflowVersionNotReplicated(Exception):
     match a comment — but RabbitMQ gives no cross-queue ordering guarantee,
     so this is a real, if rare, possibility, not just defensive code.
     """
+
+
+class AccountRestrictedForDeletion(AccountUnavailable):
+    """Sendlo V1.1 §5.7: the account owner has an open account-deletion
+    request. Subclasses `AccountUnavailable`, so every existing caller gives
+    the action up (no Meta call is made) exactly as for a disconnected
+    account."""
+
+
+class RestrictionStateUnknown(MetaRateLimited):
+    """Sendlo V1.1 §5.7: whether the owner is restricted cannot be
+    established right now (fail closed). Subclasses `MetaRateLimited`, so
+    every existing caller DEFERS the action with its normal retry/backoff
+    and no Meta call is made."""

@@ -47,15 +47,18 @@ from app.models.deletion_operation import (
     OPERATION_COMPLETED,
     OPERATION_IN_PROGRESS,
     OPERATION_PARTIALLY_FAILED,
+    STEP_BLOCKED,
     STEP_COMPLETED,
     STEP_FAILED,
     STEP_IN_PROGRESS,
+    TYPE_ACCOUNT_DELETION_REQUEST,
     DeletionOperation,
     DeletionOperationStep,
 )
+from app.repositories.account_deletion_operation_repository import AccountDeletionOperationRepository
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.deletion_operation_repository import DeletionOperationRepository
-from sendlo_shared.exceptions import AppException, NotFoundException, ValidationException
+from sendlo_shared.exceptions import AppException, ConflictException, NotFoundException, ValidationException
 from sendlo_shared.logging import get_logger
 from sendlo_shared.utils import utcnow
 
@@ -90,6 +93,7 @@ class UserDeletionService:
     ) -> None:
         self._operations = operation_repo
         self._audit_log = audit_log_repo
+        self._auth_client = auth_client
         self._clients: dict[str, Callable[..., Awaitable[dict]]] = {
             "auth-service": auth_client.purge_user,
             "payment-service": payment_client.purge_user,
@@ -98,6 +102,42 @@ class UserDeletionService:
             "notification-service": notification_client.purge_user,
             "whatsapp-service": whatsapp_client.purge_user,
         }
+
+    async def ensure_no_open_deletion_request(self, *, user_id: uuid.UUID, admin_id: uuid.UUID) -> None:
+        """Sendlo V1.1 (final audit §4.8 R7): guard for the MANUAL
+        `POST /admin/users/{id}/hard-delete` entry point. A user with an open
+        account deletion request (PENDING / APPROVED / DELETING) is owned by
+        that request's lifecycle — a manual hard delete must neither cut the
+        user's 7-day cancellation window short nor race the deletion worker.
+
+        Must run BEFORE `start()`: auth-service's own purge step also
+        refuses PENDING/APPROVED, but it runs LAST in the saga, after every
+        other service's data would already be gone. Fails closed — if
+        auth-service can't answer, the exception propagates and nothing is
+        deleted. Kept separate from `start()` so the V1.1.2 deletion worker
+        can run the saga for its own DELETING request."""
+        action_id = str(uuid.uuid4())
+        open_request = await self._auth_client.get_open_deletion_request_for_user(
+            admin_user_id=str(admin_id), action_id=action_id, user_id=str(user_id)
+        )
+        if open_request is None:
+            return
+        await self._audit_log.record(
+            admin_user_id=admin_id,
+            action="user.hard_delete_refused",
+            target_type="user",
+            target_id=str(user_id),
+            payload={
+                "action_id": action_id,
+                "reason": "open_account_deletion_request",
+                "deletion_request_id": open_request.get("id"),
+                "deletion_request_status": open_request.get("status"),
+            },
+        )
+        raise ConflictException(
+            f"User has an open account deletion request ({open_request.get('status')}); "
+            "permanent deletion is handled by that request's lifecycle"
+        )
 
     async def start(self, *, user_id: uuid.UUID, admin_id: uuid.UUID, reason: str) -> DeletionOperation:
         if not reason or not reason.strip():
@@ -204,6 +244,33 @@ class UserDeletionService:
             payload={"operation_id": str(operation.id), "action_id": operation.action_id, "status": operation.status},
         )
 
+    async def _rearm_worker_step(
+        self, *, operation: DeletionOperation, service: str, admin_id: uuid.UUID
+    ) -> DeletionOperationStep:
+        step = await self._operations.get_step(operation.id, service)
+        if step is None:
+            raise NotFoundException(f"No '{service}' step exists for this operation")
+        if step.status == STEP_COMPLETED:
+            return step  # idempotent: nothing to redo
+        if step.status == STEP_BLOCKED:
+            raise ConflictException(
+                f"The '{service}' step is blocked on cleanup that is not implemented yet; retrying cannot help"
+            )
+        repo = AccountDeletionOperationRepository(self._operations.session)
+        prior = await repo.rearm_step(operation_id=operation.id, service=service)
+        if prior is None:
+            raise ConflictException(f"The '{service}' step is {step.status}; only DEAD or FAILED steps can be re-armed")
+        await self._operations.session.commit()
+        await self._audit_log.record(
+            admin_user_id=admin_id,
+            action="account_deletion.step_rearmed",
+            target_type="deletion_operation",
+            target_id=str(operation.id),
+            payload={"service": service, "prior_status": prior, "deletion_request_id": operation.deletion_request_id},
+        )
+        await self._operations.session.refresh(step)
+        return step
+
     async def get_operation(self, operation_id: uuid.UUID) -> tuple[DeletionOperation, list[DeletionOperationStep]]:
         operation = await self._operations.get_operation(operation_id)
         if operation is None:
@@ -215,6 +282,11 @@ class UserDeletionService:
         operation = await self._operations.get_operation(operation_id)
         if operation is None:
             raise NotFoundException("Deletion operation not found")
+        if operation.type == TYPE_ACCOUNT_DELETION_REQUEST:
+            # Sendlo V1.1.2: worker-driven operations are never executed
+            # inside an HTTP request. A retry RE-ARMS a DEAD/FAILED step
+            # (fresh attempt budget) for the account-deletion-worker to run.
+            return await self._rearm_worker_step(operation=operation, service=service, admin_id=admin_id)
         if service not in self._clients:
             raise ValidationException(f"Unknown service '{service}'")
         step = await self._operations.get_step(operation_id, service)

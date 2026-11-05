@@ -4,10 +4,18 @@ campaign/location/business, with the RC-1 active/inactive rules.
 Extracted so both `CollectorService` (RC-1 rating flow) and
 `QuestionnaireService` (RC-2) enforce exactly the same 404 (unknown token)
 / 410 (deactivated) semantics — one implementation, no drift.
+
+Sendlo V1.1 (§5.7): it is also the single enforcement point for account
+restriction on the public collector. A business whose owner has an open
+account-deletion request reads as deactivated (410); if restriction state
+cannot be established the page is temporarily unavailable (503) — never
+silently served (fail closed; PO to confirm this customer-facing behaviour,
+final audit §5.7.6 [Open]).
 """
 
 from dataclasses import dataclass
 
+from app.core.account_restriction import restriction_gate
 from app.core.config import Settings
 from app.core.exceptions import CampaignInactiveError, SessionExpiredError
 from app.models.business import Business
@@ -18,6 +26,7 @@ from app.repositories.business_repository import BusinessRepository
 from app.repositories.campaign_repository import CampaignRepository
 from app.repositories.location_repository import LocationRepository
 from app.repositories.review_session_repository import ReviewSessionRepository
+from sendlo_shared.account_restrictions import RestrictionState, RestrictionUnavailableException
 from sendlo_shared.exceptions import NotFoundException
 from sendlo_shared.utils import utcnow
 
@@ -53,6 +62,12 @@ async def resolve_active_campaign(
 
     if not (campaign.is_active and location.is_active and business.is_active):
         raise CampaignInactiveError()
+
+    restriction = await restriction_gate.state(business.user_id)
+    if restriction is RestrictionState.RESTRICTED:
+        raise CampaignInactiveError()
+    if restriction is RestrictionState.UNKNOWN:
+        raise RestrictionUnavailableException()
 
     effective_url = campaign.google_review_url or location.google_review_url
     base = settings.public_base_url.rstrip("/")

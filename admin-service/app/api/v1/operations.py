@@ -32,6 +32,8 @@ def _to_response(operation, steps) -> dict:
         started_at=operation.started_at,
         completed_at=operation.completed_at,
         steps=[DeletionOperationStepResponse.model_validate(s) for s in steps],
+        deletion_request_id=operation.deletion_request_id,
+        request_completed_at=operation.request_completed_at,
     ).model_dump(mode="json")
 
 

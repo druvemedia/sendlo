@@ -50,3 +50,11 @@ class InstagramServiceClient:
         return await self._client.request(
             "DELETE", f"/api/v1/internal/users/{user_id}/purge", admin_user_id=admin_user_id, action_id=action_id
         )
+
+    # Sendlo V1.1.3: read BEFORE instagram-service's own purge (the worker
+    # orders it so) — the ids webhook-service needs to delete raw events.
+    async def list_instagram_user_ids(self, *, admin_user_id: str, action_id: str, user_id: str) -> list[str]:
+        result = await self._client.request(
+            "GET", f"/api/v1/internal/users/{user_id}/instagram-user-ids", admin_user_id=admin_user_id, action_id=action_id
+        )
+        return list(result["data"]["instagram_user_ids"])

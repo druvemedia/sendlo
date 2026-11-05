@@ -219,6 +219,20 @@ class UserRepository:
         await self._session.delete(user)
         await self._session.flush()
 
+    async def mark_deletion_requested(self, user: User, *, requested_at: datetime) -> None:
+        """Sendlo V1.1: mirror an open `account_deletion_requests` row onto
+        the user (login/refresh hot path). `requested_at` is the request's
+        DB-clock timestamp, never an app-clock value."""
+        user.deletion_requested_at = requested_at
+        await self._session.flush()
+
+    async def clear_deletion_requested(self, user: User) -> None:
+        """Sendlo V1.1: lift the deletion restriction after the request is
+        CANCELLED or REJECTED. Does not touch `is_active` or `deleted_at` —
+        an admin suspension stays in force (final audit §4.3)."""
+        user.deletion_requested_at = None
+        await self._session.flush()
+
     async def admin_update_profile(self, user: User, *, name: str | None = None, phone: str | None = None) -> None:
         """Admin-driven profile edit — unlike `update_name`/`update_phone`
         (used by the self-service, OTP-verified flows), this never sets

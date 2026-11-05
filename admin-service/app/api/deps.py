@@ -37,6 +37,7 @@ from app.db.session import get_db
 from app.repositories.admin_session_repository import AdminSessionRepository
 from app.repositories.admin_user_repository import AdminUserRepository
 from app.repositories.audit_log_repository import AuditLogRepository
+from app.repositories.account_deletion_operation_repository import AccountDeletionOperationRepository
 from app.repositories.deletion_operation_repository import DeletionOperationRepository
 from app.repositories.rbac_repository import RbacRepository
 from app.services.admin_auth_service import AdminAuthService
@@ -50,6 +51,7 @@ from app.services.plan_admin_service import PlanAdminService
 from app.services.rbac_service import RbacService
 from app.services.review_admin_service import ReviewAdminService
 from app.services.user_admin_service import UserAdminService
+from app.services.deletion_request_admin_service import DeletionRequestAdminService
 from app.services.user_deletion_service import UserDeletionService
 from sendlo_shared.exceptions import ForbiddenException, UnauthorizedException
 from sendlo_shared.redis import build_rate_limit_dependency
@@ -231,6 +233,18 @@ def get_user_admin_service(
     client: AuthServiceClient = Depends(get_auth_service_client),
 ) -> UserAdminService:
     return UserAdminService(client=client, audit_log_repo=AuditLogRepository(db))
+
+
+def get_deletion_request_admin_service(
+    db: AsyncSession = Depends(get_db),
+    client: AuthServiceClient = Depends(get_auth_service_client),
+) -> DeletionRequestAdminService:
+    return DeletionRequestAdminService(
+        client=client,
+        audit_log_repo=AuditLogRepository(db),
+        operation_repo=AccountDeletionOperationRepository(db),
+        settings=settings,
+    )
 
 
 def get_user_deletion_service(

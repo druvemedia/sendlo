@@ -26,6 +26,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from app.clients.auth_service_client import AuthServiceClient
+from app.core.account_restriction import restriction_gate
 from app.core.config import Settings
 from app.models.enums import Channel, DeliveryStatus, Platform
 from app.models.notification_delivery import NotificationDelivery
@@ -67,7 +68,14 @@ class DeliveryDispatchService:
         self._push_providers = push_providers
 
     async def dispatch_batch(self, *, channel: Channel, limit: int) -> int:
-        deliveries = await self._deliveries.list_dispatchable(channel=channel, limit=limit)
+        # Sendlo V1.1 §5.7: never notify a user with an open account-deletion
+        # request (campaigns, rules); UNKNOWN → admin-recipient rows only.
+        restricted = await restriction_gate.restricted_set()
+        if restricted is None:
+            logger.warning("delivery_dispatch_service.user_deliveries_deferred_restriction_unknown")
+        deliveries = await self._deliveries.list_dispatchable(
+            channel=channel, limit=limit, restricted_user_ids=restricted
+        )
         for delivery in deliveries:
             await self._dispatch_one(delivery)
         return len(deliveries)

@@ -7,6 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.google_client import google_client
+from app.services.admin_purge_service import AdminPurgeService
+from sendlo_shared.security import build_admin_service_auth_dependency
 from app.core.redis import redis_client
 from app.db.session import get_db
 from app.repositories.automation_settings_repository import AutomationSettingsRepository
@@ -335,3 +337,19 @@ _get_current_user_id_str = build_current_user_id_dependency(
 
 async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) -> uuid.UUID:
     return uuid.UUID(user_id)
+
+# ---------------------------------------------------------------------------
+# Sendlo V1.1.3 account deletion — admin-service saga step. The first
+# inbound admin-service call into gmb-service: gated by the shared
+# ADMIN_SERVICE_CREDENTIAL (fails closed on mismatch), never a creator JWT.
+# ---------------------------------------------------------------------------
+get_admin_service_caller = build_admin_service_auth_dependency(expected_credential=settings.admin_service_credential)
+
+
+def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeService:
+    return AdminPurgeService(
+        session=db,
+        google_client=google_client,
+        post_image_store=_get_post_image_store(),
+        photo_store=_get_location_photo_store(),
+    )

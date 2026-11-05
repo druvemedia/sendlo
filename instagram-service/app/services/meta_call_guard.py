@@ -15,7 +15,14 @@ import uuid
 
 from app.models.instagram_account import InstagramAccount
 from app.repositories.instagram_account_repository import InstagramAccountRepository
-from app.services.exceptions import AccountUnavailable, MetaRateLimited
+from app.core.account_restriction import restriction_gate
+from app.services.exceptions import (
+    AccountRestrictedForDeletion,
+    AccountUnavailable,
+    MetaRateLimited,
+    RestrictionStateUnknown,
+)
+from sendlo_shared.account_restrictions import RestrictionState
 from app.services.rate_limiter import MetaRateLimiter
 
 
@@ -26,11 +33,19 @@ class MetaCallGuard:
 
     async def ensure_can_call(self, *, instagram_account_id: uuid.UUID, user_id: uuid.UUID) -> InstagramAccount:
         """Returns the connected account, or raises
-        `AccountUnavailable`/`MetaRateLimited`.
+        `AccountUnavailable`/`MetaRateLimited` — including their Sendlo V1.1
+        account-restriction subclasses (§5.7): every Meta call made on a
+        user's behalf passes here, so this is instagram-service's single
+        enforcement point.
         """
         account = await self._accounts.get_by_id(instagram_account_id)
         if account is None or not account.connected:
             raise AccountUnavailable("Instagram account not found or disconnected")
+        restriction = await restriction_gate.state(account.user_id)
+        if restriction is RestrictionState.RESTRICTED:
+            raise AccountRestrictedForDeletion("Account owner has an open account-deletion request")
+        if restriction is RestrictionState.UNKNOWN:
+            raise RestrictionStateUnknown("Account restriction state unavailable; deferring")
 
         if await self._rate_limiter.is_rate_limited(instagram_account_id=instagram_account_id, user_id=user_id):
             raise MetaRateLimited("Meta API rate limit reached")

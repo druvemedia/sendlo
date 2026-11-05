@@ -129,6 +129,15 @@ class MinioPostImageStore:
         if key.startswith(THUMBNAIL_PREFIX):
             await self._storage.delete(key=key)
 
+    # ---- Sendlo V1.1.3 account deletion: STRICT deletes (raise on failure) --
+    async def delete_thumbnails_strict(self, *, keys: list[str]) -> int:
+        return await self._storage.delete_strict(keys=keys)
+
+    async def delete_logos_for_location_strict(self, *, location_id: uuid.UUID) -> int:
+        """Every private-bucket object under `{location_id}/` (logos and
+        cutouts, current or orphaned)."""
+        return await self._logo_storage.delete_prefix_strict(prefix=f"{location_id}/")
+
     # ---- owner logos: PRIVATE bucket, one fixed key shape -------------------
     def logo_key_for(self, location_id: uuid.UUID) -> str:
         return f"{location_id}/{uuid.uuid4()}.png"

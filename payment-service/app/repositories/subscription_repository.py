@@ -226,6 +226,18 @@ class SubscriptionRepository:
         )
         return int(await self._session.scalar(stmt) or 0)
 
+    async def list_provider_subscriptions_for_user(self, user_id: uuid.UUID) -> list[Subscription]:
+        """Sendlo V1.1.3: every subscription of `user_id` that has a Razorpay
+        Subscription object (AUTO renewal), in ANY local status — account
+        deletion verifies provider state even for rows already terminal
+        locally (a missed webhook must not leave a live mandate)."""
+        stmt = select(Subscription).where(
+            Subscription.user_id == user_id,
+            Subscription.renewal_mode == RenewalMode.AUTO,
+            Subscription.provider_subscription_id.is_not(None),
+        )
+        return list(await self._session.scalars(stmt))
+
     async def list_ids_for_user(self, user_id: uuid.UUID) -> list[uuid.UUID]:
         """Every subscription id this user has ever had, any status —
         used by `AdminPurgeService` to determine the purge candidate set."""

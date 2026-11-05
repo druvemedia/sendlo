@@ -44,6 +44,7 @@ from app.services.image.image_storage import MinioPostImageStore
 from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.health import run_heartbeat
 from app.core.log_privacy import configure_gmb_logging
+from app.core.account_restriction import restricted_location_ids, restriction_gate
 from sendlo_shared.logging import get_logger
 
 logger = get_logger("gmb-service.post_schedule_worker")
@@ -126,10 +127,19 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
         stale = await repo.list_stale_publishing(
             ttl=timedelta(seconds=settings.gmb_post_schedule_claim_ttl_seconds), limit=settings.gmb_post_schedule_batch_size
         )
-        due = await repo.list_due(
-            batch_size=settings.gmb_post_schedule_batch_size,
-            per_location_max=settings.gmb_post_schedule_per_location_max_per_cycle,
-        )
+        # Sendlo V1.1 §5.7: never publish for an owner with an open
+        # account-deletion request; when restriction state is UNKNOWN, publish
+        # nothing this pass (fail closed — the rows stay SCHEDULED/due).
+        restricted = await restriction_gate.restricted_set()
+        if restricted is None:
+            logger.warning("gmb_post_schedule.deferred_restriction_unknown")
+            due = []
+        else:
+            due = await repo.list_due(
+                batch_size=settings.gmb_post_schedule_batch_size,
+                per_location_max=settings.gmb_post_schedule_per_location_max_per_cycle,
+                exclude_location_ids=await restricted_location_ids(session, restricted),
+            )
 
     if not stale and not due:
         return 0

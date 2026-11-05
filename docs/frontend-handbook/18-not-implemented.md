@@ -16,7 +16,7 @@
 | Auth: email/phone + password, OTP-first registration, Google (auth-code + PKCE), refresh rotation, sessions list, password/email/phone change, avatar | **Implemented** | Yes | [Ch 4](04-authentication-guide.md), [Ch 5](05-api-integration-guide.md) |
 | Login **by phone OTP** (passwordless) | **Not implemented** — OTP is used only for registration, password reset and identifier change | — | §18.15 |
 | Revoke **one** session | **Not implemented** — only `POST /auth/sessions/revoke-all` | — | [Ch 4 §4.10](04-authentication-guide.md#410-device-sessions-your-devices) |
-| **Self-service account deletion** ("delete my account") | **Not implemented** — deletion exists only as Super Admin operations; required for App Store / Play release (added 2026-10-12) | — | [Ch 15 §15.12](15-mobile-integration.md#1512-account-deletion-not-available-to-creators) |
+| **Self-service account deletion** ("delete my account") | **Implemented behind `ACCOUNT_DELETION_ENABLED` (OFF)** — not live; D6: account and access removed, historical data retained; email notices only, no SMS (updated 2026-11-06) | No (flag off) | [Ch 15 §15.12](15-mobile-integration.md#1512-account-deletion-sendlo-v11-behind-a-feature-flag), [integration ch15](../frontend-integration/15-account-deletion.md) |
 | Instagram connect, media library, automations, workflows, message templates | **Implemented** | Yes | [Ch 5](05-api-integration-guide.md) |
 | Billing (plans, checkout, subscription, invoices) | **Implemented** (gaps in §18.2) | Yes | §18.2, [integration ch8](../frontend-integration/08-payment-service.md) |
 | Creator analytics + client event tracking | **Implemented** (gaps in §18.3) | Yes | §18.3, [integration ch9](../frontend-integration/09-analytics-service.md) |

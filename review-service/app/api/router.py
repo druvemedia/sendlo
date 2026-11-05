@@ -29,6 +29,7 @@ from app.api.v1.internal.niche_questionnaire_drafts import (
     router as internal_niche_questionnaire_drafts_router,
 )
 from app.api.v1.internal.questionnaire_drafts import router as internal_questionnaire_drafts_router
+from app.api.v1.internal.users import router as internal_users_router
 from app.api.v1.public.collector import router as public_collector_router
 from app.api.v1.public.completion import router as public_completion_router
 from app.api.v1.public.questionnaire import router as public_questionnaire_router
@@ -62,3 +63,4 @@ api_router.include_router(internal_questionnaire_drafts_router, tags=["internal-
 api_router.include_router(internal_niche_questionnaire_drafts_router, tags=["internal-admin"])
 api_router.include_router(internal_ai_providers_router, tags=["internal-admin"])
 api_router.include_router(internal_ai_image_providers_router, tags=["internal-admin"])
+api_router.include_router(internal_users_router, tags=["internal-admin"])

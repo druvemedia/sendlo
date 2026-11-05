@@ -12,6 +12,7 @@ from app.api.v1.audit_logs import router as audit_logs_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.automations import router as automations_router
 from app.api.v1.dashboard import router as dashboard_router
+from app.api.v1.deletion_requests import router as deletion_requests_router
 from app.api.v1.features import router as features_router
 from app.api.v1.instagram_accounts import router as instagram_accounts_router
 from app.api.v1.notifications import router as notifications_router
@@ -41,6 +42,8 @@ _admin_router.include_router(notifications_router, tags=["admin-notifications"])
 # GAP-1 — Review Collector Super Admin surface.
 _admin_router.include_router(review_router, tags=["admin-review"])
 _admin_router.include_router(operations_router, tags=["admin-operations"])
+# Sendlo V1.1 — user account deletion requests (Super Admin review).
+_admin_router.include_router(deletion_requests_router, tags=["admin-deletion-requests"])
 _admin_router.include_router(admins_router, tags=["admin-admins"])
 _admin_router.include_router(roles_router, tags=["admin-roles"])
 _admin_router.include_router(audit_logs_router, tags=["admin-audit-logs"])

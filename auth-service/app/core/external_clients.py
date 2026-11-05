@@ -14,6 +14,7 @@ from app.services.avatar_storage import MinioAvatarStorage
 from app.services.email_sender import EmailSender
 from app.services.google_oauth_client import GoogleOAuthClient
 from app.services.sms_sender import SmsSender
+from sendlo_shared.storage import MinioObjectStorage
 
 settings = get_settings()
 
@@ -25,3 +26,18 @@ google_oauth_client = GoogleOAuthClient(settings)
 apple_identity_client = AppleIdentityClient(settings)
 avatar_storage = MinioAvatarStorage(settings)
 avatar_service = AvatarService(settings, storage=avatar_storage)
+
+# Sendlo V1.1.3 account deletion: a strict-deletion handle on the SAME
+# avatars bucket (shared `MinioObjectStorage.delete_prefix_strict` raises on
+# failure, unlike `MinioAvatarStorage.delete`, which is deliberately
+# best-effort for the profile-photo replace path). Constructing it touches
+# no bucket policy; it is only ever used to list/delete `{user_id}/` keys.
+avatar_purge_storage = MinioObjectStorage(
+    endpoint=settings.minio_endpoint,
+    access_key=settings.minio_access_key,
+    secret_key=settings.minio_secret_key,
+    secure=settings.minio_secure,
+    bucket=settings.minio_avatars_bucket,
+    public_base_url=settings.avatar_public_base_url,
+    public_read=True,
+)

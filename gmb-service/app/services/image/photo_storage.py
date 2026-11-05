@@ -43,6 +43,11 @@ class LocationPhotoStore:
             public_read=False,
         )
 
+    async def delete_location_prefix_strict(self, *, location_id: uuid.UUID) -> int:
+        """Sendlo V1.1.3 account deletion: every photo object under
+        `{location_id}/`, strict (raises on failure)."""
+        return await self._storage.delete_prefix_strict(prefix=f"{location_id}/")
+
     @staticmethod
     def key_for(location_id: uuid.UUID, photo_id: uuid.UUID) -> str:
         return f"{location_id}/{photo_id}.jpg"

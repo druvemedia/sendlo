@@ -35,6 +35,8 @@ that should shape how you build the auth layer and the Audit Logs screen.
    SUPER_ADMIN-only split), dashboard/analytics/provider-health, notification-scoped audit logs, and
    per-user preference/device-token visibility. New chapter — was entirely undocumented before, despite
    being fully implemented.
+7. [Account deletion review](07-account-deletion-review.md) — Super Admin queue, detail, approve/reject
+   with closed reason codes, pipeline health and step retry (Sendlo V1.1.4; feature flag OFF).
 
 ## Non-negotiable rules
 

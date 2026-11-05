@@ -592,6 +592,37 @@ class GoogleBusinessProfileClient:
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
 
+    async def revoke_token_for_deletion(self, *, token: str) -> str:
+        """Sendlo V1.1.3 account deletion: revoke a Google OAuth grant and
+        CLASSIFY the outcome (unlike best-effort `revoke_token` above):
+          - "revoked": Google confirmed (HTTP 200);
+          - "already_invalid": Google answered 400 `invalid_token` — the
+            token is already revoked/expired and can never be used again,
+            which is the end state deletion needs;
+          - anything else RAISES ExternalServiceException (the saga step
+            fails and is retried).
+        Revoking a refresh token also revokes its access tokens (Google
+        OAuth). The token travels only in the POST form body; neither it nor
+        Google's response body is ever logged."""
+        try:
+            response = await self._http.post(
+                self._settings.gmb_oauth_revoke_url,
+                data={"token": token},
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+        except httpx.HTTPError as exc:
+            raise ExternalServiceException("Google token revocation request failed (network error)") from exc
+        if response.status_code == 200:
+            return "revoked"
+        if response.status_code == 400:
+            try:
+                error = (response.json() or {}).get("error")
+            except ValueError:
+                error = None
+            if error == "invalid_token":
+                return "already_invalid"
+        raise ExternalServiceException(f"Google token revocation failed (status={response.status_code})")
+
     async def get_userinfo(self, *, access_token: str) -> dict:
         """The standard OpenID Connect userinfo response: `sub`, `email`,
         `email_verified`, `name`, `picture` (whichever the granted `openid

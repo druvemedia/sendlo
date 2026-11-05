@@ -11,6 +11,7 @@ import uuid
 
 from sqlalchemy.orm.exc import StaleDataError
 
+from app.core.account_restriction import restriction_gate
 from app.core.free_tier import FREE_TIER_LIMITS
 from app.models.automation import Automation
 from app.models.enums import MatchType, MediaScope, TriggerType
@@ -26,6 +27,7 @@ from app.services.exceptions import (
 )
 from app.services.matcher import AutomationMatcher
 from app.services.trigger_counter import TriggerCounter
+from sendlo_shared.account_restrictions import RestrictionState
 from sendlo_shared.entitlement import get_effective_limits
 from sendlo_shared.event_bus import AutomationMatchedEvent, CommentReceivedEvent
 from sendlo_shared.exceptions import ConflictException, UsageLimitExceededException, ValidationException
@@ -271,6 +273,16 @@ class AutomationService:
             return None
 
         if not automation.enabled:
+            raise AutomationDisabled()
+
+        # Sendlo V1.1 §5.7: no match (no cooldown, quota or trigger count)
+        # for an owner with an open account-deletion request — treated
+        # exactly like a disabled automation. UNKNOWN is deliberately NOT
+        # refused here: this step only publishes an event, and the actual
+        # side effect (the Meta call) is gated fail-closed in instagram-
+        # service's `MetaCallGuard`, which defers it.
+        if await restriction_gate.state(automation.user_id) is RestrictionState.RESTRICTED:
+            logger.info("automation.match_suppressed_account_restricted", extra={"event_id": event.event_id})
             raise AutomationDisabled()
 
         if await self._cooldowns.is_on_cooldown(

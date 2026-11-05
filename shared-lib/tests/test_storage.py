@@ -354,3 +354,68 @@ async def test_exists_is_true_false_or_undetermined_and_never_raises():
     assert await storage.exists(key="no-bucket") is False
     assert await storage.exists(key="denied") is None  # an error is NOT proof of absence
     assert await storage.exists(key="network") is None
+
+
+# ---------------------------------------------------------------------------
+# Strict deletion (Sendlo V1.1.3 account deletion)
+# ---------------------------------------------------------------------------
+import asyncio as _asyncio
+from types import SimpleNamespace as _NS
+
+from sendlo_shared.storage import StorageOperationError
+
+
+class _FakeMinio:
+    def __init__(self, keys=(), *, exists=True, fail_list=False, per_object_errors=0, fail_remove=False):
+        self.keys = set(keys)
+        self._exists, self._fail_list = exists, fail_list
+        self._per_object_errors, self._fail_remove = per_object_errors, fail_remove
+        self.removed: list[str] = []
+
+    def bucket_exists(self, _bucket):
+        return self._exists
+
+    def list_objects(self, _bucket, prefix, recursive):
+        assert recursive is True
+        if self._fail_list:
+            raise RuntimeError("boom")
+        return [_NS(object_name=k) for k in sorted(self.keys) if k.startswith(prefix)]
+
+    def remove_objects(self, _bucket, delete_objects):
+        if self._fail_remove:
+            raise RuntimeError("boom")
+        names = [d.name for d in delete_objects]
+        self.removed.extend(names)
+        self.keys -= set(names)
+        return [object()] * self._per_object_errors
+
+
+def _strict(fake):
+    storage = _storage()
+    storage._client = fake
+    return storage
+
+
+def test_delete_prefix_strict_removes_only_that_prefix_and_is_idempotent():
+    fake = _FakeMinio({"u1/a.webp", "u1/b.webp", "u2/c.webp"})
+    storage = _strict(fake)
+    assert _asyncio.run(storage.delete_prefix_strict(prefix="u1/")) == 2
+    assert fake.keys == {"u2/c.webp"}
+    assert _asyncio.run(storage.delete_prefix_strict(prefix="u1/")) == 0  # repeat: nothing left, still success
+
+
+def test_strict_methods_raise_instead_of_swallowing_failures():
+    with pytest.raises(StorageOperationError):
+        _asyncio.run(_strict(_FakeMinio({"k"}, fail_list=True)).list_keys(prefix="k"))
+    with pytest.raises(StorageOperationError):
+        _asyncio.run(_strict(_FakeMinio({"k"}, fail_remove=True)).delete_strict(keys=["k"]))
+    with pytest.raises(StorageOperationError):
+        _asyncio.run(_strict(_FakeMinio({"k"}, per_object_errors=1)).delete_strict(keys=["k"]))
+
+
+def test_strict_delete_of_missing_bucket_or_keys_succeeds_and_empty_prefix_is_refused():
+    assert _asyncio.run(_strict(_FakeMinio(exists=False)).delete_prefix_strict(prefix="u1/")) == 0
+    assert _asyncio.run(_strict(_FakeMinio()).delete_strict(keys=[])) == 0
+    with pytest.raises(ValueError):
+        _asyncio.run(_strict(_FakeMinio({"k"})).list_keys(prefix=""))
+    assert StorageOperationError("x").error_code == "STORAGE_ERROR"

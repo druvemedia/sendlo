@@ -21,8 +21,10 @@ with no Razorpay/checkout involvement.
 """
 
 import uuid
+from datetime import datetime
 
 from fastapi import APIRouter, Depends
+from pydantic import BaseModel
 
 from app.api.deps import (
     get_admin_purge_service,
@@ -221,3 +223,41 @@ async def hard_delete_subscription(
         subscription_id=subscription_id, admin_user_id=caller.admin_user_id
     )
     return success_response(data={"deleted": True}, message="Subscription deleted")
+
+
+# ------------------------------------------------------------------
+# Sendlo V1.1.3 — account deletion billing (admin-service worker only).
+# ------------------------------------------------------------------
+class _RenewalProtectionRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    renewal_before: datetime
+
+
+@router.post("/users/{user_id}/subscriptions/cancel-for-deletion")
+async def cancel_subscriptions_for_deletion(
+    user_id: uuid.UUID,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    subscription_service: SubscriptionService = Depends(get_subscription_service),
+) -> dict:
+    """Saga step `payment-service:subscription-cancel` (request is DELETING):
+    cancel every Razorpay AUTO mandate, verified with the provider. 502 (and
+    the saga retries) whenever a cancellation cannot be confirmed."""
+    result = await subscription_service.cancel_for_account_deletion(user_id=user_id, phase="deletion")
+    return success_response(data=result, message="Recurring billing stopped")
+
+
+@router.post("/users/{user_id}/subscriptions/renewal-protection")
+async def protect_renewal_for_deletion_request(
+    user_id: uuid.UUID,
+    payload: _RenewalProtectionRequest,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    subscription_service: SubscriptionService = Depends(get_subscription_service),
+) -> dict:
+    """Final audit §4.5 exception: while a deletion request is PENDING or
+    APPROVED, cancel (verified) only AUTO subscriptions whose next charge
+    would fall before `renewal_before` (the request's deadline + 1 day)."""
+    result = await subscription_service.cancel_for_account_deletion(
+        user_id=user_id, phase="renewal_protection", renewal_before=payload.renewal_before
+    )
+    return success_response(data=result, message="Renewal protection applied")

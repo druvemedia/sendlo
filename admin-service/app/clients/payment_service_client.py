@@ -6,6 +6,9 @@ from app.clients.service_client import ServiceClient
 from app.core.config import Settings
 
 
+_PURGE_TIMEOUT_SECONDS = 120.0  # Sendlo V1.1.3: cleanup calls (provider + object storage) outlive the default
+
+
 class PaymentServiceClient:
     def __init__(self, settings: Settings) -> None:
         self._client = ServiceClient(base_url=settings.payment_service_url, settings=settings)
@@ -292,4 +295,21 @@ class PaymentServiceClient:
     async def get_subscriptions_summary(self, *, admin_user_id: str, action_id: str) -> dict[str, Any]:
         return await self._client.request(
             "GET", "/api/v1/internal/subscriptions/summary", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    # Sendlo V1.1.3 account deletion — Razorpay AUTO mandates, verified with
+    # the provider by payment-service (502 when unconfirmed → retried).
+    async def cancel_subscriptions_for_deletion(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", f"/api/v1/internal/users/{user_id}/subscriptions/cancel-for-deletion",
+            admin_user_id=admin_user_id, action_id=action_id, timeout=_PURGE_TIMEOUT_SECONDS,
+        )
+
+    async def protect_renewal_for_deletion(
+        self, *, admin_user_id: str, action_id: str, user_id: str, renewal_before: str
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", f"/api/v1/internal/users/{user_id}/subscriptions/renewal-protection",
+            admin_user_id=admin_user_id, action_id=action_id, json={"renewal_before": renewal_before},
+            timeout=_PURGE_TIMEOUT_SECONDS,
         )

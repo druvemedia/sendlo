@@ -23,9 +23,18 @@ from minio import Minio
 from minio.deleteobjects import DeleteObject
 from minio.error import S3Error
 
+from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.logging import get_logger
 
 logger = get_logger("sendlo_shared.storage")
+
+
+class StorageOperationError(ExternalServiceException):
+    """A strict storage operation (`list_keys` / `delete_strict` /
+    `delete_prefix_strict`) did not definitely succeed. Message carries the
+    bucket only — never object keys' contents or credentials."""
+
+    error_code = "STORAGE_ERROR"
 
 # S3/MinIO error codes that authoritatively mean "the object is not there".
 _ABSENT_CODES = frozenset({"NoSuchKey", "NoSuchObject", "NoSuchBucket"})
@@ -223,6 +232,58 @@ class MinioObjectStorage:
                 logger.warning("storage.delete_failed", extra={"error": str(error)})
         except Exception:  # noqa: BLE001 - best-effort cleanup, never surfaced to the caller
             logger.warning("storage.delete_many_failed", extra={"keys": keys})
+
+    # ------------------------------------------------------------------
+    # Strict deletion (Sendlo V1.1.3 account deletion). Unlike `delete` /
+    # `delete_many` above — deliberately best-effort for request paths that
+    # must never fail over cleanup — these RAISE on any failure, because an
+    # account-deletion step must never report success while an object may
+    # still exist. Deleting a key that does not exist succeeds (S3
+    # semantics), so they are idempotent and safe to retry. Neither ever
+    # logs object contents; failures report only the bucket and a count.
+    # ------------------------------------------------------------------
+    async def list_keys(self, *, prefix: str) -> list[str]:
+        """Every object key under `prefix` (recursive). An absent bucket
+        has no keys. Raises `StorageOperationError` on any other failure."""
+        if not prefix:
+            raise ValueError("refusing to list an entire bucket: prefix is required")
+
+        def _list() -> list[str]:
+            if not self._client.bucket_exists(self._bucket):
+                return []
+            return [obj.object_name for obj in self._client.list_objects(self._bucket, prefix=prefix, recursive=True)]
+
+        try:
+            return await asyncio.to_thread(_list)
+        except Exception as exc:  # noqa: BLE001 - re-raised as a typed error
+            raise StorageOperationError(f"listing objects failed in bucket {self._bucket}") from exc
+
+    async def delete_strict(self, *, keys: list[str]) -> int:
+        """Delete `keys`; return how many were requested. Raises
+        `StorageOperationError` if the call fails or MinIO reports any
+        per-object error."""
+        keys = [k for k in dict.fromkeys(keys) if k]
+        if not keys:
+            return 0
+
+        def _delete() -> list:
+            if not self._client.bucket_exists(self._bucket):
+                return []
+            return list(self._client.remove_objects(self._bucket, [DeleteObject(k) for k in keys]))
+
+        try:
+            errors = await asyncio.to_thread(_delete)
+        except Exception as exc:  # noqa: BLE001 - re-raised as a typed error
+            raise StorageOperationError(f"deleting objects failed in bucket {self._bucket}") from exc
+        if errors:
+            raise StorageOperationError(f"{len(errors)} object deletion(s) failed in bucket {self._bucket}")
+        return len(keys)
+
+    async def delete_prefix_strict(self, *, prefix: str) -> int:
+        """Delete every object under `prefix`; return how many existed."""
+        keys = await self.list_keys(prefix=prefix)
+        await self.delete_strict(keys=keys)
+        return len(keys)
 
     async def is_publicly_readable(self) -> bool:
         """True iff the bucket currently carries any policy granting

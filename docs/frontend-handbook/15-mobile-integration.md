@@ -440,24 +440,31 @@ envelope's `message`, back off, and never auto-retry in a tight loop. The respon
 `Retry-After` header**. Login's own lockout message (`Too many failed login attempts. Try again later.`)
 lasts up to 15 minutes.
 
-## 15.12 Account deletion: not available to creators
+## 15.12 Account deletion (Sendlo V1.1, behind a feature flag)
 
-> Added 2026-10-12.
+> Added 2026-10-12, rewritten 2026-11-06.
 
-There is **no creator-facing "delete my account" endpoint**. auth-service exposes none, and the only
-deletion paths are Super Admin operations (`DELETE /api/v1/admin/users/{id}` soft-delete,
-`POST /api/v1/admin/users/{id}/hard-delete` purge), which a creator app must never call. Apple App Store
-Review Guideline 5.1.1(v) requires apps that support account creation to let users start account deletion
-in the app, and Google Play has a similar data-deletion requirement. **A store release needs a backend
-decision first:** either a new self-service endpoint, or an in-app request flow that a human fulfils. Do
-not ship a "Delete account" button that only logs out. Tracked as finding F-03 in the
-[coverage audit](../audits/backend-documentation-coverage.md#5-findings).
+Creator self-service deletion now exists in the backend, **behind `ACCOUNT_DELETION_ENABLED`, which is
+OFF everywhere**. While the flag is off, every endpoint returns 404, so hide the entry point. The full
+contract is in [integration ch15](../frontend-integration/15-account-deletion.md). In short:
 
-Sign in with Apple raises the stakes: Apple asks apps offering it to revoke the user's Apple tokens via
-its REST API on account deletion. That revocation is already wired into the existing admin hard-delete
-step (auth-service `DELETE /internal/users/{id}/purge`, run by admin-service's deletion saga — it fails
-and is retryable if Apple can't be reached, and deletes nothing in that case). It is **not** a creator
-self-service path; the decision above still blocks an iOS submission.
+- Settings → Delete account calls `POST /api/v1/auth/me/deletion-request` with the password, or with a
+  code from `POST /api/v1/auth/me/deletion-request/otp` for Google/Apple-only accounts.
+- **All sessions are revoked on success.** Clear tokens and show the confirmation. From then on, status
+  and cancellation go through the public OTP flow or the hosted page at `/api/v1/auth/public/deletion`.
+- All wording comes from `GET /api/v1/auth/public/deletion-request/info`. Never hard-code it.
+- D6 (2026-11-06): deletion removes the account and its access; historical review, customer and
+  business records are retained and never linked to a new account. Show progress exactly as
+  `progress[]` reports it.
+
+Do not use the Super Admin endpoints (`DELETE /api/v1/admin/users/{id}`,
+`POST /api/v1/admin/users/{id}/hard-delete`) from a creator app. Do not ship a "Delete account"
+button that only logs out.
+
+**Store readiness is not decided by this backend alone.** Apple 5.1.1(v) and Google Play need the flag
+on in production, a stable public deletion URL, and the legal wording finalised. Those are open
+release items (audit §8a). Apple token revocation runs in the auth purge step
+(`DELETE /internal/users/{id}/purge`), which the deletion worker runs last.
 
 ## 15.13 Backend outages as the app sees them
 

@@ -19,3 +19,5 @@ __all__ = [
     "WorkflowExecutionStep",
     "WorkflowVersion",
 ]
+
+from app.models.account_restriction_snapshot import account_restriction_snapshot  # noqa: F401,E402

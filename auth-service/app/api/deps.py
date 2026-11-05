@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.external_clients import (
     apple_identity_client,
+    avatar_purge_storage,
     avatar_service,
     email_sender,
     google_oauth_client,
@@ -21,12 +22,16 @@ from app.core.external_clients import (
 from app.core.rabbitmq import event_publisher
 from app.core.redis import redis_client
 from app.db.session import get_db
+from app.repositories.account_deletion_request_repository import AccountDeletionRequestRepository
 from app.repositories.login_attempt_repository import LoginAttemptRepository
 from app.repositories.session_repository import SessionRepository
 from app.repositories.user_identity_repository import UserIdentityRepository
 from app.repositories.user_repository import UserRepository
+from app.services.account_deletion_service import AccountDeletionService
 from app.services.admin_user_service import AdminUserService
 from app.services.auth_service import AuthService
+from app.services.deletion_notification_service import DeletionNotificationService
+from app.services.deletion_session import DeletionSessionStore
 from app.services.otp_service import OtpService
 from app.services.registration_session import RegistrationSessionStore
 from sendlo_shared.security import (
@@ -40,6 +45,7 @@ settings = get_settings()
 
 otp_service = OtpService(redis_client, settings, email_sender=email_sender, sms_sender=sms_sender)
 registration_sessions = RegistrationSessionStore(redis_client, settings)
+deletion_sessions = DeletionSessionStore(redis_client, settings)
 
 
 def require_apple_sign_in_enabled() -> None:
@@ -49,6 +55,26 @@ def require_apple_sign_in_enabled() -> None:
     dependencies, so a disabled route consumes no rate-limit budget."""
     if not settings.apple_sign_in_enabled:
         raise HTTPException(status_code=404, detail="Not Found")
+
+
+def require_account_deletion_enabled() -> None:
+    """Sendlo V1.1: while `ACCOUNT_DELETION_ENABLED` is off (the default),
+    every creator-facing and public deletion route is indistinguishable
+    from an unknown path. Listed first so a disabled route consumes no
+    rate-limit budget. Internal admin/worker routes are NOT gated — see
+    `Settings.account_deletion_enabled`."""
+    if not settings.account_deletion_enabled:
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+def get_account_deletion_service(db: AsyncSession = Depends(get_db)) -> AccountDeletionService:
+    return AccountDeletionService(
+        request_repo=AccountDeletionRequestRepository(db),
+        user_repo=UserRepository(db),
+        session_repo=SessionRepository(db),
+        otp_service=otp_service,
+        deletion_sessions=deletion_sessions,
+    )
 
 
 def get_auth_service(db: AsyncSession = Depends(get_db)) -> AuthService:
@@ -108,4 +134,12 @@ def get_admin_user_service(db: AsyncSession = Depends(get_db)) -> AdminUserServi
         event_publisher=event_publisher,
         identity_repo=UserIdentityRepository(db),
         apple_client=apple_identity_client,
+        avatar_storage=avatar_purge_storage,
+    )
+
+
+def get_deletion_notification_service(db: AsyncSession = Depends(get_db)) -> DeletionNotificationService:
+    """Sendlo V1.1.4: durable account-deletion notification dispatcher."""
+    return DeletionNotificationService(
+        settings=settings, request_repo=AccountDeletionRequestRepository(db), email_sender=email_sender, session=db
     )

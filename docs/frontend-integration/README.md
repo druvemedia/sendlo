@@ -71,6 +71,8 @@ file is one page/section.
 15. [GMB — mobile integration](14-gmb.md) — endpoint map into the full
     [`GMB_FRONTEND_INTEGRATION.md`](../GMB_FRONTEND_INTEGRATION.md) contract, the `sendlo://gmb/callback`
     deep link, and how to handle `504`s from synchronous AI generation.
+16. [Account deletion](15-account-deletion.md) — in-app request, the public OTP status/cancel flow, the
+    hosted page, progress states and notifications (Sendlo V1.1.4; feature flag OFF).
 
 ## Reading order
 

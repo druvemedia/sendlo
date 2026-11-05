@@ -52,6 +52,7 @@ def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeSer
         execution_repo=WorkflowExecutionRepository(db),
         delivery_repo=MessageDeliveryRepository(db),
         graph_client=graph_client,
+        redis_client=redis_client,
     )
 
 

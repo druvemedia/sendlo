@@ -21,6 +21,11 @@ class DeletionOperationRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    @property
+    def session(self) -> AsyncSession:
+        """Lets a sibling repository share this unit of work."""
+        return self._session
+
     async def create_operation(
         self, *, type: str, target_id: str, initiated_by_admin_id: uuid.UUID, reason: str, action_id: str,
         started_at: datetime,

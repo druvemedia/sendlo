@@ -28,7 +28,13 @@ from sendlo_shared.redis import RedisClient
 
 logger = get_logger("auth-service.otp_service")
 
-Channel = Literal["email", "phone", "admin_email"]
+# `deletion_email`/`deletion_phone` (Sendlo V1.1 account deletion) are
+# distinct Redis-key namespaces from `email`/`phone`, so a password-reset or
+# registration code can never be replayed to request/cancel an account
+# deletion, and vice versa. They dispatch through the same senders.
+Channel = Literal["email", "phone", "admin_email", "deletion_email", "deletion_phone"]
+
+_EMAIL_CHANNELS = ("email", "admin_email", "deletion_email")
 
 _DAILY_WINDOW_SECONDS = 86400
 
@@ -86,7 +92,7 @@ class OtpService:
         # creator resetting with the same address never collide on
         # `otp:{channel}:{identifier}` — but dispatches through the same
         # email sender; it was never a phone channel.
-        if channel in ("email", "admin_email"):
+        if channel in _EMAIL_CHANNELS:
             await self._email_sender.send_otp_email(to=identifier, code=code)
         else:
             await self._sms_sender.send_otp_sms(phone=identifier, code=code)

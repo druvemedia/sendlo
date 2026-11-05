@@ -72,6 +72,10 @@ class Settings(BaseServiceSettings):
     # WhatsApp Core Feature, Phase 1C — user hard-delete saga integration
     # (deferred from Phase 1A, addressed here per that phase's own note).
     whatsapp_service_url: str = Field(default="http://whatsapp-service:8000", alias="WHATSAPP_SERVICE_URL")
+    # Sendlo V1.1.3 account-deletion saga steps (first admin-service calls
+    # into these two services).
+    gmb_service_url: str = Field(default="http://gmb-service:8000", alias="GMB_SERVICE_URL")
+    webhook_service_url: str = Field(default="http://webhook-service:8000", alias="WEBHOOK_SERVICE_URL")
     service_call_timeout_seconds: float = Field(default=10.0, alias="SERVICE_CALL_TIMEOUT_SECONDS")
 
     # --- Super Admin bootstrap (see app/services/bootstrap_service.py) ---
@@ -93,6 +97,33 @@ class Settings(BaseServiceSettings):
     # this gate's implementation, not a separately confirmed product
     # decision; tunable here without a code change.
     campaign_confirmation_threshold: int = Field(default=100, alias="CAMPAIGN_CONFIRMATION_THRESHOLD")
+
+    # --- Sendlo V1.1.2 account-deletion worker (`app/workers/account_deletion_worker.py`) ---
+    # All lifecycle timing (deadlines, lease expiry, backoff due times) is
+    # judged by the DATABASE clock; these are only durations.
+    account_deletion_worker_poll_interval_seconds: float = Field(
+        default=30.0, alias="ACCOUNT_DELETION_WORKER_POLL_INTERVAL_SECONDS"
+    )
+    account_deletion_worker_batch_size: int = Field(default=50, alias="ACCOUNT_DELETION_WORKER_BATCH_SIZE")
+    # A claim older than this (no renewal) is considered abandoned and may be
+    # taken over under a new token. Renewed before every step, so it must
+    # comfortably exceed one step's worst case (service_call_timeout_seconds).
+    account_deletion_worker_lease_seconds: int = Field(default=300, alias="ACCOUNT_DELETION_WORKER_LEASE_SECONDS")
+    # Retry backoff: min(base * 2^(attempts-1), max) seconds after a failure.
+    account_deletion_retry_base_seconds: int = Field(default=60, alias="ACCOUNT_DELETION_RETRY_BASE_SECONDS")
+    account_deletion_retry_max_seconds: int = Field(default=6 * 3600, alias="ACCOUNT_DELETION_RETRY_MAX_SECONDS")
+    # After this many failed attempts a step is DEAD (dead letter): no more
+    # automatic retries, the operation is NEEDS_ATTENTION and alerts fire
+    # until a SUPER_ADMIN re-arms it via POST /admin/operations/{id}/retry.
+    account_deletion_max_attempts: int = Field(default=10, alias="ACCOUNT_DELETION_MAX_ATTEMPTS")
+    # Alert thresholds: how far past a deadline before it counts as overdue,
+    # how long an operation may run before it is "stuck", and how stale the
+    # worker heartbeat may get before the health endpoint reports it down.
+    account_deletion_overdue_grace_seconds: int = Field(default=3600, alias="ACCOUNT_DELETION_OVERDUE_GRACE_SECONDS")
+    account_deletion_stuck_after_seconds: int = Field(default=24 * 3600, alias="ACCOUNT_DELETION_STUCK_AFTER_SECONDS")
+    account_deletion_heartbeat_stale_seconds: int = Field(
+        default=300, alias="ACCOUNT_DELETION_HEARTBEAT_STALE_SECONDS"
+    )
 
 
 @lru_cache

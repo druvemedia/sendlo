@@ -293,7 +293,9 @@ class WhatsAppOutboundSendRepository:
         )
         return await self._session.scalar(stmt)
 
-    async def list_queued(self, *, limit: int = 100) -> list[WhatsAppOutboundSend]:
+    async def list_queued(
+        self, *, limit: int = 100, exclude_user_ids: set[str] | None = None
+    ) -> list[WhatsAppOutboundSend]:
         """H3-3 — the worker's polling query: candidate rows to attempt
         `claim()` on, oldest first. Deliberately `status = QUEUED` only —
         never `FAILED` (even a retryable one) or `UNKNOWN`, regardless of
@@ -307,10 +309,18 @@ class WhatsAppOutboundSendRepository:
         This is a plain read — it does not claim anything. Two workers
         calling this concurrently may (and are expected to) see the same
         candidates; `claim()` is what decides who actually gets each one.
+
+        Sendlo V1.1 §5.7: `exclude_user_ids` (owners with an open account-
+        deletion request) are filtered IN the query — their rows stay
+        QUEUED, untouched, and never take batch slots.
         """
         stmt = (
             select(WhatsAppOutboundSend)
             .where(WhatsAppOutboundSend.status == OutboundSendStatus.QUEUED)
+            .where(
+                WhatsAppOutboundSend.user_id.not_in([uuid.UUID(u) for u in exclude_user_ids])
+                if exclude_user_ids else True
+            )
             .order_by(WhatsAppOutboundSend.created_at)
             .limit(limit)
         )

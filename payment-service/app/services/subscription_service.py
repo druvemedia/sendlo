@@ -48,10 +48,15 @@ from sendlo_shared.event_bus import (
     TrialEndedEvent,
     TrialStartedEvent,
 )
-from sendlo_shared.exceptions import ConflictException
+from sendlo_shared.exceptions import ConflictException, ExternalServiceException
 from sendlo_shared.utils import add_billing_period, utcnow
 
 _TERMINAL = (SubscriptionStatus.CANCELLED, SubscriptionStatus.EXPIRED)
+
+#: Razorpay subscription statuses after which no further charge can occur.
+#: Anything else (created / authenticated / active / pending / halted /
+#: paused) is cancelled for account deletion.
+_PROVIDER_ENDED = frozenset({"cancelled", "completed", "expired"})
 
 _BILLING_INTERVAL_TO_RAZORPAY_PERIOD = {
     BillingInterval.MONTHLY: "monthly",
@@ -444,6 +449,79 @@ class SubscriptionService:
         )
         await self._subscriptions.save(sub)
         return sub
+
+    # ------------------------------------------------------------------
+    # Sendlo V1.1.3 — account deletion
+    # (docs/audits/ACCOUNT_DELETION_FINAL_AUDIT.md §4.5)
+    # ------------------------------------------------------------------
+    async def _provider_status(self, provider_subscription_id: str) -> str:
+        """Razorpay's authoritative status. Raises ExternalServiceException
+        on timeout/5xx — never guesses."""
+        data = await self._razorpay.fetch_subscription(provider_subscription_id=provider_subscription_id)
+        return str(data.get("status") or "").lower()
+
+    async def cancel_for_account_deletion(
+        self, *, user_id: uuid.UUID, phase: str, renewal_before: datetime | None = None
+    ) -> dict:
+        """Stop every Razorpay AUTO mandate of `user_id`, VERIFIED with the
+        provider. `phase`:
+          - "renewal_protection": at deletion-request submission (§4.5 rule)
+            — only subscriptions whose next charge (`current_period_end`)
+            falls before `renewal_before`;
+          - "deletion": when the request has entered DELETING — all of them.
+
+        For each subscription: read Razorpay's status first; if it has not
+        ended, cancel immediately (`cancel_at_cycle_end=False`) and confirm
+        the provider now reports it ended. A timeout or ambiguous response
+        is resolved by re-reading the provider; if still unconfirmed this
+        RAISES so the caller retries — it never reports success on an
+        unverified cancellation. Payments are never touched; no refund is
+        issued here (refund policy is a separate, open decision).
+        Idempotent: an already-ended provider subscription is a no-op."""
+        subscriptions = await self._subscriptions.list_provider_subscriptions_for_user(user_id)
+        result = {"provider_subscriptions_found": len(subscriptions), "cancelled": 0, "already_ended": 0,
+                  "skipped_not_due": 0}
+        for sub in subscriptions:
+            if phase == "renewal_protection":
+                if sub.status in _TERMINAL and sub.cancelled_at is not None:
+                    result["already_ended"] += 1
+                    continue
+                if renewal_before is None or sub.current_period_end is None or sub.current_period_end >= renewal_before:
+                    result["skipped_not_due"] += 1
+                    continue
+
+            provider_id = sub.provider_subscription_id
+            locally_terminal = sub.status in _TERMINAL
+            status = await self._provider_status(provider_id)
+            if status in _PROVIDER_ENDED:
+                result["already_ended"] += 1
+                if locally_terminal:
+                    continue  # verified; nothing changed, nothing to record
+            else:
+                try:
+                    response = await self._razorpay.cancel_subscription(
+                        provider_subscription_id=provider_id, cancel_at_cycle_end=False
+                    )
+                    confirmed = str(response.get("status") or "").lower() in _PROVIDER_ENDED
+                except ExternalServiceException:
+                    confirmed = False  # ambiguous (timeout / error) — resolve by reading
+                if not confirmed and await self._provider_status(provider_id) not in _PROVIDER_ENDED:
+                    raise ExternalServiceException(
+                        "Razorpay subscription cancellation could not be confirmed; will retry"
+                    )
+                result["cancelled"] += 1
+
+            events = await self._apply_cancelled(sub, cancelled_at=utcnow())
+            await self._audit.record(
+                entity_type="subscription",
+                entity_id=sub.id,
+                action="subscription.account_deletion_cancelled",
+                payload={"phase": phase, "provider_status_before": status},
+            )
+            await self._subscriptions.save(sub)
+            for event in events:
+                await self._event_publisher.publish(event)
+        return result
 
     async def enforce_period_end_cancellation(self, *, subscription: Subscription) -> list[BaseEvent]:
         """Called only by `subscription_worker`'s sweep: `subscription`'s

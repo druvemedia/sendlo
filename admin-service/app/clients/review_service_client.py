@@ -34,6 +34,9 @@ from app.core.config import Settings
 _BASE = "/api/v1/internal/review"
 
 
+_PURGE_TIMEOUT_SECONDS = 120.0  # Sendlo V1.1.3: cleanup calls (provider + object storage) outlive the default
+
+
 class ReviewServiceClient:
     def __init__(self, settings: Settings) -> None:
         self._client = ServiceClient(base_url=settings.review_service_url, settings=settings)
@@ -230,4 +233,21 @@ class ReviewServiceClient:
             admin_user_id=admin_user_id,
             action_id=action_id,
             json=content,
+        )
+
+    # Account-deletion saga steps under product decision D6 (2026-11-06):
+    # nothing is deleted in review-service; access is removed and the
+    # retained data is recorded.
+    async def stop_review_collection(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        """Step `review-service`."""
+        return await self._client.request(
+            "POST", f"/api/v1/internal/users/{user_id}/review-collection/stop",
+            admin_user_id=admin_user_id, action_id=action_id, timeout=_PURGE_TIMEOUT_SECONDS,
+        )
+
+    async def record_review_data_retention(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        """Step `review-service:historical-retention`."""
+        return await self._client.request(
+            "POST", f"/api/v1/internal/users/{user_id}/review-data/retention",
+            admin_user_id=admin_user_id, action_id=action_id, timeout=_PURGE_TIMEOUT_SECONDS,
         )

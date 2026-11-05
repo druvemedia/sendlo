@@ -273,10 +273,14 @@ class GmbPostScheduleRepository:
         return len((await self._session.execute(stmt)).all())
 
     # ----------------------------------------------------- worker scans
-    async def list_due(self, *, batch_size: int, per_location_max: int) -> list[tuple[uuid.UUID, uuid.UUID]]:
+    async def list_due(
+        self, *, batch_size: int, per_location_max: int, exclude_location_ids: set[uuid.UUID] | None = None
+    ) -> list[tuple[uuid.UUID, uuid.UUID]]:
         """`(schedule_id, location_id)` of due SCHEDULED rows, oldest first,
         bounded by `batch_size` AND by `per_location_max` per location (one
-        location's backlog cannot starve the others). Uses DB time."""
+        location's backlog cannot starve the others). Uses DB time.
+        `exclude_location_ids` (Sendlo V1.1 §5.7: locations of restricted
+        owners) are filtered IN the query, so they never take batch slots."""
         rn = (
             func.row_number()
             .over(partition_by=GmbPostSchedule.gmb_location_id, order_by=(GmbPostSchedule.scheduled_for, GmbPostSchedule.id))
@@ -285,6 +289,7 @@ class GmbPostScheduleRepository:
         inner = (
             select(GmbPostSchedule.id, GmbPostSchedule.gmb_location_id, GmbPostSchedule.scheduled_for, rn)
             .where(GmbPostSchedule.status == SCHEDULED, GmbPostSchedule.scheduled_for <= func.now())
+            .where(GmbPostSchedule.gmb_location_id.not_in(exclude_location_ids) if exclude_location_ids else True)
             .subquery()
         )
         stmt = (

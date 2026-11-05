@@ -109,6 +109,19 @@ async def get_instagram_account(
     return success_response(data=_to_response(account).model_dump(mode="json"))
 
 
+@router.get("/users/{user_id}/instagram-user-ids")
+async def list_user_instagram_user_ids(
+    user_id: uuid.UUID,
+    caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminPurgeService = Depends(get_admin_purge_service),
+) -> dict:
+    """Sendlo V1.1.3: the Instagram account ids (connected or not) owned by
+    `user_id` — read by admin-service's account-deletion worker before this
+    service's purge so webhook-service can delete those accounts' raw events.
+    Admin-service credential only."""
+    return success_response(data={"instagram_user_ids": await service.list_instagram_user_ids(user_id)})
+
+
 @router.delete("/users/{user_id}/purge")
 async def purge_user_instagram_accounts(
     user_id: uuid.UUID,

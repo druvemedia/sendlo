@@ -61,6 +61,102 @@ class AuthServiceClient:
             json={"reason": reason},
         )
 
+    # ------------------------------------------------------------------
+    # Account deletion requests (Sendlo V1.1.1) — proxies auth-service's
+    # `app/api/v1/internal_deletion_requests.py`.
+    # ------------------------------------------------------------------
+    async def list_deletion_requests(
+        self, *, admin_user_id: str, action_id: str, page: int, page_size: int, status: str | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"page": page, "page_size": page_size}
+        if status:
+            params["status"] = status
+        if user_id:
+            params["user_id"] = user_id
+        return await self._client.request(
+            "GET", "/api/v1/internal/deletion-requests", admin_user_id=admin_user_id, action_id=action_id, params=params
+        )
+
+    async def get_deletion_request(self, *, admin_user_id: str, action_id: str, request_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "GET", f"/api/v1/internal/deletion-requests/{request_id}", admin_user_id=admin_user_id, action_id=action_id
+        )
+
+    async def approve_deletion_request(self, *, admin_user_id: str, action_id: str, request_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "POST",
+            f"/api/v1/internal/deletion-requests/{request_id}/approve",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+        )
+
+    async def reject_deletion_request(
+        self, *, admin_user_id: str, action_id: str, request_id: str, reason_code: str, note: str | None
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "POST",
+            f"/api/v1/internal/deletion-requests/{request_id}/reject",
+            admin_user_id=admin_user_id,
+            action_id=action_id,
+            json={"reason_code": reason_code, "note": note},
+        )
+
+    async def get_open_deletion_request_for_user(
+        self, *, admin_user_id: str, action_id: str, user_id: str
+    ) -> dict[str, Any] | None:
+        """The user's open (PENDING/APPROVED/DELETING) request, or None."""
+        result = await self._client.request(
+            "GET", f"/api/v1/internal/users/{user_id}/deletion-request", admin_user_id=admin_user_id, action_id=action_id
+        )
+        return result.get("data")
+
+    # Worker-facing (Sendlo V1.1.2) — called only by account-deletion-worker.
+    async def auto_approve_due_deletion_requests(self, *, admin_user_id: str, action_id: str, limit: int) -> list[str]:
+        result = await self._client.request(
+            "POST", "/api/v1/internal/deletion-requests/auto-approve-due",
+            admin_user_id=admin_user_id, action_id=action_id, params={"limit": limit},
+        )
+        return list(result["data"]["approved_ids"])
+
+    async def start_due_deletion_requests(self, *, admin_user_id: str, action_id: str, limit: int) -> list[dict]:
+        result = await self._client.request(
+            "POST", "/api/v1/internal/deletion-requests/start-due",
+            admin_user_id=admin_user_id, action_id=action_id, params={"limit": limit},
+        )
+        return list(result["data"]["started"])
+
+    async def complete_deletion_request(self, *, admin_user_id: str, action_id: str, request_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "POST", f"/api/v1/internal/deletion-requests/{request_id}/complete",
+            admin_user_id=admin_user_id, action_id=action_id,
+        )
+
+    # Sendlo V1.1.4
+    async def dispatch_deletion_notifications(self, *, admin_user_id: str, action_id: str, limit: int) -> dict[str, Any]:
+        result = await self._client.request(
+            "POST", "/api/v1/internal/deletion-requests/notifications/dispatch",
+            admin_user_id=admin_user_id, action_id=action_id, params={"limit": limit},
+        )
+        return result["data"]
+
+    async def put_deletion_progress(
+        self, *, admin_user_id: str, action_id: str, request_id: str, categories: list[dict]
+    ) -> dict[str, Any]:
+        return await self._client.request(
+            "PUT", f"/api/v1/internal/deletion-requests/{request_id}/progress",
+            admin_user_id=admin_user_id, action_id=action_id, json={"categories": categories},
+        )
+
+    async def deletion_request_stats(
+        self, *, admin_user_id: str, action_id: str, start_grace_seconds: int
+    ) -> dict[str, Any]:
+        result = await self._client.request(
+            "GET", "/api/v1/internal/deletion-requests/stats",
+            admin_user_id=admin_user_id, action_id=action_id, params={"start_grace_seconds": start_grace_seconds},
+        )
+        return result["data"]
+
     async def restore_user(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
         return await self._client.request(
             "POST", f"/api/v1/internal/users/{user_id}/restore", admin_user_id=admin_user_id, action_id=action_id
@@ -98,4 +194,10 @@ class AuthServiceClient:
             admin_user_id=admin_user_id,
             action_id=action_id,
             json={"identifier": email, "code": code},
+        )
+
+    # Sendlo V1.1.3 saga step `auth-service:avatar-object`.
+    async def purge_avatar_objects(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        return await self._client.request(
+            "DELETE", f"/api/v1/internal/users/{user_id}/avatar-objects", admin_user_id=admin_user_id, action_id=action_id
         )

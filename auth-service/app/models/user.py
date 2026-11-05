@@ -69,6 +69,16 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # truth (no risk of `is_deleted=False` while `deleted_at` is set).
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # Sendlo V1.1 account deletion: set (to the request's DB-clock
+    # `requested_at`) while the user has an open `account_deletion_requests`
+    # row, cleared when that request is cancelled or rejected. A mirror of
+    # the request table, which stays the source of truth — kept here only
+    # so login/refresh can reject without a join. Deliberately a separate
+    # axis from `is_active` (admin suspend/activate) and `deleted_at` (admin
+    # soft delete): neither an admin "activate" nor a "restore" can lift a
+    # deletion restriction.
+    deletion_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     __table_args__ = (
         # Case-insensitive uniqueness: "a@b.com" and "A@B.com" are the same
         # account. Enforced in the repository layer too (defense in depth),

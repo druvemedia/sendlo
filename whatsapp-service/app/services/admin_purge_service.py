@@ -57,8 +57,25 @@ class AdminPurgeService:
         self._redis = redis_client
         self._outbound_sends = outbound_sends_repo
 
-    async def purge_user(self, user_id: uuid.UUID) -> dict[str, int]:
+    async def list_phone_number_ids(self, user_id: uuid.UUID) -> list[str]:
+        """Sendlo V1.1.3: the user's WhatsApp phone-number ids — resolved by
+        admin-service's worker BEFORE this purge so webhook-service can
+        delete those numbers' raw inbound events."""
+        return sorted({a.phone_number_id for a in await self._accounts.list_for_user(user_id)})
+
+    async def purge_user(self, user_id: uuid.UUID) -> dict:
         accounts = await self._accounts.list_for_user(user_id)
+
+        # Sendlo V1.1.3: clear the shared routing cache FIRST and strictly.
+        # Previously this ran after the account rows were deleted and was
+        # best-effort: a Redis failure still reported success, and a retry
+        # could never fix it (the phone-number ids were gone with the rows).
+        # Now a failure raises before anything is deleted, the request's
+        # transaction rolls back, and the saga step is retried.
+        cache_cleared = 0
+        for account in accounts:
+            await self._redis.delete(whatsapp_account_cache_key(account.phone_number_id))
+            cache_cleared += 1
 
         # H3-6-P0: must run before both message and conversation deletion —
         # see module docstring for the FK ordering reason.
@@ -66,17 +83,6 @@ class AdminPurgeService:
         messages_deleted = await self._messages.delete_for_user(user_id)
         conversations_deleted = await self._conversations.delete_for_user(user_id)
         accounts_deleted = await self._accounts.delete_for_user(user_id)
-
-        cache_cleared = 0
-        for account in accounts:
-            try:
-                await self._redis.delete(whatsapp_account_cache_key(account.phone_number_id))
-                cache_cleared += 1
-            except Exception as exc:  # noqa: BLE001 - best-effort, must never block deletion
-                logger.warning(
-                    "admin_purge.cache_clear_failed",
-                    extra={"whatsapp_account_id": str(account.id), "error": str(exc)},
-                )
 
         return {
             "whatsapp_accounts_found": len(accounts),
@@ -86,4 +92,8 @@ class AdminPurgeService:
             # H3-6-P0 — additive key, existing keys/order unchanged.
             "whatsapp_outbound_sends_deleted": outbound_sends_deleted,
             "account_cache_entries_cleared": cache_cleared,
+            # Manually entered System User tokens: the Cloud API offers no
+            # revocation call used by this integration; tokens are destroyed
+            # locally with the account rows (see module docstring).
+            "meta_token_revocation": "not_supported_by_integration",
         }
