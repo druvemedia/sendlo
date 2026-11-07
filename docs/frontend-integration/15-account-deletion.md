@@ -1,7 +1,9 @@
 # 15. Account deletion: creator app and public page (Sendlo V1.1.4)
 
 > Added 2026-11-06. Backend contract for the **creator app** (web + mobile) and the
-> **public deletion page**. The frontend apps live outside this repository. This chapter
+> **public deletion page**. The frontend apps live outside this repository: creator web
+> `druvemedia/sendlo-frontend`, creator mobile `druvemedia/sendlo-mobile` (neither implements this
+> chapter yet, as of 2026-11-07). This chapter
 > describes what they must implement, and nothing here claims a screen already exists.
 > Spec: `docs/audits/ACCOUNT_DELETION_FINAL_AUDIT.md` §4–§5, status §8a.
 

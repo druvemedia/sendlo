@@ -349,20 +349,76 @@ async def run_once(*, settings: Settings | None = None) -> int:
         return len(due_events)
 
 
+#: Bounds for the startup-connect retry and the failed-pass backoff (seconds).
+_CONNECT_BACKOFF_BASE, _CONNECT_BACKOFF_MAX = 2, 60
+_PASS_BACKOFF_BASE, _PASS_BACKOFF_MAX = 5, 120
+
+
+async def _connect_with_retry() -> None:
+    """Sendlo V1.1 remediation: a broker that is not up yet (cold start,
+    RabbitMQ restart) used to make `connect_robust` raise straight out of
+    `run_forever`, so the container exited and `restart: unless-stopped`
+    produced a restart loop. Retry with capped backoff instead; the
+    heartbeat file is not touched until connected, so the healthcheck still
+    reports the worker unhealthy meanwhile."""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            await rabbitmq_client.connect()
+            return
+        except Exception as exc:  # noqa: BLE001 — any connect failure is retried
+            delay = capped_exponential_backoff_seconds(
+                attempt, base_seconds=_CONNECT_BACKOFF_BASE, max_seconds=_CONNECT_BACKOFF_MAX
+            )
+            logger.warning(
+                "outbox_worker.broker_connect_failed",
+                extra={"attempt": attempt, "retry_in_seconds": delay, "exception_type": type(exc).__name__},
+            )
+            await asyncio.sleep(delay)
+
+
+async def run_pass_safely(*, settings: Settings, consecutive_failures: int) -> tuple[int, int]:
+    """One pass that never kills the process (Sendlo V1.1 remediation): a
+    transient DB/broker error is logged and backed off, instead of
+    propagating out of `run_forever` and restart-looping the container.
+    Returns `(processed, consecutive_failures)`."""
+    try:
+        return await run_once(settings=settings), 0
+    except Exception as exc:  # noqa: BLE001 — one bad pass must not end the worker
+        consecutive_failures += 1
+        delay = capped_exponential_backoff_seconds(
+            consecutive_failures, base_seconds=_PASS_BACKOFF_BASE, max_seconds=_PASS_BACKOFF_MAX
+        )
+        logger.error(
+            "outbox_worker.pass_failed",
+            extra={
+                "consecutive_failures": consecutive_failures,
+                "retry_in_seconds": delay,
+                "exception_type": type(exc).__name__,
+            },
+        )
+        await asyncio.sleep(delay)
+        return 0, consecutive_failures
+
+
 async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.outbox-worker", settings.log_level)
 
-    await rabbitmq_client.connect()
+    await _connect_with_retry()
     heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=rabbitmq_client.check_connection))
     logger.info(
         "outbox_worker.started", extra={"poll_interval": settings.outbox_poll_interval_seconds}
     )
 
+    consecutive_failures = 0
     try:
         while True:
-            processed = await run_once(settings=settings)
-            if processed == 0:
+            processed, consecutive_failures = await run_pass_safely(
+                settings=settings, consecutive_failures=consecutive_failures
+            )
+            if processed == 0 and consecutive_failures == 0:
                 await asyncio.sleep(settings.outbox_poll_interval_seconds)
     finally:
         heartbeat_task.cancel()

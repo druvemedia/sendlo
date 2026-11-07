@@ -31,9 +31,11 @@ Related: [configuration reference](configuration-reference.md) ·
 - Every app container `depends_on` Postgres, Redis and RabbitMQ being `service_healthy`. `auth-service`
   and `review-service` also wait for MinIO. `gmb-service` does **not**, even though its logo and post-image
   features use MinIO; on a cold start those features can fail until MinIO is up.
-- `docker-compose.override.yml` is loaded automatically in development. It publishes Postgres `5432`,
+- `docker-compose.dev.yml` (renamed from `docker-compose.override.yml` on 2026-11-07 so it is never auto-loaded)
+  is enabled in development via `COMPOSE_FILE` in the root `.env`. It publishes Postgres `5432`,
   Redis `6379`, RabbitMQ `5672`/`15672`, MinIO `9000`/`9001` and direct API ports `8015`–`8026`. Production
-  must run `docker compose -f docker-compose.yml …` so that only Nginx is published (root `README.md`).
+  must run `docker compose -f docker-compose.yml -f docker-compose.prod.yml …` so that only Nginx is published and
+  Redis/Postgres/RabbitMQ use real credentials (see `docker-compose.prod.yml`).
   `usage-service` and `notification-service` have no direct dev port; reach them via Nginx.
 
 ### Not deployed: manual operational tools

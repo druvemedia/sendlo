@@ -1,7 +1,7 @@
 # 07. Account deletion review: Super Admin panel (Sendlo V1.1.4)
 
-> Added 2026-11-06. Backend contract for the admin panel (a separate repository). The panel
-> screens are **not** in this repository. Spec: `docs/audits/ACCOUNT_DELETION_FINAL_AUDIT.md`.
+> Added 2026-11-06. Backend contract for the admin panel (a separate repository, not available
+> locally as of 2026-11-07). The panel screens are **not** in this repository. Spec: `docs/audits/ACCOUNT_DELETION_FINAL_AUDIT.md`.
 > While `ACCOUNT_DELETION_ENABLED=false` on auth-service (the current state), the list is
 > empty and the actions return 404.
 

@@ -1,16 +1,19 @@
-# Milestone 10.5: local-development convenience.
+# Local-development convenience (Milestone 10.5; renamed 2026-11-07).
 #
-# Docker Compose auto-loads this file whenever you run plain
-# `docker compose up` (no -f flag needed) — it restores exactly the direct
-# host-port mappings every service had before this milestone, so nothing
-# about the day-to-day local dev workflow changes: Postgres/Redis/RabbitMQ
-# and each service's Swagger UI stay reachable on their existing ports
-# alongside the new Nginx entry point on :80.
+# This file used to be `docker-compose.override.yml`, which Docker Compose
+# AUTO-LOADS whenever no `-f` is given — including on the production host,
+# where it published Postgres, Redis, RabbitMQ, MinIO and every API port to
+# the internet. Under its new name it is never auto-loaded.
 #
-# A real deployment should exclude this file so only Nginx's ports are
-# published — e.g. `docker compose -f docker-compose.yml up -d`, or set
-# `COMPOSE_FILE=docker-compose.yml` in the deployment environment. See
-# infra/nginx/README.md.
+# Local development, either:
+#   * add `COMPOSE_FILE=docker-compose.yml:docker-compose.dev.yml` to the
+#     root `.env` (see `.env.example`) and keep using plain `docker compose up`
+#     (on Windows use `;` instead of `:` as the separator), or
+#   * pass both files: `docker compose -f docker-compose.yml -f docker-compose.dev.yml up`.
+#
+# It restores the direct host-port mappings (Postgres/Redis/RabbitMQ/MinIO
+# and each service's Swagger UI) alongside Nginx. Production and staging use
+# `docker-compose.prod.yml` instead — never this file.
 
 services:
   postgres:

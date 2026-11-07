@@ -60,7 +60,7 @@ services:
       POSTGRES_PASSWORD: sendlo
       POSTGRES_DB: sendlo
     # Internal-only in the base file — Milestone 10.5 (see
-    # docker-compose.override.yml for the direct-port dev convenience).
+    # docker-compose.dev.yml for the direct-port dev convenience).
     expose:
       - "5432"
     volumes:

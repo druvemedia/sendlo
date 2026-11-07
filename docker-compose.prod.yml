@@ -1,0 +1,66 @@
+# Production / staging overlay (Sendlo V1.1 release remediation, 2026-11-07).
+#
+# ALWAYS start a deployment with BOTH files named explicitly:
+#
+#     docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# Naming any `-f` file disables Compose's auto-loading of override files,
+# and the development overlay is now `docker-compose.dev.yml` (renamed from
+# `docker-compose.override.yml`, which Compose used to auto-load on the
+# production host and which published Postgres, Redis, RabbitMQ, MinIO and
+# every API port). With this overlay only Nginx publishes a host port.
+#
+# What this overlay changes versus the base file:
+#   * Redis requires a password (`REDIS_PASSWORD`); the secret is written to
+#     a container-private config file at start, so it is never part of the
+#     process command line. Eviction is `noeviction` (restriction, rate-limit
+#     and lock keys must never be silently evicted).
+#   * Postgres and RabbitMQ credentials come from the environment instead of
+#     the base file's development defaults (`sendlo`/`sendlo`).
+#   * Every infra service is reachable on `sendlo-network` only (the base
+#     file already uses `expose`, never `ports`, for them).
+#
+# Required in the deployment's root `.env` (gitignored; never commit values):
+#   REDIS_PASSWORD, POSTGRES_PASSWORD, RABBITMQ_DEFAULT_USER,
+#   RABBITMQ_DEFAULT_PASS, MINIO_ROOT_PASSWORD
+# and every service's own `.env` must use them:
+#   REDIS_URL=redis://:<REDIS_PASSWORD>@redis:6379/0
+#   DATABASE_URL=postgresql+asyncpg://sendlo:<POSTGRES_PASSWORD>@postgres:5432/sendlo
+#   RABBITMQ_URL=amqp://<RABBITMQ_DEFAULT_USER>:<RABBITMQ_DEFAULT_PASS>@rabbitmq:5672/
+#
+# IMPORTANT for an EXISTING production volume: POSTGRES_PASSWORD and
+# RABBITMQ_DEFAULT_* only take effect when the volume is first initialised.
+# On the existing production host the passwords must be changed in place
+# (`ALTER ROLE` / `rabbitmqctl change_password`) in a maintenance window, in
+# step with every service `.env` — see
+# docs/audits/ACCOUNT_DELETION_PRODUCTION_READINESS.md §3. That is a
+# production action requiring separate approval.
+
+services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sendlo -d sendlo"]
+
+  redis:
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+    command:
+      - sh
+      - -c
+      - >-
+        umask 077 &&
+        printf 'requirepass %s\n' "$$REDIS_PASSWORD" > /tmp/redis-auth.conf &&
+        exec redis-server /tmp/redis-auth.conf
+        --appendonly yes
+        --maxmemory-policy noeviction
+        --protected-mode yes
+    healthcheck:
+      # REDISCLI_AUTH keeps the password off the redis-cli command line.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+
+  rabbitmq:
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?RABBITMQ_DEFAULT_USER must be set in .env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS must be set in .env}

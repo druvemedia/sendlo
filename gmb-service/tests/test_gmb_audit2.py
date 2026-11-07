@@ -47,8 +47,22 @@ def _kw(term, value=None, threshold=None):
 
 
 # ================================================================== collector
+class _ClockAtFixtureEnd(datetime):
+    """The collector derives keyword months from the REAL clock (`today` minus
+    a 3-day lag). The expected months below were written for END = 2026-10-07,
+    i.e. a clock of 2026-10-10; pin it so this test no longer starts failing
+    when the calendar moves on (it did on 2026-11-07). Product code unchanged."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2026, 10, 10, 12, 0, tzinfo=timezone.utc).astimezone(tz) if tz else datetime(2026, 10, 10, 12, 0)
+
+
 @pytest.mark.asyncio
-async def test_collects_performance_two_keyword_periods_verification_and_links():
+async def test_collects_performance_two_keyword_periods_verification_and_links(monkeypatch):
+    from app.services.audit import collector as collector_module
+
+    monkeypatch.setattr(collector_module, "datetime", _ClockAtFixtureEnd)
     g = _google()
     g.daily_metrics = raw_daily_metrics(start=END - timedelta(days=60), end=END)
     g.keyword_pages = [

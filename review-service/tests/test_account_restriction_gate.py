@@ -92,8 +92,11 @@ async def test_stale_snapshot_is_used_only_within_max_staleness_then_fails_close
     assert await down.state(free) is RestrictionState.ALLOW
 
     await _age_snapshot(120)  # beyond staleness: no answer is trusted
-    assert await down.state(free) is RestrictionState.UNKNOWN
-    assert await down.state(restricted) is RestrictionState.UNKNOWN
+    # A fresh process (no in-memory copy; the in-memory clock is covered by
+    # test_in_memory_snapshot_obeys_the_same_staleness_rule).
+    restarted = _gate(FakeAuth(fail=True))
+    assert await restarted.state(free) is RestrictionState.UNKNOWN
+    assert await restarted.state(restricted) is RestrictionState.UNKNOWN
 
 
 async def test_refresh_replaces_the_whole_set_so_a_lifted_restriction_is_lifted():
@@ -154,3 +157,149 @@ async def test_real_auth_snapshot_round_trip_when_auth_is_reachable():
         await session.execute(delete(account_restriction_snapshot))
     wrong = http_snapshot_fetcher(base_url=base, credential="definitely-wrong", caller="review-service")
     assert await _gate(wrong).state(uuid.uuid4()) is RestrictionState.UNKNOWN  # 401 → fail closed
+
+
+# ---------------------------------------------------------------------------
+# Remediation 2026-11-07: staging found the gate deadlocking the request pool
+# under 40 concurrent page loads. In-memory snapshot + single-flight refresh +
+# a dedicated gate pool; every fail-closed rule unchanged.
+# ---------------------------------------------------------------------------
+async def test_concurrent_checks_single_flight_one_auth_fetch():
+    import asyncio
+
+    restricted = uuid.uuid4()
+    fetch = FakeAuth([restricted])
+    gate = _gate(fetch)
+    results = await asyncio.gather(*(gate.state(restricted) for _ in range(50)))
+    assert set(results) == {RestrictionState.RESTRICTED} and fetch.calls == 1
+
+
+async def test_hot_path_needs_no_database_once_fresh():
+    user = uuid.uuid4()
+    calls = {"n": 0}
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def counting_sessions():
+        calls["n"] += 1
+        async with database.session_scope() as s:
+            yield s
+
+    gate = AccountRestrictionGate(table=account_restriction_snapshot, session_factory=counting_sessions,
+                                  fetch_snapshot=FakeAuth([user]), enabled=True)
+    await gate.state(user)
+    before = calls["n"]
+    for _ in range(20):
+        assert await gate.state(user) is RestrictionState.RESTRICTED
+    assert calls["n"] == before  # served from the in-process snapshot
+
+
+async def test_unreadable_table_still_answers_from_a_fresh_authoritative_fetch():
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def broken_sessions():
+        raise ConnectionError("database down")
+        yield  # pragma: no cover
+
+    user = uuid.uuid4()
+    gate = AccountRestrictionGate(table=account_restriction_snapshot, session_factory=broken_sessions,
+                                  fetch_snapshot=FakeAuth([user]), enabled=True)
+    assert await gate.state(user) is RestrictionState.RESTRICTED
+    down = AccountRestrictionGate(table=account_restriction_snapshot, session_factory=broken_sessions,
+                                  fetch_snapshot=FakeAuth(fail=True), enabled=True)
+    assert await down.state(user) is RestrictionState.UNKNOWN  # nothing trustworthy → never ALLOW
+
+
+async def test_in_memory_snapshot_obeys_the_same_staleness_rule(monkeypatch):
+    import time as time_module
+
+    user = uuid.uuid4()
+    gate = _gate(FakeAuth([user]))
+    assert await gate.state(user) is RestrictionState.RESTRICTED
+    gate._fetch = FakeAuth(fail=True)
+    real = time_module.monotonic
+    monkeypatch.setattr("sendlo_shared.account_restrictions.time.monotonic", lambda: real() + 30)
+    await _age_snapshot(30)
+    assert await gate.state(user) is RestrictionState.RESTRICTED  # within 60 s
+    monkeypatch.setattr("sendlo_shared.account_restrictions.time.monotonic", lambda: real() + 120)
+    await _age_snapshot(120)
+    assert await gate.state(user) is RestrictionState.UNKNOWN  # memory never outlives max staleness
+
+
+async def test_dedicated_gate_pool_round_trip():
+    from app.core.config import get_settings
+    from sendlo_shared.account_restrictions import _DedicatedSessions
+
+    user = uuid.uuid4()
+    gate = AccountRestrictionGate(table=account_restriction_snapshot,
+                                  session_factory=_DedicatedSessions(get_settings().database_url).session,
+                                  fetch_snapshot=FakeAuth([user]), enabled=True)
+    assert await gate.state(user) is RestrictionState.RESTRICTED
+    fresh = AccountRestrictionGate(table=account_restriction_snapshot,
+                                   session_factory=_DedicatedSessions(get_settings().database_url).session,
+                                   fetch_snapshot=FakeAuth(fail=True), enabled=True)
+    assert await fresh.state(user) is RestrictionState.RESTRICTED  # read back from the durable table
+
+
+# ---------------------------------------------------------------------------
+# F1 (2026-11-07): the dedicated gate pool is 1 + 1 per process and stays
+# fail-closed when exhausted.
+# ---------------------------------------------------------------------------
+def test_shipped_gate_wiring_uses_a_one_plus_one_dedicated_pool():
+    from app.core.config import get_settings
+    from sendlo_shared.account_restrictions import _DedicatedSessions, build_gate_from_settings
+
+    assert (_DedicatedSessions.POOL_SIZE, _DedicatedSessions.MAX_OVERFLOW) == (1, 1)
+    gate = build_gate_from_settings(get_settings(), table=account_restriction_snapshot, caller="review-service")
+    sessions = gate._sessions.__self__
+    assert isinstance(sessions, _DedicatedSessions)
+    assert sessions._kw["pool_size"] == 1 and sessions._kw["max_overflow"] == 1
+    assert sessions._kw["pool_timeout"] == _DedicatedSessions.POOL_TIMEOUT_SECONDS
+
+
+async def test_exhausted_gate_pool_with_auth_down_is_unknown_not_a_hang():
+    import time
+
+    from app.core.config import get_settings
+    from sendlo_shared.account_restrictions import _DedicatedSessions
+
+    sessions = _DedicatedSessions(get_settings().database_url, pool_size=1, max_overflow=0, pool_timeout=0.5)
+    gate = AccountRestrictionGate(table=account_restriction_snapshot, session_factory=sessions.session,
+                                  fetch_snapshot=FakeAuth(fail=True), enabled=True)
+    async with sessions.session() as held:  # take the pool's only connection
+        await held.execute(text("SELECT 1"))
+        t0 = time.monotonic()
+        assert await gate.state(uuid.uuid4()) is RestrictionState.UNKNOWN  # never ALLOW
+        assert time.monotonic() - t0 < 5  # bounded by pool_timeout, not a hang
+
+
+async def test_exhausted_gate_pool_with_auth_up_still_answers_authoritatively():
+    from app.core.config import get_settings
+    from sendlo_shared.account_restrictions import _DedicatedSessions
+
+    restricted = uuid.uuid4()
+    sessions = _DedicatedSessions(get_settings().database_url, pool_size=1, max_overflow=0, pool_timeout=0.5)
+    gate = AccountRestrictionGate(table=account_restriction_snapshot, session_factory=sessions.session,
+                                  fetch_snapshot=FakeAuth([restricted]), enabled=True)
+    async with sessions.session() as held:
+        await held.execute(text("SELECT 1"))
+        assert await gate.state(restricted) is RestrictionState.RESTRICTED
+        assert await gate.state(uuid.uuid4()) is RestrictionState.ALLOW
+
+
+async def test_fifty_concurrent_checks_through_the_real_one_plus_one_pool():
+    import asyncio
+
+    from app.core.config import get_settings
+    from sendlo_shared.account_restrictions import _DedicatedSessions
+
+    restricted, free = uuid.uuid4(), uuid.uuid4()
+    fetch = FakeAuth([restricted])
+    gate = AccountRestrictionGate(table=account_restriction_snapshot,
+                                  session_factory=_DedicatedSessions(get_settings().database_url).session,
+                                  fetch_snapshot=fetch, enabled=True)
+    results = await asyncio.gather(*(gate.state(restricted if i % 2 else free) for i in range(50)))
+    assert results.count(RestrictionState.RESTRICTED) == 25 and results.count(RestrictionState.ALLOW) == 25
+    assert fetch.calls == 1

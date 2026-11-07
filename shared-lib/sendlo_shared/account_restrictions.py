@@ -33,8 +33,10 @@ Guarantees (unit- and integration-tested):
 
 Bounded windows (documented, alerted via `account_restriction.not_ready`):
 - a just-restricted user may still be `ALLOW`ed for at most
-  `refresh_after_seconds` (default 15 s), plus at most
-  `max_staleness_seconds` (default 60 s) if auth-service is down right then;
+  `refresh_after_seconds` (default 15 s) while auth-service is reachable, or
+  for at most `max_staleness_seconds` (default 60 s) counted from the last
+  successful refresh while it is not (measured locally: 15.3 s; UNKNOWN 60 s
+  after the last refresh); a restriction already known is never lost;
 - access JWTs keep their separate ≤15-minute API window (unchanged).
 
 Enforcement is OFF unless `ACCOUNT_RESTRICTION_ENFORCEMENT_ENABLED=true`
@@ -45,11 +47,13 @@ switched on in all six services before `ACCOUNT_DELETION_ENABLED` is.
 
 from __future__ import annotations
 
+import asyncio
 import enum
+import time
 import uuid
 from datetime import datetime
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
 import httpx
 from sqlalchemy import Column, DateTime, MetaData, SmallInteger, Table, func, select
@@ -128,11 +132,58 @@ def http_snapshot_fetcher(*, base_url: str, credential: str, caller: str, timeou
     return fetch
 
 
-def build_gate_from_settings(settings, *, table: Table, session_factory: SessionFactory, caller: str):
-    """The standard wiring for a service (its `BaseServiceSettings`)."""
+class _DedicatedSessions:
+    """A small connection pool used ONLY by the gate (Sendlo V1.1 remediation,
+    2026-11-07). Staging found that reading the snapshot through the service's
+    request pool deadlocked under load: 40 concurrent public-page requests each
+    held a request connection while waiting for a second one for the gate
+    (`QueuePool limit ... reached`). With its own pool the gate can never wait
+    on connections held by the very requests it is serving; a short
+    `pool_timeout` turns exhaustion into UNKNOWN (fail closed), never a hang.
+    One engine per event loop (asyncpg connections are loop-bound).
+
+    Sized 1 + 1 per process (F1, 2026-11-07). The gate touches the database
+    at most once per refresh window per process (the hot path is served from
+    memory and refreshes are single-flight), so one connection is enough and
+    the overflow covers a concurrent write-back. About 8–9 gated processes
+    therefore add at most ~9 idle / ~18 peak connections when enforcement is
+    ON (none while it is OFF: the engine is created on first use)."""
+
+    POOL_SIZE = 1
+    MAX_OVERFLOW = 1
+    POOL_TIMEOUT_SECONDS = 3.0
+
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        pool_size: int = POOL_SIZE,
+        max_overflow: int = MAX_OVERFLOW,
+        pool_timeout: float = POOL_TIMEOUT_SECONDS,
+    ):
+        self._url = database_url
+        self._kw = dict(pool_size=pool_size, max_overflow=max_overflow, pool_timeout=pool_timeout, pool_pre_ping=True)
+        self._engines: dict[int, object] = {}
+
+    @asynccontextmanager
+    async def session(self):
+        from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+        key = id(asyncio.get_running_loop())
+        engine = self._engines.get(key)
+        if engine is None:
+            engine = self._engines[key] = create_async_engine(self._url, **self._kw)
+        async with AsyncSession(engine, expire_on_commit=False) as s:
+            yield s
+            await s.commit()
+
+
+def build_gate_from_settings(settings, *, table: Table, caller: str, session_factory: SessionFactory | None = None):
+    """The standard wiring for a service (its `BaseServiceSettings`). Uses a
+    dedicated gate pool unless a session factory is passed explicitly."""
     return AccountRestrictionGate(
         table=table,
-        session_factory=session_factory,
+        session_factory=session_factory or _DedicatedSessions(settings.database_url).session,
         fetch_snapshot=http_snapshot_fetcher(
             base_url=settings.account_restriction_auth_url, credential=settings.admin_service_credential, caller=caller
         ),
@@ -143,6 +194,13 @@ def build_gate_from_settings(settings, *, table: Table, session_factory: Session
 
 
 class AccountRestrictionGate:
+    """Snapshot sources, in order (each only within its freshness rule):
+    1. this process's in-memory copy (hot path: no DB, no network);
+    2. the service's durable snapshot table (survives restarts, shared by
+       all processes of the service);
+    3. a fresh authoritative fetch from auth-service, written back to both.
+    Refreshes are single-flight per process. Every rule is fail-closed."""
+
     def __init__(
         self,
         *,
@@ -161,10 +219,30 @@ class AccountRestrictionGate:
         self._enabled = enabled
         self._refresh_after = refresh_after_seconds
         self._max_staleness = max_staleness_seconds
+        self._mem: tuple[frozenset[str], float] | None = None  # (members, monotonic time it was synced)
+        self._locks: dict[int, asyncio.Lock] = {}
 
     @property
     def enabled(self) -> bool:
         return self._enabled
+
+    # -- sources ---------------------------------------------------------
+    def _mem_view(self) -> tuple[frozenset[str], float] | None:
+        if self._mem is None:
+            return None
+        return self._mem[0], time.monotonic() - self._mem[1]
+
+    def _remember(self, members, age: float) -> None:
+        synced = time.monotonic() - age
+        if self._mem is None or synced >= self._mem[1]:
+            self._mem = (frozenset(members), synced)
+
+    def _lock(self) -> asyncio.Lock:
+        key = id(asyncio.get_running_loop())
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = self._locks[key] = asyncio.Lock()
+        return lock
 
     async def _read(self) -> tuple[set[str], float] | None:
         t = self._table
@@ -178,9 +256,7 @@ class AccountRestrictionGate:
             return None
         return {str(u) for u in row[0]}, float(row[1])
 
-    async def _store(self, snapshot: dict) -> set[str]:
-        user_ids = sorted({str(uuid.UUID(str(u))) for u in snapshot["user_ids"]})
-        source_time = snapshot["server_time"]
+    async def _store(self, user_ids: list[str], source_time) -> None:
         if isinstance(source_time, str):
             source_time = datetime.fromisoformat(source_time)
         t = self._table
@@ -191,33 +267,55 @@ class AccountRestrictionGate:
         )
         async with self._sessions() as session:
             await session.execute(stmt)
-        return set(user_ids)
 
+    async def _snapshot(self) -> tuple[frozenset[str], float] | None:
+        """The freshest TRUSTED snapshot as (members, age), or None = UNKNOWN."""
+        mem = self._mem_view()
+        if mem is not None and mem[1] <= self._refresh_after:
+            return mem
+        async with self._lock():
+            mem = self._mem_view()  # another task may have refreshed while we waited
+            if mem is not None and mem[1] <= self._refresh_after:
+                return mem
+            try:
+                table = await self._read()
+            except Exception as exc:  # noqa: BLE001 — DB trouble must fail closed, not crash the caller
+                table = None
+                logger.warning("account_restriction.snapshot_unreadable", extra={"error_type": type(exc).__name__})
+            if table is not None:
+                self._remember(table[0], table[1])
+                if table[1] <= self._refresh_after:
+                    return self._mem_view()
+            try:
+                fetched = await self._fetch()
+                members = sorted({str(uuid.UUID(str(u))) for u in fetched["user_ids"]})
+            except Exception as exc:  # noqa: BLE001
+                best = self._mem_view()
+                if best is not None and best[1] <= self._max_staleness:
+                    return best
+                logger.warning(
+                    "account_restriction.not_ready",
+                    extra={"reason": "refresh_failed", "error_type": type(exc).__name__},
+                )
+                return None
+            self._remember(members, 0.0)  # authoritative and fresh, even if the write-back below fails
+            try:
+                await self._store(members, fetched["server_time"])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("account_restriction.snapshot_store_failed", extra={"error_type": type(exc).__name__})
+            return self._mem_view()
+
+    # -- public ------------------------------------------------------------
     async def state(self, user_id: uuid.UUID | str | None) -> RestrictionState:
         if not self._enabled:
             return RestrictionState.ALLOW
         if user_id is None:
             logger.warning("account_restriction.not_ready", extra={"reason": "no_user_id"})
             return RestrictionState.UNKNOWN
-        uid = str(user_id)
-        try:
-            cached = await self._read()
-        except Exception:  # noqa: BLE001 — DB trouble must fail closed, not crash the caller
-            logger.warning("account_restriction.not_ready", extra={"reason": "snapshot_unreadable"})
+        snap = await self._snapshot()
+        if snap is None:
             return RestrictionState.UNKNOWN
-        if cached is not None and cached[1] <= self._refresh_after:
-            return RestrictionState.RESTRICTED if uid in cached[0] else RestrictionState.ALLOW
-        try:
-            members = await self._store(await self._fetch())
-        except Exception as exc:  # noqa: BLE001
-            if cached is not None and cached[1] <= self._max_staleness:
-                return RestrictionState.RESTRICTED if uid in cached[0] else RestrictionState.ALLOW
-            logger.warning(
-                "account_restriction.not_ready",
-                extra={"reason": "refresh_failed", "error_type": type(exc).__name__},
-            )
-            return RestrictionState.UNKNOWN
-        return RestrictionState.RESTRICTED if uid in members else RestrictionState.ALLOW
+        return RestrictionState.RESTRICTED if str(user_id) in snap[0] else RestrictionState.ALLOW
 
     async def restricted_set(self) -> set[str] | None:
         """For batch workers that must EXCLUDE restricted owners inside
@@ -227,11 +325,8 @@ class AccountRestrictionGate:
         when enforcement is disabled."""
         if not self._enabled:
             return set()
-        probe = uuid.UUID(int=0)  # never a real user; forces the same freshness rules as `state`
-        if await self.state(probe) is RestrictionState.UNKNOWN:
-            return None
-        cached = await self._read()
-        return cached[0] if cached is not None else None
+        snap = await self._snapshot()
+        return None if snap is None else set(snap[0])
 
     async def require_allowed(self, user_id: uuid.UUID | str | None) -> None:
         """Convenience for call sites whose existing error path already

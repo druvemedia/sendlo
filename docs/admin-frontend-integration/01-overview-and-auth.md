@@ -16,7 +16,7 @@ There is no companion mobile app for this — it's a web-only internal tool, bui
 
 | Environment | Base URL | Notes |
 |---|---|---|
-| Local dev, direct | `http://localhost:8021/api/v1/admin` | `admin-service`'s own port, per `docker-compose.override.yml`. Bypasses Nginx entirely. |
+| Local dev, direct | `http://localhost:8021/api/v1/admin` | `admin-service`'s own port, per `docker-compose.dev.yml`. Bypasses Nginx entirely. |
 | Local dev / production, via gateway | `http://<host>/api/v1/admin` (port 80/443 depending on TLS) | The only path a real deployment should use — see below. |
 | Swagger UI | `http://localhost:8021/docs` (direct) or `http://<host>/admin-service/docs` (via gateway) | Live OpenAPI schema — useful for cross-checking this doc set, not a replacement for it (this doc set explains the *why*, not just the shape). |
 

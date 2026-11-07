@@ -13,7 +13,7 @@ is historical; the current inventory is
 
 ## Services
 
-Dev host ports come from `docker-compose.override.yml`. Every service is also reachable through Nginx.
+Dev host ports come from `docker-compose.dev.yml`. Every service is also reachable through Nginx.
 
 - `auth-service` — registration, login, JWT issuance, OTP, Google sign-in, sessions, avatar (port 8015)
 - `instagram-service` — Meta OAuth, Graph API, sending DMs, workflow execution (port 8016)
@@ -90,21 +90,23 @@ RabbitMQ management UI: http://localhost:15672 (user/pass: `sendlo` / `sendlo`).
 
 ## Development vs. production
 
-**Development** (default, plain `docker compose up`): `docker-compose.override.yml`
-is auto-loaded alongside `docker-compose.yml` and restores the direct
+**Development** (plain `docker compose up` with `COMPOSE_FILE=docker-compose.yml:docker-compose.dev.yml`
+in the root `.env`, see `.env.example`): `docker-compose.dev.yml` is loaded alongside `docker-compose.yml` and restores the direct
 per-service host ports shown above, plus direct access to Postgres (`5432`),
 Redis (`6379`), and RabbitMQ (`5672`/`15672`) — nothing about the day-to-day
 workflow changes. Nginx also runs, reachable at `http://localhost` (port 80),
 proxying the same services — see [`infra/nginx/README.md`](infra/nginx/README.md)
 for the full route table.
 
-**Production**: exclude the override file so only Nginx's ports are ever
-published to the host:
+**Production and staging**: always name both the base file and the production
+overlay, so only Nginx's ports are published and Redis/Postgres/RabbitMQ use the
+credentials from the root `.env` (Redis requires a password):
 
 ```bash
-docker compose -f docker-compose.yml up --build -d
-# or: COMPOSE_FILE=docker-compose.yml docker compose up --build -d
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d
 ```
+
+Never set `COMPOSE_FILE` to include `docker-compose.dev.yml` on a server.
 
 In this mode, `auth-service`/`instagram-service`/`automation-service`/
 `webhook-service`/`payment-service` and Postgres/Redis/RabbitMQ are reachable only from

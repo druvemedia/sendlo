@@ -72,7 +72,7 @@ properly is normally done with uvicorn's `--root-path` flag or FastAPI's
 `root_path=` constructor argument — both were deliberately avoided here
 since this milestone's scope is explicitly "no service requires code
 modification," and a `--root-path` flag baked into the Docker command would
-also break the existing direct-port dev workflow (`docker-compose.override.yml`)
+also break the existing direct-port dev workflow (`docker-compose.dev.yml`)
 where each service is still reachable unprefixed on its own port.
 
 Instead, the `/auth/docs` (and equivalent per-service) locations in
@@ -145,7 +145,7 @@ routing/TLS/compression only.
 
 ## Local development
 
-`docker-compose.override.yml` (auto-loaded by plain `docker compose up`)
+`docker-compose.dev.yml` (loaded by plain `docker compose up` once the root `.env` sets `COMPOSE_FILE=docker-compose.yml:docker-compose.dev.yml`)
 restores the direct host-port mappings every service had before this
 milestone (`8015`–`8018`, plus Postgres/Redis/RabbitMQ), so nothing about
 local development changes. Nginx runs *in addition to* those, reachable at

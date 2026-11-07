@@ -1,9 +1,9 @@
 # CI-only Docker Compose overlay.
 #
 # Used exclusively by .github/workflows/ci.yml, via an explicit `-f` flag
-# alongside docker-compose.yml and docker-compose.override.yml. It is never
+# alongside docker-compose.yml and docker-compose.dev.yml. It is never
 # loaded by a plain `docker compose up` (local dev or production), and
-# nothing in docker-compose.yml or docker-compose.override.yml references
+# nothing in docker-compose.yml or docker-compose.dev.yml references
 # it — this file changes nothing about local development or production.
 #
 # It exists for items 2 and 3 below; item 1 records why it no longer sets
@@ -23,7 +23,7 @@
 #    against real sibling services (proven by the test authors' own
 #    docstrings — see docs/ci-and-quality-gates.md), and two of the five
 #    siblings it needs (usage-service, notification-service) have no host
-#    port published even in docker-compose.override.yml's dev convenience
+#    port published even in docker-compose.dev.yml's dev convenience
 #    ports (by design — see that file's own comments). CI needs to reach
 #    them from the runner host, so this overlay publishes them on
 #    CI-only ports. This does not change local dev or production, where

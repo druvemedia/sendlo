@@ -5,7 +5,7 @@ real Postgres/Redis (same posture as `test_gmb_post_publish_api`)."""
 from __future__ import annotations
 
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -26,7 +26,10 @@ from tests.series_test_utils import start_date_in
 from tests.test_gmb_post_publish_api import _auth_header, _seed_enabled_location
 
 _LIMITS = (series_create_rate_limit, series_update_rate_limit, series_state_rate_limit, series_skip_rate_limit)
-TODAY = date.today()
+# "Today" in the SERIES timezone: every payload here uses time_zone="UTC", and the
+# service compares start_date with today in that zone (see `start_date_in`). The
+# runner's local `date.today()` was a day ahead every evening on an IST host.
+TODAY = datetime.now(timezone.utc).date()
 
 
 @pytest.fixture(autouse=True)

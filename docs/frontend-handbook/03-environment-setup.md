@@ -25,7 +25,7 @@ Build every request as `{NEXT_PUBLIC_API_URL}/api/v1/auth/...`, `{NEXT_PUBLIC_AP
 etc. — the path is identical to calling each service directly, only the host changes. See
 [Chapter 8](08-api-layer.md) for how the `api/*.ts` files should reference this single base.
 
-**Local development**: two equally valid options (`docker-compose.override.yml`, auto-loaded by plain
+**Local development**: two equally valid options (`docker-compose.dev.yml`, enabled by `COMPOSE_FILE` in the root `.env` (see `.env.example`) for plain
 `docker compose up`, keeps both available side by side):
 
 - **Option A — through the local Nginx gateway** (closest to how production actually behaves):

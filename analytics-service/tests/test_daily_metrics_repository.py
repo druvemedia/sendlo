@@ -73,6 +73,13 @@ async def test_count_distinct_active_workspaces_does_not_double_count_returning_
     DAU Tuesday, 80 of them the same people -> WAU must be 120, not 200."""
     repo = DailyMetricsRepository(db_session)
     monday, tuesday = date(2026, 6, 1), date(2026, 6, 2)
+    # Counts are measured RELATIVE to rows already committed on these dates by
+    # other suites (test_aggregation_worker commits on random dates in
+    # 2020–2029 and can land here). New workspaces are fresh UUIDs, so the
+    # expected increments below are exact.
+    base_mon = await repo.count_distinct_active_workspaces(date_from=monday, date_to=monday)
+    base_tue = await repo.count_distinct_active_workspaces(date_from=tuesday, date_to=tuesday)
+    base_wau = await repo.count_distinct_active_workspaces(date_from=monday, date_to=tuesday)
 
     overlapping = [str(uuid.uuid4()) for _ in range(80)]
     monday_only = [str(uuid.uuid4()) for _ in range(20)]
@@ -90,33 +97,35 @@ async def test_count_distinct_active_workspaces_does_not_double_count_returning_
     dau_tuesday = await repo.count_distinct_active_workspaces(date_from=tuesday, date_to=tuesday)
     wau = await repo.count_distinct_active_workspaces(date_from=monday, date_to=tuesday)
 
-    assert dau_monday == 100
-    assert dau_tuesday == 100
-    assert wau == 120  # NOT 200
-    assert wau != dau_monday + dau_tuesday
+    assert dau_monday - base_mon == 100
+    assert dau_tuesday - base_tue == 100
+    assert wau - base_wau == 120  # NOT 200
+    assert wau - base_wau != (dau_monday - base_mon) + (dau_tuesday - base_tue)
 
 
 async def test_upsert_active_entity_same_identity_twice_is_noop(db_session):
     repo = DailyMetricsRepository(db_session)
     workspace_id = str(uuid.uuid4())
     day = date(2026, 6, 1)
+    base = await repo.count_distinct_active_workspaces(date_from=day, date_to=day)  # see the WAU test
 
     await repo.upsert_active_entity(activity_date=day, workspace_id=workspace_id, activity_type="dm.sent")
     await repo.upsert_active_entity(activity_date=day, workspace_id=workspace_id, activity_type="dm.sent")
 
     count = await repo.count_distinct_active_workspaces(date_from=day, date_to=day)
-    assert count == 1
+    assert count - base == 1
 
 
 async def test_delete_active_entities_for_date_clears_only_that_date(db_session):
     repo = DailyMetricsRepository(db_session)
     day_a, day_b = date(2026, 6, 1), date(2026, 6, 2)
     ws_a, ws_b = str(uuid.uuid4()), str(uuid.uuid4())
+    base_b = await repo.count_distinct_active_workspaces(date_from=day_b, date_to=day_b)  # see the WAU test
 
     await repo.upsert_active_entity(activity_date=day_a, workspace_id=ws_a, activity_type="dm.sent")
     await repo.upsert_active_entity(activity_date=day_b, workspace_id=ws_b, activity_type="dm.sent")
 
     await repo.delete_active_entities_for_date(day_a)
 
-    assert await repo.count_distinct_active_workspaces(date_from=day_a, date_to=day_a) == 0
-    assert await repo.count_distinct_active_workspaces(date_from=day_b, date_to=day_b) == 1
+    assert await repo.count_distinct_active_workspaces(date_from=day_a, date_to=day_a) == 0  # whole date cleared
+    assert await repo.count_distinct_active_workspaces(date_from=day_b, date_to=day_b) - base_b == 1  # untouched

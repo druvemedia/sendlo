@@ -35,7 +35,7 @@ env:
   # postgres/redis/rabbitmq containers use, so no .env file and no extra
   # env vars are needed here for those three — see
   # docs/ci-and-quality-gates.md "Why no DATABASE_URL/REDIS_URL/... here".
-  COMPOSE_FILES: -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.ci.yml
+  COMPOSE_FILES: -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.ci.yml
   # admin-service's own .env.example and its 5 sibling services' .env.example
   # files disagree on the placeholder value of ADMIN_SERVICE_CREDENTIAL
   # (three different strings across the six files, none matching
@@ -203,8 +203,10 @@ jobs:
       # override, same throwaway CI credentials (MINIO_ROOT_PASSWORD in the
       # workflow-level env above; the root user is docker-compose.yml's
       # `sendlo`).
-      - name: Configure MinIO endpoint for auth-service / review-service
-        if: matrix.service == 'auth-service' || matrix.service == 'review-service'
+      # gmb-service added 2026-11-07: its account-deletion and image tests use real MinIO
+      # (same MINIO_* setting names); without this they fail with SignatureDoesNotMatch.
+      - name: Configure MinIO endpoint for auth-service / review-service / gmb-service
+        if: matrix.service == 'auth-service' || matrix.service == 'review-service' || matrix.service == 'gmb-service'
         run: |
           {
             echo "MINIO_ENDPOINT=localhost:9000"
@@ -266,12 +268,12 @@ jobs:
           done
           docker compose ${{ env.COMPOSE_FILES }} up -d --wait auth-service payment-service usage-service notification-service analytics-service automation-service instagram-service whatsapp-service review-service
 
-      # docker-compose.override.yml already publishes auth/payment/analytics/
+      # docker-compose.dev.yml already publishes auth/payment/analytics/
       # automation/instagram/whatsapp/review on their usual dev ports; usage-service and
       # notification-service have none by design (see docker-compose.ci.yml),
       # hence the CI-only ports there — no docker-compose.ci.yml change is
       # needed for automation-service/instagram-service specifically, since
-      # their dev ports (8017/8016) already exist in docker-compose.override.yml,
+      # their dev ports (8017/8016) already exist in docker-compose.dev.yml,
       # which is already part of ${{ env.COMPOSE_FILES }} for every job.
       #
       # ADMIN_SERVICE_CREDENTIAL: the sibling containers above already got

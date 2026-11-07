@@ -152,7 +152,7 @@ A single frontend config value suffices in production:
 NEXT_PUBLIC_API_URL=https://api.sendlo.app
 ```
 
-**Local development**: `docker-compose.override.yml` (auto-loaded by plain `docker compose up`) restores
+**Local development**: `docker-compose.dev.yml` (loaded by plain `docker compose up` once the root `.env` sets `COMPOSE_FILE=docker-compose.yml:docker-compose.dev.yml`) restores
 each service's direct host port *in addition to* Nginx on `localhost:80` — both are valid, pick one:
 
 ```

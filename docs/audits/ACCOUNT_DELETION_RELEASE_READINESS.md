@@ -8,6 +8,8 @@
 > **Inputs:** [ACCOUNT_DELETION_FINAL_AUDIT.md](ACCOUNT_DELETION_FINAL_AUDIT.md) (spec §4–§5, status
 > §8a), [runbook §5.1](../operations/runbook.md), [frontend ch15](../frontend-integration/15-account-deletion.md),
 > [admin ch7](../admin-frontend-integration/07-account-deletion-review.md).
+> **Release-candidate validation** (scenarios, measured propagation, baseline failures, staging
+> plan): [ACCOUNT_DELETION_STAGING_VALIDATION.md](ACCOUNT_DELETION_STAGING_VALIDATION.md).
 
 **Verdict:** **NO-GO** for public launch (flag ON). **Conditional GO** for a flag-OFF (dark)
 deployment once the infrastructure conditions in §11.1 are met. This document does **not** certify
@@ -58,9 +60,9 @@ before; billing records are retained (D1).
 | Email notifications (6 events, dedup, no false completion) | **COMPLETE** | green [V] | SMTP config, URL (B-07) |
 | SMS notifications | **NOT STARTED** (blocked on DLT templates) | — | PO decision (B-06) |
 | Public page (auth-served) | **COMPLETE** | green [V] | stable URL (B-07) |
-| Creator app screens | **NOT STARTED** (separate repo) | — | B-04 |
-| Super Admin screens | **NOT STARTED** (separate repo) | — | B-05 |
-| Production infrastructure (public Redis, published ports) | **BLOCKED** | — | B-13, B-14 (also blocks flag-OFF deploy) |
+| Creator app screens | **NOT STARTED** (`sendlo-frontend` web, `sendlo-mobile` app: no deletion code) | — | B-04 |
+| Super Admin screens | **NOT STARTED** (repository not available locally) | — | B-05 |
+| Production infrastructure (Redis without auth, default credentials, ports published but externally filtered) | **BLOCKED** | — | B-13, B-14 (also blocks flag-OFF deploy) |
 | Production schema/config state, backups | **NOT VERIFIED** | — | B-16, B-17 (also block flag-OFF deploy) |
 | Legal: D1, privacy policy, Play Data Safety, refund policy | **BLOCKED (legal)** | — | B-01, B-03, B-18 |
 
@@ -84,17 +86,17 @@ Severity: **S1** blocks any production deploy · **S2** blocks flag ON · **S3**
 | B-10 | ~~Analytics late events~~ | — | Backend | **Resolved in code** (tombstone + advisory-lock guard). Tombstone retention = B-01. |
 | B-11 | §5.7 enforcement switched ON in all six services, **before** `ACCOUNT_DELETION_ENABLED` | S2 | Ops | Code complete; flag OFF by default. |
 | B-12 | Generic 401 for pending accounts at login | S3 | PO | App shows a status-page hint. |
-| B-13 | **Production Redis on 0.0.0.0:6379 without auth** | **S1** | Ops | §9. Enforcement no longer depends on Redis, but the exposure is a security incident regardless. |
-| B-14 | **Production loads `docker-compose.override.yml`** (Postgres, RabbitMQ, MinIO, all API ports published) | **S1** | Ops | §9. |
+| B-13 | **Production Redis without authentication** — bound on `0.0.0.0`/`[::]` **without authentication**; external IPv4 access filtered since at least 2026-09-20 by the `sendlo-r1` `DOCKER-USER` rules (`sendlo-docker-firewall.sh`, persisted by systemd); the unidentified `13.203.57.126` exception (since ≥2026-05-13) was **removed on 2026-11-07**; still reachable without a password from every process on the shared host | **S1** | Ops | §9. Enforcement does not depend on Redis; the missing password remains a security blocker. |
+| B-14 | **Production loads `docker-compose.override.yml`** (Postgres, RabbitMQ, MinIO, all API ports published; external IPv4 filtered by `sendlo-r1`, nginx :8010 open) | **S1** | Ops | §9. |
 | B-15 | Razorpay cancellation never exercised against the real provider | S2 | Backend / Ops | Staging test-mode rehearsal. |
-| B-16 | Production migration/config state unknown (auth may be at `c2e6f4a8d915`) | **S1** | Ops | Read-only `alembic current` per service (needs approval). |
+| B-16 | Production migration state — **verified 2026-11-07**: auth `7527306e842a` and admin `e2b6a4d91f73` (V1.1 prerequisites present), webhook recovered to `b7f2a5c8e913`, **`whatsapp` schema absent** (must be migrated before V1.1 or the deletion worker's whatsapp step cannot complete) | **S1** | Ops | Whatsapp migrations need separate approval. |
 | B-17 | No verified Postgres/MinIO backup + restore | **S1** | Ops | Before any migration. |
 | B-18 | Privacy policy, Play Data Safety declaration, refund policy | S2 | Legal / PO | Must reflect D6 (data retained after deletion). |
 | B-19 | Meta tokens destroyed locally, not revoked at Meta | S3 | PO / Legal | Disclosed; results say `not_supported_by_integration`. |
 | B-20 | Content already published on Google stays on Google | S3 | PO | Disclosed; counted in results. |
 | B-21 | At-least-once email (one duplicate possible) | S3 | — | Disclosed. |
 | B-22 | Collector UNKNOWN behaviour = 503 for affected pages (fail closed) | S3 | PO | Confirm (final audit §5.7.6 [Open]). |
-| B-23 | Enforcement lag: ≤15 s refresh (+≤60 s while auth is unreachable) during which a just-restricted user's action may proceed | S3 | PO | Documented bounded window; RabbitMQ push channel not built. |
+| B-23 | Enforcement lag (measured 15.3 s): a just-restricted user's action may proceed for ≤15 s, or ≤60 s from the last successful refresh while auth is unreachable; known restrictions are never lost | S3 | PO | Documented bounded window; RabbitMQ push channel not built. |
 | B-24 | Soft-deleted accounts cannot use the public flow | S3 | PO | Unchanged. |
 | B-25 | Manual admin hard-delete still runs inline; under D6 it now also retains GMB/review history | S3 | PO | Note in release notes. |
 
@@ -216,7 +218,7 @@ retention period is **D1 (open)**; deleting a row re-opens the gap for that user
 
 ## 9. Security remediation plan: production Redis and exposed ports
 
-Unchanged from the previous revision and still **not executed** (each step needs separate approval):
+Status after the 2026-11-07 read-only preflight: an **R1-equivalent firewall already exists** (`sendlo-r1`, since ≥2026-09-20, persisted by systemd); its unapproved Redis exception for `13.203.57.126` was **removed on 2026-11-07** with owner approval. R2–R4 are still **not executed** (each step needs separate approval):
 
 | Phase | Action |
 |---|---|
@@ -309,7 +311,7 @@ the six services, verify `account_restriction.not_ready` is silent → `ACCOUNT_
 6. Approve R0 (read-only) and then R1–R4 production security windows.
 7. Approve the read-only production migration-state check, backups and a restore test.
 8. Collector behaviour when restriction state is UNKNOWN (503 now) — confirm.
-9. Accept the bounded enforcement lag (≤15 s, ≤60 s if auth is down) or approve the RabbitMQ push channel.
+9. Accept the bounded enforcement lag (≤15 s; ≤60 s from the last successful refresh if auth is down) or approve the RabbitMQ push channel.
 10. Pager owner and tool.
 11. Login wording for pending accounts; soft-deleted accounts self-requesting deletion.
 12. Accept disclosed limitations (Google content stays, Meta tokens not revoked at Meta, duplicate

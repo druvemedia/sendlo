@@ -84,7 +84,7 @@ exists today fails, the job fails.
 ## Infrastructure: how CI gets Postgres/Redis/RabbitMQ/MinIO
 
 CI runs the project's actual `docker-compose.yml` plus its actual
-`docker-compose.override.yml` (which is what publishes each infra
+`docker-compose.dev.yml` (which is what publishes each infra
 container's port to `localhost` — necessary since `pytest` runs directly
 on the GitHub Actions runner, not inside the Docker network), plus one new
 file, `docker-compose.ci.yml`, used **only** by CI (today it only
@@ -159,7 +159,7 @@ To check interpolation the way CI resolves it, from a clean checkout:
 
 ```bash
 MINIO_ROOT_PASSWORD=ci-only-throwaway-minio-password \
-  docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.ci.yml \
+  docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.ci.yml \
   config --quiet --no-env-resolution
 ```
 
@@ -301,7 +301,7 @@ more certain fix, not just the smaller one.
 # From the repo root (a clean checkout has no root .env, so supply the
 # same throwaway value CI uses; with your own root .env, omit this):
 export MINIO_ROOT_PASSWORD=ci-only-throwaway-minio-password
-docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.ci.yml \
+docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.ci.yml \
   up -d --wait postgres redis rabbitmq minio
 
 cd auth-service   # or any other service
