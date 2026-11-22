@@ -195,3 +195,90 @@ def test_uvicorn_own_handlers_are_redacted_too(isolated_logging, capsys):
         assert "Exception in ASGI application" in out and "accounts/<id>/locations/<id>" in out and _clean(out)
     finally:
         err.handlers[:], err.propagate = saved
+
+
+# ----------------------------------------------------------------------
+# GMB invalid_grant fix: the OAuth token path, end to end through the real
+# client (respx-mocked token endpoint), the real `GmbOAuthService`
+# retirement, and the real JSON logging pipeline. Asserts BOTH that the
+# diagnostics operators need are present (Google's error code + description,
+# the Sendlo account id) and that no credential is emitted — checked on the
+# raw records (so the guarantee never depends on the output redactor) and on
+# the final output.
+# ----------------------------------------------------------------------
+_OAUTH_SECRETS = (
+    "GOCSPX-SYNTH-PRIVACY-SECRET",
+    "1//0SYNTH-PRIVACY-REFRESH",
+    "ya29.SYNTH-PRIVACY-ACCESS",
+    "4/0SYNTH-PRIVACY-CODE",
+)
+
+
+@pytest.mark.asyncio
+async def test_oauth_token_failures_log_diagnostics_but_never_credentials(isolated_logging, capsys, caplog, db_session):
+    import uuid
+    from datetime import datetime, timedelta, timezone
+
+    import respx
+
+    from app.core.config import Settings
+    from app.repositories.gmb_account_repository import GmbAccountRepository
+    from app.repositories.oauth_state_repository import OAuthStateRepository
+    from app.services.google_client import GoogleOAuthError, GoogleOAuthGrantInvalidError
+    from app.services.oauth_service import GmbOAuthService
+
+    client_secret, refresh_token, access_token, auth_code = _OAUTH_SECRETS
+    token_url = "https://oauth2.googleapis.com/token"
+    configure_gmb_logging("gmb-service.test", "DEBUG")
+    # `configure_gmb_logging` replaces the root handlers; re-attach pytest's
+    # capture handler so the RAW records (before any output redaction) are
+    # inspected too.
+    logging.getLogger().addHandler(caplog.handler)
+    caplog.set_level(logging.DEBUG)
+    client = GoogleBusinessProfileClient(
+        Settings(GMB_OAUTH_TOKEN_URL=token_url, GMB_CLIENT_ID="synth.apps.googleusercontent.com", GMB_CLIENT_SECRET=client_secret)
+    )
+    accounts = GmbAccountRepository(db_session)
+    account = await accounts.upsert_by_google_user_id(
+        user_id=uuid.uuid4(), google_user_id=f"privacy-{uuid.uuid4().hex}", access_token=access_token,
+        refresh_token=refresh_token, token_expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        scope="openid", email=None,
+    )
+    service = GmbOAuthService(
+        settings=get_settings(), oauth_state_repo=OAuthStateRepository(db_session),
+        gmb_account_repo=accounts, google_client=client,
+    )
+
+    with respx.mock:
+        respx.post(token_url).mock(return_value=httpx.Response(
+            400, json={"error": "invalid_grant", "error_description": "Token has been expired or revoked."}))
+        with pytest.raises(GoogleOAuthGrantInvalidError):
+            await service.get_valid_access_token(account)
+        respx.post(token_url).mock(return_value=httpx.Response(
+            401, json={"error": "invalid_client", "error_description": "The OAuth client was not found."}))
+        with pytest.raises(GoogleOAuthError):
+            await client.exchange_code_for_tokens(code=auth_code)
+        respx.post(token_url).mock(side_effect=httpx.ReadTimeout("timed out"))
+        with pytest.raises(GoogleOAuthError):
+            await client.refresh_access_token(refresh_token=refresh_token)
+        respx.post(token_url).mock(return_value=httpx.Response(
+            200, json={"access_token": access_token, "refresh_token": refresh_token, "expires_in": 3599,
+                       "refresh_token_expires_in": 604799}))
+        await client.exchange_code_for_tokens(code=auth_code)
+
+    raw = "\n".join(json.dumps(r.__dict__, default=str) for r in caplog.records)
+    out = capsys.readouterr().out
+    for text in (raw, out):
+        for secret in _OAUTH_SECRETS:
+            assert secret not in text, f"credential leaked: {secret[:8]}..."
+        assert "invalid_grant" in text and "Token has been expired or revoked." in text
+        assert "invalid_client" in text and "The OAuth client was not found." in text
+        assert str(account.id) in text  # the Sendlo account id is on the retirement line
+        assert "604799" in text  # refresh_token_expires_in is visible
+    lines = [json.loads(line) for line in out.splitlines() if line.strip()]
+    retired = [line for line in lines if line.get("message") == "gmb_account.grant_invalid"]
+    assert len(retired) == 1
+    assert retired[0]["gmb_account_id"] == str(account.id)
+    assert retired[0]["retirement_outcome"] == "retired"
+    assert retired[0]["oauth_error"] == "invalid_grant"
+    assert retired[0]["oauth_error_description"] == "Token has been expired or revoked."

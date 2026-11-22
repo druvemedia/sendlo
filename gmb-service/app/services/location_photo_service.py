@@ -46,6 +46,8 @@ from app.services.gmb_post_publication_verification import parse_google_time
 from app.services.google_client import (
     GoogleAuthExpiredError,
     GoogleInvalidRequestError,
+    GoogleOAuthError,
+    GoogleOAuthGrantInvalidError,
     GooglePermissionDeniedError,
     GoogleRateLimitedError,
     GoogleResourceNotFoundError,
@@ -86,6 +88,19 @@ FAILURES: dict[str, tuple[str, bool]] = {
 
 def _error(exc_cls, message: str, reason: str):
     return exc_cls(message, errors=[{"code": exc_cls.error_code, "message": message, "reason": reason}])
+
+
+def _google_action_error(exc: Exception, message: str, reason: str):
+    """The API error for a failed owner-triggered Google action: 409 +
+    GOOGLE_AUTH_FAILED for a dead refresh grant (already retired by
+    `GmbOAuthService._refresh`), otherwise the existing 502."""
+    if isinstance(exc, GoogleOAuthGrantInvalidError):
+        return GoogleOAuthGrantInvalidError(
+            message,
+            grant_type=exc.grant_type,
+            errors=[{"code": GoogleOAuthGrantInvalidError.error_code, "message": message, "reason": reason}],
+        )
+    return _error(ExternalServiceException, message, reason)
 
 
 class PhotoIdempotencyKeyMismatch(ConflictException):
@@ -468,7 +483,7 @@ class GmbLocationPhotoService:
         except ExternalServiceException as exc:
             reason, message = _google_action_failure(exc)
             logger.warning("gmb_photo.google_delete_failed", extra={"photo_id": str(photo.id), "reason": reason})
-            raise _error(ExternalServiceException, message, reason) from None
+            raise _google_action_error(exc, message, reason) from None
         photo = await self._photo(location=location, photo_id=photo_id, for_update=True)
         if photo.status == S.PUBLISHED.value and photo.google_media_name == name:
             _mark_removed(photo, source="OWNER")
@@ -551,7 +566,7 @@ class GmbLocationPhotoService:
             reason, message = _google_action_failure(exc)
             logger.warning("gmb_photo.sync_aborted", extra={"location_id": str(loc_id), "reason": reason})
             await self._safe_rollback()  # nothing of this sync is applied
-            raise _error(ExternalServiceException, message, reason) from None
+            raise _google_action_error(exc, message, reason) from None
 
         # --- 3. apply all confirmed removals in one transaction ---
         removed = 0
@@ -584,7 +599,7 @@ def _mark_removed(photo: GmbLocationPhoto, *, source: str) -> None:
 
 def _google_action_failure(exc: Exception) -> tuple[str, str]:
     """(reason, owner message) for an owner-triggered Google action (delete / sync)."""
-    if isinstance(exc, GoogleAuthExpiredError):
+    if isinstance(exc, (GoogleAuthExpiredError, GoogleOAuthGrantInvalidError)):
         reason = "GOOGLE_AUTH_FAILED"
     elif isinstance(exc, GooglePermissionDeniedError):
         reason = "GOOGLE_PERMISSION_DENIED"
@@ -613,6 +628,15 @@ def classify_upload_failure(exc: Exception, *, create_sent: bool) -> tuple[str, 
         return "FAILED", "LOCATION_UNAVAILABLE"
     if isinstance(exc, GoogleRateLimitedError):  # a definitive 429: Google created nothing
         return "TRANSIENT", "GOOGLE_RATE_LIMITED"
+    # Token-endpoint failures happen BEFORE the create request is sent (the
+    # access token is obtained first) or after a create Google rejected with
+    # 401 — never after a create that may have succeeded, so `create_sent`
+    # does not make them ambiguous. A dead grant needs the owner; anything
+    # else (5xx, timeout, misconfiguration) is retried automatically.
+    if isinstance(exc, GoogleOAuthGrantInvalidError):
+        return "FAILED", "GOOGLE_AUTH_FAILED"
+    if isinstance(exc, GoogleOAuthError):
+        return "TRANSIENT", "GOOGLE_UNAVAILABLE"
     if create_sent:
         return "UNKNOWN", "CREATE_OUTCOME_UNKNOWN"
     return "TRANSIENT", "GOOGLE_UNAVAILABLE"

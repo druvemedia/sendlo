@@ -68,6 +68,10 @@ async def _sync_one_location(location_id, *, settings: Settings) -> None:
             oauth_state_repo=OAuthStateRepository(session),
             gmb_account_repo=account_repo,
             google_client=google_client,
+            # The only GMB process that owns a broker connection: a grant it
+            # retires publishes `gmb.status.changed` after the retirement
+            # commits (previously published by `ReviewSyncService` itself).
+            event_publisher=event_publisher,
         )
         sync_service = ReviewSyncService(
             settings=settings,

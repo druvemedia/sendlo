@@ -21,6 +21,13 @@ class GmbAccountRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    @property
+    def session_bind(self):
+        """The engine (production) or connection (tests) this repository's
+        session is bound to — what `GmbOAuthService` opens its independent
+        grant-retirement transaction against."""
+        return self._session.bind
+
     async def upsert_by_google_user_id(
         self,
         *,
@@ -43,8 +50,14 @@ class GmbAccountRepository:
         `refresh_token` is only overwritten when Google actually returned a
         new one on this exchange (see `GoogleBusinessProfileClient
         .build_authorization_url`'s docstring for why Google sometimes
-        omits it) — passing `None` here leaves any previously stored
-        refresh_token untouched.
+        omits it). When Google omits it:
+          - a currently CONNECTED account keeps its stored refresh_token
+            (its grant is healthy — re-consent does not invalidate it);
+          - a DISCONNECTED account has it CLEARED: that token belongs to a
+            grant that was revoked (Sendlo disconnect) or rejected by Google
+            (`invalid_grant` retirement), so keeping it would only defer the
+            same `invalid_grant` to the next refresh. With none stored, the
+            next refresh fails locally as "reconnect required" instead.
         """
         account = await self.get_locked_by_google_user_id(google_user_id)
 
@@ -52,6 +65,7 @@ class GmbAccountRepository:
             raise ConflictException(_ALREADY_CONNECTED_MESSAGE)
 
         is_new = account is None
+        was_connected = account.connected if account is not None else False
         if is_new:
             account = GmbAccount(user_id=user_id, google_user_id=google_user_id)
             self._session.add(account)
@@ -60,6 +74,8 @@ class GmbAccountRepository:
         account.access_token = access_token
         if refresh_token is not None:
             account.refresh_token = refresh_token
+        elif not is_new and not was_connected:
+            account.refresh_token = None
         account.token_expires_at = token_expires_at
         account.scope = scope
         account.email = email
@@ -77,6 +93,17 @@ class GmbAccountRepository:
 
     async def get_by_id(self, account_id: uuid.UUID) -> GmbAccount | None:
         return await self._session.get(GmbAccount, account_id)
+
+    async def get_locked_by_id(self, account_id: uuid.UUID) -> GmbAccount | None:
+        """`SELECT ... FOR UPDATE` by primary key, always read from the
+        database (never a stale identity-map copy)."""
+        stmt = (
+            select(GmbAccount)
+            .where(GmbAccount.id == account_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return await self._session.scalar(stmt)
 
     async def get_locked_by_google_user_id(self, google_user_id: str) -> GmbAccount | None:
         stmt = (

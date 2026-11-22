@@ -177,6 +177,8 @@ from app.services.google_client import (
     GoogleAuthExpiredError,
     GoogleBusinessProfileClient,
     GoogleInvalidRequestError,
+    GoogleOAuthError,
+    GoogleOAuthGrantInvalidError,
     GooglePermissionDeniedError,
     GoogleRateLimitedError,
     GoogleResourceNotFoundError,
@@ -353,6 +355,11 @@ _GOOGLE_FAILURES = (
     (GoogleResourceNotFoundError, GoogleActionReason.GOOGLE_POST_NOT_FOUND,
      "This post no longer exists on Google Business Profile"),
     (GoogleAuthExpiredError, GoogleActionReason.GOOGLE_AUTH_FAILED,
+     "Google rejected the account's authorization; reconnect the Google account and try again"),
+    # Dead refresh grant (`invalid_grant`): must precede the generic
+    # ExternalServiceException row it subclasses, which would otherwise say
+    # GOOGLE_UNAVAILABLE / "safe to try again".
+    (GoogleOAuthGrantInvalidError, GoogleActionReason.GOOGLE_AUTH_FAILED,
      "Google rejected the account's authorization; reconnect the Google account and try again"),
     (GooglePermissionDeniedError, GoogleActionReason.GOOGLE_PERMISSION_DENIED,
      "Google denied permission to change this post"),
@@ -871,13 +878,19 @@ class GmbPostPublishingService:
                 GoogleResourceNotFoundError,
                 GoogleRateLimitedError,
                 GoogleInvalidRequestError,
+                GoogleOAuthError,
             ) as exc:
                 # DEFINITIVE: Google explicitly rejected the request (or a
                 # 401 still failed after exactly one refresh+retry) —
                 # never ambiguous, always safe to retry. (GMB-10E: a 400/422
                 # is included — for a payload WITH media it was already
                 # retried once text-only inside `_create_with_media_fallback`.)
-                return await self._fail_publish(post, error=str(exc)[:1000])
+                # `GoogleOAuthError`: ANY token-endpoint failure (dead grant,
+                # 5xx, timeout, misconfiguration) happens BEFORE a create is
+                # sent, or after a create Google definitively rejected (401 /
+                # 400) — so no post can exist. It was previously caught by the
+                # generic branch below and wrongly recorded as PUBLISH_UNKNOWN.
+                return await self._fail_publish(post, error=str(exc)[:1000], cause=exc)
             except ExternalServiceException:
                 # GMB-6 FIX-A: genuinely AMBIGUOUS create outcome (network
                 # failure, timeout, unclassified 5xx) — no resource id to
@@ -986,8 +999,8 @@ class GmbPostPublishingService:
             await self._attempts.save(post)
             await self._db.commit()
             return None
-        except (GoogleAuthExpiredError, GooglePermissionDeniedError, GoogleRateLimitedError) as exc:
-            return await self._fail_publish(post, error=str(exc)[:1000])
+        except (GoogleAuthExpiredError, GooglePermissionDeniedError, GoogleRateLimitedError, GoogleOAuthGrantInvalidError) as exc:
+            return await self._fail_publish(post, error=str(exc)[:1000], cause=exc)
         except ExternalServiceException as exc:
             return await self._fail_publish(
                 post, error=f"Could not verify a previous publish attempt: {exc}"[:1000]
@@ -1296,6 +1309,14 @@ class GmbPostPublishingService:
                 f"{message}; unpublish it in Sendlo to record that it is gone",
                 reason,
             )
+        if isinstance(exc, GoogleOAuthGrantInvalidError):
+            # 409 + GOOGLE_AUTH_FAILED (the account was already retired by
+            # `GmbOAuthService._refresh`), not the generic 502.
+            return GoogleOAuthGrantInvalidError(
+                message,
+                grant_type=exc.grant_type,
+                errors=[{"code": GoogleOAuthGrantInvalidError.error_code, "message": message, "reason": reason}],
+            )
         return _action_error(ExternalServiceException, message, reason)
 
     async def _patch_local_post_with_retry(self, account, post_resource: str, fields: dict, update_mask: list[str]) -> dict:
@@ -1337,17 +1358,31 @@ class GmbPostPublishingService:
         logger.info("gmb_post_publishing.published", extra={"post_id": str(post.id)})
         return post
 
-    async def _fail_publish(self, post: GmbPostGenerationAttempt, *, error: str) -> GmbPostGenerationAttempt:
+    async def _fail_publish(
+        self, post: GmbPostGenerationAttempt, *, error: str, cause: Exception | None = None
+    ) -> GmbPostGenerationAttempt:
         """DEFINITIVE failure only — see the module docstring's
         `PUBLISH_FAILED` vs `PUBLISH_UNKNOWN` distinction (GMB-6 FIX-A).
-        Always safe to retry via the normal publish endpoint."""
+        Always safe to retry via the normal publish endpoint.
+
+        A dead refresh grant (`cause` is `GoogleOAuthGrantInvalidError`) is
+        raised as 409 GOOGLE_AUTH_FAILED (reconnect required) instead of the
+        generic 502; both are `ExternalServiceException`s for every caller."""
         post.workflow_status = GmbPostWorkflowStatus.PUBLISH_FAILED.value
         post.publish_error = error
         post.google_create_started_at = None  # a definitive outcome is recorded
         await self._attempts.save(post)
         await self._db.commit()
         logger.warning("gmb_post_publishing.failed", extra={"post_id": str(post.id), "error": error})
-        raise ExternalServiceException(f"Publishing the post failed: {error}")
+        message = f"Publishing the post failed: {error}"
+        if isinstance(cause, GoogleOAuthGrantInvalidError):
+            raise GoogleOAuthGrantInvalidError(
+                message,
+                grant_type=cause.grant_type,
+                errors=[{"code": GoogleOAuthGrantInvalidError.error_code, "message": message,
+                         "reason": GoogleActionReason.GOOGLE_AUTH_FAILED}],
+            )
+        raise ExternalServiceException(message)
 
     async def _mark_unknown(self, post: GmbPostGenerationAttempt, *, error: str) -> GmbPostGenerationAttempt:
         """GMB-6 FIX-A: an AMBIGUOUS outcome — Google may have created the

@@ -37,7 +37,7 @@ from app.services.google_client import (
     sanitize_google_url,
 )
 from app.services.oauth_service import GmbOAuthService
-from sendlo_shared.event_bus import EventPublisher, GmbReviewDiscoveredEvent, GmbStatusChangedEvent
+from sendlo_shared.event_bus import EventPublisher, GmbReviewDiscoveredEvent
 from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.logging import get_logger
 from sendlo_shared.utils import capped_exponential_backoff_seconds
@@ -88,20 +88,6 @@ class ReviewSyncService:
     def _compute_next_sync_at(self, now: datetime) -> datetime:
         jitter = random.uniform(0, self._settings.gmb_review_sync_jitter_seconds)
         return now + timedelta(seconds=self._settings.gmb_review_sync_interval_seconds + jitter)
-
-    async def _mark_account_disconnected(self, account: GmbAccount, *, token_expired: bool) -> None:
-        await self._accounts.disconnect(account)
-        await self._publish(
-            GmbStatusChangedEvent(
-                user_id=str(account.user_id),
-                gmb_account_id=str(account.id),
-                connected=False,
-                token_expired=token_expired,
-            )
-        )
-        logger.error(
-            "gmb_account.disconnected_token_refresh_failed", extra={"gmb_account_id": str(account.id)}
-        )
 
     async def _fetch_page_with_retry(
         self, *, access_token: str, location_resource: str, page_token: str | None
@@ -173,11 +159,13 @@ class ReviewSyncService:
                 "gmb_review_sync.token_rejected_forcing_refresh", extra={"gmb_account_id": str(account.id)}
             )
 
-        try:
-            access_token = await self._oauth.force_refresh_access_token(account)
-        except ExternalServiceException:
-            await self._mark_account_disconnected(account, token_expired=True)
-            raise
+        # A dead grant (`invalid_grant`) is retired — account disconnected,
+        # `gmb.status.changed` published after commit — inside
+        # `GmbOAuthService._refresh` itself, for the forced refresh here AND
+        # the proactive one above. Any other refresh failure (Google 5xx,
+        # timeout, `invalid_client`) propagates WITHOUT disconnecting: it says
+        # nothing about this account's grant.
+        access_token = await self._oauth.force_refresh_access_token(account)
 
         return await self._fetch_page_with_retry(
             access_token=access_token,
