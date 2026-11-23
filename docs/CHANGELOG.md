@@ -7,6 +7,31 @@
 
 ---
 
+## 2026-11-23 — GMB-AUTOFIX-P1: Action Center fix guidance; Review Collector no longer recommended
+
+**Backend change (gmb-service):**
+
+- Every Action Center item gains an additive `fix` object (`GMB_FRONTEND_INTEGRATION.md` §27.26).
+- An action's `sendlo_action` now reflects the catalogue's current mapping.
+- Catalogue `2026.11.1` changes Sendlo-action mapping and review-request wording only:
+  - REV_001/003/004/005 no longer point at the Review Collector;
+  - REV_001/REV_002 say "each customer" instead of "satisfied/happy customers";
+  - gallery photo checks point at the existing photo upload;
+  - logo/cover checks point at nothing.
+- Stored audit findings and narratives are shown without the Review Collector.
+- No migration, no new endpoint, no Google or AI call.
+
+**Breaking for already-in-progress client builds:** none. The new field is additive; the changed values keep their
+shape. The shared display-copy file changed, so both repos' SHA-256 pins were updated together.
+
+**Docs updated:**
+
+- `GMB_AUDIT_ARCHITECTURE.md`: §3 header corrected from "120 checks, 2026.10.1" to 135 / `2026.11.1`; Sendlo-action
+  column; §12 "Fix guidance".
+- `GMB_FRONTEND_INTEGRATION.md`: §27.22, new §27.26.
+- `audits/AI_GMB_AUDIT_AUTOFIX_READINESS.md` §0, `audits/AI_GMB_AUTOFIX_P1_REPORT.md`,
+  `audits/REVIEW_COLLECTOR_GATING_REMOVAL_PLAN.md`.
+
 ## 2026-10-12 — Backend-wide documentation coverage audit (SENDLO-BACKEND-DOC-AUDIT-1)
 
 **Backend change:** none (documentation only), verified at `main` @ `ee0f90d`. Report and coverage

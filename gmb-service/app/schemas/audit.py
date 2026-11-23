@@ -5,6 +5,10 @@ never submits Google profile data. Responses expose the result tier always and
 the evidence tier (Google-derived values, AI narrative) only while it is within
 its retention window; afterwards `evidence_available` is false and those
 fields are null.
+
+GMB-AUTOFIX-P1: stored findings and narratives are shown without any suspended Sendlo action
+(`SUSPENDED_SENDLO_ACTIONS` — the Review Collector, owner decision D3). The stored row is never modified;
+audits recorded before the change expire within the 30-day result window.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from pydantic import BaseModel, ConfigDict
 
 from app.models.enums import ACTIVE_AUDIT_STATUSES
 from app.models.gmb_audit import GmbAudit
+from app.services.audit.registry import SUSPENDED_SENDLO_ACTIONS, visible_sendlo_action
 from app.services.gmb_audit_service import DISCLAIMER, evidence_available, summarize_findings
 
 _STAGE_PROGRESS = {"QUEUED": 0, "COLLECTING": 25, "ANALYZING": 60, "AI_ANALYZING": 80, "COMPLETED": 100, "PARTIAL": 100, "FAILED": 100}
@@ -29,6 +34,15 @@ class AuditCreateRequest(BaseModel):
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
+
+
+def _visible_analysis(analysis: dict | None) -> dict | None:
+    """The stored narrative without `sendlo_actions` items that point at a suspended Sendlo action."""
+    if not isinstance(analysis, dict) or not isinstance(analysis.get("sendlo_actions"), list):
+        return analysis
+    kept = [a for a in analysis["sendlo_actions"]
+            if not (isinstance(a, dict) and a.get("feature") in SUSPENDED_SENDLO_ACTIONS)]
+    return {**analysis, "sendlo_actions": kept}
 
 
 def _confidence_label(value: float | None) -> str | None:
@@ -85,7 +99,7 @@ def audit_dict(audit: GmbAudit) -> dict:
         }
     if has_evidence:
         data["business"] = (audit.evidence or {}).get("business")
-        data["analysis"] = audit.ai_analysis
+        data["analysis"] = _visible_analysis(audit.ai_analysis)
         data["performance"] = (audit.evidence or {}).get("performance")
         data["search_keywords"] = (audit.evidence or {}).get("search_keywords")
     return data
@@ -150,5 +164,6 @@ def findings_list(audit: GmbAudit, *, domain: str | None = None, outcome: str | 
         if outcome and f["outcome"] != outcome:
             continue
         ev = evidence.get(f["finding_id"])
-        out.append({**f, "audit_id": str(audit.id), "evidence": ev})
+        out.append({**f, "sendlo_action": visible_sendlo_action(f.get("sendlo_action")), "audit_id": str(audit.id),
+                    "evidence": ev})
     return out

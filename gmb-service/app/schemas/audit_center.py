@@ -2,6 +2,10 @@
 
 Responses contain no Google Content and no internal Google identifiers: actions carry Sendlo's fixed catalogue
 text plus Sendlo ids; schedules carry the owner's own settings.
+
+GMB-AUTOFIX-P1 (additive): every action carries `fix` — how it can be resolved today (`fix_modes.py`) — and its
+`sendlo_action` is the catalogue's CURRENT mapping for the check, so a corrected or suspended mapping (photo upload,
+Review Collector) shows immediately rather than when the next audit refreshes the row.
 """
 
 from __future__ import annotations
@@ -12,6 +16,7 @@ from pydantic import BaseModel, ConfigDict
 
 from app.models.gmb_audit_action import GmbAuditAction
 from app.models.gmb_audit_schedule import GmbAuditSchedule
+from app.services.audit.fix_modes import current_sendlo_action, fix_metadata
 from app.services.audit.schedule_slots import runs_per_month
 from app.services.gmb_audit_schedule_service import uses_ai
 from app.services.schedule_time import local_string, utc_offset_at
@@ -40,7 +45,7 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
 
 
-def action_dict(a: GmbAuditAction) -> dict:
+def action_dict(a: GmbAuditAction, settings) -> dict:
     return {
         "id": str(a.id),
         "location_id": str(a.gmb_location_id),
@@ -50,7 +55,7 @@ def action_dict(a: GmbAuditAction) -> dict:
         "area": a.area,
         "title": a.title,
         "recommendation": a.recommendation,
-        "sendlo_action": a.sendlo_action,
+        "sendlo_action": current_sendlo_action(a.check_id),
         "last_outcome": a.last_outcome,
         "status": a.status,
         "status_changed_at": _iso(a.status_changed_at),
@@ -73,6 +78,7 @@ def action_dict(a: GmbAuditAction) -> dict:
         },
         "expires_at": _iso(a.expires_at),
         "version": a.version,
+        "fix": fix_metadata(a.check_id, settings),
     }
 
 

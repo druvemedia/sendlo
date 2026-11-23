@@ -55,7 +55,7 @@ async def list_actions(
 ) -> dict:
     rows, total = await service.list(user_id=user_id, location_id=location_id, view=view,
                                      offset=(page - 1) * page_size, limit=page_size)
-    return success_response(data=[action_dict(a) for a in rows],
+    return success_response(data=[action_dict(a, _cfg()) for a in rows],
                             metadata=ResponseMetadata(page=page, page_size=page_size, total=total))
 
 
@@ -74,7 +74,7 @@ async def get_action(
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: GmbAuditActionService = Depends(get_audit_action_service),
 ) -> dict:
-    return success_response(data=action_dict(await service.get(user_id=user_id, action_id=action_id)))
+    return success_response(data=action_dict(await service.get(user_id=user_id, action_id=action_id), _cfg()))
 
 
 @router.patch("/gmb/actions/{action_id}", dependencies=[Depends(action_update_rate_limit)])
@@ -86,7 +86,7 @@ async def update_action(
 ) -> dict:
     action = await service.set_status(user_id=user_id, action_id=action_id, status=body.status,
                                       dismiss_reason=body.dismiss_reason, expected_version=body.expected_version)
-    return success_response(data=action_dict(action))
+    return success_response(data=action_dict(action, _cfg()))
 
 
 # ============================================================== recurring audits

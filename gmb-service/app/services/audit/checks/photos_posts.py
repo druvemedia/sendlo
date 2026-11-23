@@ -62,7 +62,7 @@ def pho_002(snap: AuditSnapshot) -> Result:
 
 @check("PHO_003", domain=_PH, area="PHOTOS", severity=Severity.HIGH, title="Logo is set",
        description="A logo identifies the business on Google.", rule=">= 1 media item in category LOGO",
-       evidence=("logo_items",), recommendation="Upload your logo as the profile logo.", sources=M, sendlo_action="GOOGLE_MEDIA_WRITE")
+       evidence=("logo_items",), recommendation="Upload your logo as the profile logo.", sources=M)
 def pho_003(snap: AuditSnapshot) -> Result:
     n = _in_category(snap, "LOGO")
     # The API shows which photo is TAGGED as the logo, not what Google's interface displays — say exactly that.
@@ -73,7 +73,7 @@ def pho_003(snap: AuditSnapshot) -> Result:
 
 @check("PHO_004", domain=_PH, area="PHOTOS", severity=Severity.HIGH, title="Cover photo is set",
        description="The cover photo is the first image many customers see.", rule=">= 1 media item in category COVER",
-       evidence=("cover_items",), recommendation="Choose a strong cover photo.", sources=M, sendlo_action="GOOGLE_MEDIA_WRITE")
+       evidence=("cover_items",), recommendation="Choose a strong cover photo.", sources=M)
 def pho_004(snap: AuditSnapshot) -> Result:
     n = _in_category(snap, "COVER")
     return Result(Outcome.PASS if n else Outcome.FAIL, "Cover photo set" if n else "No cover photo", {"cover_items": n}, 0.9 if snap.media.truncated else 1.0)
@@ -160,7 +160,7 @@ def pho_011(snap: AuditSnapshot) -> Result:
 @check("PHO_012", domain=_PH, area="PHOTOS", severity=Severity.MEDIUM, title="Logo you uploaded to Sendlo is on Google",
        description="You have a logo in Sendlo but Google shows none.", rule="Sendlo logo present -> Google LOGO media present",
        evidence=("sendlo_logo", "google_logo"), recommendation="Upload the same logo to your Google profile.",
-       sources=(Source.MEDIA, Source.SENDLO_CONFIG), sendlo_action="GOOGLE_MEDIA_WRITE")
+       sources=(Source.MEDIA, Source.SENDLO_CONFIG))
 def pho_012(snap: AuditSnapshot) -> Result:
     if not snap.sendlo.has_logo:
         return na("No logo in Sendlo")

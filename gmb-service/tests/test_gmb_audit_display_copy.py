@@ -26,7 +26,7 @@ from app.services.audit.registry import Outcome
 #: The frontend's `src/lib/gmb-audit-copy.json` must hash to the same value (its test pins it too). Changing the
 #: copy means regenerating BOTH files and updating BOTH pins. The digest is of the file's canonical, LF-terminated bytes
 #: — exactly the blob Git stores (`.gitattributes` pins `eol=lf` for it).
-COPY_SHA256 = "2945b924b23a9bb10c4486960f3b9efa479284afa42d415599e3872a5899e47d"
+COPY_SHA256 = "92ee2b2d70e092ea50dd32192c84485ac00f0236e92bf3d36235a1bc53ad4f3b"
 
 
 def _canonical(raw: bytes) -> bytes:

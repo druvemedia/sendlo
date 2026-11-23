@@ -19,7 +19,7 @@ from app.models.enums import ACTIVE_AUDIT_STATUSES
 from app.models.gmb_audit import GmbAudit
 from app.services.audit import ai as A
 from app.services.audit.engine import Finding
-from app.services.audit.registry import Domain, Outcome, Severity
+from app.services.audit.registry import Domain, Outcome, Severity, visible_sendlo_action
 from app.services.audit.scoring import score_audit
 
 REPORTABLE_STATUSES = ("COMPLETED", "PARTIAL")
@@ -53,7 +53,7 @@ def _rebuild_findings(audit: GmbAudit) -> list[Finding]:
             finding_id=r["finding_id"], check_id=r["check_id"], rule_version=r["rule_version"],
             outcome=Outcome(r["outcome"]), severity=Severity(r["severity"]), domain=Domain(r["impact_area"]),
             area=r["area"], title=r["title"], recommendation=r["recommendation"], confidence=r["confidence"],
-            sources=r["source"], sendlo_action=r["sendlo_action"],
+            sources=r["source"], sendlo_action=visible_sendlo_action(r["sendlo_action"]),
             created_at=datetime.fromisoformat(r["created_at"]), detail=e.get("detail"), values=e.get("values") or {},
         ))
     return out

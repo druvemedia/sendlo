@@ -122,7 +122,7 @@ that configuration is absent. A Sendlo feature being enabled never changes any
 outcome; Sendlo actions are attached to findings only as a mapping.
 
 <!-- Generated from app/services/audit/catalog.py (catalog_as_dicts) -->
-Catalogue version `2026.10.1` — **120 checks** (RISK 9, PROFILE 31, CATEGORIES 5, SERVICES 10, REPUTATION 21, PHOTOS 12, POSTS 15, LOCAL_RELEVANCE 7, PERFORMANCE 10). 22 are heuristic (lower confidence); 5 are informational (reported, never scored).
+Catalogue version `2026.11.1` — **135 checks** (RISK 13, PROFILE 36, CATEGORIES 5, SERVICES 10, REPUTATION 21, PHOTOS 12, POSTS 15, LOCAL_RELEVANCE 11, PERFORMANCE 12). 26 are heuristic (lower confidence); 12 are informational (reported, never scored).
 
 | ID | Domain / area | Sev | Check | Rule | Sources | Sendlo action |
 |---|---|---|---|---|---|---|
@@ -190,11 +190,11 @@ Catalogue version `2026.10.1` — **120 checks** (RISK 9, PROFILE 31, CATEGORIES
 | SVC_008 | SERVICES / SERVICES | MEDIUM | Services you entered in Sendlo are on Google | each active Sendlo owner service name appears among the Google service names | PROFILE, SENDLO_CONFIG | GOOGLE_SERVICES_WRITE |
 | SVC_009 | SERVICES / SERVICES | LOW | Services mentioned in the description are listed (heuristic) | no category-catalogue service name appears in the description while missing from the services | PROFILE, CATEGORIES | GOOGLE_SERVICES_WRITE |
 | SVC_010 | SERVICES / SERVICES | LOW | Prices are shown on services | >= 1 service has a price | PROFILE | — |
-| REV_001 | REPUTATION / REVIEWS | HIGH | Review volume | PASS >= 10; PARTIAL 1-9; 0 -> OBSERVED on an early-stage profile, otherwise FAIL | REVIEWS | REVIEW_COLLECTOR |
+| REV_001 | REPUTATION / REVIEWS | HIGH | Review volume | PASS >= 10; PARTIAL 1-9; 0 -> OBSERVED on an early-stage profile, otherwise FAIL | REVIEWS | — |
 | REV_002 | REPUTATION / REVIEWS | HIGH | Average rating | PASS >= 4.3; PARTIAL 3.8-4.29; FAIL < 3.8 | REVIEWS | — |
-| REV_003 | REPUTATION / REVIEWS | MEDIUM | Recent reviews | PASS newest <= 90 days; PARTIAL <= 180; FAIL older | REVIEWS | REVIEW_COLLECTOR |
-| REV_004 | REPUTATION / REVIEWS | MEDIUM | Review momentum | PASS last >= previous and > 0; PARTIAL fewer but > 0; FAIL 0 (OBSERVED on an early-stage profile) | REVIEWS | REVIEW_COLLECTOR |
-| REV_005 | REPUTATION / REVIEWS | MEDIUM | Reviews in the last 30 days | PASS >= 1 review created in the last 30 days | REVIEWS | REVIEW_COLLECTOR |
+| REV_003 | REPUTATION / REVIEWS | MEDIUM | Recent reviews | PASS newest <= 90 days; PARTIAL <= 180; FAIL older | REVIEWS | — |
+| REV_004 | REPUTATION / REVIEWS | MEDIUM | Review momentum | PASS last >= previous and > 0; PARTIAL fewer but > 0; FAIL 0 (OBSERVED on an early-stage profile) | REVIEWS | — |
+| REV_005 | REPUTATION / REVIEWS | MEDIUM | Reviews in the last 30 days | PASS >= 1 review created in the last 30 days | REVIEWS | — |
 | REV_006 | REPUTATION / REVIEWS | HIGH | Review response rate | PASS >= 80%; PARTIAL 40-79%; FAIL < 40% | REVIEWS | REVIEW_REPLIES |
 | REV_007 | REPUTATION / REVIEWS | HIGH | Recent review response rate | PASS >= 80%; PARTIAL 40-79%; FAIL < 40% | REVIEWS | REVIEW_REPLIES |
 | REV_008 | REPUTATION / REVIEWS | HIGH | Negative reviews are answered | PASS when no 1-2 star review is unanswered | REVIEWS | REVIEW_REPLIES |
@@ -213,8 +213,8 @@ Catalogue version `2026.10.1` — **120 checks** (RISK 9, PROFILE 31, CATEGORIES
 | REV_021 | REPUTATION / REVIEWS | INFO | Review text available for theme analysis | reported only; >= 3 reviews with text | REVIEWS | — |
 | PHO_001 | PHOTOS / PHOTOS | HIGH | Owner photos are present | >= 1 owner media item | MEDIA | GOOGLE_MEDIA_WRITE |
 | PHO_002 | PHOTOS / PHOTOS | MEDIUM | Enough owner photos | PASS >= 10; PARTIAL 1-9 | MEDIA | GOOGLE_MEDIA_WRITE |
-| PHO_003 | PHOTOS / PHOTOS | HIGH | Logo is set | >= 1 media item in category LOGO | MEDIA | GOOGLE_MEDIA_WRITE |
-| PHO_004 | PHOTOS / PHOTOS | HIGH | Cover photo is set | >= 1 media item in category COVER | MEDIA | GOOGLE_MEDIA_WRITE |
+| PHO_003 | PHOTOS / PHOTOS | HIGH | Logo is set | >= 1 media item in category LOGO | MEDIA | — |
+| PHO_004 | PHOTOS / PHOTOS | HIGH | Cover photo is set | >= 1 media item in category COVER | MEDIA | — |
 | PHO_005 | PHOTOS / PHOTOS | MEDIUM | Exterior photos | storefront businesses: >= 1 EXTERIOR photo | MEDIA | GOOGLE_MEDIA_WRITE |
 | PHO_006 | PHOTOS / PHOTOS | LOW | Interior photos | storefront businesses: >= 1 INTERIOR photo | MEDIA | GOOGLE_MEDIA_WRITE |
 | PHO_007 | PHOTOS / PHOTOS | LOW | Work, team or product photos | >= 1 photo in AT_WORK, TEAMS, PRODUCT, FOOD_AND_DRINK or MENU | MEDIA | GOOGLE_MEDIA_WRITE |
@@ -222,7 +222,7 @@ Catalogue version `2026.10.1` — **120 checks** (RISK 9, PROFILE 31, CATEGORIES
 | PHO_009 | PHOTOS / PHOTOS | LOW | Recent photo activity | PASS >= 3; PARTIAL 1-2; FAIL 0 | MEDIA | GOOGLE_MEDIA_WRITE |
 | PHO_010 | PHOTOS / PHOTOS | LOW | Photo resolution | PASS when <= 20% of photos with known size have a side < 720px | MEDIA | — |
 | PHO_011 | PHOTOS / PHOTOS | LOW | Owner photos keep up with customer photos | PASS customer <= owner; PARTIAL <= 2x owner; FAIL above | MEDIA | GOOGLE_MEDIA_WRITE |
-| PHO_012 | PHOTOS / PHOTOS | MEDIUM | Logo you uploaded to Sendlo is on Google | Sendlo logo present -> Google LOGO media present | MEDIA, SENDLO_CONFIG | GOOGLE_MEDIA_WRITE |
+| PHO_012 | PHOTOS / PHOTOS | MEDIUM | Logo you uploaded to Sendlo is on Google | Sendlo logo present -> Google LOGO media present | MEDIA, SENDLO_CONFIG | — |
 | PST_001 | POSTS / POSTS | HIGH | Google posts are published | >= 1 LIVE post (0 -> OBSERVED on an early-stage profile) | LOCAL_POSTS | POST_CREATION |
 | PST_002 | POSTS / POSTS | HIGH | Latest post is recent | PASS <= 30 days; PARTIAL <= 60; FAIL older | LOCAL_POSTS | POST_SERIES |
 | PST_003 | POSTS / POSTS | MEDIUM | Posting activity over 90 days | PASS >= 6; PARTIAL 2-5; FAIL 0-1 | LOCAL_POSTS | POST_SERIES |
@@ -746,6 +746,44 @@ business appears in Google Search or Maps. This is enforced in three places:
 | POST | `/api/v1/gmb/audit-schedules/{id}/pause` \| `/resume` | Idempotent. Resume re-checks eligibility and the feature flag |
 
 Audit responses and history items gain an additive `triggered_by: "OWNER" | "SCHEDULE"`.
+
+### Fix guidance (GMB-AUTOFIX-P1)
+
+The owner approved the AI Audit & Auto-Fix scope on 2026-11-23 (`audits/AI_GMB_AUDIT_AUTOFIX_READINESS.md` §0).
+P1 adds **no Google write and no AI call**. It tells the owner where each issue can be fixed today.
+
+- **Static table** `app/services/audit/fix_modes.py`: exactly one entry per catalogue check, validated at import and
+  tested against the whole catalogue.
+  - `GUIDED_EXISTING`: an existing Sendlo workflow fixes it. The workflows are `REVIEW_REPLIES`,
+    `REVIEW_AUTOMATION`, `POSTS`, `POST_SERIES`, `LOCATION_PHOTOS`, `OWNER_SERVICES`, `BUSINESS_CONTEXT` and
+    `GOOGLE_RECONNECT`.
+  - `MANUAL_OUTSIDE`: the owner changes it in Google Business Profile, using fixed Sendlo steps plus Google's own
+    URL. Business name, primary category, address, open/closed status, verification and Google-made edits are
+    always here (owner decision D5).
+  - `NONE`: informational only (INFO checks and the observed Performance trends).
+- **`fix` on every Action Center item** (additive):
+  `{mode, workflow: {key, label, available} | null, manual: {key, url, steps[]} | null}`.
+  - `available` follows the workflow's feature flag. Only `LOCATION_PHOTOS` is flag-gated
+    (`GMB_LOCATION_PHOTOS_ENABLED`).
+  - When the flag is off, `mode` falls back to `MANUAL_OUTSIDE`, and the manual steps are always present for that
+    case.
+  - Nothing "planned" is ever listed. P2–P4 modes are added only when those phases ship.
+- **`sendlo_action` on an Action Center item is now the catalogue's current mapping for its `check_id`**, not the
+  snapshot written by the audit that last saw it. A corrected or suspended mapping therefore shows at once.
+- **Review Collector suspended** (owner decision D3). `SUSPENDED_SENDLO_ACTIONS = {REVIEW_COLLECTOR}`:
+  - REV_001/003/004/005 no longer point at it;
+  - `check()` refuses to attach it;
+  - stored audit findings and narratives are shown without it (`findings`, `analysis.sendlo_actions`, the PDF);
+  - the stored rows are never modified, and older audits expire within the 30-day result window.
+
+  Review-request guidance tells the owner to ask each customer, never only the ones expected to be happy, and
+  never to offer incentives or ask for particular wording or ratings. REV_001 and REV_002's fixed text no longer
+  says "satisfied/happy customers", and neither does the display copy.
+- **Photo labels:** `GOOGLE_MEDIA_WRITE` is `SENDLO_AVAILABLE` ("Upload photos to Google with Sendlo"), because
+  GMB-PHOTOS-1 exists. It stays attached to the 8 gallery checks and is removed from PHO_003/004/012 (logo/cover):
+  Sendlo cannot set those.
+- **Catalogue `2026.11.1`:** mapping and wording only. No rule, outcome, severity, score or `rule_version` changed.
+- **No migration.** Tests: `tests/test_gmb_autofix_p1.py`.
 
 ## 13. Google Places API (New) client (GMB-AUDIT-6.1, foundation only)
 

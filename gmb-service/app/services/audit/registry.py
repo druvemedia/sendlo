@@ -16,7 +16,12 @@ from dataclasses import dataclass, field
 
 from app.services.audit.snapshot import AuditSnapshot, Source
 
-CATALOG_VERSION = "2026.10.2"
+# 2026.11.1 (GMB-AUTOFIX-P1): Sendlo-action mapping and review-request wording only — no rule, outcome, severity or
+# score changed. REV_001/003/004/005 no longer point at the Review Collector (owner decision D3: its rating-based
+# routing is being removed); REV_001/REV_002 no longer say to ask only "happy/satisfied" customers; gallery photo
+# checks point at the existing photo upload (GMB-PHOTOS-1) instead of a "planned" feature; logo/cover checks
+# (PHO_003/004/012) point at nothing, because Sendlo cannot set a logo or cover photo.
+CATALOG_VERSION = "2026.11.1"
 ENGINE_VERSION = "1.1.0"
 
 
@@ -101,8 +106,25 @@ SENDLO_ACTIONS: dict[str, dict] = {
     "OWNER_SERVICES": {"type": ActionType.SENDLO_AVAILABLE, "feature": "owner_services", "label": "Add your services to Sendlo"},
     "GOOGLE_SERVICES_WRITE": {"type": ActionType.SENDLO_FUTURE, "feature": "google_services_write", "label": "Publish services to Google from Sendlo (planned)"},
     "GOOGLE_PROFILE_WRITE": {"type": ActionType.SENDLO_FUTURE, "feature": "google_profile_write", "label": "Update profile details on Google from Sendlo (planned)"},
-    "GOOGLE_MEDIA_WRITE": {"type": ActionType.SENDLO_FUTURE, "feature": "google_media_write", "label": "Upload photos to Google from Sendlo (planned)"},
+    # GMB-PHOTOS-1 (owner photo upload to the location's Google gallery) exists, so this is AVAILABLE. It covers
+    # gallery categories only — logo/cover (PROFILE/COVER) are not uploadable from Sendlo, so those checks carry no
+    # Sendlo action. Availability on a deployment also depends on GMB_LOCATION_PHOTOS_ENABLED (see fix_modes.py).
+    "GOOGLE_MEDIA_WRITE": {"type": ActionType.SENDLO_AVAILABLE, "feature": "google_media_write", "label": "Upload photos to Google with Sendlo"},
 }
+
+#: Keys that must never be RECOMMENDED, even where an older stored audit or action still carries them.
+#: REVIEW_COLLECTOR: owner decision D3 (2026-11-23) — the collector only offers the Google review link to customers who
+#: rate 4-5 stars, which Google's policy prohibits ("selectively solicit positive reviews"). Until that routing is
+#: removed, no check may point at it (`check()` refuses) and every read path hides it (`visible_sendlo_action`).
+#: The key stays in SENDLO_ACTIONS so stored audits still load and render.
+SUSPENDED_SENDLO_ACTIONS: frozenset[str] = frozenset({"REVIEW_COLLECTOR"})
+
+
+def visible_sendlo_action(action: dict | None) -> dict | None:
+    """A stored `sendlo_action` dict as it may be shown today: `None` when its key is suspended."""
+    if not isinstance(action, dict) or action.get("key") in SUSPENDED_SENDLO_ACTIONS:
+        return None
+    return action
 
 
 @dataclass
@@ -152,6 +174,8 @@ def check(
 ):
     if sendlo_action is not None and sendlo_action not in SENDLO_ACTIONS:
         raise ValueError(f"{check_id}: unknown sendlo_action {sendlo_action}")
+    if sendlo_action in SUSPENDED_SENDLO_ACTIONS:
+        raise ValueError(f"{check_id}: sendlo_action {sendlo_action} is suspended and must not be recommended")
 
     def decorator(fn: Callable[[AuditSnapshot], Result]) -> Callable[[AuditSnapshot], Result]:
         if check_id in _REGISTRY:

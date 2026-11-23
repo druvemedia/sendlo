@@ -1,6 +1,6 @@
 {
  "_comment": "GMB-AUDIT-UX-2.1 display copy (approved wording). Presentation only: the API, stored audits and AI input keep the catalogue text. Keep byte-identical with the other repo (Sendlo frontend src/lib/gmb-audit-copy.json <-> gmb-service app/services/audit/display_copy.json); both test suites pin the SHA-256.",
- "version": "2026-10-12.ux21",
+ "version": "2026-11-23.autofix-p1",
  "checks": {
   "ACT_001": {
    "title": "Can customers book or order from your profile?",
@@ -643,14 +643,14 @@
    "title": "How many Google reviews you have",
    "about": "How many Google reviews your profile has.",
    "about_kind": "what",
-   "next_step": "Make asking happy customers for a review part of your routine.",
+   "next_step": "Make asking each customer for a review part of your routine.",
    "next_step_kind": "action"
   },
   "REV_002": {
    "title": "Your average star rating",
    "about": "Your average star rating on Google.",
    "about_kind": "what",
-   "next_step": "Fix the problems behind negative reviews, and keep asking happy customers for reviews.",
+   "next_step": "Fix the problems behind negative reviews, and keep asking each customer for a review.",
    "next_step_kind": "action"
   },
   "REV_003": {
@@ -1116,7 +1116,7 @@
   "OWNER_SERVICES": "Add your services to Sendlo",
   "GOOGLE_SERVICES_WRITE": "Planned: add services to Google from Sendlo",
   "GOOGLE_PROFILE_WRITE": "Planned: update your Google profile from Sendlo",
-  "GOOGLE_MEDIA_WRITE": "Planned: upload photos to Google from Sendlo"
+  "GOOGLE_MEDIA_WRITE": "Upload photos to Google with Sendlo"
  },
  "text": {
   "health_heading": "Your profile health",

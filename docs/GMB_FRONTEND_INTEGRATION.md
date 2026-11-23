@@ -2127,7 +2127,8 @@ endpoints are authenticated, owner-scoped from the token, and never call Google 
   - audit verification: `verification`, `verified_at`, `verified_by_audit_id`;
   - history: `first_detected_at`, `last_detected_at`, `times_detected`;
   - `source {audit_id, finding_id, audit_available, first_audit_id, first_finding_id}`;
-  - `expires_at`, `version`.
+  - `expires_at`, `version`;
+  - `fix` (GMB-AUTOFIX-P1, additive; see §27.26).
 - `PATCH /gmb/actions/{id}` with `{status, dismiss_reason?, expected_version?}`; same status is a no-op. Allowed moves:
   - OPEN → IN_PROGRESS / COMPLETED / DISMISSED;
   - IN_PROGRESS → OPEN / COMPLETED / DISMISSED;
@@ -2254,3 +2255,55 @@ Never returned: storage keys, Google media resource names or URLs, OAuth details
 **Local delete result.** `private_copy_deleted: false` means the record was removed but the stored file could not be confirmed deleted; it is logged for operators (`gmb_photo.orphaned_private_copy`) and needs no owner action.
 
 Tests: `tests/test_gmb_location_photo_api.py`, `tests/test_gmb_location_photo_worker.py`, `tests/test_gmb_location_photo_normalizer.py`, `tests/test_gmb_location_media_client.py`, `tests/test_gmb_location_photo_boundary.py`, `tests/test_gmb_location_photo_storage_integration.py` (real MinIO, env-gated), `tests/test_gmb_location_photos_migration.py` (env-gated).
+
+### 27.26 GMB-AUTOFIX-P1 — where to fix each Action Center item (additive)
+
+Backend-only rules: [`GMB_AUDIT_ARCHITECTURE.md`](GMB_AUDIT_ARCHITECTURE.md) §12 "Fix guidance". No endpoint was
+added, and nothing here calls Google or AI.
+
+**New field on every action** (`GET /gmb/actions`, `GET/PATCH /gmb/actions/{id}`):
+
+```json
+"fix": {
+  "mode": "GUIDED_EXISTING" | "MANUAL_OUTSIDE" | "NONE",
+  "workflow": {"key": "REVIEW_REPLIES", "label": "Reply to reviews in Sendlo", "available": true} | null,
+  "manual": {"key": "DESCRIPTION", "url": "https://business.google.com/", "steps": ["…", "…"]} | null
+}
+```
+
+- `GUIDED_EXISTING`: show `workflow.label` as the primary button and open that existing screen for the action's
+  location.
+
+  | Workflow key | Opens |
+  |---|---|
+  | `REVIEW_REPLIES` | reviews |
+  | `POSTS` | posts |
+  | `POST_SERIES` | post series |
+  | `REVIEW_AUTOMATION`, `BUSINESS_CONTEXT`, `OWNER_SERVICES` | the location's page |
+  | `GOOGLE_RECONNECT` | starts the existing reconnect flow |
+  | `LOCATION_PHOTOS` | photo upload — mobile app only today |
+
+- `MANUAL_OUTSIDE`: show the steps (fixed Sendlo text) and a link to Google Business Profile.
+  - Link **only** to `https://business.google.com/`. Hard-code it rather than trusting `manual.url`.
+  - A `workflow` here is a *related* Sendlo screen (e.g. `OWNER_SERVICES` for SVC_008), shown as a secondary
+    button.
+- `workflow.available: false` means the feature is switched off on this deployment. `mode` is then
+  `MANUAL_OUTSIDE` and `manual` is present.
+- `NONE`: show nothing. It does not occur on raised actions in practice.
+- **Unknown `mode` or workflow key** (a newer backend): show the manual steps if any, otherwise nothing.
+- **Older backends send no `fix`:** keep the previous "Sendlo can help" behaviour.
+
+**Changed values (no shape change):**
+
+- An action's `sendlo_action` is the catalogue's *current* mapping for its check, so it can differ from the stored
+  snapshot:
+  - `REVIEW_COLLECTOR` is never sent (owner decision D3);
+  - photo upload (`GOOGLE_MEDIA_WRITE`) is now `SENDLO_AVAILABLE`;
+  - logo/cover checks (PHO_003/004/012) have `null`.
+- Audit findings (`GET /gmb/audits/{id}/findings`), `analysis.sendlo_actions` and the PDF never contain
+  `REVIEW_COLLECTOR`.
+- The shared display copy (`gmb-audit-copy.json`, version `2026-11-23.autofix-p1`) changed:
+  - REV_001/REV_002 next steps say "each customer";
+  - `GOOGLE_MEDIA_WRITE` is no longer "Planned".
+
+  Both repos pin the new SHA-256.

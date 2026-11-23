@@ -42,8 +42,7 @@ def _answered(r: Review) -> bool:
 @check("REV_001", domain=_D, area="REVIEWS", severity=Severity.HIGH, title="Review volume",
        description="How many Google reviews the profile has.",
        rule="PASS >= 10; PARTIAL 1-9; 0 -> OBSERVED on an early-stage profile, otherwise FAIL",
-       evidence=("total_reviews",), recommendation="Ask satisfied customers for reviews as part of your routine.", sources=R,
-       sendlo_action="REVIEW_COLLECTOR")
+       evidence=("total_reviews",), recommendation="Ask each customer for a review as part of your routine.", sources=R)
 def rev_001(snap: AuditSnapshot) -> Result:
     n = snap.reviews.total_count or 0
     if n == 0:
@@ -55,7 +54,7 @@ def rev_001(snap: AuditSnapshot) -> Result:
 
 @check("REV_002", domain=_D, area="REVIEWS", severity=Severity.HIGH, title="Average rating",
        description="Google's average star rating for the profile.", rule="PASS >= 4.3; PARTIAL 3.8-4.29; FAIL < 3.8",
-       evidence=("average_rating", "total_reviews"), recommendation="Address the issues behind negative reviews and keep collecting reviews from happy customers.",
+       evidence=("average_rating", "total_reviews"), recommendation="Address the issues behind negative reviews and keep asking each customer for a review.",
        sources=R)
 def rev_002(snap: AuditSnapshot) -> Result:
     avg = snap.reviews.average_rating
@@ -68,8 +67,7 @@ def rev_002(snap: AuditSnapshot) -> Result:
 
 @check("REV_003", domain=_D, area="REVIEWS", severity=Severity.MEDIUM, title="Recent reviews",
        description="How recently the latest review arrived.", rule="PASS newest <= 90 days; PARTIAL <= 180; FAIL older",
-       evidence=("days_since_last_review",), recommendation="Keep a steady flow of new reviews by asking recent customers.", sources=R,
-       sendlo_action="REVIEW_COLLECTOR")
+       evidence=("days_since_last_review",), recommendation="Keep a steady flow of new reviews by asking recent customers.", sources=R)
 def rev_003(snap: AuditSnapshot) -> Result:
     times = [r.create_time for r in _items(snap) if r.create_time]
     if not times:
@@ -83,7 +81,7 @@ def rev_003(snap: AuditSnapshot) -> Result:
        description="New reviews in the last 90 days compared with the 90 days before.",
        rule="PASS last >= previous and > 0; PARTIAL fewer but > 0; FAIL 0 (OBSERVED on an early-stage profile)",
        evidence=("last_90_days", "previous_90_days"), recommendation="Make asking for reviews a routine step after every visit or job.",
-       sources=R, sendlo_action="REVIEW_COLLECTOR")
+       sources=R)
 def rev_004(snap: AuditSnapshot) -> Result:
     if not snap.reviews.total_count:
         return na()
@@ -99,7 +97,7 @@ def rev_004(snap: AuditSnapshot) -> Result:
 
 @check("REV_005", domain=_D, area="REVIEWS", severity=Severity.MEDIUM, title="Reviews in the last 30 days",
        description="At least one new review this month.", rule="PASS >= 1 review created in the last 30 days",
-       evidence=("last_30_days",), recommendation="Ask this month's customers for a review.", sources=R, sendlo_action="REVIEW_COLLECTOR")
+       evidence=("last_30_days",), recommendation="Ask this month's customers for a review.", sources=R)
 def rev_005(snap: AuditSnapshot) -> Result:
     if not snap.reviews.total_count:
         return na()
