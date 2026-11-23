@@ -17,6 +17,9 @@ from app.repositories.gmb_review_repository import GmbReviewRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
 from app.services.google_client import (
     GoogleAuthExpiredError,
+    GoogleOAuthConfigurationError,
+    GoogleOAuthMalformedResponseError,
+    GoogleOAuthTransientError,
     GooglePermissionDeniedError,
     GoogleRateLimitedError,
     GoogleResourceNotFoundError,
@@ -72,11 +75,15 @@ async def _setup(db_session, *, google_client=None, settings=None):
     account_repo = GmbAccountRepository(db_session)
     location_repo = GmbLocationRepository(db_session)
     review_repo = GmbReviewRepository(db_session)
+    # Same wiring as `review_sync_worker._sync_one_location`: the OAuth
+    # service owns dead-grant retirement and its `gmb.status.changed` event.
+    events = FakeEventPublisher()
     oauth_service = GmbOAuthService(
         settings=settings,
         oauth_state_repo=OAuthStateRepository(db_session),
         gmb_account_repo=account_repo,
         google_client=client,
+        event_publisher=events,
     )
     url = await oauth_service.create_connect_request(user_id=user_id)
     state = url.split("state=")[1]
@@ -92,7 +99,6 @@ async def _setup(db_session, *, google_client=None, settings=None):
     locations = await location_service.discover_locations(user_id=user_id, account_id=account.id)
     location = await location_service.enable_location(user_id=user_id, location_id=locations[0].id)
 
-    events = FakeEventPublisher()
     sync_service = ReviewSyncService(
         settings=settings,
         oauth_service=oauth_service,
@@ -446,3 +452,78 @@ async def test_partial_success_still_updates_last_review_sync_at(db_session):
 
     assert result.status == ReviewSyncStatus.PARTIAL
     assert location.last_review_sync_at is not None
+
+
+# ----------------------------------------------------------------------
+# OAuth dead-grant handling (GMB invalid_grant fix). Retirement now happens
+# inside `GmbOAuthService._refresh` for BOTH refresh triggers; nothing but a
+# definitive `invalid_grant` ever disconnects an account.
+# ----------------------------------------------------------------------
+def _status_events(events):
+    return [e for e in events.published if e.event_name == "gmb.status.changed"]
+
+
+async def test_proactive_refresh_invalid_grant_disconnects_account_and_publishes_once(db_session):
+    """The production incident path: the stored access token has expired, so
+    the PROACTIVE refresh fails with invalid_grant. Previously this never
+    disconnected the account, so every worker cycle retried the dead grant."""
+    from datetime import datetime, timedelta, timezone
+
+    client = FakeGoogleBusinessProfileClient()
+    sync_service, location, account, review_repo, events, client = await _setup(db_session, google_client=client)
+    account.token_expires_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    await db_session.flush()
+    client.refresh_should_fail = True
+
+    result = await sync_service.sync_location(location=location, account=account)
+
+    assert result.status == ReviewSyncStatus.FAILED
+    assert "Reconnect the Google account" in result.error
+    assert "oauth2.googleapis.com" not in result.error
+    reloaded = await GmbAccountRepository(db_session).get_locked_by_id(account.id)
+    assert reloaded.connected is False
+    [event] = _status_events(events)
+    assert event.connected is False and event.token_expired is True and event.gmb_account_id == str(account.id)
+
+
+@pytest.mark.parametrize(
+    "refresh_error",
+    [
+        GoogleOAuthTransientError("Google's sign-in service is temporarily unavailable.", grant_type="refresh_token", http_status=503),
+        GoogleOAuthTransientError("Google's sign-in service is temporarily unavailable.", grant_type="refresh_token", oauth_error="timeout"),
+        GoogleOAuthConfigurationError("config", grant_type="refresh_token", http_status=401, oauth_error="invalid_client"),
+        GoogleOAuthMalformedResponseError("malformed", grant_type="refresh_token", http_status=200),
+    ],
+    ids=["503", "timeout", "invalid_client", "malformed"],
+)
+async def test_forced_refresh_non_grant_failure_never_disconnects(db_session, refresh_error):
+    """Regression for the over-broad disconnect: a 401 from reviews.list forces
+    a refresh; if THAT fails for a transient or configuration reason the
+    account's grant is still valid and must stay connected."""
+    client = FakeGoogleBusinessProfileClient()
+    sync_service, location, account, review_repo, events, client = await _setup(db_session, google_client=client)
+    client.review_pages[_LOCATION_RESOURCE] = [GoogleAuthExpiredError("token rejected")]
+    client.refresh_error = refresh_error
+
+    result = await sync_service.sync_location(location=location, account=account)
+
+    assert result.status == ReviewSyncStatus.FAILED
+    reloaded = await GmbAccountRepository(db_session).get_locked_by_id(account.id)
+    assert reloaded.connected is True
+    assert _status_events(events) == []
+
+
+async def test_proactive_refresh_transient_failure_never_disconnects(db_session):
+    from datetime import datetime, timedelta, timezone
+
+    client = FakeGoogleBusinessProfileClient()
+    sync_service, location, account, review_repo, events, client = await _setup(db_session, google_client=client)
+    account.token_expires_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    await db_session.flush()
+    client.refresh_error = GoogleOAuthTransientError("unavailable", grant_type="refresh_token", http_status=500)
+
+    result = await sync_service.sync_location(location=location, account=account)
+
+    assert result.status == ReviewSyncStatus.FAILED
+    assert (await GmbAccountRepository(db_session).get_locked_by_id(account.id)).connected is True
+    assert _status_events(events) == []

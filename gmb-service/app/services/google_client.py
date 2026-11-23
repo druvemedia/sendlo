@@ -55,16 +55,16 @@ Findings"), not older tutorials:
     `delete_local_post` (`DELETE {name}`), both addressed solely by an
     existing resource id — neither ever creates or searches for a post.
 
-Untested against real Google servers in this environment: no live Google
-Cloud OAuth client, no public HTTPS redirect URI to receive a real
-callback, AND (as of Phase 2) this project's Business Profile API Access
-Request is still pending Google approval (0 QPM) — every real call against
-`gmb_reviews_base_url` is expected to fail regardless of code correctness
-until that approval completes. Field names for `accounts.locations.list`'s
-`readMask` and for the Review resource below should be double-checked
-against a live call once approved. Tests use `tests/fake_google_client.py`
-and `respx`-mocked HTTP, never a live Google server — see
-`tests/test_google_client_reviews.py`.
+Live status (observed read-only in production, 2026-11-22): a real Google
+Cloud OAuth client and public HTTPS callback are in use, and account/location
+discovery and review sync succeed against Google. The OAuth token endpoint is
+the one place where failures are routine: refresh tokens were rejected with
+`invalid_grant` ~7 days after each connect, the signature of an OAuth consent
+screen in Testing status (see `docs/operations/configuration-reference.md`,
+gmb-service section) — hence the `GoogleOAuthError` hierarchy below. Tests use
+`tests/fake_google_client.py` and `respx`-mocked HTTP, never a live Google
+server — see `tests/test_google_client_reviews.py` and
+`tests/test_google_client_oauth_token.py`.
 """
 
 import re
@@ -101,6 +101,48 @@ def _redact_url(url: str) -> str:
 
 _MAX_DIAGNOSTIC_LENGTH = 200
 
+# Defence in depth for Google-authored diagnostic text before it is logged:
+# Google's OAuth `error_description` never carries credentials today, but a
+# log line must stay safe even if that changes. Access tokens (`ya29.`),
+# refresh tokens (`1//`), authorization codes (`4/`) and client secrets
+# (`GOCSPX-`) are Google's documented/observed prefixes.
+_CREDENTIAL_RE = re.compile(r"(ya29\.|1//|\b4/|GOCSPX-)[A-Za-z0-9._~+/=-]+")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _sanitize_diagnostic(value: object) -> str | None:
+    """Google-authored diagnostic text, safe to log: string only, control
+    characters collapsed, credential-shaped substrings and Google resource ids
+    redacted, truncated. `None` for anything that is not a non-empty string."""
+    if not isinstance(value, str):
+        return None
+    text = _CONTROL_CHARS_RE.sub(" ", value).strip()
+    if not text:
+        return None
+    text = _redact_url(_CREDENTIAL_RE.sub(_REDACTED, text))
+    return text[:_MAX_DIAGNOSTIC_LENGTH]
+
+
+def _parse_oauth_error(response: httpx.Response) -> tuple[str | None, str | None, str | None]:
+    """`(error, error_description, error_subtype)` from Google's OAuth 2.0
+    error envelope (RFC 6749 §5.2, used by the token and revoke endpoints):
+    `{"error": "invalid_grant", "error_description": "..."}` — `error` is a
+    STRING here, unlike the Business Profile APIs' `{"error": {...}}` object.
+    Anything absent, malformed or not in that shape yields `None`s — never a
+    guess."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None, None, None
+    if not isinstance(body, dict) or not isinstance(body.get("error"), str):
+        return None, None, None
+    error = body["error"].strip()[:64] or None
+    if error is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+", error):
+        # RFC 6749 restricts `error` to a token; anything else is not a code
+        # this service can classify on, so it is kept only as "unknown".
+        error = "unrecognized_error"
+    return error, _sanitize_diagnostic(body.get("error_description")), _sanitize_diagnostic(body.get("error_subtype"))
+
 
 def _safe_google_error_detail(response: httpx.Response) -> str:
     """Google's documented error shape is `{"error": {"code": ...,
@@ -110,12 +152,19 @@ def _safe_google_error_detail(response: httpx.Response) -> str:
     otherwise log verbatim via `AppException.message`. Same extraction
     `_log_error` already does for its own log line, reused here so a
     raised exception's message never carries more than that log line does.
+
+    The OAuth envelope (`{"error": "<string>", ...}`, token/revoke endpoints)
+    is recognised too and reduced to the bare error code — its
+    `error_description` is logged by `_log_error`, never put in a message.
     """
     try:
         body = response.json()
     except ValueError:
         return "non-JSON response"
     google_error = body.get("error", {}) if isinstance(body, dict) else {}
+    if isinstance(google_error, str):
+        oauth_error, _, _ = _parse_oauth_error(response)
+        return oauth_error or "unknown_error"
     if not isinstance(google_error, dict):
         return "unexpected response shape"
     code = google_error.get("code", "unknown_error")
@@ -280,6 +329,140 @@ def _parse_retry_after(response: httpx.Response) -> float | None:
         return None
 
 
+# --- OAuth token endpoint errors (authorization_code + refresh_token grants) ---
+# Google's token endpoint speaks RFC 6749 §5.2, not the Business Profile error
+# envelope, and its failures mean different things that callers MUST NOT
+# conflate:
+#   - invalid_grant      -> the grant (refresh token / auth code) is dead; only
+#                           the owner reconnecting can fix it. 409.
+#   - invalid_client etc -> Sendlo's OAuth client configuration is wrong; the
+#                           owner can do nothing about it. 502, never a reconnect
+#                           prompt and never a reason to disconnect an account.
+#   - 5xx / 429 / timeout / network -> transient. 502, retryable, never disconnects.
+#   - unparsable / incomplete success body -> 502.
+# Every message below is client-safe: no URL, credential, code or token. The
+# OAuth error code, Google's `error_description` and the grant type travel as
+# attributes for structured internal logging only.
+_OAUTH_CONFIGURATION_ERRORS = frozenset(
+    {
+        "invalid_client",
+        "unauthorized_client",
+        "redirect_uri_mismatch",
+        "invalid_request",
+        "invalid_scope",
+        "unsupported_grant_type",
+        "unsupported_response_type",
+    }
+)
+
+GOOGLE_AUTH_FAILED = "GOOGLE_AUTH_FAILED"
+
+_REAUTH_MESSAGE = "Google rejected this account's authorization. Reconnect the Google account to continue."
+_AUTH_CODE_REJECTED_MESSAGE = "Google rejected the sign-in attempt. Start connecting the Google account again."
+_CONFIGURATION_MESSAGE = "Google sign-in is unavailable because of a server configuration problem. Please contact support."
+_TRANSIENT_MESSAGE = "Google's sign-in service is temporarily unavailable. Please try again shortly."
+_MALFORMED_MESSAGE = "Google's sign-in service returned an unexpected response. Please try again shortly."
+
+
+class GoogleOAuthError(ExternalServiceException):
+    """Any failure of a call to Google's OAuth token endpoint. Subclasses
+    `ExternalServiceException`, so every existing `except
+    ExternalServiceException` keeps matching; a subclass may change the HTTP
+    mapping (see `GoogleOAuthGrantInvalidError`)."""
+
+    category = "unknown"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        grant_type: str,
+        http_status: int | None = None,
+        oauth_error: str | None = None,
+        oauth_error_description: str | None = None,
+        oauth_error_subtype: str | None = None,
+        errors: list[dict] | None = None,
+    ) -> None:
+        super().__init__(message, errors=errors)
+        self.grant_type = grant_type
+        self.http_status = http_status
+        self.oauth_error = oauth_error
+        self.oauth_error_description = oauth_error_description
+        self.oauth_error_subtype = oauth_error_subtype
+
+    def log_fields(self) -> dict:
+        """Structured, credential-free fields for internal logs."""
+        return {
+            "oauth_category": self.category,
+            "grant_type": self.grant_type,
+            "http_status": self.http_status,
+            "oauth_error": self.oauth_error,
+            "oauth_error_description": self.oauth_error_description,
+            "oauth_error_subtype": self.oauth_error_subtype,
+        }
+
+
+class GoogleOAuthGrantInvalidError(GoogleOAuthError):
+    """`invalid_grant`: Google will never accept this grant again (refresh
+    token expired/revoked, or an authorization code that is expired/used).
+    HTTP 409 + `GOOGLE_AUTH_FAILED` — never 401, which Sendlo's clients reserve
+    for the user's own Sendlo session. For the refresh grant,
+    `GmbOAuthService._refresh` also retires the account (`connected=False`)."""
+
+    status_code = 409
+    error_code = GOOGLE_AUTH_FAILED
+    category = "grant_invalid"
+
+    def __init__(self, message: str = _REAUTH_MESSAGE, **kwargs) -> None:
+        kwargs.setdefault(
+            "errors", [{"code": GOOGLE_AUTH_FAILED, "message": message, "reason": GOOGLE_AUTH_FAILED}]
+        )
+        super().__init__(message, **kwargs)
+
+
+class GoogleRefreshTokenMissingError(GoogleOAuthGrantInvalidError):
+    """No refresh token is stored, so the access token cannot be renewed —
+    the same owner-facing condition as `invalid_grant` (reconnect required),
+    detected locally without calling Google."""
+
+    category = "refresh_token_missing"
+
+    def __init__(self) -> None:
+        super().__init__(grant_type="refresh_token", oauth_error="missing_refresh_token")
+
+
+class GoogleOAuthConfigurationError(GoogleOAuthError):
+    """`invalid_client`, `unauthorized_client`, `redirect_uri_mismatch`,
+    `invalid_request`, ... or any other non-transient rejection that is not
+    `invalid_grant`. A Sendlo-side problem: stays 502, never disconnects."""
+
+    category = "configuration"
+
+
+class GoogleOAuthTransientError(GoogleOAuthError):
+    """5xx, 429, timeout or network failure. Stays 502; retryable; never
+    disconnects an account."""
+
+    category = "transient"
+
+
+class GoogleOAuthMalformedResponseError(GoogleOAuthError):
+    """A response that is not the documented token-endpoint shape (non-JSON,
+    not an object, missing/invalid `access_token`, ...). Stays 502."""
+
+    category = "malformed"
+
+
+def _int_or_none(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
 # Google's documented `starRating` enum (v4 Review resource) -> the 1-5
 # integer this project stores. STAR_RATING_UNSPECIFIED and anything
 # unrecognized map to None rather than guessing.
@@ -398,13 +581,22 @@ class GoogleBusinessProfileClient:
         except ValueError:
             body = {"raw_text": response.text}
         google_error = body.get("error", {}) if isinstance(body, dict) else {}
+        if isinstance(google_error, str):
+            # OAuth envelope (revoke endpoint): the code plus Google's
+            # sanitized description, which the Business Profile branch below
+            # would otherwise drop.
+            code, message, _ = _parse_oauth_error(response)
+        elif isinstance(google_error, dict):
+            code, message = google_error.get("code"), google_error.get("message")
+        else:
+            code, message = None, str(google_error)
         logger.error(
             "google_api.error",
             extra={
                 "google_error": {
                     "status": response.status_code,
-                    "code": google_error.get("code") if isinstance(google_error, dict) else None,
-                    "message": google_error.get("message") if isinstance(google_error, dict) else str(google_error),
+                    "code": code,
+                    "message": message,
                     "url": _redact_url(url),
                 }
             },
@@ -426,13 +618,10 @@ class GoogleBusinessProfileClient:
         default, because a 401/403 means something different depending on
         the call: for account/location discovery (an access token already
         obtained) it genuinely means "expired token"/"permission denied"
-        exactly as those classes describe; for the OAuth token-exchange
-        calls (`exchange_code_for_tokens`/`refresh_access_token`), there is
-        no access token yet at that point, so a 401/403 there means
-        "invalid client credentials/authorization code," a different
-        condition entirely — those calls deliberately keep the generic
-        `ExternalServiceException` (unchanged behavior, still mapped by
-        `oauth_service.py`/the callback router to `token_exchange_failed`).
+        exactly as those classes describe. The OAuth token-endpoint calls
+        (`exchange_code_for_tokens`/`refresh_access_token`) do NOT go through
+        here at all — see `_token_request` and the `GoogleOAuthError`
+        hierarchy for their own classification.
         """
         kwargs["headers"] = {**kwargs.get("headers", {})}
         try:
@@ -547,14 +736,15 @@ class GoogleBusinessProfileClient:
     async def exchange_code_for_tokens(self, *, code: str) -> dict:
         """Authorization code -> access/refresh tokens.
 
-        Returns Google's raw token response: `access_token`, `expires_in`,
-        `scope`, `token_type`, and `refresh_token` (present only if this
-        consent required showing the consent screen — see
-        `build_authorization_url`'s docstring).
+        Returns Google's token response: `access_token`, `expires_in`,
+        `scope`, `token_type`, `refresh_token` (present only if this consent
+        required showing the consent screen — see `build_authorization_url`'s
+        docstring) and, for time-limited grants, `refresh_token_expires_in`.
+        Raises a `GoogleOAuthError` subclass on any failure (see
+        `_token_request`).
         """
-        return await self._request(
-            "POST",
-            self._settings.gmb_oauth_token_url,
+        return await self._token_request(
+            grant_type="authorization_code",
             data={
                 "code": code,
                 "client_id": self._settings.gmb_client_id,
@@ -566,11 +756,12 @@ class GoogleBusinessProfileClient:
 
     async def refresh_access_token(self, *, refresh_token: str) -> dict:
         """`refresh_token` -> a new `access_token` (+ `expires_in`, `scope`).
-        Google does not return a new `refresh_token` on this call.
+        Google normally returns no new `refresh_token` here, but OAuth 2.0
+        allows rotation, so a returned one is passed through for the caller to
+        persist. Raises a `GoogleOAuthError` subclass on any failure.
         """
-        return await self._request(
-            "POST",
-            self._settings.gmb_oauth_token_url,
+        return await self._token_request(
+            grant_type="refresh_token",
             data={
                 "refresh_token": refresh_token,
                 "client_id": self._settings.gmb_client_id,
@@ -578,6 +769,102 @@ class GoogleBusinessProfileClient:
                 "grant_type": "refresh_token",
             },
         )
+
+    async def _token_request(self, *, grant_type: str, data: dict) -> dict:
+        """POST to Google's OAuth token endpoint (form-encoded, as RFC 6749
+        requires) and classify the outcome. Deliberately bypasses `_request`:
+        the token endpoint has its own error envelope and its own failure
+        semantics (see the `GoogleOAuthError` hierarchy), and nothing about the
+        request — form body (code / refresh token / client secret) — may reach
+        a log line or a message. Only the grant type, HTTP status, OAuth error
+        code, Google's sanitized `error_description` and non-secret response
+        metadata are logged.
+        """
+        try:
+            response = await self._http.post(
+                self._settings.gmb_oauth_token_url,
+                data=data,
+                headers={"Accept": "application/json"},
+            )
+        except httpx.TimeoutException as exc:
+            raise self._oauth_failure(
+                GoogleOAuthTransientError(_TRANSIENT_MESSAGE, grant_type=grant_type, oauth_error="timeout")
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise self._oauth_failure(
+                GoogleOAuthTransientError(
+                    _TRANSIENT_MESSAGE, grant_type=grant_type, oauth_error=f"transport:{type(exc).__name__}"
+                )
+            ) from exc
+
+        status = response.status_code
+        if status >= 400:
+            oauth_error, description, subtype = _parse_oauth_error(response)
+            details = {
+                "grant_type": grant_type,
+                "http_status": status,
+                "oauth_error": oauth_error,
+                "oauth_error_description": description,
+                "oauth_error_subtype": subtype,
+            }
+            if status >= 500 or status == 429:
+                raise self._oauth_failure(GoogleOAuthTransientError(_TRANSIENT_MESSAGE, **details))
+            if oauth_error == "invalid_grant":
+                message = _REAUTH_MESSAGE if grant_type == "refresh_token" else _AUTH_CODE_REJECTED_MESSAGE
+                raise self._oauth_failure(GoogleOAuthGrantInvalidError(message, **details))
+            if oauth_error is None:
+                # A 4xx that is not the OAuth envelope (e.g. an HTML error
+                # page from a proxy): nothing to classify on.
+                raise self._oauth_failure(GoogleOAuthMalformedResponseError(_MALFORMED_MESSAGE, **details))
+            # Known configuration errors AND any unrecognised 4xx code: never
+            # treated as a dead grant, never retried as transient.
+            raise self._oauth_failure(GoogleOAuthConfigurationError(_CONFIGURATION_MESSAGE, **details))
+
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        access_token = body.get("access_token") if isinstance(body, dict) else None
+        refresh_token = body.get("refresh_token") if isinstance(body, dict) else None
+        expires_in = body.get("expires_in") if isinstance(body, dict) else None
+        if (
+            not isinstance(access_token, str)
+            or not access_token
+            or (refresh_token is not None and (not isinstance(refresh_token, str) or not refresh_token))
+            or (expires_in is not None and _int_or_none(expires_in) is None)
+        ):
+            raise self._oauth_failure(
+                GoogleOAuthMalformedResponseError(
+                    _MALFORMED_MESSAGE, grant_type=grant_type, http_status=status, oauth_error="malformed_success_body"
+                )
+            )
+
+        refresh_token_expires_in = _int_or_none(body.get("refresh_token_expires_in"))
+        fields = {
+            "grant_type": grant_type,
+            "has_refresh_token": refresh_token is not None,
+            "expires_in": _int_or_none(expires_in),
+            "refresh_token_expires_in": refresh_token_expires_in,
+        }
+        if grant_type == "authorization_code" or refresh_token is not None or refresh_token_expires_in is not None:
+            # A time-limited refresh token (`refresh_token_expires_in`, e.g. an
+            # OAuth app in Testing status: 7 days) is the diagnostic this
+            # service previously could not see.
+            logger.info("google_oauth.token_issued", extra=fields)
+        else:
+            logger.debug("google_oauth.token_issued", extra=fields)
+        return body
+
+    def _oauth_failure(self, exc: GoogleOAuthError) -> GoogleOAuthError:
+        """Structured internal log for a token-endpoint failure; returns `exc`
+        for the caller to raise. Configuration problems are ERROR (Sendlo must
+        act); dead grants and transient failures are WARNING."""
+        level = logger.error if isinstance(exc, (GoogleOAuthConfigurationError, GoogleOAuthMalformedResponseError)) else logger.warning
+        level(
+            "google_oauth.token_error",
+            extra={**exc.log_fields(), "url": _redact_url(self._settings.gmb_oauth_token_url)},
+        )
+        return exc
 
     async def revoke_token(self, *, token: str) -> None:
         """Best-effort revocation on disconnect — failures are logged by

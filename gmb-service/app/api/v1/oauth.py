@@ -20,6 +20,7 @@ from app.api.deps import get_current_user_id, get_oauth_service
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.schemas.oauth import ConnectRequest, ConnectResponse, GmbAccountResponse
+from app.services.google_client import GoogleOAuthError
 from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.exceptions import ConflictException, ExternalServiceException, UnauthorizedException
 from sendlo_shared.logging import get_logger
@@ -96,6 +97,15 @@ async def callback(
     except UnauthorizedException:
         logger.info("gmb_oauth.callback_invalid_state", extra={"platform": platform})
         return _client_redirect(platform, status="failed", reason="invalid_state")
+    except GoogleOAuthError as exc:
+        # Any token-endpoint failure (including `invalid_grant` for an
+        # expired/reused authorization code): same redirect as before, but
+        # Google's OAuth error code and sanitized description reach the log.
+        # Never the code, client secret or any token.
+        logger.warning(
+            "gmb_oauth.callback_token_exchange_failed", extra={"platform": platform, **exc.log_fields()}
+        )
+        return _client_redirect(platform, status="failed", reason="token_exchange_failed")
     except ConflictException:
         logger.info("gmb_oauth.callback_account_already_connected", extra={"platform": platform})
         return _client_redirect(platform, status="failed", reason="gmb_already_connected")

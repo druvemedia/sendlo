@@ -293,6 +293,20 @@ Source: [`automation-service/app/core/config.py`](../../automation-service/app/c
 
 Source: [`gmb-service/app/core/config.py`](../../gmb-service/app/core/config.py) (each field's comment there explains what it controls).
 
+> **Google OAuth client — publishing status (not an environment variable).** The Google Cloud OAuth
+> consent screen behind `GMB_CLIENT_ID` must be **External + In production**. In **Testing** status
+> Google expires refresh tokens 7 days after they are issued for any scope beyond basic profile
+> (`business.manage` is), so every connected account fails with `invalid_grant` a week after each
+> (re)connect. Production showed exactly that signature from 2026-09-29 to 2026-11-20; the Console
+> setting itself has **not yet been verified** (owner action: Google Auth Platform → Audience →
+> Publishing status). Moving to In production does not revive expired tokens — affected owners must
+> reconnect once. Diagnosis without Console access: the `gmb_account.connected` log line carries
+> `refresh_token_expires_in` (seconds; present only for a time-limited grant, ~604800 in Testing), and a
+> rejected refresh logs `gmb_account.grant_invalid` with Google's `oauth_error`/`oauth_error_description`
+> and the account id. `invalid_client`/`unauthorized_client`/`redirect_uri_mismatch` (`google_oauth.token_error`,
+> level ERROR) indicate a `GMB_CLIENT_ID`/`GMB_CLIENT_SECRET`/`GMB_REDIRECT_URI` mismatch instead, and
+> never disconnect accounts.
+
 | Variable | Type | Code default | Secret | In `.env.example` |
 |---|---|---|---|---|
 | `SERVICE_NAME` | str | `"gmb-service"` |  | yes |

@@ -8,6 +8,7 @@ enough to exercise `GmbOAuthService`/`LocationService` end to end.
 import uuid
 from datetime import datetime, timezone
 
+from app.services.google_client import GoogleOAuthGrantInvalidError
 from sendlo_shared.exceptions import ExternalServiceException
 
 
@@ -42,8 +43,20 @@ class FakeGoogleBusinessProfileClient:
         self.revoked_tokens: list[str] = []
         self.refresh_calls = 0
         # Set True to simulate a refresh_token that Google has revoked —
-        # `refresh_access_token` raises instead of returning a new token.
+        # `refresh_access_token` raises `GoogleOAuthGrantInvalidError`
+        # (`invalid_grant`), exactly what the real client raises.
         self.refresh_should_fail = False
+        # Any other token-endpoint outcome: an exception instance to raise
+        # from `refresh_access_token` / `exchange_code_for_tokens` (takes
+        # precedence over `refresh_should_fail`).
+        self.refresh_error: Exception | None = None
+        self.exchange_error: Exception | None = None
+        # A refresh_token Google returns on refresh (OAuth 2.0 rotation).
+        self.rotated_refresh_token: str | None = None
+        # `refresh_token_expires_in` on the code exchange (time-limited grant).
+        self.refresh_token_expires_in: int | None = None
+        self.refresh_tokens_used: list[str] = []
+        self.exchange_calls = 0
 
         # --- Profile sync (GMB-2) ---
         # Keyed by the BARE `locations/{id}` form `get_location` receives
@@ -191,19 +204,39 @@ class FakeGoogleBusinessProfileClient:
         return f"https://accounts.google.com/o/oauth2/v2/auth?state={state}"
 
     async def exchange_code_for_tokens(self, *, code: str) -> dict:
-        return {
+        self.exchange_calls += 1
+        if self.exchange_error is not None:
+            raise self.exchange_error
+        response = {
             "access_token": self.access_token,
-            "refresh_token": self.refresh_token,
             "expires_in": 3600,
             "scope": "openid email https://www.googleapis.com/auth/business.manage",
             "token_type": "Bearer",
         }
+        # Google omits the key entirely (not `null`) when it issues no refresh token.
+        if self.refresh_token is not None:
+            response["refresh_token"] = self.refresh_token
+        if self.refresh_token_expires_in is not None:
+            response["refresh_token_expires_in"] = self.refresh_token_expires_in
+        return response
 
     async def refresh_access_token(self, *, refresh_token: str) -> dict:
         self.refresh_calls += 1
+        self.refresh_tokens_used.append(refresh_token)
+        if self.refresh_error is not None:
+            raise self.refresh_error
         if self.refresh_should_fail:
-            raise ExternalServiceException("Google token refresh failed: invalid_grant")
-        return {"access_token": f"refreshed-{self.refresh_calls}", "expires_in": 3600}
+            # What the real client raises for Google's 400 `invalid_grant`.
+            raise GoogleOAuthGrantInvalidError(
+                grant_type="refresh_token",
+                http_status=400,
+                oauth_error="invalid_grant",
+                oauth_error_description="Token has been expired or revoked.",
+            )
+        response = {"access_token": f"refreshed-{self.refresh_calls}", "expires_in": 3600}
+        if self.rotated_refresh_token is not None:
+            response["refresh_token"] = self.rotated_refresh_token
+        return response
 
     async def revoke_token(self, *, token: str) -> None:
         self.revoked_tokens.append(token)

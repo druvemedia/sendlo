@@ -19,7 +19,7 @@ from app.services.google_client import (
     GoogleResourceNotFoundError,
 )
 from app.services.oauth_service import GmbOAuthService
-from sendlo_shared.exceptions import ExternalServiceException, NotFoundException
+from sendlo_shared.exceptions import ConflictException, ExternalServiceException, NotFoundException
 from sendlo_shared.logging import get_logger
 
 logger = get_logger("gmb-service.location_service")
@@ -295,6 +295,14 @@ class LocationService:
         account = await self._accounts.get_by_id(account_id)
         if account is None or account.user_id != user_id:
             raise NotFoundException("Google account not found")
+        if not account.connected:
+            # Never send a disconnected (revoked or Google-rejected) grant to
+            # Google: it can only fail, and it used to surface as a 502. Same
+            # 409 ACCOUNT_DISCONNECTED convention the audit/publish paths use.
+            message = "This Google account is disconnected. Reconnect it to discover locations."
+            raise ConflictException(
+                message, errors=[{"code": ConflictException.error_code, "message": message, "reason": "ACCOUNT_DISCONNECTED"}]
+            )
 
         access_token = await self._oauth.get_valid_access_token(account)
         business_accounts = await self._google.list_business_accounts(access_token=access_token)
