@@ -712,6 +712,43 @@ class Settings(BaseServiceSettings):
     # refuses the request; nothing is queued for later.
     gmb_places_daily_request_budget: int = Field(default=100, ge=0, le=100_000, alias="GMB_PLACES_DAILY_REQUEST_BUDGET")
 
+    # --- GMB-AUTOFIX-P2: business-description fixes (app/services/fix/, app/workers/gmb_fix_worker.py) ---
+    # OFF by default in every environment. Off -> no proposal can be created, edited, approved or retried, the
+    # Action Center never offers AI_PROPOSAL, and the worker never calls Google. Reads, reject and cancel stay
+    # available so an owner can always see and stop their own fixes.
+    gmb_fix_enabled: bool = Field(default=False, alias="GMB_FIX_ENABLED")
+    # AI proposals per location per UTC calendar month. Every provider call counts (failures and regenerations
+    # included); owner-written text, owner edits, approval and execution never do. 0 disables AI proposals.
+    gmb_fix_proposals_per_location_per_month: int = Field(
+        default=20, ge=0, le=1000, alias="GMB_FIX_PROPOSALS_PER_LOCATION_PER_MONTH"
+    )
+    # Google Business Profile Content (the before-value) and the proposed/approved text are cleared no later
+    # than this many days (Google's API policy caps stored Content at 30 days; owner decision D4).
+    gmb_fix_content_retention_days: int = Field(default=30, ge=1, le=30, alias="GMB_FIX_CONTENT_RETENTION_DAYS")
+    # Non-content fix metadata (status, codes, hashes, timestamps) and the event log (D4, subject to legal review).
+    gmb_fix_metadata_retention_days: int = Field(default=365, ge=30, le=365, alias="GMB_FIX_METADATA_RETENTION_DAYS")
+    # An unapproved proposal expires after this many days and can no longer be approved or executed.
+    gmb_fix_proposal_max_age_days: int = Field(default=7, ge=1, le=29, alias="GMB_FIX_PROPOSAL_MAX_AGE_DAYS")
+    # Worker: attempts per approved fix (rate limits and transient failures), then FAILED (retryable by the owner).
+    gmb_fix_max_attempts: int = Field(default=3, ge=1, le=10, alias="GMB_FIX_MAX_ATTEMPTS")
+    # `template` (no provider call; dev/CI default), `none` (AI proposals refused) or `remote` (the shared chain).
+    gmb_fix_ai_provider: str = Field(default="template", pattern="^(template|none|remote)$", alias="GMB_FIX_AI_PROVIDER")
+    gmb_fix_ai_provider_timeout_seconds: float = Field(default=30.0, gt=0, le=120, alias="GMB_FIX_AI_PROVIDER_TIMEOUT_SECONDS")
+    gmb_fix_ai_chain_timeout_seconds: float = Field(default=60.0, gt=0, le=240, alias="GMB_FIX_AI_CHAIN_TIMEOUT_SECONDS")
+    gmb_fix_ai_max_output_tokens: int = Field(default=800, ge=100, le=4000, alias="GMB_FIX_AI_MAX_OUTPUT_TOKENS")
+    # Google allows 10 profile edits per minute per profile; Sendlo budgets at most this many write requests
+    # (validateOnly AND the real PATCH each count) per location per minute.
+    gmb_fix_edits_per_minute_per_location: int = Field(default=6, ge=1, le=6, alias="GMB_FIX_EDITS_PER_MINUTE_PER_LOCATION")
+    gmb_fix_poll_interval_seconds: float = Field(default=10.0, gt=0, alias="GMB_FIX_POLL_INTERVAL_SECONDS")
+    gmb_fix_batch_size: int = Field(default=10, ge=1, le=100, alias="GMB_FIX_BATCH_SIZE")
+    # A lease older than this belongs to a dead worker: re-queued, or UNKNOWN if the Google write may have started.
+    gmb_fix_claim_ttl_seconds: int = Field(default=300, ge=60, alias="GMB_FIX_CLAIM_TTL_SECONDS")
+    # A proposal stuck in GENERATING (crashed API process) longer than this is FAILED; its quota unit stays spent.
+    gmb_fix_generation_timeout_seconds: int = Field(default=600, ge=60, alias="GMB_FIX_GENERATION_TIMEOUT_SECONDS")
+    # After Google accepts an edit that is still under Google's review: re-check on backoff for this many days.
+    gmb_fix_pending_recheck_days: int = Field(default=30, ge=1, le=30, alias="GMB_FIX_PENDING_RECHECK_DAYS")
+    gmb_fix_create_rate_limit_per_minute: int = Field(default=10, ge=1, alias="GMB_FIX_CREATE_RATE_LIMIT_PER_MINUTE")
+
     # --- AI-COMMON-5: cross-service provider-configuration read ---
     # Review Service remains the ONE persistent provider-config source of
     # truth (`review.ai_provider_configs`, admin-managed). GMB reads the

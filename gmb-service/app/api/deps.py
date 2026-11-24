@@ -316,6 +316,29 @@ def get_audit_action_service(db: AsyncSession = Depends(get_db)) -> GmbAuditActi
     return GmbAuditActionService(action_repo=GmbAuditActionRepository(db))
 
 
+def get_fix_service(db: AsyncSession = Depends(get_db)):
+    """GMB-AUTOFIX-P2 business-description fixes (API side: proposals and decisions; only the fix worker writes to
+    Google). Module globals are read at call time so tests can swap `settings`, `redis_client` and `google_client`."""
+    from app.repositories.gmb_audit_fix_repository import GmbAuditFixRepository
+    from app.services.fix.service import GmbAuditFixService
+
+    account_repo = GmbAccountRepository(db)
+    return GmbAuditFixService(
+        db=db,
+        settings=settings,
+        fix_repo=GmbAuditFixRepository(db),
+        action_repo=GmbAuditActionRepository(db),
+        location_repo=GmbLocationRepository(db),
+        account_repo=account_repo,
+        context_repo=BusinessContextRepository(db),
+        owner_service_repo=GmbOwnerServiceRepository(db),
+        oauth_service=GmbOAuthService(settings=settings, oauth_state_repo=OAuthStateRepository(db),
+                                      gmb_account_repo=account_repo, google_client=google_client),
+        google_client=google_client,
+        redis_client=redis_client,
+    )
+
+
 def get_audit_schedule_service(db: AsyncSession = Depends(get_db)) -> GmbAuditScheduleService:
     """GMB-AUDIT-5 recurring audit schedules (definition only; the audit worker runs them)."""
     return GmbAuditScheduleService(

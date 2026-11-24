@@ -7,6 +7,28 @@
 
 ---
 
+## 2026-11-23 — GMB-AUTOFIX-P2: business-description fixes (disabled by default)
+
+**Backend change (gmb-service):**
+- Migration `f7c2a9d4e1b6` (parent `e4d1b6c3a5f8`), additive: `gmb_audit_fixes`, `gmb_audit_fix_events`.
+- Nine endpoints under `/gmb/actions/{id}/fixes`, `/gmb/fixes/*` and `/gmb/locations/{id}/fix(es|-quota)`.
+- New `gmb-fix-worker`. Description-only `locations.patch` (with `validateOnly`) and a fixed-mask read.
+- Paid gate on the shared entitlement cache; per-location monthly AI quota; deterministic validator.
+- Account-deletion integration (fix tables retained; open fixes cancelled).
+- `AI_PROPOSAL` fix mode, only while `GMB_FIX_ENABLED`. **`GMB_FIX_ENABLED=false` by default; no live Google
+  call was made in development or tests.**
+
+**Breaking for already-in-progress client builds:** none. All additive. With the flag off, every existing
+response is unchanged.
+
+**Docs updated:**
+- `GMB_AUDIT_ARCHITECTURE.md` §14.
+- `GMB_FRONTEND_INTEGRATION.md` §27.27.
+- `operations/configuration-reference.md` (17 settings, `GMB_FIX_ENABLED` flag row).
+- `operations/runbook.md` (worker, migration head, health/troubleshooting).
+- `architecture/00-current-state.md` (worker table).
+- `audits/AI_GMB_AUTOFIX_P2_READINESS.md`.
+
 ## 2026-11-23 — GMB-AUTOFIX-P1: Action Center fix guidance; Review Collector no longer recommended
 
 **Backend change (gmb-service):**

@@ -356,6 +356,23 @@ services:
       - ./gmb-service/.env
     healthcheck: *worker-healthcheck
 
+  # GMB-AUTOFIX-P2: owner-approved business-description fixes. A DB-scan worker (no
+  # RabbitMQ) — see gmb-service/app/workers/gmb_fix_worker.py. With GMB_FIX_ENABLED=false
+  # (the default) it only runs the fix retention sweeps and never calls Google. When on,
+  # it is the ONLY process that writes a description to Google (one per location at a
+  # time, after the owner's recorded consent). Safe to run more than one replica.
+  gmb-fix-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: gmb-service/Dockerfile
+    container_name: sendlo-gmb-fix-worker
+    logging: *gmb-logging
+    command: ["python", "-m", "app.workers.gmb_fix_worker"]
+    env_file:
+      - ./gmb-service/.env
+    healthcheck: *worker-healthcheck
+
   # GMB-PHOTOS-1: owner business photos. A DB-scan worker (no RabbitMQ) that uploads
   # QUEUED photos from the PRIVATE `gmb-location-photos` bucket to the location's Google
   # media (startUpload -> bytes -> media.create) and runs the photo retention sweeps —

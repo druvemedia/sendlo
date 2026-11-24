@@ -2313,3 +2313,58 @@ added, and nothing here calls Google or AI.
   - `GOOGLE_MEDIA_WRITE` is no longer "Planned".
 
   Both repos pin the new SHA-256.
+
+### 27.27 GMB-AUTOFIX-P2 — business-description fixes (additive; disabled by default)
+
+Backend rules: [`GMB_AUDIT_ARCHITECTURE.md`](GMB_AUDIT_ARCHITECTURE.md) §14.
+
+- **The feature is off** unless `GMB_FIX_ENABLED` is on. Off means:
+  - action items never report `AI_PROPOSAL`;
+  - every write below returns 409 `FIX_DISABLED`;
+  - reads, reject and cancel still work.
+- **Nothing is published until the owner approves the exact text.** After approval only Sendlo's worker writes
+  to Google.
+
+**Action item (`fix`, from §27.26).** For PRF_002–005 / REL_001–003 while enabled:
+
+```json
+{"mode": "AI_PROPOSAL", "workflow": null, "manual": {...}, "proposal": {"kind": "DESCRIPTION", "sources": ["AI", "OWNER"]}}
+```
+
+**Endpoints** (Bearer JWT; a foreign id is 404):
+
+| Method | Path | Body | Success | Errors |
+|---|---|---|---|---|
+| POST | `/gmb/actions/{action_id}/fixes` (+ optional `Idempotency-Key`) | `{source: "AI"\|"OWNER", text?}` | 201 `{fix, quota, created}` (replay → 200) | 403 `PLAN_REQUIRED` (AI); 409 `FIX_DISABLED`, `FIX_NOT_AVAILABLE`, `FIX_ALREADY_ACTIVE`, `ACCOUNT_DISCONNECTED`, `LOCATION_CONTENT_EXPIRED`, `PROFILE_NOT_VERIFIED`, `AI_UNAVAILABLE`, `GOOGLE_AUTH_FAILED`; 422 description rules; 429 `PROPOSAL_LIMIT_REACHED` (`limit`, `resets_at`); 502 `FACTS_UNAVAILABLE` (Google's profile couldn't be read to check the text; nothing saved); 503 `ENTITLEMENT_UNAVAILABLE` |
+| GET | `/gmb/fixes/{fix_id}` | — | fix | 404 |
+| GET | `/gmb/locations/{location_id}/fixes?page=&page_size=` | — | fixes, newest first | 404 |
+| GET | `/gmb/locations/{location_id}/fix-quota` | — | `{used, limit, remaining, resets_at}` | 404 |
+| PUT | `/gmb/fixes/{fix_id}` | `{text, expected_version}` | fix (`owner_edited: true`) | 409 `VERSION_CONFLICT`, `INVALID_STATUS_TRANSITION`, `PROPOSAL_EXPIRED`; 422 rules; 502 `FACTS_UNAVAILABLE` |
+| POST | `/gmb/fixes/{fix_id}/regenerate` | — | 201 `{fix, quota}` (counts) | as create |
+| POST | `/gmb/fixes/{fix_id}/approve` | `{expected_version, approved_value_hash, consent: true}` | fix (`APPROVED`) | 422 `CONSENT_REQUIRED`, `APPROVAL_INCOMPLETE`, rules; 409 `VERSION_CONFLICT`, `VALUE_CHANGED`, `PROPOSAL_EXPIRED`; 403 `PLAN_REQUIRED`, `ACCOUNT_RESTRICTED`; 502 `FACTS_UNAVAILABLE`; 503 |
+| POST | `/gmb/fixes/{fix_id}/reject` \| `/cancel` \| `/retry` | `{expected_version?}` | fix | 409 `INVALID_STATUS_TRANSITION`, `FIX_ALREADY_EXECUTING`, `NOT_RETRYABLE`, `PROPOSAL_EXPIRED` |
+
+**Fix object fields:**
+- identity: `id`, `action_id`, `location_id`, `check_id`, `fix_kind`, `status`, `version`, `is_terminal`;
+- provenance: `proposal_source`, `owner_edited`;
+- content:
+  - `content_available` and `values {current, proposed, approved}`, which are null once the 30-day content
+    window passed;
+  - `proposed_value_hash` (echo it as `approved_value_hash`);
+  - `max_length`, `validation[]`, `ai`;
+- consent and execution: `approval`, `execution {attempt_count, next_attempt_at, write_started, failure_code,
+  failure_retryable, google_result_code, applied_at, readback_checked_at, pending_recheck_until}`;
+- UI flags: `allowed {edit, approve, reject, cancel, retry, regenerate}`, `in_progress`;
+- dates: `proposal_expires_at`, `proposal_expired`, `content_expires_at`, `created_at`, `updated_at`,
+  `completed_at`.
+
+**Client rules:**
+- Show current vs proposed, and label the proposal "not published".
+- Require an explicit consent checkbox before approving. Bind it to the exact proposal (id + `version` +
+  `proposed_value_hash`): a regenerated, replaced or edited proposal must start unticked.
+- Poll while `in_progress`.
+- Say "Live on Google" only for `APPLIED`. `ACCEPTED_PENDING_GOOGLE` means "waiting for Google's review".
+- `STALE` means the description changed on Google and Sendlo did not overwrite it.
+- `REVERTED_BY_GOOGLE` is never re-sent.
+- `GOOGLE_AUTH_FAILED` (a 409 on any request, or `execution.failure_code = "google_auth_failed"`) is a
+  reconnect-required state: offer Reconnect Google and refetch accounts.

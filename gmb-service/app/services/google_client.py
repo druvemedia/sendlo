@@ -1370,6 +1370,59 @@ class GoogleBusinessProfileClient:
             classify_errors=True,
         )
 
+    # ------------------------------------------------------------------
+    # GMB-AUTOFIX-P2: the ONLY Google profile write — the business description.
+    # Used solely by the fix worker (`app/services/fix/executor.py`, boundary-tested). There is deliberately no
+    # generic "patch these fields" method: the update mask is a constant, so no caller can change the name,
+    # categories, address, hours, open status or any other field through this client.
+    # ------------------------------------------------------------------
+    DESCRIPTION_UPDATE_MASK = "profile.description"
+    # What fix proposals and the worker's precondition/read-back need: the description itself, plus the grounding
+    # facts a proposal may mention (name, categories, locality, service area, language) and `metadata` for
+    # `hasPendingEdits`. Read-only; separate from the sync/audit masks so neither changes.
+    _FIX_READ_MASK = "name,title,languageCode,categories,storefrontAddress,serviceArea,profile,metadata"
+
+    async def get_location_profile(self, *, access_token: str, location_resource: str) -> dict:
+        """`locations.get` with `_FIX_READ_MASK`; `location_resource` is the BARE `locations/{id}` form."""
+        url = f"{self._settings.gmb_business_information_base_url}/{location_resource}"
+        return await self._request(
+            "GET",
+            url,
+            params={"readMask": self._FIX_READ_MASK},
+            headers=self._auth_headers(access_token),
+            classify_errors=True,
+        )
+
+    async def patch_location_description(
+        self, *, access_token: str, location_resource: str, description: str, validate_only: bool
+    ) -> dict:
+        """`PATCH {business_information_base_url}/{locations/id}?updateMask=profile.description[&validateOnly=true]`
+        (`locations.patch`, scope `business.manage`) with body `{"profile": {"description": ...}}`.
+
+        `location_resource` must be the BARE `locations/{id}` form (a fully-qualified `accounts/…/locations/…`
+        value is refused, so a caller can't silently address the wrong API). `validate_only=True` asks Google to
+        validate without updating (an empty response means no errors). A 400/422 is a DEFINITIVE rejection
+        (`GoogleInvalidRequestError` with Google's field paths); 401/403/404/429 raise their classified types;
+        a 5xx, timeout or transport error raises a plain `ExternalServiceException`, which the caller must treat
+        as AMBIGUOUS for the real PATCH (Google may have applied it)."""
+        if not re.fullmatch(r"locations/[^/?#\s]+", location_resource or ""):
+            raise ValueError("location_resource must be the bare 'locations/{id}' form")
+        if not isinstance(description, str):
+            raise ValueError("description must be a string")
+        url = f"{self._settings.gmb_business_information_base_url}/{location_resource}"
+        params = {"updateMask": self.DESCRIPTION_UPDATE_MASK}
+        if validate_only:
+            params["validateOnly"] = "true"
+        return await self._request(
+            "PATCH",
+            url,
+            params=params,
+            json={"profile": {"description": description}},
+            headers=self._auth_headers(access_token),
+            classify_errors=True,
+            classify_invalid_request=True,
+        )
+
     async def get_google_updated(self, *, access_token: str, location_resource: str) -> dict:
         """`GET {bare}:getGoogleUpdated` -> `{location, diffMask, pendingMask}`:
         `diffMask` names fields where what Google serves differs from the

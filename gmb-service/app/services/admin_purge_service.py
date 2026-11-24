@@ -30,8 +30,11 @@ saga retries; idempotent):
    revoked (rows kept, as their model requires); automation settings
    disabled; SCHEDULED post schedules, live series, not-yet-claimed
    occurrences and audit schedules cancelled; QUEUED photo uploads failed
-   (`ACCOUNT_DELETED`). In-flight PUBLISHING/UPLOADING/GENERATING work is left
-   to its worker, which can no longer reach Google (no credentials).
+   (`ACCOUNT_DELETED`); GMB-AUTOFIX-P2: open description fixes (GENERATING,
+   PROPOSED, APPROVED, STALE, UNKNOWN) CANCELLED with `ACCOUNT_DELETED`, one
+   append-only event each. In-flight PUBLISHING/UPLOADING/GENERATING work, and
+   EXECUTING / ACCEPTED_PENDING_GOOGLE fixes, are left to their worker, which
+   can no longer reach Google (no credentials) and fails them safely.
 5. Delete only transient OAuth `state` rows.
 6. Report retained row counts and the content left on Google (posts,
    review replies) without claiming it was removed.
@@ -40,8 +43,9 @@ Logs counts only, never tokens, Google resource ids, keys or text.
 """
 
 import uuid
+from dataclasses import dataclass
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.base import Base
@@ -59,24 +63,73 @@ D6_DECISION = (
 )
 D1_RETENTION_PERIOD = "open — pending legal decision D1 (no period has been set)"
 
-#: Location-scoped tables whose rows are RETAINED (counted for the record).
+#: GMB-AUTOFIX-P2: fix statuses the deletion step cancels. EXECUTING / ACCEPTED_PENDING_GOOGLE are left to the
+#: fix worker, whose pre-write checks fail them once credentials are gone (no Google write is possible).
+_OPEN_FIX_STATUSES = ("GENERATING", "PROPOSED", "APPROVED", "STALE", "UNKNOWN")
+
+@dataclass(frozen=True)
+class ChildOf:
+    """Rows belong to `parent` through an ON DELETE CASCADE foreign key; retained while the parent is, and counted
+    in the deletion report through the parent's location."""
+
+    parent: str
+
+
+@dataclass(frozen=True)
+class Exempt:
+    """Not per-user history of this service; `reason` says why the deletion step does not touch it."""
+
+    reason: str
+
+
+RETAINED = "RETAINED"  # kept unchanged (D6) and counted in the report
+STOPPED = "STOPPED"  # kept (D6) and counted, but the deletion step stops its future/open work or access
+DELETED = "DELETED"  # removed by the deletion step
+
+#: Audit M2 (2026-11-24): the deletion policy of EVERY table in the `gmb` schema. A test asserts this map's keys
+#: equal the schema's tables exactly, so a new table cannot be added (and a removed one cannot linger) without an
+#: explicit, reviewed classification.
+TABLE_DELETION_POLICY: dict[str, str | ChildOf | Exempt] = {
+    # Identity and access
+    "gmb_accounts": STOPPED,  # credentials destroyed, Google identity detached; row kept, never reassigned
+    "gmb_locations": RETAINED,
+    "oauth_states": DELETED,  # transient OAuth state only
+    "account_restriction_snapshot": Exempt(
+        "service-wide cache of auth-service's restricted-user set, rewritten on every sync; holds no GMB history "
+        "and is not keyed by this user's data"
+    ),
+    # History kept as-is (D6)
+    "gmb_reviews": RETAINED,
+    "gmb_reply_generation_attempts": RETAINED,
+    "gmb_post_generation_attempts": RETAINED,
+    "gmb_post_google_actions": RETAINED,  # FK to its post has no cascade, so it is plain retained history
+    "gmb_business_context": RETAINED,
+    "gmb_audits": RETAINED,
+    "gmb_audit_actions": RETAINED,
+    "gmb_owner_services": RETAINED,
+    "gmb_location_photo_batches": RETAINED,  # audit M2: upload-batch records (location-scoped), kept with photos
+    "gmb_post_series_create_keys": RETAINED,  # audit M2: series-create idempotency records, kept with the series
+    # History kept, open work / access stopped
+    "gmb_reply_automation_consents": STOPPED,
+    "gmb_post_automation_consents": STOPPED,
+    "gmb_automation_settings": STOPPED,
+    "gmb_post_schedules": STOPPED,
+    "gmb_post_series": STOPPED,
+    "gmb_post_series_occurrences": STOPPED,
+    "gmb_audit_schedules": STOPPED,
+    "gmb_location_photos": STOPPED,
+    "gmb_audit_fixes": STOPPED,
+    # Children
+    "gmb_audit_fix_events": ChildOf("gmb_audit_fixes"),
+}
+
+#: Tables reported OUTSIDE the per-table counts (as `gmb_accounts` / `gmb_locations` totals).
+_REPORTED_SEPARATELY = ("gmb_accounts", "gmb_locations")
+
+#: Tables whose rows are retained and counted in the report: every RETAINED / STOPPED / CHILD_OF table.
 _RETAINED_TABLES = [
-    "gmb_reviews",
-    "gmb_reply_generation_attempts",
-    "gmb_post_generation_attempts",
-    "gmb_post_google_actions",
-    "gmb_post_schedules",
-    "gmb_post_series",
-    "gmb_post_series_occurrences",
-    "gmb_business_context",
-    "gmb_audits",
-    "gmb_audit_actions",
-    "gmb_audit_schedules",
-    "gmb_location_photos",
-    "gmb_owner_services",
-    "gmb_reply_automation_consents",
-    "gmb_post_automation_consents",
-    "gmb_automation_settings",
+    name for name, policy in TABLE_DELETION_POLICY.items()
+    if (policy in (RETAINED, STOPPED) or isinstance(policy, ChildOf)) and name not in _REPORTED_SEPARATELY
 ]
 
 
@@ -176,6 +229,7 @@ class AdminPurgeService:
                 .values(status="FAILED", failure_reason="ACCOUNT_DELETED", failure_retryable=False,
                         next_attempt_at=None, failure_message="The account was deleted; upload not attempted")
             )).rowcount or 0
+            stopped["fixes_cancelled"] = await self._cancel_open_fixes(location_ids)
 
         # 5. Transient OAuth state only.
         oauth_states = _t("oauth_states")
@@ -190,9 +244,7 @@ class AdminPurgeService:
         if location_ids:
             for name in _RETAINED_TABLES:
                 table = _t(name)
-                retained[name] = int(await self._session.scalar(
-                    select(func.count()).select_from(table).where(table.c.gmb_location_id.in_(location_ids))
-                ) or 0) if "gmb_location_id" in table.c else 0
+                retained[name] = await self._count_for_locations(table, location_ids)
             attempts = _t("gmb_post_generation_attempts")
             published_posts = int(await self._session.scalar(
                 select(func.count()).select_from(attempts)
@@ -232,3 +284,40 @@ class AdminPurgeService:
             },
         )
         return result
+
+    async def _count_for_locations(self, table, location_ids: list[uuid.UUID]) -> int:
+        """Rows of `table` belonging to these locations: directly by `gmb_location_id`, or (audit M2) through the one
+        foreign key to a location-scoped parent — previously such child tables were always reported as 0."""
+        if "gmb_location_id" in table.c:
+            stmt = select(func.count()).select_from(table).where(table.c.gmb_location_id.in_(location_ids))
+        else:
+            fk = next((fk for fk in table.foreign_keys if "gmb_location_id" in fk.column.table.c), None)
+            if fk is None:
+                return 0
+            parent = fk.column.table
+            stmt = (select(func.count()).select_from(table).join(parent, fk.column == fk.parent)
+                    .where(parent.c.gmb_location_id.in_(location_ids)))
+        return int(await self._session.scalar(stmt) or 0)
+
+    async def _cancel_open_fixes(self, location_ids: list[uuid.UUID]) -> int:
+        """GMB-AUTOFIX-P2: open fixes -> CANCELLED (`ACCOUNT_DELETED`) with one event each. Rows are retained (D6).
+        Idempotent: a second run finds nothing open."""
+        fixes, events = _t("gmb_audit_fixes"), _t("gmb_audit_fix_events")
+        open_rows = (await self._session.execute(
+            select(fixes.c.id, fixes.c.status)
+            .where(fixes.c.gmb_location_id.in_(location_ids), fixes.c.status.in_(_OPEN_FIX_STATUSES))
+            .with_for_update()
+        )).all()
+        if not open_rows:
+            return 0
+        ids = [r.id for r in open_rows]
+        await self._session.execute(
+            update(fixes).where(fixes.c.id.in_(ids))
+            .values(status="CANCELLED", failure_code="ACCOUNT_DELETED", failure_retryable=False, next_attempt_at=None,
+                    claim_token=None, completed_at=func.now(), updated_at=func.now(), version=fixes.c.version + 1)
+        )
+        await self._session.execute(insert(events), [
+            {"id": uuid.uuid4(), "fix_id": r.id, "from_status": r.status, "to_status": "CANCELLED", "actor": "SYSTEM",
+             "code": "ACCOUNT_DELETED"} for r in open_rows
+        ])
+        return len(ids)

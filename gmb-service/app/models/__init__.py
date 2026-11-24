@@ -11,6 +11,7 @@ from app.models.enums import (
 from app.models.gmb_account import GmbAccount
 from app.models.gmb_audit import GmbAudit
 from app.models.gmb_audit_action import GmbAuditAction
+from app.models.gmb_audit_fix import GmbAuditFix, GmbAuditFixEvent
 from app.models.gmb_audit_schedule import GmbAuditSchedule
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_owner_service import GmbOwnerService
@@ -31,6 +32,8 @@ __all__ = [
     "GmbAccount",
     "GmbAudit",
     "GmbAuditAction",
+    "GmbAuditFix",
+    "GmbAuditFixEvent",
     "GmbAuditSchedule",
     "GmbAutomationSettings",
     "GmbBusinessContext",

@@ -10,6 +10,7 @@ from fastapi import APIRouter
 
 from app.api.v1.audits import router as audits_router
 from app.api.v1.audit_center import router as audit_center_router
+from app.api.v1.audit_fixes import router as audit_fixes_router
 from app.api.v1.automation_settings import router as automation_settings_router
 from app.api.v1.business_context import router as business_context_router
 from app.api.v1.internal_users import router as internal_users_router
@@ -40,6 +41,7 @@ api_router.include_router(post_series_router, tags=["gmb-post-series"])
 # GMB-AUDIT-1: Google Business Profile deep audit.
 api_router.include_router(audits_router, tags=["gmb-audits"])
 api_router.include_router(audit_center_router, tags=["gmb-audit-center"])
+api_router.include_router(audit_fixes_router, tags=["gmb-audit-fixes"])
 # GMB-PHOTOS-1: owner business photos -> Google location media.
 api_router.include_router(location_photos_router, tags=["gmb-location-photos"])
 api_router.include_router(internal_users_router, tags=["internal-admin"])

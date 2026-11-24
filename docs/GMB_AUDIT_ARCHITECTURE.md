@@ -820,3 +820,178 @@ for public place data.
   `GMB_PLACES_ENABLED`, `GMB_PLACES_BASE_URL` (must be https, no query or credentials),
   `GMB_PLACES_TIMEOUT_SECONDS` (10), `GMB_PLACES_DAILY_REQUEST_BUDGET` (100).
 
+## 14. Business-description fixes (GMB-AUTOFIX-P2)
+
+Owner-approved changes to **one** Google profile field: the business description. **Disabled by default**
+(`GMB_FIX_ENABLED=false` in every environment). Live Google testing and enabling the flag are a separately
+authorised release activity: deploy, owner reconnect, a single live run on a Sendlo-owned test profile, then the
+flag. Owner decisions D1–D6 are recorded in `audits/AI_GMB_AUDIT_AUTOFIX_READINESS.md` §0.
+
+### 14.1 Pieces
+
+| Piece | Where | Notes |
+|---|---|---|
+| Google write | `GoogleBusinessProfileClient.patch_location_description` | `PATCH {business-information}/locations/{id}?updateMask=profile.description[&validateOnly=true]`, body `{"profile": {"description": …}}`. The mask is a constant (`DESCRIPTION_UPDATE_MASK`); only a bare `locations/{id}` resource is accepted; there is no generic field PATCH |
+| Read-back | `get_location_profile` | readMask `name,title,languageCode,categories,storefrontAddress,serviceArea,profile,metadata` (`metadata.hasPendingEdits` for Google's review) |
+| Tables | `gmb_audit_fixes`, `gmb_audit_fix_events` (migration `f7c2a9d4e1b6`, parent `e4d1b6c3a5f8`) | Additive, exact downgrade (tested) |
+| Proposals and decisions | `app/services/fix/service.py`, `app/api/v1/audit_fixes.py` | API side; reads Google once when a proposal is created, never writes |
+| Validator and AI | `app/services/fix/description.py` | Shared by AI output and owner text; never rewrites text |
+| Paid gate | `app/services/fix/entitlement.py` | Shared `entitlement:{user_id}` cache via `get_entitlement`, fail closed |
+| Worker | `app/workers/gmb_fix_worker.py` → `app/services/fix/executor.py` | The only Google writer for descriptions; DB polling, no RabbitMQ |
+
+### 14.2 Lifecycle
+
+```
+GENERATING ─► PROPOSED ─(owner consent)─► APPROVED ─► EXECUTING ─► APPLIED
+     │           │  │                         │           ├──► ACCEPTED_PENDING_GOOGLE ─► APPLIED | REVERTED_BY_GOOGLE | FAILED(pending_review_timeout)
+     ▼           │  └─► SUPERSEDED (regenerate) ▼          ├──► UNKNOWN ─(read only)─► APPLIED | APPROVED (requeue) | STALE
+   FAILED        ▼                          CANCELLED     ├──► STALE (Google value changed: never overwritten)
+             REJECTED / EXPIRED                           └──► FAILED (definitive, or attempts exhausted → owner retry)
+```
+
+Every transition appends an event (`from_status`, `to_status`, actor `OWNER|WORKER|SYSTEM`, value-free code).
+Events never contain profile text.
+
+### 14.3 Rules (confirmed owner decisions)
+
+- **Eligibility.** Only Action Center items for PRF_002–005 and REL_001–003. The location must be owned,
+  connected, verified and inside its content window. For those items, while the flag is on, the item's `fix.mode`
+  is `AI_PROPOSAL`; with the flag off it is exactly the P1 shape.
+- **Paid gate** (AI proposal creation and approval; never re-checked by the worker):
+  - active entitlement → allowed;
+  - missing or inactive → 403 `PLAN_REQUIRED`;
+  - Redis error, malformed or invalid entry → 503 `ENTITLEMENT_UNAVAILABLE`.
+
+  There is no extra staleness guard; the platform's semantics apply (trials and the 3-day past-due grace count as
+  active).
+- **Quota.** `GMB_FIX_PROPOSALS_PER_LOCATION_PER_MONTH` (default 20; 0 disables AI) per location per UTC
+  calendar month.
+  - Every provider call counts, including failures and regenerations. Owner text, edits, approval and execution
+    never count.
+  - Enforced by counting `ai_requested_at` rows in the same transaction as the insert, under
+    `SELECT … FOR UPDATE` on the location row. The unit is committed **before** the provider call.
+  - Limit reached → 429 `PROPOSAL_LIMIT_REACHED` with `resets_at`. Index `(gmb_location_id, ai_requested_at)`.
+- **Grounding.** Inputs are Google's name, categories, locality, service area, current description and language,
+  plus the owner's business context and active services. Customer review text is never an input.
+- **Validator** (AI output and owner text alike, again at approval and again in the worker):
+  - ≤ 750 characters;
+  - no URLs, emails, phone numbers or HTML;
+  - no promotional, ranking or superlative claims;
+  - not ≥ 30% capitals;
+  - every number must appear in the trusted facts;
+  - no keyword stuffing (locality more than twice, a repeated 3-word phrase, a word 5+ times);
+  - language consistency;
+  - no forbidden topics.
+
+  Rejected owner text → 422 with one `{code, field, message}` per rule. Rejected AI output → one more provider,
+  then FAILED (`validation_failed`).
+- **Same facts everywhere** (follow-up audit M3). Create, owner edit, approval and the worker all validate with
+  `validation_facts(...)`:
+  - a fresh `get_location_profile` read (name, categories, locality, service area, language), read and never
+    stored;
+  - the fix's recorded before-value as the current description;
+  - the owner's Sendlo context and services.
+
+  The same text therefore gets the same verdict at every step. If Google's facts can't be read (an error or a
+  malformed answer), the API refuses with 502 `FACTS_UNAVAILABLE` (nothing saved or approved) and the worker
+  defers without writing. A malformed read is never interpreted as "the description changed".
+- **Idempotent replay** (follow-up audit L1). A replayed `Idempotency-Key` is answered only after the action's
+  ownership and the location's eligibility, including a detached (deleted) account, have been checked again, and
+  only through the owner-scoped fix query.
+- **Approval.** Needs `expected_version`, `approved_value_hash` (SHA-256 of the normalised text the owner saw) and
+  `consent: true`. Stale version → 409 `VERSION_CONFLICT`; different text → 409 `VALUE_CHANGED`; expired proposal
+  → 409 `PROPOSAL_EXPIRED`. The consent record (`approved_by`, `approved_at`, `consent_text_version`, the hash) is
+  stored.
+- **Expiry.** Unapproved proposals expire after `GMB_FIX_PROPOSAL_MAX_AGE_DAYS` (7). An expired proposal cannot
+  be approved or executed.
+
+### 14.4 Execution and reconciliation (worker)
+
+**Claim.** APPROVED → EXECUTING with a lease token, `attempt_count + 1`. A partial unique index allows one
+EXECUTING fix per location.
+
+**Re-checks, before any Google call:**
+- the flag is on;
+- consent is recorded and the approved text matches its hash;
+- the update mask is the code constant;
+- the content window is open;
+- the location still belongs to the consenting user;
+- the account is not deleted (detached identity) and is connected;
+- the owner is not restricted (unknown restriction state → defer);
+- `google_location_resource` is present and within its window → otherwise `LOCATION_CONTENT_EXPIRED`;
+- the profile is verified.
+
+**Sequence:**
+1. Read the current description. If it equals the approved text → reconcile as applied (no write). If it differs
+   from `before_hash` → STALE (no write).
+2. Re-validate against fresh facts.
+3. `validateOnly=true`. A 400/422 → FAILED `google_rejected` (nothing changed).
+4. Set `google_request_started_at` and **commit**.
+5. PATCH.
+6. Read back.
+
+**Read-back outcomes:**
+
+| Read-back | Result |
+|---|---|
+| New value, no pending edits | APPLIED (content expiry = min(existing, applied + 30 d)) |
+| New value, pending edits | ACCEPTED_PENDING_GOOGLE, rechecked at 1 h / 6 h / daily up to 30 days |
+| Original value, pending edits | ACCEPTED_PENDING_GOOGLE |
+| Original value, no pending edits | Bounded requeue |
+| Anything else | STALE |
+
+After a pending period, Google settling on a different value is REVERTED_BY_GOOGLE, which is **never
+re-applied**.
+
+**Errors:**
+
+| Error | Result |
+|---|---|
+| 401 | One forced refresh and one retry |
+| `invalid_grant` | FAILED `google_auth_failed` (not retryable; the account is retired by the OAuth service) |
+| 403 / 404 / 400 | FAILED (definitive) |
+| 429 | Requeue at ≥ `Retry-After` |
+| 5xx / timeout / transport **after the marker** | UNKNOWN, resolved only by reading |
+| Same, before the marker | Requeue with backoff (60 s, 120 s, 240 s) |
+| Sendlo OAuth client misconfiguration (`invalid_client`, redirect mismatch, …) | Requeue with backoff, recorded as `google_oauth_configuration` in the event log: nothing was sent, and the grant and consent stay valid. On exhaustion it follows the next row, never a permanent failure (follow-up audit L2) |
+| Attempts exhausted (`GMB_FIX_MAX_ATTEMPTS` = 3) | FAILED `attempts_exhausted` (owner may retry the same consented text) |
+
+**Edit budget.** Every Google write request (validateOnly included) takes one unit of a Redis per-location
+budget: ≤ `GMB_FIX_EDITS_PER_MINUTE_PER_LOCATION` (6; Google allows 10). Exhausted, or Redis down → defer without
+spending an attempt.
+
+**Sweeps** (every pass, flag on or off, no Google call):
+- PROPOSED past expiry → EXPIRED;
+- APPROVED with expired content → EXPIRED;
+- GENERATING older than `GMB_FIX_GENERATION_TIMEOUT_SECONDS` → FAILED `generation_interrupted` (its quota unit
+  stays spent);
+- dead leases → APPROVED (or UNKNOWN if the write marker is set);
+- content clearing at `content_expires_at` (values nulled, hashes kept);
+- metadata deletion at `metadata_expires_at` (never an active fix; events cascade).
+
+**After APPLIED.** One ordinary audit is queued (when none is running) so the Action Center can mark the item
+VERIFIED_FIXED.
+
+### 14.5 Retention and account deletion
+
+- **Content** (`before_value`, `proposed_value`, `approved_value`) lives ≤ 30 days
+  (`GMB_FIX_CONTENT_RETENTION_DAYS`). Reads hide it the moment it expires (`content_available: false`), before
+  the sweep runs. Hashes are kept.
+- **Metadata and events:** 12 months (`GMB_FIX_METADATA_RETENTION_DAYS`), subject to legal/privacy review.
+- **Account deletion** (account-deletion decision D6, history retained, access removed):
+  - `gmb_audit_fixes` and `gmb_audit_fix_events` are in `_RETAINED_TABLES` (counted, never deleted);
+  - open fixes (GENERATING, PROPOSED, APPROVED, STALE, UNKNOWN) → CANCELLED `ACCOUNT_DELETED`, one event each;
+  - EXECUTING / ACCEPTED_PENDING_GOOGLE are left to the worker, which fails them (`account_deleted`) with no
+    Google call, because the credentials are destroyed;
+  - fix reads exclude a detached (deleted) account, so neither the deleted identity, even with an unexpired
+    access token, nor a newly registered user reaches retained fixes;
+  - **every** `gmb` table has exactly one explicit policy in `admin_purge_service.TABLE_DELETION_POLICY` (follow-up
+    audit M2): RETAINED, STOPPED, DELETED, CHILD_OF(parent) or EXEMPT(reason);
+  - a test asserts the policy's keys equal the schema's tables, that child links cascade, that exemptions carry a
+    reason, that every retained table is counted in the deletion report, and that the stop step touches exactly
+    the STOPPED tables;
+  - `gmb_post_series_create_keys` and `gmb_location_photo_batches` are RETAINED and counted. Their retention
+    behaviour is unchanged; previously they were retained but not reported;
+  - child tables without their own `gmb_location_id` (e.g. `gmb_post_google_actions`, `gmb_audit_fix_events`) are
+    now counted through their parent, where they were previously reported as 0.
+- **Location cascade:** deleting a location removes its fixes and events, like audits and actions.

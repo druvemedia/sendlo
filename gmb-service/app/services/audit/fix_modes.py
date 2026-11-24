@@ -35,6 +35,10 @@ GUIDED_EXISTING = "GUIDED_EXISTING"
 MANUAL_OUTSIDE = "MANUAL_OUTSIDE"
 NONE = "NONE"
 MODES = (GUIDED_EXISTING, MANUAL_OUTSIDE, NONE)
+#: GMB-AUTOFIX-P2: reported INSTEAD of the static mode for the description checks, only while GMB_FIX_ENABLED.
+#: Never part of the static table (which stays the source of truth whenever the flag is off).
+AI_PROPOSAL = "AI_PROPOSAL"
+AI_PROPOSAL_CHECKS = frozenset({"PRF_002", "PRF_003", "PRF_004", "PRF_005", "REL_001", "REL_002", "REL_003"})
 
 #: Google's own entry point for managing a Business Profile (a fixed, public URL — never a per-location link).
 GOOGLE_BUSINESS_PROFILE_URL = "https://business.google.com/"
@@ -339,6 +343,11 @@ def fix_metadata(check_id: str, settings) -> dict:
     manual = None
     if spec.guidance is not None:
         manual = {"key": spec.guidance, "url": GOOGLE_BUSINESS_PROFILE_URL, "steps": list(GUIDANCE[spec.guidance])}
+    if check_id in AI_PROPOSAL_CHECKS and getattr(settings, "gmb_fix_enabled", False) is True:
+        # GMB-AUTOFIX-P2 (only while GMB_FIX_ENABLED): Sendlo can draft a description (AI or owner-written) and,
+        # after the owner approves the exact text, publish it. The manual steps stay as the alternative.
+        return {"mode": AI_PROPOSAL, "workflow": None, "manual": manual,
+                "proposal": {"kind": "DESCRIPTION", "sources": ["AI", "OWNER"]}}
     return {"mode": mode, "workflow": workflow, "manual": manual}
 
 

@@ -16,14 +16,14 @@ Related: [configuration reference](configuration-reference.md) ·
 
 ## 1. Process inventory (`docker-compose.yml`)
 
-49 Compose services:
+50 Compose services:
 
 | Kind | Count | Names |
 |---|---|---|
 | Infrastructure | 4 | `postgres` (16-alpine), `redis` (7-alpine, AOF on), `rabbitmq` (3.13-management), `minio` (pinned release) |
 | Edge | 1 | `nginx` (1.27-alpine). The only port published in production mode: `${NGINX_HTTP_PORT:-8010}:80` |
 | HTTP APIs | 12 | `auth-service`, `instagram-service`, `automation-service`, `webhook-service`, `payment-service`, `analytics-service`, `admin-service`, `usage-service`, `notification-service`, `gmb-service`, `whatsapp-service`, `review-service` |
-| Workers | 32 | Listed with roles in [00-current-state §5](../architecture/00-current-state.md#5-background-workers) |
+| Workers | 33 | Listed with roles in [00-current-state §5](../architecture/00-current-state.md#5-background-workers) |
 
 - Every API container runs `uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers
   --forwarded-allow-ips=*` (each service's `Dockerfile`). Read §6.3 before relying on client IPs.
@@ -77,7 +77,7 @@ Migration heads at `ee0f90d` (parsed from `alembic/versions/*.py`; every service
 | analytics-service | 1 | `a0e1c9f3b2d4` |
 | auth-service | 5 | `7527306e842a` (added 2026-10-14, `auth.user_identities`; production was still at `c2e6f4a8d915` on 2026-10-14) |
 | automation-service | 11 | `d3a6f8c2b715` |
-| gmb-service | 31 | `a9d4e2f7c1b3` |
+| gmb-service | 35 | `f7c2a9d4e1b6` (GMB-AUTOFIX-P2, additive; parent `e4d1b6c3a5f8`) |
 | instagram-service | 19 | `e8f2a4c6b910` |
 | notification-service | 6 | `c3d8f6a1b524` |
 | payment-service | 12 | `a4c8e1f9d372` |
@@ -256,6 +256,28 @@ creator/public deletion endpoint and the hosted page return 404.
     `e3c9a5b2d4f7`, gmb `e4d1b6c3a5f8`, whatsapp `e5e2c7d4b6a9`, notification `e6f3d8e5c7b1`.
   - All additive. Apply them before starting the new code and the worker.
 
+### 5.2 GMB description fixes (`gmb-fix-worker`, GMB-AUTOFIX-P2)
+
+- **Off by default.** With `GMB_FIX_ENABLED=false` the worker only runs retention sweeps (proposal expiry,
+  content clearing at ≤ 30 days, metadata deletion at 12 months) and makes **no Google call**. Enabling it is a
+  separately authorised release step.
+- **Health:**
+  - heartbeat as other workers;
+  - logs `gmb_fix.item_processed` / `gmb_fix.executed` (fix id, status, code; never profile text) and
+    `gmb_fix.retention`.
+- **Stuck states:**
+
+  | State | What it means | What resolves it |
+  |---|---|---|
+  | `UNKNOWN` | Google may have applied the write | Resolved by READING only, never by re-sending |
+  | `ACCEPTED_PENDING_GOOGLE` | Google is reviewing the edit | Rechecked for up to 30 days, then `FAILED pending_review_timeout` |
+  | `EXECUTING` older than `GMB_FIX_CLAIM_TTL_SECONDS` | The worker died | Re-queued, or moved to `UNKNOWN` if the write marker was set |
+
+- **Never do by hand:**
+  - re-send a fix in `UNKNOWN`, `STALE` or `REVERTED_BY_GOOGLE`;
+  - edit `approved_value` (the worker refuses a value whose hash no longer matches the recorded consent).
+- **Account deletion:** open fixes become `CANCELLED` / `ACCOUNT_DELETED`; rows are retained (D6).
+
 ## 6. Cross-cutting behaviour on-call should know
 
 ### 6.1 Request IDs and logs
@@ -316,6 +338,7 @@ creator/public deletion endpoint and the hosted page return 404.
 | Creator gets `403 EMAIL_NOT_VERIFIED`/`PHONE_NOT_VERIFIED`/… on `/automation/*` right after verifying | `capability-cache-consumer` lag or DLQ. Recovery: `rebuild_capability_cache` (§1). |
 | WhatsApp send stuck `QUEUED`/`SENDING` | `whatsapp-outbound-worker` heartbeat and logs. Stale `SENDING` claims become `UNKNOWN` by design (see [integration ch12](../frontend-integration/12-whatsapp-service.md)). |
 | GMB scheduled post/series did not fire | `gmb-post-schedule-worker` / `gmb-post-series-worker` logs. Check `GMB_POST_AUTO_APPROVAL_ENABLED` and the location's Content-expiry margin (configuration reference). |
+| A GMB description fix stays `UNKNOWN` / `ACCEPTED_PENDING_GOOGLE` | Expected while Google decides (§5.2). Check `gmb-fix-worker` logs for the fix id; never re-send it by hand. |
 | All authenticated calls to one service return 401 | That service's `JWT_*` settings differ from auth-service's ([configuration reference §3](configuration-reference.md#3-settings-that-must-agree-across-services)). |
 | Every admin action against one service returns 401 | `ADMIN_SERVICE_CREDENTIAL` mismatch between admin-service and that service. |
 | `/health` 200 but `data.status: degraded` | Look at `data.dependencies`. Container health will still say healthy (§5). |

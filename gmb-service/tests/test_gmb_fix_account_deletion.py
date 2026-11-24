@@ -1,0 +1,334 @@
+"""GMB-AUTOFIX-P2 x account deletion (account-deletion decision D6, 2026-11-06: retain history, remove access).
+
+Real app + Postgres/Redis, fake Google only. Proves:
+  * open fixes are CANCELLED (`ACCOUNT_DELETED`) with one event each; nothing is deleted; counts are reported;
+  * EXECUTING / pending fixes are left to the worker, which then fails them with no Google call;
+  * neither the deleted identity nor a newly registered user (even re-connecting the same Google identity) can
+    reach the retained fixes;
+  * audit M2: EVERY table of the `gmb` schema has exactly one explicit deletion policy
+    (`admin_purge_service.TABLE_DELETION_POLICY`): RETAINED / STOPPED / DELETED / CHILD_OF(parent) /
+    EXEMPT(reason); child links cascade; every retained table is counted in the deletion report; the stop step
+    touches exactly the STOPPED tables;
+  * `gmb_post_series_create_keys` and `gmb_location_photo_batches` are retained AND counted; a new identity
+    cannot replay an old user's idempotency key; location / series deletion cascades the expected children.
+"""
+
+from __future__ import annotations
+
+import inspect
+import re
+import uuid
+from datetime import datetime, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import delete, func, select
+
+from app.api.v1.post_series import series_create_rate_limit
+from app.db.session import database
+from app.main import app
+from app.models.base import Base
+from app.models.gmb_audit_fix import GmbAuditFix, GmbAuditFixEvent
+from app.models.gmb_location import GmbLocation
+from app.models.gmb_location_photo import GmbLocationPhotoBatch
+from app.models.gmb_post_series import GmbPostSeries, GmbPostSeriesCreateKey, GmbPostSeriesOccurrence
+from app.repositories.gmb_post_series_repository import GmbPostSeriesRepository
+from app.services import admin_purge_service as purge_module
+from app.services.admin_purge_service import (
+    _REPORTED_SEPARATELY,
+    _RETAINED_TABLES,
+    DELETED,
+    RETAINED,
+    STOPPED,
+    TABLE_DELETION_POLICY,
+    AdminPurgeService,
+    ChildOf,
+    Exempt,
+)
+from app.services.series_idempotency import key_hash
+from tests.fix_test_utils import (
+    API,
+    FixFakeGoogle,
+    _auth_header,
+    _cleanup,
+    _seed,
+    approve,
+    create,
+    events,
+    fix_row,
+    grant_plan,
+    install,
+    run,
+    seed_action,
+    set_fix,
+    uninstall,
+    worker_pass,
+)
+
+OWNER_TEXT = "Skyra Dental is a dentist in Badlapur offering family dental care."
+SERIES_BODY = {"frequency_unit": "DAY", "interval": 1, "local_time": "09:00", "time_zone": "UTC",
+               "start_date": str(datetime.now(timezone.utc).date())}
+
+
+class _RevokeOnly:
+    def __init__(self) -> None:
+        self.revoked: list[str] = []
+
+    async def revoke_token_for_deletion(self, *, token: str) -> str:
+        self.revoked.append(token)
+        return "revoked"
+
+
+def _purge(client: TestClient, user_id: uuid.UUID) -> dict:
+    async def _impl():
+        async with database.session_scope() as session:
+            return await AdminPurgeService(session=session, google_client=_RevokeOnly()).purge_user(user_id)
+
+    return run(client, _impl)
+
+
+def _schema_tables() -> dict:
+    schema = Base.metadata.schema
+    return {t.name: t for t in Base.metadata.tables.values() if t.schema == schema}
+
+
+def test_every_gmb_table_has_exactly_one_explicit_deletion_policy():
+    """Exact equality, both ways: a NEW table without a classification fails, and a classification for a table
+    that no longer exists fails. No allowlists, no heuristics about which columns a table has."""
+    tables, policy = set(_schema_tables()), set(TABLE_DELETION_POLICY)
+    assert tables - policy == set(), f"tables without a deletion policy: {sorted(tables - policy)}"
+    assert policy - tables == set(), f"policies for tables that do not exist: {sorted(policy - tables)}"
+    for name, kind in TABLE_DELETION_POLICY.items():
+        assert kind in (RETAINED, STOPPED, DELETED) or isinstance(kind, (ChildOf, Exempt)), name
+
+
+def test_child_of_requires_an_on_delete_cascade_foreign_key_to_a_classified_parent():
+    tables = _schema_tables()
+    children = {n: k for n, k in TABLE_DELETION_POLICY.items() if isinstance(k, ChildOf)}
+    assert children, "the policy declares at least one child table"
+    for name, kind in children.items():
+        assert kind.parent in TABLE_DELETION_POLICY, f"{name}: parent {kind.parent} is not classified"
+        parent_policy = TABLE_DELETION_POLICY[kind.parent]
+        assert parent_policy in (RETAINED, STOPPED, DELETED), f"{name}: parent must be retained/stopped/deleted"
+        fks = [fk for fk in tables[name].foreign_keys if fk.column.table.name == kind.parent]
+        assert fks and all((fk.ondelete or "").upper() == "CASCADE" for fk in fks), \
+            f"{name}: needs an ON DELETE CASCADE foreign key to {kind.parent}"
+
+
+def test_every_exemption_carries_a_meaningful_reason():
+    for name, kind in TABLE_DELETION_POLICY.items():
+        if isinstance(kind, Exempt):
+            reason = (kind.reason or "").strip()
+            assert len(reason) >= 40 and not re.fullmatch(r"(?i)(tbd|todo|n/?a|none|exempt).*", reason), name
+
+
+def test_every_retained_stopped_or_child_table_is_in_the_deletion_report():
+    expected = {n for n, k in TABLE_DELETION_POLICY.items()
+                if (k in (RETAINED, STOPPED) or isinstance(k, ChildOf)) and n not in _REPORTED_SEPARATELY}
+    assert set(_RETAINED_TABLES) == expected
+    assert {"gmb_post_series_create_keys", "gmb_location_photo_batches"} <= set(_RETAINED_TABLES)
+    assert TABLE_DELETION_POLICY["gmb_post_series_create_keys"] == RETAINED
+    assert TABLE_DELETION_POLICY["gmb_location_photo_batches"] == RETAINED
+    for name in _REPORTED_SEPARATELY:
+        assert TABLE_DELETION_POLICY[name] in (RETAINED, STOPPED)
+    # Names that never existed are gone from the policy (they were in the old allowlist).
+    assert "gmb_post_image_jobs" not in TABLE_DELETION_POLICY and "gmb_review_media" not in TABLE_DELETION_POLICY
+
+
+def test_the_deletion_step_touches_exactly_the_stopped_and_deleted_tables():
+    """Static guard on the purge code: the 'stop future actions' block and the fix cancellation name only
+    STOPPED (or their CHILD_OF) tables, and every STOPPED table is named there (gmb_accounts is handled by the
+    credential/identity steps on the ORM model); every DELETED table is deleted by step 5."""
+    source = inspect.getsource(purge_module.AdminPurgeService)
+    stop_block = source[source.index("# 4. Stop future actions"):source.index("# 5. Transient OAuth state only.")]
+    stop_block += source[source.index("async def _cancel_open_fixes"):]
+    named = set(re.findall(r'_t\("(\w+)"\)', stop_block))
+    named |= set(re.findall(r'"(gmb_\w+_automation_consents)"', stop_block))
+    stopped = {n for n, k in TABLE_DELETION_POLICY.items() if k == STOPPED}
+    children = {n for n, k in TABLE_DELETION_POLICY.items() if isinstance(k, ChildOf)}
+    assert named <= stopped | children, f"stop step touches unclassified tables: {sorted(named - stopped - children)}"
+    assert stopped - {"gmb_accounts"} <= named, f"STOPPED but never stopped: {sorted(stopped - {'gmb_accounts'} - named)}"
+    step5 = source[source.index("# 5. Transient OAuth state only."):source.index("# 6. Retention record")]
+    for name, kind in TABLE_DELETION_POLICY.items():
+        if kind == DELETED:
+            assert f'_t("{name}")' in step5 and "delete(" in step5, name
+
+
+@pytest.fixture()
+def w(monkeypatch):
+    owner, g = uuid.uuid4(), FixFakeGoogle()
+    loc = _seed(owner, g)
+    redis = install(monkeypatch, g)
+    app.dependency_overrides[series_create_rate_limit] = lambda: None
+    try:
+        with TestClient(app) as client:
+            yield {"client": client, "owner": owner, "loc": loc, "g": g, "redis": redis}
+    finally:
+        app.dependency_overrides.pop(series_create_rate_limit, None)
+        uninstall()
+        _cleanup(loc)
+
+
+def test_deletion_cancels_open_fixes_retains_everything_and_blocks_access(w):
+    c, owner, loc = w["client"], w["owner"], w["loc"]
+    grant_plan(c, w["redis"], owner)
+    proposed = create(c, owner, seed_action(c, owner, loc, "PRF_002"), source="OWNER", text=OWNER_TEXT).json()["data"]["fix"]
+    approved = approve(c, owner, create(c, owner, seed_action(c, owner, loc, "PRF_003")).json()["data"]["fix"]).json()["data"]
+    executing = approve(c, owner, create(c, owner, seed_action(c, owner, loc, "PRF_004")).json()["data"]["fix"]).json()["data"]
+    set_fix(c, executing["id"], status="EXECUTING", claim_token=uuid.uuid4())
+    applied = create(c, owner, seed_action(c, owner, loc, "PRF_005")).json()["data"]["fix"]
+    set_fix(c, applied["id"], status="APPLIED")
+
+    result = _purge(c, owner)
+
+    assert result["future_actions_stopped"]["fixes_cancelled"] == 2
+    for fid in (proposed["id"], approved["id"]):
+        row = fix_row(c, fid)
+        assert row.status == "CANCELLED" and row.failure_code == "ACCOUNT_DELETED"
+        assert events(c, fid)[-1][1:] == ("CANCELLED", "SYSTEM", "ACCOUNT_DELETED")
+    assert fix_row(c, executing["id"]).status == "EXECUTING"  # left to the worker
+    assert fix_row(c, applied["id"]).status == "APPLIED"  # history untouched
+    counts = result["retained"]["counts"]
+    assert counts["gmb_audit_fixes"] == 4 and counts["gmb_audit_fix_events"] >= 8
+
+    async def _count():
+        async with database.session_scope() as s:
+            return await s.scalar(select(func.count()).select_from(GmbAuditFix)
+                                  .where(GmbAuditFix.gmb_location_id == uuid.UUID(loc)))
+
+    assert run(c, _count) == 4  # nothing deleted
+
+    # The deleted identity sees nothing (its account is detached) …
+    h = _auth_header(owner)
+    assert c.get(f"{API}/fixes/{applied['id']}", headers=h).status_code == 404
+    assert c.get(f"{API}/locations/{loc}/fixes", headers=h).status_code == 404
+
+    # … the worker fails the in-flight fix without any Google call (credentials are destroyed) …
+    set_fix(c, executing["id"], status="APPROVED", claim_token=None)
+    w["g"].fix_calls.clear()
+    worker_pass(c, w["g"])
+    assert fix_row(c, executing["id"]).failure_code == "account_deleted" and w["g"].fix_calls == []
+
+    # … and a second purge is a no-op.
+    again = _purge(c, owner)
+    assert again["future_actions_stopped"]["fixes_cancelled"] == 0
+
+
+def test_a_new_registration_with_the_same_google_identity_inherits_no_fixes(monkeypatch):
+    owner, g = uuid.uuid4(), FixFakeGoogle()
+    loc = _seed(owner, g)
+    redis = install(monkeypatch, g)
+    new_user, new_loc = uuid.uuid4(), None
+    try:
+        with TestClient(app) as c:
+            grant_plan(c, redis, owner)
+            fix = create(c, owner, seed_action(c, owner, loc), source="OWNER", text=OWNER_TEXT).json()["data"]["fix"]
+            _purge(c, owner)
+        new_loc = _seed(new_user, g)  # the same Google identity connects again under a NEW Sendlo user
+        with TestClient(app) as c:
+            h = _auth_header(new_user)
+            assert new_loc != loc  # a new account row and new locations, not the retained ones
+            assert c.get(f"{API}/fixes/{fix['id']}", headers=h).status_code == 404
+            assert c.get(f"{API}/locations/{loc}/fixes", headers=h).status_code == 404
+            assert c.get(f"{API}/locations/{new_loc}/fixes", headers=h).json()["data"] == []
+            assert c.get(f"{API}/fixes/{fix['id']}", headers=_auth_header(owner)).status_code == 404
+    finally:
+        uninstall()
+        _cleanup(loc)
+        if new_loc:
+            _cleanup(new_loc)
+
+
+# ======================================================================== audit M2: the two reclassified tables
+def _series_create(client: TestClient, owner: uuid.UUID, loc: str, key: str):
+    return client.post(f"/api/v1/gmb/locations/{loc}/post-series", json=SERIES_BODY,
+                       headers=_auth_header(owner) | {"Idempotency-Key": key})
+
+
+def _drop_series(client: TestClient, loc: str) -> None:
+    """`gmb_post_series` has no ON DELETE CASCADE from locations (pre-existing), so remove series first."""
+    async def _impl():
+        async with database.session_scope() as s:
+            lid = uuid.UUID(loc)
+            await s.execute(delete(GmbPostSeriesOccurrence).where(GmbPostSeriesOccurrence.gmb_location_id == lid))
+            await s.execute(delete(GmbPostSeries).where(GmbPostSeries.gmb_location_id == lid))
+
+    run(client, _impl)
+
+
+def _count(client: TestClient, model, **where) -> int:
+    async def _impl():
+        async with database.session_scope() as s:
+            stmt = select(func.count()).select_from(model)
+            for col, val in where.items():
+                stmt = stmt.where(getattr(model, col) == val)
+            return await s.scalar(stmt)
+
+    return run(client, _impl)
+
+
+def _add_photo_batch(client: TestClient, owner: uuid.UUID, loc: str) -> None:
+    async def _impl():
+        async with database.session_scope() as s:
+            s.add(GmbLocationPhotoBatch(gmb_location_id=uuid.UUID(loc), created_by_user_id=owner, category="EXTERIOR",
+                                        file_count=1))
+
+    run(client, _impl)
+
+
+def test_create_keys_and_photo_batches_are_retained_and_counted_and_a_new_identity_cannot_replay(w):
+    c, owner, loc = w["client"], w["owner"], w["loc"]
+    key = str(uuid.uuid4())
+    try:
+        first = _series_create(c, owner, loc, key)
+        assert first.status_code == 200, first.text
+        _add_photo_batch(c, owner, loc)
+
+        result = _purge(c, owner)
+
+        counts = result["retained"]["counts"]
+        assert counts["gmb_post_series_create_keys"] == 1  # retained AND counted (audit M2)
+        assert counts["gmb_location_photo_batches"] == 1
+        assert _count(c, GmbPostSeriesCreateKey, gmb_location_id=uuid.UUID(loc)) == 1  # nothing deleted (D6)
+        assert _count(c, GmbLocationPhotoBatch, gmb_location_id=uuid.UUID(loc)) == 1
+
+        # A NEW identity with the same Idempotency-Key and the same body: no replay of the old response.
+        newcomer = uuid.uuid4()
+        replay = _series_create(c, newcomer, loc, key)
+        assert replay.status_code == 404  # not their location: nothing is replayed or created
+        assert _count(c, GmbPostSeries, gmb_location_id=uuid.UUID(loc)) == 1
+
+        async def _lookup():
+            async with database.session_scope() as s:
+                return await GmbPostSeriesRepository(s).get_create_key(
+                    user_id=newcomer, location_id=uuid.UUID(loc), key_hash=key_hash(key))
+
+        assert run(c, _lookup) is None  # the record's scope includes the user: another identity can't match it
+    finally:
+        _drop_series(c, loc)
+
+
+def test_series_and_location_deletion_cascade_their_children(w):
+    c, owner, loc = w["client"], w["owner"], w["loc"]
+    grant_plan(c, w["redis"], owner)
+    try:
+        assert _series_create(c, owner, loc, str(uuid.uuid4())).status_code == 200
+        _add_photo_batch(c, owner, loc)
+        fix = create(c, owner, seed_action(c, owner, loc), source="OWNER", text=OWNER_TEXT).json()["data"]["fix"]
+        assert _count(c, GmbAuditFixEvent, fix_id=uuid.UUID(fix["id"])) >= 1
+
+        # Series deletion cascades its create-key record (FK series_id ON DELETE CASCADE).
+        _drop_series(c, loc)
+        assert _count(c, GmbPostSeriesCreateKey, gmb_location_id=uuid.UUID(loc)) == 0
+
+        # Location deletion cascades photo batches, fixes and (through the fix) fix events.
+        async def _delete_location():
+            async with database.session_scope() as s:
+                await s.execute(delete(GmbLocation).where(GmbLocation.id == uuid.UUID(loc)))
+
+        run(c, _delete_location)
+        assert _count(c, GmbLocationPhotoBatch, gmb_location_id=uuid.UUID(loc)) == 0
+        assert _count(c, GmbAuditFix, gmb_location_id=uuid.UUID(loc)) == 0
+        assert _count(c, GmbAuditFixEvent, fix_id=uuid.UUID(fix["id"])) == 0
+    finally:
+        _drop_series(c, loc)

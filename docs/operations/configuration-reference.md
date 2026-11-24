@@ -63,6 +63,7 @@ Defaults are the **code** defaults. A deployment's `.env` may differ.
 | `GMB_AUDIT_VERIFICATION_ENABLED`, `GMB_AUDIT_PLACE_ACTIONS_ENABLED` | gmb | `true` | Off: those audit collectors are skipped. |
 | `GMB_AUDIT_SCHEDULES_ENABLED` | gmb | `false` | Off: creating/resuming a schedule returns `409 SCHEDULES_DISABLED`; the worker queues no scheduled runs; existing schedules are untouched. |
 | `GMB_PLACES_ENABLED` | gmb | `false` | Off: the Places client refuses before any network call. A key being present does not enable it. No caller exists yet. |
+| `GMB_FIX_ENABLED` | gmb | `false` | Off: fix proposals cannot be created, edited, approved or retried (409 `FIX_DISABLED`); the Action Center never reports `AI_PROPOSAL`; `gmb-fix-worker` runs only retention sweeps and makes **no Google call**. Reads, reject and cancel stay available. Enabling it is a separately authorised release step (deploy, owner reconnect, a live run on a Sendlo-owned test profile). |
 | `REVIEW_AI_PROVIDER` | review | `none` | `template`/`none` select built-in behaviour. Enabled rows in `review.ai_provider_configs` with a matching env key engage the real `ProviderRouter` regardless (authoritative). |
 | `REVIEW_QUESTIONNAIRE_AI_PROVIDER` | review | `template` | `none` disables questionnaire draft generation. Config-time only; never used in the public customer flow. |
 | `REVIEW_AI_PROVIDER_ZERO_RETENTION` | review | `false` | Assertion only. The app cannot enforce provider-side retention. |
@@ -289,7 +290,7 @@ Source: [`automation-service/app/core/config.py`](../../automation-service/app/c
 | `REQUIRE_INSTAGRAM_CONNECTION` | bool | `true` |  | yes |
 | `CAPABILITY_EVENTS_QUEUE` | str | `"capability_events"` |  | yes |
 
-### `gmb-service` — 185 service-specific settings (81 absent from `.env.example`)
+### `gmb-service` — 202 service-specific settings (90 absent from `.env.example`)
 
 Source: [`gmb-service/app/core/config.py`](../../gmb-service/app/core/config.py) (each field's comment there explains what it controls).
 
@@ -489,6 +490,23 @@ Source: [`gmb-service/app/core/config.py`](../../gmb-service/app/core/config.py)
 | `GMB_PLACES_BASE_URL` | str | `"https://places.googleapis.com/v1"` |  | yes |
 | `GMB_PLACES_TIMEOUT_SECONDS` | float | `10.0` |  | yes |
 | `GMB_PLACES_DAILY_REQUEST_BUDGET` | int | `100` |  | yes |
+| `GMB_FIX_ENABLED` | bool | `false` |  | yes |
+| `GMB_FIX_PROPOSALS_PER_LOCATION_PER_MONTH` | int | `20` |  | yes |
+| `GMB_FIX_CONTENT_RETENTION_DAYS` | int | `30` |  | yes |
+| `GMB_FIX_METADATA_RETENTION_DAYS` | int | `365` |  | yes |
+| `GMB_FIX_PROPOSAL_MAX_AGE_DAYS` | int | `7` |  | yes |
+| `GMB_FIX_MAX_ATTEMPTS` | int | `3` |  | yes |
+| `GMB_FIX_AI_PROVIDER` | str | `"template"` |  | yes |
+| `GMB_FIX_AI_PROVIDER_TIMEOUT_SECONDS` | float | `30.0` |  | no |
+| `GMB_FIX_AI_CHAIN_TIMEOUT_SECONDS` | float | `60.0` |  | no |
+| `GMB_FIX_AI_MAX_OUTPUT_TOKENS` | int | `800` |  | no |
+| `GMB_FIX_EDITS_PER_MINUTE_PER_LOCATION` | int | `6` |  | yes |
+| `GMB_FIX_POLL_INTERVAL_SECONDS` | float | `10.0` |  | no |
+| `GMB_FIX_BATCH_SIZE` | int | `10` |  | no |
+| `GMB_FIX_CLAIM_TTL_SECONDS` | int | `300` |  | no |
+| `GMB_FIX_GENERATION_TIMEOUT_SECONDS` | int | `600` |  | no |
+| `GMB_FIX_PENDING_RECHECK_DAYS` | int | `30` |  | no |
+| `GMB_FIX_CREATE_RATE_LIMIT_PER_MINUTE` | int | `10` |  | no |
 | `REVIEW_SERVICE_URL` | str | `"http://review-service:8000"` |  | yes |
 | `REVIEW_SERVICE_CALL_TIMEOUT_SECONDS` | float | `10.0` |  | yes |
 | `REVIEW_SERVICE_CONFIG_CACHE_TTL_SECONDS` | float | `60.0` |  | yes |
