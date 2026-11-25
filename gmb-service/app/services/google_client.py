@@ -1423,6 +1423,69 @@ class GoogleBusinessProfileClient:
             classify_invalid_request=True,
         )
 
+    # ------------------------------------------------------------------
+    # GMB-AUTOFIX-P3.1: services (`serviceItems`) — read and write, for the fix worker only.
+    #
+    # Google's reference (`locations.patch`) does not say how a repeated field is updated; Sendlo treats an
+    # `updateMask=serviceItems` PATCH as REPLACING THE WHOLE LIST (the approved readiness assessment), so the only
+    # safe body is the complete current list plus owner-approved additions, built by the fix layer from a fresh
+    # read (P3.2). This client therefore:
+    #   * writes only `serviceItems` (constant mask; no generic field patch);
+    #   * refuses an EMPTY list outright — sending one would wipe every service on the profile;
+    #   * sends the items exactly as given (no reordering, normalising or dropping of unknown fields).
+    # ------------------------------------------------------------------
+    SERVICE_ITEMS_UPDATE_MASK = "serviceItems"
+    # The services list itself, `metadata` (`canModifyServiceList`, `hasPendingEdits`), the categories (a
+    # structured item's serviceTypeId and a free-form item's category must match them) and the language.
+    _SERVICES_FIX_READ_MASK = "name,languageCode,categories,serviceItems,metadata"
+
+    async def get_location_services(self, *, access_token: str, location_resource: str) -> dict:
+        """`locations.get` with `_SERVICES_FIX_READ_MASK`; `location_resource` must be the BARE `locations/{id}`
+        form. Read-only. An absent `serviceItems` key means the profile lists no services."""
+        if not re.fullmatch(r"locations/[^/?#\s]+", location_resource or ""):
+            raise ValueError("location_resource must be the bare 'locations/{id}' form")
+        url = f"{self._settings.gmb_business_information_base_url}/{location_resource}"
+        return await self._request(
+            "GET",
+            url,
+            params={"readMask": self._SERVICES_FIX_READ_MASK},
+            headers=self._auth_headers(access_token),
+            classify_errors=True,
+        )
+
+    async def patch_location_service_items(
+        self, *, access_token: str, location_resource: str, service_items: list[dict], validate_only: bool
+    ) -> dict:
+        """`PATCH {business_information_base_url}/{locations/id}?updateMask=serviceItems[&validateOnly=true]`
+        (`locations.patch`, scope `business.manage`) with body `{"serviceItems": [...]}` — the COMPLETE list.
+
+        Same error contract as `patch_location_description`: a 400/422 is a DEFINITIVE rejection
+        (`GoogleInvalidRequestError`); 401/403/404/429 raise their classified types; a 5xx, timeout or transport
+        error raises a plain `ExternalServiceException`, which the caller must treat as AMBIGUOUS for the real
+        PATCH (Google may have replaced the list). `validate_only=True` asks Google to validate without updating.
+
+        Refuses (ValueError, nothing sent): a non-bare resource, a non-list, an EMPTY list, or any item that is not
+        a JSON object."""
+        if not re.fullmatch(r"locations/[^/?#\s]+", location_resource or ""):
+            raise ValueError("location_resource must be the bare 'locations/{id}' form")
+        if not isinstance(service_items, list) or not service_items:
+            raise ValueError("service_items must be a non-empty list (an empty list would remove every service)")
+        if not all(isinstance(item, dict) for item in service_items):
+            raise ValueError("every service item must be an object")
+        url = f"{self._settings.gmb_business_information_base_url}/{location_resource}"
+        params = {"updateMask": self.SERVICE_ITEMS_UPDATE_MASK}
+        if validate_only:
+            params["validateOnly"] = "true"
+        return await self._request(
+            "PATCH",
+            url,
+            params=params,
+            json={"serviceItems": service_items},
+            headers=self._auth_headers(access_token),
+            classify_errors=True,
+            classify_invalid_request=True,
+        )
+
     async def get_google_updated(self, *, access_token: str, location_resource: str) -> dict:
         """`GET {bare}:getGoogleUpdated` -> `{location, diffMask, pendingMask}`:
         `diffMask` names fields where what Google serves differs from the

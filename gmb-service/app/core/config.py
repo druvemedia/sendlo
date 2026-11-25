@@ -717,6 +717,11 @@ class Settings(BaseServiceSettings):
     # Action Center never offers AI_PROPOSAL, and the worker never calls Google. Reads, reject and cancel stay
     # available so an owner can always see and stop their own fixes.
     gmb_fix_enabled: bool = Field(default=False, alias="GMB_FIX_ENABLED")
+    # --- GMB-AUTOFIX-P3: services fixes (`serviceItems`). Independent of GMB_FIX_ENABLED in both directions:
+    # P2 behaves exactly as before whatever this is, and this alone never enables description fixes. OFF by default;
+    # off (or unreadable) -> no services proposal, approval or Google write. Enabling it is a separately authorised
+    # release step (P3.10), like GMB_FIX_ENABLED.
+    gmb_services_fix_enabled: bool = Field(default=False, alias="GMB_SERVICES_FIX_ENABLED")
     # AI proposals per location per UTC calendar month. Every provider call counts (failures and regenerations
     # included); owner-written text, owner edits, approval and execution never do. 0 disables AI proposals.
     gmb_fix_proposals_per_location_per_month: int = Field(

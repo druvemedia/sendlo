@@ -1,14 +1,20 @@
-"""GMB-AUTOFIX-P2: the fix worker's logic — the ONLY code that writes a business description to Google.
+"""GMB-AUTOFIX-P2: the fix worker's logic — the ONLY code that writes an approved fix to Google.
+
+Since P3.0 the parts that differ between kinds of fix (flag, update mask, value hash, Google read, comparison,
+re-validation, write) live in `app.services.fix.kinds`; only kinds registered in `FIX_KINDS` can execute, and any
+other `fix_kind` fails closed (`fix_kind_unsupported`) before a Google call. Today that is DESCRIPTION alone, with
+the P2 behaviour described below unchanged.
 
 Per approved fix (claimed with a lease; one EXECUTING fix per location, enforced by a partial unique index):
 
   1. claim (APPROVED -> EXECUTING, attempt + 1);
-  2. re-check everything: feature flag, recorded consent for this exact value, unexpired content, the code-defined
-     update mask, location still owned by the consenting user, account connected and not deleted, owner not
-     restricted, profile verified, the location's Google resource within its content window;
-  3. read the current description from Google; if it already equals the approved text -> reconcile as applied;
+  2. re-check everything: the kind is executable, its feature flag, recorded consent for this exact value,
+     unexpired content, the kind's code-defined update mask, location still owned by the consenting user, account
+     connected and not deleted, owner not restricted, profile verified, the location's Google resource within its
+     content window;
+  3. read the current value from Google; if it already equals the approved value -> reconcile as applied;
      if it differs from the recorded before-value -> STALE (an intervening edit is never overwritten);
-  4. re-validate the approved text against fresh facts;
+  4. re-validate the approved value against fresh facts;
   5. `validateOnly=true` (a definitive 400/422 -> FAILED, nothing changed);
   6. mark `google_request_started_at` and COMMIT, then the real PATCH;
   7. read back and reconcile: new value -> APPLIED (or ACCEPTED_PENDING_GOOGLE while Google reviews it); the
@@ -25,7 +31,6 @@ worker makes no Google call at all; only the retention sweeps run.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -50,10 +55,9 @@ from app.models.gmb_audit_fix import (
 from app.repositories.gmb_audit_repository import ActiveAuditExists
 from app.services.admin_purge_service import DETACHED_GOOGLE_USER_PREFIX
 from app.services.audit.catalog import CATALOG_VERSION, ENGINE_VERSION
-from app.services.fix.description import FactsUnavailable, content_hash, normalize, validate_description, validation_facts
+from app.services.fix.kinds import FIX_KINDS, FixKind, InputsUnavailable, MalformedRead, Match, Observation
 from app.services.google_client import (
     GoogleAuthExpiredError,
-    GoogleBusinessProfileClient,
     GoogleInvalidRequestError,
     GoogleOAuthConfigurationError,
     GoogleOAuthGrantInvalidError,
@@ -82,12 +86,6 @@ class _Fail(Exception):
         self.code, self.retryable, self.google_code = code, retryable, google_code
 
 
-@dataclass
-class Observation:
-    value: str
-    pending: bool
-
-
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -100,7 +98,8 @@ class FixExecutor:
     """One instance per DB session (worker pass or one fix)."""
 
     def __init__(self, *, session, settings, google, oauth, fix_repo, location_repo, account_repo, context_repo,
-                 owner_service_repo, audit_repo, redis_client, gate) -> None:
+                 owner_service_repo, audit_repo, redis_client, gate, kinds: dict[str, FixKind] | None = None) -> None:
+        self._kinds = FIX_KINDS if kinds is None else kinds
         self._db = session
         self._s = settings
         self._google = google
@@ -293,15 +292,21 @@ class FixExecutor:
             return _Fail("google_rejected", google_code=(exc.google_status or str(exc.status_code))[:48])
         return _Requeue("google_unavailable", timedelta(minutes=2))
 
-    async def _observe(self, account, state: dict, bare: str) -> tuple[Observation, dict]:
-        raw = await self._call(account, state, lambda t: self._google.get_location_profile(access_token=t,
-                                                                                           location_resource=bare))
-        if not isinstance(raw, dict) or not raw.get("name"):
-            # A malformed answer is never interpreted (an absent description would otherwise read as "changed"
-            # or "applied"): retry later, write nothing.
-            raise _Requeue("google_unavailable", timedelta(minutes=2))
-        return Observation(value=normalize((raw.get("profile") or {}).get("description")),
-                           pending=bool((raw.get("metadata") or {}).get("hasPendingEdits"))), raw
+    def _kind(self, fix: GmbAuditFix) -> FixKind:
+        kind = self._kinds.get(fix.fix_kind)
+        if kind is None:
+            raise _Fail("fix_kind_unsupported")  # never executed: no handler, no Google call
+        return kind
+
+    async def _observe(self, kind: FixKind, account, state: dict, bare: str):
+        raw = await self._call(account, state, lambda t: kind.read(self._google, access_token=t,
+                                                                   location_resource=bare))
+        try:
+            return kind.observe(raw), raw
+        except MalformedRead:
+            # A malformed answer is never interpreted (an absent value would otherwise read as "changed" or
+            # "applied"): retry later, write nothing.
+            raise _Requeue("google_unavailable", timedelta(minutes=2)) from None
 
     # ======================================================================== outcomes
     async def _finish(self, fix: GmbAuditFix, *, to: str, code: str, now: datetime) -> None:
@@ -329,16 +334,17 @@ class FixExecutor:
         fix.next_attempt_at = now + (r.delay if not r.consume_attempt else max(r.delay, _backoff(fix.attempt_count)))
         await self._fixes.transition(fix, to=APPROVED, actor=ACTOR_WORKER, code=r.code, now=now)
 
-    async def _apply_observation(self, fix: GmbAuditFix, obs: Observation, now: datetime, *, after_write: bool) -> None:
-        h = content_hash(obs.value)
-        if h == fix.approved_value_hash:
+    async def _apply_observation(self, kind: FixKind, fix: GmbAuditFix, obs: Observation, now: datetime, *,
+                                 after_write: bool) -> None:
+        match = kind.match(fix, obs)
+        if match is Match.APPROVED:
             if obs.pending:
                 fix.pending_recheck_until = fix.pending_recheck_until or now + timedelta(days=self._s.gmb_fix_pending_recheck_days)
                 fix.next_attempt_at = now + _PENDING_BACKOFF[0]
                 await self._finish(fix, to=ACCEPTED_PENDING_GOOGLE, code="pending_google_review", now=now)
             else:
                 await self._finish(fix, to=APPLIED, code="readback_matches", now=now)
-        elif h == fix.before_hash:
+        elif match is Match.BEFORE:
             if obs.pending and after_write:
                 fix.pending_recheck_until = fix.pending_recheck_until or now + timedelta(days=self._s.gmb_fix_pending_recheck_days)
                 fix.next_attempt_at = now + _PENDING_BACKOFF[0]
@@ -370,48 +376,48 @@ class FixExecutor:
         return fix.status
 
     async def _execute(self, fix: GmbAuditFix, now: datetime) -> None:
-        if not self._s.gmb_fix_enabled:
+        kind = self._kind(fix)
+        if not kind.enabled(self._s):
             raise _Requeue("fix_disabled", timedelta(minutes=5), consume_attempt=False)
         if (fix.approved_at is None or fix.consent_text_version is None or fix.approved_by != fix.user_id
-                or not fix.approved_value or fix.approved_value_hash != content_hash(fix.approved_value)):
+                or not fix.approved_value or fix.approved_value_hash != kind.value_hash(fix.approved_value)):
             raise _Fail("consent_invalid")
         if fix.content_cleared_at is not None or fix.content_expires_at <= now:
             raise _Fail("content_expired")
-        if fix.update_mask != GoogleBusinessProfileClient.DESCRIPTION_UPDATE_MASK:
+        if fix.update_mask != kind.update_mask:
             raise _Fail("mask_invalid")
         location, account = await self._context(fix, now)
         bare = _bare_location_resource(location.google_location_resource)
         state = {"token": await self._token(account)}
 
         try:
-            obs, raw = await self._observe(account, state, bare)
+            obs, raw = await self._observe(kind, account, state, bare)
         except (_Fail, _Requeue):
             raise
         except Exception as exc:  # noqa: BLE001
             raise self._classify(exc) from None
-        if content_hash(obs.value) == fix.approved_value_hash:
-            await self._apply_observation(fix, obs, now, after_write=False)  # already live (e.g. an earlier run)
+        match = kind.match(fix, obs)
+        if match is Match.APPROVED:
+            await self._apply_observation(kind, fix, obs, now, after_write=False)  # already live (e.g. an earlier run)
             return
-        if content_hash(obs.value) != fix.before_hash:
-            # Someone (the owner on Google, or Google itself) changed the description since the proposal:
-            # never overwrite it. The owner must review a new proposal.
+        if match is not Match.BEFORE:
+            # Someone (the owner on Google, or Google itself) changed the value since the proposal: never
+            # overwrite it. The owner must review a new proposal.
             fix.failure_code = "google_value_changed"
             await self._finish(fix, to=STALE, code="google_value_changed", now=now)
             return
         try:
-            # The same facts as at edit and approval (audit M3): this fresh read + the recorded before-value.
-            facts = validation_facts(raw, before_value=fix.before_value,
-                                     context=await self._contexts.get_by_location_id(location.id),
-                                     owner_services=await self._owner_services.list_active_for_location(location.id))
-        except FactsUnavailable:
+            valid = await kind.validate(fix, raw, location=location, context_repo=self._contexts,
+                                        owner_service_repo=self._owner_services)
+        except InputsUnavailable:
             raise _Requeue("google_unavailable", timedelta(minutes=2)) from None
-        if not validate_description(fix.approved_value, facts).ok:
+        if not valid:
             raise _Fail("validation_failed")
 
         await self._budget(location.id)
         try:
-            await self._call(account, state, lambda t: self._google.patch_location_description(
-                access_token=t, location_resource=bare, description=fix.approved_value, validate_only=True))
+            await self._call(account, state, lambda t: kind.write(
+                self._google, access_token=t, location_resource=bare, fix=fix, validate_only=True))
         except (_Fail, _Requeue):
             raise
         except Exception as exc:  # noqa: BLE001
@@ -422,8 +428,8 @@ class FixExecutor:
         await self._db.commit()  # durable BEFORE the write: a crash from here on is resolved by reading
         await self._db.refresh(fix, with_for_update=True)
         try:
-            await self._call(account, state, lambda t: self._google.patch_location_description(
-                access_token=t, location_resource=bare, description=fix.approved_value, validate_only=False))
+            await self._call(account, state, lambda t: kind.write(
+                self._google, access_token=t, location_resource=bare, fix=fix, validate_only=False))
         except _Fail:
             raise
         except GoogleRateLimitedError as exc:  # a 429 changed nothing
@@ -437,12 +443,12 @@ class FixExecutor:
             await self._finish(fix, to=UNKNOWN, code="ambiguous_write", now=now)
             return
         try:
-            obs, _ = await self._observe(account, state, bare)
+            obs, _ = await self._observe(kind, account, state, bare)
         except Exception:  # noqa: BLE001 - the write happened; we just can't see it yet
             fix.next_attempt_at = now + timedelta(minutes=1)
             await self._finish(fix, to=UNKNOWN, code="readback_failed", now=now)
             return
-        await self._apply_observation(fix, obs, now, after_write=True)
+        await self._apply_observation(kind, fix, obs, now, after_write=True)
 
     # ======================================================================== read-only reconciliation
     async def reconcile(self, fix_id: uuid.UUID) -> str:
@@ -454,12 +460,14 @@ class FixExecutor:
         if fix is None:
             return "skipped"
         try:
-            if not self._s.gmb_fix_enabled:
+            kind = self._kind(fix)
+            if not kind.enabled(self._s):
                 raise _Requeue("fix_disabled", timedelta(minutes=5), consume_attempt=False)
             location, account = await self._context(fix, now)
             state = {"token": await self._token(account)}
             try:
-                obs, _ = await self._observe(account, state, _bare_location_resource(location.google_location_resource))
+                obs, _ = await self._observe(kind, account, state,
+                                             _bare_location_resource(location.google_location_resource))
             except (_Fail, _Requeue):
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -474,10 +482,9 @@ class FixExecutor:
             return fix.status
 
         if fix.status == UNKNOWN:
-            await self._apply_observation(fix, obs, now, after_write=True)
+            await self._apply_observation(kind, fix, obs, now, after_write=True)
         else:
-            h = content_hash(obs.value)
-            if h == fix.approved_value_hash and not obs.pending:
+            if kind.match(fix, obs) is Match.APPROVED and not obs.pending:
                 await self._finish(fix, to=APPLIED, code="google_review_done", now=now)
             elif obs.pending and (fix.pending_recheck_until is None or now < fix.pending_recheck_until):
                 # Still under Google's review: back off 1 h -> 6 h -> daily, measured from when the write started.

@@ -64,6 +64,7 @@ Defaults are the **code** defaults. A deployment's `.env` may differ.
 | `GMB_AUDIT_SCHEDULES_ENABLED` | gmb | `false` | Off: creating/resuming a schedule returns `409 SCHEDULES_DISABLED`; the worker queues no scheduled runs; existing schedules are untouched. |
 | `GMB_PLACES_ENABLED` | gmb | `false` | Off: the Places client refuses before any network call. A key being present does not enable it. No caller exists yet. |
 | `GMB_FIX_ENABLED` | gmb | `false` | Off: fix proposals cannot be created, edited, approved or retried (409 `FIX_DISABLED`); the Action Center never reports `AI_PROPOSAL`; `gmb-fix-worker` runs only retention sweeps and makes **no Google call**. Reads, reject and cancel stay available. Enabling it is a separately authorised release step (deploy, owner reconnect, a live run on a Sendlo-owned test profile). |
+| `GMB_SERVICES_FIX_ENABLED` | gmb | `false` | GMB-AUTOFIX-P3 (in development): owner-approved services (`serviceItems`) fixes. Independent of `GMB_FIX_ENABLED` in both directions. Off (the only supported value until P3 is released): no services fix can be proposed, approved or written. Enabling it is a separately authorised release step (P3.10). |
 | `REVIEW_AI_PROVIDER` | review | `none` | `template`/`none` select built-in behaviour. Enabled rows in `review.ai_provider_configs` with a matching env key engage the real `ProviderRouter` regardless (authoritative). |
 | `REVIEW_QUESTIONNAIRE_AI_PROVIDER` | review | `template` | `none` disables questionnaire draft generation. Config-time only; never used in the public customer flow. |
 | `REVIEW_AI_PROVIDER_ZERO_RETENTION` | review | `false` | Assertion only. The app cannot enforce provider-side retention. |
@@ -491,6 +492,7 @@ Source: [`gmb-service/app/core/config.py`](../../gmb-service/app/core/config.py)
 | `GMB_PLACES_TIMEOUT_SECONDS` | float | `10.0` |  | yes |
 | `GMB_PLACES_DAILY_REQUEST_BUDGET` | int | `100` |  | yes |
 | `GMB_FIX_ENABLED` | bool | `false` |  | yes |
+| `GMB_SERVICES_FIX_ENABLED` | bool | `false` |  | yes |
 | `GMB_FIX_PROPOSALS_PER_LOCATION_PER_MONTH` | int | `20` |  | yes |
 | `GMB_FIX_CONTENT_RETENTION_DAYS` | int | `30` |  | yes |
 | `GMB_FIX_METADATA_RETENTION_DAYS` | int | `365` |  | yes |
