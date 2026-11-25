@@ -26,6 +26,11 @@ Every Google write request (validateOnly and PATCH alike) takes one unit of the 
 (<= 6/min; Google allows 10). Retries are bounded (`GMB_FIX_MAX_ATTEMPTS`) and never follow a definitive error.
 A change Google reverts is reported (`REVERTED_BY_GOOGLE`) and never re-applied. With `GMB_FIX_ENABLED` off the
 worker makes no Google call at all; only the retention sweeps run.
+
+P3.7.1: a fix whose write may have been applied but whose stored record can no longer judge a read-back (a kind's
+`unverifiable`, e.g. services Content cleared by the retention sweep while UNKNOWN / ACCEPTED_PENDING_GOOGLE, or a
+`FixFail` from its comparison) ends FAILED `outcome_unverifiable_<reason>` without another Google call — never
+"not applied", never success, never a resend.
 """
 
 from __future__ import annotations
@@ -33,7 +38,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from app.models.gmb_audit_fix import (
@@ -85,6 +90,14 @@ logger = get_logger("gmb-service.fix_worker")
 
 LOCATION_CONTENT_EXPIRED = "LOCATION_CONTENT_EXPIRED"
 _PENDING_BACKOFF = (timedelta(hours=1), timedelta(hours=6), timedelta(hours=24))
+
+# P3.7.1: a fix whose write may have been applied but which can no longer be checked ends FAILED with this code
+# prefix (+ the reason), `failure_retryable` false and `google_request_started_at` kept — never "not applied".
+OUTCOME_UNVERIFIABLE_PREFIX = "outcome_unverifiable_"
+# P3.7.1: a reconciliation that raised unexpectedly is read again only after an exponential delay (event-counted).
+RECONCILE_CRASHED = "reconcile_crashed"
+_RECONCILE_CRASH_BASE = timedelta(minutes=5)
+_RECONCILE_CRASH_MAX = timedelta(hours=6)
 
 
 # P3.6: the executor's two outcomes live in `kinds` (same constructors), so a kind can raise them too and every
@@ -408,6 +421,7 @@ class FixExecutor:
         started = fix.google_request_started_at or now
         if now >= started + getattr(kind, "unchanged_window", timedelta(hours=24)):
             fix.failure_code = "write_not_applied"
+            logger.warning("gmb_fix.write_not_applied", extra={"fix_id": str(fix.id), "fix_kind": fix.fix_kind})
             await self._finish(fix, to=FAILED, code="write_not_applied", now=now)
             return
         since = now - started
@@ -419,6 +433,50 @@ class FixExecutor:
         else:
             fix.readback_checked_at = now
             await self._db.flush()
+
+    async def _finish_unverifiable(self, fix: GmbAuditFix, reason: str, now: datetime) -> None:
+        """P3.7.1: a write that may have been applied can no longer be checked (e.g. its Content was cleared by the
+        retention sweep while it was UNKNOWN / ACCEPTED_PENDING_GOOGLE). Terminal FAILED with an explicit code that
+        says the OUTCOME is unknown — never "not applied" (no `write_not_applied`, no EXPIRED) and never success.
+        `google_request_started_at` is kept (the API keeps showing `sent_to_google`), `failure_retryable` is false
+        (nothing may be re-sent), and the event log keeps the UNKNOWN / ACCEPTED_PENDING_GOOGLE history."""
+        code = (OUTCOME_UNVERIFIABLE_PREFIX + reason)[:48]
+        fix.failure_code, fix.failure_retryable = code, False
+        logger.warning("gmb_fix.outcome_unverifiable", extra={
+            "fix_id": str(fix.id), "fix_kind": fix.fix_kind, "from_status": fix.status, "reason": reason})
+        await self._finish(fix, to=FAILED, code=code, now=now)
+
+    async def _judge_after_write(self, kind: FixKind, fix: GmbAuditFix, obs: Observation, now: datetime) -> None:
+        """A read-back after a potentially-applied write. A `FixFail` from the kind's comparison means the stored
+        record can't judge it: the outcome is unverifiable, never "not applied" (P3.7.1)."""
+        try:
+            if fix.status == ACCEPTED_PENDING_GOOGLE:
+                await self._recheck_pending(kind, fix, obs, now)
+            else:
+                await self._apply_observation(kind, fix, obs, now, after_write=True)
+        except _Fail as failed:
+            await self._finish_unverifiable(fix, failed.code, now)
+
+    async def defer_crashed_reconciliation(self, fix_id: uuid.UUID, now: datetime | None = None) -> timedelta | None:
+        """P3.7.1: `reconcile` raised unexpectedly and its transaction rolled back, leaving the fix due. Push its next
+        read back (5 min, doubling per earlier crash of this fix, at most 6 h) and record a `reconcile_crashed`
+        event, so a repeatedly failing fix can neither keep the worker from sleeping nor hold the head of the
+        reconciliation queue. Status, Content and `google_request_started_at` are untouched; nothing is read from or
+        written to Google. None if the fix is gone, locked elsewhere or no longer being reconciled."""
+        now = now or _now()
+        fix = await self._db.scalar(select(GmbAuditFix).where(
+            GmbAuditFix.id == fix_id, GmbAuditFix.status.in_((UNKNOWN, ACCEPTED_PENDING_GOOGLE)))
+            .with_for_update(skip_locked=True).execution_options(populate_existing=True))
+        if fix is None:
+            return None
+        crashes = int(await self._db.scalar(select(func.count()).select_from(GmbAuditFixEvent).where(
+            GmbAuditFixEvent.fix_id == fix.id, GmbAuditFixEvent.code == RECONCILE_CRASHED)) or 0)
+        delay = min(_RECONCILE_CRASH_BASE * (2 ** min(crashes, 16)), _RECONCILE_CRASH_MAX)
+        fix.next_attempt_at = now + delay
+        self._db.add(GmbAuditFixEvent(fix_id=fix.id, from_status=fix.status, to_status=fix.status,
+                                      actor=ACTOR_SYSTEM, code=RECONCILE_CRASHED))
+        await self._db.flush()
+        return delay
 
     # ======================================================================== execution
     async def execute(self, fix_id: uuid.UUID, token: uuid.UUID) -> str:
@@ -524,7 +582,7 @@ class FixExecutor:
             fix.next_attempt_at = now + timedelta(minutes=1)
             await self._finish(fix, to=UNKNOWN, code="readback_failed", now=now)
             return
-        await self._apply_observation(kind, fix, obs, now, after_write=True)
+        await self._judge_after_write(kind, fix, obs, now)  # never lets a FixFail turn into EXPIRED / "not applied"
 
     # ======================================================================== read-only reconciliation
     async def reconcile(self, fix_id: uuid.UUID) -> str:
@@ -535,19 +593,24 @@ class FixExecutor:
             .with_for_update(skip_locked=True).execution_options(populate_existing=True))
         if fix is None:
             return "skipped"
+        unverifiable: str | None = None
         try:
             kind = self._kind(fix)
             if not kind.enabled(self._s):
                 raise _Requeue("fix_disabled", timedelta(minutes=5), consume_attempt=False)
-            location, account = await self._context(fix, now)
-            state = {"token": await self._token(account)}
-            try:
-                obs, _ = await self._observe(kind, account, state,
-                                             _bare_location_resource(location.google_location_resource))
-            except (_Fail, _Requeue):
-                raise
-            except Exception as exc:  # noqa: BLE001
-                raise self._classify(exc) from None
+            # P3.7.1: a record that can no longer judge a read-back is resolved without reading Google at all.
+            check = getattr(kind, "unverifiable", None)
+            unverifiable = check(fix) if check is not None else None
+            if unverifiable is None:
+                location, account = await self._context(fix, now)
+                state = {"token": await self._token(account)}
+                try:
+                    obs, _ = await self._observe(kind, account, state,
+                                                 _bare_location_resource(location.google_location_resource))
+                except (_Fail, _Requeue):
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    raise self._classify(exc) from None
         except _Requeue as r:
             fix.next_attempt_at = now + r.delay
             await self._db.flush()
@@ -557,23 +620,27 @@ class FixExecutor:
             await self._finish(fix, to=FAILED, code=f.code, now=now)
             return fix.status
 
-        if fix.status == UNKNOWN:
-            await self._apply_observation(kind, fix, obs, now, after_write=True)
+        if unverifiable is not None:
+            await self._finish_unverifiable(fix, unverifiable, now)
         else:
-            if kind.match(fix, obs) is Match.APPROVED and not obs.pending:
-                await self._finish(fix, to=APPLIED, code="google_review_done", now=now)
-            elif obs.pending and (fix.pending_recheck_until is None or now < fix.pending_recheck_until):
-                # Still under Google's review: back off 1 h -> 6 h -> daily, measured from when the write started.
-                since = now - (fix.google_request_started_at or fix.updated_at or now)
-                step = (_PENDING_BACKOFF[0] if since < timedelta(hours=6)
-                        else _PENDING_BACKOFF[1] if since < timedelta(hours=48) else _PENDING_BACKOFF[2])
-                fix.next_attempt_at = now + step
-                fix.readback_checked_at = now
-                await self._db.flush()
-            elif obs.pending:
-                fix.failure_code = "pending_review_timeout"
-                await self._finish(fix, to=FAILED, code="pending_review_timeout", now=now)
-            else:
-                fix.failure_code = "google_reverted"
-                await self._finish(fix, to=REVERTED_BY_GOOGLE, code="google_reverted", now=now)
+            await self._judge_after_write(kind, fix, obs, now)
         return fix.status
+
+    async def _recheck_pending(self, kind: FixKind, fix: GmbAuditFix, obs: Observation, now: datetime) -> None:
+        """ACCEPTED_PENDING_GOOGLE: Google accepted the write and was reviewing it at the last read."""
+        if kind.match(fix, obs) is Match.APPROVED and not obs.pending:
+            await self._finish(fix, to=APPLIED, code="google_review_done", now=now)
+        elif obs.pending and (fix.pending_recheck_until is None or now < fix.pending_recheck_until):
+            # Still under Google's review: back off 1 h -> 6 h -> daily, measured from when the write started.
+            since = now - (fix.google_request_started_at or fix.updated_at or now)
+            step = (_PENDING_BACKOFF[0] if since < timedelta(hours=6)
+                    else _PENDING_BACKOFF[1] if since < timedelta(hours=48) else _PENDING_BACKOFF[2])
+            fix.next_attempt_at = now + step
+            fix.readback_checked_at = now
+            await self._db.flush()
+        elif obs.pending:
+            fix.failure_code = "pending_review_timeout"
+            await self._finish(fix, to=FAILED, code="pending_review_timeout", now=now)
+        else:
+            fix.failure_code = "google_reverted"
+            await self._finish(fix, to=REVERTED_BY_GOOGLE, code="google_reverted", now=now)

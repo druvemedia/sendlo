@@ -6,8 +6,13 @@ one replica is safe. Per pass (`run_once`):
 
   1. sweeps (ALWAYS, flag on or off; no Google call): proposal expiry, interrupted generations, dead leases,
      content clearing (<= 30 days), metadata deletion (12 months);
-  2. only when GMB_FIX_ENABLED: re-audit enqueue for applied fixes, execution of due APPROVED fixes, and
-     read-only reconciliation of UNKNOWN / ACCEPTED_PENDING_GOOGLE fixes.
+  2. only when GMB_FIX_ENABLED: re-audit enqueue for applied fixes, scheduling of approved services fixes (P3.6;
+     also needs GMB_SERVICES_FIX_ENABLED), execution of due APPROVED fixes, and read-only reconciliation of
+     UNKNOWN / ACCEPTED_PENDING_GOOGLE fixes of the enabled kinds.
+
+A reconciliation that raises unexpectedly is logged (`gmb_fix.reconcile_crashed`) and its next read is pushed back
+exponentially (`reconcile_crashed` event; 5 min doubling to 6 h), so it can neither keep the worker from sleeping
+nor hold the head of the queue (P3.7.1).
 
 All Google logic lives in `app/services/fix/executor.py`.
 """
@@ -75,13 +80,34 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
             logger.exception("gmb_fix.item_crashed", extra={"fix_id": str(fix_id)})
     async with database.session_scope() as session:
         due = await build_executor(session, settings, **deps).due_reconciliations()
+    progressed = 0
     for fix_id in due:
         try:
             async with database.session_scope() as session:
                 await build_executor(session, settings, **deps).reconcile(fix_id)
+            progressed += 1
         except Exception:  # noqa: BLE001
             logger.exception("gmb_fix.reconcile_crashed", extra={"fix_id": str(fix_id)})
-    return handled + len(claimed) + len(due)
+            progressed += await _defer_crashed(fix_id, settings, deps)
+    # P3.7.1: only reconciliations that moved on count as work. A crashed one counts only once its next read was
+    # pushed back (so the next pass selects other fixes); one that could not even be deferred never keeps the loop
+    # from sleeping.
+    return handled + len(claimed) + progressed
+
+
+async def _defer_crashed(fix_id, settings: Settings, deps: dict) -> int:
+    """P3.7.1: after an unexpected reconciliation failure (rolled back), back the fix off in a fresh transaction.
+    1 if deferred, else 0. Never raises: a failure here is logged and the pass goes on."""
+    try:
+        async with database.session_scope() as session:
+            delay = await build_executor(session, settings, **deps).defer_crashed_reconciliation(fix_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("gmb_fix.reconcile_defer_failed", extra={"fix_id": str(fix_id)})
+        return 0
+    if delay is None:
+        return 0
+    logger.warning("gmb_fix.reconcile_deferred", extra={"fix_id": str(fix_id), "delay_seconds": int(delay.total_seconds())})
+    return 1
 
 
 async def run_forever() -> None:

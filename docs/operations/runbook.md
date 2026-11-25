@@ -509,6 +509,12 @@ creator/public deletion endpoint and the hosted page return 404.
   - re-send a fix in `UNKNOWN`, `STALE` or `REVERTED_BY_GOOGLE`;
   - edit `approved_value` (the worker refuses a value whose hash no longer matches the recorded consent).
 - **Account deletion:** open fixes become `CANCELLED` / `ACCOUNT_DELETED`; rows are retained (D6).
+- **Services fixes (P3, `SERVICE_ITEMS`):** flags, kill switch, outcome codes, read-only inspection, escalation and
+  the staging log-watch checklist are in the
+  [GMB services fix staging runbook](gmb-services-fix-staging-runbook.md).
+- **Crashed reconciliation (P3.7.1, all fix kinds):** a reconciliation that raises unexpectedly is logged as
+  `gmb_fix.reconcile_crashed` and its next read is pushed back (`reconcile_crashed` event; 5 min doubling to 6 h),
+  so it can't keep the worker busy or hold up other fixes. Repeated crashes of one fix are a defect: escalate.
 
 ## 6. Cross-cutting behaviour on-call should know
 

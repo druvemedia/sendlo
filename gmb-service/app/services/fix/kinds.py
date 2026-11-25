@@ -100,7 +100,11 @@ class FixKind(Protocol):
     - `unchanged_window`: with `rewrite_if_unchanged=False`, how long after the write started an unchanged
       read-back stays UNKNOWN before the fix fails `write_not_applied`;
     - `mismatch_fails`: after a write, a read-back matching neither value fails the fix (`readback_mismatch`)
-      instead of marking it STALE.
+      instead of marking it STALE;
+    - `unverifiable(fix) -> str | None` (P3.7.1): a reason code when the fix's stored record can no longer judge
+      a read-back (e.g. its content was cleared by the retention sweep). Reconciliation then reads nothing and
+      ends the fix `outcome_unverifiable_<reason>`, recording that Google may have applied the write. A `FixFail`
+      raised by `match` after a potentially-applied write is treated the same way, never as "not applied".
 
     `validate` may return a truthy object instead of True; it is handed to `write` as `prepared`. It also receives
     `redis` and `read` (`await read(fn)` runs `fn(access_token)` with the executor's token handling)."""

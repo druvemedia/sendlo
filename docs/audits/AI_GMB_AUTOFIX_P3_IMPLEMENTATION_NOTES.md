@@ -40,8 +40,9 @@ The P3.10 release gate (deploy, live run on a Sendlo-owned test profile, flag on
 | P3.3 | Content validator (`app/services/fix/service_validation.py`) | Done (commit `da43326`) |
 | P3.4 | Proposals and AI descriptions (`app/services/fix/service_proposals.py`) | Done (commit `7256323`) |
 | P3.5 | API and owner approval (`app/api/v1/service_fixes.py`, `app/schemas/service_fix.py`) | Done (commit `219d105`) |
-| P3.6 | Execution and worker integration (`service_kind.py`, `registry.py`, executor hooks, scheduler) | Done; flags off, no live execution |
-| P3.7 – P3.10 | Deletion reporting, web, docs, release gate | Not started |
+| P3.6 | Execution and worker integration (`service_kind.py`, `registry.py`, executor hooks, scheduler) | Done (commit `e71b8ae`); flags off, no live execution |
+| P3.7.1 | Audit F1: reconciliation crash safety; [staging runbook](../operations/gmb-services-fix-staging-runbook.md) | Implemented, uncommitted; flags off |
+| P3.7 – P3.10 | Deletion reporting (F2), web, docs, release gate | Not started |
 
 ## The P3.5 API contract
 
@@ -312,6 +313,60 @@ nothing new. Approval itself still schedules nothing.
 
 **No migration.** Existing statuses and columns cover all of this: `next_attempt_at`, `google_request_started_at`,
 the before and approved values with their hashes, and the per-location index.
+
+## P3.7.1: reconciliation crash safety (audit finding F1)
+
+**Root cause.** The strict read-back rebuilds the expected list from the stored original list and approved change.
+Those are Content, and the retention sweep clears them 30 days after the proposal, whatever the status. A services
+fix still `ACCEPTED_PENDING_GOOGLE` at that point, or `UNKNOWN` while the kill switch was off, then made
+`ServiceItemsFixKind.match` raise `FixFail("content_expired")`. `reconcile` called `match` outside its error
+handling, so:
+- the pass's transaction rolled back and the fix stayed due;
+- the worker counted it as work and never slept, reading Google again on every pass;
+- because it always sorted first, a batch of such fixes blocked reconciliation for both kinds.
+
+The same `FixFail` arriving right after a real write would have reached the execute handler and ended `EXPIRED`,
+which wrongly reads as "never sent".
+
+**Fix (no migration, no API change, flags unchanged):**
+- **Optional kind hook `unverifiable(fix)`.** `ServiceItemsFixKind` returns a reason when its record can no longer
+  judge a read-back:
+  - `content_expired`: the Content is cleared or missing;
+  - `approval_record_incomplete`: a hash is missing, or the stored values no longer match `before_hash` /
+    `approved_value_hash`;
+  - `approval_unreadable`: the stored values can't be parsed.
+
+  `reconcile` checks the hook before any Google call. If it returns a reason, the fix ends **`FAILED
+  outcome_unverifiable_<reason>`** with `failure_retryable=false`, `google_request_started_at` kept (the API keeps
+  `sent_to_google: true`) and the UNKNOWN / pending history kept in the events. It is never reported as "not
+  applied" (`write_not_applied`, `EXPIRED`) and never as success. DESCRIPTION has no hook: P2 compares durable
+  hashes and is unaffected.
+- **Every read-back judged after a potentially-applied write** goes through `_judge_after_write`: execution's
+  read-back, UNKNOWN reconciliation and pending re-checks. A `FixFail` from `match` there becomes the same
+  unverifiable outcome.
+- **Worker crash safety, generic.** A reconciliation that raises unexpectedly is logged
+  (`gmb_fix.reconcile_crashed`), then deferred in a fresh transaction by
+  `FixExecutor.defer_crashed_reconciliation`:
+  - next read after 5 min, doubling per earlier crash of that fix, capped at 6 h;
+  - a `reconcile_crashed` event is recorded;
+  - status, Content and the write marker are untouched;
+  - no Google call.
+
+  `run_once` counts a crashed item as work only once it has been deferred, so the loop sleeps instead of spinning
+  and later fixes of either kind get their turn.
+- **Log events.** `gmb_fix.write_not_applied` and `gmb_fix.outcome_unverifiable` were added for the staging
+  log-watch.
+
+Tests: `tests/test_gmb_fix_reconcile_safety.py`. Operations:
+[staging runbook](../operations/gmb-services-fix-staging-runbook.md).
+
+**Not addressed here (audit, open):**
+- F2: the deletion report counts services fixes as description fixes and omits `readback_mismatch`.
+- F3: a pending-state mismatch is labelled `REVERTED_BY_GOOGLE`.
+- F4: a context failure during reconciliation ends plain `FAILED`.
+- New observation: the active-fix guard is per Action Center item, so two services fixes for one location can be in
+  flight at once. Whether that is safe depends on what Google's read returns during a pending review, which is
+  unverified (P3.10).
 
 ## Google API notes
 

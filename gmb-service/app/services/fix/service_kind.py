@@ -12,6 +12,9 @@ Owner decisions this enforces (2026-11-25):
   anything else after a write fails `readback_mismatch` (`mismatch_fails = True`), never STALE, never success.
 - D: the paid plan is re-checked immediately before writing: confirmed inactive -> FAILED `plan_required`; an
   entitlement that can't be read -> retried later WITHOUT consuming an attempt.
+- P3.7.1: `unverifiable` — once the stored original list / approved change are cleared (retention) or no longer
+  agree with the durable hashes, a read-back can't be judged: reconciliation ends the fix
+  `outcome_unverifiable_<reason>` (Google may have applied it) without reading Google.
 
 Immediately before the dry run, from a fresh read: the full-list fingerprint must equal the approved one (STALE
 otherwise — through `match`), Google must report the list editable (`service_list_not_editable` FAILED /
@@ -33,6 +36,7 @@ from app.services.fix.kinds import (
     FixFail,
     FixRequeue,
     InputsUnavailable,
+    MalformedRead,
     Match,
     Observation,
     classify_google_error,
@@ -44,6 +48,7 @@ from app.services.fix.service_merge import (
     Refusal,
     WriteRefused,
     prepare_write,
+    services_fingerprint,
     verify_readback,
 )
 from app.services.fix.service_proposals import (
@@ -64,6 +69,28 @@ def _approved(fix: GmbAuditFix):
         return json.loads(fix.before_value), payload_to_change(json.loads(fix.approved_value))
     except (ValueError, KeyError, TypeError):
         raise FixFail("approval_unreadable") from None
+
+
+def unverifiable_reason(fix: GmbAuditFix) -> str | None:
+    """P3.7.1: why this fix's stored record can no longer judge a read-back, or None if it can.
+
+    The strict read-back (decision C) rebuilds the expected list from the stored original list and approved change,
+    which are Content and are cleared by the retention sweep (<= 30 days) even while a fix is UNKNOWN or
+    ACCEPTED_PENDING_GOOGLE. Without them — or when they no longer agree with the durable hashes recorded at proposal
+    and approval — no read-back can be interpreted either way: neither "applied" nor "not applied" may be claimed."""
+    if fix.content_cleared_at is not None or not fix.before_value or not fix.approved_value:
+        return "content_expired"
+    if not fix.before_hash or not fix.approved_value_hash or fix.approved_value_hash != proposal_hash(fix.approved_value):
+        return "approval_record_incomplete"
+    try:
+        before, _ = _approved(fix)
+        if not isinstance(before, list) or services_fingerprint(before) != fix.before_hash:
+            return "approval_record_incomplete"
+    except FixFail as failed:
+        return failed.code
+    except (ValueError, TypeError, MalformedRead):
+        return "approval_unreadable"
+    return None
 
 
 class ServiceItemsFixKind:
@@ -87,6 +114,9 @@ class ServiceItemsFixKind:
     def observe(self, raw: Any) -> Observation:
         state = read_state(raw)  # MalformedRead: never interpreted, nothing written
         return Observation(value=state, pending=state.pending)
+
+    def unverifiable(self, fix: GmbAuditFix) -> str | None:
+        return unverifiable_reason(fix)
 
     def match(self, fix: GmbAuditFix, observation: Observation) -> Match:
         before, change = _approved(fix)
