@@ -35,8 +35,49 @@ The P3.10 release gate (deploy, live run on a Sendlo-owned test profile, flag on
 |---|---|---|
 | P3.0 | Per-kind fix interface (`app/services/fix/kinds.py`); only DESCRIPTION is registered | Done (commit `f1534d7`) |
 | P3.1 | Services read and write on the Google client; `service_items.read_state` (editability, verbatim items) | Done (commit `f1534d7`) |
-| P3.2 | Read-modify-write merge, full-list fingerprint, pre-write check (`app/services/fix/service_merge.py`) | Done; not wired into the worker |
-| P3.3 – P3.10 | Validator, proposals, API, worker, deletion reporting, web, docs, release gate | Not started |
+| P3.2 | Read-modify-write merge, full-list fingerprint, pre-write check (`app/services/fix/service_merge.py`) | Done (commit `e5e2d2e`); not wired into the worker |
+| P3.3 | Content validator (`app/services/fix/service_validation.py`) | Done; not wired into proposals or the worker |
+| P3.4 – P3.10 | Proposals, API, worker, deletion reporting, web, docs, release gate | Not started |
+
+## The P3.3 validator (what P3.4 – P3.6 must call)
+
+`validate_services_change(change, facts)` is pure. It's separate from the merge (it imports only the change
+types) and never touches the Google client. It returns every issue as `code`/`target`/`field`, with a message
+per code, and never truncates or rewrites text.
+
+**When to call it.** Run it on the proposal (P3.4), on owner edits and at approval (P3.5), and again immediately
+before the write against fresh facts (P3.6).
+
+**`ServicesFacts` inputs:**
+- the location's categories;
+- the per-category catalogue eligibility from `catalogue_from_categories` on a `categories.batchGet` (view=FULL)
+  answer;
+- the names the owner entered in Sendlo;
+- the current list (`existing_services`);
+- Google's places (`known_places_from`);
+- the P2 grounding facts.
+
+**Rules:**
+- Custom names: only owner-entered, ≤ 140 characters, no places, no emoji or hidden characters.
+- Descriptions: structured ≤ 300 characters, custom ≤ 250. Numbers, credentials and places must come from owner or
+  Google facts. Never prices, links, contact requests, promotions or guarantees.
+- Catalogue services: must be listed for one of the location's own categories. An unreadable catalogue fails
+  closed (`category_eligibility_unknown`).
+- At most 10 additions.
+
+**Known limits, measured by probing:**
+- *False negatives (not caught):*
+  - spaced-out letters ("b e s t");
+  - spelled-out phone numbers;
+  - place names written in lower case, or introduced by words other than in / near / around / across / serving /
+    throughout / covering / within;
+  - promotional wording not on the lists.
+
+  There's no gazetteer and no dictionary model. Owner approval, and Google's own review, remain the final checks.
+- *False positives (rejected although fine):*
+  - a capitalised common noun after "in" ("taps in Kitchens"), and names such as "Painting in Oil";
+  - "experienced", "expert" and similar claims unless the owner's details already say so. This is deliberate,
+    because AI-written text must not assert credentials.
 
 ## The P3.2 contract P3.6 must wire into the worker
 
