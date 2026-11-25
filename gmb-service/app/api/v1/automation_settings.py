@@ -23,7 +23,12 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_automation_settings_service, get_current_user_id, get_reply_consent_service
+from app.api.deps import (
+    get_automation_settings_service,
+    get_current_user_id,
+    get_reply_consent_service,
+    get_unrestricted_user_id,
+)
 from app.core.redis import redis_client
 from app.models.automation_settings import GmbAutomationSettings
 from app.models.reply_automation_consent import GmbReplyAutomationConsent
@@ -77,7 +82,7 @@ async def get_automation_settings(
 async def update_automation_settings(
     location_id: uuid.UUID,
     payload: AutomationSettingsUpdateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     settings_service: AutomationSettingsService = Depends(get_automation_settings_service),
     consent_service: GmbReplyConsentService = Depends(get_reply_consent_service),
 ) -> dict:
@@ -102,7 +107,7 @@ async def update_automation_settings(
 async def grant_automation_consent(
     location_id: uuid.UUID,
     payload: GrantAutomationConsentRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     settings_service: AutomationSettingsService = Depends(get_automation_settings_service),
     consent_service: GmbReplyConsentService = Depends(get_reply_consent_service),
 ) -> dict:

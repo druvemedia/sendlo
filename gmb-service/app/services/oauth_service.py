@@ -14,6 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
+from app.core.account_restriction import require_unrestricted
 from app.core.config import Settings
 from app.models.gmb_account import GmbAccount
 from app.repositories.gmb_account_repository import GmbAccountRepository
@@ -61,6 +62,7 @@ class GmbOAuthService:
         google_client: GoogleBusinessProfileClient,
         event_publisher: EventPublisher | None = None,
         independent_session_scope: IndependentSessionScope | None = None,
+        restriction_gate=None,
     ) -> None:
         """`event_publisher`: only processes that already own a RabbitMQ
         publisher pass one (today: the review-sync worker). The API process has
@@ -77,12 +79,20 @@ class GmbOAuthService:
         self._google = google_client
         self._events = event_publisher
         self._independent_session_scope = independent_session_scope
+        # H1.3: account-restriction gate for connect/callback (None -> the service-wide gate).
+        self._restriction_gate = restriction_gate
 
     async def create_connect_request(self, *, user_id: uuid.UUID, platform: str = "web") -> str:
         """Start the OAuth flow: mint a CSRF state (tagged with which client
         started it, for the callback's post-connect redirect), return
         Google's authorization URL.
+
+        H1.3: refused (403 `ACCOUNT_RESTRICTED`, or 503 while restriction
+        state is unknown) for a restricted account — an open deletion request
+        or a manual admin hard delete in progress — so no new Google grant can
+        be started for an account being deleted.
         """
+        await require_unrestricted(user_id, gate=self._restriction_gate)
         state_record = await self._oauth_states.create(
             user_id=user_id,
             expires_in_minutes=self._settings.oauth_state_expire_minutes,
@@ -111,6 +121,11 @@ class GmbOAuthService:
         # Burn the state immediately — before any Google API call — so a
         # failed exchange can't be retried by replaying this callback URL.
         await self._oauth_states.mark_used(state_record)
+        # H1.3: the state's owner may have become restricted (deletion request,
+        # or a manual admin hard delete that locked the account) after the flow
+        # started. Checked BEFORE the code is exchanged, so no token is ever
+        # obtained and no account row created, refreshed or reassigned for them.
+        await require_unrestricted(state_record.user_id, gate=self._restriction_gate)
 
         token_response = await self._google.exchange_code_for_tokens(code=code)
         access_token = token_response.get("access_token")

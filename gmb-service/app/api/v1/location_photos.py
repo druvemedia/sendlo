@@ -13,7 +13,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, File, Form, Header, Query, Response, UploadFile
 from pydantic import WithJsonSchema
 
-from app.api.deps import get_current_user_id, get_location_photo_service
+from app.api.deps import get_current_user_id, get_location_photo_service, get_unrestricted_user_id
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.schemas.location_photo import (
@@ -73,7 +73,7 @@ async def upload_photos(
     files: list[PhotoFile] = File(...),
     category: str = Form(default="ADDITIONAL"),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbLocationPhotoService = Depends(get_location_photo_service),
 ) -> dict:
     """`multipart/form-data`: one or more `files` parts plus an optional `category`
@@ -149,7 +149,7 @@ async def retry_photo(
     location_id: uuid.UUID,
     photo_id: uuid.UUID,
     body: LocationPhotoRetryRequest | None = None,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbLocationPhotoService = Depends(get_location_photo_service),
 ) -> dict:
     """Re-queues a FAILED (retryable) photo. An UNKNOWN photo — Google may already have
@@ -169,7 +169,7 @@ async def delete_photo(
     location_id: uuid.UUID,
     photo_id: uuid.UUID,
     keep_on_google: bool = Query(default=False),
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbLocationPhotoService = Depends(get_location_photo_service),
 ) -> dict:
     """Deletes Sendlo's record and private copy only — never the Google photo. A photo
@@ -190,7 +190,7 @@ async def delete_photo_from_google(
     location_id: uuid.UUID,
     photo_id: uuid.UUID,
     body: LocationPhotoGoogleDeleteRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbLocationPhotoService = Depends(get_location_photo_service),
 ) -> dict:
     """Deletes the PUBLISHED photo from Google (`{"confirm": true}` required) and marks
@@ -208,7 +208,7 @@ async def delete_photo_from_google(
 )
 async def sync_photos(
     location_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbLocationPhotoService = Depends(get_location_photo_service),
 ) -> dict:
     """Read-only check against Google: a Sendlo-published photo is marked REMOVED only

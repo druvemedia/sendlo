@@ -132,7 +132,9 @@ class GmbLocationRepository:
     # ------------------------------------------------------------------
     # Review sync (Phase 2)
     # ------------------------------------------------------------------
-    async def get_due_for_review_sync(self, *, now: datetime, limit: int) -> list[GmbLocation]:
+    async def get_due_for_review_sync(
+        self, *, now: datetime, limit: int, exclude_location_ids: set[uuid.UUID] | None = None
+    ) -> list[GmbLocation]:
         """Eligible = enabled + belongs to a still-connected account (see
         `review_sync_service.py`'s module docstring for why verification
         state is NOT part of this filter — reading reviews doesn't require
@@ -165,6 +167,8 @@ class GmbLocationRepository:
             .order_by(GmbLocation.next_review_sync_at.asc().nulls_first())
             .limit(limit)
         )
+        if exclude_location_ids:  # H1 / M-2: restricted owners' locations never take batch slots
+            stmt = stmt.where(GmbLocation.id.notin_(list(exclude_location_ids)))
         return list(await self._session.scalars(stmt))
 
     async def list_enabled_for_reply_automation(

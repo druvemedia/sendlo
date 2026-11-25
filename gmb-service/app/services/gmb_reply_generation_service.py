@@ -193,6 +193,8 @@ from sendlo_shared.exceptions import (
     RateLimitException,
     ValidationException,
 )
+import app.core.account_restriction as account_restriction
+from sendlo_shared.account_restrictions import RestrictionState
 from sendlo_shared.logging import get_logger
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.utils import utcnow
@@ -1998,6 +2000,9 @@ class GmbReplyGenerationService:
              acquired (not merely "proceed unguarded" — contrast
              `_acquire_lock`'s fail-open contract) before ever reaching
              here; nothing releases it early.
+         11. Owner's account not restricted (H1 / M2-B: fresh gate read
+             after generation; RESTRICTED or UNKNOWN -> hold). -> #11 below,
+             and again immediately before the write.
 
         A failure of ANY item below means ZERO Google writes — the
         Google-reaching call (`_publish_to_google`) is the LAST statement
@@ -2042,6 +2047,14 @@ class GmbReplyGenerationService:
             or latest_current.approved_by != GmbReplyApprovedBy.AUTOMATION_RULE.value
         ):
             return await self._hold_automated_attempt(current, "REVIEW_CHANGED")
+
+        # #11 — H1 / M2-B: the owner's account restriction, AFTER the AI
+        # generation (the worker's per-item check ran before it, and a
+        # generation can take up to the AI chain timeout) and before any
+        # Google call. Checked again immediately before the write below.
+        restriction_hold = await self._owner_restriction_hold(current, account)
+        if restriction_hold is not None:
+            return restriction_hold
 
         # #8 — no foreign Google reply: the exact SAME pre-write read +
         # CASE A/B/C/D reconciliation `publish()` uses, unchanged.
@@ -2090,9 +2103,25 @@ class GmbReplyGenerationService:
         if resolved is not None:
             return resolved  # CASE A (published) — CASE D / rejected raise
         # CASE B (empty) / CASE C (== published_text): safe to write.
+        # H1 / M2-B: the restriction once more, immediately before the Google write.
+        restriction_hold = await self._owner_restriction_hold(current, account)
+        if restriction_hold is not None:
+            return restriction_hold
         return await self._write_approved_reply(
             current=current, review=review, location=location, account=account,
             approved_text=approved_text, automated=True, stage="initial",
+        )
+
+    async def _owner_restriction_hold(self, current: GmbReplyGenerationAttempt, account) -> dict | None:
+        """H1 / M2-B: None when the owner is ALLOW. RESTRICTED (open deletion request, deletion lock, or deleted
+        within the tombstone window) and UNKNOWN both refuse the automated publish: no Google call, no new
+        attempt, `workflow_status` unchanged — only `hold_reason` records why (`ACCOUNT_RESTRICTED` /
+        `RESTRICTION_UNKNOWN`), via the same final-recheck hold every other check here uses."""
+        state = await account_restriction.restriction_gate.state(account.user_id)
+        if state is RestrictionState.ALLOW:
+            return None
+        return await self._hold_automated_attempt(
+            current, "ACCOUNT_RESTRICTED" if state is RestrictionState.RESTRICTED else "RESTRICTION_UNKNOWN"
         )
 
     async def _hold_automated_attempt(self, current: GmbReplyGenerationAttempt, hold_reason: str) -> dict:

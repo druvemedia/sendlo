@@ -37,7 +37,9 @@ saga retries; idempotent):
    can no longer reach Google (no credentials) and fails them safely.
 5. Delete only transient OAuth `state` rows.
 6. Report retained row counts and the content left on Google (posts,
-   review replies) without claiming it was removed.
+   review replies, and — H1, 2026-11-24 — business descriptions written by
+   Sendlo fixes) without claiming it was removed. A fix whose Google outcome
+   was never confirmed is reported as `outcome_unknown`, never as resolved.
 
 Logs counts only, never tokens, Google resource ids, keys or text.
 """
@@ -45,7 +47,7 @@ Logs counts only, never tokens, Google resource ids, keys or text.
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import and_, delete, exists, func, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.base import Base
@@ -241,6 +243,7 @@ class AdminPurgeService:
         # 6. Retention record + what stays on Google.
         retained: dict[str, int] = {"gmb_accounts": len(accounts), "gmb_locations": len(location_ids)}
         published_posts = review_replies = 0
+        description_fixes = {"applied": 0, "accepted_pending_google": 0, "outcome_unknown": 0}
         if location_ids:
             for name in _RETAINED_TABLES:
                 table = _t(name)
@@ -255,6 +258,7 @@ class AdminPurgeService:
                 select(func.count()).select_from(reviews)
                 .where(reviews.c.gmb_location_id.in_(location_ids), reviews.c.google_reply_comment.is_not(None))
             ) or 0)
+            description_fixes = await self._description_fixes_on_google(location_ids)
 
         result = {
             "gmb_accounts_found": len(accounts),
@@ -269,8 +273,12 @@ class AdminPurgeService:
             "left_on_google": {
                 "published_posts": published_posts,
                 "review_replies": review_replies,
+                "description_fixes": description_fixes,
                 "reason": "content published to the Google Business Profile is not removed; unpublishing is an "
                 "open policy decision (final audit §7 item 3)",
+                "description_fixes_note": "applied = live at Sendlo's last read; accepted_pending_google = accepted, "
+                "still under Google's review at the last read; outcome_unknown = Google may or may not have applied "
+                "it and the outcome was never confirmed (it is not resolved by this deletion)",
             },
         }
         logger.info(
@@ -298,6 +306,37 @@ class AdminPurgeService:
             stmt = (select(func.count()).select_from(table).join(parent, fk.column == fk.parent)
                     .where(parent.c.gmb_location_id.in_(location_ids)))
         return int(await self._session.scalar(stmt) or 0)
+
+    async def _description_fixes_on_google(self, location_ids: list[uuid.UUID]) -> dict[str, int]:
+        """H1: business descriptions Sendlo wrote, or may have written, to Google for these locations. Derived from
+        durable state (status + the append-only event log), so a repeated purge reports the same numbers:
+          * `applied` — APPLIED (matched at Sendlo's last read);
+          * `accepted_pending_google` — ACCEPTED_PENDING_GOOGLE (Google accepted it; review not finished);
+          * `outcome_unknown` — every other fix that is, or ever was, UNKNOWN or ACCEPTED_PENDING_GOOGLE without a
+            later read proving it is not live (REVERTED_BY_GOOGLE / STALE), plus a write in flight right now
+            (EXECUTING after the write started). Includes UNKNOWN fixes this step cancels: cancelling them stops the
+            work, it does not tell us what Google did. Deliberately conservative: "may be live" is never reported as
+            "not live"."""
+        fixes, events = _t("gmb_audit_fixes"), _t("gmb_audit_fix_events")
+        in_locations = fixes.c.gmb_location_id.in_(location_ids)
+        uncertain = ("UNKNOWN", "ACCEPTED_PENDING_GOOGLE")
+        ever_uncertain = exists().where(
+            events.c.fix_id == fixes.c.id, or_(events.c.to_status.in_(uncertain), events.c.from_status.in_(uncertain))
+        )
+
+        async def count(*conditions) -> int:
+            return int(await self._session.scalar(
+                select(func.count()).select_from(fixes).where(in_locations, *conditions)) or 0)
+
+        return {
+            "applied": await count(fixes.c.status == "APPLIED"),
+            "accepted_pending_google": await count(fixes.c.status == "ACCEPTED_PENDING_GOOGLE"),
+            "outcome_unknown": await count(
+                fixes.c.status.not_in(("APPLIED", "ACCEPTED_PENDING_GOOGLE", "REVERTED_BY_GOOGLE", "STALE")),
+                or_(fixes.c.status == "UNKNOWN", ever_uncertain,
+                    and_(fixes.c.status == "EXECUTING", fixes.c.google_request_started_at.is_not(None))),
+            ),
+        }
 
     async def _cancel_open_fixes(self, location_ids: list[uuid.UUID]) -> int:
         """GMB-AUTOFIX-P2: open fixes -> CANCELLED (`ACCOUNT_DELETED`) with one event each. Rows are retained (D6).

@@ -19,11 +19,12 @@ from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import (
     get_current_user_id,
-    get_post_verification_service,
     get_post_generation_service,
     get_post_publishing_service,
     get_post_schedule_service,
     get_post_series_service,
+    get_post_verification_service,
+    get_unrestricted_user_id,
 )
 from app.core.redis import redis_client
 from app.schemas.post import (
@@ -143,7 +144,7 @@ async def _post_payload(row, schedules: GmbPostScheduleService, series: GmbPostS
 async def generate_post(
     location_id: uuid.UUID,
     body: GmbPostGenerateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbPostGenerationService = Depends(get_post_generation_service),
 ) -> dict:
     row = await service.generate(
@@ -226,7 +227,7 @@ async def get_post(
 async def edit_post(
     post_id: uuid.UUID,
     body: GmbPostEditRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbPostPublishingService = Depends(get_post_publishing_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
     series: GmbPostSeriesService = Depends(get_post_series_service),
@@ -254,7 +255,7 @@ async def edit_post(
 @router.post("/gmb/posts/{post_id}/approve", dependencies=[Depends(post_approve_rate_limit)])
 async def approve_post(
     post_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbPostPublishingService = Depends(get_post_publishing_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
     series: GmbPostSeriesService = Depends(get_post_series_service),
@@ -288,7 +289,7 @@ async def discard_post(
 @router.post("/gmb/posts/{post_id}/restore", dependencies=[Depends(post_discard_rate_limit)])
 async def restore_post(
     post_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbPostPublishingService = Depends(get_post_publishing_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
     series: GmbPostSeriesService = Depends(get_post_series_service),
@@ -302,7 +303,7 @@ async def restore_post(
 @router.post("/gmb/posts/{post_id}/publish", dependencies=[Depends(post_publish_rate_limit)])
 async def publish_post(
     post_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbPostPublishingService = Depends(get_post_publishing_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
     series: GmbPostSeriesService = Depends(get_post_series_service),
@@ -322,7 +323,7 @@ async def publish_post(
 async def update_post_on_google(
     post_id: uuid.UUID,
     body: GmbPostGoogleUpdateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbPostPublishingService = Depends(get_post_publishing_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
     series: GmbPostSeriesService = Depends(get_post_series_service),
@@ -346,7 +347,7 @@ async def update_post_on_google(
 @router.delete("/gmb/posts/{post_id}/google", dependencies=[Depends(post_google_unpublish_rate_limit)])
 async def unpublish_post_from_google(
     post_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbPostPublishingService = Depends(get_post_publishing_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
     series: GmbPostSeriesService = Depends(get_post_series_service),
@@ -361,7 +362,7 @@ async def unpublish_post_from_google(
 @router.post("/gmb/posts/{post_id}/verify-publication", dependencies=[Depends(post_verify_publication_rate_limit)])
 async def verify_post_publication(
     post_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     verifier: GmbPostPublicationVerificationService = Depends(get_post_verification_service),
     generation: GmbPostGenerationService = Depends(get_post_generation_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
@@ -384,7 +385,7 @@ async def verify_post_publication(
 async def mark_post_not_published(
     post_id: uuid.UUID,
     body: GmbPostMarkNotPublishedRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     verifier: GmbPostPublicationVerificationService = Depends(get_post_verification_service),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
     series: GmbPostSeriesService = Depends(get_post_series_service),
@@ -405,7 +406,7 @@ async def mark_post_not_published(
 async def schedule_post(
     post_id: uuid.UUID,
     body: GmbPostScheduleRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
 ) -> dict:
     """Schedule an APPROVED Update post for a future local time. Scheduling never
@@ -425,7 +426,7 @@ async def schedule_post(
 async def reschedule_post(
     post_id: uuid.UUID,
     body: GmbPostRescheduleRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     schedules: GmbPostScheduleService = Depends(get_post_schedule_service),
 ) -> dict:
     """Move a SCHEDULED schedule (same row, `version` bumped). A stale `version`

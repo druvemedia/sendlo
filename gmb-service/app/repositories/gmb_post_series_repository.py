@@ -152,12 +152,16 @@ class GmbPostSeriesRepository:
         row = (await self._session.execute(stmt)).first()
         return tuple(row) if row else None
 
-    async def list_active_for_materialize(self, *, limit: int) -> list[uuid.UUID]:
+    async def list_active_for_materialize(
+        self, *, limit: int, exclude_location_ids: set[uuid.UUID] | None = None
+    ) -> list[uuid.UUID]:
         stmt = (
             select(GmbPostSeries.id)
             .where(GmbPostSeries.status == ACTIVE, or_(GmbPostSeries.next_materialize_at.is_(None), GmbPostSeries.next_materialize_at <= func.now()))
             .order_by(GmbPostSeries.next_materialize_at.asc().nulls_first(), GmbPostSeries.id).limit(limit)
         )
+        if exclude_location_ids:  # H1 / M-2: restricted owners' locations never take batch slots
+            stmt = stmt.where(GmbPostSeries.gmb_location_id.notin_(list(exclude_location_ids)))
         return list((await self._session.scalars(stmt)).all())
 
     async def touch_materialized(self, series_id: uuid.UUID, *, through: date | None, rescan: timedelta) -> None:
@@ -315,12 +319,16 @@ class GmbPostSeriesRepository:
         return len((await self._session.execute(stmt)).all())
 
     # ------------------------------------------------------------- generation
-    async def list_generation_candidates(self, *, batch: int, per_location: int, min_lead: timedelta):
+    async def list_generation_candidates(
+        self, *, batch: int, per_location: int, min_lead: timedelta, exclude_location_ids: set[uuid.UUID] | None = None
+    ):
         rn = func.row_number().over(partition_by=Occ.gmb_location_id, order_by=(Occ.scheduled_for, Occ.id)).label("rn")
         inner = (
             select(Occ.id, Occ.series_id, Occ.gmb_location_id, Occ.scheduled_for, rn)
             .where(Occ.status == O.PENDING_GENERATION.value, or_(Occ.next_generation_at.is_(None), Occ.next_generation_at <= func.now()),
-                   Occ.scheduled_for > func.now() + min_lead, _series_active(Occ.series_id))
+                   Occ.scheduled_for > func.now() + min_lead, _series_active(Occ.series_id),
+                   # H1 / M-2: restricted owners' locations never take batch slots
+                   *([Occ.gmb_location_id.notin_(list(exclude_location_ids))] if exclude_location_ids else []))
             .subquery()
         )
         stmt = select(inner.c.id, inner.c.series_id).where(inner.c.rn <= per_location).order_by(inner.c.scheduled_for, inner.c.id).limit(batch)
@@ -392,13 +400,15 @@ class GmbPostSeriesRepository:
         )
         return [tuple(r) for r in (await self._session.execute(stmt)).all()]
 
-    async def list_approved_unscheduled(self, *, limit: int):
+    async def list_approved_unscheduled(self, *, limit: int, exclude_location_ids: set[uuid.UUID] | None = None):
         stmt = (
             select(Occ.id).join(GmbPostGenerationAttempt, GmbPostGenerationAttempt.id == Occ.post_id)
             .where(Occ.status == O.AWAITING_APPROVAL.value, Occ.schedule_id.is_(None), GmbPostGenerationAttempt.workflow_status == "APPROVED",
                    _series_active(Occ.series_id))
             .order_by(Occ.scheduled_for).limit(limit)
         )
+        if exclude_location_ids:  # H1 / M-2: restricted owners' locations never take batch slots
+            stmt = stmt.where(Occ.gmb_location_id.notin_(list(exclude_location_ids)))
         return list((await self._session.scalars(stmt)).all())
 
     async def expire_unapproved(self, *, min_lead: timedelta, message: str) -> list[uuid.UUID]:

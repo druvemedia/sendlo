@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.exc import IntegrityError
 
-from app.core.account_restriction import restriction_gate
+from app.core.account_restriction import AccountRestrictedException, restriction_gate
 from app.models.gmb_audit_fix import (
     ACTOR_OWNER,
     ACTOR_SYSTEM,
@@ -57,7 +57,6 @@ from sendlo_shared.exceptions import (
     AppException,
     ConflictException,
     ExternalServiceException,
-    ForbiddenException,
     NotFoundException,
     RateLimitException,
     ValidationException,
@@ -94,14 +93,6 @@ class FactsUnavailableException(ExternalServiceException):
     def __init__(self) -> None:
         msg = "We couldn't read your profile from Google to check the text. Nothing was changed. Try again shortly."
         super().__init__(msg, errors=[{"code": "FACTS_UNAVAILABLE", "message": msg}])
-
-
-class AccountRestrictedException(ForbiddenException):
-    error_code = "ACCOUNT_RESTRICTED"
-
-    def __init__(self) -> None:
-        msg = "This account is restricted, so changes to Google can't be made."
-        super().__init__(msg, errors=[{"code": "ACCOUNT_RESTRICTED", "message": msg}])
 
 
 class FixValidationException(ValidationException):

@@ -236,9 +236,10 @@ class GmbPostImageService:
             "max_attempts": s.gmb_post_image_max_attempts,
         }
 
-    async def list_jobs(self) -> list[uuid.UUID]:
+    async def list_jobs(self, *, exclude_location_ids: set[uuid.UUID] | None = None) -> list[uuid.UUID]:
         return await GmbPostGenerationAttemptRepository(self._db).list_image_jobs(
-            **self._job_window(utcnow()), limit=self._settings.gmb_post_image_job_batch_size
+            **self._job_window(utcnow()), limit=self._settings.gmb_post_image_job_batch_size,
+            exclude_location_ids=exclude_location_ids,
         )
 
     async def fail_exhausted_jobs(self) -> int:
@@ -579,7 +580,8 @@ class GmbPostImageService:
             pass
 
 
-async def run_image_jobs_once(*, settings: Settings, session_scope, service_factory) -> int:
+async def run_image_jobs_once(*, settings: Settings, session_scope, service_factory, exclude_location_ids=None,
+                              allow=None) -> int:
     """GMB-12C: one bounded pass over the image job queue — finalize exhausted
     jobs, then claim + run runnable ones with bounded concurrency, ONE DB
     session per job. Driven by the existing post-series worker loop. Returns
@@ -588,12 +590,16 @@ async def run_image_jobs_once(*, settings: Settings, session_scope, service_fact
     async with session_scope() as session:
         svc = service_factory(session)
         work += await svc.fail_exhausted_jobs()
-        jobs = await svc.list_jobs()
+        jobs = await svc.list_jobs(exclude_location_ids=exclude_location_ids)
 
     semaphore = asyncio.Semaphore(settings.gmb_post_image_job_concurrency)
 
     async def _one(post_id: uuid.UUID) -> str:
         async with semaphore:
+            # H1 / M-2: `allow` (the post-series worker's per-owner check) runs right before the image generation;
+            # a refused job is left as it is (no claim, no attempt) and reported "locked" so it isn't counted as work.
+            if allow is not None and not await allow(post_id):
+                return "locked"
             async with session_scope() as session:
                 return await service_factory(session).run_job(post_id)
 

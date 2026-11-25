@@ -214,6 +214,112 @@ def test_deletion_cancels_open_fixes_retains_everything_and_blocks_access(w):
     assert again["future_actions_stopped"]["fixes_cancelled"] == 0
 
 
+
+def test_left_on_google_reports_description_fixes_truthfully_and_repeatably(w):
+    """H1: the deletion report counts the business descriptions Sendlo wrote, or may have written, to Google. An
+    UNKNOWN write is cancelled (work stopped) but stays `outcome_unknown` — never reported as resolved — and a
+    repeated purge reports the same numbers."""
+    c, owner, loc = w["client"], w["owner"], w["loc"]
+    grant_plan(c, w["redis"], owner)
+
+    def fix(check: str, **values) -> str:
+        fid = create(c, owner, seed_action(c, owner, loc, check), source="OWNER", text=OWNER_TEXT).json()["data"]["fix"]["id"]
+        if values:
+            set_fix(c, fid, **values)
+        return fid
+
+    started = datetime.now(timezone.utc)
+    applied = fix("PRF_002", status="APPLIED", google_request_started_at=started)
+    pending = fix("PRF_003", status="ACCEPTED_PENDING_GOOGLE", google_request_started_at=started)
+    unknown = fix("PRF_004", status="UNKNOWN", google_request_started_at=started)
+    in_flight = fix("PRF_005", status="EXECUTING", claim_token=uuid.uuid4(), google_request_started_at=started)
+    reverted = fix("REL_001", status="REVERTED_BY_GOOGLE", google_request_started_at=started)
+    stale = fix("REL_002", status="STALE", google_request_started_at=started)
+    never_sent = fix("REL_003")  # PROPOSED: nothing reached Google
+
+    result = _purge(c, owner)
+
+    expected = {"applied": 1, "accepted_pending_google": 1, "outcome_unknown": 2}
+    assert result["left_on_google"]["description_fixes"] == expected
+    assert "never confirmed" in result["left_on_google"]["description_fixes_note"]
+    assert fix_row(c, unknown).status == "CANCELLED"  # work stopped …
+    assert events(c, unknown)[-1][0] == "UNKNOWN"  # … and the log still says it was UNKNOWN when stopped
+    assert fix_row(c, never_sent).status == "CANCELLED"
+    assert fix_row(c, stale).status == "CANCELLED"  # STALE is open work (P2); its text was not live, so not counted
+    for fid, status in ((applied, "APPLIED"), (pending, "ACCEPTED_PENDING_GOOGLE"), (in_flight, "EXECUTING"),
+                        (reverted, "REVERTED_BY_GOOGLE")):
+        assert fix_row(c, fid).status == status  # history untouched
+
+    assert _purge(c, owner)["left_on_google"]["description_fixes"] == expected  # repeatable
+
+
+
+def test_a_pending_description_is_reconciled_after_deletion_without_google_and_stays_counted(w):
+    """L-3 / L-1 (2026-11-24): an ACCEPTED_PENDING_GOOGLE fix is not cancelled by the deletion step (Google already
+    accepted the write). The worker then reconciles it — with the credentials destroyed it can't read Google, so
+    it ends FAILED `account_deleted` with NO Google call. The deletion report moves it from
+    `accepted_pending_google` to `outcome_unknown`: the total never changes and it is never reported as not live."""
+    c, owner, loc = w["client"], w["owner"], w["loc"]
+    grant_plan(c, w["redis"], owner)
+    fid = approve(c, owner, create(c, owner, seed_action(c, owner, loc, "PRF_003")).json()["data"]["fix"]).json()["data"]["id"]
+    set_fix(c, fid, status="ACCEPTED_PENDING_GOOGLE", google_request_started_at=datetime.now(timezone.utc),
+            next_attempt_at=datetime(2020, 1, 1, tzinfo=timezone.utc), claim_token=None)
+
+    before = _purge(c, owner)["left_on_google"]["description_fixes"]
+    assert before == {"applied": 0, "accepted_pending_google": 1, "outcome_unknown": 0}
+    assert fix_row(c, fid).status == "ACCEPTED_PENDING_GOOGLE"  # not cancelled by the deletion step
+
+    w["g"].fix_calls.clear()
+    worker_pass(c, w["g"])  # the real reconcile path
+
+    row = fix_row(c, fid)
+    assert row.status == "FAILED" and row.failure_code == "account_deleted"
+    assert w["g"].fix_calls == []  # no Google read or write with a deleted account
+    assert events(c, fid)[-1][:2] == ("ACCEPTED_PENDING_GOOGLE", "FAILED")
+    after = _purge(c, owner)["left_on_google"]["description_fixes"]
+    assert after == {"applied": 0, "accepted_pending_google": 0, "outcome_unknown": 1}
+    assert sum(after.values()) == sum(before.values())
+
+def test_a_failed_google_revocation_leaves_everything_in_place_for_the_retry(w):
+    """H1: a revocation Google doesn't confirm fails the step (the saga then blocks the identity deletion) and
+    changes nothing locally — credentials, identity link and open fixes stay for the retry."""
+    from sendlo_shared.exceptions import ExternalServiceException
+
+    c, owner, loc = w["client"], w["owner"], w["loc"]
+    grant_plan(c, w["redis"], owner)
+    approved = approve(c, owner, create(c, owner, seed_action(c, owner, loc, "PRF_003")).json()["data"]["fix"]).json()["data"]
+
+    class _RevokeFails:
+        async def revoke_token_for_deletion(self, *, token: str) -> str:
+            raise ExternalServiceException("Google token revocation failed (status=503)")
+
+    async def _impl():
+        async with database.session_scope() as session:
+            await AdminPurgeService(session=session, google_client=_RevokeFails()).purge_user(owner)
+
+    with pytest.raises(ExternalServiceException):
+        run(c, _impl)
+
+    assert fix_row(c, approved["id"]).status == "APPROVED"
+
+    async def _account():
+        from app.models.gmb_account import GmbAccount
+
+        async with database.session_scope() as session:
+            return await session.scalar(select(GmbAccount).where(GmbAccount.user_id == owner))
+
+    account = run(c, _account)
+    assert account.connected is True and account.refresh_token
+    assert not account.google_user_id.startswith(purge_module.DETACHED_GOOGLE_USER_PREFIX)
+
+
+def test_purge_of_a_user_without_any_gmb_account_is_a_clean_no_op(w):
+    result = _purge(w["client"], uuid.uuid4())
+    assert result["gmb_accounts_found"] == 0 and result["gmb_locations_found"] == 0
+    assert result["google_token_revocation"] == {"revoked": 0, "already_invalid": 0, "no_token": 0}
+    assert result["left_on_google"]["description_fixes"] == {
+        "applied": 0, "accepted_pending_google": 0, "outcome_unknown": 0}
+
 def test_a_new_registration_with_the_same_google_identity_inherits_no_fixes(monkeypatch):
     owner, g = uuid.uuid4(), FixFakeGoogle()
     loc = _seed(owner, g)

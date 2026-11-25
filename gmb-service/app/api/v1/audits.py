@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Query, Response
 from starlette.concurrency import run_in_threadpool
 
-from app.api.deps import get_audit_service, get_current_user_id
+from app.api.deps import get_audit_service, get_current_user_id, get_unrestricted_user_id
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.schemas.audit import HISTORY_STATUSES, AuditCreateRequest, history_location_name, audit_dict, audit_history_item, findings_list
@@ -104,7 +104,7 @@ async def download_audit_report(
 async def create_audit(
     body: AuditCreateRequest,
     response: Response,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbAuditService = Depends(get_audit_service),
 ) -> dict:
     audit, created = await service.create(user_id=user_id, location_id=body.location_id)

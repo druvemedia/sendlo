@@ -124,12 +124,16 @@ def test_replays_go_through_the_same_auth_and_rate_limit_as_every_create():
     authenticated, ownership-checked by the service and counted by `gmb-post-series-create`."""
     from fastapi.routing import APIRoute
 
-    from app.api.deps import get_current_user_id
+    from app.api.deps import get_current_user_id, get_unrestricted_user_id
     from app.api.v1.post_series import router, series_create_rate_limit
 
     route = next(r for r in router.routes if isinstance(r, APIRoute) and r.path == "/gmb/locations/{location_id}/post-series" and "POST" in r.methods)
     calls = {d.call for d in route.dependant.dependencies}
-    assert series_create_rate_limit in calls and get_current_user_id in calls
+    # H1 (2026-11-25): the user comes from `get_unrestricted_user_id`, which IS `get_current_user_id` plus the
+    # account-restriction check — the same authentication as before, with the restriction refused first.
+    assert series_create_rate_limit in calls and get_unrestricted_user_id in calls
+    (user_dep,) = [d for d in route.dependant.dependencies if d.call is get_unrestricted_user_id]
+    assert {d.call for d in user_dep.dependencies} == {get_current_user_id}
     headers = [p.alias for p in route.dependant.header_params]
     assert headers == ["Idempotency-Key"]
 

@@ -362,7 +362,8 @@ class GmbPostGenerationAttemptRepository:
         )
 
     async def list_image_jobs(
-        self, *, stale_before: datetime, created_after: datetime, max_attempts: int, limit: int
+        self, *, stale_before: datetime, created_after: datetime, max_attempts: int, limit: int,
+        exclude_location_ids: set[uuid.UUID] | None = None,
     ) -> list[uuid.UUID]:
         """Runnable image jobs, oldest first, bounded."""
         a = GmbPostGenerationAttempt
@@ -376,6 +377,8 @@ class GmbPostGenerationAttemptRepository:
             .order_by(a.created_at, a.id)
             .limit(limit)
         )
+        if exclude_location_ids:  # H1 / M-2: restricted owners' locations never take batch slots
+            stmt = stmt.where(a.gmb_location_id.notin_(list(exclude_location_ids)))
         return list(await self._session.scalars(stmt))
 
     async def claim_image_job(

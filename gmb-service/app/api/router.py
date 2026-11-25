@@ -23,6 +23,9 @@ from app.api.v1.post_series import router as post_series_router
 from app.api.v1.posts import router as posts_router
 from app.api.v1.reply import router as reply_router
 from app.api.v1.reviews import router as reviews_router
+import app.core.account_restriction as account_restriction
+from app.api.deps import get_admin_service_caller as _restriction_status_caller
+from sendlo_shared.account_restriction_status import build_restriction_status_router
 
 api_router = APIRouter()
 api_router.include_router(oauth_router, tags=["gmb-oauth"])
@@ -45,3 +48,15 @@ api_router.include_router(audit_fixes_router, tags=["gmb-audit-fixes"])
 # GMB-PHOTOS-1: owner business photos -> Google location media.
 api_router.include_router(location_photos_router, tags=["gmb-location-photos"])
 api_router.include_router(internal_users_router, tags=["internal-admin"])
+
+# H1 / H-2 (2026-11-24): read-only probe admin-service's manual hard delete uses to refuse to run unless this
+# service's account-restriction gate is enabled and ready (fail closed). Admin-service credential only.
+api_router.include_router(
+    build_restriction_status_router(
+        gate_provider=lambda: account_restriction.restriction_gate,
+        caller_dependency=_restriction_status_caller,
+        service="gmb-service",
+    ),
+    prefix="/internal",
+    tags=["internal-admin"],
+)

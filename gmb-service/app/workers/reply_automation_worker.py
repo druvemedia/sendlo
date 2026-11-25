@@ -57,6 +57,8 @@ from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.health import run_heartbeat
 from app.core.log_privacy import configure_gmb_logging
 from app.core.account_restriction import restriction_gate
+from app.core.account_restriction import owner_allows
+from app.models.gmb_location import GmbLocation
 from sendlo_shared.logging import get_logger
 from sendlo_shared.utils import utcnow
 
@@ -183,6 +185,10 @@ async def run_pass(*, settings: Settings | None = None) -> tuple[int, int]:
 
     async def _bounded(review_id: uuid.UUID, location_id: uuid.UUID) -> dict:
         async with semaphore:
+            # H1 / M-2: the batch was selected without restricted owners, but the state can change before this review
+            # is reached — re-checked fresh immediately before its AI generation and Google publish.
+            if not await owner_allows(GmbLocation, location_id, log_prefix="gmb_reply_automation"):
+                return {"status": "skipped", "reason": "account_restricted_or_unknown"}  # not progress: the loop may sleep
             return await _process_one_review(review_id, location_id, settings=settings)
 
     # `automate_review` itself never raises (see its own docstring) — this

@@ -32,6 +32,8 @@ from app.repositories.oauth_state_repository import OAuthStateRepository
 from app.services.image.photo_storage import LocationPhotoStore
 from app.services.location_photo_service import LocationPhotoPublisher
 from app.services.oauth_service import GmbOAuthService
+from app.core.account_restriction import owner_allows, restricted_scope
+from app.models.gmb_location_photo import GmbLocationPhoto
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import get_logger
 from sendlo_shared.utils import utcnow
@@ -105,6 +107,10 @@ async def run_retention(*, settings: Settings, store: LocationPhotoStore | None 
 
 
 async def _run_one(photo_id: uuid.UUID, *, settings: Settings, **deps) -> str:
+    # H1 / M-2: the owner's restriction state, read fresh immediately before the claim + Google upload. Restricted or
+    # unknown -> no claim (the photo stays QUEUED, no attempt consumed), no Google call.
+    if not await owner_allows(GmbLocationPhoto, photo_id, log_prefix="gmb_photo"):
+        return "deferred_restricted"
     async with database.session_scope() as session:
         token = await GmbLocationPhotoRepository(session).claim(photo_id)
         await session.commit()
@@ -139,8 +145,13 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
     if not settings.gmb_location_photos_enabled:
         return handled
     async with database.session_scope() as session:
+        # H1 / M-2: restricted owners' photos never take batch slots; unknown state -> no uploads this pass.
+        scope = await restricted_scope(session)
+        if scope is None:
+            logger.warning("gmb_photo.uploads_deferred_restriction_unknown")
+            return handled
         due = await GmbLocationPhotoRepository(session).list_claimable(
-            now=utcnow(), limit=settings.gmb_location_photo_batch_size
+            now=utcnow(), limit=settings.gmb_location_photo_batch_size, exclude_location_ids=scope
         )
     if not due:
         return handled

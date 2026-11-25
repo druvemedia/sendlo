@@ -6,7 +6,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, File, Response, UploadFile
 
-from app.api.deps import get_business_context_service, get_current_user_id, get_logo_service
+from app.api.deps import get_business_context_service, get_current_user_id, get_logo_service, get_unrestricted_user_id
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.schemas.business_context import BusinessContextResponse, BusinessContextUpsertRequest
@@ -59,7 +59,7 @@ async def get_context(
 async def upsert_context(
     location_id: uuid.UUID,
     payload: BusinessContextUpsertRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     context_service: BusinessContextService = Depends(get_business_context_service),
 ) -> dict:
     """Full replace of every field present in the request body. Fields the
@@ -86,7 +86,7 @@ async def upsert_context(
 async def upload_logo(
     location_id: uuid.UUID,
     file: UploadFile = File(...),
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     logo_service: GmbLogoService = Depends(get_logo_service),
 ) -> dict:
     """Owner-scoped, `multipart/form-data`. The stored logo is a freshly
@@ -123,7 +123,7 @@ async def get_logo(
 @router.delete("/gmb/locations/{location_id}/logo")
 async def delete_logo(
     location_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     logo_service: GmbLogoService = Depends(get_logo_service),
 ) -> dict:
     """Idempotent. Generated thumbnails that already carry the logo are not

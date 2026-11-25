@@ -17,11 +17,13 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import RedirectResponse
 
 from app.api.deps import get_current_user_id, get_oauth_service
+from app.core.account_restriction import AccountRestrictedException
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.schemas.oauth import ConnectRequest, ConnectResponse, GmbAccountResponse
 from app.services.google_client import GoogleOAuthError
 from app.services.oauth_service import GmbOAuthService
+from sendlo_shared.account_restrictions import RestrictionUnavailableException
 from sendlo_shared.exceptions import ConflictException, ExternalServiceException, UnauthorizedException
 from sendlo_shared.logging import get_logger
 from sendlo_shared.redis import build_rate_limit_dependency
@@ -97,6 +99,14 @@ async def callback(
     except UnauthorizedException:
         logger.info("gmb_oauth.callback_invalid_state", extra={"platform": platform})
         return _client_redirect(platform, status="failed", reason="invalid_state")
+    except AccountRestrictedException:
+        # H1.3: the account is restricted (deletion requested / admin hard
+        # delete in progress). Nothing was exchanged or stored.
+        logger.info("gmb_oauth.callback_account_restricted", extra={"platform": platform})
+        return _client_redirect(platform, status="failed", reason="account_restricted")
+    except RestrictionUnavailableException:
+        logger.warning("gmb_oauth.callback_restriction_unknown", extra={"platform": platform})
+        return _client_redirect(platform, status="failed", reason="temporarily_unavailable")
     except GoogleOAuthError as exc:
         # Any token-endpoint failure (including `invalid_grant` for an
         # expired/reused authorization code): same redirect as before, but

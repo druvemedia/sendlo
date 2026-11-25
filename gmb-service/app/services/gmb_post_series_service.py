@@ -841,10 +841,10 @@ class GmbPostSeriesService:
             await self.system_pause(series_id, pause_reason)
         return bool(won)
 
-    async def schedule_approved(self, *, limit: int) -> int:
+    async def schedule_approved(self, *, limit: int, exclude_location_ids: set[uuid.UUID] | None = None) -> int:
         """Idempotent backstop: APPROVED occurrence draft without a schedule."""
         done = 0
-        for occ_id in await self._series.list_approved_unscheduled(limit=limit):
+        for occ_id in await self._series.list_approved_unscheduled(limit=limit, exclude_location_ids=exclude_location_ids):
             try:
                 if await self.schedule_occurrence(occ_id) in ("scheduled", "failed", "expired", "paused"):
                     done += 1

@@ -81,14 +81,18 @@ class GmbLocationPhotoRepository:
         await self._session.execute(delete(P).where(P.id == photo.id))
 
     # ------------------------------------------------------------------ worker
-    async def list_claimable(self, *, now: datetime, limit: int) -> list[uuid.UUID]:
-        rows = await self._session.scalars(
+    async def list_claimable(
+        self, *, now: datetime, limit: int, exclude_location_ids: set[uuid.UUID] | None = None
+    ) -> list[uuid.UUID]:
+        stmt = (
             select(P.id)
             .where(P.status == S.QUEUED.value, or_(P.next_attempt_at.is_(None), P.next_attempt_at <= now))
             .order_by(P.created_at, P.batch_index, P.id)
             .limit(limit)
         )
-        return list(rows)
+        if exclude_location_ids:  # H1 / M-2: restricted owners' locations never take batch slots
+            stmt = stmt.where(P.gmb_location_id.notin_(list(exclude_location_ids)))
+        return list(await self._session.scalars(stmt))
 
     async def claim(self, photo_id: uuid.UUID) -> uuid.UUID | None:
         """QUEUED (and due) -> UPLOADING under a fresh token. Exactly one caller wins."""

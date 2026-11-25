@@ -300,11 +300,14 @@ class GmbPostScheduleRepository:
         )
         return [(r[0], r[1]) for r in (await self._session.execute(stmt)).all()]
 
-    async def list_stale_publishing(self, *, ttl: timedelta, limit: int) -> list[tuple[uuid.UUID, uuid.UUID | None]]:
+    async def list_stale_publishing(
+        self, *, ttl: timedelta, limit: int, exclude_location_ids: set[uuid.UUID] | None = None
+    ) -> list[tuple[uuid.UUID, uuid.UUID | None]]:
         stmt = (
             select(GmbPostSchedule.id, GmbPostSchedule.claim_token)
             .where(GmbPostSchedule.status == PUBLISHING, GmbPostSchedule.claimed_at < func.now() - ttl)
-            .order_by(GmbPostSchedule.claimed_at)
-            .limit(limit)
         )
+        if exclude_location_ids:  # H1 / M2-A: restricted owners' stale rows never take recovery slots
+            stmt = stmt.where(GmbPostSchedule.gmb_location_id.not_in(list(exclude_location_ids)))
+        stmt = stmt.order_by(GmbPostSchedule.claimed_at).limit(limit)
         return [(r[0], r[1]) for r in (await self._session.execute(stmt)).all()]

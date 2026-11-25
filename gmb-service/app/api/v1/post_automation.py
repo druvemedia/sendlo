@@ -15,7 +15,7 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_current_user_id, get_post_automation_service
+from app.api.deps import get_current_user_id, get_post_automation_service, get_unrestricted_user_id
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.schemas.post_automation import (
@@ -67,7 +67,7 @@ async def get_post_automation(
 async def set_post_automation_mode(
     location_id: uuid.UUID,
     payload: SetPostAutomationModeRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: PostAutomationService = Depends(get_post_automation_service),
 ) -> dict:
     """AUTO_SERIES requires automation ENABLED and an active, current post consent
@@ -83,7 +83,7 @@ async def set_post_automation_mode(
 async def grant_post_automation_consent(
     location_id: uuid.UUID,
     payload: GrantPostAutomationConsentRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: PostAutomationService = Depends(get_post_automation_service),
 ) -> dict:
     """Explicit consent for the system to approve this location's AUTO series

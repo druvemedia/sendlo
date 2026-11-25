@@ -6,7 +6,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import get_current_user_id, get_review_query_service
+from app.api.deps import get_current_user_id, get_review_query_service, get_unrestricted_user_id
 from app.core.redis import redis_client
 from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
 from app.schemas.review import GmbReviewReplySummary, GmbReviewResponse
@@ -77,7 +77,7 @@ async def get_review(
 @router.post("/gmb/locations/{location_id}/sync", dependencies=[Depends(manual_sync_rate_limit)])
 async def request_sync(
     location_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     review_service: ReviewQueryService = Depends(get_review_query_service),
 ) -> dict:
     """Marks the location due for the review-sync-worker's next poll pass

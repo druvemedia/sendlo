@@ -95,8 +95,10 @@ class GmbAuditRepository:
         )
         return await self._session.scalar(stmt)
 
-    async def list_queued(self, *, limit: int) -> list[uuid.UUID]:
+    async def list_queued(self, *, limit: int, exclude_location_ids: set[uuid.UUID] | None = None) -> list[uuid.UUID]:
         stmt = select(GmbAudit.id).where(GmbAudit.status == S.QUEUED.value).order_by(GmbAudit.created_at).limit(limit)
+        if exclude_location_ids:  # H1 / M-2: restricted owners' locations never take batch slots
+            stmt = stmt.where(GmbAudit.gmb_location_id.notin_(list(exclude_location_ids)))
         return list(await self._session.scalars(stmt))
 
     async def list_stale(self, *, ttl: timedelta, limit: int) -> list[tuple[uuid.UUID, uuid.UUID | None]]:
@@ -221,7 +223,9 @@ class GmbAuditRepository:
         return "requeued" if (await self._session.execute(requeue)).first() is not None else "lost"
 
     # ------------------------------------------------- GMB-AUDIT-5 follow-up
-    async def list_followup_pending(self, *, limit: int) -> list[uuid.UUID]:
+    async def list_followup_pending(
+        self, *, limit: int, exclude_location_ids: set[uuid.UUID] | None = None
+    ) -> list[uuid.UUID]:
         """Terminal audits whose post-completion follow-up has not run, oldest completion first (so Action
         Center state is applied in the order the audits finished)."""
         stmt = (
@@ -231,6 +235,8 @@ class GmbAuditRepository:
             .order_by(GmbAudit.completed_at, GmbAudit.id)
             .limit(limit)
         )
+        if exclude_location_ids:  # H1 / M-2: restricted owners' locations never take batch slots
+            stmt = stmt.where(GmbAudit.gmb_location_id.notin_(list(exclude_location_ids)))
         return list(await self._session.scalars(stmt))
 
     async def claim_followup(self, audit_id: uuid.UUID) -> GmbAudit | None:

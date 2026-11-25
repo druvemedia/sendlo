@@ -45,9 +45,14 @@ from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.health import run_heartbeat
 from app.core.log_privacy import configure_gmb_logging
 from app.core.account_restriction import restricted_location_ids, restriction_gate
+from app.core.account_restriction import owner_allows
+from app.models.gmb_post_schedule import GmbPostSchedule
 from sendlo_shared.logging import get_logger
 
 logger = get_logger("gmb-service.post_schedule_worker")
+
+#: H1 / M-2: an item's outcome when the per-item owner check refused it (row left exactly as it was).
+DEFERRED_RESTRICTED = "deferred_restricted"
 
 _image_store: MinioPostImageStore | None = None
 
@@ -105,18 +110,27 @@ def build_schedule_service(session, settings: Settings, *, store=None, google=No
 
 
 async def _run_one(schedule_id: uuid.UUID, *, settings: Settings, **deps) -> str:
+    # H1 / M-2: the due list excluded restricted owners, but the state can change before this item is reached —
+    # re-checked fresh immediately before the claim + Google publish (the row stays SCHEDULED).
+    if not await owner_allows(GmbPostSchedule, schedule_id, log_prefix="gmb_post_schedule"):
+        return DEFERRED_RESTRICTED
     async with database.session_scope() as session:
         return await build_schedule_service(session, settings, **deps).run_due(schedule_id)
 
 
 async def _recover_one(schedule_id: uuid.UUID, old_token, *, settings: Settings, **deps) -> str:
+    # H1 / M-2: recovery may reconcile with Google (a GET) on the owner's behalf — not for a restricted or unknown
+    # owner (the stale row is left as it is and reconsidered next pass).
+    if not await owner_allows(GmbPostSchedule, schedule_id, log_prefix="gmb_post_schedule_recovery"):
+        return DEFERRED_RESTRICTED
     async with database.session_scope() as session:
         return await build_schedule_service(session, settings, **deps).recover_stale(schedule_id, old_token)
 
 
 async def run_once(*, settings: Settings | None = None, **deps) -> int:
     """One pass. Returns how many schedules were attempted (claimed-or-lost)
-    plus recovered — 0 means nothing to do (the loop then sleeps). Split from
+    plus recovered — 0 means nothing to do (the loop then sleeps). Items the
+    per-item owner check deferred are not counted (H1 / M2-A). Split from
     `run_forever` so tests drive exactly one deterministic pass."""
     settings = settings or get_settings()
 
@@ -124,21 +138,29 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
         service = build_schedule_service(session, settings, **deps)
         await service.mark_overdue()
         repo = GmbPostScheduleRepository(session)
-        stale = await repo.list_stale_publishing(
-            ttl=timedelta(seconds=settings.gmb_post_schedule_claim_ttl_seconds), limit=settings.gmb_post_schedule_batch_size
-        )
         # Sendlo V1.1 §5.7: never publish for an owner with an open
         # account-deletion request; when restriction state is UNKNOWN, publish
         # nothing this pass (fail closed — the rows stay SCHEDULED/due).
+        # H1 / M2-A: the same applies to stale-claim recovery (it may reconcile
+        # with Google on the owner's behalf): restricted owners' stale rows are
+        # excluded in the query, so they never take the oldest-first recovery
+        # slots from active owners, and while the state is UNKNOWN nothing is
+        # selected — the rows stay PUBLISHING, untouched, for a later pass.
         restricted = await restriction_gate.restricted_set()
         if restricted is None:
             logger.warning("gmb_post_schedule.deferred_restriction_unknown")
-            due = []
+            stale, due = [], []
         else:
+            excluded = await restricted_location_ids(session, restricted)
+            stale = await repo.list_stale_publishing(
+                ttl=timedelta(seconds=settings.gmb_post_schedule_claim_ttl_seconds),
+                limit=settings.gmb_post_schedule_batch_size,
+                exclude_location_ids=excluded,
+            )
             due = await repo.list_due(
                 batch_size=settings.gmb_post_schedule_batch_size,
                 per_location_max=settings.gmb_post_schedule_per_location_max_per_cycle,
-                exclude_location_ids=await restricted_location_ids(session, restricted),
+                exclude_location_ids=excluded,
             )
 
     if not stale and not due:
@@ -153,14 +175,21 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
     jobs = [(sid, lambda sid=sid, tok=tok: _recover_one(sid, tok, settings=settings, **deps)) for sid, tok in stale]
     jobs += [(sid, lambda sid=sid: _run_one(sid, settings=settings, **deps)) for sid, _loc in due]
     results = await asyncio.gather(*(_bounded(f) for _sid, f in jobs), return_exceptions=True)
+    worked = 0
     for (sid, _f), result in zip(jobs, results):
         if isinstance(result, BaseException):
             # `run_due` / `recover_stale` contain their own errors; this is a
             # second safety net so one item's crash cannot cancel the others.
             logger.exception("gmb_post_schedule.item_crashed", extra={"schedule_id": str(sid)}, exc_info=result)
+            worked += 1
+        elif result == DEFERRED_RESTRICTED:
+            # H1 / M2-A: refused by the per-item owner check — not work done, so a pass of
+            # only deferred items returns 0 and the loop sleeps instead of spinning.
+            logger.info("gmb_post_schedule.item_deferred", extra={"schedule_id": str(sid)})
         else:
             logger.info("gmb_post_schedule.item_processed", extra={"schedule_id": str(sid), "outcome": result})
-    return len(jobs)
+            worked += 1
+    return worked
 
 
 async def run_forever() -> None:

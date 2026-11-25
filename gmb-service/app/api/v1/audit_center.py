@@ -21,7 +21,12 @@ import uuid
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import get_audit_action_service, get_audit_schedule_service, get_current_user_id
+from app.api.deps import (
+    get_audit_action_service,
+    get_audit_schedule_service,
+    get_current_user_id,
+    get_unrestricted_user_id,
+)
 from app.core.redis import redis_client
 from app.schemas.audit_center import ActionStatusRequest, ScheduleRequest, action_dict, schedule_dict, schedule_options
 from app.services.gmb_audit_action_service import GmbAuditActionService
@@ -81,7 +86,7 @@ async def get_action(
 async def update_action(
     action_id: uuid.UUID,
     body: ActionStatusRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbAuditActionService = Depends(get_audit_action_service),
 ) -> dict:
     action = await service.set_status(user_id=user_id, action_id=action_id, status=body.status,
@@ -110,7 +115,7 @@ async def get_location_schedule(
 async def create_schedule(
     location_id: uuid.UUID,
     body: ScheduleRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbAuditScheduleService = Depends(get_audit_schedule_service),
 ) -> dict:
     schedule = await service.create(user_id=user_id, location_id=location_id, interval_weeks=body.interval_weeks,
@@ -131,7 +136,7 @@ async def get_schedule(
 async def update_schedule(
     schedule_id: uuid.UUID,
     body: ScheduleRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbAuditScheduleService = Depends(get_audit_schedule_service),
 ) -> dict:
     schedule = await service.update(user_id=user_id, schedule_id=schedule_id, interval_weeks=body.interval_weeks,
@@ -152,7 +157,7 @@ async def pause_schedule(
 @router.post("/gmb/audit-schedules/{schedule_id}/resume", dependencies=[Depends(schedule_state_rate_limit)])
 async def resume_schedule(
     schedule_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbAuditScheduleService = Depends(get_audit_schedule_service),
 ) -> dict:
     return success_response(data=schedule_dict(await service.resume(user_id=user_id, schedule_id=schedule_id), _cfg()))
@@ -161,7 +166,7 @@ async def resume_schedule(
 @router.delete("/gmb/audit-schedules/{schedule_id}", dependencies=[Depends(schedule_state_rate_limit)])
 async def cancel_schedule(
     schedule_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbAuditScheduleService = Depends(get_audit_schedule_service),
 ) -> dict:
     return success_response(data=schedule_dict(await service.cancel(user_id=user_id, schedule_id=schedule_id), _cfg()))

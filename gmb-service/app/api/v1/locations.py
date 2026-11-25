@@ -4,7 +4,7 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_current_user_id, get_location_service
+from app.api.deps import get_current_user_id, get_location_service, get_unrestricted_user_id
 from app.core.redis import redis_client
 from app.schemas.location import GmbLocationResponse
 from app.services.location_service import LocationService
@@ -34,7 +34,7 @@ disable_location_rate_limit = build_rate_limit_dependency(
 @router.get("/gmb/accounts/{account_id}/locations", dependencies=[Depends(discover_locations_rate_limit)])
 async def list_locations(
     account_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     location_service: LocationService = Depends(get_location_service),
 ) -> dict:
     """Discover (live from Google) and list every location reachable via
@@ -50,7 +50,7 @@ async def list_locations(
 @router.post("/gmb/locations/{location_id}/enable", dependencies=[Depends(enable_location_rate_limit)])
 async def enable_location(
     location_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     location_service: LocationService = Depends(get_location_service),
 ) -> dict:
     """Opt a discovered location into automation. Review sync / AI

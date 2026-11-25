@@ -12,7 +12,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Header, Query, Response
 
-from app.api.deps import get_current_user_id, get_post_series_service
+from app.api.deps import get_current_user_id, get_post_series_service, get_unrestricted_user_id
 from app.core.redis import redis_client
 from app.models.enums import GmbPostSeriesOccurrenceStatus
 from app.schemas.post_series import (
@@ -45,7 +45,7 @@ async def create_series(
     body: GmbPostSeriesCreateRequest,
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbPostSeriesService = Depends(get_post_series_service),
 ) -> dict:
     """Optional `Idempotency-Key` (see `app.services.series_idempotency`): with it, a resend of the
@@ -92,7 +92,7 @@ async def get_series(
 async def update_series(
     series_id: uuid.UUID,
     body: GmbPostSeriesUpdateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbPostSeriesService = Depends(get_post_series_service),
 ) -> dict:
     """Partial edit with an optimistic `version`. A pattern change re-derives FUTURE
@@ -115,7 +115,7 @@ async def pause_series(
 @router.post("/gmb/post-series/{series_id}/resume", dependencies=[Depends(series_state_rate_limit)])
 async def resume_series(
     series_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbPostSeriesService = Depends(get_post_series_service),
 ) -> dict:
     return success_response(message="Post series resumed", data=_series(await service.resume(user_id=user_id, series_id=series_id)))
@@ -124,7 +124,7 @@ async def resume_series(
 @router.delete("/gmb/post-series/{series_id}", dependencies=[Depends(series_state_rate_limit)])
 async def cancel_series(
     series_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbPostSeriesService = Depends(get_post_series_service),
 ) -> dict:
     return success_response(message="Post series cancelled", data=_series(await service.cancel(user_id=user_id, series_id=series_id)))

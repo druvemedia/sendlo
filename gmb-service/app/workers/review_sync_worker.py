@@ -43,6 +43,7 @@ from app.services.review_sync_service import ReviewSyncService
 from sendlo_shared.constants import DEFAULT_EVENTS_EXCHANGE
 from sendlo_shared.health import run_heartbeat
 from app.core.log_privacy import configure_gmb_logging
+from app.core.account_restriction import owner_allows, restricted_scope
 from sendlo_shared.logging import get_logger
 from sendlo_shared.rabbitmq import (
     dead_letter_queue_arguments,
@@ -242,9 +243,17 @@ async def run_once(*, settings: Settings | None = None) -> int:
     now = utcnow()
 
     async with database.session_scope() as session:
-        due_locations = await GmbLocationRepository(session).get_due_for_review_sync(
-            now=now, limit=settings.gmb_review_sync_batch_size
-        )
+        # H1 / M-2: restricted owners' locations are not synced (Google reads, new review rows, profile refresh) and
+        # never take batch slots; unknown state -> no sync this pass. The content-retention deletion below is cleanup
+        # and always runs.
+        scope = await restricted_scope(session)
+        if scope is None:
+            logger.warning("gmb_review_sync.deferred_restriction_unknown")
+            due_locations = []
+        else:
+            due_locations = await GmbLocationRepository(session).get_due_for_review_sync(
+                now=now, limit=settings.gmb_review_sync_batch_size, exclude_location_ids=scope
+            )
         deleted = await GmbReviewRepository(session).delete_expired_reviews(now=now)
         if deleted:
             logger.info("gmb_review_sync.expired_reviews_deleted", extra={"count": deleted})
@@ -256,6 +265,9 @@ async def run_once(*, settings: Settings | None = None) -> int:
 
     async def _bounded(location_id) -> None:
         async with semaphore:
+            # H1 / M-2: fresh owner check immediately before this location's Google calls.
+            if not await owner_allows(GmbLocation, location_id, log_prefix="gmb_review_sync"):
+                return
             await _sync_one_location(location_id, settings=settings)
 
     # GMB-3: `return_exceptions=True` — `sync_location` itself never raises

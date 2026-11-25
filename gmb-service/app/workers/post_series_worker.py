@@ -49,6 +49,9 @@ from app.services.gmb_post_series_service import GmbPostSeriesService
 from app.services.image.image_storage import MinioPostImageStore
 from sendlo_shared.health import run_heartbeat
 from app.core.log_privacy import configure_gmb_logging
+from app.core.account_restriction import owner_allows, restricted_scope
+from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
+from app.models.gmb_post_series import GmbPostSeries, GmbPostSeriesOccurrence
 from sendlo_shared.logging import get_logger
 
 logger = get_logger("gmb-service.post_series_worker")
@@ -115,14 +118,29 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
     work = 0
 
     # 1-3: mirror (+ breaker), approval backstop, expiry.
+    # H1 / M-2: restricted owners' locations, excluded from every step that creates owner records or calls AI
+    # (scheduling, materialisation, generation, images). Unknown state -> those steps don't run this pass; mirroring,
+    # expiry, recovery and completion (bookkeeping on existing rows) still do.
+    async with database.session_scope() as session:
+        scope = await restricted_scope(session)
+    if scope is None:
+        logger.warning("gmb_post_series.owner_work_deferred_restriction_unknown")
+
     work += await _with_service(settings, deps, lambda s: s.mirror_schedules(limit=batch))
-    work += await _with_service(settings, deps, lambda s: s.schedule_approved(limit=batch))
+    if scope is not None:
+        work += await _with_service(settings, deps, lambda s: s.schedule_approved(limit=batch, exclude_location_ids=scope))
     work += await _with_service(settings, deps, lambda s: s.expire())
 
     # 4: materialize (cheap, deterministic; before any AI work).
-    async with database.session_scope() as session:
-        due_series = await GmbPostSeriesRepository(session).list_active_for_materialize(limit=batch)
+    due_series = []
+    if scope is not None:
+        async with database.session_scope() as session:
+            due_series = await GmbPostSeriesRepository(session).list_active_for_materialize(
+                limit=batch, exclude_location_ids=scope
+            )
     for series_id in due_series:
+        if not await owner_allows(GmbPostSeries, series_id, log_prefix="gmb_post_series_materialize"):
+            continue
         try:
             work += await _with_service(settings, deps, lambda s, sid=series_id: s.materialize_series(sid))
         except Exception:  # noqa: BLE001 - one series must not stop the pass
@@ -132,9 +150,10 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
     async with database.session_scope() as session:
         repo = GmbPostSeriesRepository(session)
         stale = await repo.list_stale_generating(ttl=timedelta(seconds=settings.gmb_post_series_claim_ttl_seconds), limit=batch)
-        candidates = await repo.list_generation_candidates(
+        candidates = [] if scope is None else await repo.list_generation_candidates(
             batch=batch, per_location=settings.gmb_post_series_per_location_generation_cap,
             min_lead=timedelta(seconds=settings.gmb_post_series_min_generation_lead_seconds),
+            exclude_location_ids=scope,
         )
     for occ_id, token in stale:
         try:
@@ -147,6 +166,9 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
 
     async def _generate(occ_id: uuid.UUID) -> str:
         async with semaphore:
+            # H1 / M-2: fresh owner check immediately before the claim + AI generation (stays PENDING_GENERATION).
+            if not await owner_allows(GmbPostSeriesOccurrence, occ_id, log_prefix="gmb_post_series_generation"):
+                return "backpressure"
             return await _with_service(settings, deps, lambda s: s.run_generation(occ_id))
 
     results = await asyncio.gather(*(_generate(o) for o, _sid in candidates), return_exceptions=True)
@@ -161,7 +183,8 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
     # 7 (run before completion so a long completion scan never delays images):
     # GMB-12C image jobs. Isolated: an image problem never fails the pass.
     try:
-        work += await _run_image_jobs(settings, deps)
+        if scope is not None:
+            work += await _run_image_jobs(settings, deps, exclude_location_ids=scope)
     except Exception:  # noqa: BLE001
         logger.exception("gmb_post_image.jobs_pass_failed")
 
@@ -177,7 +200,7 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
     return work
 
 
-async def _run_image_jobs(settings: Settings, deps: dict) -> int:
+async def _run_image_jobs(settings: Settings, deps: dict, *, exclude_location_ids: set | None = None) -> int:
     store = deps.get("store") or _get_image_store(settings)
     redis = deps.get("redis") or redis_client
     generator = deps.get("image_generator")
@@ -185,7 +208,11 @@ async def _run_image_jobs(settings: Settings, deps: dict) -> int:
     def factory(session) -> GmbPostImageService:
         return GmbPostImageService(db=session, settings=settings, store=store, redis_client=redis, generator=generator)
 
-    return await run_image_jobs_once(settings=settings, session_scope=database.session_scope, service_factory=factory)
+    async def allow(post_id) -> bool:  # H1 / M-2: fresh owner check right before each image generation
+        return await owner_allows(GmbPostGenerationAttempt, post_id, log_prefix="gmb_post_image")
+
+    return await run_image_jobs_once(settings=settings, session_scope=database.session_scope, service_factory=factory,
+                                     exclude_location_ids=exclude_location_ids, allow=allow)
 
 
 async def run_forever() -> None:

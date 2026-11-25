@@ -14,7 +14,7 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_current_user_id, get_owner_service_service
+from app.api.deps import get_current_user_id, get_owner_service_service, get_unrestricted_user_id
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.schemas.owner_service import (
@@ -50,7 +50,7 @@ async def get_services(
 async def create_owner_services(
     location_id: uuid.UUID,
     body: OwnerServicesCreateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbOwnerServiceService = Depends(get_owner_service_service),
 ) -> dict:
     result = await service.create(user_id=user_id, location_id=location_id, items=body.items)
@@ -61,7 +61,7 @@ async def create_owner_services(
 async def update_owner_service(
     owner_service_id: uuid.UUID,
     body: OwnerServiceUpdateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbOwnerServiceService = Depends(get_owner_service_service),
 ) -> dict:
     changes = {f: getattr(body, f) for f in body.model_fields_set}
@@ -72,7 +72,7 @@ async def update_owner_service(
 @router.delete("/gmb/owner-services/{owner_service_id}", dependencies=[Depends(owner_services_write_rate_limit)])
 async def delete_owner_service(
     owner_service_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbOwnerServiceService = Depends(get_owner_service_service),
 ) -> dict:
     await service.delete(user_id=user_id, owner_service_id=owner_service_id)

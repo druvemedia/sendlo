@@ -18,7 +18,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Header, Query, Response
 
-from app.api.deps import get_current_user_id, get_fix_service
+from app.api.deps import get_current_user_id, get_fix_service, get_unrestricted_user_id
 from app.core.redis import redis_client
 from app.schemas.audit_fix import (
     FixApproveRequest,
@@ -44,7 +44,7 @@ async def create_fix(
     body: FixCreateRequest,
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=64),
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbAuditFixService = Depends(get_fix_service),
 ) -> dict:
     fix, created = await service.create(user_id=user_id, action_id=action_id, source=body.source, text=body.text,
@@ -92,7 +92,7 @@ async def fix_quota(
 async def edit_fix(
     fix_id: uuid.UUID,
     body: FixEditRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbAuditFixService = Depends(get_fix_service),
 ) -> dict:
     fix = await service.edit(user_id=user_id, fix_id=fix_id, text=body.text, expected_version=body.expected_version)
@@ -102,7 +102,7 @@ async def edit_fix(
 @router.post("/gmb/fixes/{fix_id}/regenerate", status_code=201, dependencies=[Depends(fix_create_rate_limit)])
 async def regenerate_fix(
     fix_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbAuditFixService = Depends(get_fix_service),
 ) -> dict:
     fix = await service.regenerate(user_id=user_id, fix_id=fix_id)
@@ -113,7 +113,7 @@ async def regenerate_fix(
 async def approve_fix(
     fix_id: uuid.UUID,
     body: FixApproveRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbAuditFixService = Depends(get_fix_service),
 ) -> dict:
     fix = await service.approve(user_id=user_id, fix_id=fix_id, expected_version=body.expected_version,
@@ -147,7 +147,7 @@ async def cancel_fix(
 async def retry_fix(
     fix_id: uuid.UUID,
     body: FixVersionRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbAuditFixService = Depends(get_fix_service),
 ) -> dict:
     return success_response(data=fix_dict(await service.retry(user_id=user_id, fix_id=fix_id,

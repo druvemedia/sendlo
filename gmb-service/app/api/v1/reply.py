@@ -15,7 +15,7 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_current_user_id, get_reply_generation_service
+from app.api.deps import get_current_user_id, get_reply_generation_service, get_unrestricted_user_id
 from app.core.redis import redis_client
 from app.schemas.reply import GmbReplyEditRequest, GmbReplyStatusResponse
 from app.services.gmb_reply_generation_service import GmbReplyGenerationService
@@ -57,7 +57,7 @@ reply_publish_rate_limit = build_rate_limit_dependency(
 @router.post("/gmb/reviews/{review_id}/reply", dependencies=[Depends(reply_generate_rate_limit)])
 async def generate_reply(
     review_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbReplyGenerationService = Depends(get_reply_generation_service),
 ) -> dict:
     """Idempotent: returns the current reply if one already exists."""
@@ -70,7 +70,7 @@ async def generate_reply(
 )
 async def regenerate_reply(
     review_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbReplyGenerationService = Depends(get_reply_generation_service),
 ) -> dict:
     outcome = await service.generate(user_id=user_id, review_id=review_id, regenerate=True)
@@ -91,7 +91,7 @@ async def get_reply(
 async def edit_reply(
     review_id: uuid.UUID,
     body: GmbReplyEditRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbReplyGenerationService = Depends(get_reply_generation_service),
 ) -> dict:
     """GMB-4: the business owner edits the current draft's text. Reverts
@@ -104,7 +104,7 @@ async def edit_reply(
 @router.post("/gmb/reviews/{review_id}/reply/approve", dependencies=[Depends(reply_approve_rate_limit)])
 async def approve_reply(
     review_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbReplyGenerationService = Depends(get_reply_generation_service),
 ) -> dict:
     """GMB-4: the business owner approves the current draft's exact text
@@ -116,7 +116,7 @@ async def approve_reply(
 @router.post("/gmb/reviews/{review_id}/reply/publish", dependencies=[Depends(reply_publish_rate_limit)])
 async def publish_reply(
     review_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: GmbReplyGenerationService = Depends(get_reply_generation_service),
 ) -> dict:
     """GMB-5: publishes the current APPROVED reply's `approved_text` to

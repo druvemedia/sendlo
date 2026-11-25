@@ -84,13 +84,15 @@ class GmbAuditScheduleRepository:
         return (await self._session.execute(stmt)).first() is not None
 
     # ------------------------------------------------------------- worker
-    async def list_due(self, *, limit: int) -> list[uuid.UUID]:
+    async def list_due(self, *, limit: int, exclude_location_ids: set[uuid.UUID] | None = None) -> list[uuid.UUID]:
         stmt = (
             select(GmbAuditSchedule.id)
             .where(GmbAuditSchedule.status == SS.ACTIVE.value, GmbAuditSchedule.next_run_at <= func.now())
             .order_by(GmbAuditSchedule.next_run_at)
             .limit(limit)
         )
+        if exclude_location_ids:  # H1 / M-2: restricted owners' locations never take batch slots
+            stmt = stmt.where(GmbAuditSchedule.gmb_location_id.notin_(list(exclude_location_ids)))
         return list(await self._session.scalars(stmt))
 
     async def lock_due(self, schedule_id: uuid.UUID) -> GmbAuditSchedule | None:

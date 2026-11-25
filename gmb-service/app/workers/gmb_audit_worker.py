@@ -45,6 +45,9 @@ from app.services.gmb_audit_service import GmbAuditRunner
 from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.health import run_heartbeat
 from app.core.log_privacy import configure_gmb_logging
+from app.core.account_restriction import owner_allows, restricted_scope
+from app.models.gmb_audit import GmbAudit
+from app.models.gmb_audit_schedule import GmbAuditSchedule
 from sendlo_shared.logging import get_logger
 
 logger = get_logger("gmb-service.audit_worker")
@@ -80,6 +83,9 @@ def build_runner(session, settings: Settings, *, google=None, analyzer: AuditAna
 
 
 async def _run_one(audit_id: uuid.UUID, *, settings: Settings, **deps) -> str:
+    # H1 / M-2: fresh owner check immediately before the audit's Google reads and AI calls (audit stays QUEUED).
+    if not await owner_allows(GmbAudit, audit_id, log_prefix="gmb_audit"):
+        return "deferred_restricted"
     async with database.session_scope() as session:
         return await build_runner(session, settings, **deps).run(audit_id)
 
@@ -101,9 +107,18 @@ async def run_schedules(*, settings: Settings) -> int:
     if not settings.gmb_audit_schedules_enabled:
         return 0
     async with database.session_scope() as session:
-        due = await GmbAuditScheduleRepository(session).list_due(limit=settings.gmb_audit_schedule_batch_size)
+        # H1 / M-2: no new audit is queued for a restricted owner; unknown state -> nothing triggered this pass.
+        scope = await restricted_scope(session)
+        if scope is None:
+            logger.warning("gmb_audit_schedule.deferred_restriction_unknown")
+            return 0
+        due = await GmbAuditScheduleRepository(session).list_due(
+            limit=settings.gmb_audit_schedule_batch_size, exclude_location_ids=scope
+        )
     triggered = 0
     for schedule_id in due:
+        if not await owner_allows(GmbAuditSchedule, schedule_id, log_prefix="gmb_audit_schedule"):
+            continue  # stays due; reconsidered next pass
         try:
             async with database.session_scope() as session:
                 outcome = await trigger_due_schedule(session, settings, schedule_id)
@@ -117,9 +132,18 @@ async def run_schedules(*, settings: Settings) -> int:
 async def run_followups(*, settings: Settings) -> int:
     """GMB-AUDIT-5: Action Center sync + schedule bookkeeping, once per terminal audit (oldest first)."""
     async with database.session_scope() as session:
-        pending = await GmbAuditRepository(session).list_followup_pending(limit=settings.gmb_audit_followup_batch_size)
+        # H1 / M-2: follow-ups write Action Center rows for the owner — none for a restricted one.
+        scope = await restricted_scope(session)
+        if scope is None:
+            logger.warning("gmb_audit.followups_deferred_restriction_unknown")
+            return 0
+        pending = await GmbAuditRepository(session).list_followup_pending(
+            limit=settings.gmb_audit_followup_batch_size, exclude_location_ids=scope
+        )
     done = 0
     for audit_id in pending:
+        if not await owner_allows(GmbAudit, audit_id, log_prefix="gmb_audit_followup"):
+            continue
         try:
             async with database.session_scope() as session:
                 audit = await GmbAuditRepository(session).claim_followup(audit_id)
@@ -156,7 +180,15 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
             logger.info("gmb_audit.stale_run", extra={"audit_id": str(audit_id), "outcome": outcome})
             handled += 1
     async with database.session_scope() as session:
-        queued = await GmbAuditRepository(session).list_queued(limit=settings.gmb_audit_batch_size)
+        # H1 / M-2: restricted owners' audits never take batch slots; unknown state -> none run this pass.
+        scope = await restricted_scope(session)
+        if scope is None:
+            logger.warning("gmb_audit.runs_deferred_restriction_unknown")
+            queued = []
+        else:
+            queued = await GmbAuditRepository(session).list_queued(
+                limit=settings.gmb_audit_batch_size, exclude_location_ids=scope
+            )
     if not queued:
         return handled + await run_followups(settings=settings)
 

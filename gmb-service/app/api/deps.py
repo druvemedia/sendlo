@@ -5,6 +5,7 @@ import uuid
 from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.account_restriction import require_unrestricted
 from app.core.config import get_settings
 from app.core.google_client import google_client
 from app.services.admin_purge_service import AdminPurgeService
@@ -360,6 +361,21 @@ _get_current_user_id_str = build_current_user_id_dependency(
 
 async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) -> uuid.UUID:
     return uuid.UUID(user_id)
+
+
+async def get_unrestricted_user_id(user_id: uuid.UUID = Depends(get_current_user_id)) -> uuid.UUID:
+    """H1 / H-1 (2026-11-24): the caller, refused when their account is
+    restricted — an open deletion request, a manual hard delete in progress
+    (locked), or deleted within the tombstone window (auth-service keeps a
+    deleted id in the restricted set, so a still-valid pre-lock access token
+    can't act for an identity that no longer exists). 403 `ACCOUNT_RESTRICTED`;
+    503 while restriction state is unknown (fail closed). Used on the routes
+    that START Google access or automation (location discovery, enabling a
+    location, automation settings / consent grants); disabling and revoking
+    stay open. With enforcement OFF the gate answers ALLOW — admin-service's
+    hard delete refuses to run in that state (H-2)."""
+    await require_unrestricted(user_id)
+    return user_id
 
 # ---------------------------------------------------------------------------
 # Sendlo V1.1.3 account deletion — admin-service saga step. The first
