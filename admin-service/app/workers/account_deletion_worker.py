@@ -24,72 +24,31 @@ import signal
 import socket
 import uuid
 
-from app.clients.analytics_service_client import AnalyticsServiceClient
 from app.clients.auth_service_client import AuthServiceClient
-from app.clients.automation_service_client import AutomationServiceClient
-from app.clients.gmb_service_client import GmbServiceClient
-from app.clients.instagram_service_client import InstagramServiceClient
-from app.clients.notification_service_client import NotificationServiceClient
 from app.clients.payment_service_client import PaymentServiceClient
-from app.clients.review_service_client import ReviewServiceClient
-from app.clients.usage_service_client import UsageServiceClient
-from app.clients.webhook_service_client import WebhookServiceClient
-from app.clients.whatsapp_service_client import WhatsAppServiceClient
 from app.core.config import Settings, get_settings
 from app.db.session import database
 from app.services.account_deletion_worker_service import AccountDeletionWorkerService
+from app.services.deletion_plan import RestrictionGuard, build_purge_clients, make_webhook_purge  # noqa: F401 (re-exported)
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 
 logger = get_logger("admin-service.account_deletion_worker")
 
 
-def make_webhook_purge(instagram: InstagramServiceClient, whatsapp: WhatsAppServiceClient, webhook: WebhookServiceClient):
-    """Saga step `webhook-service`: webhook-service only knows receiving Meta
-    account ids, so resolve them from their owning services first (the
-    worker's DEPENDS_ON guarantees those services have not purged yet), then
-    purge. Ids are passed through, never stored in the step result."""
-
-    async def purge(*, admin_user_id: str, action_id: str, user_id: str) -> dict:
-        instagram_ids = await instagram.list_instagram_user_ids(
-            admin_user_id=admin_user_id, action_id=action_id, user_id=user_id
-        )
-        phone_ids = await whatsapp.list_phone_number_ids(admin_user_id=admin_user_id, action_id=action_id, user_id=user_id)
-        return await webhook.purge_events(
-            admin_user_id=admin_user_id, action_id=action_id,
-            instagram_user_ids=instagram_ids, whatsapp_phone_number_ids=phone_ids,
-        )
-
-    return purge
-
-
 def build_service(settings: Settings, *, shutdown: asyncio.Event, instance_id: str) -> AccountDeletionWorkerService:
+    # H1.1a: the step -> purge-call map is shared with the manual admin hard
+    # delete (`app/services/deletion_plan.py`), so the two paths can't drift.
     auth = AuthServiceClient(settings)
-    instagram = InstagramServiceClient(settings)
-    whatsapp = WhatsAppServiceClient(settings)
     payment = PaymentServiceClient(settings)
-    review = ReviewServiceClient(settings)
     return AccountDeletionWorkerService(
         settings=settings,
         session_factory=database.session_scope,
         auth_client=auth,
-        purge_clients={
-            "automation-service": AutomationServiceClient(settings).purge_user,
-            "webhook-service": make_webhook_purge(instagram, whatsapp, WebhookServiceClient(settings)),
-            "instagram-service": instagram.purge_user,
-            "whatsapp-service": whatsapp.purge_user,
-            "gmb-service": GmbServiceClient(settings).purge_user,
-            "review-service": review.stop_review_collection,
-            "review-service:historical-retention": review.record_review_data_retention,
-            "notification-service": NotificationServiceClient(settings).purge_user,
-            "usage-service": UsageServiceClient(settings).purge_user,
-            "payment-service:subscription-cancel": payment.cancel_subscriptions_for_deletion,
-            "payment-service": payment.purge_user,
-            "analytics-service": AnalyticsServiceClient(settings).purge_user,
-            "auth-service:avatar-object": auth.purge_avatar_objects,
-            "auth-service": auth.purge_user,
-        },
+        purge_clients=build_purge_clients(settings, auth=auth),
         renewal_protection=payment.protect_renewal_for_deletion,
+        # H1 / M-B: no DELETING transition or cleanup unless every gated service confirms enforcement.
+        restriction_guard=RestrictionGuard.from_settings(settings),
         instance_id=instance_id,
         shutdown=shutdown,
     )

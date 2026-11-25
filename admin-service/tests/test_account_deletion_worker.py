@@ -46,6 +46,7 @@ from app.services.account_deletion_worker_service import (
     PassReport,
     compute_operation_status,
 )
+from app.services.deletion_plan import ADMIN_STEP_PLAN
 from app.services.user_deletion_service import UserDeletionService
 from app.workers.account_deletion_worker import run_pass_safely
 from sendlo_shared.exceptions import ConflictException, ExternalServiceException
@@ -75,6 +76,18 @@ class FakePurge:
         if self.calls <= self.fail_times:
             raise self.exc or ExternalServiceException("simulated downstream failure http://internal:8000")
         return {"data": {"purged": True}}
+
+
+class ConfirmingGuard:
+    """H1 / M-B: a restriction guard whose preflight confirms enforcement in every gated service (the precondition
+    every test here assumes; the refusal cases are in `test_account_deletion_worker_preflight.py`)."""
+
+    def __init__(self) -> None:
+        self.preflights = 0
+
+    async def preflight(self, *, admin_user_id: str, action_id: str) -> dict:
+        self.preflights += 1
+        return {}
 
 
 class FakeAuth:
@@ -164,7 +177,8 @@ class Env:
             result = await conn.execute(text(statement), params or {})
             return result.all() if result.returns_rows else None
 
-    def worker(self, auth: FakeAuth, *, clients=None, plan=None, deps=None, shutdown=None, **overrides):
+    def worker(self, auth: FakeAuth, *, clients=None, plan=None, deps=None, shutdown=None, guard="confirming",
+               **overrides):
         base = get_settings()
         unknown = [k for k in overrides if k not in type(base).model_fields]
         assert not unknown, f"unknown settings override(s): {unknown}"  # never silently ignore a test knob
@@ -186,6 +200,7 @@ class Env:
         return AccountDeletionWorkerService(
             settings=settings, session_factory=self.session, auth_client=auth, purge_clients=clients,
             instance_id=instance, shutdown=shutdown, step_plan=plan, dependencies=deps,
+            restriction_guard=ConfirmingGuard() if guard == "confirming" else guard,
         )
 
     def track(self, auth: FakeAuth) -> dict:
@@ -218,20 +233,17 @@ def _clients(env: Env, plan, **specials) -> dict:
     return {s: specials.get(s) or FakePurge(s, env.log) for s in plan if s not in V1_1_3_DEPENDENCIES}
 
 
-class _UnusedClient:
-    """`UserDeletionService` binds every client's `purge_user` at
-    construction; the re-arm path must never call one."""
-
-    async def purge_user(self, **_):
-        raise AssertionError("re-arming a worker step must not execute a purge inline")
+async def _unused_purge(**_):
+    raise AssertionError("re-arming a worker step must not execute a purge inline")
 
 
 def _deletion_service(session) -> UserDeletionService:
-    unused = _UnusedClient()
+    """`UserDeletionService` needs a purge call for every plan step (H1: the
+    shared plan); the re-arm path must never call one."""
     return UserDeletionService(
         operation_repo=DeletionOperationRepository(session), audit_log_repo=AuditLogRepository(session),
-        auth_client=unused, payment_client=unused, automation_client=unused, instagram_client=unused,
-        notification_client=unused, whatsapp_client=unused,
+        auth_client=object(), purge_clients={name: _unused_purge for name in ADMIN_STEP_PLAN},
+        restriction_guard=object(),
     )
 
 

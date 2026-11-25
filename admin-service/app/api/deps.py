@@ -52,6 +52,7 @@ from app.services.rbac_service import RbacService
 from app.services.review_admin_service import ReviewAdminService
 from app.services.user_admin_service import UserAdminService
 from app.services.deletion_request_admin_service import DeletionRequestAdminService
+from app.services.deletion_plan import RestrictionGuard, build_admin_purge_clients
 from app.services.user_deletion_service import UserDeletionService
 from sendlo_shared.exceptions import ForbiddenException, UnauthorizedException
 from sendlo_shared.redis import build_rate_limit_dependency
@@ -247,24 +248,34 @@ def get_deletion_request_admin_service(
     )
 
 
+def get_admin_deletion_purge_clients(
+    auth_client: AuthServiceClient = Depends(get_auth_service_client),
+) -> dict:
+    """H1.1a: the manual hard delete's step -> purge-call map — the lock step
+    plus the SAME map the account-deletion worker uses
+    (`app/services/deletion_plan.py`). A separate dependency so tests can
+    substitute fakes without any real peer-service call."""
+    return build_admin_purge_clients(settings, auth=auth_client)
+
+
+def get_restriction_guard() -> RestrictionGuard:
+    """H1 / H-2: the manual hard delete's fail-closed check that every gated service enforces account
+    restrictions (and, after the lock, reports the user RESTRICTED). Overridable in tests."""
+    return RestrictionGuard.from_settings(settings)
+
+
 def get_user_deletion_service(
     db: AsyncSession = Depends(get_db),
     auth_client: AuthServiceClient = Depends(get_auth_service_client),
-    payment_client: PaymentServiceClient = Depends(get_payment_service_client),
-    automation_client: AutomationServiceClient = Depends(get_automation_service_client),
-    instagram_client: InstagramServiceClient = Depends(get_instagram_service_client),
-    notification_client: NotificationServiceClient = Depends(get_notification_service_client),
-    whatsapp_client: WhatsAppServiceClient = Depends(get_whatsapp_service_client),
+    purge_clients: dict = Depends(get_admin_deletion_purge_clients),
+    restriction_guard: RestrictionGuard = Depends(get_restriction_guard),
 ) -> UserDeletionService:
     return UserDeletionService(
         operation_repo=DeletionOperationRepository(db),
         audit_log_repo=AuditLogRepository(db),
         auth_client=auth_client,
-        payment_client=payment_client,
-        automation_client=automation_client,
-        instagram_client=instagram_client,
-        notification_client=notification_client,
-        whatsapp_client=whatsapp_client,
+        purge_clients=purge_clients,
+        restriction_guard=restriction_guard,
     )
 
 

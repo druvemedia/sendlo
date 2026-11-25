@@ -26,8 +26,9 @@ class DeletionOperationStepResponse(BaseModel):
     completed_at: datetime | None
     error: str | None
     result: dict | None
-    # Sendlo V1.1.2 (additive): worker retry state. 0 / null for manual
-    # USER_HARD_DELETE steps.
+    # Sendlo V1.1.2 (additive): worker retry state. Since H1 (2026-11-24) manual
+    # USER_HARD_DELETE steps count `attempts` too; `next_attempt_at` stays null
+    # for them (they are retried only explicitly).
     attempts: int = 0
     next_attempt_at: datetime | None = None
     error_code: str | None = None

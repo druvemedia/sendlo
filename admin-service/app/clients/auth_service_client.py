@@ -196,6 +196,17 @@ class AuthServiceClient:
             json={"identifier": email, "code": code},
         )
 
+    # H1.1b (2026-11-24): first step of the manual USER_HARD_DELETE saga.
+    async def lock_user_for_deletion(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
+        """Idempotently lock the account before any cleanup: sets the same
+        `deletion_requested_at` restriction a self-service request sets
+        (login/refresh refused, user in the restricted set) and revokes every
+        session. Deletes nothing. 409 while the user has an open self-service
+        deletion request (that request owns the lifecycle)."""
+        return await self._client.request(
+            "POST", f"/api/v1/internal/users/{user_id}/deletion-lock", admin_user_id=admin_user_id, action_id=action_id
+        )
+
     # Sendlo V1.1.3 saga step `auth-service:avatar-object`.
     async def purge_avatar_objects(self, *, admin_user_id: str, action_id: str, user_id: str) -> dict[str, Any]:
         return await self._client.request(

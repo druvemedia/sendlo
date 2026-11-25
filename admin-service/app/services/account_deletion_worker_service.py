@@ -19,6 +19,20 @@ Each pass, in order:
    confirmed).
 6. **Alert + heartbeat**: log PII-free alerts, upsert the heartbeat row.
 
+Restriction-enforcement preflight (H1 / M-B, 2026-11-24): before step 2
+(APPROVED → DELETING) and step 4 (cleanup), every account-restriction-gated
+service must report its enforcement explicitly enabled and ready
+(`restriction_guard.preflight`, the same probe the manual hard delete uses).
+Disabled, a missing setting, unreachable, an old deployment without the probe,
+401 or 5xx → neither step runs this pass (the request stays APPROVED, an
+operation stays where it is), the pass records `restriction:<code>`
+(heartbeat error code, alert `RESTRICTION_ENFORCEMENT_UNCONFIRMED`), and the
+next pass simply tries again. No propagation wait is needed here: a request
+restricts the account at submission, and DELETING can only begin once
+`cancel_until = requested_at + 7 days` has passed (DB CHECK + `now() >=
+cancel_until` in auth-service), so a gate that reports `ready` holds a snapshot
+at most `max_staleness_seconds` old — taken days after the restriction began.
+
 Recovery is always FORWARD: nothing here can move a request out of
 DELETING except to COMPLETED, and only when every step is COMPLETED.
 
@@ -230,6 +244,8 @@ class PassReport:
     steps_dead: int = 0
     requests_completed: int = 0
     claims_lost: int = 0
+    #: H1 / M-B: "ok", or the error code that stopped DELETING transitions and cleanup this pass.
+    restriction_preflight: str | None = None
     notifications_sent: int = 0
     errors: list[str] = field(default_factory=list)
     alerts: list[dict] = field(default_factory=list)
@@ -260,6 +276,7 @@ class AccountDeletionWorkerService:
         dependencies: dict[str, str] | None = None,
         depends_on: dict[str, tuple[str, ...]] | None = None,
         renewal_protection: Callable[..., Awaitable[dict]] | None = None,
+        restriction_guard=None,
     ) -> None:
         self._settings = settings
         self._sessions = session_factory
@@ -273,6 +290,9 @@ class AccountDeletionWorkerService:
         self._depends_on = depends_on if depends_on is not None else DEPENDS_ON
         # payment-service renewal protection (§4.5); None disables the sweep.
         self._renewal_protection = renewal_protection
+        # H1 / M-B: `.preflight(admin_user_id=, action_id=)` (`deletion_plan.RestrictionGuard`). None = not configured
+        # = fail closed: no DELETING transition and no cleanup until one is wired.
+        self._restriction_guard = restriction_guard
         missing = [s for s in self._plan if s not in self._dependencies and s not in self._purge]
         if missing:
             # Fail at startup rather than silently treating a step as done.
@@ -285,10 +305,13 @@ class AccountDeletionWorkerService:
         report = PassReport()
         await self._protect_renewals(report)
         await self._auto_approve(report)
-        await self._start_due(report)
+        protected = await self._restriction_preflight(report)
+        if protected:
+            await self._start_due(report)
         await self._reconcile_deleting(report)
         await self._sync_plans(report)
-        await self._execute_operations(report)
+        if protected:
+            await self._execute_operations(report)
         await self._confirm_completions(report)
         await self._dispatch_notifications(report)
         report.alerts = await self.evaluate_alerts(report)
@@ -299,6 +322,27 @@ class AccountDeletionWorkerService:
 
     def _action_id(self) -> str:
         return str(uuid.uuid4())
+
+    async def _restriction_preflight(self, report: PassReport) -> bool:
+        """H1 / M-B: True only if every gated service confirms enforcement enabled AND ready. Otherwise nothing
+        irreversible runs this pass (see the module docstring); renewal protection, auto-approval and bookkeeping
+        still do."""
+        if self._restriction_guard is None:
+            code = "NOT_CONFIGURED"
+            detail = "No restriction guard is wired into the deletion worker"
+        else:
+            try:
+                await self._restriction_guard.preflight(admin_user_id=SYSTEM_ACTOR, action_id=self._action_id())
+                report.restriction_preflight = "ok"
+                return True
+            except Exception as exc:  # noqa: BLE001 — any failure to confirm is a refusal, never a pass
+                code = classify_error(exc)
+                detail = exc.message if isinstance(exc, AppException) else type(exc).__name__
+        report.restriction_preflight = code
+        report.errors.append(f"restriction:{code}")
+        # Service names and error codes only — no user data is involved in the preflight.
+        logger.warning("account_deletion_worker.restriction_preflight_failed", extra={"error_code": code, "detail": detail})
+        return False
 
     async def _open_requests(self, status: str) -> list[dict]:
         items: list[dict] = []
@@ -686,5 +730,6 @@ def build_alerts(*, stats: dict, request_stats: dict | None, pass_errors: list[s
         add("DELETION_START_OVERDUE", request_stats.get("approved_start_overdue", 0))
         add("NOTIFICATION_DEAD_LETTER", request_stats.get("notifications_dead", 0))
     add("RENEWAL_PROTECTION_FAILED", sum(1 for e in pass_errors if e.startswith("renewal_protection:")))
+    add("RESTRICTION_ENFORCEMENT_UNCONFIRMED", sum(1 for e in pass_errors if e.startswith("restriction:")))
     add("WORKER_PASS_ERRORS", len(pass_errors))
     return alerts

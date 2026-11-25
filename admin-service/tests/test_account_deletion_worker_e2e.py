@@ -27,6 +27,7 @@ from app.services.account_deletion_worker_service import (
     AccountDeletionWorkerService,
 )
 from tests._helpers import auth_header, create_real_admin
+from tests.test_account_deletion_worker import ConfirmingGuard
 
 pytestmark = pytest.mark.asyncio
 settings = get_settings()
@@ -97,6 +98,7 @@ async def ctx():
             settings=settings.model_copy(update={"account_deletion_overdue_grace_seconds": 0}),
             session_factory=session, auth_client=auth, purge_clients=clients, instance_id=instance,
             step_plan=plan, dependencies=deps,
+            restriction_guard=ConfirmingGuard(),  # H1 / M-B: enforcement confirmed (refusals: *_preflight.py)
         )
 
     class C:
