@@ -158,6 +158,18 @@ same row with a reset period (MANUAL immediate) without changing the state machi
 
 ## Endpoints
 
+**Accounts being deleted (H1, 2026-11-25).** These routes answer **403** `errors[0].code = "ACCOUNT_RESTRICTED"` for an
+account with an open deletion request, or one being deleted by an admin:
+- `POST /checkout/order` and `POST /checkout/verify`;
+- `POST /payments/{payment_id}/retry`;
+- `POST /subscription/resume`, `POST /subscription/manual-renew` and `POST /subscription/change-plan`.
+
+They answer **503** `TEMPORARILY_UNAVAILABLE` while that can't be confirmed; retry later. Nothing reaches Razorpay
+and nothing is written. Reads and `POST /subscription/cancel` keep working.
+
+A checkout already open in Razorpay can still be paid, but the webhook then cancels the subscription instead of
+activating it; the captured payment stays on record. See [Chapter 15 §15.7](15-account-deletion.md#157-restricted-accounts-on-other-services-routes-h1-2026-11-24).
+
 ### `GET /plans`
 **Payment Service 2.0.1**: the single catalog endpoint powering pricing, comparison, upgrade, and
 billing pages — not just a plan list. No params. Response:

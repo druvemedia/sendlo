@@ -65,10 +65,42 @@ The full code list is in the runbook. `OPERATION_BLOCKED_ON_DEPENDENCY` should n
 D6 (no step is blocked any more); treat it as a fault. `NOTIFICATION_DEAD_LETTER` means a user email
 failed 8 times.
 
+A worker heartbeat whose `last_pass_error_code` starts with `restriction:` (H1, 2026-11-24) means the last pass
+started no deletion and ran no cleanup. A gated service didn't confirm account-restriction enforcement, for one
+of these reasons:
+- `restriction:RESTRICTION_ENFORCEMENT_INACTIVE`: enforcement is off;
+- `restriction:RESTRICTION_ENFORCEMENT_UNAVAILABLE`: the service is unreachable, not ready or an old deployment;
+- `restriction:NOT_CONFIGURED`: no guard is wired.
+
+Requests wait, still APPROVED, and the next pass retries by itself. Show it as degraded and point to the runbook.
+
 **Retry a step**: `POST /operations/{operation_id}/retry {service}`
 
 - This re-arms a FAILED or DEAD step.
 - A **BLOCKED** step returns 409 (none exists today).
+
+**Manual hard delete** (`POST /users/{user_id}/hard-delete`, operation `type: USER_HARD_DELETE`; changed by H1,
+2026-11-24). It runs inline and answers `202` with the operation.
+
+- `steps[]` lists, in order: `auth-service:deletion-lock`, `account-restrictions:propagation`, then the same
+  steps as a request-driven deletion
+  (automation, webhook, instagram, whatsapp, gmb, review ×2, notification, usage, payment ×2, analytics,
+  avatar), then `auth-service` (the identity) last.
+- The lock step signs the user out everywhere and blocks login before any cleanup. Nothing is deleted by it.
+- The propagation step waits (about 20 s by default) until every service enforces the lock. The call is
+  therefore slow; show progress, and poll `GET /operations/{id}` if the request times out.
+- A step can now be `BLOCKED` on a manual hard delete. It means "not attempted: waiting for" the steps named in
+  `error` (`error_code: PREREQUISITES_INCOMPLETE`). It is not a failure of that step.
+- If any step fails, the operation is `PARTIALLY_FAILED`, the identity step stays `BLOCKED` and the account
+  stays locked. Show "deletion incomplete — account locked, not deleted".
+- Retry the **FAILED** step (not the blocked ones). A successful retry runs everything it was blocking and
+  can complete the operation. Retrying a `BLOCKED` step returns 409.
+- 409 on the hard-delete call: an open self-service deletion request exists, another hard delete for the
+  same user is still in progress, or `RESTRICTION_ENFORCEMENT_INACTIVE` (deletion protection is switched off
+  in a service — an operations fix, not retryable from the UI). 503 `RESTRICTION_ENFORCEMENT_UNAVAILABLE`:
+  try again later. Neither creates an operation.
+- 409 on retry: the operation is already being run (wait and refresh), or the same enforcement errors.
+- 409 on retry with "older deletion plan": the operation predates H1 and can't be completed from the UI.
 
 **Steps under D6 (2026-11-06).** `gmb-service` revokes Google access, destroys credentials and
 detaches the Google identity, but **retains** the business history. `review-service` stops
@@ -76,6 +108,10 @@ collection (deletes nothing). `review-service:historical-retention` verifies col
 and records the retained counts with the decision text and `retention_period: open — D1`. Show these
 step results as "retained", never as deleted. Old operations that still hold the never-run
 `review-service:customer-data` step are migrated automatically (the step is replaced, not forced).
+
+**GMB step result.** `left_on_google.description_fixes` `{applied, accepted_pending_google, outcome_unknown}`
+counts business descriptions Sendlo wrote, or may have written, to Google. They stay on Google. Present
+`outcome_unknown` as "may have been published", never as "not published".
 
 **Retained records.** Retained review, GMB and billing rows stay keyed to the deleted user id. No
 admin UI may reassign them to another account. Admin access to them follows the existing

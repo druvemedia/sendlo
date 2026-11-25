@@ -105,6 +105,8 @@ Reconnecting the same `phone_number_id` as the same user updates the stored cred
 |---|---|---|---|
 | `502` | `EXTERNAL_SERVICE_ERROR` | Meta rejected the token/phone number id (401/403 from Meta), or Meta was unreachable | "Check your access token and phone number ID" + retry |
 | `409` | `CONFLICT` | This phone number is, or **ever was**, connected to a different Sendlo user | Explain it belongs to another account; no retry |
+| `403` | `ACCOUNT_RESTRICTED` | The Sendlo account is being deleted (deletion requested, or an admin deletion in progress). Checked before the token is sent to Meta or stored (H1, 2026-11-24) | Explain; no retry |
+| `503` | `TEMPORARILY_UNAVAILABLE` | The account's restriction state couldn't be confirmed; nothing was validated or stored | Retry shortly |
 | `422` | — (schema) | Missing/empty/extra fields | Inline field errors |
 | `429` | `RATE_LIMITED` | Connect rate limit hit | Back off |
 
@@ -229,6 +231,8 @@ Request (`extra: "forbid"`):
 | `201` | — | Queued, **or** an idempotent repeat (see below) |
 | `404` | `NOT_FOUND` | Conversation doesn't exist, isn't yours, or its account is disconnected/not yours |
 | `409` | `CONFLICT` | This `idempotency_key` was already used for a different conversation or different text |
+| `403` | `ACCOUNT_RESTRICTED` | The Sendlo account is being deleted; nothing was queued (H1, 2026-11-24) |
+| `503` | `TEMPORARILY_UNAVAILABLE` | The account's restriction state couldn't be confirmed; nothing was queued — retry shortly |
 | `422` | — (schema) | Empty/too long `text`, missing key, extra fields |
 
 #### Idempotency

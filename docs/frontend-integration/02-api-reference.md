@@ -643,7 +643,15 @@ Redirect query params — a bare status flag, never OAuth material:
 "?instagram=failed&reason=token_exchange_failed"        // Meta token exchange / Graph API call failed
 "?instagram=failed&reason=instagram_already_connected"  // this Instagram account is actively connected to a different Sendlo user
 "?instagram=failed&reason=account_limit_reached"        // caller is already at their plan's `accounts` limit — see Chapter 10
+"?instagram=failed&reason=account_restricted"           // the Sendlo account is being deleted; nothing was exchanged or stored (H1)
+"?instagram=failed&reason=temporarily_unavailable"      // the account's restriction state couldn't be confirmed; nothing exchanged — retry shortly
 ```
+
+**Accounts being deleted (H1, 2026-11-24).** For an account with an open deletion request, or one being
+deleted by an admin, `POST /oauth/connect`, `POST /accounts/{id}/refresh-profile` and
+`POST /accounts/{id}/media/sync` answer **403** `errors[0].code = "ACCOUNT_RESTRICTED"`, and **503**
+`TEMPORARILY_UNAVAILABLE` while that can't be confirmed (retry later). The callback redirects with the two
+reasons above. Listing accounts and media, and disconnecting, keep working. See Chapter 15 §15.7.
 
 **Ownership rule (new)**: one Instagram account can be actively connected to only one Sendlo user at a
 time — connecting an account that's already connected elsewhere is rejected with
@@ -789,6 +797,12 @@ Base: `/api/v1/automation` — **every route below requires the capability gate*
 [§01 §9](01-authentication.md#9-the-capability-gate)) in addition to a valid access token. A `403`
 from any of these five endpoints most likely means a capability check failed, not an ownership issue —
 check `errors[0].code` first.
+
+`errors[0].code = "ACCOUNT_RESTRICTED"` (403) on `POST /automation`, `PATCH /automation/{id}`,
+`POST /automation/{id}/workflow`, `POST /message-templates` and `PATCH /message-templates/{id}` means the
+account is being deleted. `TEMPORARILY_UNAVAILABLE` (503) means that couldn't be confirmed; retry later. Reads,
+deletes and the dry-run routes are unaffected (H1, 2026-11-24;
+[Chapter 15 §15.7](15-account-deletion.md#157-restricted-accounts-on-other-services-routes-h1-2026-11-24)).
 
 #### `POST /automation`
 Auth + capability required. Status `201`.

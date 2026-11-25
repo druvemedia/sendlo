@@ -32,6 +32,11 @@ is scoped by that JWT-derived id at the query level, not just checked in the rou
 `/api/v1/internal/*` public route on this service either (admin-service-credential-gated, docker-network
 only) — never call it from a creator app.
 
+`PATCH /notifications/preferences` and `POST /notifications/device-tokens` answer **403** `ACCOUNT_RESTRICTED`
+while the account is being deleted (**503** `TEMPORARILY_UNAVAILABLE` while that can't be confirmed). Reads,
+mark-read and device-token deletion keep working (H1, 2026-11-24;
+[Chapter 15 §15.7](15-account-deletion.md#157-restricted-accounts-on-other-services-routes-h1-2026-11-24)).
+
 ## Endpoints
 
 ### `GET /notifications` — list the in-app feed

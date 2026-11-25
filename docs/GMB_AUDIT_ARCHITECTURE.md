@@ -993,5 +993,23 @@ VERIFIED_FIXED.
   - `gmb_post_series_create_keys` and `gmb_location_photo_batches` are RETAINED and counted. Their retention
     behaviour is unchanged; previously they were retained but not reported;
   - child tables without their own `gmb_location_id` (e.g. `gmb_post_google_actions`, `gmb_audit_fix_events`) are
-    now counted through their parent, where they were previously reported as 0.
+    now counted through their parent, where they were previously reported as 0;
+  - **H1 (2026-11-24):** the step result's `left_on_google.description_fixes` counts descriptions Sendlo wrote, or
+    may have written, to Google: `applied` (APPLIED), `accepted_pending_google`, and `outcome_unknown` — every
+    other fix that is or ever was UNKNOWN / ACCEPTED_PENDING_GOOGLE (from the event log) without a later read
+    proving it isn't live, plus a write in flight. An UNKNOWN fix cancelled by the step stays `outcome_unknown`:
+    cancelling stops the work, it doesn't resolve what Google did. Derived from durable state: repeated runs
+    report the same numbers unless the fix worker moved a fix in between. An ACCEPTED_PENDING_GOOGLE fix is not
+    cancelled; the worker's reconcile then fails it `account_deleted` without calling Google, and the next report
+    lists it under `outcome_unknown` instead of `accepted_pending_google` (the total is unchanged; it is never
+    reported as not live);
+  - the same step now runs for the manual admin hard delete too (H1.1a), which previously never called it;
+  - **H1.3 / H-1:** `POST /gmb/oauth/connect`, the OAuth callback, location discovery, location enable,
+    automation settings and consent grants refuse a restricted owner (403 `ACCOUNT_RESTRICTED` / redirect
+    `reason=account_restricted`; UNKNOWN fails closed with 503). The callback checks after burning the state and
+    before exchanging the code. "Restricted" covers an open request, an account locked by a hard delete, and an
+    account deleted within auth-service's tombstone window, so a still-valid pre-lock token can't reconnect a
+    deleted identity. Limits: the gate only bites with `ACCOUNT_RESTRICTION_ENFORCEMENT_ENABLED=true` (the
+    admin hard delete refuses to run otherwise); disabling and revoking stay open.
+    `upsert_by_google_user_id`'s rules are unchanged.
 - **Location cascade:** deleting a location removes its fixes and events, like audits and actions.

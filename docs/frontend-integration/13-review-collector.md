@@ -41,6 +41,10 @@ server-side "current business"; keep the selection in client state and pass ids 
 All owner routes: ownership is checked server-side, and a resource that doesn't exist or isn't yours is
 `404`. Unknown body fields are rejected (`extra: "forbid"` → `422`).
 
+Every owner route except the `GET`s and `POST …/deactivate` answers **403** `ACCOUNT_RESTRICTED` while the
+account is being deleted, and **503** `TEMPORARILY_UNAVAILABLE` while that can't be confirmed (H1, 2026-11-24;
+[Chapter 15 §15.7](15-account-deletion.md#157-restricted-accounts-on-other-services-routes-h1-2026-11-24)).
+
 ---
 
 ## Businesses

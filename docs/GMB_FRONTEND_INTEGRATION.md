@@ -85,7 +85,18 @@ GET /gmb/locations/{id}/reviews?page=1&page_size=20
 
 ### Connect flow (Google account linking)
 
-1. **Frontend, already logged into Sendlo (has a Sendlo access token)**, calls `POST /gmb/oauth/connect` with an optional `platform`. The response's `data.authorization_url` is Google's OAuth consent URL — redirect/open the browser to it (web: full-page redirect or popup; mobile: system browser / in-app browser).
+1. **Frontend, already logged into Sendlo (has a Sendlo access token)**, calls `POST /gmb/oauth/connect` with an optional `platform`. The response's `data.authorization_url` is Google's OAuth consent URL — redirect/open the browser to it (web: full-page redirect or popup; mobile: system browser / in-app browser). A restricted account (deletion requested or in progress) gets 403 `ACCOUNT_RESTRICTED`; 503 `TEMPORARILY_UNAVAILABLE` while that can't be confirmed (H1.3). The same applies to `GET /gmb/accounts/{account_id}/locations`, `POST /gmb/locations/{id}/enable`, `PUT /gmb/locations/{id}/automation`, `POST /gmb/locations/{id}/automation/consent`, `PUT /gmb/locations/{id}/automation/posts` and `POST /gmb/locations/{id}/automation/posts/consent`; disabling and revoking stay available.
+
+   **Since 2026-11-25 (H1), the same 403 and 503 apply to every write or Google action:**
+   - posts: generate, edit, approve, restore, publish, Google update and delete, verify, mark-not-published, schedule;
+   - replies: generate, regenerate, edit, approve, publish;
+   - photos: upload, retry, sync, delete;
+   - review sync;
+   - audits and audit schedules: create, update, resume, delete;
+   - post series: create, update, resume, delete;
+   - owner services, business context and logo, audit actions, and fixes.
+
+   This also holds on a location that was enabled before the deletion started. These stay available: every `GET` except location discovery, disconnect, disable, consent revoke, pausing audit schedules and post series, skipping an occurrence, discarding a post, unscheduling, and rejecting or cancelling a fix.
 2. The user approves (or denies) access on Google's consent screen.
 3. **Google redirects the browser** to `GET /gmb/oauth/callback?code=...&state=...` (or `?error=...` on denial) — this call is made by the browser itself, not by frontend JS, and requires no `Authorization` header.
 4. gmb-service completes the exchange server-side and **302-redirects the browser** to one of three fixed, backend-configured URLs (never client-supplied — cannot become an open redirect) based on the `platform` originally passed to `connect`:
@@ -102,6 +113,8 @@ GET /gmb/locations/{id}/reviews?page=1&page_size=20
    | `failed` | `invalid_state` | Missing `code`/`state`, or the `state` was invalid/expired/already used |
    | `failed` | `gmb_already_connected` | This Google identity is already connected to a **different** Sendlo user |
    | `failed` | `token_exchange_failed` | Google's token exchange call itself failed |
+   | `failed` | `account_restricted` | The Sendlo account is being deleted (deletion requested, or an admin deletion in progress). Nothing was exchanged or stored (H1.3, 2026-11-24) |
+   | `failed` | `temporarily_unavailable` | The account's restriction state couldn't be confirmed; nothing was exchanged. Try again shortly |
 
    **The redirect never carries the OAuth `code`, an access token, or any secret** — only this bare status/reason pair. The frontend's callback landing page should read `gmb`/`reason` from the URL and show success/failure UI accordingly, then route the user back into the app (e.g. to the location picker).
 5. Frontend then calls `GET /gmb/accounts` (authenticated) to confirm the new account and proceed to location discovery.

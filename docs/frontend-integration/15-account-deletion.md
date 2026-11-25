@@ -137,3 +137,34 @@ already proxies it through the existing `/api/v1/auth/` location.
   `ACCOUNT_DELETION_PUBLIC_PAGE_URL` (used in emails) to wherever product decides to expose
   it. A marketing-site page can link to it or re-implement 15.3.
 - Hosting and URL choice is an open release item.
+
+## 15.7 Restricted accounts on other services' routes (H1, 2026-11-24)
+
+While an account is **restricted**, the routes below refuse it. Restricted means a deletion request is open, an
+admin deletion is in progress, or the account was deleted recently. Normally the app can't reach them anyway,
+because sessions are revoked and login is refused, but an access token that was already issued stays valid for
+up to 15 minutes.
+
+- **403** `errors[0].code = "ACCOUNT_RESTRICTED"`: the account is being deleted. Nothing was created, changed or
+  sent. Don't retry. Send the user to the deletion status page (15.3).
+- **503** `errors[0].code = "TEMPORARILY_UNAVAILABLE"`: the account's state couldn't be confirmed. Nothing was
+  done. Retry shortly.
+
+| Service | Refused while restricted |
+|---|---|
+| instagram-service | `POST /oauth/connect`; `GET /oauth/callback` (redirect `?instagram=failed&reason=account_restricted` or `temporarily_unavailable`); `POST /accounts/{id}/refresh-profile`; `POST /accounts/{id}/media/sync` |
+| whatsapp-service | `POST /whatsapp/accounts/connect`; `POST /whatsapp/conversations/{id}/messages` |
+| gmb-service | every write and Google action: connect, callback, location discovery and enabling, automation settings and consent, posts, replies, photos, review sync, audits and schedules, post series, owner services, context and logo, actions and fixes — see [GMB_FRONTEND_INTEGRATION.md](../GMB_FRONTEND_INTEGRATION.md) |
+| payment-service | `POST /checkout/order`, `/checkout/verify`, `/payments/{id}/retry`, `/subscription/resume`, `/subscription/manual-renew`, `/subscription/change-plan` (see Chapter 8) |
+| automation-service | `POST /automation`, `PATCH /automation/{id}`, `POST /automation/{id}/workflow`, `POST /message-templates`, `PATCH /message-templates/{id}` |
+| notification-service | `PATCH /notifications/preferences`, `POST /notifications/device-tokens` |
+| review-service (owner console) | every create, update, delete and upload under `/review/businesses…`, `/review/locations…` and `/review/campaigns…`, campaign activation, and questionnaire-draft generate, publish and discard |
+
+These stay available while restricted, because they only read or clean up:
+- every `GET`;
+- Instagram and WhatsApp disconnect, and GMB disable and revoke;
+- deleting an automation, a template or a push device;
+- marking notifications read;
+- `POST /automation/test` and `/automation/workflow/analyze`;
+- `POST /review/campaigns/{id}/deactivate`;
+- payment `POST /subscription/cancel`; GMB disconnect, disable, consent revoke, pause, skip, discard, unschedule, and fix reject and cancel.
