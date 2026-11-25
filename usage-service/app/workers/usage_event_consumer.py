@@ -33,10 +33,12 @@ from app.core.rabbitmq import event_consumer, rabbitmq_client
 from app.db.session import database
 from app.repositories.usage_ledger_repository import UsageLedgerRepository
 from app.repositories.usage_period_repository import UsagePeriodRepository
+from app.models.purged_subject import PurgedSubject
 from app.services.usage_period_service import get_or_create_current_period
 from sendlo_shared.event_bus import AutomationMatchedEvent, BaseEvent, DMSentEvent, PublicReplySentEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.purged_subjects import names_a_purged_subject
 from sendlo_shared.rabbitmq import (
     dead_letter_queue_arguments,
     declare_dead_letter_queue,
@@ -59,6 +61,11 @@ async def _record(
     source_event_name: str,
 ) -> None:
     async with database.session_scope() as session:
+        # H1 (2026-11-25): an event for a user whose usage was purged by the account deletion (late, in flight or
+        # replayed from the DLQ) recreates nothing — checked under the subject's shared lock, in this transaction.
+        if await names_a_purged_subject(session, PurgedSubject, [user_id]):
+            logger.info("usage_ledger.dropped_purged_subject", extra={"event_id": event_id, "metric": metric})
+            return
         period_repo = UsagePeriodRepository(session)
         ledger_repo = UsageLedgerRepository(session)
 

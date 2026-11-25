@@ -104,6 +104,7 @@ async def test_purge_user_removes_every_owned_row(db_session):
         "device_tokens_deleted": 2,
         "notification_preferences_deleted": 1,
         "campaigns_recipient_reference_removed": 1,
+        "purged_subject_tombstone_new": 1,  # H1 / M-1: late-event marker written
     }
     assert await NotificationPreferenceRepository(db_session).get_for_user(user_id) is None
     assert await DeviceTokenRepository(db_session).list_all_for_user(user_id) == []
@@ -169,6 +170,7 @@ async def test_purge_user_is_idempotent(db_session):
         "device_tokens_deleted": 0,
         "notification_preferences_deleted": 0,
         "campaigns_recipient_reference_removed": 0,
+        "purged_subject_tombstone_new": 0,  # idempotent: the marker already exists
     }
 
 
@@ -181,4 +183,5 @@ async def test_purge_user_with_nothing_to_delete_is_a_safe_no_op(db_session):
         "device_tokens_deleted": 0,
         "notification_preferences_deleted": 0,
         "campaigns_recipient_reference_removed": 0,
+        "purged_subject_tombstone_new": 1,  # H1 / M-1: the marker is written even when nothing else existed
     }

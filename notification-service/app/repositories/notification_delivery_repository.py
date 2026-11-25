@@ -21,6 +21,12 @@ class NotificationDeliveryRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    @property
+    def session(self) -> AsyncSession:
+        """H1 / M-1: the session this repository writes through, so the purged-subject guard runs in the SAME
+        transaction as the delivery it protects."""
+        return self._session
+
     async def get_by_id(self, delivery_id: uuid.UUID) -> NotificationDelivery | None:
         return await self._session.get(NotificationDelivery, delivery_id)
 

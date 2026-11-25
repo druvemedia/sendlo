@@ -88,13 +88,15 @@ def test_purge_removes_only_that_users_usage_and_is_idempotent(client):
 
     first = client.delete(f"/api/v1/internal/users/{target}/purge", headers=_headers())
     assert first.status_code == 200
-    assert first.json()["data"] == {"usage_ledger_deleted": 1, "usage_periods_deleted": 1, "usage_counters_deleted": 1}
+    assert first.json()["data"] == {"usage_ledger_deleted": 1, "usage_periods_deleted": 1, "usage_counters_deleted": 1,
+                                   "purged_subject_tombstone_new": 1}  # H1: late-event guard written
     assert _counts(target) == (0, 0, 0)
     assert _counts(bystander) == (1, 1, 1)  # nobody else touched
 
     again = client.delete(f"/api/v1/internal/users/{target}/purge", headers=_headers())
     assert again.status_code == 200
-    assert again.json()["data"] == {"usage_ledger_deleted": 0, "usage_periods_deleted": 0, "usage_counters_deleted": 0}
+    assert again.json()["data"] == {"usage_ledger_deleted": 0, "usage_periods_deleted": 0, "usage_counters_deleted": 0,
+                                   "purged_subject_tombstone_new": 0}  # idempotent: tombstone already there
     client.delete(f"/api/v1/internal/users/{bystander}/purge", headers=_headers())  # cleanup
 
 

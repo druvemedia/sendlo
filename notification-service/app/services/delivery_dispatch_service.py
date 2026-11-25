@@ -35,6 +35,7 @@ from app.providers.in_app import InAppProvider
 from app.repositories.device_token_repository import DeviceTokenRepository
 from app.repositories.notification_delivery_repository import NotificationDeliveryRepository
 from app.repositories.notification_template_version_repository import NotificationTemplateVersionRepository
+from app.repositories.purged_subject_repository import PurgedSubjectRepository
 from app.services.email_renderer import render_email
 from app.services.in_app_renderer import render_in_app
 from app.services.push_renderer import render_push
@@ -57,9 +58,12 @@ class DeliveryDispatchService:
         in_app_provider: InAppProvider,
         device_token_repo: DeviceTokenRepository,
         push_providers: dict[Platform, PushProvider],
+        purged_subject_repo: PurgedSubjectRepository | None = None,
     ) -> None:
         self._settings = settings
         self._deliveries = delivery_repo
+        # H1 / M-1: same session as the deliveries (and the in-app rows the in-app provider writes).
+        self._purged_subjects = purged_subject_repo or PurgedSubjectRepository(delivery_repo.session)
         self._versions = version_repo
         self._auth_client = auth_client
         self._email_provider = email_provider
@@ -81,6 +85,12 @@ class DeliveryDispatchService:
         return len(deliveries)
 
     async def _dispatch_one(self, delivery: NotificationDelivery) -> None:
+        # H1 / M-1: a delivery loaded before its recipient was purged must not send, nor write an in-app row, after it.
+        # Shared advisory lock + check in this transaction: a purge either committed first (marker seen) or waits for
+        # this transaction and then deletes what it wrote.
+        if await self._purged_subjects.is_purged(delivery.recipient_user_id):
+            logger.info("delivery_dispatch_service.dropped_purged_subject", extra={"delivery_id": str(delivery.id)})
+            return
         delivery.attempts += 1
 
         version = await self._versions.get_by_id(delivery.template_version_id) if delivery.template_version_id else None

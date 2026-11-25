@@ -39,6 +39,7 @@ from app.repositories.in_app_notification_repository import InAppNotificationRep
 from app.repositories.notification_campaign_repository import NotificationCampaignRepository
 from app.repositories.notification_delivery_repository import NotificationDeliveryRepository
 from app.repositories.notification_preference_repository import NotificationPreferenceRepository
+from app.repositories.purged_subject_repository import PurgedSubjectRepository
 
 
 class AdminPurgeService:
@@ -50,14 +51,22 @@ class AdminPurgeService:
         in_app_repo: InAppNotificationRepository,
         delivery_repo: NotificationDeliveryRepository,
         campaign_repo: NotificationCampaignRepository,
+        purged_subject_repo: PurgedSubjectRepository | None = None,
     ) -> None:
         self._preferences = preference_repo
+        # H1 / M-1: same session as the deletes below (the marker must commit with them).
+        self._purged_subjects = purged_subject_repo or PurgedSubjectRepository(delivery_repo.session)
         self._device_tokens = device_token_repo
         self._in_app = in_app_repo
         self._deliveries = delivery_repo
         self._campaigns = campaign_repo
 
     async def purge_user(self, user_id: uuid.UUID) -> dict[str, int]:
+        # H1 / M-1: the late-event guard FIRST, under the subject's exclusive advisory lock, in this transaction:
+        # anything being written for the user either committed before this (and is deleted below) or waits and then
+        # sees the marker. After this commits, no event — late, retried, replayed, or published by a later deletion
+        # step such as `payment-service:subscription-cancel` — can create a notification row for the user.
+        tombstone_new = await self._purged_subjects.tombstone(user_id)
         in_app_deleted = await self._in_app.delete_for_user(user_id)
         deliveries_deleted = await self._deliveries.delete_for_user(user_id)
         device_tokens_deleted = await self._device_tokens.delete_all_for_user(user_id)
@@ -70,4 +79,5 @@ class AdminPurgeService:
             "device_tokens_deleted": device_tokens_deleted,
             "notification_preferences_deleted": preferences_deleted,
             "campaigns_recipient_reference_removed": campaigns_updated,
+            "purged_subject_tombstone_new": 1 if tombstone_new else 0,
         }

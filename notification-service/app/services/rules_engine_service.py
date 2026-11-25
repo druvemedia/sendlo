@@ -29,6 +29,7 @@ from app.repositories.notification_preference_repository import NotificationPref
 from app.repositories.notification_rule_repository import NotificationRuleRepository
 from app.repositories.notification_template_repository import NotificationTemplateRepository
 from app.repositories.notification_template_version_repository import NotificationTemplateVersionRepository
+from app.repositories.purged_subject_repository import PurgedSubjectRepository
 from app.services.scheduled_checks import ScheduledCheckHit
 from sendlo_shared.event_bus import BaseEvent, WorkflowStepFailedEvent
 from sendlo_shared.logging import get_logger
@@ -93,9 +94,13 @@ class RulesEngineService:
         delivery_repo: NotificationDeliveryRepository,
         preference_repo: NotificationPreferenceRepository,
         device_token_repo: DeviceTokenRepository,
+        purged_subject_repo: PurgedSubjectRepository | None = None,
     ) -> None:
         self._settings = settings
         self._rules = rule_repo
+        # H1 / M-1: defaults to the delivery repository's session, so the guard can never be left out and always runs
+        # in the same transaction as the delivery it protects.
+        self._purged_subjects = purged_subject_repo or PurgedSubjectRepository(delivery_repo.session)
         self._templates = template_repo
         self._versions = template_version_repo
         self._deliveries = delivery_repo
@@ -224,6 +229,16 @@ class RulesEngineService:
         dedup indexes actually applies to the row (see that model's own
         docstring); passing neither is a caller bug, not something this
         method defends against, since every real caller always sets one."""
+        # H1 / M-1: never create a delivery for a user whose notifications were purged by the account deletion — the
+        # deletion's own later steps (e.g. `subscription.cancelled`), late, retried and DLQ-replayed events all reach
+        # here. Shared advisory lock + check in this transaction, before anything is written.
+        if await self._purged_subjects.is_purged(recipient_user_id):
+            logger.info(
+                "rules_engine_service.dropped_purged_subject",
+                extra={"notification_key": rule_notification_key, "channel": channel.value,
+                       "triggering_event_id": triggering_event_id},
+            )
+            return
         template = await self._templates.get_by_key_channel(notification_key=rule_notification_key, channel=channel)
         if template is None:
             logger.warning(

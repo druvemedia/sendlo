@@ -18,6 +18,7 @@ from app.api.deps import (
     get_device_token_service,
     get_in_app_notification_service,
     get_notification_preference_service,
+    get_unrestricted_user_id,
 )
 from app.models.enums import Platform
 from app.schemas.device_token import DeviceTokenResponse, RegisterDeviceTokenRequest
@@ -76,7 +77,7 @@ async def get_preferences(
 @router.patch("/preferences")
 async def update_preferences(
     body: NotificationPreferenceUpdateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: NotificationPreferenceService = Depends(get_notification_preference_service),
 ) -> dict:
     preference = await service.update_preferences(
@@ -91,7 +92,7 @@ async def update_preferences(
 @router.post("/device-tokens")
 async def register_device_token(
     payload: RegisterDeviceTokenRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: DeviceTokenService = Depends(get_device_token_service),
 ) -> dict:
     try:
