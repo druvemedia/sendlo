@@ -21,6 +21,7 @@ from app.api.deps import (
     get_checkout_session_service,
     get_checkout_verify_service,
     get_current_user_id,
+    get_unrestricted_user_id,
 )
 from app.models.enums import RenewalMode
 from app.schemas.checkout import CheckoutRequest, CheckoutVerifyRequest, CheckoutVerifyResponse
@@ -36,7 +37,7 @@ router = APIRouter()
 async def create_checkout_order(
     payload: CheckoutRequest,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),  # H1: may create a Razorpay order/mandate/payment
     service: CheckoutService = Depends(get_checkout_service),
 ) -> dict:
     # No client-supplied key still gets duplicate-submit protection: falling
@@ -57,7 +58,7 @@ async def create_checkout_order(
 @router.post("/verify")
 async def verify_checkout(
     payload: CheckoutVerifyRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),  # H1: completes a checkout
     service: CheckoutVerifyService = Depends(get_checkout_verify_service),
 ) -> dict:
     """Verifies Checkout.js's client-side callback signature only — never

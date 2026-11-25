@@ -8,7 +8,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, status
 
-from app.api.deps import get_current_user_id, get_message_template_service
+from app.api.deps import get_current_user_id, get_message_template_service, get_unrestricted_user_id
 from app.schemas.message_template import (
     MessageTemplateCreateRequest,
     MessageTemplateResponse,
@@ -23,7 +23,7 @@ router = APIRouter()
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_template(
     payload: MessageTemplateCreateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: MessageTemplateService = Depends(get_message_template_service),
 ) -> dict:
     template = await service.create_template(
@@ -60,7 +60,7 @@ async def get_template(
 async def update_template(
     template_id: uuid.UUID,
     payload: MessageTemplateUpdateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: MessageTemplateService = Depends(get_message_template_service),
 ) -> dict:
     updates = payload.model_dump(exclude_unset=True)

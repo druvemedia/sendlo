@@ -10,7 +10,7 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_business_context_service, get_current_user_id
+from app.api.deps import get_business_context_service, get_current_user_id, get_unrestricted_user_id
 from app.models.enums import ContextSource
 from app.schemas.business_context import (
     BusinessContextContent,
@@ -46,7 +46,7 @@ async def get_context(
 async def create_context_version(
     business_id: uuid.UUID,
     payload: BusinessContextContent,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: BusinessContextService = Depends(get_business_context_service),
 ) -> dict:
     """Creates a new BUSINESS_OWNER version and makes it the active one.
@@ -61,7 +61,7 @@ async def create_context_version(
 async def activate_context_version(
     business_id: uuid.UUID,
     version_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: BusinessContextService = Depends(get_business_context_service),
 ) -> dict:
     version = await service.activate_owner_version(

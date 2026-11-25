@@ -9,10 +9,12 @@ module docstring on `app/core/config.py`.
 
 import uuid
 
+import app.core.account_restriction as account_restriction
 from app.models.whatsapp_account import WhatsAppAccount
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
 from app.services.account_cache import cache_account_mapping
 from app.services.whatsapp_client import WhatsAppClient
+from sendlo_shared.account_restrictions import require_unrestricted
 from sendlo_shared.exceptions import NotFoundException
 from sendlo_shared.logging import get_logger
 from sendlo_shared.redis import RedisClient
@@ -60,7 +62,14 @@ class WhatsAppAccountService:
         this phone number, not just that the user typed something
         plausible-looking. Raises `WhatsAppCredentialsInvalidError` (via
         `WhatsAppClient`) if Meta rejects the token/phone_number_id.
+
+        H1 / H-A (2026-11-24): a restricted account (open deletion request,
+        locked by a hard delete, or deleted within auth-service's tombstone
+        window) can't connect: 403 `ACCOUNT_RESTRICTED`, 503 while restriction
+        state is unknown — checked BEFORE the credentials are sent to Meta or
+        stored, so nothing is validated, created or refreshed for it.
         """
+        await require_unrestricted(account_restriction.restriction_gate, user_id)
         details = await self._whatsapp.get_phone_number_details(
             access_token=access_token, phone_number_id=phone_number_id
         )

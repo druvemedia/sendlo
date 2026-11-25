@@ -8,7 +8,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, status
 
-from app.api.deps import get_current_user_id, get_workflow_service
+from app.api.deps import get_current_user_id, get_unrestricted_user_id, get_workflow_service
 from app.schemas.workflow import WorkflowPublishRequest, WorkflowResponse, WorkflowStepResponse
 from app.services.workflow_service import WorkflowService
 from sendlo_shared.responses import success_response
@@ -20,7 +20,7 @@ router = APIRouter()
 async def publish_workflow(
     automation_id: uuid.UUID,
     payload: WorkflowPublishRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: WorkflowService = Depends(get_workflow_service),
 ) -> dict:
     workflow, steps = await service.publish_workflow(

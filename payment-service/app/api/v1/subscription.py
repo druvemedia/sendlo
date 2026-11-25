@@ -5,7 +5,7 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_checkout_service, get_current_user_id, get_subscription_service
+from app.api.deps import get_checkout_service, get_current_user_id, get_subscription_service, get_unrestricted_user_id
 from app.schemas.subscription import PlanChangeRequest, SubscriptionCancelRequest, SubscriptionResponse
 from app.services.checkout_service import CheckoutService
 from app.services.subscription_service import SubscriptionService
@@ -40,7 +40,7 @@ async def cancel_subscription(
 
 @router.post("/resume")
 async def resume_subscription(
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),  # H1: re-arms a mandate's renewal
     service: SubscriptionService = Depends(get_subscription_service),
 ) -> dict:
     subscription = await service.resume_subscription(user_id=user_id)
@@ -51,7 +51,7 @@ async def resume_subscription(
 
 @router.post("/manual-renew", status_code=201)
 async def manual_renew_subscription(
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),  # H1: may create a Razorpay order/mandate/payment
     service: CheckoutService = Depends(get_checkout_service),
 ) -> dict:
     """Creates a fresh Razorpay order to renew the caller's existing
@@ -68,7 +68,7 @@ async def manual_renew_subscription(
 @router.post("/change-plan", status_code=201)
 async def change_plan(
     payload: PlanChangeRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),  # H1: may create a Razorpay order/mandate/payment
     service: CheckoutService = Depends(get_checkout_service),
 ) -> dict:
     """Upgrade or downgrade. `effective="next_cycle"` (default) works for

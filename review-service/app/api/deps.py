@@ -48,6 +48,8 @@ from app.services.review_generation_service import ReviewGenerationService
 from app.services.review_handoff_service import HandoffService
 from app.services.review_inbox_service import ReviewInboxService
 from sendlo_shared.redis import build_rate_limit_dependency
+import app.core.account_restriction as account_restriction
+from sendlo_shared.account_restrictions import require_unrestricted
 from sendlo_shared.security import (
     build_admin_service_auth_dependency,
     build_current_user_id_dependency,
@@ -70,6 +72,15 @@ _get_current_user_id_str = build_current_user_id_dependency(
 
 async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) -> uuid.UUID:
     return uuid.UUID(user_id)
+
+
+async def get_unrestricted_user_id(user_id: uuid.UUID = Depends(get_current_user_id)) -> uuid.UUID:
+    """H1 / M-A (2026-11-24): `get_current_user_id` for routes that create or change user-owned records or trigger an
+    external action. A restricted account (open deletion request, locked by a manual hard delete, or deleted within
+    auth-service's tombstone window) -> 403 `ACCOUNT_RESTRICTED`; unknown restriction state -> 503 (fail closed).
+    Read-only routes and cleanup routes keep `get_current_user_id`."""
+    await require_unrestricted(account_restriction.restriction_gate, user_id)
+    return user_id
 
 
 get_admin_service_caller = build_admin_service_auth_dependency(

@@ -4,7 +4,7 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_current_user_id, get_location_service
+from app.api.deps import get_current_user_id, get_location_service, get_unrestricted_user_id
 from app.schemas.location import LocationCreateRequest, LocationResponse, LocationUpdateRequest
 from app.services.location_service import LocationService
 from sendlo_shared.responses import success_response
@@ -20,7 +20,7 @@ def _dump(location) -> dict:
 async def create_location(
     business_id: uuid.UUID,
     payload: LocationCreateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: LocationService = Depends(get_location_service),
 ) -> dict:
     location = await service.create(
@@ -58,7 +58,7 @@ async def get_location(
 async def update_location(
     location_id: uuid.UUID,
     payload: LocationUpdateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: LocationService = Depends(get_location_service),
 ) -> dict:
     location = await service.update(
@@ -70,7 +70,7 @@ async def update_location(
 @router.delete("/locations/{location_id}")
 async def delete_location(
     location_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: LocationService = Depends(get_location_service),
 ) -> dict:
     await service.delete(user_id=user_id, location_id=location_id)

@@ -5,6 +5,7 @@ import uuid
 from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import app.core.account_restriction as account_restriction
 from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.core.whatsapp_client import whatsapp_client
@@ -16,6 +17,7 @@ from app.repositories.whatsapp_outbound_send_repository import WhatsAppOutboundS
 from app.services.account_service import WhatsAppAccountService
 from app.services.admin_purge_service import AdminPurgeService
 from app.services.conversation_service import ConversationService
+from sendlo_shared.account_restrictions import require_unrestricted
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
 
@@ -55,6 +57,13 @@ _get_current_user_id_str = build_current_user_id_dependency(
 
 async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) -> uuid.UUID:
     return uuid.UUID(user_id)
+
+
+async def get_unrestricted_user_id(user_id: uuid.UUID = Depends(get_current_user_id)) -> uuid.UUID:
+    """H1 / H-A: `get_current_user_id` for routes that create user-owned records or queue a Meta call. Restricted
+    -> 403 `ACCOUNT_RESTRICTED`; unknown restriction state -> 503 (fail closed)."""
+    await require_unrestricted(account_restriction.restriction_gate, user_id)
+    return user_id
 
 
 get_admin_service_caller = build_admin_service_auth_dependency(

@@ -5,6 +5,7 @@ import uuid
 from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import app.core.account_restriction as account_restriction
 from app.core.config import get_settings
 from app.core.graph_client import graph_client
 from app.core.rabbitmq import event_publisher
@@ -18,6 +19,7 @@ from app.repositories.workflow_execution_repository import WorkflowExecutionRepo
 from app.services.admin_purge_service import AdminPurgeService
 from app.services.media_sync_service import MediaSyncService
 from app.services.oauth_service import InstagramOAuthService
+from sendlo_shared.account_restrictions import require_unrestricted
 from sendlo_shared.security import (
     build_admin_service_auth_dependency,
     build_current_user_id_dependency,
@@ -66,6 +68,14 @@ _get_current_user_id_str = build_current_user_id_dependency(
 
 async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) -> uuid.UUID:
     return uuid.UUID(user_id)
+
+
+async def get_unrestricted_user_id(user_id: uuid.UUID = Depends(get_current_user_id)) -> uuid.UUID:
+    """H1 / H-A: `get_current_user_id` for routes that create user-owned records or call Meta on the user's
+    behalf. A restricted account (open deletion request, locked by a hard delete, or deleted within the tombstone
+    window) -> 403 `ACCOUNT_RESTRICTED`; unknown restriction state -> 503 (fail closed)."""
+    await require_unrestricted(account_restriction.restriction_gate, user_id)
+    return user_id
 
 
 # Gates `app/api/v1/internal_instagram_account.py` — the admin-scoped

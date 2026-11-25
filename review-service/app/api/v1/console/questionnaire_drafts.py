@@ -11,7 +11,7 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_current_user_id, get_questionnaire_draft_service
+from app.api.deps import get_current_user_id, get_questionnaire_draft_service, get_unrestricted_user_id
 from app.schemas.questionnaire_draft import (
     DiscardDraftResponse,
     DraftListResponse,
@@ -36,7 +36,7 @@ async def generate_draft(
     business_id: uuid.UUID,
     service_id: uuid.UUID,
     payload: GenerateOwnerDraftRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: QuestionnaireDraftService = Depends(get_questionnaire_draft_service),
 ) -> dict:
     version = await service.generate_owner_draft(
@@ -114,7 +114,7 @@ async def publish_draft(
     business_id: uuid.UUID,
     service_id: uuid.UUID,
     version_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: QuestionnaireDraftService = Depends(get_questionnaire_draft_service),
 ) -> dict:
     result = await service.publish_owner_draft(
@@ -131,7 +131,7 @@ async def discard_draft(
     business_id: uuid.UUID,
     service_id: uuid.UUID,
     version_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: QuestionnaireDraftService = Depends(get_questionnaire_draft_service),
 ) -> dict:
     result = await service.discard_owner_draft(

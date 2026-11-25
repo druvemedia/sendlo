@@ -9,6 +9,10 @@ location block (internal-network-only, same as analytics-service's
 
 from fastapi import APIRouter
 
+import app.core.account_restriction as account_restriction
+from app.api.deps import get_admin_service_caller as _restriction_status_caller
+from sendlo_shared.account_restriction_status import build_restriction_status_router
+
 from app.api.v1.billing import router as billing_router
 from app.api.v1.checkout import router as checkout_router
 from app.api.v1.internal_feature import router as internal_feature_router
@@ -35,3 +39,13 @@ api_router.include_router(internal_feature_router, prefix="/internal", tags=["in
 api_router.include_router(internal_subscription_router, prefix="/internal", tags=["internal-admin"])
 api_router.include_router(internal_subscription_overrides_router, prefix="/internal", tags=["internal-admin"])
 api_router.include_router(internal_payment_router, prefix="/internal", tags=["internal-admin"])
+# H1 (2026-11-25): read-only probe admin-service's hard delete and deletion worker check before running.
+api_router.include_router(
+    build_restriction_status_router(
+        gate_provider=lambda: account_restriction.restriction_gate,
+        caller_dependency=_restriction_status_caller,
+        service="payment-service",
+    ),
+    prefix="/internal",
+    tags=["internal-admin"],
+)

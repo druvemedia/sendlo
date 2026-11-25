@@ -5,6 +5,7 @@ import uuid
 from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import app.core.account_restriction as account_restriction
 from app.core.config import get_settings
 from app.core.rabbitmq import event_publisher
 from app.core.redis import redis_client
@@ -32,6 +33,7 @@ from app.services.admin_plan_service import AdminPlanService
 from app.services.admin_purge_service import AdminPurgeService
 from app.services.entitlement_override_service import EntitlementOverrideService
 from app.services.feature_admin_service import FeatureAdminService
+from sendlo_shared.account_restrictions import require_unrestricted
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.security import (
     build_admin_service_auth_dependency,
@@ -130,6 +132,15 @@ _get_current_user_id_str = build_current_user_id_dependency(
 
 async def get_current_user_id(user_id: str = Depends(_get_current_user_id_str)) -> uuid.UUID:
     return uuid.UUID(user_id)
+
+
+async def get_unrestricted_user_id(user_id: uuid.UUID = Depends(get_current_user_id)) -> uuid.UUID:
+    """H1 (2026-11-25): `get_current_user_id` for every route that can create a Razorpay order, mandate, payment,
+    renewal or plan change. A restricted account (open deletion request, locked by a manual hard delete, or deleted
+    within auth-service's tombstone window) -> 403 `ACCOUNT_RESTRICTED` before any provider call or billing write;
+    unknown restriction state -> 503 (fail closed). Reads and `POST /subscription/cancel` keep `get_current_user_id`."""
+    await require_unrestricted(account_restriction.restriction_gate, user_id)
+    return user_id
 
 
 checkout_rate_limiter = build_rate_limit_dependency(

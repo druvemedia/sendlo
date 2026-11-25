@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 from datetime import timedelta
 
+import app.core.account_restriction as account_restriction
 from app.core.config import Settings, get_settings
 from app.core.rabbitmq import event_publisher, rabbitmq_client
 from app.core.redis import redis_client
@@ -26,6 +27,7 @@ from app.repositories.plan_repository import PlanRepository
 from app.repositories.subscription_repository import SubscriptionRepository
 from app.services.razorpay_provider import RazorpayProvider
 from app.services.subscription_service import SubscriptionService
+from sendlo_shared.account_restrictions import RestrictionUnknown
 from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
@@ -108,6 +110,18 @@ async def run_once(*, settings: Settings | None = None, razorpay: RazorpayProvid
                     logger.warning(
                         "subscription_worker.reconcile_failed",
                         extra={"subscription_id": str(subscription.id), "error": str(exc)},
+                    )
+                    continue
+                except RestrictionUnknown:
+                    # H1 (2026-11-25): activating this row needs the owner's account-restriction state, which can't
+                    # be established right now (auth-service unreachable / no trusted snapshot). Fail closed for
+                    # THIS row only: it is not activated and not touched (still PENDING), and is reconsidered on
+                    # the next pass. It must never abort the pass — the period-end cancellation, MANUAL grace and
+                    # plan-change sweeps below still run. The exception text carries the user id, so it is not
+                    # logged; the subscription id is enough to diagnose.
+                    logger.warning(
+                        "subscription_worker.reconcile_deferred_restriction_unknown",
+                        extra={"subscription_id": str(subscription.id)},
                     )
                     continue
                 touched += 1
@@ -198,7 +212,20 @@ async def run_once(*, settings: Settings | None = None, razorpay: RazorpayProvid
             # the pending plan. A Razorpay-call failure here gets the same
             # per-item isolation as the reconciliation sweep above (a bad
             # row must never block every other subscription's own sweep).
+            # H1 (2026-11-25): a due plan change creates a NEW Razorpay subscription (a new mandate) — never for a
+            # restricted owner (their mandates are being cancelled by the account deletion), and nothing at all
+            # while restriction state is unknown (fail closed; retried next pass).
+            restricted = await account_restriction.restriction_gate.restricted_set()
+            if restricted is None:
+                logger.warning("subscription_worker.plan_change_deferred_restriction_unknown")
             for subscription in await subscription_repo.list_auto_plan_change_due(now=now):
+                if restricted is None or str(subscription.user_id) in restricted:
+                    if restricted is not None:
+                        logger.info(
+                            "subscription_worker.plan_change_skipped_account_restricted",
+                            extra={"subscription_id": str(subscription.id)},
+                        )
+                    continue
                 try:
                     events = await subscription_service.apply_auto_plan_change(subscription)
                 except ExternalServiceException as exc:

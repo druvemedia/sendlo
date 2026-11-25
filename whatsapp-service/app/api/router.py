@@ -15,6 +15,9 @@ from app.api.v1.conversations import router as conversations_router
 from app.api.v1.internal_whatsapp_account import router as internal_whatsapp_account_router
 from app.api.v1.internal_whatsapp_outbound_send import router as internal_whatsapp_outbound_send_router
 from app.api.v1.realtime import router as realtime_router
+import app.core.account_restriction as account_restriction
+from app.api.deps import get_admin_service_caller as _restriction_status_caller
+from sendlo_shared.account_restriction_status import build_restriction_status_router
 
 api_router = APIRouter()
 api_router.include_router(accounts_router, tags=["whatsapp-accounts"])
@@ -31,3 +34,15 @@ api_router.include_router(internal_whatsapp_account_router, prefix="/internal", 
 # admin-only trust boundary as the purge route above; no mutation route of
 # any kind lives here or is planned for it (see the router's own docstring).
 api_router.include_router(internal_whatsapp_outbound_send_router, prefix="/internal", tags=["internal-admin"])
+
+# H1 / H-2 (2026-11-24): read-only probe admin-service's manual hard delete uses to refuse to run unless this
+# service's account-restriction gate is enabled and ready (fail closed). Admin-service credential only.
+api_router.include_router(
+    build_restriction_status_router(
+        gate_provider=lambda: account_restriction.restriction_gate,
+        caller_dependency=_restriction_status_caller,
+        service="whatsapp-service",
+    ),
+    prefix="/internal",
+    tags=["internal-admin"],
+)

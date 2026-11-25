@@ -18,6 +18,7 @@ stop auto-renewing once the period genuinely ends. This is what lets
 import uuid
 from datetime import datetime, timedelta
 
+import app.core.account_restriction as account_restriction
 from app.core.config import Settings
 from app.models.enums import BillingInterval, RenewalMode, SubscriptionStatus
 from app.models.plan import FREE_PLAN_SLUG, Plan
@@ -48,6 +49,7 @@ from sendlo_shared.event_bus import (
     TrialEndedEvent,
     TrialStartedEvent,
 )
+from sendlo_shared.account_restrictions import RestrictionState, RestrictionUnknown
 from sendlo_shared.exceptions import ConflictException, ExternalServiceException
 from sendlo_shared.utils import add_billing_period, utcnow
 
@@ -76,8 +78,11 @@ class SubscriptionService:
         settings: Settings,
         entitlement_override_repo: EntitlementOverrideRepository | None = None,
         payment_repo: PaymentRepository | None = None,
+        restriction_gate=None,
     ) -> None:
         self._plans = plan_repo
+        # H1 (2026-11-25): None = payment-service's module-level gate, looked up at call time.
+        self._restriction_gate = restriction_gate
         self._subscriptions = subscription_repo
         self._audit = audit_log_repo
         self._razorpay = razorpay
@@ -242,6 +247,8 @@ class SubscriptionService:
         if subscription is None or subscription.renewal_mode != RenewalMode.MANUAL:
             return []
         if subscription.status == SubscriptionStatus.PENDING:
+            if await self._owner_is_restricted(subscription):
+                return await self._refuse_activation_for_restricted_owner(subscription, webhook="payment.captured")
             return await self._mark_manual_activated(subscription)
         if subscription.status in (SubscriptionStatus.ACTIVE, SubscriptionStatus.PAST_DUE):
             if subscription.pending_plan_id is not None and plan_id == subscription.pending_plan_id:
@@ -490,26 +497,14 @@ class SubscriptionService:
                     result["skipped_not_due"] += 1
                     continue
 
-            provider_id = sub.provider_subscription_id
             locally_terminal = sub.status in _TERMINAL
-            status = await self._provider_status(provider_id)
-            if status in _PROVIDER_ENDED:
+            status, cancelled_now = await self._cancel_at_provider_verified(sub.provider_subscription_id)
+            if cancelled_now:
+                result["cancelled"] += 1
+            else:
                 result["already_ended"] += 1
                 if locally_terminal:
                     continue  # verified; nothing changed, nothing to record
-            else:
-                try:
-                    response = await self._razorpay.cancel_subscription(
-                        provider_subscription_id=provider_id, cancel_at_cycle_end=False
-                    )
-                    confirmed = str(response.get("status") or "").lower() in _PROVIDER_ENDED
-                except ExternalServiceException:
-                    confirmed = False  # ambiguous (timeout / error) — resolve by reading
-                if not confirmed and await self._provider_status(provider_id) not in _PROVIDER_ENDED:
-                    raise ExternalServiceException(
-                        "Razorpay subscription cancellation could not be confirmed; will retry"
-                    )
-                result["cancelled"] += 1
 
             events = await self._apply_cancelled(sub, cancelled_at=utcnow())
             await self._audit.record(
@@ -522,6 +517,55 @@ class SubscriptionService:
             for event in events:
                 await self._event_publisher.publish(event)
         return result
+
+    async def _cancel_at_provider_verified(self, provider_subscription_id: str) -> tuple[str, bool]:
+        """Stop one Razorpay subscription NOW, verified with the provider: returns (provider status before, whether
+        this call cancelled it). Already ended -> no call. A timeout or ambiguous answer is resolved by re-reading the
+        provider; still unconfirmed -> raises (the caller retries) — never reports an unverified cancellation."""
+        status = await self._provider_status(provider_subscription_id)
+        if status in _PROVIDER_ENDED:
+            return status, False
+        try:
+            response = await self._razorpay.cancel_subscription(
+                provider_subscription_id=provider_subscription_id, cancel_at_cycle_end=False
+            )
+            confirmed = str(response.get("status") or "").lower() in _PROVIDER_ENDED
+        except ExternalServiceException:
+            confirmed = False  # ambiguous (timeout / error) — resolve by reading
+        if not confirmed and await self._provider_status(provider_subscription_id) not in _PROVIDER_ENDED:
+            raise ExternalServiceException("Razorpay subscription cancellation could not be confirmed; will retry")
+        return status, True
+
+    async def _owner_is_restricted(self, sub: Subscription) -> bool:
+        """H1 (2026-11-25): is the subscription's owner restricted (open deletion request, locked by a manual hard
+        delete, or deleted within auth-service's tombstone window)? UNKNOWN raises `RestrictionUnknown`, so the
+        webhook row is retried with backoff by `payment_outbox_worker` — never a silent activation."""
+        state = await (self._restriction_gate or account_restriction.restriction_gate).state(sub.user_id)
+        if state is RestrictionState.UNKNOWN:
+            raise RestrictionUnknown(str(sub.user_id))
+        return state is RestrictionState.RESTRICTED
+
+    async def _refuse_activation_for_restricted_owner(self, sub: Subscription, *, webhook: str) -> list[BaseEvent]:
+        """H1: a webhook would activate a subscription for a restricted owner — typically a checkout opened with a
+        pre-lock token and paid after the deletion's `subscription-cancel` step. It is NOT activated: an AUTO mandate
+        is cancelled at Razorpay (verified) and the row ends CANCELLED; a MANUAL row (no mandate) ends CANCELLED
+        locally. Payments already captured stay recorded (they are never deleted; refunds are a separate decision).
+        A row that never gave access (PENDING) emits no downstream event; one that did (TRIAL) emits the usual
+        cancellation so entitlements are withdrawn."""
+        previous_status = sub.status
+        provider_status_before = None
+        if sub.provider_subscription_id:
+            provider_status_before, _ = await self._cancel_at_provider_verified(sub.provider_subscription_id)
+        events = await self._apply_cancelled(sub, cancelled_at=utcnow())
+        await self._audit.record(
+            entity_type="subscription",
+            entity_id=sub.id,
+            action="subscription.activation_refused_account_restricted",
+            payload={"webhook": webhook, "previous_status": previous_status.value,
+                     "provider_status_before": provider_status_before},
+        )
+        await self._subscriptions.save(sub)
+        return [] if previous_status == SubscriptionStatus.PENDING else events
 
     async def enforce_period_end_cancellation(self, *, subscription: Subscription) -> list[BaseEvent]:
         """Called only by `subscription_worker`'s sweep: `subscription`'s
@@ -636,6 +680,8 @@ class SubscriptionService:
         sub = await self._get_by_provider_subscription_id_or_raise(provider_subscription_id)
         if sub.status != SubscriptionStatus.PENDING:
             return []  # idempotent no-op: already processed
+        if await self._owner_is_restricted(sub):
+            return await self._refuse_activation_for_restricted_owner(sub, webhook="subscription.authenticated")
 
         previous_status = sub.status.value
         events: list[BaseEvent] = []
@@ -689,6 +735,16 @@ class SubscriptionService:
         sub = await self._get_by_provider_subscription_id_or_raise(provider_subscription_id)
         if sub.status == SubscriptionStatus.ACTIVE:
             return []
+        if sub.status in _TERMINAL:
+            # H1 (2026-11-25): a late `subscription.activated` (webhooks can arrive out of order, e.g. after the
+            # account-deletion cancellation) must never bring a CANCELLED/EXPIRED row back to life.
+            await self._audit.record(
+                entity_type="subscription", entity_id=sub.id, action="subscription.activation_ignored_terminal",
+                payload={"status": sub.status.value},
+            )
+            return []
+        if await self._owner_is_restricted(sub):
+            return await self._refuse_activation_for_restricted_owner(sub, webhook="subscription.activated")
 
         plan = await self._plans.get_by_id(sub.plan_id)
         previous_status = sub.status.value

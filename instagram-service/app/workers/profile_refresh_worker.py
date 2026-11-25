@@ -28,6 +28,7 @@ import asyncio
 import contextlib
 from datetime import timedelta
 
+import app.core.account_restriction as account_restriction
 from app.core.config import Settings, get_settings
 from app.core.graph_client import graph_client
 from app.core.rabbitmq import event_publisher, rabbitmq_client
@@ -90,18 +91,32 @@ async def run_once(*, settings: Settings | None = None) -> int:
     """Process one batch of accounts due a profile refresh. Returns how many
     were attempted. Split out from `run_forever` so tests can drive exactly
     one pass deterministically — same reasoning as every other worker's `run_once`.
+
+    H1 / H-A (2026-11-24): a profile fetch is a Meta call with the owner's token,
+    so restricted owners are skipped (not counted, so they can't keep the worker
+    from sleeping) and unknown restriction state skips the pass (fail closed).
     """
     settings = settings or get_settings()
     cutoff = utcnow() - timedelta(hours=settings.profile_refresh_interval_hours)
+
+    restricted = await account_restriction.restriction_gate.restricted_set()
+    if restricted is None:
+        logger.warning("profile_refresh.deferred_restriction_unknown")
+        return 0
 
     async with database.session_scope() as session:
         account_repo = InstagramAccountRepository(session)
         due_accounts = await account_repo.get_by_profile_refresh_due(cutoff)
 
+        attempted = 0
         for account in due_accounts:
+            if str(account.user_id) in restricted:
+                logger.info("profile_refresh.skipped_account_restricted", extra={"instagram_account_id": str(account.id)})
+                continue
             await _refresh_one(account, account_repo=account_repo)
+            attempted += 1
 
-        return len(due_accounts)
+        return attempted
 
 
 async def run_forever() -> None:

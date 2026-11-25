@@ -8,6 +8,7 @@ eventing).
 import uuid
 from datetime import timedelta
 
+import app.core.account_restriction as account_restriction
 from app.core.config import Settings
 from app.core.free_tier import FREE_TIER_LIMITS
 from app.models.enums import AccountType
@@ -16,6 +17,7 @@ from app.repositories.instagram_account_repository import InstagramAccountReposi
 from app.repositories.oauth_state_repository import OAuthStateRepository
 from app.services.account_cache import cache_account_mapping
 from app.services.graph_client import InstagramGraphClient
+from sendlo_shared.account_restrictions import require_unrestricted
 from sendlo_shared.entitlement import get_effective_limits
 from sendlo_shared.event_bus import EventPublisher, InstagramAccountConnectedEvent, InstagramStatusChangedEvent
 from sendlo_shared.exceptions import NotFoundException, UnauthorizedException
@@ -55,13 +57,22 @@ class InstagramOAuthService:
         graph_client: InstagramGraphClient,
         redis_client: RedisClient | None = None,
         event_publisher: EventPublisher | None = None,
+        restriction_gate=None,
     ) -> None:
         self._settings = settings
+        # H1 / H-A: None = the service's module-level gate, looked up at call time.
+        self._restriction_gate = restriction_gate
         self._oauth_states = oauth_state_repo
         self._accounts = instagram_account_repo
         self._graph = graph_client
         self._redis = redis_client
         self._events = event_publisher
+
+    async def _require_unrestricted(self, user_id: uuid.UUID) -> None:
+        """H1 / H-A (2026-11-24): a restricted account — an open deletion request, a manual admin hard delete that
+        locked it, or one deleted within auth-service's tombstone window — can't start, complete or refresh an
+        Instagram connection: 403 `ACCOUNT_RESTRICTED`; 503 while restriction state is unknown (fail closed)."""
+        await require_unrestricted(self._restriction_gate or account_restriction.restriction_gate, user_id)
 
     async def _publish(self, event) -> None:
         if self._events is not None:
@@ -101,7 +112,10 @@ class InstagramOAuthService:
     async def create_connect_request(self, *, user_id: uuid.UUID, platform: str = "web") -> str:
         """Start the OAuth flow: mint a CSRF state (tagged with which client
         started it, for the callback's post-connect redirect), return Meta's
-        authorization URL."""
+        authorization URL.
+
+        H1 / H-A: refused for a restricted account before any state is minted."""
+        await self._require_unrestricted(user_id)
         state_record = await self._oauth_states.create(
             user_id=user_id,
             expires_in_minutes=self._settings.oauth_state_expire_minutes,
@@ -209,6 +223,10 @@ class InstagramOAuthService:
         # Burn the state immediately — before any Graph API call — so a
         # failed exchange can't be retried by replaying this callback URL.
         await self._oauth_states.mark_used(state_record)
+        # H1 / H-A: the state's owner may have become restricted (or been deleted) after the flow started. Checked
+        # AFTER the state is burned (no replay) and BEFORE the code is exchanged, so for a restricted owner Meta is
+        # never called: no token, no account row created/refreshed/reassigned, no webhook subscription, no event.
+        await self._require_unrestricted(state_record.user_id)
 
         short_lived_token, instagram_user_id = await self._graph.exchange_code_for_short_lived_token(
             code=code
@@ -302,6 +320,7 @@ class InstagramOAuthService:
         account = await self._accounts.get_by_id(account_id)
         if account is None or account.user_id != user_id:
             raise NotFoundException("Instagram account not found")
+        await self._require_unrestricted(user_id)  # H1 / H-A: a Meta call on the owner's behalf
 
         details = await self._graph.get_instagram_account_details(access_token=account.access_token)
         account.username = details.get("username")

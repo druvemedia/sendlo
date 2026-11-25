@@ -7,7 +7,7 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_checkout_service, get_current_user_id, get_payment_service
+from app.api.deps import get_checkout_service, get_current_user_id, get_payment_service, get_unrestricted_user_id
 from app.schemas.payment import PaymentResponse
 from app.services.checkout_service import CheckoutService
 from app.services.payment_service import PaymentService
@@ -38,7 +38,7 @@ async def get_payment(
 @router.post("/{payment_id}/retry", status_code=201)
 async def retry_payment(
     payment_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),  # H1: may create a Razorpay order/mandate/payment
     service: CheckoutService = Depends(get_checkout_service),
 ) -> dict:
     """Only a `FAILED` one-time or MANUAL-renewal payment can be retried —

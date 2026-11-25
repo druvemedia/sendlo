@@ -18,6 +18,7 @@ from app.api.deps import (
     business_image_upload_rate_limit,
     get_business_service,
     get_current_user_id,
+    get_unrestricted_user_id,
 )
 from app.core.config import get_settings
 from app.schemas.business import BusinessCreateRequest, BusinessResponse, BusinessUpdateRequest
@@ -36,7 +37,7 @@ def _dump(business) -> dict:
 @router.post("/businesses")
 async def create_business(
     payload: BusinessCreateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: BusinessService = Depends(get_business_service),
 ) -> dict:
     business = await service.create(
@@ -72,7 +73,7 @@ async def get_business(
 async def update_business(
     business_id: uuid.UUID,
     payload: BusinessUpdateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: BusinessService = Depends(get_business_service),
 ) -> dict:
     business = await service.update(
@@ -84,7 +85,7 @@ async def update_business(
 @router.delete("/businesses/{business_id}")
 async def delete_business(
     business_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: BusinessService = Depends(get_business_service),
 ) -> dict:
     await service.delete(user_id=user_id, business_id=business_id)
@@ -116,7 +117,7 @@ async def _read_capped(file: UploadFile, *, max_bytes: int) -> bytes:
 async def upload_business_logo(
     business_id: uuid.UUID,
     file: UploadFile = File(...),
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: BusinessService = Depends(get_business_service),
 ) -> dict:
     raw_bytes = await _read_capped(file, max_bytes=settings.business_image_max_bytes)
@@ -127,7 +128,7 @@ async def upload_business_logo(
 @router.delete("/businesses/{business_id}/logo")
 async def delete_business_logo(
     business_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: BusinessService = Depends(get_business_service),
 ) -> dict:
     business = await service.remove_logo(user_id=user_id, business_id=business_id)
@@ -141,7 +142,7 @@ async def delete_business_logo(
 async def upload_business_welcome_image(
     business_id: uuid.UUID,
     file: UploadFile = File(...),
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: BusinessService = Depends(get_business_service),
 ) -> dict:
     raw_bytes = await _read_capped(file, max_bytes=settings.business_image_max_bytes)
@@ -154,7 +155,7 @@ async def upload_business_welcome_image(
 @router.delete("/businesses/{business_id}/welcome-image")
 async def delete_business_welcome_image(
     business_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: BusinessService = Depends(get_business_service),
 ) -> dict:
     business = await service.remove_welcome_image(user_id=user_id, business_id=business_id)

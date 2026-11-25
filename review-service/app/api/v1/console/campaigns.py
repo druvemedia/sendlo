@@ -5,7 +5,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Query, Response
 
-from app.api.deps import get_campaign_service, get_current_user_id
+from app.api.deps import get_campaign_service, get_current_user_id, get_unrestricted_user_id
 from app.models.campaign import Campaign
 from app.schemas.campaign import CampaignCreateRequest, CampaignResponse, CampaignUpdateRequest
 from app.services.campaign_service import CampaignService
@@ -36,7 +36,7 @@ async def _dump(service: CampaignService, campaign: Campaign) -> dict:
 async def create_campaign(
     location_id: uuid.UUID,
     payload: CampaignCreateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: CampaignService = Depends(get_campaign_service),
 ) -> dict:
     campaign = await service.create(
@@ -74,7 +74,7 @@ async def get_campaign(
 async def update_campaign(
     campaign_id: uuid.UUID,
     payload: CampaignUpdateRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: CampaignService = Depends(get_campaign_service),
 ) -> dict:
     campaign = await service.update(
@@ -86,7 +86,7 @@ async def update_campaign(
 @router.post("/campaigns/{campaign_id}/activate")
 async def activate_campaign(
     campaign_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: CampaignService = Depends(get_campaign_service),
 ) -> dict:
     campaign = await service.set_active(user_id=user_id, campaign_id=campaign_id, is_active=True)
@@ -106,7 +106,7 @@ async def deactivate_campaign(
 @router.delete("/campaigns/{campaign_id}")
 async def delete_campaign(
     campaign_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: CampaignService = Depends(get_campaign_service),
 ) -> dict:
     await service.delete(user_id=user_id, campaign_id=campaign_id)

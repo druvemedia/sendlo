@@ -32,6 +32,7 @@ from sendlo_shared.exceptions import (
     UnauthorizedException,
     UsageLimitExceededException,
 )
+from sendlo_shared.account_restrictions import AccountRestrictedException, RestrictionUnavailableException
 from sendlo_shared.logging import get_logger
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import success_response
@@ -118,6 +119,14 @@ async def callback(
     except UnauthorizedException:
         logger.info("instagram_oauth.callback_invalid_state", extra={"platform": platform})
         return _client_redirect(platform, status="failed", reason="invalid_state")
+    except AccountRestrictedException:
+        # H1 / H-A: the state's owner is restricted (deletion requested, locked by a hard delete, or deleted). The
+        # state is already burned and Meta was never called.
+        logger.info("instagram_oauth.callback_account_restricted", extra={"platform": platform})
+        return _client_redirect(platform, status="failed", reason="account_restricted")
+    except RestrictionUnavailableException:
+        logger.warning("instagram_oauth.callback_restriction_unknown", extra={"platform": platform})
+        return _client_redirect(platform, status="failed", reason="temporarily_unavailable")
     except ConflictException:
         # Deliberately no account/user identifiers logged beyond platform —
         # this is an expected, user-actionable outcome, not an error to

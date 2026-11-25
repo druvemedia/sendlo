@@ -8,7 +8,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import get_current_user_id, get_media_sync_service
+from app.api.deps import get_current_user_id, get_media_sync_service, get_unrestricted_user_id
 from app.schemas.media import CreatorMediaResponse, MediaListResponse, MediaSyncResponse
 from app.services.media_sync_service import MediaSyncService
 from sendlo_shared.responses import success_response
@@ -19,7 +19,7 @@ router = APIRouter()
 @router.post("/accounts/{account_id}/media/sync")
 async def sync_media(
     account_id: uuid.UUID,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),  # H1 / H-A: Meta call + new rows
     service: MediaSyncService = Depends(get_media_sync_service),
 ) -> dict:
     """Fetch and store new media from Meta for this account. Incremental —

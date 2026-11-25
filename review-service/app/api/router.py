@@ -35,6 +35,9 @@ from app.api.v1.public.completion import router as public_completion_router
 from app.api.v1.public.questionnaire import router as public_questionnaire_router
 from app.api.v1.public.review_generation import router as public_review_generation_router
 from app.api.v1.public.review_handoff import router as public_review_handoff_router
+import app.core.account_restriction as account_restriction
+from app.api.deps import get_admin_service_caller as _restriction_status_caller
+from sendlo_shared.account_restriction_status import build_restriction_status_router
 
 api_router = APIRouter()
 
@@ -64,3 +67,15 @@ api_router.include_router(internal_niche_questionnaire_drafts_router, tags=["int
 api_router.include_router(internal_ai_providers_router, tags=["internal-admin"])
 api_router.include_router(internal_ai_image_providers_router, tags=["internal-admin"])
 api_router.include_router(internal_users_router, tags=["internal-admin"])
+
+# H1 / H-2 (2026-11-24): read-only probe admin-service's manual hard delete uses to refuse to run unless this
+# service's account-restriction gate is enabled and ready (fail closed). Admin-service credential only.
+api_router.include_router(
+    build_restriction_status_router(
+        gate_provider=lambda: account_restriction.restriction_gate,
+        caller_dependency=_restriction_status_caller,
+        service="review-service",
+    ),
+    prefix="/internal",
+    tags=["internal-admin"],
+)

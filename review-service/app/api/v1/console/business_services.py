@@ -10,7 +10,7 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_business_service_offering_service, get_current_user_id
+from app.api.deps import get_business_service_offering_service, get_current_user_id, get_unrestricted_user_id
 from app.schemas.business_service import (
     BusinessServicesResponse,
     OfferedServiceItem,
@@ -53,7 +53,7 @@ async def list_business_services(
 async def set_business_services(
     business_id: uuid.UUID,
     payload: SetBusinessServicesRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: BusinessServiceOfferingService = Depends(get_business_service_offering_service),
 ) -> dict:
     niche_id, offered = await service.set_enabled(

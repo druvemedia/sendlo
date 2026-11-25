@@ -23,6 +23,7 @@ import asyncio
 import contextlib
 from datetime import timedelta
 
+import app.core.account_restriction as account_restriction
 from app.core.config import Settings, get_settings
 from app.core.graph_client import graph_client
 from app.core.rabbitmq import event_publisher, rabbitmq_client
@@ -85,18 +86,35 @@ async def run_once(*, settings: Settings | None = None) -> int:
 
     Split out from `run_forever` so tests can drive exactly one pass
     deterministically — same reasoning as every other worker's `run_once`.
+
+    H1 / H-A (2026-11-24): a token refresh is a Meta call made on the owner's
+    behalf, so a restricted owner's account (open deletion request, locked by a
+    hard delete, or deleted within auth-service's tombstone window) is skipped —
+    its credential is not renewed. Unknown restriction state skips the whole
+    pass (fail closed: no Meta call). Skipped accounts are not counted, so they
+    can't keep `run_forever` from sleeping.
     """
     settings = settings or get_settings()
     cutoff = utcnow() + timedelta(days=settings.token_refresh_before_expiry_days)
+
+    restricted = await account_restriction.restriction_gate.restricted_set()
+    if restricted is None:
+        logger.warning("token_refresh.deferred_restriction_unknown")
+        return 0
 
     async with database.session_scope() as session:
         account_repo = InstagramAccountRepository(session)
         due_accounts = await account_repo.get_by_token_expiring_before(cutoff)
 
+        attempted = 0
         for account in due_accounts:
+            if str(account.user_id) in restricted:
+                logger.info("token_refresh.skipped_account_restricted", extra={"instagram_account_id": str(account.id)})
+                continue
             await _refresh_one(account, account_repo=account_repo)
+            attempted += 1
 
-        return len(due_accounts)
+        return attempted
 
 
 async def run_forever() -> None:

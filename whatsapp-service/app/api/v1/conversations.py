@@ -8,7 +8,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Query, status
 
-from app.api.deps import get_conversation_service, get_current_user_id
+from app.api.deps import get_conversation_service, get_current_user_id, get_unrestricted_user_id
 from app.schemas.conversation import (
     ConversationMessageResponse,
     ConversationResponse,
@@ -95,7 +95,7 @@ async def mark_conversation_read(
 async def send_conversation_message(
     conversation_id: uuid.UUID,
     payload: SendMessageRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),  # H1 / H-A: creates a send that reaches Meta
     conversation_service: ConversationService = Depends(get_conversation_service),
 ) -> dict:
     """H3-5-B: durably queues a free-form text reply for asynchronous

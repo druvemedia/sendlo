@@ -38,6 +38,7 @@ import uuid
 from datetime import datetime, timedelta
 
 from app.core.config import Settings, get_settings
+import app.core.account_restriction as account_restriction
 from app.core.graph_client import graph_client
 from app.db.session import database
 from app.models.creator_media import CreatorMedia
@@ -100,6 +101,13 @@ async def run_once(*, settings: Settings | None = None) -> int:
     settings = settings or get_settings()
     cutoff = utcnow() - timedelta(hours=settings.media_url_refresh_interval_hours)
 
+    # H1 / H-A (2026-11-24): every refresh is a Meta call with the owner's token. Unknown restriction state ->
+    # nothing this pass (fail closed); a restricted owner's media is handled like a disconnected account's below.
+    restricted = await account_restriction.restriction_gate.restricted_set()
+    if restricted is None:
+        logger.warning("media_url_refresh.deferred_restriction_unknown")
+        return 0
+
     async with database.session_scope() as session:
         media_repo = CreatorMediaRepository(session)
         account_repo = InstagramAccountRepository(session)
@@ -124,6 +132,13 @@ async def run_once(*, settings: Settings | None = None) -> int:
                     "media_url_refresh.skipped_disconnected_account",
                     extra={"creator_media_id": str(media.id)},
                 )
+                media.media_url_refreshed_at = _next_due_after_failure(settings=settings)
+                await media_repo.save(media)
+                continue
+            if str(account.user_id) in restricted:
+                # No Meta call for a restricted owner. Push the row back like a failure so it doesn't keep taking
+                # batch slots from other accounts' media while the restriction lasts.
+                logger.info("media_url_refresh.skipped_account_restricted", extra={"creator_media_id": str(media.id)})
                 media.media_url_refreshed_at = _next_due_after_failure(settings=settings)
                 await media_repo.save(media)
                 continue

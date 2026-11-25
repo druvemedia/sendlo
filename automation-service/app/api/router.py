@@ -8,6 +8,9 @@ from app.api.v1.builder import router as builder_router
 from app.api.v1.internal_automation import router as internal_automation_router
 from app.api.v1.message_template import router as message_template_router
 from app.api.v1.workflow import router as workflow_router
+import app.core.account_restriction as account_restriction
+from app.api.deps import get_admin_service_caller as _restriction_status_caller
+from sendlo_shared.account_restriction_status import build_restriction_status_router
 
 api_router = APIRouter()
 # Admin-scoped, read-only, gated by the shared ADMIN_SERVICE_CREDENTIAL
@@ -46,4 +49,16 @@ api_router.include_router(
 # connection (unlike automations, which are meaningless without one).
 api_router.include_router(
     message_template_router, prefix="/message-templates", tags=["message-templates"]
+)
+
+# H1 / H-2 (2026-11-24): read-only probe admin-service's manual hard delete uses to refuse to run unless this
+# service's account-restriction gate is enabled and ready (fail closed). Admin-service credential only.
+api_router.include_router(
+    build_restriction_status_router(
+        gate_provider=lambda: account_restriction.restriction_gate,
+        caller_dependency=_restriction_status_caller,
+        service="automation-service",
+    ),
+    prefix="/internal",
+    tags=["internal-admin"],
 )
