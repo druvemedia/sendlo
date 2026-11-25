@@ -36,8 +36,70 @@ The P3.10 release gate (deploy, live run on a Sendlo-owned test profile, flag on
 | P3.0 | Per-kind fix interface (`app/services/fix/kinds.py`); only DESCRIPTION is registered | Done (commit `f1534d7`) |
 | P3.1 | Services read and write on the Google client; `service_items.read_state` (editability, verbatim items) | Done (commit `f1534d7`) |
 | P3.2 | Read-modify-write merge, full-list fingerprint, pre-write check (`app/services/fix/service_merge.py`) | Done (commit `e5e2d2e`); not wired into the worker |
-| P3.3 | Content validator (`app/services/fix/service_validation.py`) | Done; not wired into proposals or the worker |
-| P3.4 – P3.10 | Proposals, API, worker, deletion reporting, web, docs, release gate | Not started |
+| P3.3 | Content validator (`app/services/fix/service_validation.py`) | Done (commit `da43326`) |
+| P3.4 | Proposals and AI descriptions (`app/services/fix/service_proposals.py`) | Done; no route (P3.5), not executable (P3.6) |
+| P3.5 – P3.10 | API, worker, deletion reporting, web, docs, release gate | Not started |
+
+## The P3.4 proposals (what P3.5 – P3.6 build on)
+
+`GmbServicesFixService.propose(user_id, action_id, selection)` creates a `SERVICE_ITEMS` fix row. It composes the
+P2 fix service and reuses its ownership, eligibility, restriction, Google profile read and quota reservation
+unchanged.
+
+**What it does:**
+- Reads Google only: the services list, the profile and the categories catalogue.
+- Writes nothing to Google, and nothing executes the row:
+  - approval is P3.5;
+  - the kind is unregistered with the executor until P3.6;
+  - the P2 worker claims only APPROVED fixes.
+
+**The owner's selection:**
+- catalogue services the owner picked;
+- services the owner named, each with a category the owner explicitly confirmed;
+- descriptions to fill, by list position.
+
+Each description is the owner's own text, `Describe.AI`, or none (fills always need one). The selection carries
+the full-list fingerprint of the Google list the owner was looking at. If Google's list differs, the request is
+refused with `SERVICES_CHANGED`; the owner's choices are never rebased silently.
+
+**Validation before any quota unit:**
+- the flag (`GMB_SERVICES_FIX_ENABLED` must be exactly true);
+- the 10-addition cap;
+- category confirmation;
+- that the action is a services check (REL_006, SVC_001–004, SVC_008, SVC_009);
+- restriction and paid plan (AI only);
+- editability, the fingerprint, eligibility (unknown means refused);
+- every owner text through P3.3, and a dry merge.
+
+A request refused at any of these points takes no unit and creates no row.
+
+**Quota:**
+- A proposal that asks for any AI description takes exactly one unit of the shared monthly AI quota. It's
+  reserved under the location row lock, in the same transaction as the row, before the provider is called.
+- This is the P2 policy: once the provider has been called, the unit stays spent even if generation fails.
+- Owner-written proposals take none.
+
+**AI descriptions:**
+- The AI receives only Google and owner facts and the owner's items (key, name, limit), and returns descriptions
+  keyed to those items. Nothing else is read from its answer, so it can never name a service.
+- Items that fail P3.3 are retried once (at most `MAX_AI_ATTEMPTS = 2` runs, each bounded by the provider chain),
+  then fall back to a deterministic template ("{service} from {business} in {locality}."). The template is
+  validated too.
+- An addition left without a valid description is still proposed, without one, and listed in `undescribed`.
+- A fill left without one is listed in `unfilled`, never silently dropped.
+- The final change is validated whole, and dry-merged, before the row becomes PROPOSED. Otherwise the row is
+  FAILED (`validation_failed`, `merge_rejected`, `nothing_to_propose`).
+
+**Stored on the row:**
+- `before_value`: Google's list exactly as read.
+- `before_hash`: its full-list fingerprint.
+- `proposed_value`: the change, plus per-item description sources, `unfilled` and `undescribed`. It round-trips
+  via `payload_to_change`.
+
+The text values are cleared by the existing 30-day content-retention sweep, like P2's.
+
+**For P3.5:** the P2 fix API serializer (`app/schemas/audit_fix.py`) presents `before_value` / `proposed_value` as
+description text. It must render `SERVICE_ITEMS` rows by kind before any services row can reach an owner.
 
 ## The P3.3 validator (what P3.4 – P3.6 must call)
 

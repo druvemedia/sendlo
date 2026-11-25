@@ -56,6 +56,9 @@ TERMINAL_STATUSES = (APPLIED, FAILED, REJECTED, CANCELLED, EXPIRED, SUPERSEDED, 
 ACTIVE_STATUSES = (GENERATING, PROPOSED, APPROVED, EXECUTING, ACCEPTED_PENDING_GOOGLE, UNKNOWN, STALE)
 
 FIX_KIND_DESCRIPTION = "DESCRIPTION"
+# GMB-AUTOFIX P3 (in development): services fixes. Proposals can be stored (P3.4); nothing executes them until the
+# kind is registered in `app.services.fix.kinds.FIX_KINDS` (P3.6) — the executor fails any unregistered kind closed.
+FIX_KIND_SERVICE_ITEMS = "SERVICE_ITEMS"
 FIX_KINDS = (FIX_KIND_DESCRIPTION,)
 SOURCE_AI = "AI"
 SOURCE_OWNER = "OWNER"
