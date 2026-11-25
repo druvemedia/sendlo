@@ -60,7 +60,7 @@ from sqlalchemy import Column, DateTime, MetaData, SmallInteger, Table, func, se
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from sendlo_shared.exceptions import AppException
+from sendlo_shared.exceptions import AppException, ForbiddenException
 from sendlo_shared.logging import get_logger
 
 logger = get_logger("sendlo_shared.account_restrictions")
@@ -93,6 +93,35 @@ class RestrictionUnavailableException(AppException):
 
     def __init__(self, message: str = "This page is temporarily unavailable. Please try again shortly.", **kwargs) -> None:
         super().__init__(message, **kwargs)
+
+
+class AccountRestrictedException(ForbiddenException):
+    """HTTP-facing answer for `RESTRICTED` on a user-initiated route (H1,
+    2026-11-24): 403 `ACCOUNT_RESTRICTED`. The account has an open deletion
+    request, is locked by a manual admin hard delete, or was deleted within
+    auth-service's tombstone window — so nothing new may be created or
+    triggered for it. (gmb-service keeps its own subclass with a Google-specific
+    message; the code and status are the same.)"""
+
+    error_code = "ACCOUNT_RESTRICTED"
+
+    def __init__(self, message: str = "This account is restricted, so this action isn't available.") -> None:
+        super().__init__(message, errors=[{"code": "ACCOUNT_RESTRICTED", "message": message}])
+
+
+async def require_unrestricted(gate: "AccountRestrictionGate", user_id) -> None:
+    """API-side fail-closed check for routes that create user-owned records or
+    trigger external actions (H1 / H-A, M-A): RESTRICTED -> 403
+    `ACCOUNT_RESTRICTED`; UNKNOWN (no trusted snapshot) -> 503
+    `TEMPORARILY_UNAVAILABLE`, never a silent ALLOW. With enforcement OFF the
+    gate answers ALLOW without any call (that state is what the hard delete's
+    and the deletion worker's preflight refuse to run under)."""
+    try:
+        await gate.require_allowed(user_id)
+    except AccountRestricted:
+        raise AccountRestrictedException() from None
+    except RestrictionUnknown:
+        raise RestrictionUnavailableException() from None
 
 
 def restriction_snapshot_table(metadata: MetaData) -> Table:
@@ -225,6 +254,17 @@ class AccountRestrictionGate:
     @property
     def enabled(self) -> bool:
         return self._enabled
+
+    @property
+    def refresh_after_seconds(self) -> float:
+        """Longest a process may keep answering from its in-memory copy (H1:
+        the deletion saga waits this long after locking an account, so every
+        process of every gated service has seen the lock)."""
+        return self._refresh_after
+
+    @property
+    def max_staleness_seconds(self) -> float:
+        return self._max_staleness
 
     # -- sources ---------------------------------------------------------
     def _mem_view(self) -> tuple[frozenset[str], float] | None:

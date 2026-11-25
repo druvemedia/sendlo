@@ -402,3 +402,188 @@ async def test_stats_are_db_clock_counts(db_session):
     after = await service.stats(start_grace_seconds=3600)
     assert after["pending"] == before["pending"] + 1
     assert after["pending_review_overdue"] == before["pending_review_overdue"] + 1
+
+
+# ---------------------------------------------------------------------------
+# H1.1b (2026-11-24): the manual admin hard delete's account lock
+# ---------------------------------------------------------------------------
+async def _with_sessions(db_session, user, n=2):
+    from datetime import datetime, timezone
+
+    sessions = SessionRepository(db_session)
+    for _ in range(n):
+        await sessions.create(
+            session_id=uuid.uuid4(), user_id=user.id, refresh_token_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+            login_method="EMAIL_PASSWORD", expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+        )
+    return sessions
+
+
+async def test_lock_sets_the_self_service_restriction_with_the_db_clock_and_revokes_every_session(db_session):
+    user = await _user(db_session)
+    sessions = await _with_sessions(db_session, user)
+    db_now = await AccountDeletionRequestRepository(db_session).db_now()
+
+    result = await _admin(db_session).lock_for_deletion(user_id=user.id)
+
+    assert result == {"user_found": True, "locked": True, "already_locked": False}
+    assert user.deletion_requested_at == db_now  # DB clock, the same mirror a request sets
+    assert await sessions.list_active_for_user(user.id) == []
+    assert str(user.id) in (await AccountDeletionRequestRepository(db_session).restriction_snapshot())["user_ids"]
+    # No request row is created: the worker can never pick an admin hard delete up as its own.
+    assert await AccountDeletionRequestRepository(db_session).get_open_for_user(user.id) is None
+
+
+async def test_lock_is_idempotent(db_session):
+    user = await _user(db_session)
+    admin = _admin(db_session)
+    await admin.lock_for_deletion(user_id=user.id)
+    first_stamp = user.deletion_requested_at
+    await _with_sessions(db_session, user, n=1)  # e.g. a session created in a race before the lock committed
+
+    again = await admin.lock_for_deletion(user_id=user.id)
+
+    assert again == {"user_found": True, "locked": True, "already_locked": True}
+    assert user.deletion_requested_at == first_stamp
+    assert await SessionRepository(db_session).list_active_for_user(user.id) == []
+
+
+async def test_lock_of_a_user_that_no_longer_exists_is_a_safe_no_op(db_session):
+    assert await _admin(db_session).lock_for_deletion(user_id=uuid.uuid4()) == {
+        "user_found": False, "locked": False, "already_locked": False,
+    }
+
+
+async def test_lock_of_a_soft_deleted_user_still_locks(db_session):
+    user = await _user(db_session)
+    admin = _admin(db_session)
+    await admin.soft_delete(user_id=user.id, reason="earlier admin action")
+    assert (await admin.lock_for_deletion(user_id=user.id))["locked"] is True
+    assert user.deletion_requested_at is not None
+
+
+async def test_lock_is_refused_while_a_self_service_request_is_open(db_session):
+    user = await _user(db_session)
+    await _create(db_session, user)
+    with pytest.raises(ConflictException):
+        await _admin(db_session).lock_for_deletion(user_id=user.id)
+
+
+async def test_restore_is_refused_while_the_account_is_locked_for_deletion(db_session):
+    user = await _user(db_session)
+    admin = _admin(db_session)
+    await admin.soft_delete(user_id=user.id, reason="admin action")
+    await admin.lock_for_deletion(user_id=user.id)
+    with pytest.raises(ConflictException, match="in progress"):
+        await admin.restore(user_id=user.id)
+    assert user.deleted_at is not None
+
+
+async def test_activating_does_not_lift_the_lock(db_session):
+    user = await _user(db_session)
+    admin = _admin(db_session)
+    await admin.lock_for_deletion(user_id=user.id)
+    await admin.set_active(user_id=user.id, is_active=False)
+    await admin.set_active(user_id=user.id, is_active=True)
+    assert user.deletion_requested_at is not None
+
+
+async def test_a_self_service_request_cannot_be_created_for_a_locked_account(db_session):
+    """Otherwise the request could be cancelled, and cancelling lifts the restriction — unlocking an account whose
+    admin deletion is under way."""
+    from app.models.enums import DeletionRequestChannel
+
+    user = await _user(db_session)
+    await _admin(db_session).lock_for_deletion(user_id=user.id)
+    with pytest.raises(ConflictException, match="already in progress"):
+        await _service(db_session)._create(user=user, channel=DeletionRequestChannel.WEB, reason=None)
+    assert await AccountDeletionRequestRepository(db_session).get_open_for_user(user.id) is None
+    assert user.deletion_requested_at is not None
+
+
+async def test_the_identity_purge_still_works_after_the_lock(db_session):
+    user = await _user(db_session)
+    admin = _admin(db_session)
+    await admin.lock_for_deletion(user_id=user.id)
+    await admin.hard_delete(user_id=user.id)
+    assert await UserRepository(db_session).get_by_id(user.id, include_deleted=True) is None
+
+
+# ---------------------------------------------------------------------------
+# H1 / H-1 (2026-11-24): deleted-user tombstones keep a just-deleted id restricted
+# ---------------------------------------------------------------------------
+async def _snapshot_ids(db_session, minutes=60) -> list[str]:
+    return (await AccountDeletionRequestRepository(db_session).restriction_snapshot(tombstone_minutes=minutes))["user_ids"]
+
+
+async def test_identity_deletion_keeps_the_id_restricted_through_a_tombstone(db_session):
+    """Locked -> restricted via the mirror; deleted -> the mirror row is gone, the tombstone keeps it restricted."""
+    user = await _user(db_session)
+    admin = _admin(db_session)
+    await admin.lock_for_deletion(user_id=user.id)
+    assert str(user.id) in await _snapshot_ids(db_session)
+
+    await admin.hard_delete(user_id=user.id)
+
+    assert await UserRepository(db_session).get_by_id(user.id, include_deleted=True) is None
+    assert str(user.id) in await _snapshot_ids(db_session)
+    row = (await db_session.execute(
+        text("SELECT user_id, deleted_at FROM auth.deleted_user_tombstones WHERE user_id = :u"), {"u": user.id}
+    )).one()
+    assert row.deleted_at == await AccountDeletionRequestRepository(db_session).db_now()  # DB clock
+
+
+async def test_without_tombstones_the_id_would_leave_the_set_at_deletion(db_session):
+    """The pre-H1 behaviour, reproduced with a zero window: proves the tombstone is what keeps the id restricted."""
+    user = await _user(db_session)
+    admin = _admin(db_session)
+    await admin.lock_for_deletion(user_id=user.id)
+    await admin.hard_delete(user_id=user.id)
+    assert str(user.id) not in await _snapshot_ids(db_session, minutes=0)
+
+
+async def test_a_tombstone_leaves_the_set_after_its_window_and_is_pruned_later(db_session):
+    old, recent = await _user(db_session), await _user(db_session)
+    admin = _admin(db_session)
+    await admin.hard_delete(user_id=old.id)
+    await db_session.execute(
+        text("UPDATE auth.deleted_user_tombstones SET deleted_at = now() - interval '2 days' WHERE user_id = :u"),
+        {"u": old.id},
+    )
+    assert str(old.id) not in await _snapshot_ids(db_session, minutes=1440)  # outside the window
+
+    await admin.hard_delete(user_id=recent.id)  # the next deletion prunes expired tombstones
+
+    remaining = set((await db_session.execute(
+        text("SELECT user_id FROM auth.deleted_user_tombstones WHERE user_id IN (:a, :b)"), {"a": old.id, "b": recent.id}
+    )).scalars())
+    assert remaining == {recent.id}
+
+
+async def test_the_tombstone_window_is_never_shorter_than_the_access_token_lifetime():
+    from app.core.config import Settings
+
+    short = Settings(ACCOUNT_DELETION_TOMBSTONE_MINUTES=1, ACCESS_TOKEN_EXPIRE_MINUTES=15)
+    assert short.effective_tombstone_minutes == 20
+    assert Settings(ACCOUNT_DELETION_TOMBSTONE_MINUTES=1440).effective_tombstone_minutes == 1440
+
+
+async def test_a_tombstone_holds_no_contact_data():
+    from app.models.deleted_user_tombstone import DeletedUserTombstone
+
+    assert set(DeletedUserTombstone.__table__.c.keys()) == {"user_id", "deleted_at"}
+
+
+async def test_re_registration_after_deletion_is_a_new_unrestricted_identity(db_session):
+    email = f"tomb-{uuid.uuid4().hex[:10]}@example.com"
+    users = UserRepository(db_session)
+    first = await users.create_verified_user(name="Before", email=email)
+    admin = _admin(db_session)
+    await admin.lock_for_deletion(user_id=first.id)
+    await admin.hard_delete(user_id=first.id)
+
+    second = await users.create_verified_user(name="After", email=email)
+
+    assert second.id != first.id
+    ids = await _snapshot_ids(db_session)
+    assert str(first.id) in ids and str(second.id) not in ids  # matching email inherits nothing

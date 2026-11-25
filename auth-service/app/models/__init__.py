@@ -4,6 +4,7 @@ from app.models.account_deletion_request import (
     AccountDeletionRequestEvent,
 )
 from app.models.base import Base
+from app.models.deleted_user_tombstone import DeletedUserTombstone  # noqa: F401
 from app.models.login_attempt import LoginAttempt
 from app.models.session import Session
 from app.models.user import User

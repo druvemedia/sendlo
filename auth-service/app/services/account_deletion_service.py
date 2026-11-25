@@ -174,6 +174,12 @@ class AccountDeletionService:
         existing = await self._requests.get_open_for_user(user.id)
         if existing is not None:
             return await self._snapshot(existing), False
+        if user.deletion_requested_at is not None:
+            # H1.1b: locked by a manual admin hard delete (restriction set, no
+            # request row). A request created now could later be cancelled,
+            # and cancelling lifts the restriction — unlocking an account
+            # whose deletion is under way.
+            raise ConflictException("Account deletion is already in progress")
 
         request = await self._requests.create(
             user_id=user.id,

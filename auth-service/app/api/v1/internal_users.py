@@ -156,6 +156,19 @@ async def admin_restore_user(
     return success_response(data=data, message="User restored")
 
 
+@router.post("/users/{user_id}/deletion-lock")
+async def admin_lock_user_for_deletion(
+    user_id: uuid.UUID,
+    _caller: AdminServiceCaller = Depends(get_admin_service_caller),
+    service: AdminUserService = Depends(get_admin_user_service),
+) -> dict:
+    """H1.1b: first step of admin-service's manual hard-delete saga — lock
+    the account (self-service restriction + all sessions revoked) before any
+    cleanup. Idempotent; deletes nothing. 409 while the user has an open
+    self-service deletion request."""
+    return success_response(data=await service.lock_for_deletion(user_id=user_id), message="Account locked for deletion")
+
+
 @router.delete("/users/{user_id}/avatar-objects")
 async def admin_purge_user_avatar_objects(
     user_id: uuid.UUID,

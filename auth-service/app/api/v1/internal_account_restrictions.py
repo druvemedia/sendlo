@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_service_caller
+from app.core.config import get_settings
 from app.db.session import get_db
 from app.repositories.account_deletion_request_repository import AccountDeletionRequestRepository
 from sendlo_shared.responses import success_response
@@ -26,7 +27,9 @@ async def get_account_restrictions(
     _caller: None = Depends(get_service_caller),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    snapshot = await AccountDeletionRequestRepository(db).restriction_snapshot()
+    snapshot = await AccountDeletionRequestRepository(db).restriction_snapshot(
+        tombstone_minutes=get_settings().effective_tombstone_minutes
+    )
     return success_response(
         data={
             "user_ids": snapshot["user_ids"],

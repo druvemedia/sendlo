@@ -5,9 +5,11 @@ those are service-layer concerns. This layer only knows how to read/write rows.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.deleted_user_tombstone import DeletedUserTombstone
 from app.models.enums import AvatarSource
 from app.models.user import User
 from sendlo_shared.exceptions import ConflictException
@@ -224,6 +226,30 @@ class UserRepository:
         the user (login/refresh hot path). `requested_at` is the request's
         DB-clock timestamp, never an app-clock value."""
         user.deletion_requested_at = requested_at
+        await self._session.flush()
+
+    async def mark_deletion_locked(self, user: User) -> None:
+        """H1.1b: the manual admin hard delete's lock — the SAME restriction
+        mirror a self-service request sets (login/refresh refused, user in the
+        restricted set), stamped with the DB clock. No request row exists for
+        an admin hard delete, so nothing can lift it except the identity
+        deletion itself."""
+        user.deletion_requested_at = await self._session.scalar(select(func.now()))
+        await self._session.flush()
+
+    async def record_deletion_tombstone(self, user_id: uuid.UUID, *, keep_minutes: int) -> None:
+        """H1 / H-1: write (or refresh) the deleted-user tombstone in the
+        identity-deletion transaction, and prune tombstones that have left the
+        window, so the table only ever holds recently deleted ids."""
+        table = DeletedUserTombstone.__table__
+        await self._session.execute(
+            delete(table).where(table.c.deleted_at < func.now() - text("make_interval(mins => :keep)")),
+            {"keep": keep_minutes},
+        )
+        stmt = pg_insert(table).values(user_id=user_id, deleted_at=func.now())
+        await self._session.execute(
+            stmt.on_conflict_do_update(index_elements=[table.c.user_id], set_={"deleted_at": func.now()})
+        )
         await self._session.flush()
 
     async def clear_deletion_requested(self, user: User) -> None:

@@ -589,3 +589,91 @@ def test_restriction_snapshot_lists_open_requests_only_and_needs_the_service_cre
     client.post("/api/v1/auth/public/deletion-request/cancel", headers=headers)
     after = client.get("/api/v1/internal/account-restrictions", headers=service_headers).json()["data"]
     assert user_id not in after["user_ids"]  # restriction lifted on cancel
+
+
+# ---------------------------------------------------------------------------
+# H1.1b (2026-11-24): POST /internal/users/{id}/deletion-lock
+# ---------------------------------------------------------------------------
+def _user_id_for(email: str) -> str:
+    return str(_sql("SELECT id FROM auth.users WHERE lower(email) = lower(:e)", {"e": email}))
+
+
+def test_deletion_lock_refuses_login_refresh_and_jwt_routes_and_restore(client, captured):
+    tokens, email, _ = _register(client, captured)
+    user_id = _user_id_for(email)
+    me = {"Authorization": f"Bearer {tokens['access_token']}"}
+    assert client.get("/api/v1/auth/me", headers=me).status_code == 200
+
+    locked = client.post(f"/api/v1/internal/users/{user_id}/deletion-lock", headers=_admin_headers())
+
+    assert locked.status_code == 200, locked.text
+    assert locked.json()["data"] == {"user_found": True, "locked": True, "already_locked": False}
+    assert _login(client, email).status_code == 401
+    assert client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]}).status_code == 401
+    assert client.get("/api/v1/auth/me", headers=me).status_code == 401
+    assert client.request(
+        "DELETE", f"/api/v1/internal/users/{user_id}", json={"reason": "t"}, headers=_admin_headers()
+    ).status_code == 200
+    assert client.post(f"/api/v1/internal/users/{user_id}/restore", headers=_admin_headers()).status_code == 409
+
+
+def test_deletion_lock_is_idempotent_and_safe_after_the_identity_is_gone(client, captured):
+    _, email, _ = _register(client, captured)
+    user_id = _user_id_for(email)
+    path = f"/api/v1/internal/users/{user_id}/deletion-lock"
+
+    assert client.post(path, headers=_admin_headers()).json()["data"]["already_locked"] is False
+    assert client.post(path, headers=_admin_headers()).json()["data"]["already_locked"] is True
+    assert client.delete(f"/api/v1/internal/users/{user_id}/purge", headers=_admin_headers()).status_code == 200
+    gone = client.post(path, headers=_admin_headers())
+    assert gone.status_code == 200
+    assert gone.json()["data"] == {"user_found": False, "locked": False, "already_locked": False}
+
+
+def test_deletion_lock_requires_the_admin_service_credential(client, captured):
+    tokens, email, _ = _register(client, captured)
+    user_id = _user_id_for(email)
+    response = client.post(
+        f"/api/v1/internal/users/{user_id}/deletion-lock", headers={"Authorization": f"Bearer {tokens['access_token']}"}
+    )
+    assert response.status_code in (401, 403)
+    assert _login(client, email).status_code == 200  # nothing was locked
+
+
+def test_deletion_lock_refused_while_a_self_service_request_is_open(client, captured, enabled):
+    request_id, _ = _pending_request(client, captured)
+    user_id = client.get(
+        f"/api/v1/internal/deletion-requests/{request_id}", headers=_admin_headers()
+    ).json()["data"]["user_id"]
+    assert client.post(f"/api/v1/internal/users/{user_id}/deletion-lock", headers=_admin_headers()).status_code == 409
+
+
+def test_a_locked_account_cannot_open_and_cancel_a_public_request_to_unlock_itself(client, captured, enabled):
+    _, email, _ = _register(client, captured)
+    user_id = _user_id_for(email)
+    assert client.post(f"/api/v1/internal/users/{user_id}/deletion-lock", headers=_admin_headers()).status_code == 200
+
+    token = _public_token(client, captured, email)
+    created = client.post("/api/v1/auth/public/deletion-request", json={}, headers=_token_headers(token))
+
+    assert created.status_code == 409, created.text
+    assert _login(client, email).status_code == 401  # still locked
+
+
+# ---------------------------------------------------------------------------
+# H1 / H-1 (2026-11-24): a pre-lock token after identity deletion
+# ---------------------------------------------------------------------------
+def test_a_pre_lock_token_s_user_stays_in_the_snapshot_after_identity_deletion(client, captured):
+    service_headers = {"Authorization": f"Bearer {settings.admin_service_credential}"}
+    tokens, email, _ = _register(client, captured)  # access token issued BEFORE the lock
+    user_id = _user_id_for(email)
+
+    assert client.post(f"/api/v1/internal/users/{user_id}/deletion-lock", headers=_admin_headers()).status_code == 200
+    assert user_id in client.get("/api/v1/internal/account-restrictions", headers=service_headers).json()["data"]["user_ids"]
+    assert client.delete(f"/api/v1/internal/users/{user_id}/purge", headers=_admin_headers()).status_code == 200
+
+    # The identity is gone; the still-unexpired pre-lock token is refused here …
+    assert client.get("/api/v1/auth/me", headers=_bearer(tokens["access_token"])).status_code == 401
+    # … and the id is STILL in the snapshot every outbound service gates on (before H1 it vanished here).
+    body = client.get("/api/v1/internal/account-restrictions", headers=service_headers).json()["data"]
+    assert user_id in body["user_ids"]

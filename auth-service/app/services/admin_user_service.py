@@ -33,6 +33,7 @@ don't need a second signal for the same underlying fact.
 
 import uuid
 
+from app.core.config import get_settings
 from app.models.enums import DeletionRequestStatus, IdentityProvider
 from app.models.user import User
 from app.repositories.account_deletion_request_repository import AccountDeletionRequestRepository
@@ -185,6 +186,10 @@ class AdminUserService:
         # that owns the state, not only in admin-service.
         if await self._deletion_requests.get_open_for_user(user.id) is not None:
             raise ConflictException("User has an open account deletion request; restore is not allowed")
+        # H1.1b: an account locked by a manual hard delete (no request row, so
+        # the check above can't see it) is never revived mid-deletion.
+        if user.deletion_requested_at is not None:
+            raise ConflictException("Account deletion is in progress; restore is not allowed")
         if user.deleted_at is None:
             raise ConflictException("User is not deleted")
 
@@ -213,6 +218,35 @@ class AdminUserService:
             raise ConflictException(
                 f"User has a {open_request.status} account deletion request; {action} is not allowed yet"
             )
+
+    async def lock_for_deletion(self, *, user_id: uuid.UUID) -> dict:
+        """H1.1b: first step of the manual hard-delete saga (admin-service
+        `auth-service:deletion-lock`), run BEFORE any cleanup. Reuses the
+        self-service restriction instead of a second "deleted" state: sets
+        `users.deletion_requested_at` (login, refresh and every JWT-loaded
+        /auth route refuse; the user enters the restricted-user snapshot every
+        outbound-action service gates on) and revokes every session. Deletes
+        nothing; the identity is removed only by the saga's final step.
+
+        Idempotent: an already-locked user stays locked (sessions are revoked
+        again — harmless). A user that no longer exists returns
+        `user_found: false` (nothing to lock; the saga's cleanup steps are
+        keyed by id and still run). A user with an open self-service request
+        is refused (409): that request owns the lifecycle."""
+        user = await self._users.get_by_id(user_id, include_deleted=True)
+        if user is None:
+            return {"user_found": False, "locked": False, "already_locked": False}
+        open_request = await self._deletion_requests.get_open_for_user(user.id)
+        if open_request is not None:
+            raise ConflictException(
+                f"User has a {open_request.status} account deletion request; that request owns the deletion"
+            )
+        already_locked = user.deletion_requested_at is not None
+        if not already_locked:
+            await self._users.mark_deletion_locked(user)
+        await self._sessions.revoke_all_for_user(user.id)  # commits the lock with the revocation
+        logger.info("admin.user_deletion_locked", extra={"already_locked": already_locked})
+        return {"user_found": True, "locked": True, "already_locked": already_locked}
 
     async def purge_avatar_objects(self, *, user_id: uuid.UUID) -> dict:
         """Sendlo V1.1.3 saga step `auth-service:avatar-object`: delete every
@@ -248,6 +282,10 @@ class AdminUserService:
         # only copy of the Apple refresh token we'd need to revoke later.
         await self._revoke_provider_tokens(user)
         await self._sessions.revoke_all_for_user(user.id)
+        # H1 / H-1: same transaction as the row deletion — the id stays in the
+        # restricted set after the identity is gone, so a still-valid access
+        # token issued before the lock is refused everywhere until it expires.
+        await self._users.record_deletion_tombstone(user.id, keep_minutes=get_settings().effective_tombstone_minutes)
         await self._users.hard_delete(user)
 
     async def _revoke_provider_tokens(self, user: User) -> None:

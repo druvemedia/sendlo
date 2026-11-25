@@ -412,20 +412,32 @@ class AccountDeletionRequestRepository:
         ).one()
         return {"notifications_pending": row[0], "notifications_dead": row[1]}
 
-    async def restriction_snapshot(self) -> dict:
+    async def restriction_snapshot(self, *, tombstone_minutes: int = 0) -> dict:
         """Sendlo V1.1 §5.7: the AUTHORITATIVE restricted set — every user
         with an open (PENDING/APPROVED/DELETING) request, unioned with the
         `users.deletion_requested_at` mirror so a drift between the two can
         only ever restrict more, never less. One statement, one snapshot,
-        plus the database clock it was read at."""
+        plus the database clock it was read at.
+
+        H1 / H-1: also unioned with users deleted within the last
+        `tombstone_minutes` (`auth.deleted_user_tombstones`, written in the
+        identity-deletion transaction). Without it an id left the set the
+        instant its row was deleted, while a pre-lock access token for it was
+        still valid."""
         stmt = text(
             "SELECT now() AS server_time, COALESCE(array_agg(DISTINCT u.id::text), ARRAY[]::text[]) AS ids FROM ("
             "  SELECT user_id AS id FROM auth.account_deletion_requests"
             "   WHERE status = ANY(:open) AND user_id IS NOT NULL"
             "  UNION SELECT id FROM auth.users WHERE deletion_requested_at IS NOT NULL"
+            "  UNION SELECT user_id FROM auth.deleted_user_tombstones"
+            "   WHERE deleted_at > now() - make_interval(mins => :tombstone_minutes)"
             ") u"
         )
-        row = (await self._session.execute(stmt, {"open": list(OPEN_DELETION_STATUSES)})).one()
+        row = (
+            await self._session.execute(
+                stmt, {"open": list(OPEN_DELETION_STATUSES), "tombstone_minutes": int(tombstone_minutes)}
+            )
+        ).one()
         return {"user_ids": sorted(row.ids or []), "server_time": row.server_time}
 
     async def list_notifications(self, request_id: uuid.UUID) -> list[AccountDeletionNotification]:

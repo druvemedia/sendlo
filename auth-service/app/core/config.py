@@ -129,6 +129,15 @@ class Settings(BaseServiceSettings):
     # must still reach a final outcome if the flag is later turned off —
     # turning a feature off must never strand a user's deletion request.
     account_deletion_enabled: bool = Field(default=False, alias="ACCOUNT_DELETION_ENABLED")
+    # H1 / H-1: how long a deleted user's id stays in the account-restriction
+    # snapshot after the identity is deleted (`auth.deleted_user_tombstones`).
+    # Never shorter than the access-token lifetime + 5 minutes, whatever is
+    # configured (see `effective_tombstone_minutes`).
+    account_deletion_tombstone_minutes: int = Field(default=1440, alias="ACCOUNT_DELETION_TOMBSTONE_MINUTES")
+
+    @property
+    def effective_tombstone_minutes(self) -> int:
+        return max(self.account_deletion_tombstone_minutes, self.access_token_expire_minutes + 5)
     # Lifetime of the OTP-verified public `deletion_token` (status / create /
     # cancel without a JWT, since sessions are revoked at submission).
     account_deletion_session_ttl_seconds: int = Field(default=900, alias="ACCOUNT_DELETION_SESSION_TTL_SECONDS")
