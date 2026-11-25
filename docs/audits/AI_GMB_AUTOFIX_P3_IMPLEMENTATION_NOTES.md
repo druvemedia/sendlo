@@ -18,8 +18,9 @@ The P3.10 release gate (deploy, live run on a Sendlo-owned test profile, flag on
    - AI may write descriptions, never names.
 3. **Quota.** One services proposal uses one unit of the monthly 20-proposal AI quota, however many descriptions it
    contains. At most 10 new services per fix, enforced server-side.
-4. **Flag.** `GMB_SERVICES_FIX_ENABLED=false`, independent of `GMB_FIX_ENABLED` in both directions. P2 is unchanged.
-   P3 routes and workers fail closed when the flag is off or unavailable.
+4. **Flag.** `GMB_SERVICES_FIX_ENABLED=false`. P2 is unchanged. P3 routes and workers fail closed when the flag is
+   off or unavailable. *Refined for P3.6 (decision E): execution needs both this flag and `GMB_FIX_ENABLED`; see
+   below.*
 5. **Consent.** P3 has its own consent version, which:
    - explains that Google may replace the whole services list on a write;
    - explains that Sendlo preserves existing services and adds only owner-approved additions;
@@ -38,8 +39,9 @@ The P3.10 release gate (deploy, live run on a Sendlo-owned test profile, flag on
 | P3.2 | Read-modify-write merge, full-list fingerprint, pre-write check (`app/services/fix/service_merge.py`) | Done (commit `e5e2d2e`); not wired into the worker |
 | P3.3 | Content validator (`app/services/fix/service_validation.py`) | Done (commit `da43326`) |
 | P3.4 | Proposals and AI descriptions (`app/services/fix/service_proposals.py`) | Done (commit `7256323`) |
-| P3.5 | API and owner approval (`app/api/v1/service_fixes.py`, `app/schemas/service_fix.py`) | Done; approval records consent only, not executable (P3.6) |
-| P3.6 – P3.10 | Worker, deletion reporting, web, docs, release gate | Not started |
+| P3.5 | API and owner approval (`app/api/v1/service_fixes.py`, `app/schemas/service_fix.py`) | Done (commit `219d105`) |
+| P3.6 | Execution and worker integration (`service_kind.py`, `registry.py`, executor hooks, scheduler) | Done; flags off, no live execution |
+| P3.7 – P3.10 | Deletion reporting, web, docs, release gate | Not started |
 
 ## The P3.5 API contract
 
@@ -227,16 +229,89 @@ The dry run (`validateOnly`) and the real write both send `PreparedWrite.items` 
 `PreparedWrite.after_fingerprint` is what the P3.6 read-back compares against. Google documents that it
 de-duplicates services itself, which is why the merge rejects duplicate additions.
 
-## Known worker issue for P3.6
+## The P3.6 execution (decisions A1–E, 2026-11-25)
 
-`app/workers/gmb_fix_worker.py` skips its **whole pass** (claiming, execution and reconciliation) when
-`GMB_FIX_ENABLED=false`. P3.6 must let each fix kind run on its own flag:
-- P2 must behave exactly as today;
-- SERVICE_ITEMS fixes must run only when `GMB_SERVICES_FIX_ENABLED` is on;
-- neither flag may ever enable the other kind;
-- claiming should only pick kinds whose flag is on, so a disabled kind isn't claimed and requeued every pass.
+**Architecture.** The existing fix worker and executor run services fixes through the P3.0 kind interface, and
+nothing else was added to the worker loop:
+- `app/services/fix/service_kind.py` holds `ServiceItemsFixKind`;
+- `app/services/fix/registry.py` adds it to the registry the executor uses.
 
-The worker's flag behaviour is deliberately unchanged in P3.0–P3.2.
+The executor gained only generic, optional kind hooks. Absent hooks mean the P2 behaviour, so description fixes
+run exactly as before:
+- a required consent version;
+- `rewrite_if_unchanged`, `unchanged_window` and `mismatch_fails`;
+- kind-raised `FixFail` / `FixRequeue`;
+- extra `redis`, `read`, `google` and `location_resource` arguments for `validate`;
+- a `prepared` result handed to `write`.
+
+**Flags (decision E).**
+- Proposals, options and approval need `GMB_SERVICES_FIX_ENABLED` only.
+- Scheduling, claiming, execution and reconciliation of SERVICE_ITEMS need **both** flags. The worker's early
+  return when `GMB_FIX_ENABLED` is off covers it, and the executor itself refuses too: its services kind is
+  disabled, and claims, reconciliation and the scheduler filter by enabled kinds.
+- Description fixes need `GMB_FIX_ENABLED` only, as before.
+- A disabled kind is never claimed, so it never takes description claim capacity. This supersedes the "independent
+  in both directions" wording of decision 4 above, and resolves the previously noted worker issue.
+
+**Scheduling (A1).** Each pass, `FixExecutor.schedule_services` makes due the approved services fixes that meet
+all of these:
+- status APPROVED, never scheduled (`next_attempt_at` NULL);
+- `approved_by` = the owner;
+- services consent `fix-services-consent-1`;
+- an approved value and hash;
+- inside the content window;
+- no write ever started.
+
+It runs only when the kind is enabled, locks rows and skips others' locks, sets `next_attempt_at` and records a
+`services_scheduled` event. That's all: it makes no Google call and executes nothing. Running it again schedules
+nothing new. Approval itself still schedules nothing.
+
+**State transitions.**
+- APPROVED → EXECUTING: the claim takes the shared one-EXECUTING-fix-per-location index (covering both kinds),
+  skips locked rows, and adds one attempt.
+- Before any write, a fresh services read is fingerprint-checked against the approved list. Then:
+  - a changed list → **STALE**;
+  - not editable → **FAILED** `service_list_not_editable`;
+  - unreadable or editability unknown → requeued, no attempt used;
+  - a confirmed inactive plan → **FAILED** `plan_required`;
+  - an unreadable entitlement → requeued, no attempt used;
+  - fresh P3.3 re-validation fails → **FAILED** `validation_failed`;
+  - the merge is rejected, including more than 10 additions → **FAILED** `services_merge_rejected`;
+  - the wrong consent version or a tampered value → **FAILED** `consent_invalid`.
+- Dry run (`validateOnly`) definitively rejected → **FAILED** `google_rejected`; nothing written.
+- `google_request_started_at` is committed, then the real write (the same `PreparedWrite.items` as the dry run):
+  - definitive rejection → **FAILED**;
+  - 429 → requeued, `google_request_started_at` cleared (nothing applied);
+  - 5xx or timeout → **UNKNOWN** `ambiguous_write`.
+- Read-back:
+  - exactly the expected list, no pending edits → **APPLIED**;
+  - pending edits → ACCEPTED_PENDING_GOOGLE;
+  - exactly the original list → **UNKNOWN** `readback_unchanged`;
+  - anything else → **FAILED** `readback_mismatch`;
+  - the read-back itself failed → UNKNOWN `readback_failed`.
+
+**One potentially-applied write per approval (B).**
+- The services kind sets `rewrite_if_unchanged = False`. UNKNOWN fixes are only ever reconciled by reading.
+- An unchanged read-back stays UNKNOWN, backing off 1 h then 6 h, until 24 h after the write started. Then it is
+  **FAILED** `write_not_applied`.
+- If an approved services fix is ever claimed with `google_request_started_at` already set, the executor never
+  writes; it moves it to UNKNOWN (`write_already_started`).
+- A lease that died after the write started is swept to UNKNOWN, as in P2.
+- Retries happen only where nothing can have been applied: before the write, or after a 429.
+
+**Read-back policy (C, `service_merge.verify_readback`).** STRICT:
+- VERIFIED only if the read-back's full-list fingerprint equals that of the expected list. The expected list is the
+  original items exactly (order, prices, descriptions, unknown fields) with the approved fills and the approved
+  additions appended, rebuilt by `merge`.
+- UNCHANGED only if it is byte-equivalent to the original.
+- **No normalisation tolerance.** If Google re-orders, rewrites, adds or drops anything — including its documented
+  automatic removal of duplicated service items — the outcome is MISMATCH and the fix fails. False failures are
+  accepted; false success never happens.
+
+**Paid plan (D).** Re-checked immediately before writing, unlike P2, where approval authorises execution.
+
+**No migration.** Existing statuses and columns cover all of this: `next_attempt_at`, `google_request_started_at`,
+the before and approved values with their hashes, and the per-location index.
 
 ## Google API notes
 

@@ -302,6 +302,36 @@ def prepare_write(raw: Any, *, expected_fingerprint: str, change: ServicesChange
                          after_fingerprint=services_fingerprint(items))
 
 
+class Readback(enum.Enum):
+    VERIFIED = "verified"  # Google shows exactly: every original item unchanged and in place + the approved change
+    UNCHANGED = "unchanged"  # Google shows exactly the original list (nothing applied, or not yet)
+    MISMATCH = "mismatch"  # anything else — never reported as success
+
+
+def verify_readback(before_items, change: ServicesChange, readback: ServicesReadState) -> Readback:
+    """P3.6 read-back policy (owner decision C: false failure acceptable, false success never).
+
+    STRICT: the read-back is VERIFIED only if its full-list fingerprint equals that of the expected list — the
+    original items (exactly as Google sent them, in their order, every field including prices, descriptions and
+    unknown fields) with the approved description fills and the approved additions appended, built by `merge`.
+    There is deliberately NO normalisation tolerance: if Google re-orders, de-duplicates, rewrites, adds or drops
+    anything — including its documented automatic removal of duplicated service items — the outcome is MISMATCH.
+    UNCHANGED means byte-equivalent to the original list. `readback` supplies the categories and language needed
+    to rebuild the expected list (a custom addition whose category Google no longer lists cannot be verified)."""
+    try:
+        observed = services_fingerprint(readback.items)
+        if observed == services_fingerprint(list(before_items)):
+            return Readback.UNCHANGED
+        expected = merge(ServicesReadState(items=tuple(copy.deepcopy(list(before_items))),
+                                           editability=Editability.EDITABLE, pending=False,
+                                           language_code=readback.language_code,
+                                           primary_category=readback.primary_category,
+                                           additional_categories=readback.additional_categories), change)
+    except (MalformedRead, MergeRejected):
+        return Readback.MISMATCH
+    return Readback.VERIFIED if observed == services_fingerprint(expected) else Readback.MISMATCH
+
+
 async def read_and_prepare(google, *, access_token: str, location_resource: str, expected_fingerprint: str,
                            change: ServicesChange) -> PreparedWrite:
     """The fresh read + `prepare_write`. READS only: writing (dry run, then real) is the caller's next step and

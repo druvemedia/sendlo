@@ -365,6 +365,23 @@ class ServiceDescriptionGenerator:
         return remaining
 
 
+def build_services_facts(*, profile, categories, state, typed_names: tuple[str, ...], context,
+                         owner_services) -> ServicesFacts:
+    """THE facts a services change is validated against — at proposal, at approval (P3.5) and immediately before
+    the write (P3.6), so the same change gets the same verdict everywhere. `profile` is a fresh
+    `get_location_profile` answer (raises `FactsUnavailable` when unusable); `categories` a fresh
+    `get_categories` answer, or None when it couldn't be read (catalogue eligibility then fails closed);
+    `typed_names` the custom names the owner typed for this proposal."""
+    current = normalize(((profile or {}).get("profile") or {}).get("description") if isinstance(profile, dict) else "")
+    grounding = validation_facts(profile, before_value=current, context=context, owner_services=owner_services)
+    eligible, names = catalogue_from_categories(categories, state.category_names)
+    owner_names = tuple(s.name for s in owner_services if getattr(s, "name", None))
+    return ServicesFacts(location_categories=state.category_names, eligible_service_types=eligible,
+                         service_type_names=names, owner_entered_names=owner_names + tuple(typed_names),
+                         existing=existing_services(state.items, names), known_places=known_places_from(profile),
+                         grounding=grounding)
+
+
 # =========================================================================================== the proposal service
 class GmbServicesFixService:
     """Creates services proposals. Composes the P2 fix service (`app.services.fix.service.GmbAuditFixService`) to
@@ -424,25 +441,18 @@ class GmbServicesFixService:
 
     async def _facts(self, *, account, location, state, typed_names: tuple[str, ...]) -> ServicesFacts:
         profile = await self._p2._read_google(account=account, location=location)
-        current = normalize(((profile or {}).get("profile") or {}).get("description") if isinstance(profile, dict) else "")
-        owner_services = await self._p2._owner_services.list_active_for_location(location.id)
-        try:
-            grounding = validation_facts(profile, before_value=current,
-                                         context=await self._p2._contexts.get_by_location_id(location.id),
-                                         owner_services=owner_services)
-        except FactsUnavailable:
-            raise FactsUnavailableException() from None
         try:
             categories = await self._google_call(account, lambda t: self._p2._google.get_categories(
                 access_token=t, category_names=list(state.category_names), language_code=state.language_code or "en"))
         except ExternalServiceException:
             categories = None  # eligibility unknown -> catalogue choices fail closed in the validator
-        eligible, names = catalogue_from_categories(categories, state.category_names)
-        owner_names = tuple(s.name for s in owner_services if getattr(s, "name", None))
-        return ServicesFacts(location_categories=state.category_names, eligible_service_types=eligible,
-                             service_type_names=names, owner_entered_names=owner_names + typed_names,
-                             existing=existing_services(state.items, names), known_places=known_places_from(profile),
-                             grounding=grounding)
+        try:
+            return build_services_facts(
+                profile=profile, categories=categories, state=state, typed_names=typed_names,
+                context=await self._p2._contexts.get_by_location_id(location.id),
+                owner_services=await self._p2._owner_services.list_active_for_location(location.id))
+        except FactsUnavailable:
+            raise FactsUnavailableException() from None
 
     @staticmethod
     def _requests(selection: ServicesSelection, facts: ServicesFacts, language: str | None):

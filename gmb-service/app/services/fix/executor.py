@@ -55,7 +55,18 @@ from app.models.gmb_audit_fix import (
 from app.repositories.gmb_audit_repository import ActiveAuditExists
 from app.services.admin_purge_service import DETACHED_GOOGLE_USER_PREFIX
 from app.services.audit.catalog import CATALOG_VERSION, ENGINE_VERSION
-from app.services.fix.kinds import FIX_KINDS, FixKind, InputsUnavailable, MalformedRead, Match, Observation
+from app.models.gmb_audit_fix import FIX_KIND_SERVICE_ITEMS, GmbAuditFixEvent
+from app.services.fix.kinds import (
+    FixFail,
+    FixKind,
+    FixRequeue,
+    InputsUnavailable,
+    MalformedRead,
+    Match,
+    Observation,
+    classify_google_error,
+)
+from app.services.fix.registry import FIX_KINDS  # DESCRIPTION + SERVICE_ITEMS (P3.6)
 from app.services.google_client import (
     GoogleAuthExpiredError,
     GoogleInvalidRequestError,
@@ -76,14 +87,10 @@ LOCATION_CONTENT_EXPIRED = "LOCATION_CONTENT_EXPIRED"
 _PENDING_BACKOFF = (timedelta(hours=1), timedelta(hours=6), timedelta(hours=24))
 
 
-class _Requeue(Exception):
-    def __init__(self, code: str, delay: timedelta, *, consume_attempt: bool = True) -> None:
-        self.code, self.delay, self.consume_attempt = code, delay, consume_attempt
-
-
-class _Fail(Exception):
-    def __init__(self, code: str, *, retryable: bool = False, google_code: str | None = None) -> None:
-        self.code, self.retryable, self.google_code = code, retryable, google_code
+# P3.6: the executor's two outcomes live in `kinds` (same constructors), so a kind can raise them too and every
+# existing handler below treats them exactly as before.
+_Requeue = FixRequeue
+_Fail = FixFail
 
 
 def _now() -> datetime:
@@ -183,8 +190,11 @@ class FixExecutor:
     async def claim_due(self, now: datetime | None = None) -> list[tuple[uuid.UUID, uuid.UUID]]:
         """APPROVED fixes whose time has come -> EXECUTING with a fresh lease. One per location (index)."""
         now = now or _now()
+        kinds = self._enabled_kinds()
+        if not kinds:
+            return []
         rows = list(await self._db.scalars(select(GmbAuditFix).where(
-            GmbAuditFix.status == APPROVED, GmbAuditFix.next_attempt_at <= now)
+            GmbAuditFix.status == APPROVED, GmbAuditFix.next_attempt_at <= now, GmbAuditFix.fix_kind.in_(kinds))
             .order_by(GmbAuditFix.next_attempt_at).limit(self._s.gmb_fix_batch_size)
             .with_for_update(skip_locked=True)))
         claimed = []
@@ -202,9 +212,44 @@ class FixExecutor:
 
     async def due_reconciliations(self, now: datetime | None = None) -> list[uuid.UUID]:
         now = now or _now()
+        kinds = self._enabled_kinds()
+        if not kinds:
+            return []
         return list(await self._db.scalars(select(GmbAuditFix.id).where(
-            GmbAuditFix.status.in_((UNKNOWN, ACCEPTED_PENDING_GOOGLE)), GmbAuditFix.next_attempt_at <= now)
+            GmbAuditFix.status.in_((UNKNOWN, ACCEPTED_PENDING_GOOGLE)), GmbAuditFix.next_attempt_at <= now,
+            GmbAuditFix.fix_kind.in_(kinds))
             .order_by(GmbAuditFix.next_attempt_at).limit(self._s.gmb_fix_batch_size)))
+
+    # ======================================================================== P3.6: services scheduling
+    async def schedule_services(self, now: datetime | None = None) -> int:
+        """Makes approved services fixes due (decision A1). Only when the SERVICE_ITEMS kind is enabled (both
+        flags); only fixes that are APPROVED, never scheduled, approved by their owner with the services consent,
+        carrying an approved value and hash, inside their content window, and with no write ever started.
+        Idempotent (a scheduled fix has `next_attempt_at` set and is never selected again) and concurrency-safe
+        (rows are locked, others' locks skipped). It sets `next_attempt_at` and records a `services_scheduled`
+        event, nothing else: no Google call, no execution (the normal claim does that, later)."""
+        kind = self._kinds.get(FIX_KIND_SERVICE_ITEMS)
+        if kind is None or not kind.enabled(self._s):
+            return 0
+        now = now or _now()
+        rows = list(await self._db.scalars(select(GmbAuditFix).where(
+            GmbAuditFix.fix_kind == FIX_KIND_SERVICE_ITEMS, GmbAuditFix.status == APPROVED,
+            GmbAuditFix.next_attempt_at.is_(None), GmbAuditFix.approved_at.is_not(None),
+            GmbAuditFix.approved_by == GmbAuditFix.user_id,
+            GmbAuditFix.consent_text_version == kind.consent_version,
+            GmbAuditFix.approved_value.is_not(None), GmbAuditFix.approved_value_hash.is_not(None),
+            GmbAuditFix.content_cleared_at.is_(None), GmbAuditFix.content_expires_at > now,
+            GmbAuditFix.google_request_started_at.is_(None))
+            .order_by(GmbAuditFix.approved_at).limit(self._s.gmb_fix_batch_size)
+            .with_for_update(skip_locked=True)))
+        for fix in rows:
+            fix.next_attempt_at, fix.attempt_count = now, 0
+            self._db.add(GmbAuditFixEvent(fix_id=fix.id, from_status=APPROVED, to_status=APPROVED,
+                                          actor=ACTOR_SYSTEM, code="services_scheduled"))
+        await self._db.flush()
+        if rows:
+            logger.info("gmb_fix.services_scheduled", extra={"count": len(rows)})
+        return len(rows)
 
     # ======================================================================== helpers
     async def _load_claimed(self, fix_id: uuid.UUID, token: uuid.UUID) -> GmbAuditFix | None:
@@ -279,18 +324,12 @@ class FixExecutor:
 
     def _classify(self, exc: Exception) -> Exception:
         """Maps a Google error on a READ or a validateOnly call (nothing changed on Google)."""
-        if isinstance(exc, GoogleOAuthGrantInvalidError):
-            return _Fail("google_auth_failed")
-        if isinstance(exc, GooglePermissionDeniedError):
-            return _Fail("permission_denied")
-        if isinstance(exc, GoogleResourceNotFoundError):
-            return _Fail("location_unavailable")
-        if isinstance(exc, GoogleRateLimitedError):
-            wait = max(60.0, exc.retry_after_seconds or 0.0)
-            return _Requeue("rate_limited", timedelta(seconds=wait))
-        if isinstance(exc, GoogleInvalidRequestError):
-            return _Fail("google_rejected", google_code=(exc.google_status or str(exc.status_code))[:48])
-        return _Requeue("google_unavailable", timedelta(minutes=2))
+        return classify_google_error(exc)
+
+    def _enabled_kinds(self) -> list[str]:
+        """The fix kinds whose own flags are on (P3.6: SERVICE_ITEMS needs GMB_FIX_ENABLED and
+        GMB_SERVICES_FIX_ENABLED). Only these are claimed or reconciled, so a disabled kind never takes batch slots."""
+        return [name for name, kind in self._kinds.items() if kind.enabled(self._s)]
 
     def _kind(self, fix: GmbAuditFix) -> FixKind:
         kind = self._kinds.get(fix.fix_kind)
@@ -349,11 +388,37 @@ class FixExecutor:
                 fix.pending_recheck_until = fix.pending_recheck_until or now + timedelta(days=self._s.gmb_fix_pending_recheck_days)
                 fix.next_attempt_at = now + _PENDING_BACKOFF[0]
                 await self._finish(fix, to=ACCEPTED_PENDING_GOOGLE, code="pending_google_review", now=now)
+            elif after_write and not getattr(kind, "rewrite_if_unchanged", True):
+                await self._unchanged_after_write(kind, fix, now)  # decision B: read again later, never resend
             else:
                 await self._requeue(fix, _Requeue("readback_unchanged", timedelta(minutes=1)), now)
+        elif after_write and getattr(kind, "mismatch_fails", False):
+            # Decision C: after our write Google shows neither the original nor exactly the approved result.
+            fix.failure_code, fix.google_result_code = "readback_mismatch", "readback_mismatch"
+            logger.error("gmb_fix.readback_mismatch", extra={"fix_id": str(fix.id), "fix_kind": fix.fix_kind})
+            await self._finish(fix, to=FAILED, code="readback_mismatch", now=now)
         else:
             fix.failure_code = "google_value_changed"
             await self._finish(fix, to=STALE, code="google_value_changed", now=now)
+
+    async def _unchanged_after_write(self, kind: FixKind, fix: GmbAuditFix, now: datetime) -> None:
+        """After a potentially-applied write Google still shows the original value: stay UNKNOWN and read again
+        (backing off) until `unchanged_window` after the write started; then fail `write_not_applied`. Never a
+        second write."""
+        started = fix.google_request_started_at or now
+        if now >= started + getattr(kind, "unchanged_window", timedelta(hours=24)):
+            fix.failure_code = "write_not_applied"
+            await self._finish(fix, to=FAILED, code="write_not_applied", now=now)
+            return
+        since = now - started
+        step = _PENDING_BACKOFF[0] if since < timedelta(hours=6) else _PENDING_BACKOFF[1]
+        fix.next_attempt_at = now + step
+        fix.claim_token = None
+        if fix.status != UNKNOWN:
+            await self._fixes.transition(fix, to=UNKNOWN, actor=ACTOR_WORKER, code="readback_unchanged", now=now)
+        else:
+            fix.readback_checked_at = now
+            await self._db.flush()
 
     # ======================================================================== execution
     async def execute(self, fix_id: uuid.UUID, token: uuid.UUID) -> str:
@@ -382,6 +447,14 @@ class FixExecutor:
         if (fix.approved_at is None or fix.consent_text_version is None or fix.approved_by != fix.user_id
                 or not fix.approved_value or fix.approved_value_hash != kind.value_hash(fix.approved_value)):
             raise _Fail("consent_invalid")
+        required_consent = getattr(kind, "consent_version", None)
+        if required_consent is not None and fix.consent_text_version != required_consent:
+            raise _Fail("consent_invalid")  # e.g. a P2 description consent never authorises a services write
+        if not getattr(kind, "rewrite_if_unchanged", True) and fix.google_request_started_at is not None:
+            # Decision B: a write that may have been applied already started for this approval: only ever read.
+            fix.next_attempt_at, fix.claim_token = now, None
+            await self._fixes.transition(fix, to=UNKNOWN, actor=ACTOR_WORKER, code="write_already_started", now=now)
+            return
         if fix.content_cleared_at is not None or fix.content_expires_at <= now:
             raise _Fail("content_expired")
         if fix.update_mask != kind.update_mask:
@@ -408,16 +481,19 @@ class FixExecutor:
             return
         try:
             valid = await kind.validate(fix, raw, location=location, context_repo=self._contexts,
-                                        owner_service_repo=self._owner_services)
+                                        owner_service_repo=self._owner_services, redis=self._redis,
+                                        read=lambda fn: self._call(account, state, fn), google=self._google,
+                                        location_resource=bare)
         except InputsUnavailable:
             raise _Requeue("google_unavailable", timedelta(minutes=2)) from None
         if not valid:
             raise _Fail("validation_failed")
+        prepared = None if valid is True else valid
 
         await self._budget(location.id)
         try:
             await self._call(account, state, lambda t: kind.write(
-                self._google, access_token=t, location_resource=bare, fix=fix, validate_only=True))
+                self._google, access_token=t, location_resource=bare, fix=fix, validate_only=True, prepared=prepared))
         except (_Fail, _Requeue):
             raise
         except Exception as exc:  # noqa: BLE001
@@ -429,7 +505,7 @@ class FixExecutor:
         await self._db.refresh(fix, with_for_update=True)
         try:
             await self._call(account, state, lambda t: kind.write(
-                self._google, access_token=t, location_resource=bare, fix=fix, validate_only=False))
+                self._google, access_token=t, location_resource=bare, fix=fix, validate_only=False, prepared=prepared))
         except _Fail:
             raise
         except GoogleRateLimitedError as exc:  # a 429 changed nothing

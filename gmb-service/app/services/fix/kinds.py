@@ -23,9 +23,49 @@ import enum
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from datetime import timedelta
+
 from app.models.gmb_audit_fix import FIX_KIND_DESCRIPTION, GmbAuditFix
 from app.services.fix.description import FactsUnavailable, content_hash, normalize, validate_description, validation_facts
-from app.services.google_client import GoogleBusinessProfileClient
+from app.services.google_client import (
+    GoogleBusinessProfileClient,
+    GoogleInvalidRequestError,
+    GoogleOAuthGrantInvalidError,
+    GooglePermissionDeniedError,
+    GoogleRateLimitedError,
+    GoogleResourceNotFoundError,
+)
+
+
+class FixRequeue(Exception):
+    """The fix can't proceed now; try again later (`consume_attempt=False`: this attempt doesn't count). Raised by
+    the executor and, since P3.6, by a kind. Never follows a write Google may have applied."""
+
+    def __init__(self, code: str, delay: timedelta, *, consume_attempt: bool = True) -> None:
+        self.code, self.delay, self.consume_attempt = code, delay, consume_attempt
+
+
+class FixFail(Exception):
+    """The fix fails definitively with `code`. Raised by the executor and, since P3.6, by a kind."""
+
+    def __init__(self, code: str, *, retryable: bool = False, google_code: str | None = None) -> None:
+        self.code, self.retryable, self.google_code = code, retryable, google_code
+
+
+def classify_google_error(exc: Exception) -> Exception:
+    """Maps a Google error on a READ or a validateOnly call (nothing changed on Google) — the P2 mapping, shared."""
+    if isinstance(exc, GoogleOAuthGrantInvalidError):
+        return FixFail("google_auth_failed")
+    if isinstance(exc, GooglePermissionDeniedError):
+        return FixFail("permission_denied")
+    if isinstance(exc, GoogleResourceNotFoundError):
+        return FixFail("location_unavailable")
+    if isinstance(exc, GoogleRateLimitedError):
+        wait = max(60.0, exc.retry_after_seconds or 0.0)
+        return FixRequeue("rate_limited", timedelta(seconds=wait))
+    if isinstance(exc, GoogleInvalidRequestError):
+        return FixFail("google_rejected", google_code=(exc.google_status or str(exc.status_code))[:48])
+    return FixRequeue("google_unavailable", timedelta(minutes=2))
 
 
 @dataclass
@@ -52,6 +92,19 @@ class InputsUnavailable(Exception):
 
 
 class FixKind(Protocol):
+    """Optional attributes (P3.6; absent = the P2 behaviour, so DESCRIPTION and anything wrapping it are unchanged):
+
+    - `consent_version`: the consent version an approval of this kind must carry (absent/None: any recorded one);
+    - `rewrite_if_unchanged`: after a write, a read-back showing the original value requeues a new write (P2) —
+      False means one potentially-applied write per approval: read-only reconciliation, never a resend;
+    - `unchanged_window`: with `rewrite_if_unchanged=False`, how long after the write started an unchanged
+      read-back stays UNKNOWN before the fix fails `write_not_applied`;
+    - `mismatch_fails`: after a write, a read-back matching neither value fails the fix (`readback_mismatch`)
+      instead of marking it STALE.
+
+    `validate` may return a truthy object instead of True; it is handed to `write` as `prepared`. It also receives
+    `redis` and `read` (`await read(fn)` runs `fn(access_token)` with the executor's token handling)."""
+
     kind: str
     update_mask: str
 
@@ -65,10 +118,11 @@ class FixKind(Protocol):
 
     def match(self, fix: GmbAuditFix, observation: Observation) -> Match: ...
 
-    async def validate(self, fix: GmbAuditFix, raw: Any, *, location, context_repo, owner_service_repo) -> bool: ...
+    async def validate(self, fix: GmbAuditFix, raw: Any, *, location, context_repo, owner_service_repo,
+                       **extra) -> Any: ...
 
     async def write(self, google: GoogleBusinessProfileClient, *, access_token: str, location_resource: str,
-                    fix: GmbAuditFix, validate_only: bool) -> Any: ...
+                    fix: GmbAuditFix, validate_only: bool, **extra) -> Any: ...
 
 
 class DescriptionFixKind:
@@ -102,7 +156,7 @@ class DescriptionFixKind:
             return Match.BEFORE
         return Match.OTHER
 
-    async def validate(self, fix: GmbAuditFix, raw: Any, *, location, context_repo, owner_service_repo) -> bool:
+    async def validate(self, fix: GmbAuditFix, raw: Any, *, location, context_repo, owner_service_repo, **_) -> bool:
         try:
             # The same facts as at edit and approval (audit M3): this fresh read + the recorded before-value.
             facts = validation_facts(raw, before_value=fix.before_value,
@@ -113,10 +167,11 @@ class DescriptionFixKind:
         return validate_description(fix.approved_value, facts).ok
 
     async def write(self, google, *, access_token: str, location_resource: str, fix: GmbAuditFix,
-                    validate_only: bool) -> Any:
+                    validate_only: bool, **_) -> Any:
         return await google.patch_location_description(access_token=access_token, location_resource=location_resource,
                                                        description=fix.approved_value, validate_only=validate_only)
 
 
-#: Every kind the worker can execute. Anything else fails closed before a Google call.
+#: The kinds the worker can execute. Anything else fails closed before a Google call (and is never claimed).
+#: `app.services.fix.registry` adds SERVICE_ITEMS (P3.6) to this same dict; the executor imports it from there.
 FIX_KINDS: dict[str, FixKind] = {FIX_KIND_DESCRIPTION: DescriptionFixKind()}

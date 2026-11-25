@@ -50,10 +50,14 @@ class _Fix:
 
 
 # ======================================================================================= registry
-def test_only_description_is_executable_today():
-    assert set(FIX_KINDS) == {FIX_KIND_DESCRIPTION}
-    assert "SERVICE_ITEMS" not in FIX_KINDS
+def test_exactly_description_and_services_are_executable():
+    """P3.6 registers SERVICE_ITEMS (through `app.services.fix.registry`, which the executor imports)."""
+    import app.services.fix.executor  # noqa: F401 - the executor's registry
+    from app.services.fix.service_kind import ServiceItemsFixKind
+
+    assert set(FIX_KINDS) == {FIX_KIND_DESCRIPTION, "SERVICE_ITEMS"}
     assert isinstance(FIX_KINDS[FIX_KIND_DESCRIPTION], DescriptionFixKind)
+    assert isinstance(FIX_KINDS["SERVICE_ITEMS"], ServiceItemsFixKind)
 
 
 # ======================================================================================= the description kind
@@ -128,13 +132,38 @@ def _approved(w) -> dict:
     return out.json()["data"]
 
 
-def test_an_unregistered_fix_kind_fails_closed_without_any_google_call(w):
+def test_an_unregistered_fix_kind_is_never_claimed_and_never_reaches_google(w):
+    """Since P3.6 only enabled, registered kinds are claimed: an unknown kind isn't even picked up."""
     fix = _approved(w)
-    set_fix(w["client"], fix["id"], fix_kind="SERVICE_ITEMS", update_mask="serviceItems")
+    set_fix(w["client"], fix["id"], fix_kind="SOMETHING_ELSE", update_mask="something")
     worker_pass(w["client"], w["g"])
     row = fix_row(w["client"], fix["id"])
-    assert row.status == "FAILED" and row.failure_code == "fix_kind_unsupported"
+    assert row.status == "APPROVED" and row.attempt_count == 0 and row.claimed_at is None
     assert w["g"].fix_calls == [] and w["g"].patched_values == []
+
+
+def test_the_executor_still_fails_an_unregistered_kind_closed_if_it_ever_runs_one(w):
+    """Defence in depth: even an executor asked directly to run a kind it doesn't know fails it, with no Google
+    call (an executor with an EMPTY registry treats the description fix as unknown)."""
+    from app.db.session import database
+    from app.workers import gmb_fix_worker
+
+    fix = _approved(w)
+
+    async def _impl():
+        async with database.session_scope() as session:
+            executor = gmb_fix_worker.build_executor(session, ENABLED, google=w["g"])
+            executor._kinds = {"DESCRIPTION": FIX_KINDS["DESCRIPTION"]}
+            claimed = await executor.claim_due()
+        (fix_id, token), = [c for c in claimed if str(c[0]) == fix["id"]]
+        async with database.session_scope() as session:
+            executor = gmb_fix_worker.build_executor(session, ENABLED, google=w["g"])
+            executor._kinds = {}
+            return await executor.execute(fix_id, token)
+
+    assert run(w["client"], _impl) == "FAILED"
+    row = fix_row(w["client"], fix["id"])
+    assert row.failure_code == "fix_kind_unsupported" and w["g"].fix_calls == []
 
 
 class _Recording:
@@ -179,8 +208,10 @@ def test_execution_goes_through_the_kind_interface_in_the_p2_order(w, monkeypatc
     fix = _approved(w)
     worker_pass(w["client"], w["g"])
     assert fix_row(w["client"], fix["id"]).status == "APPLIED"
-    assert rec.calls == ["enabled", "value_hash", "read", "observe", "match", "validate",
-                         "write:True", "write:False", "read", "observe", "match"]
+    # `enabled` is also asked by the claim / reconciliation filters (P3.6); the execution sequence is the P2 one.
+    assert "enabled" in rec.calls
+    assert [c for c in rec.calls if c != "enabled"] == ["value_hash", "read", "observe", "match", "validate",
+                                                        "write:True", "write:False", "read", "observe", "match"]
     assert [k for k, _ in w["g"].fix_calls] == ["read", "validate", "patch", "read"]  # what Google saw: unchanged
 
 

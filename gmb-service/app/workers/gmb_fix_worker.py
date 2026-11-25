@@ -61,6 +61,10 @@ async def run_once(*, settings: Settings | None = None, **deps) -> int:
     async with database.session_scope() as session:
         handled += await build_executor(session, settings, **deps).enqueue_reaudits()
     async with database.session_scope() as session:
+        # GMB-AUTOFIX P3.6 (decision A1): make approved services fixes due. A no-op unless GMB_SERVICES_FIX_ENABLED
+        # is also on; it only sets `next_attempt_at` (no Google call) — the claim below does the work.
+        handled += await build_executor(session, settings, **deps).schedule_services()
+    async with database.session_scope() as session:
         claimed = await build_executor(session, settings, **deps).claim_due()
     for fix_id, token in claimed:
         try:

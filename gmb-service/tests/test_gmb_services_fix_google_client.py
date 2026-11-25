@@ -195,12 +195,12 @@ def _called(path: Path) -> set[str]:
     return {n.func.attr for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
 
 
-def test_nothing_in_the_app_calls_the_services_write_yet():
-    """P3.1 adds the capability only. Its only future caller is the fix layer (`app/services/fix/`), once the
-    read-modify-write merge, validator and approval flow exist (P3.2+)."""
+def test_only_the_services_fix_kind_calls_the_services_write():
+    """Since P3.6 the one caller is the SERVICE_ITEMS fix kind (run by the fix worker's executor); nothing else in
+    the app — no route, no other worker — can write services to Google."""
     callers = [p for p in APP.rglob("*.py") if p != APP / "services" / "google_client.py"
                and "patch_location_service_items" in _called(p)]
-    assert callers == []
+    assert callers == [APP / "services" / "fix" / "service_kind.py"]
 
 
 # ======================================================================================= interpreting the read
