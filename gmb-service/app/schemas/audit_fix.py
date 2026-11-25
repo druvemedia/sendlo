@@ -16,6 +16,7 @@ from app.models.gmb_audit_fix import (
     APPROVED,
     EXECUTING,
     FAILED,
+    FIX_KIND_SERVICE_ITEMS,
     GENERATING,
     PROPOSED,
     STALE,
@@ -64,6 +65,11 @@ def content_available(fix: GmbAuditFix, now: datetime) -> bool:
 
 
 def fix_dict(fix: GmbAuditFix, *, now: datetime | None = None) -> dict:
+    if fix.fix_kind == FIX_KIND_SERVICE_ITEMS:
+        # GMB-AUTOFIX P3.5: a services fix has its own shape and is never rendered as description text.
+        from app.schemas.service_fix import services_fix_dict
+
+        return services_fix_dict(fix, now=now)
     now = now or datetime.now(timezone.utc)
     available = content_available(fix, now)
     expired_proposal = fix.status == PROPOSED and fix.proposal_expires_at is not None and fix.proposal_expires_at <= now

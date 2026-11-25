@@ -1,8 +1,10 @@
-"""GMB-AUTOFIX P3.4: services proposals — what the owner chose, AI descriptions, and the stored proposal.
+"""GMB-AUTOFIX P3.4 / P3.5: services proposals — what the owner chose, AI descriptions, the stored proposal, the
+options the owner chooses against, and the owner's approval.
 
-No route (P3.5), no Google write, no worker: this module only READS Google (the services list, the profile for
-grounding facts, the categories catalogue) and stores a PROPOSED fix row that nothing executes — approval is
-P3.5, execution P3.6, and the SERVICE_ITEMS kind is not registered with the executor (it fails closed).
+No Google write, no worker: this module only READS Google (the services list, the profile for grounding facts,
+the categories catalogue). It stores a PROPOSED fix row and, on approval (P3.5, routes in
+`app/api/v1/service_fixes.py`), records consent only. Nothing executes it: execution is P3.6, the SERVICE_ITEMS
+kind is not registered with the executor (it fails closed), and an approval is never scheduled.
 
 Owner decisions (2026-11-25) this enforces:
 - Candidates come only from the owner: catalogue services the owner selected (eligibility checked against the
@@ -25,6 +27,7 @@ Owner decisions (2026-11-25) this enforces:
 from __future__ import annotations
 
 import enum
+import hashlib
 import json
 import uuid
 from dataclasses import dataclass, field
@@ -33,12 +36,14 @@ from datetime import datetime, timedelta, timezone
 from app.models.gmb_audit_fix import (
     ACTOR_OWNER,
     ACTOR_SYSTEM,
+    APPROVED,
     FAILED,
     FIX_KIND_SERVICE_ITEMS,
     GENERATING,
     PROPOSED,
     SOURCE_AI,
     SOURCE_OWNER,
+    STALE,
     GmbAuditFix,
 )
 from app.services.audit.catalog import CATALOG_BY_ID
@@ -76,6 +81,15 @@ from sendlo_shared.logging import get_logger
 logger = get_logger("gmb-service.fix_services")
 
 SERVICES_PROMPT_VERSION = "fix-services-1"
+#: P3.5: the services consent (decision 5). Never satisfied by the P2 description consent.
+SERVICES_CONSENT_TEXT_VERSION = "fix-services-consent-1"
+SERVICES_CONSENT_TEXT = (
+    "I approve these changes to my Google Business Profile services. Google replaces the whole services list "
+    "whenever it is updated, so Sendlo will send back every service already on my profile exactly as it is, and "
+    "add only the services and descriptions I approved here. Nothing is sent until Sendlo checks that my services "
+    "on Google are still the ones shown here; if they changed, nothing is sent and I'll need to review a new "
+    "proposal."
+)
 PAYLOAD_VERSION = 1
 #: AI runs per proposal (each run may itself try the configured provider chain, bounded by its chain timeout).
 MAX_AI_ATTEMPTS = 2
@@ -162,6 +176,12 @@ def _payload(*, base_fingerprint: str, change: ServicesChange, sources: dict[str
 
 def _canonical(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def proposal_hash(stored: str | None) -> str | None:
+    """SHA-256 of a stored services payload exactly as stored — what the owner echoes back to approve that exact
+    proposal, and what `approved_value_hash` records (P3.6's kind must hash `approved_value` the same way)."""
+    return hashlib.sha256(stored.encode("utf-8")).hexdigest() if isinstance(stored, str) else None
 
 
 # =========================================================================================== description generation
@@ -402,7 +422,7 @@ class GmbServicesFixService:
                 raise ServicesChangeInvalidException("Each description to add needs text or a request to write it.",
                                                      errors=[{"code": "fill_invalid", "field": "description"}])
 
-    async def _facts(self, *, account, location, state, selection) -> ServicesFacts:
+    async def _facts(self, *, account, location, state, typed_names: tuple[str, ...]) -> ServicesFacts:
         profile = await self._p2._read_google(account=account, location=location)
         current = normalize(((profile or {}).get("profile") or {}).get("description") if isinstance(profile, dict) else "")
         owner_services = await self._p2._owner_services.list_active_for_location(location.id)
@@ -419,9 +439,8 @@ class GmbServicesFixService:
             categories = None  # eligibility unknown -> catalogue choices fail closed in the validator
         eligible, names = catalogue_from_categories(categories, state.category_names)
         owner_names = tuple(s.name for s in owner_services if getattr(s, "name", None))
-        typed = tuple(c.display_name for c in selection.custom if isinstance(c.display_name, str))
         return ServicesFacts(location_categories=state.category_names, eligible_service_types=eligible,
-                             service_type_names=names, owner_entered_names=owner_names + typed,
+                             service_type_names=names, owner_entered_names=owner_names + typed_names,
                              existing=existing_services(state.items, names), known_places=known_places_from(profile),
                              grounding=grounding)
 
@@ -500,7 +519,8 @@ class GmbServicesFixService:
             # The owner chose against a different list: never rebase their choices silently.
             raise _conflict("Your services on Google changed since you opened this page. Reload and choose again.",
                             "SERVICES_CHANGED")
-        facts = await self._facts(account=account, location=location, state=base.state, selection=selection)
+        typed = tuple(c.display_name for c in selection.custom if isinstance(c.display_name, str))
+        facts = await self._facts(account=account, location=location, state=base.state, typed_names=typed)
         additions, fills, requests = self._requests(selection, facts, base.state.language_code)
 
         # Everything except the AI-requested texts is validated BEFORE any quota unit is taken. AI-requested fills
@@ -610,6 +630,153 @@ class GmbServicesFixService:
                                                      unfilled=unfilled, undescribed=undescribed))
             await p2._fixes.transition(fix, to=PROPOSED, actor=ACTOR_SYSTEM, code="ai_proposed", now=now)
         await p2._db.commit()
+
+
+    # ------------------------------------------------------------------ P3.5: options and approval
+    async def is_replay(self, *, user_id: uuid.UUID, idempotency_key: str | None) -> bool:
+        """Whether `propose` with this key would return an earlier proposal (so the API can answer 200, not 201)."""
+        if not idempotency_key:
+            return False
+        return await self._p2._fixes.get_by_idempotency(user_id=user_id, key=idempotency_key) is not None
+
+    async def quota(self, location_id: uuid.UUID):
+        """The location's shared monthly AI quota (the same one P2 reports)."""
+        return await self._p2.quota(location_id)
+
+    async def options(self, *, user_id: uuid.UUID, location_id: uuid.UUID) -> dict:
+        """What the owner chooses against: Google's current services, the list's fingerprint, editability, the
+        location's categories and the catalogue services eligible for them. READS Google only."""
+        p2 = self._p2
+        self._require_enabled()
+        now = datetime.now(timezone.utc)
+        location, account = await p2._eligible_location(user_id=user_id, location_id=location_id, now=now)
+        await p2._require_not_restricted(user_id)
+        bare = _bare_location_resource(location.google_location_resource)
+        raw = await self._google_call(account, lambda t: p2._google.get_location_services(access_token=t,
+                                                                                           location_resource=bare))
+        try:
+            base = baseline(raw)
+        except WriteRefused as refused:
+            raise self._refused(refused) from None
+        try:
+            categories = await self._google_call(account, lambda t: p2._google.get_categories(
+                access_token=t, category_names=list(base.state.category_names),
+                language_code=base.state.language_code or "en"))
+        except ExternalServiceException:
+            categories = None
+        eligible, names = catalogue_from_categories(categories, base.state.category_names)
+        on_profile = {(i.get("structuredServiceItem") or {}).get("serviceTypeId") for i in base.state.items}
+        catalogue = None
+        if eligible is not None:
+            catalogue = [{"service_type_id": tid, "display_name": names.get(tid), "category": cat,
+                          "already_on_profile": tid in on_profile}
+                         for cat in base.state.category_names if cat in eligible for tid in sorted(eligible[cat])]
+        return {
+            "fingerprint": base.fingerprint,
+            "services": current_rows(base.state.items, names),
+            "categories": [{"name": c, "primary": c == base.state.primary_category} for c in base.state.category_names],
+            "catalogue": catalogue,  # None: Google's catalogue couldn't be read — catalogue choices will be refused
+            "catalogue_complete": eligible is not None and all(c in eligible for c in base.state.category_names),
+            "limits": {"max_new_services": MAX_NEW_SERVICES, "custom_name": 140,
+                       "structured_description": STRUCTURED_DESCRIPTION_MAX, "custom_description": CUSTOM_DESCRIPTION_MAX},
+        }
+
+    async def approve(self, *, user_id: uuid.UUID, fix_id: uuid.UUID, expected_version: int | None,
+                      approved_fingerprint: str | None, approved_proposal_hash: str | None,
+                      consent: bool | None) -> GmbAuditFix:
+        """Records the owner's consent to this exact proposal against this exact Google list — nothing else.
+        It never calls the Google write, the executor or the worker, and leaves `next_attempt_at` empty so no
+        worker can claim the fix before services execution exists (P3.6).
+
+        Atomic: the owner's row is locked (FOR UPDATE) for the whole decision, so of two concurrent approvals the
+        second waits, then sees the fix is no longer PROPOSED (409). A replay with the same version is refused the
+        same way."""
+        p2 = self._p2
+        self._require_enabled()
+        if consent is not True:
+            raise ValidationException("Confirm that Sendlo may update your Google services as shown.",
+                                      errors=[{"field": "consent", "code": "CONSENT_REQUIRED"}])
+        if expected_version is None or not approved_fingerprint or not approved_proposal_hash:
+            raise ValidationException("The version, services list and proposal you approved are required.",
+                                      errors=[{"field": "expected_version", "code": "APPROVAL_INCOMPLETE"}])
+        fix = await p2.get(user_id=user_id, fix_id=fix_id, lock=True)  # 404 for anything not the caller's
+        if fix.fix_kind != FIX_KIND_SERVICE_ITEMS:
+            raise _conflict("This fix isn't a services fix.", "FIX_KIND_MISMATCH")
+        if expected_version != fix.version:
+            raise _conflict("This fix was changed elsewhere. Reload it and try again.", "VERSION_CONFLICT",
+                            current_version=fix.version)
+        if fix.status != PROPOSED:
+            raise _conflict("Only a proposal waiting for your approval can be approved.", "INVALID_STATUS_TRANSITION",
+                            status=fix.status)
+        now = datetime.now(timezone.utc)
+        p2._check_not_expired(fix, now)
+        if approved_fingerprint.lower() != fix.before_hash or not fix.proposed_value:
+            raise _conflict("These aren't the services this proposal was made for. Reload it.", "FINGERPRINT_MISMATCH")
+        if approved_proposal_hash.lower() != proposal_hash(fix.proposed_value):
+            raise _conflict("The proposal changed since you reviewed it. Review it again before approving.",
+                            "VALUE_CHANGED")
+        location, account = await p2._eligible_location(user_id=user_id, location_id=fix.gmb_location_id, now=now)
+        await p2._require_not_restricted(user_id)
+        await require_paid_plan(p2._redis, user_id)
+
+        bare = _bare_location_resource(location.google_location_resource)
+        raw = await self._google_call(account, lambda t: p2._google.get_location_services(access_token=t,
+                                                                                           location_resource=bare))
+        try:
+            base = baseline(raw)
+        except WriteRefused as refused:
+            raise self._refused(refused) from None
+        if base.fingerprint != fix.before_hash:
+            # Google's list moved since the proposal: this approval can never be honoured. Record it and stop.
+            fix.failure_code, fix.next_attempt_at = "google_value_changed", None
+            await p2._fixes.transition(fix, to=STALE, actor=ACTOR_SYSTEM, code="services_changed_before_approval",
+                                       now=now)
+            await p2._db.commit()
+            raise _conflict("Your services on Google changed since this proposal was made. Nothing was approved; "
+                            "create a new proposal.", "SERVICES_CHANGED", status=STALE)
+        change = payload_to_change(json.loads(fix.proposed_value))
+        # The custom names in the approved proposal are the ones the owner typed when proposing.
+        typed = tuple(a.display_name for a in change.additions if isinstance(a, NewCustomService))
+        facts = await self._facts(account=account, location=location, state=base.state, typed_names=typed)
+        result = validate_services_change(change, facts)
+        if not result.ok:
+            raise ServicesChangeInvalidException("Some services no longer meet Google's or Sendlo's rules.",
+                                                 errors=[{"code": i.code, "target": i.target, "field": i.field}
+                                                         for i in result.issues])
+        try:
+            merge(base.state, change)
+        except MergeRejected as rejected:
+            raise ServicesChangeInvalidException("These services can't be added to your profile as they are.",
+                                                 errors=[{"code": rejected.code, "field": "change"}]) from None
+        fix.approved_value = fix.proposed_value
+        fix.approved_value_hash = proposal_hash(fix.approved_value)
+        fix.approved_by, fix.approved_at, fix.consent_text_version = user_id, now, SERVICES_CONSENT_TEXT_VERSION
+        fix.next_attempt_at, fix.attempt_count = None, 0  # not schedulable: services execution is P3.6
+        await p2._fixes.transition(fix, to=APPROVED, actor=ACTOR_OWNER, code="owner_services_consent", now=now)
+        await p2._db.commit()
+        return fix
+
+
+def current_rows(items, service_type_names: dict[str, str]) -> list[dict]:
+    """Google's services as rows an owner can read (position, kind, name, category, description, price shown). No
+    raw item is exposed; prices are reported only as present or not (Sendlo never changes them)."""
+    rows = []
+    for position, item in enumerate(items):
+        structured, free_form = item.get("structuredServiceItem"), item.get("freeFormServiceItem")
+        if isinstance(structured, dict) and free_form is None:
+            tid = structured.get("serviceTypeId")
+            rows.append({"position": position, "kind": "catalogue", "service_type_id": tid,
+                         "name": service_type_names.get(tid) if isinstance(tid, str) else None, "category": None,
+                         "description": structured.get("description"), "has_price": bool(item.get("price"))})
+        elif isinstance(free_form, dict) and structured is None:
+            label = free_form.get("label") if isinstance(free_form.get("label"), dict) else {}
+            rows.append({"position": position, "kind": "custom", "service_type_id": None,
+                         "name": label.get("displayName"), "category": free_form.get("category"),
+                         "description": label.get("description"), "has_price": bool(item.get("price"))})
+        else:
+            rows.append({"position": position, "kind": "other", "service_type_id": None, "name": None,
+                         "category": None, "description": None, "has_price": bool(item.get("price"))})
+    return rows
 
 
 def _key_of(target: str) -> str | None:

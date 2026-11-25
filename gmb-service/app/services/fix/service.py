@@ -143,6 +143,14 @@ class GmbAuditFixService:
         if not self._settings.gmb_fix_enabled:
             raise _conflict("Fixing your Google profile from Sendlo isn't switched on yet.", "FIX_DISABLED")
 
+    @staticmethod
+    def _require_description(fix: GmbAuditFix) -> None:
+        """GMB-AUTOFIX P3.5: these description-only operations never touch another kind of fix (a SERVICE_ITEMS
+        proposal has its own approval; editing or regenerating it as a description would corrupt it). Description
+        fixes are unaffected."""
+        if fix.fix_kind != FIX_KIND_DESCRIPTION:
+            raise _conflict("This operation is only for business-description fixes.", "FIX_KIND_MISMATCH")
+
     async def _require_not_restricted(self, user_id: uuid.UUID) -> None:
         try:
             await self._gate.require_allowed(user_id)
@@ -296,6 +304,7 @@ class GmbAuditFixService:
         """A new AI proposal replacing a PROPOSED, FAILED-at-generation or STALE fix (counts against the quota)."""
         self._require_enabled()
         old = await self.get(user_id=user_id, fix_id=fix_id, lock=True)
+        self._require_description(old)
         regenerable = old.status in (PROPOSED, STALE) or (old.status == FAILED and old.approved_at is None)
         if not regenerable:
             raise _conflict("This fix can't be regenerated in its current state.", "INVALID_STATUS_TRANSITION")
@@ -374,6 +383,7 @@ class GmbAuditFixService:
     async def edit(self, *, user_id: uuid.UUID, fix_id: uuid.UUID, text: str, expected_version: int | None) -> GmbAuditFix:
         self._require_enabled()
         fix = await self._locked_for_change(user_id=user_id, fix_id=fix_id, expected_version=expected_version)
+        self._require_description(fix)
         if fix.status != PROPOSED:
             raise _conflict("Only a proposal waiting for your approval can be edited.", "INVALID_STATUS_TRANSITION")
         now = datetime.now(timezone.utc)
@@ -400,6 +410,7 @@ class GmbAuditFixService:
             raise ValidationException("The version and text you approved are required.",
                                       errors=[{"field": "expected_version", "code": "APPROVAL_INCOMPLETE"}])
         fix = await self._locked_for_change(user_id=user_id, fix_id=fix_id, expected_version=expected_version)
+        self._require_description(fix)
         if fix.status != PROPOSED:
             raise _conflict("Only a proposal waiting for your approval can be approved.", "INVALID_STATUS_TRANSITION")
         now = datetime.now(timezone.utc)
@@ -447,6 +458,7 @@ class GmbAuditFixService:
         """Re-queues the SAME consented value after a retryable failure. Never for definitive rejections."""
         self._require_enabled()
         fix = await self._locked_for_change(user_id=user_id, fix_id=fix_id, expected_version=expected_version)
+        self._require_description(fix)
         if fix.status != FAILED or fix.approved_at is None or not fix.failure_retryable \
                 or fix.failure_code not in RETRYABLE_FAILURES:
             raise _conflict("This fix can't be retried.", "NOT_RETRYABLE")

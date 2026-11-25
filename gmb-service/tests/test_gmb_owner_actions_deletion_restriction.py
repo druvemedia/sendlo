@@ -76,6 +76,9 @@ GATED = [
     ("POST", "/api/v1/gmb/fixes/{fix_id}/approve"),
     ("POST", "/api/v1/gmb/fixes/{fix_id}/regenerate"),
     ("POST", "/api/v1/gmb/fixes/{fix_id}/retry"),
+    # GMB-AUTOFIX P3.5: services proposals and their approval.
+    ("POST", "/api/v1/gmb/actions/{action_id}/services-fixes"),
+    ("POST", "/api/v1/gmb/fixes/{fix_id}/approve-services"),
     ("POST", "/api/v1/gmb/locations/{location_id}/audit-schedule"),
     ("PUT", "/api/v1/gmb/locations/{location_id}/automation"),
     ("POST", "/api/v1/gmb/locations/{location_id}/automation/consent"),
@@ -245,6 +248,7 @@ def test_read_and_cleanup_routes_stay_open_for_a_restricted_account(api):
     reads = {(m.upper(), p) for p, ops in app.openapi()["paths"].items() for m in ops
              if m.upper() == "GET" and "/internal" not in p and p not in (
                  "/api/v1/gmb/accounts/{account_id}/locations",  # discovery calls Google: gated (H1.3)
+                 "/api/v1/gmb/locations/{location_id}/services-fix/options",  # reads Google: gated (P3.5)
                  "/api/v1/gmb/oauth/callback")}  # no JWT; gated on the state's owner (H1.3)
     for method, path in sorted(reads | set(OPEN_WRITES)):
         response = _call(client, method, path, user_id)

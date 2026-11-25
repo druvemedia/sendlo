@@ -37,8 +37,72 @@ The P3.10 release gate (deploy, live run on a Sendlo-owned test profile, flag on
 | P3.1 | Services read and write on the Google client; `service_items.read_state` (editability, verbatim items) | Done (commit `f1534d7`) |
 | P3.2 | Read-modify-write merge, full-list fingerprint, pre-write check (`app/services/fix/service_merge.py`) | Done (commit `e5e2d2e`); not wired into the worker |
 | P3.3 | Content validator (`app/services/fix/service_validation.py`) | Done (commit `da43326`) |
-| P3.4 | Proposals and AI descriptions (`app/services/fix/service_proposals.py`) | Done; no route (P3.5), not executable (P3.6) |
-| P3.5 – P3.10 | API, worker, deletion reporting, web, docs, release gate | Not started |
+| P3.4 | Proposals and AI descriptions (`app/services/fix/service_proposals.py`) | Done (commit `7256323`) |
+| P3.5 | API and owner approval (`app/api/v1/service_fixes.py`, `app/schemas/service_fix.py`) | Done; approval records consent only, not executable (P3.6) |
+| P3.6 – P3.10 | Worker, deletion reporting, web, docs, release gate | Not started |
+
+## The P3.5 API contract
+
+All three routes need `GMB_SERVICES_FIX_ENABLED` (409 `SERVICES_FIX_DISABLED`; `GMB_FIX_ENABLED` never enables
+them). They refuse a restricted account (H1: 403 `ACCOUNT_RESTRICTED`, 503 while state is unknown) and are
+registered as gated in the H1 route inventory. A foreign id is a 404. They read Google and never write to it.
+
+**`GET /gmb/locations/{location_id}/services-fix/options`** returns what the owner chooses against:
+- `fingerprint`: the full-list fingerprint of Google's current services.
+- `services`: rows with position, kind, name, category, description and `has_price`. Never a raw Google item, and
+  never a price.
+- `categories`: the location's categories, with the primary flagged.
+- `catalogue`: the eligible catalogue services (`already_on_profile` per entry), or `null` when Google's catalogue
+  couldn't be read. Catalogue choices are then refused.
+- `catalogue_complete` and `limits`.
+
+**`POST /gmb/actions/{action_id}/services-fixes`**, with `Idempotency-Key`, returns 201, or 200 on a replay, with
+`{fix, quota, created}`:
+- The body is `{base_fingerprint, catalogue[], custom[], fills[]}`.
+- Each description is `{mode: OWNER|AI|NONE, text?}`. Text is required exactly for OWNER, and fills can't be NONE.
+- Owner text is NFC-normalised and trimmed, never truncated. Over-long text is refused with the validator's codes.
+- Behaviour is P3.4's `propose`.
+
+**`POST /gmb/fixes/{fix_id}/approve-services`** takes `{expected_version, approved_fingerprint, proposal_hash,
+consent: true}`:
+- `approved_fingerprint` is the fix's `services.base_fingerprint`; `proposal_hash` is its `services.proposal_hash`,
+  the SHA-256 of the stored payload.
+- On success the fix is APPROVED with `lifecycle: approved_not_sent`, `execution.scheduled: false`, and the message
+  "Approved. Nothing has been sent to Google yet."
+
+**Existing routes:**
+- `GET /gmb/fixes/{id}` and `GET /gmb/locations/{id}/fixes` are kind-aware. A `SERVICE_ITEMS` fix has `values: null`
+  and `proposed_value_hash: null`, a structured `services` block, `lifecycle`, `limits`, and the services `consent`
+  text while approvable. Description fixes keep exactly their P2 shape.
+- `POST /gmb/fixes/{id}/reject` and `/cancel` work for both kinds, so an owner can always stop a services fix.
+- The description-only routes (`PUT`, `/approve`, `/regenerate`, `/retry`) refuse a services fix with 409
+  `FIX_KIND_MISMATCH`. Without this guard a services proposal could be overwritten as description text.
+- `/approve-services` likewise refuses a description fix.
+
+**Lifecycle values:** `pending_approval`, `expired`, `generating`, `approved_not_sent`, `sending`,
+`outcome_unknown`, `pending_google_review`, `applied`, `stale`, `failed`, `rejected`, `cancelled`, `superseded`,
+`reverted_by_google`. Approval never reports execution or Google success: `in_progress` is false for an approved
+services fix.
+
+## P3.5 security decisions
+
+- **Exact binding.** Approval needs consent `true` and all three bindings: the version (409 `VERSION_CONFLICT`),
+  the stored list fingerprint (409 `FINGERPRINT_MISMATCH`) and the exact stored proposal (409 `VALUE_CHANGED`).
+- **Atomic.** The owner's row is locked (`SELECT … FOR UPDATE` through the owner-scoped query) for the whole
+  decision. Of concurrent approvals the second waits, then sees the fix is no longer PROPOSED. Three concurrent
+  approvals produce exactly one APPROVED transition; a replay is refused.
+- **Re-checked at approval:**
+  - status PROPOSED (409 `INVALID_STATUS_TRANSITION` for any other status);
+  - expiry (409 `PROPOSAL_EXPIRED`);
+  - location eligibility, the restriction gate and an active paid plan, as P2 approval does;
+  - a fresh Google read. Not editable or unknown → 409, nothing changes. A changed list moves the fix to STALE
+    (409 `SERVICES_CHANGED`) and a new proposal is needed.
+  - P3.3 validation of the stored change against fresh facts, plus a dry merge (422, nothing changes).
+- **Consent only.** Approval stores `approved_value` (= the proposal), `approved_value_hash` (SHA-256 of it; P3.6's
+  kind must hash the same way) and consent version `fix-services-consent-1`. P2 consent never satisfies it.
+  `next_attempt_at` stays NULL, so no worker can claim the fix: the P2 worker claims only APPROVED fixes whose
+  `next_attempt_at` is due. Approval calls no Google write, no executor and no worker. **P3.6 must schedule
+  approved services fixes explicitly.**
 
 ## The P3.4 proposals (what P3.5 – P3.6 build on)
 

@@ -340,6 +340,14 @@ def get_fix_service(db: AsyncSession = Depends(get_db)):
     )
 
 
+def get_services_fix_service(db: AsyncSession = Depends(get_db)):
+    """GMB-AUTOFIX P3.5 services fixes (API side: options, proposals, approval). Composes the P2 fix service so
+    ownership, eligibility, restriction and quota rules are the same code. Nothing here writes to Google."""
+    from app.services.fix.service_proposals import GmbServicesFixService
+
+    return GmbServicesFixService(p2_service=get_fix_service(db=db))
+
+
 def get_audit_schedule_service(db: AsyncSession = Depends(get_db)) -> GmbAuditScheduleService:
     """GMB-AUDIT-5 recurring audit schedules (definition only; the audit worker runs them)."""
     return GmbAuditScheduleService(
