@@ -20,12 +20,13 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import event as sa_event
-from sqlalchemy import insert, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.db.session import database
 from app.models.gmb_audit_fix import GmbAuditFix, GmbAuditFixEvent
+from app.models.gmb_location import GmbLocation
 from app.repositories.gmb_audit_fix_repository import GmbAuditFixRepository
 from app.schemas.service_fix import services_fix_dict
 from app.services.fix.service_merge import services_fingerprint
@@ -171,14 +172,32 @@ def _assert_superseded(w, fix_id: str) -> None:
 
 @pytest.fixture()
 def loc2():
-    """A second owner's location (its own account), for cross-location cases. Seeded (and cleaned up) outside the
-    test client's lifetime, like the shared fixture's own location — request it BEFORE `w`."""
+    """A second owner's location (its own account) on a DIFFERENT Google profile, for cross-location cases. Seeded
+    (and cleaned up) outside the test client's lifetime, like the shared fixture's own location — request it BEFORE
+    `w`. The fake Google client reports the same location id to every account, so the row is pointed at another id:
+    since M2.3 a fix carries its profile's resource key, and one Google profile on two rows is coordinated (see
+    `test_gmb_fix_resource_key_persistence`)."""
+    from tests.test_gmb_audit_api import _sql
+
     owner2, g2 = uuid.uuid4(), ExecGoogle()
     loc = _seed(owner2, g2)
+    _sql(update(GmbLocation).where(GmbLocation.id == uuid.UUID(loc))
+         .values(google_location_resource=func.concat(GmbLocation.google_location_resource, "1")))
     try:
         yield {"owner": owner2, "loc": loc, "g": g2}
     finally:
         _cleanup(loc)
+
+
+def _key_of(w, loc: str, settings=BOTH) -> str:
+    """The resource key (current version) of a location row's own Google profile."""
+    from app.services.fix.resource_key import ResourceKeyring
+
+    async def _impl():
+        async with database.session_scope() as session:
+            return await session.scalar(select(GmbLocation.google_location_resource)
+                                        .where(GmbLocation.id == uuid.UUID(loc)))
+    return ResourceKeyring.from_settings(settings).current_key(run(w["client"], _impl)).digest
 
 
 def _with_plan(w, loc2) -> dict:
@@ -586,7 +605,10 @@ def test_a_superseding_fix_on_another_location_never_makes_a_fix_stale(loc2, w):
     s = _approved(w)
     _due(w, s["id"])
     other = _other(w, s["id"], status="APPLIED", google_request_started_at=_now(), completed_at=_now())
-    set_fix(w["client"], other, gmb_location_id=uuid.UUID(loc2["loc"]), user_id=loc2["owner"])
+    # M2.4: a fix of another location row matches when it is the same Google PROFILE (same stored key), so the copy
+    # gets the key of loc2's own (different) profile, as a real fix of that location would.
+    set_fix(w["client"], other, gmb_location_id=uuid.UUID(loc2["loc"]), user_id=loc2["owner"],
+            resource_key=_key_of(w, loc2["loc"]))
     assert _claim(w) == [s["id"]]
 
 
@@ -621,16 +643,16 @@ def test_a_same_base_write_still_in_flight_blocks_and_never_stales(w, status):
     assert reads == [] and w["g"].svc_calls == []
 
 
-@pytest.mark.parametrize("status,extra,event_from", [
-    ("APPLIED", {"completed_at": "later"}, None),
-    ("FAILED", {"failure_code": "readback_mismatch", "completed_at": "later"}, None),
-    ("FAILED", {"failure_code": "pending_review_timeout", "completed_at": "later"}, None),
-    ("FAILED", {"failure_code": "outcome_unverifiable_content_expired", "completed_at": "later"}, None),
-    ("FAILED", {"failure_code": "account_disconnected", "completed_at": "later"}, "UNKNOWN"),
-    ("FAILED", {"failure_code": "google_auth_failed", "completed_at": "later"}, "ACCEPTED_PENDING_GOOGLE"),
+@pytest.mark.parametrize("status,extra,event_from,w5", [
+    ("APPLIED", {"completed_at": "later"}, None, None),
+    ("FAILED", {"failure_code": "readback_mismatch", "completed_at": "later"}, None, None),
+    ("FAILED", {"failure_code": "pending_review_timeout", "completed_at": "later"}, None, "unknown"),
+    ("FAILED", {"failure_code": "outcome_unverifiable_content_expired", "completed_at": "later"}, None, "unknown"),
+    ("FAILED", {"failure_code": "account_disconnected", "completed_at": "later"}, "UNKNOWN", "unknown"),
+    ("FAILED", {"failure_code": "google_auth_failed", "completed_at": "later"}, "ACCEPTED_PENDING_GOOGLE", "pending"),
 ])
 def test_a_base_a_resolved_potentially_applied_fix_replaced_goes_stale_without_google(w, status, extra,
-                                                                                      event_from):
+                                                                                      event_from, w5):
     s = _approved(w)
     _due(w, s["id"])
     approved_at = fix_row(w["client"], s["id"]).approved_at
@@ -639,6 +661,14 @@ def test_a_base_a_resolved_potentially_applied_fix_replaced_goes_stale_without_g
     if event_from:
         _add_event(w, other, event_from, "FAILED", extra["failure_code"])
     reads = _count_service_reads(w)
+    if w5:
+        # M2.4: a write that can no longer be reconciled (W5) first BLOCKS the field until its gate opens
+        # (unknown-origin: marker + 24 h; pending-origin: its recorded deadline) ...
+        assert _claim(w) == []
+        _assert_waiting(w, s["id"])
+        set_fix(w["client"], other, **({"google_request_started_at": _now() - timedelta(hours=25)} if w5 == "unknown"
+                                        else {"pending_recheck_until": _now() - timedelta(seconds=1)}))
+    # ... and stays "may be applied": a base it replaced goes STALE once nothing blocks.
     assert _claim(w) == []
     _assert_superseded(w, s["id"])
     assert reads == [] and w["g"].svc_calls == []

@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.gmb_account import GmbAccount
@@ -78,6 +78,18 @@ class GmbAuditFixRepository:
         return await self._session.scalar(
             select(GmbLocation.id).where(GmbLocation.id == location_id).with_for_update(key_share=True, skip_locked=True)
         ) is not None
+
+    async def try_lock_resource_for_claim(self, canonical_resource: str) -> bool:
+        """GMB-AUTOFIX M2.4: the worker's per-Google-profile claim lock, never waited on. A transaction-scoped
+        advisory lock on the LIVE canonical resource (`locations/{id}`), so it is the same on every instance, for
+        every Sendlo account and location row reaching that profile, and under every resource-key secret version.
+        Released when the claim transaction ends (commit, rollback or a dropped connection), or at once when the
+        savepoint taking it is rolled back. Transaction-scoped only: safe with a pooled connection (never a
+        session-level lock). A hash collision can only make a claim skip a pass. The identifier is a bound
+        parameter, never part of the SQL text or a log line."""
+        return bool(await self._session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended('gmb-fix-resource:' || :resource, 0))"),
+            {"resource": canonical_resource}))
 
     async def count_ai_requests(self, *, location_id: uuid.UUID, since: datetime) -> int:
         return int(await self._session.scalar(

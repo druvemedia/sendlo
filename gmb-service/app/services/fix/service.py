@@ -50,6 +50,14 @@ from app.services.fix.description import (
 )
 from app.repositories.gmb_audit_fix_repository import DETACHED_GOOGLE_USER_PREFIX
 from app.services.fix.entitlement import require_paid_plan
+from app.services.fix.resource_key import (
+    InvalidLocationResource,
+    ResourceKey,
+    ResourceKeyConfigError,
+    ResourceKeyring,
+    key_columns,
+    stored_resource_key,
+)
 from app.services.google_client import GoogleAuthExpiredError, GoogleBusinessProfileClient
 from app.services.location_service import _bare_location_resource
 from sendlo_shared.account_restrictions import AccountRestricted, RestrictionUnavailableException, RestrictionUnknown
@@ -143,6 +151,53 @@ class GmbAuditFixService:
         if not self._settings.gmb_fix_enabled:
             raise _conflict("Fixing your Google profile from Sendlo isn't switched on yet.", "FIX_DISABLED")
 
+    def _require_resource_keys(self, *, code: str = "FIX_DISABLED",
+                               message: str = "Fixing your Google profile from Sendlo isn't switched on yet.") -> ResourceKeyring:
+        """GMB-AUTOFIX M2.1: a new proposal needs a valid resource-key configuration. Missing or invalid -> the
+        existing "switched off" refusal, before anything is read or stored. Logs a reason code only, never a secret."""
+        try:
+            return ResourceKeyring.from_settings(self._settings)
+        except ResourceKeyConfigError as exc:
+            logger.error("gmb_fix.resource_key_unavailable", extra={"reason": exc.code})
+            raise _conflict(message, code) from None
+
+    @staticmethod
+    def _location_key(keyring: ResourceKeyring, location) -> ResourceKey:
+        """GMB-AUTOFIX M2.3: the current-version key of the location's Google profile, derived from the
+        authoritative `gmb_locations` row loaded for this request (never a cached copy). A resource that is not a
+        valid Google location refuses the proposal before any Google call — the raw value is never logged."""
+        try:
+            return keyring.current_key(location.google_location_resource)
+        except InvalidLocationResource:
+            logger.error("gmb_fix.location_identity_invalid", extra={"location_id": str(location.id)})
+            raise _conflict("Sendlo couldn't confirm this location's Google profile; open your locations again to "
+                            "refresh it.", "LOCATION_IDENTITY_INVALID") from None
+
+    @staticmethod
+    def _require_same_identity(keyring: ResourceKeyring, fix: GmbAuditFix, location, *, code: str = "FIX_DISABLED",
+                               message: str = "Fixing your Google profile from Sendlo isn't switched on yet.") -> None:
+        """GMB-AUTOFIX M2.3: an existing fix must still describe the location's CURRENT Google profile. Its stored
+        key is compared, under the secret version it was derived with, against the authoritative location row;
+        a different profile -> 409 RESOURCE_CHANGED, before any Google call. The stored key is never changed. A
+        fix created before keys existed (both columns NULL) has nothing to compare. A version whose secret is no
+        longer loaded is a configuration error: the existing "switched off" refusal, never a fallback."""
+        try:
+            stored = stored_resource_key(fix.resource_key, fix.resource_key_version)
+            if stored is None:
+                return
+            same = keyring.matches(location.google_location_resource, stored)
+        except ResourceKeyConfigError as exc:
+            logger.error("gmb_fix.resource_key_unavailable", extra={"reason": exc.code, "fix_id": str(fix.id)})
+            raise _conflict(message, code) from None
+        except InvalidLocationResource:
+            logger.error("gmb_fix.location_identity_invalid", extra={"location_id": str(location.id)})
+            raise _conflict("Sendlo couldn't confirm this location's Google profile; open your locations again to "
+                            "refresh it.", "LOCATION_IDENTITY_INVALID") from None
+        if not same:
+            logger.warning("gmb_fix.resource_changed", extra={"fix_id": str(fix.id)})
+            raise _conflict("This location now points to a different Google profile than this fix was made for. "
+                            "Create a new proposal.", "RESOURCE_CHANGED")
+
     @staticmethod
     def _require_description(fix: GmbAuditFix) -> None:
         """GMB-AUTOFIX P3.5: these description-only operations never touch another kind of fix (a SERVICE_ITEMS
@@ -221,9 +276,10 @@ class GmbAuditFixService:
             raise FactsUnavailableException() from None
 
     def _new_fix(self, *, user_id, action, location_id, source: str, now: datetime, before: str,
-                 idempotency_key: str | None) -> GmbAuditFix:
+                 idempotency_key: str | None, resource_key: ResourceKey) -> GmbAuditFix:
         s = self._settings
         return GmbAuditFix(
+            **key_columns(resource_key),  # M2.3: key + version, together, from the row's creation on
             id=uuid.uuid4(), user_id=user_id, gmb_location_id=location_id, action_id=action.id,
             source_audit_id=action.last_audit_id, check_id=action.check_id, fix_kind=FIX_KIND_DESCRIPTION,
             status=GENERATING if source == SOURCE_AI else PROPOSED, version=1, proposal_source=source,
@@ -241,6 +297,7 @@ class GmbAuditFixService:
                      idempotency_key: str | None) -> tuple[GmbAuditFix, bool]:
         """Returns `(fix, created)`. An idempotent replay returns the original fix with `created=False`."""
         self._require_enabled()
+        keyring = self._require_resource_keys()
         if source not in (SOURCE_AI, SOURCE_OWNER):
             raise ValidationException("Unknown proposal source", errors=[{"field": "source", "code": "INVALID_SOURCE"}])
         action = await self._actions.get_owned(action_id=action_id, user_id=user_id)
@@ -250,11 +307,15 @@ class GmbAuditFixService:
         # Ownership (incl. a deleted/detached account -> 404) and location eligibility are checked BEFORE any
         # idempotent replay (audit L1): a known key never returns a fix to a caller who could not create it now.
         location, account = await self._eligible_location(user_id=user_id, location_id=action.gmb_location_id, now=now)
+        resource_key = self._location_key(keyring, location)  # M2.3: before any Google call
         if idempotency_key:
             existing = await self._fixes.get_by_idempotency(user_id=user_id, key=idempotency_key)
             if existing is not None:
                 if existing.action_id != action_id:
                     raise _conflict("This idempotency key was already used for another request.", "IDEMPOTENCY_KEY_REUSED")
+                # M2.3: a replay returns the original fix unchanged — its key is never rewritten — and only while
+                # it still describes this location's current Google profile.
+                self._require_same_identity(keyring, existing, location)
                 # Re-read through the owner-scoped query (same rules as GET /gmb/fixes/{id}).
                 return await self.get(user_id=user_id, fix_id=existing.id), False
         if action.check_id not in DESCRIPTION_CHECKS:
@@ -287,14 +348,16 @@ class GmbAuditFixService:
                 raise FixValidationException("The description doesn't meet Google's or Sendlo's rules.",
                                              errors=result.errors())
             fix = self._new_fix(user_id=user_id, action=action, location_id=location.id, source=SOURCE_OWNER, now=now,
-                                before=normalize(facts.current_description), idempotency_key=idempotency_key)
+                                before=normalize(facts.current_description), idempotency_key=idempotency_key,
+                                resource_key=resource_key)
             fix.proposed_value = normalize(text)
             await self._insert(fix, actor=ACTOR_OWNER, code="owner_text")
             await self._db.commit()
             return fix, True
 
         fix = self._new_fix(user_id=user_id, action=action, location_id=location.id, source=SOURCE_AI, now=now,
-                            before=normalize(facts.current_description), idempotency_key=idempotency_key)
+                            before=normalize(facts.current_description), idempotency_key=idempotency_key,
+                            resource_key=resource_key)
         await self._reserve_and_insert(fix, location_id=location.id, now=now)
         await self._db.commit()  # the quota unit is spent from here on, whatever the provider does
         await self._generate_into(fix, facts)
@@ -303,6 +366,7 @@ class GmbAuditFixService:
     async def regenerate(self, *, user_id: uuid.UUID, fix_id: uuid.UUID) -> GmbAuditFix:
         """A new AI proposal replacing a PROPOSED, FAILED-at-generation or STALE fix (counts against the quota)."""
         self._require_enabled()
+        keyring = self._require_resource_keys()
         old = await self.get(user_id=user_id, fix_id=fix_id, lock=True)
         self._require_description(old)
         regenerable = old.status in (PROPOSED, STALE) or (old.status == FAILED and old.approved_at is None)
@@ -315,6 +379,10 @@ class GmbAuditFixService:
             raise _conflict("The Action Center item for this fix no longer exists.", "FIX_NOT_AVAILABLE")
         now = datetime.now(timezone.utc)
         location, account = await self._eligible_location(user_id=user_id, location_id=old.gmb_location_id, now=now)
+        # M2.3: the fix being replaced must still describe this location's current Google profile (its own key is
+        # left as it is); the new proposal gets the current key. Both before any Google call, quota or change.
+        self._require_same_identity(keyring, old, location)
+        resource_key = self._location_key(keyring, location)
         await self._require_not_restricted(user_id)
         await require_paid_plan(self._redis, user_id)
         google_location = await self._read_google(account=account, location=location)
@@ -329,7 +397,8 @@ class GmbAuditFixService:
             await self._fixes.transition(old, to=SUPERSEDED, actor=ACTOR_OWNER, code="regenerated", now=now)
             old.completed_at = now
         fix = self._new_fix(user_id=user_id, action=action, location_id=location.id, source=SOURCE_AI, now=now,
-                            before=normalize(facts.current_description), idempotency_key=None)
+                            before=normalize(facts.current_description), idempotency_key=None,
+                            resource_key=resource_key)
         await self._reserve_and_insert(fix, location_id=location.id, now=now)
         await self._db.commit()
         await self._generate_into(fix, facts)

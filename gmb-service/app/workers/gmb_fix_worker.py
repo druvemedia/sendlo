@@ -35,6 +35,7 @@ from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_owner_service_repository import GmbOwnerServiceRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
 from app.services.fix.executor import FixExecutor
+from app.services.fix.resource_key import ResourceKeyConfigError, check_resource_key_config_at_startup
 from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import get_logger
@@ -110,9 +111,24 @@ async def _defer_crashed(fix_id, settings: Settings, deps: dict) -> int:
     return 1
 
 
+def report_resource_key_config(settings: Settings) -> bool:
+    """GMB-AUTOFIX M2.1: checked at worker startup and reported (CRITICAL, reason code only — never a secret), but
+    the worker keeps running: stopping it would also stop the read-only reconciliation of writes that may already
+    be on Google. The API refuses to start and new proposals are refused instead, and since M2.4 every claim pass
+    fails closed on it (`FixExecutor._claim_keyring`: nothing is claimed, `gmb_fix.claims_refused` each pass).
+    True when valid or not required (both flags off)."""
+    try:
+        check_resource_key_config_at_startup(settings)
+    except ResourceKeyConfigError as exc:
+        logger.critical("gmb_fix_worker.resource_key_config_invalid", extra={"reason": exc.code})
+        return False
+    return True
+
+
 async def run_forever() -> None:
     settings = get_settings()
     configure_gmb_logging(f"{settings.service_name}.fix-worker", settings.log_level)
+    report_resource_key_config(settings)
     heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=database.check_connection))
     logger.info("gmb_fix_worker.started", extra={
         "enabled": settings.gmb_fix_enabled, "poll_interval_seconds": settings.gmb_fix_poll_interval_seconds,

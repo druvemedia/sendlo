@@ -234,7 +234,10 @@ def test_a_post_write_comparison_failure_is_unverifiable_and_supersedes_the_wait
     row = fix_row(w["client"], a["id"])
     assert row.status == "FAILED" and row.failure_code == "outcome_unverifiable_content_expired"
     _p2(w)
-    _assert_superseded(w, b["id"])  # A may be on Google: B never overwrites it
+    _assert_waiting(w, b["id"])  # M2.4: A is W5 (unreadable, unresolved): B waits until A's gate (marker + 24 h) ...
+    set_fix(w["client"], a["id"], google_request_started_at=_now() - timedelta(hours=25))
+    _p2(w)
+    _assert_superseded(w, b["id"])  # ... and A may be on Google: B never overwrites it
     assert _writes(w) == ["validate", "patch"]
 
 

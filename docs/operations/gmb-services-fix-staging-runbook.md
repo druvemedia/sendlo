@@ -135,6 +135,39 @@ So approving several proposals for one location is safe: only one write per fiel
 made against a list another write replaced ends `STALE` instead of overwriting it. Whether Google's read during a
 pending review shows the pending list is still unverified; the rules above don't depend on it.
 
+### 3.2 One write per Google profile, across Sendlo accounts (M2.4)
+
+One Google profile can be connected through several Sendlo accounts (two users, one user with two Google logins, or
+a deleted account and a later reconnect). Every rule in §3.1 applies per **Google profile**, not per Sendlo location
+row:
+
+- **Matching.** Another fix concerns the same profile when it is on the same location row, or its stored resource
+  key matches the profile under any loaded secret version. A fix created before resource keys existed (no key) is
+  matched by its location row only.
+- **Claim lock.** A claim also takes a non-waiting, transaction-scoped advisory lock on the profile itself, so two
+  workers can't claim fixes of one profile at the same moment, whatever account they belong to. The partial unique
+  index `uq_gmb_audit_fixes_executing_resource` stays as the backstop.
+- **Secrets.** If the resource-key configuration is invalid, or any stored key uses a secret version that isn't
+  loaded, the worker claims **nothing** (`gmb_fix.claims_refused`, CRITICAL, every pass). Reconciliation of
+  already-sent writes continues. Fix the configuration on every instance and restart.
+- **Writes that can no longer be checked (W5).** A fix whose write may be on Google but which can't be reconciled
+  any more blocks the same field of the profile. This covers `outcome_unverifiable_*`, `pending_review_timeout`, any
+  `FAILED` reached from `UNKNOWN` / `ACCEPTED_PENDING_GOOGLE` (e.g. `account_deleted`) and `CANCELLED
+  ACCOUNT_DELETED` from `UNKNOWN`. The block lasts until its gate: 24 h after its write started if it was never seen
+  under Google review, otherwise its recorded `pending_recheck_until`. **With no deadline recorded, there is no gate
+  and it blocks until an operator resolves it (M2.5).** After the gate:
+  - a waiting fix whose base predates the W5 fix's end goes `STALE base_superseded`;
+  - otherwise it is written only if its **own** fresh read shows its base value, the profile's identity and no
+    pending edits. Pending edits requeue it for 6 h, and an ambiguous read requeues it for 30 min, in both cases
+    without using an attempt and without writing. Past the W5 fix's escalation horizon (30 days after its write
+    started, or its review deadline), `gmb_fix.manual_resolution_required` is logged and a
+    `manual_resolution_required` event is recorded once on the W5 fix. Nothing is released.
+- **Identity.** A fix whose location no longer points to the profile it was proposed for ends `FAILED
+  resource_changed`; one whose location identity is invalid ends `FAILED location_identity_invalid`. Both happen
+  without a Google call.
+- **Not yet:** manual-resolution records are not acted on until their write-once guarantee and route exist (M2.5).
+  W5 fixes are terminal, so the 12-month metadata retention eventually deletes them, and their protection with them.
+
 ## 4. Reading the outcome codes
 
 | Code (event `code` / `failure_code`) | Meaning | Is the change possibly live on Google? |
@@ -145,6 +178,9 @@ pending review shows the pending list is still unverified; the rules above don't
 | `outcome_unverifiable_content_expired` (`FAILED`, P3.7.1) | A write was sent, but the stored record needed to judge a read-back was cleared by retention before the outcome was confirmed. Google wasn't read. | **Unknown, possibly live.** Escalate (§6). |
 | `outcome_unverifiable_approval_record_incomplete` / `outcome_unverifiable_approval_unreadable` (`FAILED`) | A write was sent, but the stored record no longer agrees with its durable hashes or can't be parsed. Should never happen; indicates tampering or corruption. | **Unknown, possibly live.** Escalate (§6) as a defect. |
 | `base_superseded` (`STALE`, P3.7.2) | Another fix of the same location and field, approved against the same base, may already have changed it (§3.1). This fix sent nothing and read nothing. | **Not by this fix.** The other fix's own status says whether its change is live. |
+| `resource_changed` / `location_identity_invalid` (`FAILED`, M2.4) | At claim or execution, the location no longer pointed to the Google profile the fix was proposed for, or its identity was invalid (§3.2). Google wasn't called. | **No, not by this fix.** |
+| `checked_claim_pending_edits` / `checked_claim_ambiguous` (event on `APPROVED`, M2.4) | A checked claim after a W5 gate found pending edits, or an answer it couldn't judge (§3.2). Nothing was written and no attempt was used. | **No, not by this fix.** |
+| `manual_resolution_required` (event on the W5 fix, M2.4) | That fix's possible write still can't be told apart from pending edits after its horizon (§3.2). Its status is unchanged. | **Unknown.** Escalate (§6). |
 | `reconcile_crashed` (event only; status unchanged) | Reconciliation raised unexpectedly. The fix's next read was pushed back (5 min, doubling to at most 6 h); nothing was written. | Unchanged from before the crash. Repeated crashes of the same fix are a defect: escalate. |
 
 The log events that go with these codes:
@@ -159,6 +195,10 @@ The log events that go with these codes:
 | `gmb_fix.outcome_unverifiable` | warning | §4 `outcome_unverifiable_*` (`reason`, `from_status`). |
 | `gmb_fix.services_scheduled` | info | Approved services fixes were made due (`count`). |
 | `gmb_fix.base_superseded` | warning | §4 `base_superseded` (`fix_id`, `fix_kind`, `superseded_by`: the other fix's id). |
+| `gmb_fix.claims_refused` | critical | M2.4: no claim this pass — invalid key configuration or a stored key version not loaded (`reason`). |
+| `gmb_fix.claim_refused` | warning | M2.4: one fix ended `resource_changed` / `location_identity_invalid` / `LOCATION_CONTENT_EXPIRED` at claim (`code`). |
+| `gmb_fix.checked_claim_pending_edits` / `gmb_fix.checked_claim_ambiguous` | warning | M2.4: a checked claim requeued (§3.2). |
+| `gmb_fix.manual_resolution_required` | error | M2.4: `fix_id` (the W5 fix) needs an operator; `waiting_fix_id` is held by it. |
 | `gmb_fix.claim_lost_before_write` | warning | A worker found, right before its write, that it no longer owned the execution; it sent nothing (`status` is what it found). |
 | `gmb_fix.executed` / `gmb_fix.item_processed` | info | One execution finished (`status`, `code`). |
 

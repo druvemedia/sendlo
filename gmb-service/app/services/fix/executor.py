@@ -44,6 +44,33 @@ EXECUTING. A fix whose approved base another potentially-applied fix already rep
 `base_superseded` without a Google call. Both are decided atomically under the location row lock in `claim_due`.
 After the pre-write commit, the worker re-checks under the row lock that it still owns the execution and otherwise
 writes nothing (`gmb_fix.claim_lost_before_write`).
+
+M2.4 (cross-account coordination): one Google profile can be reached through several `gmb_locations` rows (two
+Sendlo accounts, or a deleted account and a reconnect), so every rule above is applied per Google PROFILE, not per
+row:
+  * MATCHING — another fix concerns the candidate's profile when it is on the same location row (legacy rule, the
+    only one for a fix whose `resource_key` is NULL) OR its stored `resource_key` equals the candidate's live
+    resource under that fix's own secret version (`ResourceKeyring.candidate_keys`: every accepted version, never
+    just the current one). Only stored keys, statuses, hashes and timestamps are compared — no proposal content
+    and no other row's Google resource is read.
+  * LOCKING — besides the location row lock, a claim takes the transaction-scoped advisory try-lock
+    `pg_try_advisory_xact_lock(hashtextextended('gmb-fix-resource:' || <live canonical resource>, 0))`, never waited
+    on: identical on every instance and under every secret version. It is held from the blocker and supersession
+    decisions until the claim transaction commits; from then on the EXECUTING row (matched by key or row, and the
+    `uq_gmb_audit_fixes_executing_resource` backstop) excludes other claims of the profile.
+  * FAIL CLOSED — without a valid keyring, or with any stored key version not loaded, NOTHING is claimed (read-only
+    reconciliation continues). A candidate whose location has no live, valid identity, or whose stored key no
+    longer matches it, ends FAILED (`LOCATION_CONTENT_EXPIRED` / `location_identity_invalid` / `resource_changed`)
+    with no Google call.
+  * W5 (a write that may be on Google and can no longer be reconciled: `outcome_unverifiable_*`,
+    `pending_review_timeout`, a FAILED or CANCELLED fix that left UNKNOWN / ACCEPTED_PENDING_GOOGLE, e.g. on
+    account deletion) blocks the same field until its gate opens — unknown-origin: write marker + 24 h;
+    pending-origin: `pending_recheck_until` (no deadline recorded: no gate, it keeps blocking). An open gate never
+    releases anything by itself: it stays "may be applied" (supersession), and a candidate is then only written
+    after its OWN fresh read shows its base value, the profile's identity and `hasPendingEdits` false (the checked
+    claim, `_check_unresolved_writes`); pending edits requeue it without using an attempt and, past the W5 fix's
+    escalation horizon, record `manual_resolution_required`. Manual-resolution records are NOT consumed before
+    their write-once guarantee exists (M2.5).
 """
 
 from __future__ import annotations
@@ -61,6 +88,7 @@ from app.models.gmb_audit_fix import (
     ACTOR_WORKER,
     APPLIED,
     APPROVED,
+    CANCELLED,
     EXECUTING,
     EXPIRED,
     FAILED,
@@ -85,7 +113,17 @@ from app.services.fix.kinds import (
     Observation,
     classify_google_error,
 )
+from app.models.gmb_location import GmbLocation
 from app.services.fix.registry import FIX_KINDS  # DESCRIPTION + SERVICE_ITEMS (P3.6)
+from app.services.fix.resource_key import (
+    InvalidLocationResource,
+    ResourceKeyConfigError,
+    ResourceKeyring,
+    canonical_location_resource,
+    stored_resource_key,
+    version_label,
+    version_number,
+)
 from app.services.google_client import (
     GoogleAuthExpiredError,
     GoogleInvalidRequestError,
@@ -126,19 +164,96 @@ _FAILED_NOT_APPLIED = ("write_not_applied", "attempts_exhausted")
 # FAILED codes that mean "Google may have applied the write" wherever they were reached.
 _FAILED_MAYBE_APPLIED = ("readback_mismatch", "pending_review_timeout")
 
+# M2.4: W5 — a write that may be on Google and can no longer be reconciled (see the module docstring).
+#: Unknown-origin W5 (never seen under Google review): same-field blocker until write marker + this.
+UNKNOWN_ORIGIN_GATE = timedelta(hours=24)
+#: Unknown-origin W5: a checked claim still finding pending edits after write marker + this escalates to manual
+#: resolution (pending-origin: at `pending_recheck_until`, which is also its gate).
+UNKNOWN_ORIGIN_ESCALATION = timedelta(days=30)
+#: Checked claim: pending edits on the profile -> requeue (no attempt used) for this long; an ambiguous read -> this.
+CHECKED_CLAIM_PENDING_DELAY = timedelta(hours=6)
+CHECKED_CLAIM_AMBIGUOUS_DELAY = timedelta(minutes=30)
+#: Event code (on the W5 fix, recorded once) and log line: an operator must resolve that write (M2.5 route).
+MANUAL_RESOLUTION_REQUIRED = "manual_resolution_required"
+#: FAILED codes of a candidate refused at claim for its identity (no Google call).
+RESOURCE_CHANGED = "resource_changed"
+LOCATION_IDENTITY_INVALID = "location_identity_invalid"
+#: FAILED codes that never make a fix W5 even when reached from UNKNOWN / ACCEPTED_PENDING_GOOGLE: the write is
+#: judged absent (`write_not_applied`, `attempts_exhausted`) or Google showed a different value (`readback_mismatch`,
+#: W4 — it stays "may be applied" for supersession, and the next fix's own read sees that value).
+_FAILED_NOT_W5 = (*_FAILED_NOT_APPLIED, "readback_mismatch")
+#: Statuses a write's outcome is unresolved in; a terminal fix that LEFT one of them without a read proving the
+#: outcome is W5 (EXECUTING included for a cancellation; account deletion only cancels UNKNOWN today).
+_LEFT_UNRESOLVED_FROM = (EXECUTING, UNKNOWN, ACCEPTED_PENDING_GOOGLE)
 
-def _write_blocked(other, *, location_id, update_mask, fix_id):
-    """`other` (an aliased fix) stops the candidate from being claimed now."""
-    return and_(other.gmb_location_id == location_id, other.id != fix_id,
-                or_(other.status == EXECUTING,
-                    and_(other.status.in_(_WRITE_UNRESOLVED), other.update_mask == update_mask)))
+
+def _same_profile(other, *, location_id, key_pairs=(), same_key_as=None):
+    """`other` concerns the candidate's Google profile: the same location row (the legacy rule — the only one for a
+    fix with no stored key), or a stored key equal to the candidate's live key under `other`'s own version
+    (`key_pairs`: (version number, digest) for every accepted version). `same_key_as` (an outer fix, for the
+    pre-filter without the live resource) matches on an identical stored key and version instead."""
+    conditions = [other.gmb_location_id == location_id]
+    conditions += [and_(other.resource_key_version == number, other.resource_key == digest)
+                   for number, digest in key_pairs]
+    if same_key_as is not None:
+        conditions.append(and_(same_key_as.resource_key.is_not(None), other.resource_key == same_key_as.resource_key,
+                               other.resource_key_version == same_key_as.resource_key_version))
+    return or_(*conditions)
+
+
+def _left_unresolved(other, to_status, from_statuses=_LEFT_UNRESOLVED_FROM):
+    """`other` reached `to_status` straight from a state whose write outcome was unresolved (event log)."""
+    event = aliased(GmbAuditFixEvent)
+    return exists().where(event.fix_id == other.id, event.to_status == to_status,
+                          event.from_status.in_(from_statuses))
+
+
+def _unreadable_unresolved(other):
+    """W5: `other`'s write started and may be on Google, and nothing can reconcile it any more. A manual-resolution
+    record is NOT consulted (M2.4): without its write-once guarantee (M2.5) it may not release anything."""
+    return and_(other.google_request_started_at.is_not(None), or_(
+        and_(other.status == FAILED, or_(
+            other.failure_code.startswith(OUTCOME_UNVERIFIABLE_PREFIX, autoescape=True),
+            other.failure_code == "pending_review_timeout",
+            # F4 type (e.g. `account_deleted` during reconciliation). FAILED straight from EXECUTING is the
+            # executor's own verdict on its write (a definitive rejection is W2) or a read-back code above.
+            and_(or_(other.failure_code.is_(None), other.failure_code.not_in(_FAILED_NOT_W5)),
+                 _left_unresolved(other, FAILED, _WRITE_UNRESOLVED)))),
+        and_(other.status == CANCELLED, _left_unresolved(other, CANCELLED))))
+
+
+def _pending_origin(other):
+    """`other` was ever observed under Google review (ACCEPTED_PENDING_GOOGLE), by its deadline or its event log."""
+    event = aliased(GmbAuditFixEvent)
+    return or_(other.pending_recheck_until.is_not(None), exists().where(
+        event.fix_id == other.id,
+        or_(event.to_status == ACCEPTED_PENDING_GOOGLE, event.from_status == ACCEPTED_PENDING_GOOGLE)))
+
+
+def _w5_gate_open(other, now):
+    """A W5 fix's gate: unknown-origin at write marker + 24 h; pending-origin at its recorded
+    `pending_recheck_until` — none recorded, no gate (never invented). Opening it releases nothing by itself."""
+    return or_(and_(~_pending_origin(other), other.google_request_started_at + UNKNOWN_ORIGIN_GATE <= now),
+               and_(other.pending_recheck_until.is_not(None), other.pending_recheck_until <= now))
+
+
+def _write_blocked(other, *, same_profile, update_mask, fix_id, now):
+    """`other` (an aliased fix of the candidate's profile, `same_profile`) stops the candidate from being claimed
+    now: EXECUTING (any field); or, on the same field, UNKNOWN / ACCEPTED_PENDING_GOOGLE or W5 before its gate."""
+    return and_(same_profile, other.id != fix_id, or_(
+        other.status == EXECUTING,
+        and_(other.update_mask == update_mask, or_(
+            other.status.in_(_WRITE_UNRESOLVED),
+            and_(_unreadable_unresolved(other), ~_w5_gate_open(other, now))))))
 
 
 def _maybe_applied(other):
     """`other`'s write may be on Google: its write started, and its outcome is unresolved, applied, or a failure
     that does not prove the write absent. A FAILED fix counts when its code says so, or when it failed while its
     write was unresolved (e.g. its account was disconnected during reconciliation); never `write_not_applied` /
-    `attempts_exhausted`, and never a definitive rejection of the write itself (FAILED straight from EXECUTING)."""
+    `attempts_exhausted`, and never a definitive rejection of the write itself (FAILED straight from EXECUTING).
+    M2.4: also a CANCELLED fix that left an unresolved state (account deletion of an UNKNOWN fix) — W5 counts as
+    "may be applied" permanently, whatever its gate."""
     event = aliased(GmbAuditFixEvent)
     failed_while_unresolved = exists().where(event.fix_id == other.id, event.to_status == FAILED,
                                              event.from_status.in_(_WRITE_UNRESOLVED))
@@ -148,14 +263,15 @@ def _maybe_applied(other):
              or_(other.failure_code.is_(None), other.failure_code.not_in(_FAILED_NOT_APPLIED)),
              or_(other.failure_code.in_(_FAILED_MAYBE_APPLIED),
                  other.failure_code.startswith(OUTCOME_UNVERIFIABLE_PREFIX, autoescape=True),
-                 failed_while_unresolved))))
+                 failed_while_unresolved)),
+        and_(other.status == CANCELLED, _left_unresolved(other, CANCELLED))))
 
 
-def _supersedes(other, *, location_id, update_mask, before_hash, fix_id, base_seen_at):
-    """`other` replaced the candidate's approved base: same location, same field, the SAME base value, a write that
+def _supersedes(other, *, same_profile, update_mask, before_hash, fix_id, base_seen_at):
+    """`other` replaced the candidate's approved base: same profile, same field, the SAME base value, a write that
     may be on Google, and not already settled before the candidate last saw that base (a base seen again after
     `other` finished means the field went back to it — e.g. the owner reverted it — and is still valid)."""
-    return and_(other.gmb_location_id == location_id, other.id != fix_id, other.update_mask == update_mask,
+    return and_(same_profile, other.id != fix_id, other.update_mask == update_mask,
                 other.before_hash.is_not(None), other.before_hash == before_hash, _maybe_applied(other),
                 or_(other.completed_at.is_(None), other.completed_at >= base_seen_at))
 
@@ -280,14 +396,27 @@ class FixExecutor:
         Blocked fixes are filtered out of the batch (they take no slot). Steps 1-3 are re-made under the location
         row lock (`FOR NO KEY UPDATE SKIP LOCKED`, never waited on), which serialises the claims of one location:
         the only way into EXECUTING is here, and UNKNOWN / ACCEPTED_PENDING_GOOGLE are only reached from
-        EXECUTING. The partial unique index `uq_gmb_audit_fixes_executing_location` stays as the backstop."""
+        EXECUTING. The partial unique index `uq_gmb_audit_fixes_executing_location` stays as the backstop.
+
+        M2.4: per Google PROFILE (`_same_profile`), and W5 before its gate is a same-field blocker. Nothing at all
+        is claimed without a valid keyring that loads every stored key version (`_claim_keyring`). Per candidate,
+        under the location row lock: its live identity (`_claim_identity`; FAILED without a Google call when it
+        has none or it changed), then the advisory try-lock on that profile, then steps 1-3 — all in one savepoint
+        whose locks are kept until the claim transaction commits (a rolled-back savepoint releases them at once;
+        so do a rollback and a dropped connection). `uq_gmb_audit_fixes_executing_resource` is the backstop."""
         now = now or _now()
         kinds = self._enabled_kinds()
         if not kinds:
             return []
+        keyring = await self._claim_keyring()
+        if keyring is None:
+            return []  # fail closed: no claim can be proved not to match an unverifiable stored key
         other, c = aliased(GmbAuditFix), GmbAuditFix
-        blocked = exists().where(_write_blocked(other, location_id=c.gmb_location_id, update_mask=c.update_mask,
-                                                fix_id=c.id))
+        # Pre-filter so blocked fixes take no batch slot: same row, or the same stored key and version (a match
+        # under another version is found under the locks below).
+        blocked = exists().where(_write_blocked(
+            other, same_profile=_same_profile(other, location_id=c.gmb_location_id, same_key_as=c),
+            update_mask=c.update_mask, fix_id=c.id, now=now))
         rows = list(await self._db.scalars(select(GmbAuditFix).where(
             GmbAuditFix.status == APPROVED, GmbAuditFix.next_attempt_at <= now, GmbAuditFix.fix_kind.in_(kinds),
             ~blocked)
@@ -300,12 +429,19 @@ class FixExecutor:
                 async with self._db.begin_nested():
                     if not await self._fixes.try_lock_location_for_claim(fix.gmb_location_id):
                         continue  # another transaction is deciding for this location right now: next pass
-                    # Re-decided under the lock (READ COMMITTED: sees every claim committed before the lock was ours).
+                    canonical = await self._claim_identity(fix, keyring, now)
+                    if canonical is None:
+                        continue  # refused (FAILED, no Google call) or not decidable now
+                    if not await self._fixes.try_lock_resource_for_claim(canonical):
+                        continue  # another transaction is deciding for this Google profile right now: next pass
+                    same_profile = _same_profile(other, location_id=fix.gmb_location_id,
+                                                 key_pairs=self._key_pairs(keyring, canonical))
+                    # Re-decided under the locks (READ COMMITTED: sees every claim committed before they were ours).
                     # Blockers first: a write still in flight never makes the candidate STALE (P3.7.2.1).
                     if await self._db.scalar(select(exists().where(_write_blocked(
-                            other, location_id=fix.gmb_location_id, update_mask=fix.update_mask, fix_id=fix.id)))):
+                            other, same_profile=same_profile, update_mask=fix.update_mask, fix_id=fix.id, now=now)))):
                         continue
-                    superseding = await self._superseding_fix(fix)
+                    superseding = await self._superseding_fix(fix, other, same_profile)
                     if superseding is not None:
                         await self._stale_superseded(fix, superseding, now)
                         continue
@@ -325,13 +461,152 @@ class FixExecutor:
             return fix.approved_at
         return fix.created_at
 
-    async def _superseding_fix(self, fix: GmbAuditFix) -> uuid.UUID | None:
+    async def _superseding_fix(self, fix: GmbAuditFix, other, same_profile) -> uuid.UUID | None:
         if not fix.before_hash:
             return None  # no recorded base to compare: never STALE on that account
-        other = aliased(GmbAuditFix)
         return await self._db.scalar(select(other.id).where(_supersedes(
-            other, location_id=fix.gmb_location_id, update_mask=fix.update_mask, before_hash=fix.before_hash,
+            other, same_profile=same_profile, update_mask=fix.update_mask, before_hash=fix.before_hash,
             fix_id=fix.id, base_seen_at=self._base_seen_at(fix))).order_by(other.created_at).limit(1))
+
+    # ======================================================================== M2.4: profile identity
+    async def _claim_keyring(self) -> ResourceKeyring | None:
+        """The keyring claims may use, or None (logged, CRITICAL, reason code only): the configuration must be valid
+        and load EVERY version any stored key was derived with — a key under a missing version can't be matched, so
+        no claim could be shown not to conflict with it (fail closed for all claims, decision D11)."""
+        try:
+            keyring = ResourceKeyring.from_settings(self._s)
+            stored = await self._db.scalars(select(GmbAuditFix.resource_key_version).where(
+                GmbAuditFix.resource_key_version.is_not(None)).distinct())
+            keyring.require_versions(version_label(number) for number in stored)
+        except ResourceKeyConfigError as exc:
+            logger.critical("gmb_fix.claims_refused", extra={"reason": exc.code})
+            return None
+        return keyring
+
+    @staticmethod
+    def _key_pairs(keyring: ResourceKeyring, canonical: str) -> list[tuple[int, str]]:
+        """(stored version number, digest) of the live resource under every accepted version."""
+        return [(version_number(key.version), key.digest) for key in keyring.candidate_keys(canonical)]
+
+    async def _claim_identity(self, fix: GmbAuditFix, keyring: ResourceKeyring, now: datetime) -> str | None:
+        """The candidate's live canonical resource, read from its location row (locked by the caller, so it can't
+        change before the claim commits). None when it must not be claimed: no live identity (FAILED
+        `LOCATION_CONTENT_EXPIRED`, as execution would), an invalid one (FAILED `location_identity_invalid`), a
+        stored key that no longer matches it (FAILED `resource_changed`) — all without a Google call — or a stored
+        key this keyring can't check (left as it is; `_claim_keyring` makes that unreachable)."""
+        resource, expires = (await self._db.execute(select(
+            GmbLocation.google_location_resource, GmbLocation.google_content_expires_at).where(
+            GmbLocation.id == fix.gmb_location_id))).one()
+        if resource is None or (expires is not None and expires <= now):
+            await self._refuse_at_claim(fix, LOCATION_CONTENT_EXPIRED, now)
+            return None
+        try:
+            canonical = canonical_location_resource(resource)
+            stored = stored_resource_key(fix.resource_key, fix.resource_key_version)
+            if stored is not None and not keyring.matches(canonical, stored):
+                await self._refuse_at_claim(fix, RESOURCE_CHANGED, now)
+                return None
+        except InvalidLocationResource:
+            await self._refuse_at_claim(fix, LOCATION_IDENTITY_INVALID, now)
+            return None
+        except ResourceKeyConfigError as exc:
+            logger.critical("gmb_fix.claim_identity_unverifiable", extra={"fix_id": str(fix.id), "reason": exc.code})
+            return None
+        return canonical
+
+    async def _refuse_at_claim(self, fix: GmbAuditFix, code: str, now: datetime) -> None:
+        """Never claimed, never sent: FAILED with `code` (not retryable — the approval was for another identity or
+        none can be established), no attempt used, no Google call."""
+        fix.failure_code, fix.failure_retryable = code, False
+        await self._finish(fix, to=FAILED, code=code, now=now)
+        logger.warning("gmb_fix.claim_refused", extra={"fix_id": str(fix.id), "fix_kind": fix.fix_kind, "code": code})
+
+    def _execution_identity(self, fix: GmbAuditFix, location) -> tuple[ResourceKeyring, str]:
+        """Execution re-check of the profile identity against the location as re-read by `_context` (step 2),
+        before any Google call: the keyring, and the live canonical resource."""
+        try:
+            keyring = ResourceKeyring.from_settings(self._s)
+        except ResourceKeyConfigError:
+            raise _Requeue("resource_keys_unavailable", timedelta(minutes=5), consume_attempt=False) from None
+        try:
+            canonical = canonical_location_resource(location.google_location_resource)
+            stored = stored_resource_key(fix.resource_key, fix.resource_key_version)
+            if stored is not None and not keyring.matches(canonical, stored):
+                raise _Fail(RESOURCE_CHANGED)
+        except InvalidLocationResource:
+            raise _Fail(LOCATION_IDENTITY_INVALID) from None
+        except ResourceKeyConfigError:
+            raise _Requeue("resource_keys_unavailable", timedelta(minutes=5), consume_attempt=False) from None
+        return keyring, canonical
+
+    # ======================================================================== M2.4: the checked claim
+    async def _check_unresolved_writes(self, fix: GmbAuditFix, raw, obs: Observation, *, keyring: ResourceKeyring,
+                                       canonical: str, now: datetime) -> None:
+        """Called after the candidate's own fresh read showed its base value (Match.BEFORE), before anything is
+        validated or written. While a W5 fix of this profile and field exists:
+          * before its gate -> requeue, nothing written, no attempt used (the claim should have held it back);
+          * gate open -> the CHECKED CLAIM: this read must show the profile's identity, a readable pending flag and
+            no pending edits. Pending edits -> requeue (6 h, no attempt used) and, past the W5 fix's escalation
+            horizon, `manual_resolution_required`; an ambiguous read -> requeue (30 min, no attempt used).
+        Nothing else is consulted: no cached read, no proposal-time snapshot, no other account's reconciliation."""
+        other = aliased(GmbAuditFix)
+        same_profile = _same_profile(other, location_id=fix.gmb_location_id, key_pairs=self._key_pairs(keyring, canonical))
+        unresolved = (await self._db.execute(select(
+            other.id, _w5_gate_open(other, now).label("gate_open"), _pending_origin(other).label("pending_origin"),
+            other.google_request_started_at, other.pending_recheck_until).where(
+            same_profile, other.id != fix.id, other.update_mask == fix.update_mask,
+            _unreadable_unresolved(other)))).all()
+        if not unresolved:
+            return
+        if not all(row.gate_open for row in unresolved):
+            raise _Requeue("write_unresolved", timedelta(minutes=5), consume_attempt=False)
+        verdict = self._checked_read(raw, obs, canonical)
+        if verdict == "ambiguous":
+            logger.warning("gmb_fix.checked_claim_ambiguous", extra={"fix_id": str(fix.id), "fix_kind": fix.fix_kind})
+            raise _Requeue("checked_claim_ambiguous", CHECKED_CLAIM_AMBIGUOUS_DELAY, consume_attempt=False)
+        if verdict == "pending":
+            for row in unresolved:
+                horizon = (row.pending_recheck_until if row.pending_origin
+                           else row.google_request_started_at + UNKNOWN_ORIGIN_ESCALATION)
+                if horizon is not None and now >= horizon:
+                    await self._escalate(row.id, fix, now)
+            logger.warning("gmb_fix.checked_claim_pending_edits", extra={"fix_id": str(fix.id),
+                                                                         "fix_kind": fix.fix_kind})
+            raise _Requeue("checked_claim_pending_edits", CHECKED_CLAIM_PENDING_DELAY, consume_attempt=False)
+
+    @staticmethod
+    def _checked_read(raw, obs: Observation, canonical: str) -> str:
+        """"clear" only when the read names this profile, carries a `metadata` object whose `hasPendingEdits` is
+        absent (Google omits a false flag) or a boolean false, and the kind saw no pending edits; "pending" when
+        edits are pending; "ambiguous" for anything else — never read as clear."""
+        if not isinstance(raw, dict):
+            return "ambiguous"
+        try:
+            if canonical_location_resource(raw.get("name")) != canonical:
+                return "ambiguous"
+        except InvalidLocationResource:
+            return "ambiguous"
+        metadata = raw.get("metadata")
+        if not isinstance(metadata, dict):
+            return "ambiguous"
+        flag = metadata.get("hasPendingEdits", False)
+        if not isinstance(flag, bool):
+            return "ambiguous"
+        return "pending" if flag or obs.pending else "clear"
+
+    async def _escalate(self, w5_id: uuid.UUID, waiting: GmbAuditFix, now: datetime) -> None:
+        """The W5 write still can't be told apart from pending edits after its horizon: an operator must resolve it
+        (M2.5). Logged every time (ids only); one `manual_resolution_required` event on the W5 fix, its status
+        unchanged. Nothing is released."""
+        logger.error("gmb_fix.manual_resolution_required", extra={"fix_id": str(w5_id), "waiting_fix_id": str(waiting.id),
+                                                                  "fix_kind": waiting.fix_kind})
+        recorded = await self._db.scalar(select(exists().where(
+            GmbAuditFixEvent.fix_id == w5_id, GmbAuditFixEvent.code == MANUAL_RESOLUTION_REQUIRED)))
+        if not recorded:
+            status = await self._db.scalar(select(GmbAuditFix.status).where(GmbAuditFix.id == w5_id))
+            self._db.add(GmbAuditFixEvent(fix_id=w5_id, from_status=status, to_status=status, actor=ACTOR_SYSTEM,
+                                          code=MANUAL_RESOLUTION_REQUIRED))
+            await self._db.flush()
 
     async def _stale_superseded(self, fix: GmbAuditFix, superseding: uuid.UUID, now: datetime) -> None:
         """No Google read or write: the owner reviews a new proposal against the field as it is now."""
@@ -640,6 +915,7 @@ class FixExecutor:
         if fix.update_mask != kind.update_mask:
             raise _Fail("mask_invalid")
         location, account = await self._context(fix, now)
+        keyring, canonical = self._execution_identity(fix, location)  # M2.4: before any Google call
         bare = _bare_location_resource(location.google_location_resource)
         state = {"token": await self._token(account)}
 
@@ -659,6 +935,8 @@ class FixExecutor:
             fix.failure_code = "google_value_changed"
             await self._finish(fix, to=STALE, code="google_value_changed", now=now)
             return
+        # M2.4: a W5 write of this profile and field -> only a checked claim may go on (never written otherwise).
+        await self._check_unresolved_writes(fix, raw, obs, keyring=keyring, canonical=canonical, now=now)
         try:
             valid = await kind.validate(fix, raw, location=location, context_repo=self._contexts,
                                         owner_service_repo=self._owner_services, redis=self._redis,

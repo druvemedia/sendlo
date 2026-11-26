@@ -24,6 +24,7 @@ from app.core.config import get_settings
 from app.core.redis import redis_client
 from app.db.session import database
 from app.services.ai.remote_provider_config import shared_provider_config_cache
+from app.services.fix.resource_key import ResourceKeyConfigError, check_resource_key_config_at_startup
 from sendlo_shared.app_factory import create_app
 from app.core.log_privacy import configure_gmb_logging
 from sendlo_shared.logging import get_logger
@@ -35,6 +36,14 @@ logger = get_logger("gmb-service.health")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # GMB-AUTOFIX M2.1: with GMB_FIX_ENABLED or GMB_SERVICES_FIX_ENABLED on, the dedicated resource-key secret must
+    # be complete and consistent, or the API does not start (fail closed; nothing has been opened yet). With both
+    # flags off nothing is required. The error names a reason code, never a secret.
+    try:
+        check_resource_key_config_at_startup(settings)
+    except ResourceKeyConfigError as exc:
+        logger.critical("gmb_fix.resource_key_config_invalid", extra={"reason": exc.code})
+        raise
     # AI-COMMON-5: best-effort warm-up so `peek_usable` (used by the
     # zero-network-call health check above) has something to report on
     # the very first request rather than always reading "cold" until the

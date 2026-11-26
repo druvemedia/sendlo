@@ -723,6 +723,14 @@ class Settings(BaseServiceSettings):
     # P2 description fixes behave exactly as before whatever this is. Enabling it is a separately authorised
     # release step (P3.10), like GMB_FIX_ENABLED.
     gmb_services_fix_enabled: bool = Field(default=False, alias="GMB_SERVICES_FIX_ENABLED")
+    # --- GMB-AUTOFIX M2.1: dedicated, versioned secret for Google location resource keys
+    # (`app/services/fix/resource_key.py`, which documents the format and the two-phase rotation). NO default and no
+    # fallback: with GMB_FIX_ENABLED or GMB_SERVICES_FIX_ENABLED on, a missing or invalid value stops API startup and
+    # refuses proposal creation; with both off nothing is required. Never reuse TOKEN_ENCRYPTION_KEY.
+    #   GMB_FIX_RESOURCE_KEY_SECRETS="v1:<urlsafe-base64, >= 32 bytes>[,v2:<...>]"
+    #   GMB_FIX_RESOURCE_KEY_CURRENT="v1"
+    gmb_fix_resource_key_secrets: SecretStr = Field(default=SecretStr(""), alias="GMB_FIX_RESOURCE_KEY_SECRETS")
+    gmb_fix_resource_key_current: str = Field(default="", alias="GMB_FIX_RESOURCE_KEY_CURRENT")
     # AI proposals per location per UTC calendar month. Every provider call counts (failures and regenerations
     # included); owner-written text, owner edits, approval and execution never do. 0 disables AI proposals.
     gmb_fix_proposals_per_location_per_month: int = Field(

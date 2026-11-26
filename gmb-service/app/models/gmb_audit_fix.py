@@ -21,7 +21,7 @@ deleted (detached) identity and any new identity both see nothing.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, text
+from sqlalchemy import CHAR, CheckConstraint, DateTime, ForeignKey, Index, Integer, SmallInteger, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -68,6 +68,32 @@ ACTOR_WORKER = "WORKER"
 ACTOR_SYSTEM = "SYSTEM"
 
 _ACTIVE_SQL = "status IN (" + ", ".join(f"'{s}'" for s in ACTIVE_STATUSES) + ")"
+
+#: M2.2 CHECK constraints (identical to migration 4bb17dfc6184; a test asserts they match the migrated database).
+MANUAL_RESOLUTIONS = ("applied", "not_applied")
+_M2_CHECKS = (
+    ("ck_gmb_audit_fixes_resource_key_format", "resource_key IS NULL OR resource_key ~ '^[0-9a-f]{64}$'"),
+    ("ck_gmb_audit_fixes_resource_key_version_range",
+     "resource_key_version IS NULL OR resource_key_version BETWEEN 1 AND 9999"),
+    ("ck_gmb_audit_fixes_resource_key_pair", "(resource_key IS NULL) = (resource_key_version IS NULL)"),
+    ("ck_gmb_audit_fixes_manual_resolution_value",
+     "manual_resolution IS NULL OR manual_resolution IN ('applied', 'not_applied')"),
+    ("ck_gmb_audit_fixes_manual_evidence_ref_format",
+     "manual_evidence_ref IS NULL OR manual_evidence_ref ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{2,63}$'"),
+    ("ck_gmb_audit_fixes_manual_reason_format",
+     "manual_reason IS NULL OR manual_reason ~ '^[a-z][a-z0-9_]{2,47}$'"),
+    ("ck_gmb_audit_fixes_manual_all_or_none",
+     "(manual_resolution IS NULL AND manual_resolved_at IS NULL AND manual_requested_by IS NULL "
+     "AND manual_approved_by IS NULL AND manual_evidence_ref IS NULL AND manual_observed_at IS NULL "
+     "AND manual_reason IS NULL) OR "
+     "(manual_resolution IS NOT NULL AND manual_resolved_at IS NOT NULL AND manual_requested_by IS NOT NULL "
+     "AND manual_approved_by IS NOT NULL AND manual_evidence_ref IS NOT NULL AND manual_observed_at IS NOT NULL "
+     "AND manual_reason IS NOT NULL)"),
+    ("ck_gmb_audit_fixes_manual_two_people",
+     "manual_requested_by IS NULL OR manual_approved_by IS NULL OR manual_requested_by <> manual_approved_by"),
+    ("ck_gmb_audit_fixes_manual_observed_before_resolved",
+     "manual_observed_at IS NULL OR manual_resolved_at IS NULL OR manual_observed_at <= manual_resolved_at"),
+)
 
 
 class GmbAuditFix(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -134,6 +160,25 @@ class GmbAuditFix(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     metadata_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+    # --- GMB-AUTOFIX M2.2 (migration 4bb17dfc6184): cross-account coordination. M2.3 records the key, M2.4's claims
+    # coordinate on it; the manual-resolution columns are not read or written yet (M2.5). Never in an API response.
+    # NULL on every fix created before M2.3.
+    # The keyed pseudonym of the Google location (HMAC-SHA256, `app.services.fix.resource_key`): exactly 64 lowercase
+    # hex characters, never the raw identifier; version 1..9999 of the secret it was derived with. Both or neither.
+    resource_key: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
+    resource_key_version: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    # Two-person manual resolution of a write that may be on Google but can no longer be read (all NULL, or all
+    # set): the outcome, when it was recorded, the requesting and approving administrators (distinct admin-service
+    # user ids), an evidence REFERENCE (an identifier, never profile content), when the evidence was observed and a
+    # reason code.
+    manual_resolution: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    manual_resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    manual_requested_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    manual_approved_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    manual_evidence_ref: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    manual_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    manual_reason: Mapped[str | None] = mapped_column(String(48), nullable=True)
+
     __table_args__ = (
         # One active fix per Action Center item.
         Index("uq_gmb_audit_fixes_active_action", "action_id", unique=True, postgresql_where=text(_ACTIVE_SQL)),
@@ -148,6 +193,11 @@ class GmbAuditFix(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Index("ix_gmb_audit_fixes_owner_location", "user_id", "gmb_location_id", "created_at"),
         Index("ix_gmb_audit_fixes_content_expires_at", "content_expires_at"),
         Index("ix_gmb_audit_fixes_metadata_expires_at", "metadata_expires_at"),
+        # M2.2: one EXECUTING fix per stored resource key, across accounts and location rows (NULL keys exempt).
+        Index("uq_gmb_audit_fixes_executing_resource", "resource_key", unique=True,
+              postgresql_where=text("status = 'EXECUTING' AND resource_key IS NOT NULL")),
+        Index("ix_gmb_audit_fixes_resource", "resource_key", "update_mask", "status"),
+        *(CheckConstraint(condition, name=name) for name, condition in _M2_CHECKS),
     )
 
 

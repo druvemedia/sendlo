@@ -49,6 +49,7 @@ from app.models.gmb_audit_fix import (
 from app.services.audit.catalog import CATALOG_BY_ID
 from app.services.fix.description import FactsUnavailable, normalize, validation_facts
 from app.services.fix.entitlement import require_paid_plan
+from app.services.fix.resource_key import ResourceKey, key_columns
 from app.services.fix.service import FactsUnavailableException, _conflict
 from app.services.fix.service_merge import (
     MAX_NEW_SERVICES,
@@ -492,17 +493,24 @@ class GmbServicesFixService:
                       idempotency_key: str | None = None) -> GmbAuditFix:
         p2 = self._p2
         self._require_enabled()
+        # GMB-AUTOFIX M2.1: no new proposal without a valid resource-key configuration (existing refusal code).
+        disabled = {"code": "SERVICES_FIX_DISABLED",
+                    "message": "Fixing your Google services from Sendlo isn't switched on yet."}
+        keyring = p2._require_resource_keys(**disabled)
         self._check_selection(selection)
         action = await p2._actions.get_owned(action_id=action_id, user_id=user_id)
         if action is None:
             raise NotFoundException("Action not found")
         now = datetime.now(timezone.utc)
         location, account = await p2._eligible_location(user_id=user_id, location_id=action.gmb_location_id, now=now)
+        resource_key = p2._location_key(keyring, location)  # M2.3: before any Google call
         if idempotency_key:
             existing = await p2._fixes.get_by_idempotency(user_id=user_id, key=idempotency_key)
             if existing is not None:
                 if existing.action_id != action_id:
                     raise _conflict("This idempotency key was already used for another request.", "IDEMPOTENCY_KEY_REUSED")
+                # M2.3: the original proposal, unchanged, and only while it describes the current Google profile.
+                p2._require_same_identity(keyring, existing, location, **disabled)
                 return await p2.get(user_id=user_id, fix_id=existing.id)
         if action.check_id not in SERVICES_CHECKS:
             raise _conflict("Sendlo can't fix this item's services.", "FIX_NOT_AVAILABLE")
@@ -552,7 +560,7 @@ class GmbServicesFixService:
 
         fix = self._new_fix(user_id=user_id, action=action, location_id=location.id, now=now,
                             source=SOURCE_AI if requests else SOURCE_OWNER, before_items=base.state.items,
-                            fingerprint=base.fingerprint, idempotency_key=idempotency_key)
+                            fingerprint=base.fingerprint, idempotency_key=idempotency_key, resource_key=resource_key)
         if not requests:
             change = ServicesChange(additions=tuple(additions), fills=tuple(DescriptionFill(f.index, f.description)
                                                                             for f in fills))
@@ -568,9 +576,11 @@ class GmbServicesFixService:
         await self._finish_generation(fix, outcome, additions=additions, fills=fills, base=base, facts=facts)
         return fix
 
-    def _new_fix(self, *, user_id, action, location_id, now, source, before_items, fingerprint, idempotency_key):
+    def _new_fix(self, *, user_id, action, location_id, now, source, before_items, fingerprint, idempotency_key,
+                 resource_key: ResourceKey):
         s = self._s
         return GmbAuditFix(
+            **key_columns(resource_key),  # M2.3: key + version, together, from the row's creation on
             id=uuid.uuid4(), user_id=user_id, gmb_location_id=location_id, action_id=action.id,
             source_audit_id=action.last_audit_id, check_id=action.check_id, fix_kind=FIX_KIND_SERVICE_ITEMS,
             status=GENERATING if source == SOURCE_AI else PROPOSED, version=1, proposal_source=source,

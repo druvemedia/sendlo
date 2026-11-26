@@ -6,10 +6,12 @@ NO test using these ever reaches Google: every profile read and write goes to `F
 from __future__ import annotations
 
 import copy
+import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import select, update
 
 import app.api.deps as deps
@@ -30,7 +32,12 @@ from tests.test_gmb_audit_api import API, _auth_header, _cleanup, _seed  # noqa:
 
 NOW = datetime.now(timezone.utc)
 CURRENT = "Skyra Dental is a dentist in Badlapur."
-ENABLED = get_settings().model_copy(update={"gmb_fix_enabled": True, "gmb_fix_ai_provider": "template"})
+# GMB-AUTOFIX M2.1: proposals need a valid resource-key configuration while a fix flag is on. A random, test-only
+# secret per test run — never a committed value.
+TEST_RESOURCE_KEY = {"gmb_fix_resource_key_secrets": SecretStr(f"v1:{secrets.token_urlsafe(32)}"),
+                     "gmb_fix_resource_key_current": "v1"}
+ENABLED = get_settings().model_copy(update={"gmb_fix_enabled": True, "gmb_fix_ai_provider": "template",
+                                            **TEST_RESOURCE_KEY})
 
 
 class FixFakeGoogle(FakeGoogleBusinessProfileClient):

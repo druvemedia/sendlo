@@ -491,6 +491,67 @@ replaces the test that asserted the old requeue-and-resend.
 
 **Still open:** F2, F3 and F4 (P3.7.1 section) are unchanged by this phase.
 
+## M2.4: cross-account claim coordination and W5 safety (both kinds)
+
+The P3.7.2 rules now apply per Google **profile**, not per `gmb_locations` row. Operator view: runbook §3.2. Code:
+`executor.py` module docstring and `claim_due`.
+
+- **Matching** (`_same_profile`): the same location row, or a stored `resource_key` equal to the candidate's live
+  resource under that fix's own version. Digests are computed for every accepted version (`candidate_keys`). Only
+  keys, statuses, hashes and timestamps are compared: no proposal content, and no other row's Google resource. The
+  batch pre-filter uses same row, or identical stored key and version; cross-version matches are found under the
+  locks.
+- **Locks and transaction boundary.** Per candidate, in one savepoint of the claim transaction:
+  1. the fix row (`FOR UPDATE SKIP LOCKED`, from the batch select);
+  2. the location row (`FOR NO KEY UPDATE SKIP LOCKED`, unchanged);
+  3. the live identity read from that locked row;
+  4. `pg_try_advisory_xact_lock(hashtextextended('gmb-fix-resource:' || canonical, 0))`;
+  5. blockers, then supersession, then `EXECUTING`.
+
+  Every lock is non-waiting, so no lock wait or deadlock is possible. Behaviour verified on PostgreSQL 16:
+  - a rolled-back savepoint releases its advisory lock at once;
+  - a released savepoint keeps it until the claim transaction commits, when the `EXECUTING` row becomes visible
+    and takes over;
+  - rollback and a dropped connection release everything.
+
+  The lock is transaction-scoped only, so it is safe with the asyncpg pool. No pooler is deployed (none in any
+  compose file).
+- **Fail closed.**
+  - No claims at all without a valid keyring that loads every version stored on any fix (`_claim_keyring`).
+    This is deliberately conservative: retiring a version needs every row keyed with it gone, which is a 12-month
+    metadata expiry or a future retirement procedure.
+  - At claim, a candidate with no live identity, an invalid one, or a mismatched stored key ends `FAILED`
+    (`LOCATION_CONTENT_EXPIRED` / `location_identity_invalid` / `resource_changed`) without a Google call. The same
+    identity check runs again in `_execute`, before the token or any Google call.
+- **W5** (`_unreadable_unresolved`): the write marker is set, and one of:
+  - `FAILED outcome_unverifiable_*`;
+  - `FAILED pending_review_timeout`;
+  - `FAILED` reached from `UNKNOWN` / `ACCEPTED_PENDING_GOOGLE`, except `write_not_applied`, `attempts_exhausted`
+    and `readback_mismatch`;
+  - `CANCELLED` reached from `EXECUTING` / `UNKNOWN` / `ACCEPTED_PENDING_GOOGLE`.
+
+  Origin is "pending" when a deadline is recorded or the event log shows `ACCEPTED_PENDING_GOOGLE`. Gates:
+  - unknown-origin: marker + 24 h;
+  - pending-origin: the recorded `pending_recheck_until`. With none recorded there is no gate.
+
+  Before its gate, a W5 fix is a same-field blocker. W5 always counts as "may be applied" (`CANCELLED` was added to
+  `_maybe_applied`).
+- **Checked claim** (`_check_unresolved_writes`, after the candidate's own read showed its base): with an open-gate
+  W5 fix on the profile and field, the read must name this profile and carry a `metadata` object whose
+  `hasPendingEdits` is absent or boolean false.
+  - Pending edits: requeue for 6 h, no attempt used. Past the horizon (unknown-origin marker + 30 d; pending-origin
+    its deadline), also `manual_resolution_required`.
+  - Anything else: `checked_claim_ambiguous`, requeue for 30 min.
+
+  The pending check applies only here (decision 4 unchanged).
+- **Behaviour change (intended).** A W5 fix on the same location used to make a same-base waiting fix `STALE` at
+  once. It now first blocks until its gate. The P3.7.2 and P3.7.4 tests asserting the old order were updated.
+- **Not consumed: manual-resolution records.** They need write-once enforcement, which is M2.5. A complete,
+  constraint-valid record releases nothing (tested).
+- **Known limit: legacy fixes.** A legacy (NULL-key) fix on another row of the same profile isn't matched. Matching
+  it would need that row's Google resource, which coordination must not read. Such fixes exist only in test
+  databases.
+
 ## Google API notes
 
 - Google's `locations.patch` reference doesn't say whether `updateMask=serviceItems` replaces or merges the list.

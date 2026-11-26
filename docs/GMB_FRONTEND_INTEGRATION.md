@@ -2348,7 +2348,7 @@ Backend rules: [`GMB_AUDIT_ARCHITECTURE.md`](GMB_AUDIT_ARCHITECTURE.md) §14.
 
 | Method | Path | Body | Success | Errors |
 |---|---|---|---|---|
-| POST | `/gmb/actions/{action_id}/fixes` (+ optional `Idempotency-Key`) | `{source: "AI"\|"OWNER", text?}` | 201 `{fix, quota, created}` (replay → 200) | 403 `PLAN_REQUIRED` (AI); 409 `FIX_DISABLED`, `FIX_NOT_AVAILABLE`, `FIX_ALREADY_ACTIVE`, `ACCOUNT_DISCONNECTED`, `LOCATION_CONTENT_EXPIRED`, `PROFILE_NOT_VERIFIED`, `AI_UNAVAILABLE`, `GOOGLE_AUTH_FAILED`; 422 description rules; 429 `PROPOSAL_LIMIT_REACHED` (`limit`, `resets_at`); 502 `FACTS_UNAVAILABLE` (Google's profile couldn't be read to check the text; nothing saved); 503 `ENTITLEMENT_UNAVAILABLE` |
+| POST | `/gmb/actions/{action_id}/fixes` (+ optional `Idempotency-Key`) | `{source: "AI"\|"OWNER", text?}` | 201 `{fix, quota, created}` (replay → 200) | 403 `PLAN_REQUIRED` (AI); 409 `FIX_DISABLED`, `FIX_NOT_AVAILABLE`, `FIX_ALREADY_ACTIVE`, `ACCOUNT_DISCONNECTED`, `LOCATION_CONTENT_EXPIRED`, `PROFILE_NOT_VERIFIED`, `AI_UNAVAILABLE`, `GOOGLE_AUTH_FAILED`, `LOCATION_IDENTITY_INVALID` (the location's Google identity couldn't be confirmed — re-open the locations list), `RESOURCE_CHANGED` (an idempotent replay or regeneration whose fix was made for a different Google profile than the location now points to — make a new proposal); 422 description rules; 429 `PROPOSAL_LIMIT_REACHED` (`limit`, `resets_at`); 502 `FACTS_UNAVAILABLE` (Google's profile couldn't be read to check the text; nothing saved); 503 `ENTITLEMENT_UNAVAILABLE` |
 | GET | `/gmb/fixes/{fix_id}` | — | fix | 404 |
 | GET | `/gmb/locations/{location_id}/fixes?page=&page_size=` | — | fixes, newest first | 404 |
 | GET | `/gmb/locations/{location_id}/fix-quota` | — | `{used, limit, remaining, resets_at}` | 404 |
@@ -2377,7 +2377,13 @@ Backend rules: [`GMB_AUDIT_ARCHITECTURE.md`](GMB_AUDIT_ARCHITECTURE.md) §14.
   `proposed_value_hash`): a regenerated, replaced or edited proposal must start unticked.
 - Poll while `in_progress`.
 - Say "Live on Google" only for `APPLIED`. `ACCEPTED_PENDING_GOOGLE` means "waiting for Google's review".
-- `STALE` means the description changed on Google and Sendlo did not overwrite it.
+- `STALE` means the description changed on Google and Sendlo did not overwrite it. With `failure_code =
+  "base_superseded"` the change may also come from another Sendlo account connected to the same Google profile;
+  that account's fix is never shown.
+- `FAILED` with `execution.failure_code` `resource_changed` (the location now points to a different Google profile)
+  or `location_identity_invalid`: nothing was sent to Google. Re-open the locations list, then make a new proposal.
+- An `APPROVED` fix can keep waiting while another write to the same Google profile, possibly made through another
+  Sendlo account, is still unresolved. Nothing is sent meanwhile.
 - `REVERTED_BY_GOOGLE` is never re-sent.
 - `GOOGLE_AUTH_FAILED` (a 409 on any request, or `execution.failure_code = "google_auth_failed"`) is a
   reconnect-required state: offer Reconnect Google and refetch accounts.
