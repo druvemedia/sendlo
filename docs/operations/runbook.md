@@ -501,7 +501,7 @@ creator/public deletion endpoint and the hosted page return 404.
 
   | State | What it means | What resolves it |
   |---|---|---|
-  | `UNKNOWN` | Google may have applied the write | Resolved by READING only, never by re-sending |
+  | `UNKNOWN` | Google may have applied the write (a timeout, or a read-back still showing the original text) | Resolved by READING only, never by re-sending: `APPLIED` when the new text appears, `FAILED write_not_applied` if it hasn't 24 h after the write started (P3.7.4; descriptions used to be re-sent). Other description fixes of the location wait meanwhile (P3.7.2) |
   | `ACCEPTED_PENDING_GOOGLE` | Google is reviewing the edit | Rechecked for up to 30 days, then `FAILED pending_review_timeout` |
   | `EXECUTING` older than `GMB_FIX_CLAIM_TTL_SECONDS` | The worker died | Re-queued, or moved to `UNKNOWN` if the write marker was set |
 
@@ -515,6 +515,10 @@ creator/public deletion endpoint and the hosted page return 404.
 - **Crashed reconciliation (P3.7.1, all fix kinds):** a reconciliation that raises unexpectedly is logged as
   `gmb_fix.reconcile_crashed` and its next read is pushed back (`reconcile_crashed` event; 5 min doubling to 6 h),
   so it can't keep the worker busy or hold up other fixes. Repeated crashes of one fix are a defect: escalate.
+- **One write per location (P3.7.2, all fix kinds):** while any fix of a location is `EXECUTING`, or one is `UNKNOWN`
+  / `ACCEPTED_PENDING_GOOGLE`, other fixes of that location (for the latter: of the same field) wait, `APPROVED` and
+  due. A fix approved against a value another possibly-applied fix replaced goes `STALE` `base_superseded` with no
+  Google call. Details: [staging runbook §3.1](gmb-services-fix-staging-runbook.md#31-one-write-per-location-at-a-time-enforced-p372).
 
 ## 6. Cross-cutting behaviour on-call should know
 

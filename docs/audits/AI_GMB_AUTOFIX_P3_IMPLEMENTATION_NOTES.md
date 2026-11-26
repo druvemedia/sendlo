@@ -41,7 +41,9 @@ The P3.10 release gate (deploy, live run on a Sendlo-owned test profile, flag on
 | P3.4 | Proposals and AI descriptions (`app/services/fix/service_proposals.py`) | Done (commit `7256323`) |
 | P3.5 | API and owner approval (`app/api/v1/service_fixes.py`, `app/schemas/service_fix.py`) | Done (commit `219d105`) |
 | P3.6 | Execution and worker integration (`service_kind.py`, `registry.py`, executor hooks, scheduler) | Done (commit `e71b8ae`); flags off, no live execution |
-| P3.7.1 | Audit F1: reconciliation crash safety; [staging runbook](../operations/gmb-services-fix-staging-runbook.md) | Implemented, uncommitted; flags off |
+| P3.7.1 | Audit F1: reconciliation crash safety; [staging runbook](../operations/gmb-services-fix-staging-runbook.md) | Done (commit `1d209de`); flags off |
+| P3.7.2 | Per-location write concurrency, both kinds (same-field blocking, superseded base, pre-write claim check) | Implemented, uncommitted; flags off |
+| P3.7.4 | Audit M1: descriptions no longer requeue/re-send after an unchanged read-back (decision B for both kinds) | Implemented, uncommitted; flags off |
 | P3.7 – P3.10 | Deletion reporting (F2), web, docs, release gate | Not started |
 
 ## The P3.5 API contract
@@ -269,7 +271,7 @@ nothing new. Approval itself still schedules nothing.
 
 **State transitions.**
 - APPROVED → EXECUTING: the claim takes the shared one-EXECUTING-fix-per-location index (covering both kinds),
-  skips locked rows, and adds one attempt.
+  skips locked rows, and adds one attempt. Since P3.7.2 it also applies the per-location guard described below.
 - Before any write, a fresh services read is fingerprint-checked against the approved list. Then:
   - a changed list → **STALE**;
   - not editable → **FAILED** `service_list_not_editable`;
@@ -364,9 +366,130 @@ Tests: `tests/test_gmb_fix_reconcile_safety.py`. Operations:
 - F2: the deletion report counts services fixes as description fixes and omits `readback_mismatch`.
 - F3: a pending-state mismatch is labelled `REVERTED_BY_GOOGLE`.
 - F4: a context failure during reconciliation ends plain `FAILED`.
-- New observation: the active-fix guard is per Action Center item, so two services fixes for one location can be in
-  flight at once. Whether that is safe depends on what Google's read returns during a pending review, which is
-  unverified (P3.10).
+- The per-location concurrency gap observed here was investigated and fixed in P3.7.2 (next section).
+
+## P3.7.2: per-location write concurrency (both kinds)
+
+**What already held.** The Google write itself was one per location: the partial unique index
+`uq_gmb_audit_fixes_executing_location` (`gmb_location_id WHERE status = 'EXECUTING'`, migration `f7c2a9d4e1b6`) is
+enforced atomically by Postgres for both kinds, and `claim_due` skips a fix whose claim violates it. The active-fix
+index `uq_gmb_audit_fixes_active_action` is per Action Center item, and up to 7 services checks and 7 description
+checks can each have a fix on one location.
+
+**The gap.** The slot was released as soon as a fix left `EXECUTING`, including into `UNKNOWN` (its write may still
+land) and `ACCEPTED_PENDING_GOOGLE` (Google is reviewing it and, as `_apply_observation` already allows, may keep
+showing the old value). Both kinds replace a whole field (`serviceItems`, `profile.description`), so:
+
+1. fixes A and B for one location and field are approved against the same value V;
+2. A is written and ends `ACCEPTED_PENDING_GOOGLE` (or `UNKNOWN`); the `EXECUTING` slot is free;
+3. next pass, B is claimed, reads V (a `BEFORE` match: `_execute` doesn't consider `pending`), and writes "V + B",
+   replacing A's submission (or being replaced by A's delayed one). Both could report success while one owner-approved
+   change is lost.
+
+The two fields are independent: a services write never touches the description, and the reverse.
+
+**The guard (no migration; `FixExecutor.claim_due`).**
+- Any `EXECUTING` fix blocks every other claim at its location (as before).
+- An `UNKNOWN` / `ACCEPTED_PENDING_GOOGLE` fix blocks claims of fixes with the **same `update_mask`** at its location.
+- **Superseded base.** A candidate is moved to `STALE` with code `base_superseded` (event actor SYSTEM; log
+  `gmb_fix.base_superseded` with `superseded_by`) and **no Google read or write** when another fix at the same
+  location with the same `update_mask` and the same non-null `before_hash` may have its write on Google:
+  `google_request_started_at` set and status `EXECUTING`, `UNKNOWN`, `ACCEPTED_PENDING_GOOGLE` or `APPLIED`, or
+  `FAILED` with `readback_mismatch` / `pending_review_timeout` / `outcome_unverifiable_*`, or `FAILED` after having
+  been `UNKNOWN` / `ACCEPTED_PENDING_GOOGLE` (from the event log; this covers F4-style context failures). Never
+  `write_not_applied` or `attempts_exhausted`, and never a definitive rejection of the write itself (`FAILED`
+  straight from `EXECUTING`), `REVERTED_BY_GOOGLE` or `STALE`. The other fix must also not have finished before the
+  candidate last saw its base, so a base seen again later (the field went back to it) stays valid. That time is the
+  approval for services (`base_verified_at_approval`: approval re-reads Google and checks the fingerprint) and the
+  proposal for descriptions (P2 approval doesn't re-read).
+- **Order (P3.7.2.1): blockers first, then supersession.** A candidate blocked by an `EXECUTING` fix or by a
+  same-field `UNKNOWN` / `ACCEPTED_PENDING_GOOGLE` fix waits, `APPROVED` and due, and is never made `STALE` on that
+  account. Only once nothing blocks it is supersession checked. So an unresolved earlier write that later proves
+  `write_not_applied` lets the candidate proceed; one that proves applied (`APPLIED`, or a `FAILED` outcome that may
+  be on Google) makes it `STALE base_superseded` then. The supersession criteria are unchanged; with blockers first,
+  their `EXECUTING` / `UNKNOWN` / `ACCEPTED_PENDING_GOOGLE` branches can no longer decide a claim for the same field.
+- **Atomicity.** The candidate query filters out blocked fixes (`NOT EXISTS`, so they take no batch slot and can't
+  starve other locations or fields). For each candidate, inside its savepoint, the claim takes the location row with
+  `SELECT … FOR NO KEY UPDATE SKIP LOCKED` (`GmbAuditFixRepository.try_lock_location_for_claim`), then re-runs the
+  blocking check, then the supersession check, and only then moves the fix to `EXECUTING`. Claims of one location are serialised by that lock; under READ COMMITTED each
+  re-check sees every claim committed before the lock was granted. `EXECUTING` is only entered here, and `UNKNOWN` /
+  `ACCEPTED_PENDING_GOOGLE` only from the same row's `EXECUTING`, so no other path can create a blocker. The index
+  stays as the backstop.
+- **No waits, no deadlocks.** Fix rows and the location row are both taken with `SKIP LOCKED`: a busy location is
+  "not now", tried next pass. `FOR NO KEY UPDATE` still conflicts with `lock_location` (P2 quota) and other claims,
+  but not with inserts whose foreign key references the location.
+- **Release.** The lock is a transaction-scoped row lock: the claim's commit or rollback, or a dropped connection,
+  releases it. Nothing durable is held, so a crash leaks nothing. The logical "lock" is the fixes' own statuses: a
+  lease that died after its write started is swept to `UNKNOWN` and keeps blocking its field; one that died before
+  goes back to `APPROVED` and releases the location.
+- **Reconciliation** is unchanged: read-only, lock-free, and it runs while another fix of the location executes.
+
+**Pre-write claim check (`_execute`).** The commit of `google_request_started_at` releases the row lock until the
+row is re-locked. Within that window, the lease sweep could move a fix whose lease had expired to `UNKNOWN`, and the
+worker would still have written. Now, after the re-lock, the worker writes only if the fix is still `EXECUTING`
+with its own claim token; otherwise it touches nothing and logs `gmb_fix.claim_lost_before_write` (the lease sweep
+recovered it, its claim was replaced, or account deletion cancelled it). It also re-checks the kind's flag against
+the settings the worker is running with. Those settings are read once per process (`get_settings()` is cached), so
+changing a flag takes effect only after the worker restarts; a runtime toggle does not requeue work that is already
+in flight. The check matters only for a settings object swapped in-process (tests): such a fix is requeued with the
+marker reset, because nothing was sent.
+
+**P2 effect.** A single description fix behaves as before (until P3.7.4, next section). With two or more description
+fixes on one location, the next one now waits while an earlier one is unresolved, or goes `STALE base_superseded`
+when its base was replaced, instead of overwriting it.
+
+**No migration, no API change, no flag, consent or quota change.** `base_superseded` is a new value of the existing
+free-form `failure_code`, on the existing `STALE` status.
+
+Tests: `tests/test_gmb_fix_location_concurrency.py`.
+
+**Still unverified (P3.10):** what Google's read returns during a pending review. The guard doesn't rely on it.
+
+**A waiting fix can expire.** Its content window (≤ 30 days from its proposal) keeps running while it waits. Behind an
+`ACCEPTED_PENDING_GOOGLE` fix it may wait up to the 30-day review window and end `EXPIRED content_expired` (no Google
+call). Recovery is a new proposal by the owner once the blocker has finished; an AI proposal costs one unit, as any
+proposal does. Waiting itself consumes nothing. See the staging runbook §3.1.
+
+## P3.7.4: P2 ambiguous-write requeue race (audit finding M1)
+
+**Root cause.** For descriptions, `rewrite_if_unchanged` was absent (the original P2 rule, True): after a write
+whose read-back still showed the original text — an ambiguous write reconciled from `UNKNOWN`, or even a 200 whose
+effect wasn't visible yet — `_apply_observation` called `_requeue`, which moved the fix back to `APPROVED` and
+cleared `google_request_started_at`. That erased the only durable evidence that the write might still land:
+1. description fix A's write times out; A goes `UNKNOWN`;
+2. reconciliation reads the original text; A is requeued, its marker cleared; nothing blocks the field;
+3. description fix B (same location, field and base) is claimed, reads the original text and writes;
+4. A's request lands late and overwrites B. B reported `APPLIED`; A, re-claimed, reads its own text and reports
+   `APPLIED` too, and in other orders A's text was sent a second time.
+
+**Fix (one attribute pair, no migration, no API change).** `DescriptionFixKind` now sets
+`rewrite_if_unchanged = False` and `unchanged_window = 24 h`, exactly as services (decision B). After a write, an
+unchanged read-back keeps the fix `UNKNOWN` with its marker; it is only read (1 h, then 6 h backoff), becomes
+`APPLIED` when its text appears, and `FAILED write_not_applied` once the original text is still there 24 h after the
+write started. A description fix with the marker set is never written again (`write_already_started`).
+
+**Why it is safe.** The evidence is the fix's own durable state — status `UNKNOWN` and `google_request_started_at`
+— which no path clears while the write is unresolved (the marker is cleared only where nothing was sent: a 429,
+the pre-write flag re-check, an owner retry of a pre-write `attempts_exhausted`). It
+survives requeue (there is none), restarts and lease recovery (an `EXECUTING` fix with the marker is swept to
+`UNKNOWN`). `UNKNOWN` blocks same-field claims (P3.7.2), so B waits; if A proves applied, B goes
+`STALE base_superseded`; if A proves not applied after 24 h, B proceeds normally. `attempts_exhausted` can now only
+follow pre-write retries or 429s, so its "not applied" classification in `_maybe_applied` is exact.
+
+**P2 behaviour change (intended).** A description write whose read-back still shows the original text is no longer
+re-sent automatically. Definitive rejections (`FAILED`, not retryable), 429s (requeued, marker cleared, retried),
+pre-write requeues and owner retries of `attempts_exhausted` are unchanged. `write_not_applied` is not in
+`RETRYABLE_FAILURES`, so after it the owner makes a new proposal (an owner decision could add it).
+
+**Residual limit.** "Not applied" after 24 h is an inference from reads, as for services; a request Google applied
+later still would not be detected. The 24 h bound is the same accepted policy as decision B.
+
+Tests: `tests/test_gmb_fix_description_ambiguity.py` (race, non-application, delayed application, restart and
+lease, scope, definitive outcomes, read failures, comparison failure, content expiry, cancellation and account
+deletion, quota); `tests/test_gmb_fix_worker.py::test_unknown_with_the_original_value_stays_unknown_and_is_never_written_again`
+replaces the test that asserted the old requeue-and-resend.
+
+**Still open:** F2, F3 and F4 (P3.7.1 section) are unchanged by this phase.
 
 ## Google API notes
 

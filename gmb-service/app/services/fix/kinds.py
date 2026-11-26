@@ -92,11 +92,12 @@ class InputsUnavailable(Exception):
 
 
 class FixKind(Protocol):
-    """Optional attributes (P3.6; absent = the P2 behaviour, so DESCRIPTION and anything wrapping it are unchanged):
+    """Optional attributes (P3.6; absent = the original P2 behaviour):
 
     - `consent_version`: the consent version an approval of this kind must carry (absent/None: any recorded one);
-    - `rewrite_if_unchanged`: after a write, a read-back showing the original value requeues a new write (P2) —
-      False means one potentially-applied write per approval: read-only reconciliation, never a resend;
+    - `rewrite_if_unchanged`: after a write, a read-back showing the original value requeues a new write (the
+      original P2 rule; absent = True) — False means one potentially-applied write per approval: read-only
+      reconciliation, never a resend. Both registered kinds set False (services P3.6, descriptions P3.7.4);
     - `unchanged_window`: with `rewrite_if_unchanged=False`, how long after the write started an unchanged
       read-back stays UNKNOWN before the fix fails `write_not_applied`;
     - `mismatch_fails`: after a write, a read-back matching neither value fails the fix (`readback_mismatch`)
@@ -105,6 +106,8 @@ class FixKind(Protocol):
       a read-back (e.g. its content was cleared by the retention sweep). Reconciliation then reads nothing and
       ends the fix `outcome_unverifiable_<reason>`, recording that Google may have applied the write. A `FixFail`
       raised by `match` after a potentially-applied write is treated the same way, never as "not applied".
+    - `base_verified_at_approval` (P3.7.2): approval re-reads Google and checks `before_hash`, so the fix's base
+      was last observed at `approved_at`; absent/False: at `created_at` (P2 approval does not re-read).
 
     `validate` may return a truthy object instead of True; it is handed to `write` as `prepared`. It also receives
     `redis` and `read` (`await read(fn)` runs `fn(access_token)` with the executor's token handling)."""
@@ -130,10 +133,19 @@ class FixKind(Protocol):
 
 
 class DescriptionFixKind:
-    """P2: `profile.description`. Behaviour is exactly that of the P2 executor before P3.0."""
+    """P2: `profile.description`. Behaviour is that of the P2 executor before P3.0, except P3.7.4 below."""
 
     kind = FIX_KIND_DESCRIPTION
     update_mask = GoogleBusinessProfileClient.DESCRIPTION_UPDATE_MASK
+    # P3.7.4 (audit finding M1): one potentially-applied write per approval, as for services (decision B). Before,
+    # an unchanged read-back after a write (a timeout, or even a 200 whose effect wasn't visible yet) requeued the
+    # fix to APPROVED and cleared `google_request_started_at` — erasing the only durable evidence that its write may
+    # still land, so another description fix of the location could be claimed and then be overwritten by it, and
+    # the same write was sent again. Now the fix stays UNKNOWN (which blocks same-field claims, P3.7.2) with its
+    # marker kept, is only ever READ, and ends APPLIED when the text appears or FAILED `write_not_applied` once it
+    # hasn't appeared 24 h after the write started. Definitive rejections, 429s and pre-write requeues are unchanged.
+    rewrite_if_unchanged = False
+    unchanged_window = timedelta(hours=24)
 
     def enabled(self, settings) -> bool:
         return bool(settings.gmb_fix_enabled)

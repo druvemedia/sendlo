@@ -69,6 +69,16 @@ class GmbAuditFixRepository:
             select(GmbLocation.id).where(GmbLocation.id == location_id).with_for_update()
         )
 
+    async def try_lock_location_for_claim(self, location_id: uuid.UUID) -> bool:
+        """P3.7.2: the worker's per-location claim lock, never waited on. `FOR NO KEY UPDATE` serialises claim
+        decisions for one location (and conflicts with `lock_location` above) without blocking inserts whose
+        foreign key references the location; `SKIP LOCKED` makes a location another transaction holds a plain
+        "not now" (False), tried again next pass — so a claim can never join a lock wait, hence never a deadlock.
+        Held until the claim transaction ends; commit, rollback or a dropped connection releases it."""
+        return await self._session.scalar(
+            select(GmbLocation.id).where(GmbLocation.id == location_id).with_for_update(key_share=True, skip_locked=True)
+        ) is not None
+
     async def count_ai_requests(self, *, location_id: uuid.UUID, since: datetime) -> int:
         return int(await self._session.scalar(
             select(func.count()).select_from(GmbAuditFix).where(

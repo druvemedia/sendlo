@@ -198,20 +198,24 @@ def test_an_ambiguous_write_becomes_unknown_and_is_resolved_by_reading(w):
     assert fix_row(w["client"], fix["id"]).status == "APPLIED" and w["g"].writes() == []  # read only
 
 
-def test_unknown_with_the_original_value_is_requeued_then_written_again(w):
+def test_unknown_with_the_original_value_stays_unknown_and_is_never_written_again(w):
+    """P3.7.4 (audit M1): an early read-back still showing the original text does not prove the write absent. The
+    fix stays UNKNOWN with its write marker kept — it used to be requeued, the marker cleared and the text sent
+    again — and is only ever read until its text appears (APPLIED)."""
     fix = _approved(w)
     w["g"].fix_errors["patch"].append(ExternalServiceException("503"))
     w["g"].apply_patch = False
     _pass(w)
     assert fix_row(w["client"], fix["id"]).status == "UNKNOWN"
     _due_now(w, fix["id"])
-    _pass(w)  # read-back shows the original -> bounded requeue
+    _pass(w)  # read-back shows the original: still UNKNOWN, read again later
     row = fix_row(w["client"], fix["id"])
-    assert row.status == "APPROVED" and row.google_request_started_at is None
-    w["g"].apply_patch = True
+    assert row.status == "UNKNOWN" and row.google_request_started_at is not None
+    assert w["g"].writes() == ["validate", "patch"]  # the one write; never re-sent
+    w["g"].set_description(row.approved_value)  # Google applies the delayed write
     _due_now(w, fix["id"])
     _pass(w)
-    assert fix_row(w["client"], fix["id"]).status == "APPLIED"
+    assert fix_row(w["client"], fix["id"]).status == "APPLIED" and w["g"].writes() == ["validate", "patch"]
 
 
 def test_unknown_with_a_different_value_becomes_stale(w):

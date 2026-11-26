@@ -137,7 +137,8 @@ class GmbAuditFix(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __table_args__ = (
         # One active fix per Action Center item.
         Index("uq_gmb_audit_fixes_active_action", "action_id", unique=True, postgresql_where=text(_ACTIVE_SQL)),
-        # One Google write in flight per profile (also keeps edits per minute low).
+        # One Google write in flight per profile (also keeps edits per minute low). P3.7.2: the claim additionally
+        # holds back fixes of a field whose last write is UNKNOWN / ACCEPTED_PENDING_GOOGLE (`FixExecutor.claim_due`).
         Index("uq_gmb_audit_fixes_executing_location", "gmb_location_id", unique=True,
               postgresql_where=text("status = 'EXECUTING'")),
         Index("uq_gmb_audit_fixes_idempotency", "user_id", "idempotency_key", unique=True,

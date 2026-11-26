@@ -100,6 +100,9 @@ class ServiceItemsFixKind:
     rewrite_if_unchanged = False  # decision B
     unchanged_window = timedelta(hours=24)
     mismatch_fails = True  # decision C
+    # P3.7.2: approval re-reads Google and requires the list's fingerprint to equal `before_hash`, so the approved
+    # base was last observed at `approved_at` (not at proposal time) — used by the superseded-base check.
+    base_verified_at_approval = True
 
     def enabled(self, settings) -> bool:
         return (getattr(settings, "gmb_fix_enabled", None) is True

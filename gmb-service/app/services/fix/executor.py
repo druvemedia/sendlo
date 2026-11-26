@@ -2,10 +2,13 @@
 
 Since P3.0 the parts that differ between kinds of fix (flag, update mask, value hash, Google read, comparison,
 re-validation, write) live in `app.services.fix.kinds`; only kinds registered in `FIX_KINDS` can execute, and any
-other `fix_kind` fails closed (`fix_kind_unsupported`) before a Google call. Today that is DESCRIPTION alone, with
-the P2 behaviour described below unchanged.
+other `fix_kind` fails closed (`fix_kind_unsupported`) before a Google call. Two kinds are registered
+(`app.services.fix.registry`): DESCRIPTION (P2, `profile.description`) and SERVICE_ITEMS (P3.6, `serviceItems`, which
+additionally needs `GMB_SERVICES_FIX_ENABLED`). Both follow the steps below; their per-kind differences are the
+`FixKind` attributes.
 
-Per approved fix (claimed with a lease; one EXECUTING fix per location, enforced by a partial unique index):
+Per approved fix (claimed with a lease; one EXECUTING fix per location, enforced by a partial unique index, and
+since P3.7.2 the per-location guard in `claim_due`):
 
   1. claim (APPROVED -> EXECUTING, attempt + 1);
   2. re-check everything: the kind is executable, its feature flag, recorded consent for this exact value,
@@ -18,7 +21,9 @@ Per approved fix (claimed with a lease; one EXECUTING fix per location, enforced
   5. `validateOnly=true` (a definitive 400/422 -> FAILED, nothing changed);
   6. mark `google_request_started_at` and COMMIT, then the real PATCH;
   7. read back and reconcile: new value -> APPLIED (or ACCEPTED_PENDING_GOOGLE while Google reviews it); the
-     original value -> bounded requeue; anything else -> STALE; an ambiguous failure after step 6 -> UNKNOWN,
+     original value -> UNKNOWN, read again (never re-sent) until the new value appears or, 24 h after the write
+     started, FAILED `write_not_applied` (P3.7.4: both kinds; P2 used to requeue and re-send here); anything else ->
+     STALE (descriptions) or FAILED `readback_mismatch` (services); an ambiguous failure after step 6 -> UNKNOWN,
      resolved later by reading only.
 
 Never re-checked here: the paid plan (owner decision — the recorded approval and consent authorise execution).
@@ -31,6 +36,14 @@ P3.7.1: a fix whose write may have been applied but whose stored record can no l
 `unverifiable`, e.g. services Content cleared by the retention sweep while UNKNOWN / ACCEPTED_PENDING_GOOGLE, or a
 `FixFail` from its comparison) ends FAILED `outcome_unverifiable_<reason>` without another Google call — never
 "not applied", never success, never a resend.
+
+P3.7.2 (per-location concurrency): beyond the one-EXECUTING-per-location index, a fix whose write is unresolved
+(UNKNOWN / ACCEPTED_PENDING_GOOGLE) blocks claims of other fixes writing the same field of that location (both
+kinds replace the whole field, so a second write would replace the first); other fields proceed once nothing is
+EXECUTING. A fix whose approved base another potentially-applied fix already replaced goes STALE
+`base_superseded` without a Google call. Both are decided atomically under the location row lock in `claim_due`.
+After the pre-write commit, the worker re-checks under the row lock that it still owns the execution and otherwise
+writes nothing (`gmb_fix.claim_lost_before_write`).
 """
 
 from __future__ import annotations
@@ -38,8 +51,9 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import aliased
 
 from app.models.gmb_audit_fix import (
     ACCEPTED_PENDING_GOOGLE,
@@ -98,6 +112,56 @@ OUTCOME_UNVERIFIABLE_PREFIX = "outcome_unverifiable_"
 RECONCILE_CRASHED = "reconcile_crashed"
 _RECONCILE_CRASH_BASE = timedelta(minutes=5)
 _RECONCILE_CRASH_MAX = timedelta(hours=6)
+
+# P3.7.2: per-location write guard. A fix whose write may still be in flight on Google (Google may yet apply it, or
+# is reviewing it) blocks every other fix that writes the SAME field (update mask) of that location; any EXECUTING
+# fix blocks every other write of that location (as the partial unique index always has).
+_WRITE_UNRESOLVED = (UNKNOWN, ACCEPTED_PENDING_GOOGLE)
+#: STALE code (event and `failure_code`) of a fix whose approved base another potentially-applied fix replaced.
+BASE_SUPERSEDED = "base_superseded"
+# FAILED codes that say the write is not on Google: `write_not_applied` (24 h of read-backs still showing the
+# original value); `attempts_exhausted` (since P3.7.4 no kind requeues after a sent write, so attempts run out only on
+# pre-write retries or 429s, which change nothing — and a 429 clears the write marker anyway).
+_FAILED_NOT_APPLIED = ("write_not_applied", "attempts_exhausted")
+# FAILED codes that mean "Google may have applied the write" wherever they were reached.
+_FAILED_MAYBE_APPLIED = ("readback_mismatch", "pending_review_timeout")
+
+
+def _write_blocked(other, *, location_id, update_mask, fix_id):
+    """`other` (an aliased fix) stops the candidate from being claimed now."""
+    return and_(other.gmb_location_id == location_id, other.id != fix_id,
+                or_(other.status == EXECUTING,
+                    and_(other.status.in_(_WRITE_UNRESOLVED), other.update_mask == update_mask)))
+
+
+def _maybe_applied(other):
+    """`other`'s write may be on Google: its write started, and its outcome is unresolved, applied, or a failure
+    that does not prove the write absent. A FAILED fix counts when its code says so, or when it failed while its
+    write was unresolved (e.g. its account was disconnected during reconciliation); never `write_not_applied` /
+    `attempts_exhausted`, and never a definitive rejection of the write itself (FAILED straight from EXECUTING)."""
+    event = aliased(GmbAuditFixEvent)
+    failed_while_unresolved = exists().where(event.fix_id == other.id, event.to_status == FAILED,
+                                             event.from_status.in_(_WRITE_UNRESOLVED))
+    return and_(other.google_request_started_at.is_not(None), or_(
+        other.status.in_((EXECUTING, UNKNOWN, ACCEPTED_PENDING_GOOGLE, APPLIED)),
+        and_(other.status == FAILED,
+             or_(other.failure_code.is_(None), other.failure_code.not_in(_FAILED_NOT_APPLIED)),
+             or_(other.failure_code.in_(_FAILED_MAYBE_APPLIED),
+                 other.failure_code.startswith(OUTCOME_UNVERIFIABLE_PREFIX, autoescape=True),
+                 failed_while_unresolved))))
+
+
+def _supersedes(other, *, location_id, update_mask, before_hash, fix_id, base_seen_at):
+    """`other` replaced the candidate's approved base: same location, same field, the SAME base value, a write that
+    may be on Google, and not already settled before the candidate last saw that base (a base seen again after
+    `other` finished means the field went back to it — e.g. the owner reverted it — and is still valid)."""
+    return and_(other.gmb_location_id == location_id, other.id != fix_id, other.update_mask == update_mask,
+                other.before_hash.is_not(None), other.before_hash == before_hash, _maybe_applied(other),
+                or_(other.completed_at.is_(None), other.completed_at >= base_seen_at))
+
+
+class _ClaimLost(Exception):
+    """The execution row is no longer this worker's (lease recovered, claim replaced) — touch nothing, write nothing."""
 
 
 # P3.6: the executor's two outcomes live in `kinds` (same constructors), so a kind can raise them too and every
@@ -201,13 +265,32 @@ class FixExecutor:
 
     # ======================================================================== claiming
     async def claim_due(self, now: datetime | None = None) -> list[tuple[uuid.UUID, uuid.UUID]]:
-        """APPROVED fixes whose time has come -> EXECUTING with a fresh lease. One per location (index)."""
+        """APPROVED fixes whose time has come -> EXECUTING with a fresh lease.
+
+        P3.7.2, per location, in this order:
+          1. BLOCKED — another fix of the location is EXECUTING (any field), or one writing the same field is
+             UNKNOWN / ACCEPTED_PENDING_GOOGLE (its write may still land, or is under review, and a second
+             full-field write would replace it). The candidate stays APPROVED and due; nothing is recorded.
+          2. only then SUPERSEDED — another fix of the same location and field, approved against the same base,
+             has an outcome that may have put its write on Google (`_supersedes`): STALE `base_superseded`, with
+             no Google call at all. Because blockers come first, an unresolved write never stales the candidate:
+             if it later proves `write_not_applied` the candidate proceeds; if it proves applied, the candidate
+             goes STALE then (P3.7.2.1).
+          3. otherwise -> EXECUTING.
+        Blocked fixes are filtered out of the batch (they take no slot). Steps 1-3 are re-made under the location
+        row lock (`FOR NO KEY UPDATE SKIP LOCKED`, never waited on), which serialises the claims of one location:
+        the only way into EXECUTING is here, and UNKNOWN / ACCEPTED_PENDING_GOOGLE are only reached from
+        EXECUTING. The partial unique index `uq_gmb_audit_fixes_executing_location` stays as the backstop."""
         now = now or _now()
         kinds = self._enabled_kinds()
         if not kinds:
             return []
+        other, c = aliased(GmbAuditFix), GmbAuditFix
+        blocked = exists().where(_write_blocked(other, location_id=c.gmb_location_id, update_mask=c.update_mask,
+                                                fix_id=c.id))
         rows = list(await self._db.scalars(select(GmbAuditFix).where(
-            GmbAuditFix.status == APPROVED, GmbAuditFix.next_attempt_at <= now, GmbAuditFix.fix_kind.in_(kinds))
+            GmbAuditFix.status == APPROVED, GmbAuditFix.next_attempt_at <= now, GmbAuditFix.fix_kind.in_(kinds),
+            ~blocked)
             .order_by(GmbAuditFix.next_attempt_at).limit(self._s.gmb_fix_batch_size)
             .with_for_update(skip_locked=True)))
         claimed = []
@@ -215,13 +298,48 @@ class FixExecutor:
             token = uuid.uuid4()
             try:
                 async with self._db.begin_nested():
+                    if not await self._fixes.try_lock_location_for_claim(fix.gmb_location_id):
+                        continue  # another transaction is deciding for this location right now: next pass
+                    # Re-decided under the lock (READ COMMITTED: sees every claim committed before the lock was ours).
+                    # Blockers first: a write still in flight never makes the candidate STALE (P3.7.2.1).
+                    if await self._db.scalar(select(exists().where(_write_blocked(
+                            other, location_id=fix.gmb_location_id, update_mask=fix.update_mask, fix_id=fix.id)))):
+                        continue
+                    superseding = await self._superseding_fix(fix)
+                    if superseding is not None:
+                        await self._stale_superseded(fix, superseding, now)
+                        continue
                     fix.claim_token, fix.claimed_at = token, now
                     fix.attempt_count += 1
                     await self._fixes.transition(fix, to=EXECUTING, actor=ACTOR_WORKER, code="claimed", now=now)
             except IntegrityError:
-                continue  # another fix of the same location is executing; try again next pass
+                continue  # backstop: another fix of the same location is executing; try again next pass
             claimed.append((fix.id, token))
         return claimed
+
+    # ======================================================================== P3.7.2: superseded base
+    def _base_seen_at(self, fix: GmbAuditFix) -> datetime:
+        """When the candidate's base was last observed on Google, per kind (see `base_verified_at_approval`)."""
+        kind = self._kinds.get(fix.fix_kind)
+        if getattr(kind, "base_verified_at_approval", False) and fix.approved_at is not None:
+            return fix.approved_at
+        return fix.created_at
+
+    async def _superseding_fix(self, fix: GmbAuditFix) -> uuid.UUID | None:
+        if not fix.before_hash:
+            return None  # no recorded base to compare: never STALE on that account
+        other = aliased(GmbAuditFix)
+        return await self._db.scalar(select(other.id).where(_supersedes(
+            other, location_id=fix.gmb_location_id, update_mask=fix.update_mask, before_hash=fix.before_hash,
+            fix_id=fix.id, base_seen_at=self._base_seen_at(fix))).order_by(other.created_at).limit(1))
+
+    async def _stale_superseded(self, fix: GmbAuditFix, superseding: uuid.UUID, now: datetime) -> None:
+        """No Google read or write: the owner reviews a new proposal against the field as it is now."""
+        fix.claim_token, fix.next_attempt_at = None, None
+        fix.failure_code = BASE_SUPERSEDED
+        await self._fixes.transition(fix, to=STALE, actor=ACTOR_SYSTEM, code=BASE_SUPERSEDED, now=now)
+        logger.warning("gmb_fix.base_superseded", extra={"fix_id": str(fix.id), "fix_kind": fix.fix_kind,
+                                                         "superseded_by": str(superseding)})
 
     async def due_reconciliations(self, now: datetime | None = None) -> list[uuid.UUID]:
         now = now or _now()
@@ -485,7 +603,11 @@ class FixExecutor:
             return "lost_claim"
         now = _now()
         try:
-            await self._execute(fix, now)
+            await self._execute(fix, now, token)
+        except _ClaimLost:
+            logger.warning("gmb_fix.claim_lost_before_write", extra={"fix_id": str(fix.id), "fix_kind": fix.fix_kind,
+                                                                     "status": fix.status})
+            return "lost_claim"
         except _Requeue as r:
             await self._requeue(fix, r, now)
         except _Fail as f:
@@ -498,7 +620,7 @@ class FixExecutor:
         logger.info("gmb_fix.executed", extra={"fix_id": str(fix.id), "status": fix.status, "code": fix.failure_code})
         return fix.status
 
-    async def _execute(self, fix: GmbAuditFix, now: datetime) -> None:
+    async def _execute(self, fix: GmbAuditFix, now: datetime, token: uuid.UUID) -> None:
         kind = self._kind(fix)
         if not kind.enabled(self._s):
             raise _Requeue("fix_disabled", timedelta(minutes=5), consume_attempt=False)
@@ -561,6 +683,14 @@ class FixExecutor:
         fix.google_request_started_at = _now()
         await self._db.commit()  # durable BEFORE the write: a crash from here on is resolved by reading
         await self._db.refresh(fix, with_for_update=True)
+        # P3.7.2: that commit released the row lock, so re-check under the new one that this worker still owns the
+        # execution before the only call that may change Google. The lease sweep may have moved the fix on
+        # (-> UNKNOWN, which hands the location to other fields) or its claim been replaced: then write nothing and
+        # touch nothing. A kind no longer enabled requeues it; nothing was sent, so the marker is reset.
+        if fix.status != EXECUTING or fix.claim_token != token:
+            raise _ClaimLost()
+        if not kind.enabled(self._s):
+            raise _Requeue("fix_disabled", timedelta(minutes=5), consume_attempt=False)
         try:
             await self._call(account, state, lambda t: kind.write(
                 self._google, access_token=t, location_resource=bare, fix=fix, validate_only=False, prepared=prepared))

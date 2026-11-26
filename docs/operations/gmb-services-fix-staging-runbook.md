@@ -84,13 +84,56 @@ FROM gmb.gmb_audit_fix_events WHERE fix_id = :fix_id ORDER BY created_at;
 | Status | What it means | Write sent? | What happens next |
 |---|---|---|---|
 | `APPROVED`, `next_attempt_at` NULL | Owner consented; not scheduled yet (both flags needed). | No | The worker schedules it (`services_scheduled` event). |
-| `APPROVED`, `next_attempt_at` set | Due or waiting to retry. | No (unless the `write_already_started` guard fires) | Claimed by the worker. |
+| `APPROVED`, `next_attempt_at` set | Due or waiting to retry. | No (unless the `write_already_started` guard fires) | Claimed by the worker — not while the location is busy (§3.1): then it simply waits, unchanged and still due. |
 | `EXECUTING` | Claimed by a worker (lease `GMB_FIX_CLAIM_TTL_SECONDS`). | Maybe, if `google_request_started_at` is set | Finishes, or the lease expires. If no write started: back to `APPROVED`, or `FAILED attempts_exhausted` once attempts run out. If a write started: `UNKNOWN`. |
 | `UNKNOWN` | A write was sent and the outcome isn't known yet (`ambiguous_write`, `readback_failed`, `readback_unchanged`, `lease_expired`, `write_already_started`). | Yes | Read-only reconciliation: first read about a minute later, then every 1 h, then every 6 h. An unchanged list 24 h after the write started ends `FAILED write_not_applied`. Never resent. |
 | `ACCEPTED_PENDING_GOOGLE` | Google accepted the write and reports pending edits. `hasPendingEdits` covers the whole location, so an unrelated pending edit also keeps it here. | Yes | Read again (1 h, 6 h, then daily) for up to 30 days: `APPLIED`, or `FAILED pending_review_timeout`, or `REVERTED_BY_GOOGLE`. |
-| `STALE` | The services list on Google changed since the proposal (fingerprint mismatch). Nothing was overwritten. | No | The owner must make a new proposal. |
+| `STALE` | The services list on Google changed since the proposal (fingerprint mismatch, `google_value_changed`), or another fix's write may already have replaced the list this one was approved against (`base_superseded`, §3.1). Nothing was overwritten. | No | The owner must make a new proposal. |
 | `FAILED` | Terminal. **Read `failure_code`**: some codes mean nothing was sent, others mean the write may be live (§4). | Check `google_request_started_at` | None. Never retried automatically. |
 | `APPLIED` | A read-back matched the expected list exactly, with no pending edits. | Yes | One re-audit is queued. |
+| `REVERTED_BY_GOOGLE` | After `ACCEPTED_PENDING_GOOGLE`, Google stopped reporting pending edits and the list isn't the expected one. **Known limitation (audit finding F3, open):** this label is given to any such mismatch, so it may also be a change Google applied in an altered form, or one replaced by someone else — not necessarily a revert. | Yes | None. Never retried. Treat it like `readback_mismatch`: check manually (§5) and escalate (§6) before telling the owner it was reverted. |
+
+### 3.1 One write per location at a time (enforced, P3.7.2)
+
+Both kinds of fix replace a **whole field** on Google: services fixes the full `serviceItems` list, P2 description
+fixes the full description. The worker therefore enforces, for every location:
+
+- **While any fix of the location is `EXECUTING`**, no other fix of that location is claimed, whatever its field
+  (the partial unique index `uq_gmb_audit_fixes_executing_location`, unchanged).
+- **While a fix is `UNKNOWN` or `ACCEPTED_PENDING_GOOGLE`**, no other fix writing the **same field** of that location
+  is claimed: its write may still land, or Google may still be reviewing it while showing the old value. Fixes of the
+  other field go ahead (a pending services review never holds up a description fix, and vice versa).
+- **Superseded base** (checked only once nothing blocks the fix). A fix approved against the same base value (same
+  `before_hash`, same field, same location) as another fix whose write may be on Google — `APPLIED`, or `FAILED`
+  with a code or history that doesn't rule the write out — goes `STALE` with code `base_superseded` **without
+  reading or writing Google**. While that other fix is still `UNKNOWN` or `ACCEPTED_PENDING_GOOGLE`, the fix only
+  waits: if the other write proves `write_not_applied`, it goes ahead normally. It doesn't count when that other fix
+  had already finished before this fix last saw its base (services: at approval, which re-reads Google;
+  descriptions: at proposal time), when its write never started, or when Google certainly didn't keep it
+  (`write_not_applied`, `attempts_exhausted`, a definitive rejection of the write itself).
+
+A blocked fix stays `APPROVED` and due; it isn't counted against the worker's batch and is claimed once the blocking
+fix resolves. Claims take a short, non-waiting lock on the location row, so a busy location is skipped for that pass
+rather than waited on. A worker that loses its execution between marking the write as started and sending it sends
+nothing (`gmb_fix.claim_lost_before_write`): the lease sweep recovered it, its claim was replaced, or account
+deletion cancelled it meanwhile.
+
+Both kinds now resolve an unconfirmed write the same way (P3.7.4): when the read-back after a write still shows the
+original value, the fix stays `UNKNOWN` (so the field stays blocked) and is only read again — `APPLIED` when the new
+value appears, `FAILED write_not_applied` once it hasn't 24 h after the write started. A description fix used to be
+requeued and sent again at that point, which let a second description fix of the location be overwritten by the
+first one's late write.
+
+**A waiting fix can expire before its turn.** Its own content window (≤ 30 days from its proposal) keeps running
+while it waits. Behind an `UNKNOWN` services write it waits at most about 24 h; behind `ACCEPTED_PENDING_GOOGLE` it
+can wait up to the 30-day review window, so it may become `EXPIRED content_expired` first. That is safe: nothing was
+sent and nothing is retried. Recovery is a new proposal by the owner, once the blocking fix has finished, against the
+field as it then is. A new AI proposal uses one AI proposal unit; an owner-written one doesn't. Don't revive the
+expired fix by editing it (§7).
+
+So approving several proposals for one location is safe: only one write per field is ever in flight, and a proposal
+made against a list another write replaced ends `STALE` instead of overwriting it. Whether Google's read during a
+pending review shows the pending list is still unverified; the rules above don't depend on it.
 
 ## 4. Reading the outcome codes
 
@@ -101,6 +144,7 @@ FROM gmb.gmb_audit_fix_events WHERE fix_id = :fix_id ORDER BY created_at;
 | `readback_mismatch` (`FAILED`) | After the write, Google showed neither the original nor exactly the expected list: re-ordered, de-duplicated, rewritten, or partly applied. Strict policy: never success. | **Yes, possibly partly or in an altered form.** Escalate (§6). |
 | `outcome_unverifiable_content_expired` (`FAILED`, P3.7.1) | A write was sent, but the stored record needed to judge a read-back was cleared by retention before the outcome was confirmed. Google wasn't read. | **Unknown, possibly live.** Escalate (§6). |
 | `outcome_unverifiable_approval_record_incomplete` / `outcome_unverifiable_approval_unreadable` (`FAILED`) | A write was sent, but the stored record no longer agrees with its durable hashes or can't be parsed. Should never happen; indicates tampering or corruption. | **Unknown, possibly live.** Escalate (§6) as a defect. |
+| `base_superseded` (`STALE`, P3.7.2) | Another fix of the same location and field, approved against the same base, may already have changed it (§3.1). This fix sent nothing and read nothing. | **Not by this fix.** The other fix's own status says whether its change is live. |
 | `reconcile_crashed` (event only; status unchanged) | Reconciliation raised unexpectedly. The fix's next read was pushed back (5 min, doubling to at most 6 h); nothing was written. | Unchanged from before the crash. Repeated crashes of the same fix are a defect: escalate. |
 
 The log events that go with these codes:
@@ -114,6 +158,8 @@ The log events that go with these codes:
 | `gmb_fix.write_not_applied` | warning | §4 `write_not_applied`. |
 | `gmb_fix.outcome_unverifiable` | warning | §4 `outcome_unverifiable_*` (`reason`, `from_status`). |
 | `gmb_fix.services_scheduled` | info | Approved services fixes were made due (`count`). |
+| `gmb_fix.base_superseded` | warning | §4 `base_superseded` (`fix_id`, `fix_kind`, `superseded_by`: the other fix's id). |
+| `gmb_fix.claim_lost_before_write` | warning | A worker found, right before its write, that it no longer owned the execution; it sent nothing (`status` is what it found). |
 | `gmb_fix.executed` / `gmb_fix.item_processed` | info | One execution finished (`status`, `code`). |
 
 ## 5. Checking the real Google profile without writing
@@ -145,8 +191,13 @@ Applies to `UNKNOWN` lasting more than 24 h, `readback_mismatch`, any `outcome_u
 4. Escalate to the GMB backend owner with the above. They decide whether and how to tell the business owner.
    Sendlo never deletes, renames or re-orders services (P3 scope); any correction on Google is made by the
    business owner.
-5. Known limitation: the admin account-deletion report counts services fixes under `description_fixes`. Audit
-   finding F2 is open, so don't rely on that report for services fixes.
+5. Known limitations (audit findings, all open):
+   - **F2:** the admin account-deletion report counts services fixes under `description_fixes`; don't rely on that
+     report for services fixes.
+   - **F3:** `REVERTED_BY_GOOGLE` is used for any mismatch after a pending review (§3).
+   - **F4:** a context failure during reconciliation (for example the account was disconnected) ends a plain
+     `FAILED` with that code, although the write may be live; check `google_request_started_at` and the event
+     history (an `UNKNOWN` / `ACCEPTED_PENDING_GOOGLE` step before `FAILED`) and treat it as possibly applied.
 
 ## 7. Never do manually
 
@@ -157,11 +208,8 @@ Applies to `UNKNOWN` lasting more than 24 h, `readback_mismatch`, any `outcome_u
 - Edit `before_value`, `before_hash`, `proposed_value`, `approved_value`, `approved_value_hash` or
   `consent_text_version`.
 - Delete fix or event rows.
-- Approve a second services proposal for the **same location** while another of its services fixes is `UNKNOWN`
-  or `ACCEPTED_PENDING_GOOGLE`.
-  - Services fixes are limited to one active fix per Action Center item, not per location.
-  - It is not yet verified whether Google's read during a pending review shows the pending list. If it doesn't,
-    a second write could replace the pending one or duplicate services.
+- Try to "unblock" a fix that waits behind another fix of its location (§3.1), for example by changing the other
+  fix's status or the waiting fix's `before_hash`. The wait is what stops one write replacing another.
 - Use the P2 description endpoints on a services fix. They refuse with `409 FIX_KIND_MISMATCH` anyway.
 
 ## 8. Staging log-watch checklist (manual)
@@ -179,6 +227,9 @@ the fix id (§3).
 | `gmb_fix.readback_mismatch` | None on the test profile | Any occurrence: manual check (§5), then escalate. It also tests the unverified assumption that Google echoes unchanged items exactly. |
 | `gmb_fix.write_not_applied` | None | Any occurrence: manual check (§5). |
 | `gmb_fix.outcome_unverifiable` | None (a staging run is shorter than the 30-day retention) | Any occurrence: escalate. |
+| `gmb_fix.base_superseded` | Only when two proposals for one location were approved against the same list | Check `superseded_by` is a fix you can explain; the owner needs a new proposal. |
+| `gmb_fix.claim_lost_before_write` | **None** | Any occurrence. The fix was no longer this worker's when it was about to write: its lease (`GMB_FIX_CLAIM_TTL_SECONDS`) expired while the worker was still working (the log's `status` is then `UNKNOWN`), its claim was replaced, or an account deletion cancelled it meanwhile (`status` `CANCELLED`). Nothing was sent in any case. Look up the fix's events (§3) and escalate with the fix id. |
+| An `APPROVED` fix due for a long time | Only while another fix of the same location and field is `UNKNOWN` / `ACCEPTED_PENDING_GOOGLE` (§3.1) | No such other fix exists: escalate. |
 | Worker heartbeat and pass cadence | Passes, then sleeps of `GMB_FIX_POLL_INTERVAL_SECONDS` when idle | Back-to-back passes with no progress. |
 
 Daily read-only snapshot during staging: the first query in §3. Every services fix should be moving toward
