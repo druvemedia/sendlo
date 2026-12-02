@@ -558,7 +558,7 @@ Operator procedure: runbook §3.3.
 
 **Code:**
 - gmb-service: `app/services/fix/resolution.py`, `app/api/v1/internal_fix_resolutions.py`, migration
-  `d8a3f5c2e917`;
+  `d8a3f5c2e917`; gate attribution migration `a7e2c9d4b3f1` (M3 follow-up, below);
 - admin-service: `app/api/v1/gmb_fix_resolutions.py`, migration `c9e2f4a7d815`.
 
 - **Design: append-only history table plus write-once triggers.** I chose both, because a trigger on the M2.2
@@ -602,9 +602,51 @@ Operator procedure: runbook §3.3.
     read and base check still apply.
   - **M3 (owner decision, remediation):** after `not_applied`, a post-resolution gate keeps the pending-edits check
     for that profile and field until a fresh read shows `hasPendingEdits` EXPLICITLY false (absent = unconfirmed,
-    requeued; true = requeued; no attempt used either way). That confirmation is recorded once
-    (`pending_gate_cleared` event on the resolved fix) and the gate is then gone. Whether Google ever sends an
-    explicit false is unverified (P3.10); if it doesn't, the gate never clears by itself (fail safe).
+    requeued; true = requeued; no attempt used either way). **N1 (M2.6 finding, fixed):** the confirmation is
+    recorded (`pending_gate_cleared` event on the resolved fix, timestamped at the read) only by `_start_write`, in
+    the same commit as the write-start marker, after validation, the dry run and the edit budget; any requeue or
+    failure before that leaves the gate open, so every attempt re-reads and needs an explicit false. Previously the
+    event was flushed right after the read, so a later requeue left the gate cleared and the next attempt could
+    write while Google reported pending edits. **R1 (N1 review finding, fixed):** once the marker was committed the
+    gate used to stay cleared even when Google then definitively refused the write (429 / 4xx), so the 429's retry
+    (or, after a 4xx, any later proposal) could write without a new explicit false. Now every definitive refusal
+    after the write start (429, definitive 4xx, a `_Fail` of the write call, the post-commit `fix_disabled` requeue)
+    appends `pending_gate_reopened` for the gates that attempt cleared, in the transaction that requeues / fails the
+    fix (both or neither commit). The gate is cleared while `pending_gate_cleared` events outnumber
+    `pending_gate_reopened` events (`_pending_gate_cleared`); history stays append-only (INSERT is what the M2.5
+    triggers allow; nothing is updated or deleted). Ambiguous outcomes (5xx / timeout / read-back failure ->
+    UNKNOWN) never reopen; the 4xx terminal outcome is unchanged. Whether Google ever sends an explicit false is
+    unverified (P3.10); if it doesn't, the gate never clears by itself (fail safe).
+  - **M3 follow-up (final closure, owner-approved options):**
+    - *Exact attribution (option A).* Migration `a7e2c9d4b3f1` adds `gmb_audit_fix_events.related_fix_id` (UUID,
+      nullable, no FK, partial index `ix_gmb_audit_fix_events_related`; existing rows stay NULL, nothing inferred;
+      downgrade refused unless authorised). `_start_write` records it on every `pending_gate_cleared` (the waiting
+      fix), and `_reopen_gates(fix, reason)` reopens exactly that fix's outstanding clearings: per resolved fix,
+      clearings attributed to it minus reopenings attributed to it, one attributed `pending_gate_reopened` each —
+      idempotent, never another waiting fix's, never a NULL-attributed one. No FK on purpose: the waiting fix may be
+      deleted later, and `ON DELETE SET NULL` would UPDATE append-only events (refused by `gmb_fix_events_guard`).
+      Before this, the R1 reopening used the attempt's in-memory list, and a reconciliation 24 h later could not
+      tell which clearing was whose (the clearing event had to keep its read timestamp — an N1 requirement).
+    - *Proven no-write reopens.* `_unchanged_after_write` — reached only after a successful, well-formed read
+      matching exactly the original value with nothing pending — reopens the fix's clearings in the transaction of
+      its FAILED `write_not_applied` transition (≥ 24 h after the write started). While UNKNOWN nothing is reopened
+      and the UNKNOWN write keeps blocking the field across accounts; failed / malformed / pending / other-value /
+      applied reads never reopen. Before, the gate stayed cleared for good after such a fix, and a later proposal
+      (any account) could write without a fresh explicit false.
+    - *Second received 401 (owner decision).* `_call` retries a write once after a forced refresh; if that retry
+      gets a received HTTP 401 too (`GoogleAuthExpiredError`, raised only for status 401 by `_raise_classified`),
+      the write path now fails `google_auth_failed` — the same outcome as a 401 after an earlier refresh — and
+      reopens like any R1 refusal (`reason=write_unauthorized`). A refresh that fails in transit
+      (`GoogleOAuthTransientError`), a timeout, a transport error or a malformed answer is not that type and stays
+      ambiguous (UNKNOWN). No extra retry.
+    - *Deployment order.* Apply `a7e2c9d4b3f1` before deploying this code (the ORM maps the column); both flags
+      off.
+  - **Rollout limitations (unchanged by this work; see the staging runbook and the M2.6 audit):** the database
+    role is a shared superuser (M1: triggers don't bind it); the administrator identity of a resolution is not
+    bound to admin-service (M2: shared `ADMIN_SERVICE_CREDENTIAL`); retention of resolution evidence needs a
+    privacy decision; whether Google ever sends an explicit `hasPendingEdits: false` is unverified (P3.10 — if not,
+    a post-resolution gate never clears and the field stays unwritable, fail safe); there are no metrics or alerts
+    for fixes (manual log watch).
 - **Retention.**
   - `delete_expired_metadata` never deletes an unresolved W5 fix (the executor passes its W5 predicate), a resolved
     fix, or a fix with history.

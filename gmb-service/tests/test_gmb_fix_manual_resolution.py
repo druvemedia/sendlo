@@ -20,7 +20,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import delete, exists, insert, select, text, update
+from sqlalchemy import delete, exists, func, insert, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.core.config import get_settings
@@ -37,7 +37,9 @@ from tests.test_gmb_fix_cross_account import (  # noqa: F401 - `twins` / `w` are
     PROFILE,
     V2_ONLY,
     _mutate_reads,
+    _no_metadata,
     _other_name,
+    _string_flag,
     _add_event,
     _as,
     _deleted_pending,
@@ -51,7 +53,7 @@ from tests.test_gmb_fix_cross_account import (  # noqa: F401 - `twins` / `w` are
     _writes,
     twins,
 )
-from tests.test_gmb_fix_location_concurrency import _assert_superseded, _assert_waiting, _claim, _executor
+from tests.test_gmb_fix_location_concurrency import _assert_superseded, _assert_waiting, _claim, _claim_tokens, _executor
 from tests.test_gmb_services_fix_execution import BOTH, ORIGINAL, _due, _events, _pass, w  # noqa: F401
 
 INTERNAL = "/api/v1/internal/gmb"
@@ -453,6 +455,489 @@ def test_m3_another_unresolved_w5_write_still_blocks_after_a_not_applied_resolut
     _pass(res)
     _assert_waiting(res, b["id"])  # held at the claim by C, across accounts; nothing read, nothing written
     assert res["g"].fix_calls == [] and res["g"].svc_calls == []
+
+
+# =========================================================================================== N1: gate clearing is atomic
+# M2.6 finding N1: a read showing hasPendingEdits=false must not clear the post-resolution gate unless THAT attempt
+# goes on to commit its write-start marker — the clearing is recorded in the very same commit. Anything that stops the
+# attempt first (budget, validation, dry run, a lost claim, a failed commit) leaves the gate open: the next attempt
+# reads Google again and needs an explicit false again.
+def _gate_cleared(res, fix_id: str) -> int:
+    return _events(res, fix_id).count(("CANCELLED", "pending_gate_cleared"))
+
+
+def _real_writes(res) -> list:
+    return [k for k in _writes(res) if k in ("patch", "write")]
+
+
+def _raise_once(monkeypatch, owner, name, make_exc):
+    original, fired = getattr(owner, name), []
+
+    async def once(self, *args, **kwargs):
+        if not fired:
+            fired.append(True)
+            raise make_exc()
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(owner, name, once)
+
+
+def _then_a_pending_retry_writes_nothing(res, a, b, kind):
+    """The N1 continuation: Google now reports pending edits; the next attempt (a new pass: new session, new
+    executor — a worker restart) must read again and write nothing."""
+    _pending_on_google(res, kind, True)
+    _due(res, b["id"])
+    _reset_calls(res)
+    _pass(res)
+    row = fix_row(res["client"], b["id"])
+    assert row.status == "APPROVED" and row.google_request_started_at is None
+    assert _events(res, b["id"])[-1] == ("APPROVED", "checked_claim_pending_edits")
+    assert _writes(res) == [] and _gate_cleared(res, a["id"]) == 0 and _gate(res, a["id"]) == "open"
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_n1_a_explicit_false_then_a_budget_requeue_records_nothing_and_the_pending_retry_writes_nothing(
+        res, twins, monkeypatch, kind):
+    """The exact M2.6 N1 sequence: read false -> budget requeue -> read true -> (formerly: written)."""
+    from app.services.fix import executor as executor_module
+    from app.services.fix.executor import FixExecutor
+
+    a, b = _not_applied(res, twins, kind)
+    _raise_once(monkeypatch, FixExecutor, "_budget",
+                lambda: executor_module._Requeue("edit_budget", timedelta(minutes=1), consume_attempt=False))
+    _reset_calls(res)
+    _pass(res)
+    row = fix_row(res["client"], b["id"])
+    assert row.status == "APPROVED" and row.attempt_count == 0 and row.google_request_started_at is None
+    assert _events(res, b["id"])[-1] == ("APPROVED", "edit_budget")
+    assert _writes(res) == [] and _gate_cleared(res, a["id"]) == 0 and _gate(res, a["id"]) == "open"
+    _then_a_pending_retry_writes_nothing(res, a, b, kind)
+    _pending_on_google(res, kind, False)  # and once Google says false explicitly again, it is written
+    _due(res, b["id"])
+    _pass(res)
+    assert fix_row(res["client"], b["id"]).status == "APPLIED" and _gate_cleared(res, a["id"]) == 1
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_n1_b_explicit_false_then_a_validation_requeue_records_nothing(res, twins, monkeypatch, kind):
+    from app.services.fix.kinds import DescriptionFixKind, InputsUnavailable
+    from app.services.fix.service_kind import ServiceItemsFixKind
+
+    a, b = _not_applied(res, twins, kind)
+    _raise_once(monkeypatch, DescriptionFixKind if kind == "P2" else ServiceItemsFixKind, "validate", InputsUnavailable)
+    _reset_calls(res)
+    _pass(res)
+    row = fix_row(res["client"], b["id"])
+    assert row.status == "APPROVED" and row.google_request_started_at is None and _writes(res) == []
+    assert _gate_cleared(res, a["id"]) == 0
+    _then_a_pending_retry_writes_nothing(res, a, b, kind)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_n1_c_explicit_false_then_a_failed_dry_run_records_nothing(res, twins, kind):
+    a, b = _not_applied(res, twins, kind)
+    (res["g"].fix_errors if kind == "P2" else res["g"].svc_errors)["validate"].append(ExternalServiceException("503"))
+    _reset_calls(res)
+    _pass(res)
+    row = fix_row(res["client"], b["id"])
+    assert row.status == "APPROVED" and row.google_request_started_at is None
+    assert _real_writes(res) == [] and _gate_cleared(res, a["id"]) == 0
+    _then_a_pending_retry_writes_nothing(res, a, b, kind)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_n1_d_the_gate_clearing_and_the_write_marker_commit_together_before_the_one_write(res, twins, kind):
+    """Seen from ANOTHER session (committed data only): at the dry run neither exists; at the real write both do."""
+    a, b = _not_applied(res, twins, kind)
+    name = "patch_location_description" if kind == "P2" else "patch_location_service_items"
+    original, seen = getattr(res["g"], name), []
+
+    async def committed():
+        async with database.session_scope() as session:
+            marker = await session.scalar(select(GmbAuditFix.google_request_started_at).where(
+                GmbAuditFix.id == uuid.UUID(b["id"])))
+            cleared = await session.scalar(select(func.count()).select_from(GmbAuditFixEvent).where(
+                GmbAuditFixEvent.fix_id == uuid.UUID(a["id"]), GmbAuditFixEvent.code == "pending_gate_cleared"))
+            return marker is not None, int(cleared)
+
+    async def write(**kw):
+        seen.append((kw["validate_only"], await committed()))
+        return await original(**kw)
+
+    setattr(res["g"], name, write)
+    _reset_calls(res)
+    _pass(res)
+    assert seen == [(True, (False, 0)), (False, (True, 1))]  # dry run: nothing; the one real write: both
+    assert fix_row(res["client"], b["id"]).status == "APPLIED" and _gate_cleared(res, a["id"]) == 1
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_n1_e_a_failed_write_start_commit_leaves_no_marker_no_gate_clearing_and_no_write(res, twins, monkeypatch, kind):
+    from app.services.fix.executor import FixExecutor
+
+    a, b = _not_applied(res, twins, kind)
+    original = FixExecutor._start_write
+
+    async def failing_commit(self, fix, token, gated, observed_at):
+        real_commit = self._db.commit
+
+        async def broken():
+            # A REAL database error at the commit that carries the write-start marker (any earlier commit, e.g. of
+            # the gate event alone, would go through — so a non-atomic split would leave that event behind).
+            if any(isinstance(o, GmbAuditFix) and o.google_request_started_at is not None for o in self._db.dirty):
+                await self._db.execute(text("SELECT 1 / 0"))
+            return await real_commit()
+        self._db.commit = broken
+        try:
+            await original(self, fix, token, gated, observed_at)
+        finally:
+            self._db.commit = real_commit
+
+    monkeypatch.setattr(FixExecutor, "_start_write", failing_commit)
+    _reset_calls(res)
+    _pass(res)  # the item crashes; the worker logs it and goes on
+    row = fix_row(res["client"], b["id"])
+    assert row.google_request_started_at is None and _gate_cleared(res, a["id"]) == 0
+    assert _real_writes(res) == []  # the dry run ran; no real write was sent
+    assert row.status == "EXECUTING"  # its lease expires and the sweep requeues it (nothing was sent)
+
+
+def test_n1_f_g_a_stale_claim_records_nothing_and_writes_nothing(res, twins, monkeypatch):
+    """A worker that no longer owns the claim — its token replaced (G), or found changed right before the write
+    start — records no gate clearing, commits no marker and sends nothing."""
+    from app.services.fix.executor import FixExecutor
+
+    a, b = _not_applied(res, twins, "P3")
+    tokens = _claim_tokens(res)
+    assert set(tokens) == {b["id"]}
+    set_fix(res["client"], b["id"], claim_token=uuid.uuid4())  # another worker's claim replaced this one
+    _reset_calls(res)
+
+    async def execute():
+        async with database.session_scope() as session:
+            return await _executor(session, res).execute(uuid.UUID(b["id"]), tokens[b["id"]])
+
+    assert run(res["client"], execute) == "lost_claim"
+    assert _writes(res) == [] and _gate_cleared(res, a["id"]) == 0
+    assert fix_row(res["client"], b["id"]).google_request_started_at is None
+
+    # The claim is checked again inside the write-start transaction itself.
+    set_fix(res["client"], b["id"], status="APPROVED", claim_token=None, attempt_count=0,
+            next_attempt_at=_now() - timedelta(seconds=1))
+    tokens = _claim_tokens(res)
+    original_budget = FixExecutor._budget
+
+    async def claim_changes_underneath(self, location_id):
+        await original_budget(self, location_id)
+        await self._db.execute(update(GmbAuditFix).where(GmbAuditFix.id == uuid.UUID(b["id"]))
+                               .values(claim_token=uuid.uuid4()))
+
+    monkeypatch.setattr(FixExecutor, "_budget", claim_changes_underneath)
+    _reset_calls(res)
+    assert run(res["client"], execute) == "lost_claim"
+    assert _real_writes(res) == [] and _gate_cleared(res, a["id"]) == 0
+    assert fix_row(res["client"], b["id"]).google_request_started_at is None
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("mutate", [_string_flag, _no_metadata], ids=["non_boolean_flag", "no_metadata"])
+def test_n1_l_a_malformed_pending_flag_after_not_applied_writes_nothing(res, twins, kind, mutate):
+    a, b = _not_applied(res, twins, kind)
+    _mutate_reads(res, kind, mutate)
+    _reset_calls(res)
+    _pass(res)
+    _requeued_by_checked_claim(res, b["id"], "checked_claim_ambiguous")
+    assert _writes(res) == [] and _gate_cleared(res, a["id"]) == 0
+
+
+# =========================================================================================== R1: definitive refusals reopen
+# N1 review finding R1: the gate is cleared in the write-start commit, so a write Google then DEFINITIVELY refuses
+# (429, a definitive 4xx) left it cleared although nothing reached Google — a later attempt could then write while
+# Google reports pending edits. Such a refusal now appends `pending_gate_reopened` (history stays append-only) in the
+# transaction that requeues / fails the fix: the next attempt must read Google and see an explicit false again. An
+# ambiguous outcome (5xx, timeout) never reopens: that write may be on Google, and it stays reconciliation-only.
+def _reopened(res, fix_id: str) -> int:
+    return _events(res, fix_id).count(("CANCELLED", "pending_gate_reopened"))
+
+
+def _write_errors(res, kind: str) -> list:
+    return res["g"].fix_errors["patch"] if kind == "P2" else res["g"].svc_errors["write"]
+
+
+def _rate_limited():
+    from app.services.google_client import GoogleRateLimitedError
+
+    return GoogleRateLimitedError("429", retry_after_seconds=1)
+
+
+def _count_reads(res, kind: str) -> list:
+    seen: list = []
+
+    def note(raw):
+        seen.append(True)
+        return raw
+
+    _mutate_reads(res, kind, note)
+    return seen
+
+
+async def _committed_async(a_id: str, b_id: str) -> dict:
+    """What ANOTHER session sees (committed data only): the waiting fix B, and the gate events of the resolved A."""
+    async with database.session_scope() as session:
+        fix = (await session.execute(select(
+            GmbAuditFix.status, GmbAuditFix.google_request_started_at, GmbAuditFix.claim_token).where(
+            GmbAuditFix.id == uuid.UUID(b_id)))).one()
+        codes = list((await session.scalars(select(GmbAuditFixEvent.code).where(
+            GmbAuditFixEvent.fix_id == uuid.UUID(a_id)))).all())
+    return {"status": fix.status, "marker": fix.google_request_started_at is not None,
+            "claimed": fix.claim_token is not None, "cleared": codes.count("pending_gate_cleared"),
+            "reopened": codes.count("pending_gate_reopened")}
+
+
+def _committed(res, a_id: str, b_id: str) -> dict:
+    return run(res["client"], lambda: _committed_async(a_id, b_id))
+
+
+def _watch_real_write(res, kind: str, a_id: str, b_id: str) -> list:
+    """Records, at the moment of each REAL write call (before the fake applies or raises), the committed state."""
+    name = "patch_location_description" if kind == "P2" else "patch_location_service_items"
+    original, seen = getattr(res["g"], name), []
+
+    async def write(**kw):
+        if not kw["validate_only"]:
+            seen.append(await _committed_async(a_id, b_id))
+        return await original(**kw)
+
+    setattr(res["g"], name, write)
+    return seen
+
+
+def _after_a_429(res, twins, kind):
+    """A not_applied; B's read shows an explicit false; its write start clears the gate; Google answers the one real
+    write with 429. Returns (A, B) after asserting the persisted outcome."""
+    a, b = _not_applied(res, twins, kind)
+    seen = _watch_real_write(res, kind, a["id"], b["id"])
+    _write_errors(res, kind).append(_rate_limited())
+    _reset_calls(res)
+    _pass(res)
+    # At the write, committed: B's marker and A's gate clearing (N1) ...
+    assert seen == [{"status": "EXECUTING", "marker": True, "claimed": True, "cleared": 1, "reopened": 0}]
+    assert len(_real_writes(res)) == 1
+    # ... and after the 429, committed together: B back to its retry state, marker reset, A's gate reopened.
+    row = fix_row(res["client"], b["id"])
+    assert row.status == "APPROVED" and row.google_request_started_at is None and row.claim_token is None
+    assert row.attempt_count == 1 and row.failure_code is None and row.next_attempt_at > _now()
+    assert _events(res, b["id"])[-1] == ("APPROVED", "rate_limited")
+    assert _committed(res, a["id"], b["id"]) == {"status": "APPROVED", "marker": False, "claimed": False,
+                                                  "cleared": 1, "reopened": 1}
+    assert _gate(res, a["id"]) == "open" and _gate_open_in_sql(res, a["id"])
+    assert fix_row(res["client"], a["id"]).status == "CANCELLED"  # A itself untouched; its history only grows
+    return a, b
+
+
+def _next_attempt(res, kind: str, b_id: str) -> list:
+    """A worker restart: the next pass (new session, new executor) for the due fix. Returns its reads."""
+    reads = _count_reads(res, kind)
+    _due(res, b_id)
+    _reset_calls(res)
+    _pass(res)
+    return reads
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_r1_a_429_after_the_write_start_reopens_the_gate_and_a_pending_retry_writes_nothing(res, twins, kind):
+    a, b = _after_a_429(res, twins, kind)
+    _pending_on_google(res, kind, True)
+    reads = _next_attempt(res, kind, b["id"])
+    assert len(reads) >= 1  # its own fresh read, not the previous attempt's
+    row = fix_row(res["client"], b["id"])
+    assert row.status == "APPROVED" and row.google_request_started_at is None and row.attempt_count == 1
+    assert _events(res, b["id"])[-1] == ("APPROVED", "checked_claim_pending_edits")
+    assert _writes(res) == []  # neither a dry run nor a write
+    assert _committed(res, a["id"], b["id"])["cleared"] == 1 and _gate(res, a["id"]) == "open"
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("mutate,code", [(_drop_pending_flag, "post_resolution_pending_unconfirmed"),
+                                         (_string_flag, "checked_claim_ambiguous"),
+                                         (_no_metadata, "checked_claim_ambiguous")],
+                         ids=["flag_omitted", "non_boolean_flag", "no_metadata"])
+def test_r1_b_after_a_429_an_absent_or_malformed_pending_flag_writes_nothing(res, twins, kind, mutate, code):
+    a, b = _after_a_429(res, twins, kind)
+    _mutate_reads(res, kind, mutate)
+    reads = _next_attempt(res, kind, b["id"])
+    assert len(reads) >= 1
+    row = fix_row(res["client"], b["id"])
+    assert row.status == "APPROVED" and row.google_request_started_at is None and row.attempt_count == 1
+    assert _events(res, b["id"])[-1] == ("APPROVED", code)
+    assert _writes(res) == [] and _committed(res, a["id"], b["id"])["cleared"] == 1
+    assert _gate(res, a["id"]) == "open"
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_r1_c_after_a_429_an_explicit_false_lets_the_write_proceed_and_clears_again(res, twins, kind):
+    a, b = _after_a_429(res, twins, kind)
+    seen = _watch_real_write(res, kind, a["id"], b["id"])
+    reads = _next_attempt(res, kind, b["id"])  # the fakes report `hasPendingEdits: false` explicitly
+    assert len(reads) >= 1
+    assert seen == [{"status": "EXECUTING", "marker": True, "claimed": True, "cleared": 2, "reopened": 1}]
+    assert fix_row(res["client"], b["id"]).status == "APPLIED" and len(_real_writes(res)) == 1
+    assert _committed(res, a["id"], b["id"])["cleared"] == 2 and _reopened(res, a["id"]) == 1
+    assert _gate(res, a["id"]) == "cleared" and not _gate_open_in_sql(res, a["id"])
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_r1_c_repeated_429s_alternate_clearing_and_reopening(res, twins, kind):
+    a, b = _after_a_429(res, twins, kind)
+    _write_errors(res, kind).append(_rate_limited())
+    _next_attempt(res, kind, b["id"])  # explicit false again -> cleared again -> 429 again -> reopened again
+    assert fix_row(res["client"], b["id"]).status == "APPROVED" and len(_real_writes(res)) == 1
+    assert _committed(res, a["id"], b["id"]) == {"status": "APPROVED", "marker": False, "claimed": False,
+                                                  "cleared": 2, "reopened": 2}
+    assert _gate(res, a["id"]) == "open"
+    _pending_on_google(res, kind, True)
+    _next_attempt(res, kind, b["id"])
+    assert _writes(res) == [] and _events(res, b["id"])[-1] == ("APPROVED", "checked_claim_pending_edits")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_r1_d_a_429_after_an_applied_resolution_adds_no_gate(res, twins, kind):
+    a, b = _deleted_unknown(res, twins, kind)
+    _resolve(res, a["id"], "applied")
+    set_fix(res["client"], b["id"], status="REJECTED", next_attempt_at=None)  # the owner moved on
+    c = _mine(res, kind, 3)  # proposed after the applied value was observed
+    _write_errors(res, kind).append(_rate_limited())
+    _reset_calls(res)
+    _pass(res)
+    row = fix_row(res["client"], c["id"])
+    assert row.status == "APPROVED" and row.google_request_started_at is None and len(_real_writes(res)) == 1
+    assert _events(res, c["id"])[-1] == ("APPROVED", "rate_limited")
+    codes = [code for _, code in _events(res, a["id"])]
+    assert "pending_gate_cleared" not in codes and "pending_gate_reopened" not in codes
+    assert _gate(res, a["id"]) is None and not _gate_open_in_sql(res, a["id"])
+    _next_attempt(res, kind, c["id"])
+    assert fix_row(res["client"], c["id"]).status == "APPLIED"  # the ordinary retry, as before R1
+    codes = [code for _, code in _events(res, a["id"])]
+    assert "pending_gate_cleared" not in codes and "pending_gate_reopened" not in codes
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("make_exc", [lambda: ExternalServiceException("503"),
+                                      lambda: __import__("httpx").ReadTimeout("timed out")], ids=["5xx", "timeout"])
+def test_r1_e_a_5xx_or_timeout_stays_unknown_and_never_reopens(res, twins, kind, make_exc):
+    a, b = _not_applied(res, twins, kind)
+    _write_errors(res, kind).append(make_exc())
+    _reset_calls(res)
+    _pass(res)
+    row = fix_row(res["client"], b["id"])
+    assert row.status == "UNKNOWN" and row.google_request_started_at is not None and len(_real_writes(res)) == 1
+    assert ("UNKNOWN", "ambiguous_write") in _events(res, b["id"])
+    assert _committed(res, a["id"], b["id"])["reopened"] == 0 and _gate(res, a["id"]) == "cleared"
+    _pending_on_google(res, kind, True)
+    _next_attempt(res, kind, b["id"])  # reconciliation: read only, never a second write
+    row = fix_row(res["client"], b["id"])
+    assert row.status in ("UNKNOWN", "ACCEPTED_PENDING_GOOGLE") and row.google_request_started_at is not None
+    assert _writes(res) == [] and _reopened(res, a["id"]) == 0
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_r1_f_a_definitive_4xx_keeps_its_terminal_outcome_and_reopens_the_gate(res, twins, kind):
+    """Code evidence for extending R1 to definitive 4xx: B ends FAILED (terminal, as before), but the gate it cleared
+    would otherwise stay cleared for every LATER proposal of the profile and field — the same bypass."""
+    from app.services.google_client import GoogleInvalidRequestError
+
+    a, b = _not_applied(res, twins, kind)
+    _write_errors(res, kind).append(GoogleInvalidRequestError("bad", status_code=400, google_status="INVALID_ARGUMENT"))
+    _reset_calls(res)
+    _pass(res)
+    row = fix_row(res["client"], b["id"])
+    assert row.status == "FAILED" and row.failure_code == "google_rejected" and not row.failure_retryable
+    assert row.google_request_started_at is not None  # unchanged terminal behaviour (marker kept)
+    assert _committed(res, a["id"], b["id"]) == {"status": "FAILED", "marker": True, "claimed": False,
+                                                  "cleared": 1, "reopened": 1}
+    assert _gate(res, a["id"]) == "open"
+    c = _mine(res, kind, 3)  # a later proposal of the same field ...
+    _pending_on_google(res, kind, True)
+    _reset_calls(res)
+    _pass(res)
+    _requeued_by_checked_claim(res, c["id"], "checked_claim_pending_edits")  # ... meets the gate again
+    assert _writes(res) == []
+    _pending_on_google(res, kind, False)
+    _next_attempt(res, kind, c["id"])
+    assert fix_row(res["client"], c["id"]).status == "APPLIED" and _gate(res, a["id"]) == "cleared"
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_r1_f_a_429_on_the_last_attempt_fails_retryably_with_the_gate_reopened(res, twins, kind):
+    a, b = _not_applied(res, twins, kind)
+    set_fix(res["client"], b["id"], attempt_count=BOTH.gmb_fix_max_attempts - 1)
+    _write_errors(res, kind).append(_rate_limited())
+    _reset_calls(res)
+    _pass(res)
+    row = fix_row(res["client"], b["id"])
+    assert row.status == "FAILED" and row.failure_code == "attempts_exhausted" and row.failure_retryable
+    assert row.google_request_started_at is None  # a 429 changed nothing
+    assert _committed(res, a["id"], b["id"])["reopened"] == 1 and _gate(res, a["id"]) == "open"
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_r1_g_a_failed_commit_after_the_429_leaves_no_partial_state(res, twins, monkeypatch, kind):
+    """The reopening and the requeue commit together or not at all: a real database error in that transaction
+    leaves the write-start state (B EXECUTING with its marker, gate cleared, nothing reopened) — which the lease
+    sweep then turns into UNKNOWN: reconciliation-only, never a second write (fail closed)."""
+    from app.services.fix.executor import FixExecutor
+
+    a, b = _not_applied(res, twins, kind)
+    original = FixExecutor._requeue
+
+    async def broken(self, fix, r, now):
+        await original(self, fix, r, now)
+        if r.code == "rate_limited":
+            await self._db.execute(text("SELECT 1 / 0"))  # aborts the transaction holding both
+
+    monkeypatch.setattr(FixExecutor, "_requeue", broken)
+    _write_errors(res, kind).append(_rate_limited())
+    _reset_calls(res)
+    _pass(res)  # the item crashes; the worker logs it and goes on
+    assert len(_real_writes(res)) == 1
+    assert _committed(res, a["id"], b["id"]) == {"status": "EXECUTING", "marker": True, "claimed": True,
+                                                  "cleared": 1, "reopened": 0}
+    monkeypatch.setattr(FixExecutor, "_requeue", original)
+    _pending_on_google(res, kind, True)
+    set_fix(res["client"], b["id"], claimed_at=_now() - timedelta(hours=1))  # its lease has expired
+    _reset_calls(res)
+    _pass(res)
+    assert ("UNKNOWN", "lease_expired") in _events(res, b["id"])
+    row = fix_row(res["client"], b["id"])
+    assert row.status in ("UNKNOWN", "ACCEPTED_PENDING_GOOGLE") and row.google_request_started_at is not None
+    assert _writes(res) == [] and _reopened(res, a["id"]) == 0
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_r1_h_a_429_reopens_only_a_gate_its_own_write_start_cleared(res, twins, monkeypatch, kind):
+    """If the gate was already cleared when this attempt's write started (recorded by another, committed write
+    start), the attempt adds no clearing — and its 429 adds no reopening: counts stay strictly alternating."""
+    from app.services.fix.executor import FixExecutor
+
+    a, b = _not_applied(res, twins, kind)
+    original = FixExecutor._budget
+    done = []
+
+    async def cleared_elsewhere(self, location_id):
+        await original(self, location_id)
+        if not done:  # between this attempt's read and its write start, committed by another session
+            done.append(True)
+            async with database.session_scope() as session:
+                session.add(GmbAuditFixEvent(fix_id=uuid.UUID(a["id"]), from_status="CANCELLED",
+                                             to_status="CANCELLED", actor="system", code="pending_gate_cleared"))
+
+    monkeypatch.setattr(FixExecutor, "_budget", cleared_elsewhere)
+    _write_errors(res, kind).append(_rate_limited())
+    _reset_calls(res)
+    _pass(res)
+    assert fix_row(res["client"], b["id"]).status == "APPROVED" and len(_real_writes(res)) == 1
+    assert _committed(res, a["id"], b["id"]) == {"status": "APPROVED", "marker": False, "claimed": False,
+                                                  "cleared": 1, "reopened": 0}
 
 
 # =========================================================================================== applied

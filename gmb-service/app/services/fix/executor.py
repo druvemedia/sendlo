@@ -74,8 +74,14 @@ row:
     migration for exactly what the database enforces and against whom): a resolved fix is no longer W5 — it neither
     blocks nor needs the W5 checked claim. `not_applied` also stops it counting as "may be applied" (it never
     supersedes), but (M3, owner decision) keeps a POST-RESOLUTION GATE: a same-field write of the profile first needs
-    a fresh read showing `hasPendingEdits` EXPLICITLY false (absent = unconfirmed, requeued); that confirmation is
-    recorded once (`pending_gate_cleared`) and only then is the gate gone. `applied` keeps "may be applied", and
+    a fresh read showing `hasPendingEdits` EXPLICITLY false (absent = unconfirmed, requeued) on EVERY attempt until
+    one actually commits its write-start marker; only that commit records the gate cleared (`pending_gate_cleared`,
+    atomically with the marker — N1; `related_fix_id` = the waiting fix), and only then is the gate gone — unless
+    that write proves not to be on Google: Google DEFINITIVELY refuses it (429, definitive 4xx, a second received
+    401 after the refresh — R1) or reconciliation proves it not applied (`write_not_applied`, M3 follow-up). Then
+    exactly that fix's clearings are reopened (`pending_gate_reopened`, same attribution) with its requeue or
+    failure, and the next write needs an explicit false again. Never while UNKNOWN or on an ambiguous outcome.
+    `applied` keeps "may be applied", and
     also supersedes a waiting fix whose base was seen before the operator observed the applied value
     (`manual_observed_at`). A waiting fix is never claimed or executed by the resolution: the worker claims it later,
     and it makes its own fresh read and base check. The retention sweep never deletes an unresolved W5 fix or a fix
@@ -197,9 +203,17 @@ _LEFT_UNRESOLVED_FROM = (EXECUTING, UNKNOWN, ACCEPTED_PENDING_GOOGLE)
 #: M2.5 manual-resolution outcomes (`gmb_audit_fixes.manual_resolution`).
 MANUAL_APPLIED, MANUAL_NOT_APPLIED = "applied", "not_applied"
 #: M2.5 / M3 (owner decision): after a `not_applied` resolution the pending-edits safety check stays until a fresh
-#: read shows `hasPendingEdits` EXPLICITLY false; that confirmation is recorded once, as this event on the resolved
-#: fix, and only then is the gate gone. A read that omits the flag is "unconfirmed": requeue, never written.
+#: read shows `hasPendingEdits` EXPLICITLY false. N1: this event on the resolved fix records that confirmation, only
+#: in the commit that starts the write it allowed, timestamped at the read; `related_fix_id` names that waiting fix.
+#: A read that omits the flag is "unconfirmed": requeue, never written.
 PENDING_GATE_CLEARED = "pending_gate_cleared"
+#: Appended (never an update or delete — the events of a resolved fix are append-only), with the same
+#: `related_fix_id`, when the write that cleared a gate turns out NOT to be on Google: R1 — Google DEFINITIVELY
+#: refused it after its write-start commit (429, definitive 4xx, an auth or preparation failure of the write call,
+#: a second received 401 after the refresh); M3 follow-up — reconciliation proved it not applied
+#: (`write_not_applied`). The gate is open again: the next write of that profile and field must read Google and see
+#: an explicit false again. The gate is cleared while clearings outnumber reopenings.
+PENDING_GATE_REOPENED = "pending_gate_reopened"
 POST_RESOLUTION_UNCONFIRMED_DELAY = timedelta(minutes=30)
 
 
@@ -254,9 +268,17 @@ def _w5_gate_open(other, now):
 
 
 def _pending_gate_cleared(other):
-    """M3: a fresh read already confirmed `hasPendingEdits` explicitly false after `other`'s `not_applied` resolution."""
-    event = aliased(GmbAuditFixEvent)
-    return exists().where(event.fix_id == other.id, event.code == PENDING_GATE_CLEARED)
+    """M3: a write-start after a fresh read showing `hasPendingEdits` explicitly false cleared `other`'s post-resolution
+    gate, and that write has not since been shown absent from Google (R1 refusal, `write_not_applied`): more clearing
+    events than reopening events. Every reopening pairs with an outstanding clearing of the SAME waiting fix
+    (`related_fix_id`, `_reopen_gates`), and writes of one profile and field are serialised by the claim, so the
+    counts decide; both events are append-only."""
+    cleared, reopened = aliased(GmbAuditFixEvent), aliased(GmbAuditFixEvent)
+    count_cleared = select(func.count()).where(cleared.fix_id == other.id,
+                                               cleared.code == PENDING_GATE_CLEARED).scalar_subquery()
+    count_reopened = select(func.count()).where(reopened.fix_id == other.id,
+                                                reopened.code == PENDING_GATE_REOPENED).scalar_subquery()
+    return count_cleared > count_reopened
 
 
 def _post_resolution_gate(other):
@@ -582,7 +604,7 @@ class FixExecutor:
 
     # ======================================================================== M2.4: the checked claim
     async def _check_unresolved_writes(self, fix: GmbAuditFix, raw, obs: Observation, *, keyring: ResourceKeyring,
-                                       canonical: str, now: datetime) -> None:
+                                       canonical: str, now: datetime) -> list:
         """Called after the candidate's own fresh read showed its base value (Match.BEFORE), before anything is
         validated or written. Two conditions of this profile and field can hold the write back:
 
@@ -594,8 +616,11 @@ class FixExecutor:
              requeue (30 min, no attempt used);
         2. a fix resolved `not_applied` whose post-resolution gate is still open (M3, owner decision): the read must
            show `hasPendingEdits` EXPLICITLY false. True -> requeue (6 h, no attempt used); absent -> "unconfirmed",
-           requeue (30 min, no attempt used); explicitly false -> the gate is recorded cleared
-           (`pending_gate_cleared`, once, on the resolved fix) and the ordinary execution goes on.
+           requeue (30 min, no attempt used); explicitly false -> this attempt may go on, and the gates it satisfied
+           are RETURNED, never recorded here (N1): `_start_write` records them cleared only in the transaction that
+           commits the write-start marker. Anything that stops the attempt before that (validation, dry run, edit
+           budget, a lost claim, a failed commit) leaves every gate open, so the next attempt reads Google again and
+           needs an explicit false again.
         Nothing else is consulted: no cached read, no proposal-time snapshot, no other account's reconciliation."""
         other = aliased(GmbAuditFix)
         same_profile = _same_profile(other, location_id=fix.gmb_location_id, key_pairs=self._key_pairs(keyring, canonical))
@@ -607,7 +632,7 @@ class FixExecutor:
         gated = list((await self._db.execute(select(other.id, other.status).where(
             same_field, _post_resolution_gate(other)))).all())
         if not unresolved and not gated:
-            return
+            return []
         if not all(row.gate_open for row in unresolved):
             raise _Requeue("write_unresolved", timedelta(minutes=5), consume_attempt=False)
         verdict = self._checked_read(raw, obs, canonical, explicit_false=bool(gated))
@@ -628,14 +653,65 @@ class FixExecutor:
                                                                                  "fix_kind": fix.fix_kind})
             raise _Requeue("post_resolution_pending_unconfirmed", POST_RESOLUTION_UNCONFIRMED_DELAY,
                            consume_attempt=False)
-        for row in gated:  # explicitly false: the post-resolution gate is cleared, durably, once
-            if not await self._db.scalar(select(exists().where(
-                    GmbAuditFixEvent.fix_id == row.id, GmbAuditFixEvent.code == PENDING_GATE_CLEARED))):
+        return gated  # explicitly false: satisfied for THIS attempt only (recorded by `_start_write`, N1)
+
+    async def _start_write(self, fix: GmbAuditFix, token: uuid.UUID, gated: list, observed_at: datetime) -> None:
+        """N1: the ONE transaction that commits, before the real Google write, both the durable write-start marker and
+        the clearing of every post-resolution gate this attempt's fresh read satisfied (`gated`). Nothing is recorded
+        cleared otherwise: a requeue or failure before this point leaves the gates open, and the next attempt must
+        read Google and see an explicit false again.
+
+        The fix row is locked (FOR UPDATE) by this transaction since `_load_claimed`, so the lease sweep and other
+        claims (both SKIP LOCKED) can't have moved it; the claim is still re-read and checked here so that a worker
+        that no longer owns it records nothing and writes nothing. If the commit fails, neither the marker nor any
+        gate event exists and no write is sent (the write only follows a successful commit). The event's timestamp
+        is the time of the read that showed the explicit false (`observed_at`); its `related_fix_id` is this waiting
+        fix, so exactly this fix's clearings can be reopened later (`_reopen_gates`). A gate found already cleared is
+        left alone: that clearing is not this fix's."""
+        current = (await self._db.execute(select(GmbAuditFix.status, GmbAuditFix.claim_token).where(
+            GmbAuditFix.id == fix.id))).one()
+        if current.status != EXECUTING or current.claim_token != token:
+            raise _ClaimLost()
+        fix.google_request_started_at = _now()
+        for row in gated:
+            target = aliased(GmbAuditFix)
+            if not await self._db.scalar(select(_pending_gate_cleared(target)).where(target.id == row.id)):
                 self._db.add(GmbAuditFixEvent(fix_id=row.id, from_status=row.status, to_status=row.status,
-                                              actor=ACTOR_SYSTEM, code=PENDING_GATE_CLEARED))
-                logger.info("gmb_fix.pending_gate_cleared", extra={"fix_id": str(row.id), "waiting_fix_id": str(fix.id)})
-        if gated:
+                                              actor=ACTOR_SYSTEM, code=PENDING_GATE_CLEARED, created_at=observed_at,
+                                              related_fix_id=fix.id))
+                logger.info("gmb_fix.pending_gate_cleared", extra={
+                    "fix_id": str(row.id), "waiting_fix_id": str(fix.id), "observed_at": observed_at.isoformat()})
+        await self._db.commit()  # marker + gate clearing, atomically, BEFORE the write
+
+    async def _reopen_gates(self, fix: GmbAuditFix, reason: str) -> int:
+        """The write of `fix` whose start cleared post-resolution gates is now known NOT to be on Google: R1 — Google
+        definitively refused it; M3 follow-up — reconciliation proved it not applied (`write_not_applied`). Reopens
+        EXACTLY this fix's outstanding clearings: per resolved fix, `pending_gate_cleared` events attributed to `fix`
+        (`related_fix_id`) minus the `pending_gate_reopened` events already attributed to it — one appended
+        `pending_gate_reopened` (same attribution) for each. Never another waiting fix's clearing, never an
+        unattributed (pre-attribution) one; history stays append-only. Idempotent: once balanced, a repeat appends
+        nothing. Runs in the transaction of the requeue / failure that ends the attempt, so both commit or neither
+        does. Never for an ambiguous outcome (5xx / timeout / failed read-back -> UNKNOWN): that write may be on
+        Google. Returns the number of events appended."""
+        event = GmbAuditFixEvent
+        rows = (await self._db.execute(
+            select(event.fix_id, GmbAuditFix.status,
+                   func.count().filter(event.code == PENDING_GATE_CLEARED).label("cleared"),
+                   func.count().filter(event.code == PENDING_GATE_REOPENED).label("reopened"))
+            .join(GmbAuditFix, GmbAuditFix.id == event.fix_id)
+            .where(event.related_fix_id == fix.id, event.code.in_((PENDING_GATE_CLEARED, PENDING_GATE_REOPENED)))
+            .group_by(event.fix_id, GmbAuditFix.status).order_by(event.fix_id))).all()
+        appended = 0
+        for row in rows:
+            for _ in range(row.cleared - row.reopened):
+                self._db.add(GmbAuditFixEvent(fix_id=row.fix_id, from_status=row.status, to_status=row.status,
+                                              actor=ACTOR_SYSTEM, code=PENDING_GATE_REOPENED, related_fix_id=fix.id))
+                appended += 1
+                logger.warning("gmb_fix.pending_gate_reopened", extra={
+                    "fix_id": str(row.fix_id), "waiting_fix_id": str(fix.id), "reason": reason})
+        if appended:
             await self._db.flush()
+        return appended
 
     @staticmethod
     def _checked_read(raw, obs: Observation, canonical: str, *, explicit_false: bool = False) -> str:
@@ -884,6 +960,10 @@ class FixExecutor:
         if now >= started + getattr(kind, "unchanged_window", timedelta(hours=24)):
             fix.failure_code = "write_not_applied"
             logger.warning("gmb_fix.write_not_applied", extra={"fix_id": str(fix.id), "fix_kind": fix.fix_kind})
+            # M3 follow-up: a fresh, well-formed read still shows exactly the original value, nothing pending, a full
+            # window after the write started — proven not applied. The post-resolution gates its write start cleared
+            # are reopened in this same transaction as the terminal transition. While UNKNOWN they stay cleared.
+            await self._reopen_gates(fix, "write_not_applied")
             await self._finish(fix, to=FAILED, code="write_not_applied", now=now)
             return
         since = now - started
@@ -994,6 +1074,7 @@ class FixExecutor:
             raise
         except Exception as exc:  # noqa: BLE001
             raise self._classify(exc) from None
+        observed_at = _now()  # N1: when this attempt's own fresh read was made
         match = kind.match(fix, obs)
         if match is Match.APPROVED:
             await self._apply_observation(kind, fix, obs, now, after_write=False)  # already live (e.g. an earlier run)
@@ -1005,7 +1086,8 @@ class FixExecutor:
             await self._finish(fix, to=STALE, code="google_value_changed", now=now)
             return
         # M2.4: a W5 write of this profile and field -> only a checked claim may go on (never written otherwise).
-        await self._check_unresolved_writes(fix, raw, obs, keyring=keyring, canonical=canonical, now=now)
+        # M3 / N1: the post-resolution gates this read satisfied are recorded only with the write-start marker.
+        gated = await self._check_unresolved_writes(fix, raw, obs, keyring=keyring, canonical=canonical, now=now)
         try:
             valid = await kind.validate(fix, raw, location=location, context_repo=self._contexts,
                                         owner_service_repo=self._owner_services, redis=self._redis,
@@ -1027,8 +1109,9 @@ class FixExecutor:
             raise self._classify(exc) from None
 
         await self._budget(location.id)
-        fix.google_request_started_at = _now()
-        await self._db.commit()  # durable BEFORE the write: a crash from here on is resolved by reading
+        # Durable BEFORE the write: a crash from here on is resolved by reading. N1: the gates this attempt satisfied
+        # are recorded cleared in this same commit, never earlier.
+        await self._start_write(fix, token, gated, observed_at)
         await self._db.refresh(fix, with_for_update=True)
         # P3.7.2: that commit released the row lock, so re-check under the new one that this worker still owns the
         # execution before the only call that may change Google. The lease sweep may have moved the fix on
@@ -1037,17 +1120,30 @@ class FixExecutor:
         if fix.status != EXECUTING or fix.claim_token != token:
             raise _ClaimLost()
         if not kind.enabled(self._s):
+            await self._reopen_gates(fix, "fix_disabled")  # nothing sent (R1)
             raise _Requeue("fix_disabled", timedelta(minutes=5), consume_attempt=False)
+        # R1: every DEFINITIVE refusal below (nothing reached Google) reopens the post-resolution gates this attempt's
+        # write-start cleared, so no later attempt can skip a fresh explicit-false read; an ambiguous one never does.
         try:
             await self._call(account, state, lambda t: kind.write(
                 self._google, access_token=t, location_resource=bare, fix=fix, validate_only=False, prepared=prepared))
-        except _Fail:
+        except _Fail:  # the write call itself refused before Google applied anything (auth, preparation)
+            await self._reopen_gates(fix, "write_refused")
             raise
+        except GoogleAuthExpiredError:
+            # Only `_call`'s ONE retry, after a forced refresh, can raise this here: Google answered the retried write
+            # with a received HTTP 401 as well (`_raise_classified`; a timeout, transport error, malformed answer or
+            # failed refresh is never this type). Owner decision: a 401 is an authorisation refusal — definitive, as
+            # in `_call`'s already-refreshed branch. No further retry.
+            await self._reopen_gates(fix, "write_unauthorized")
+            raise _Fail("google_auth_failed") from None
         except GoogleRateLimitedError as exc:  # a 429 changed nothing
             fix.google_request_started_at = None
+            await self._reopen_gates(fix, "rate_limited")
             raise self._classify(exc) from None
         except (GoogleInvalidRequestError, GooglePermissionDeniedError, GoogleResourceNotFoundError,
                 GoogleOAuthGrantInvalidError) as exc:
+            await self._reopen_gates(fix, "write_rejected")
             raise self._classify(exc) from None  # definitive: nothing applied
         except Exception:  # noqa: BLE001 - 5xx / timeout / transport: Google MAY have applied it
             fix.next_attempt_at = now + timedelta(minutes=1)

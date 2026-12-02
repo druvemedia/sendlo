@@ -221,9 +221,39 @@ it must be after the write started and not in the future. `reason` is a lowercas
     `post_resolution_pending_unconfirmed`), no attempt used, nothing written: an absent flag is not enough here;
   - an unreadable or misidentified answer → requeued (event `checked_claim_ambiguous`), nothing written; a failed
     read is retried as usual;
-  - shows its exact base value and `hasPendingEdits: false` **explicitly** → the gate is recorded cleared (one
-    `pending_gate_cleared` event on the resolved fix; the admin view shows `pending_gate: "cleared"`) and the ordinary
-    execution goes on.
+  - shows its exact base value and `hasPendingEdits: false` **explicitly** → the ordinary execution goes on
+    (validation, dry run, edit budget). The gate is recorded cleared — one `pending_gate_cleared` event on the
+    resolved fix, timestamped at that read, whose `related_fix_id` is the waiting fix that made the read; the admin
+    view then shows `pending_gate: "cleared"` — **only in the same commit as the write-start marker**, right before
+    the real write. If anything stops the attempt before that
+    (validation, dry run, budget, a lost claim, a failed commit), nothing is recorded: the gate stays open and the next
+    attempt reads Google again and needs an explicit false again.
+  - **The gate is reopened when that write proves not to be on Google** — exactly the clearings of that waiting
+    fix (`pending_gate_cleared` events whose `related_fix_id` is that fix, minus the `pending_gate_reopened` events
+    already attributed to it), never another waiting fix's and never an unattributed one. One
+    `pending_gate_reopened` event per outstanding clearing is appended on the resolved fix, with the same
+    `related_fix_id` (events are never edited or deleted), in the **same commit** as the waiting fix's requeue or
+    failure — both are saved or neither is. It happens in two cases:
+    - **R1, definitive refusal:** Google refused the write — a 429 (back to APPROVED, marker reset), a definitive
+      4xx (400 / 403 / 404 / `invalid_grant`), the write call failing its own auth or preparation, or a **second
+      received HTTP 401** after the one forced token refresh (FAILED `google_auth_failed`, as when the token was
+      already refreshed earlier in the attempt). The 4xx / 401 terminal outcomes are unchanged.
+    - **Proven no-write (`write_not_applied`):** after an ambiguous write the fix is UNKNOWN and is only ever
+      read. A full 24 h after the write started, a fresh, well-formed read still showing exactly the original value
+      with nothing pending ends it FAILED `write_not_applied` — and only then is the gate reopened.
+  - **UNKNOWN is not "not applied".** While the waiting fix is UNKNOWN (5xx, timeout, failed read-back, lost lease)
+    its write may still be on Google: the gate stays cleared, but the field stays **blocked** — every other fix of
+    that profile and field, from any Sendlo account, waits behind the UNKNOWN write — and nothing is re-sent. A
+    failed, malformed or ambiguous reconciliation read, a read showing pending edits (→ ACCEPTED_PENDING_GOOGLE), a
+    different value, or the applied value never reopens the gate. Anything else after a refresh (a timeout, a
+    transport error, a malformed answer, a refresh that fails in transit) stays ambiguous → UNKNOWN.
+  - After a reopening, the admin view shows `pending_gate: "open"` again and the next write of that profile and
+    field — the same fix's retry, a later proposal, or another account's fix of the same profile — needs a fresh
+    read with `hasPendingEdits` **explicitly boolean false** again (true / absent / null / non-boolean / wrong
+    profile / unreadable → requeued, nothing written). The gate counts as cleared while its `pending_gate_cleared`
+    events outnumber its `pending_gate_reopened` events.
+  - Gate events written before migration `a7e2c9d4b3f1` carry no `related_fix_id` and are never reopened
+    automatically (no such events exist outside test databases: the gate code was never deployed).
   **Open question (P3.10):** Google's JSON may leave a false `hasPendingEdits` out altogether. If it does, this gate
   never clears by itself and the waiting fix expires with nothing sent — safe, but the field stays unwritable through
   Sendlo until that is settled.
@@ -237,6 +267,11 @@ it must be after the write started and not in the future. `reason` is a lowercas
 **Missing or inconclusive evidence.** Do not resolve. The fix keeps blocking its field, which is the safe state, and
 the waiting fix will eventually expire with nothing sent. Escalate to the GMB backend owner (§6) with the fix id and
 what was tried. Never pick an outcome to "unblock" a field.
+
+**Schema dependency (deployment order).** The gate attribution needs migration `a7e2c9d4b3f1`
+(`gmb_audit_fix_events.related_fix_id`, nullable, after `d8a3f5c2e917`). Apply it **before** deploying the code that
+uses it, with both fix flags off; earlier code ignores the column. Its downgrade is refused unless explicitly
+authorised (it destroys the attribution); roll back the code instead.
 
 **Write-once.** A resolution can't be changed or withdrawn through the API. In the database, ordinary SQL statements
 are refused too: any update or delete of the history; any change to a fix's `manual_*` record once set, or a record
@@ -277,7 +312,8 @@ maintenance switch, and the only bypass is the privileged role described above.
 | Code (event `code` / `failure_code`) | Meaning | Is the change possibly live on Google? |
 |---|---|---|
 | `ambiguous_write` (→ `UNKNOWN`) | The real write ended in a 5xx, timeout or transport error. Google may or may not have applied it. | **Possibly.** Wait for reconciliation. |
-| `write_not_applied` (`FAILED`) | After the write, Google kept showing the **byte-identical original list** for 24 h of read-only checks. | Unlikely, but this is still an inference from reads. Check manually (§5) before telling the owner it didn't happen. |
+| `write_not_applied` (`FAILED`) | After the write, Google kept showing the **byte-identical original list** for 24 h of read-only checks. It also reopens any post-resolution gate this fix's write start cleared (§3.3). | Unlikely, but this is still an inference from reads. Check manually (§5) before telling the owner it didn't happen. |
+| `google_auth_failed` (`FAILED`) | Google refused the access token: the refresh grant is dead, or the write got a received HTTP 401 again after the one forced refresh (no further retry). Definitive; it reopens any gate this fix's write start cleared (§3.3). The account needs reconnecting. | **No** — a 401 is an authorisation refusal. |
 | `readback_mismatch` (`FAILED`) | After the write, Google showed neither the original nor exactly the expected list: re-ordered, de-duplicated, rewritten, or partly applied. Strict policy: never success. | **Yes, possibly partly or in an altered form.** Escalate (§6). |
 | `outcome_unverifiable_content_expired` (`FAILED`, P3.7.1) | A write was sent, but the stored record needed to judge a read-back was cleared by retention before the outcome was confirmed. Google wasn't read. | **Unknown, possibly live.** Escalate (§6). |
 | `outcome_unverifiable_approval_record_incomplete` / `outcome_unverifiable_approval_unreadable` (`FAILED`) | A write was sent, but the stored record no longer agrees with its durable hashes or can't be parsed. Should never happen; indicates tampering or corruption. | **Unknown, possibly live.** Escalate (§6) as a defect. |
@@ -306,7 +342,8 @@ The log events that go with these codes:
 | `gmb_fix.manual_resolution_required` | error | M2.4: `fix_id` (the W5 fix) needs an operator; `waiting_fix_id` is held by it. |
 | `gmb_fix.manual_resolution_requested` / `gmb_fix.manual_resolution_recorded` / `gmb_fix.manual_resolution_request_rejected` | warning | M2.5: a resolution step (§3.3) for `fix_id` (`request_id`, `outcome`). |
 | `gmb_fix.post_resolution_pending_unconfirmed` | warning | M3: after `not_applied`, a waiting fix's read had no `hasPendingEdits` field; requeued, nothing written (§3.3). |
-| `gmb_fix.pending_gate_cleared` | info | M3: a fresh read showed `hasPendingEdits: false` explicitly; the post-resolution gate of `fix_id` is cleared (`waiting_fix_id`). |
+| `gmb_fix.pending_gate_cleared` | info | M3: the post-resolution gate of `fix_id` was recorded cleared together with `waiting_fix_id`'s write-start marker, after a read at `observed_at` showed `hasPendingEdits: false` explicitly. |
+| `gmb_fix.pending_gate_reopened` | warning | `waiting_fix_id`'s write proved not to be on Google, so its clearing of the post-resolution gate of `fix_id` is reopened (`reason`: `rate_limited`, `write_rejected`, `write_refused`, `write_unauthorized` (second 401), `fix_disabled` — R1; `write_not_applied` — reconciliation). |
 | `gmb_fix.claim_lost_before_write` | warning | A worker found, right before its write, that it no longer owned the execution; it sent nothing (`status` is what it found). |
 | `gmb_fix.executed` / `gmb_fix.item_processed` | info | One execution finished (`status`, `code`). |
 

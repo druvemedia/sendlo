@@ -215,5 +215,14 @@ class GmbAuditFixEvent(Base, UUIDPrimaryKeyMixin):
     actor: Mapped[str] = mapped_column(String(8), nullable=False)
     code: Mapped[str | None] = mapped_column(String(48), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
+    #: M3 gate attribution (migration a7e2c9d4b3f1): on a `pending_gate_cleared` / `pending_gate_reopened` event of a
+    #: resolved fix, the WAITING fix whose write attempt cleared / reopened that gate. NULL on every other event and on
+    #: every event written before that migration (never inferred). Deliberately no foreign key: the waiting fix may
+    #: later be deleted (retention, account purge), and a SET NULL would UPDATE append-only events.
+    related_fix_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
 
-    __table_args__ = (Index("ix_gmb_audit_fix_events_fix", "fix_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_gmb_audit_fix_events_fix", "fix_id", "created_at"),
+        Index("ix_gmb_audit_fix_events_related", "related_fix_id", "fix_id",
+              postgresql_where=text("related_fix_id IS NOT NULL")),
+    )
