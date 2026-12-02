@@ -165,8 +165,112 @@ row:
 - **Identity.** A fix whose location no longer points to the profile it was proposed for ends `FAILED
   resource_changed`; one whose location identity is invalid ends `FAILED location_identity_invalid`. Both happen
   without a Google call.
-- **Not yet:** manual-resolution records are not acted on until their write-once guarantee and route exist (M2.5).
-  W5 fixes are terminal, so the 12-month metadata retention eventually deletes them, and their protection with them.
+- **Resolution and retention (M2.5).** A W5 fix is settled only by a two-person manual resolution (§3.3). An
+  unresolved W5 fix is never removed by the 12-month metadata retention: its Content is cleared at 30 days as usual,
+  but its key, field, write marker, gates, status and events stay until it is resolved.
+
+### 3.3 Manual resolution of a W5 fix (M2.5)
+
+Use this when a W5 fix (§3.2) blocks a field and the worker can't settle it: typically after
+`gmb_fix.manual_resolution_required`, a pending-origin fix with no recorded deadline, or an operator who already has
+conclusive evidence. A resolution records a verified fact. It never calls Google, never re-sends, never creates a fix
+and never claims or executes the waiting fix.
+
+**Who.** Two different administrators, both holding admin-service's `gmb.fix_resolutions.resolve` permission (by
+default only `SUPER_ADMIN`; a dedicated resolver role is a separate, explicit grant). Viewing needs
+`gmb.fix_resolutions.read`. Each identity comes from that administrator's own admin-service login: admin-service
+forwards it as `X-Admin-User-ID` with its service credential, and it is never typed into the request. gmb-service
+and its database refuse an approval whose administrator id equals the requester's. See **Trust model** below for
+what this does and does not prove.
+
+**Evidence.** Exactly one method per request:
+
+| `evidence_method` | Acceptable evidence |
+|---|---|
+| `owner_confirmed_google_ui` | The business owner, signed in to Google Business Profile, confirms what the field shows (§5, item 1). |
+| `google_support_case` | A Google support case states whether the edit was applied or rejected. |
+| `runbook_read_only_check` | The read-only check of §5, done by the requesting administrator. |
+
+`evidence_ref` is an identifier only, such as a ticket or case number (letters, digits, `.`, `_`, `:` and `-`; at
+most 64 characters). Never paste profile text, screenshots or links. `observed_at` is when the evidence was observed;
+it must be after the write started and not in the future. `reason` is a lowercase code such as
+`google_support_confirmed`.
+
+**Procedure** (admin panel, or `POST /api/v1/admin/gmb/fixes/{fix_id}/resolution`):
+1. Find the fix in the list: `GET /api/v1/admin/gmb/fix-resolutions?state=unresolved`. Each item shows its origin,
+   gate, age, escalation state and any open request.
+2. **Requester** collects the evidence and sends `{"action":"request","outcome":"applied"|"not_applied",
+   "evidence_method":…,"evidence_ref":…,"observed_at":…,"reason":…}`. One open request per fix. An identical repeat
+   is harmless; a different one is refused with `409 RESOLUTION_REQUEST_PENDING`.
+3. **Approver** (a different administrator) checks the evidence independently and sends `{"action":"approve",
+   "request_id":…,"outcome":…}`, restating the outcome. `409 SAME_ADMINISTRATOR` and `409
+   RESOLUTION_OUTCOME_MISMATCH` mean nothing was recorded.
+4. If the request is wrong, **any administrator holding `gmb.fix_resolutions.resolve`** — the requester
+   withdrawing it, the intended approver, or a third one — sends `{"action":"reject","request_id":…,"reason":…}`.
+   A rejection resolves nothing and releases nothing; a new request can then be made. A rejected request can't be
+   approved.
+
+**What each outcome does** (only once the approval has committed):
+- **`not_applied`:** the W5 fix stops blocking and stops counting as possibly applied, but (owner decision M3) a
+  **post-resolution gate** stays on that profile and field. A waiting fix is claimed by the worker on a later pass and
+  reads Google itself, then:
+  - shows a different value → `STALE google_value_changed`, nothing written;
+  - shows its exact base value and `hasPendingEdits: true` → requeued for 6 h (event `checked_claim_pending_edits`),
+    no attempt used, nothing written;
+  - shows its exact base value but **no** `hasPendingEdits` field → requeued for 30 min (event
+    `post_resolution_pending_unconfirmed`), no attempt used, nothing written: an absent flag is not enough here;
+  - an unreadable or misidentified answer → requeued (event `checked_claim_ambiguous`), nothing written; a failed
+    read is retried as usual;
+  - shows its exact base value and `hasPendingEdits: false` **explicitly** → the gate is recorded cleared (one
+    `pending_gate_cleared` event on the resolved fix; the admin view shows `pending_gate: "cleared"`) and the ordinary
+    execution goes on.
+  **Open question (P3.10):** Google's JSON may leave a false `hasPendingEdits` out altogether. If it does, this gate
+  never clears by itself and the waiting fix expires with nothing sent — safe, but the field stays unwritable through
+  Sendlo until that is settled.
+- **`applied`:** the W5 fix stops blocking but keeps counting as applied. A waiting fix whose base was seen before
+  the applied value was observed goes `STALE base_superseded` without a Google call; the owner makes a new proposal.
+  A later proposal still makes its own fresh read and needs its exact base value. Nothing is created or executed
+  automatically.
+- Other, unrelated blockers stay in both cases (another unresolved W5 fix, an `UNKNOWN` or pending write, an
+  `EXECUTING` fix).
+
+**Missing or inconclusive evidence.** Do not resolve. The fix keeps blocking its field, which is the safe state, and
+the waiting fix will eventually expire with nothing sent. Escalate to the GMB backend owner (§6) with the fix id and
+what was tried. Never pick an outcome to "unblock" a field.
+
+**Write-once.** A resolution can't be changed or withdrawn through the API. In the database, ordinary SQL statements
+are refused too: any update or delete of the history; any change to a fix's `manual_*` record once set, or a record
+not backed by an approval; any fix inserted already resolved; any delete of a resolved fix, of one with history, or
+of an unresolved W5 fix (also by deleting its location); any change to the columns or events that classify such a
+fix. A wrong approved resolution is a defect to escalate, not something to edit.
+
+**Trust model — what these protections do NOT cover** (deployment prerequisites, not implemented):
+- **The database role.** Triggers stop ordinary SQL, not a role that can switch them off. Today production runs the
+  stock Postgres image with `POSTGRES_USER=sendlo`, which makes `sendlo` a superuser and the owner of every table,
+  and every service connects as it — so anyone holding that credential (any service, or anyone with a service's
+  environment) can disable the triggers, set `session_replication_role = replica`, or drop the tables. Stronger
+  enforcement needs a separate **non-superuser application role** (no table ownership, no trigger or DDL
+  privilege), with migrations run by a separately controlled owner/migration role.
+- **The administrator identities.** gmb-service does not authenticate administrators itself: it trusts the
+  `X-Admin-User-ID` header of any request that carries `ADMIN_SERVICE_CREDENTIAL`, and that credential is currently
+  the same in every service. So the two-person rule proves that two DIFFERENT administrator ids were recorded, not
+  that they are two real, separately authenticated people. The internal route has no public nginx location and the
+  gmb container has no host port, but another service holding the shared credential could still present any ids.
+  Stronger options: a credential held **only by admin-service**, or an administrator identity assertion signed by
+  admin-service and verified by gmb-service.
+- Until both are in place, treat a recorded resolution as trustworthy only together with admin-service's own audit
+  log (`gmb.fix_resolution.*` entries for the same fix, by the same administrators).
+
+**Retention and key rotation.** Resolved and requested fixes, their history, and unresolved W5 fixes are never
+deleted by the retention sweeps (and the database refuses it). `key_versions_in_use` lists **every**
+resource-key secret version stored on any retained fix — exactly the set the worker requires before it claims
+anything. Never retire a listed version: with one missing the worker claims nothing (`gmb_fix.claims_refused`). A
+version not listed is carried by no fix at all. Rows are retained for 12 months of metadata, and protected rows
+indefinitely (a legal/privacy decision is pending), so a version can stay required for a long time.
+
+**When manual resolution isn't available** (admin-service down, no second administrator): nothing to do in an
+emergency. The block holds and nothing is written. Don't bypass it in the database (§7): there is no supported
+maintenance switch, and the only bypass is the privileged role described above.
 
 ## 4. Reading the outcome codes
 
@@ -180,6 +284,7 @@ row:
 | `base_superseded` (`STALE`, P3.7.2) | Another fix of the same location and field, approved against the same base, may already have changed it (§3.1). This fix sent nothing and read nothing. | **Not by this fix.** The other fix's own status says whether its change is live. |
 | `resource_changed` / `location_identity_invalid` (`FAILED`, M2.4) | At claim or execution, the location no longer pointed to the Google profile the fix was proposed for, or its identity was invalid (§3.2). Google wasn't called. | **No, not by this fix.** |
 | `checked_claim_pending_edits` / `checked_claim_ambiguous` (event on `APPROVED`, M2.4) | A checked claim after a W5 gate found pending edits, or an answer it couldn't judge (§3.2). Nothing was written and no attempt was used. | **No, not by this fix.** |
+| `manual_resolution_requested` / `manual_resolution_applied` / `manual_resolution_not_applied` / `manual_resolution_request_rejected` (events, actor `ADMIN`, M2.5) | A step of the two-person resolution (§3.3); the fix's status never changes. | As recorded by the resolution. |
 | `manual_resolution_required` (event on the W5 fix, M2.4) | That fix's possible write still can't be told apart from pending edits after its horizon (§3.2). Its status is unchanged. | **Unknown.** Escalate (§6). |
 | `reconcile_crashed` (event only; status unchanged) | Reconciliation raised unexpectedly. The fix's next read was pushed back (5 min, doubling to at most 6 h); nothing was written. | Unchanged from before the crash. Repeated crashes of the same fix are a defect: escalate. |
 
@@ -199,6 +304,9 @@ The log events that go with these codes:
 | `gmb_fix.claim_refused` | warning | M2.4: one fix ended `resource_changed` / `location_identity_invalid` / `LOCATION_CONTENT_EXPIRED` at claim (`code`). |
 | `gmb_fix.checked_claim_pending_edits` / `gmb_fix.checked_claim_ambiguous` | warning | M2.4: a checked claim requeued (§3.2). |
 | `gmb_fix.manual_resolution_required` | error | M2.4: `fix_id` (the W5 fix) needs an operator; `waiting_fix_id` is held by it. |
+| `gmb_fix.manual_resolution_requested` / `gmb_fix.manual_resolution_recorded` / `gmb_fix.manual_resolution_request_rejected` | warning | M2.5: a resolution step (§3.3) for `fix_id` (`request_id`, `outcome`). |
+| `gmb_fix.post_resolution_pending_unconfirmed` | warning | M3: after `not_applied`, a waiting fix's read had no `hasPendingEdits` field; requeued, nothing written (§3.3). |
+| `gmb_fix.pending_gate_cleared` | info | M3: a fresh read showed `hasPendingEdits: false` explicitly; the post-resolution gate of `fix_id` is cleared (`waiting_fix_id`). |
 | `gmb_fix.claim_lost_before_write` | warning | A worker found, right before its write, that it no longer owned the execution; it sent nothing (`status` is what it found). |
 | `gmb_fix.executed` / `gmb_fix.item_processed` | info | One execution finished (`status`, `code`). |
 
@@ -251,6 +359,7 @@ Applies to `UNKNOWN` lasting more than 24 h, `readback_mismatch`, any `outcome_u
 - Try to "unblock" a fix that waits behind another fix of its location (§3.1), for example by changing the other
   fix's status or the waiting fix's `before_hash`. The wait is what stops one write replacing another.
 - Use the P2 description endpoints on a services fix. They refuse with `409 FIX_KIND_MISMATCH` anyway.
+- Write, change or delete `manual_*` columns or `gmb_audit_fix_resolutions` rows, or disable their triggers. Use §3.3.
 
 ## 8. Staging log-watch checklist (manual)
 

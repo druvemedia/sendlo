@@ -58,6 +58,8 @@ button's visibility off `users.delete` specifically, not off `users.update`/`.su
 | `notifications.read` | Every `GET` route under `/notifications/*` — templates, versions, rules, deliveries, campaigns, dashboard, audit-logs, user-visibility. New, see [Chapter 6](06-notifications.md) |
 | `notifications.write` | Template/version authoring, rule create/update, delivery retry, campaign creation + audience estimate — **not** campaign send/cancel. New, `ADMIN` only |
 | `notifications.send` | `POST /notifications/campaigns/{id}/send`, `POST /notifications/campaigns/{id}/cancel` — **only these two routes, `SUPER_ADMIN` only, zero explicit role grants**, same tier as `users.hard_delete`/`subscriptions.write`. New — see [Chapter 6.2](06-notifications.md#62-rbac--three-permission-codes-read-this-before-gating-any-screen) before building the Send/Cancel Campaign buttons |
+| `gmb.fix_resolutions.read` | `GET /gmb/fix-resolutions`, `GET /gmb/fixes/{fix_id}/resolution` — new, **`SUPER_ADMIN` only, zero explicit role grants** (GMB-AUTOFIX M2.5), see [Chapter 3.12](03-api-reference.md#312-gmb-fix-manual-resolution--gmb-new-gmb-autofix-m25) |
+| `gmb.fix_resolutions.resolve` | `POST /gmb/fixes/{fix_id}/resolution` (request / approve / reject) — new, **`SUPER_ADMIN` only, zero explicit role grants**. Two **different** administrators are needed: the one who requests can never approve |
 
 Fetch the live catalog from `GET /api/v1/admin/roles` (requires `roles.manage`) rather than hardcoding this
 table in the frontend — it returns both the role list and the permission list with their descriptions, and

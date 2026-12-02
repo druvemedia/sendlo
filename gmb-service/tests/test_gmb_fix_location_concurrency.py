@@ -46,6 +46,7 @@ from tests.fix_test_utils import (
     run,
     seed_action,
     set_fix,
+    set_fix_as_maintenance,
 )
 from tests.test_gmb_fix_reconcile_safety import _clone, _count_service_reads
 from tests.test_gmb_services_fix_execution import (  # noqa: F401 - `w` is the shared P3.6 fixture
@@ -666,8 +667,9 @@ def test_a_base_a_resolved_potentially_applied_fix_replaced_goes_stale_without_g
         # (unknown-origin: marker + 24 h; pending-origin: its recorded deadline) ...
         assert _claim(w) == []
         _assert_waiting(w, s["id"])
-        set_fix(w["client"], other, **({"google_request_started_at": _now() - timedelta(hours=25)} if w5 == "unknown"
-                                        else {"pending_recheck_until": _now() - timedelta(seconds=1)}))
+        aged = ({"google_request_started_at": _now() - timedelta(hours=25)} if w5 == "unknown"
+                else {"pending_recheck_until": _now() - timedelta(seconds=1)})
+        set_fix_as_maintenance(w["client"], other, **aged)  # M2.5: a W5 fix ages only by privileged maintenance
     # ... and stays "may be applied": a base it replaced goes STALE once nothing blocks.
     assert _claim(w) == []
     _assert_superseded(w, s["id"])

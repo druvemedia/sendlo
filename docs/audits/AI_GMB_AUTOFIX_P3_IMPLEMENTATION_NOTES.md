@@ -552,6 +552,71 @@ The P3.7.2 rules now apply per Google **profile**, not per `gmb_locations` row. 
   it would need that row's Google resource, which coordination must not read. Such fixes exist only in test
   databases.
 
+## M2.5: two-person manual resolution, write-once audit, W5 retention
+
+Operator procedure: runbook §3.3.
+
+**Code:**
+- gmb-service: `app/services/fix/resolution.py`, `app/api/v1/internal_fix_resolutions.py`, migration
+  `d8a3f5c2e917`;
+- admin-service: `app/api/v1/gmb_fix_resolutions.py`, migration `c9e2f4a7d815`.
+
+- **Design: append-only history table plus write-once triggers.** I chose both, because a trigger on the M2.2
+  columns alone can't hold the two-person workflow. Approval is a second, separately authenticated request, so the
+  request step must be stored somewhere, and the evidence method has no M2.2 column. The parts:
+  - `gmb_audit_fix_resolutions` holds every step: requested, approved, rejected.
+  - The M2.2 `manual_*` columns keep their meaning. They are the fix's summary of its one approval, equal to it
+    field by field.
+  - Database triggers make the history append-only (UPDATE, DELETE and TRUNCATE are refused).
+  - They require a different approver and the same outcome, and allow one open request and one approval per fix.
+  - The summary can be set only to an approved row's values, and is immutable after that.
+  - A deferred constraint trigger fails the commit if an approval lacks its summary.
+  - A resolved fix, or one with any history, can't be deleted. The FK is `ON DELETE RESTRICT`, so a cascade from
+    its location is refused too.
+  - No fix can be INSERTed already resolved (remediation L1).
+  - A protected fix — unresolved W5 (`gmb_fix_is_unresolved_w5`, the SQL twin of `_unreadable_unresolved`, pinned
+    by a parity test), resolved, or with history — can't be deleted (also by a location cascade), its classifying
+    columns can't change and its events can't be changed or deleted; the event log can't be truncated
+    (remediation L2).
+  - **Scope (remediation M1):** these triggers stop ordinary SQL under the intended application permissions. They
+    do not stop a superuser or a sufficiently privileged table owner, and TODAY the application role is one: the
+    stock Postgres image with `POSTGRES_USER=sendlo` makes `sendlo` a superuser and owner, and every service uses
+    it. A separate non-superuser application role, with migrations by a separately controlled owner role, is a
+    deployment prerequisite — not implemented.
+  - **Identities (remediation M2):** the database proves two DIFFERENT administrator ids, not two real people.
+    gmb-service trusts `X-Admin-User-ID` on any request with `ADMIN_SERVICE_CREDENTIAL`, which every service holds.
+    A credential held only by admin-service, or a signed administrator assertion verified by gmb-service, is a
+    deployment prerequisite — not implemented.
+- **Authorization.** This reuses the established pattern: admin-service RBAC decides who may act, and the
+  owning service trusts its credential plus the forwarded `X-Admin-User-ID` (not independently authenticated by
+  gmb-service — see "Identities" above). The new permission codes are
+  `gmb.fix_resolutions.read` and `.resolve`, granted to zero roles, so only SUPER_ADMIN holds them by default.
+  Identities are never read from a body: unknown fields are refused.
+- **Semantics.**
+  - Once resolved, a fix is no longer W5 (`_unreadable_unresolved`), so it neither blocks nor triggers a checked
+    claim.
+  - `not_applied` also leaves `_maybe_applied`, so it never supersedes.
+  - `applied` stays "may be applied". It also supersedes a waiting fix whose base was seen before
+    `manual_observed_at`.
+  - The resolution claims and executes nothing. The waiting fix is claimed later by the worker, and its own fresh
+    read and base check still apply.
+  - **M3 (owner decision, remediation):** after `not_applied`, a post-resolution gate keeps the pending-edits check
+    for that profile and field until a fresh read shows `hasPendingEdits` EXPLICITLY false (absent = unconfirmed,
+    requeued; true = requeued; no attempt used either way). That confirmation is recorded once
+    (`pending_gate_cleared` event on the resolved fix) and the gate is then gone. Whether Google ever sends an
+    explicit false is unverified (P3.10); if it doesn't, the gate never clears by itself (fail safe).
+- **Retention.**
+  - `delete_expired_metadata` never deletes an unresolved W5 fix (the executor passes its W5 predicate), a resolved
+    fix, or a fix with history.
+  - Content clearing is unchanged: the key, mask, marker, gates, status and events are metadata and stay.
+  - Every stored key version stays required (`_claim_keyring`). The admin list's `key_versions_in_use` uses the
+    same query (`stored_key_versions`): every version on any retained row (remediation L5).
+- **Known open items:**
+  - Retaining resolution evidence indefinitely needs a legal or privacy decision (D4 said 12 months for
+    metadata).
+  - A dedicated resolver role is an explicit grant decision.
+  - The admin UI is not built.
+
 ## Google API notes
 
 - Google's `locations.patch` reference doesn't say whether `updateMask=serviceItems` replaces or merges the list.

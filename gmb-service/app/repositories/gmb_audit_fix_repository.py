@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.gmb_account import GmbAccount
 from app.models.gmb_audit_fix import ACTIVE_STATUSES, SOURCE_AI, GmbAuditFix, GmbAuditFixEvent
+from app.models.gmb_audit_fix_resolution import GmbAuditFixResolution
 from app.models.gmb_location import GmbLocation
 
 #: Same value as `admin_purge_service.DETACHED_GOOGLE_USER_PREFIX` (asserted equal in tests; not imported, to keep
@@ -135,11 +136,17 @@ class GmbAuditFixRepository:
         )
         return len(ids)
 
-    async def delete_expired_metadata(self, *, now: datetime, limit: int = 500) -> int:
-        ids = list(await self._session.scalars(
-            select(GmbAuditFix.id).where(GmbAuditFix.metadata_expires_at <= now,
-                                         GmbAuditFix.status.notin_(ACTIVE_STATUSES)).limit(limit)
-        ))
+    async def delete_expired_metadata(self, *, now: datetime, limit: int = 500, protect=None) -> int:
+        """Deletes fixes (and their events) past `metadata_expires_at`, never an active one. GMB-AUTOFIX M2.5: never
+        one with a manual resolution or any resolution history (both also refused by the database), nor one
+        matching `protect(GmbAuditFix)` — the executor passes its W5 predicate, so a write that may be on Google
+        and was never resolved keeps its coordination metadata whatever its age (no release by time)."""
+        history = select(GmbAuditFixResolution.id).where(GmbAuditFixResolution.fix_id == GmbAuditFix.id).exists()
+        conditions = [GmbAuditFix.metadata_expires_at <= now, GmbAuditFix.status.notin_(ACTIVE_STATUSES),
+                      GmbAuditFix.manual_resolution.is_(None), ~history]
+        if protect is not None:
+            conditions.append(~protect(GmbAuditFix))
+        ids = list(await self._session.scalars(select(GmbAuditFix.id).where(*conditions).limit(limit)))
         if not ids:
             return 0
         await self._session.execute(delete(GmbAuditFix).where(GmbAuditFix.id.in_(ids)))  # events cascade

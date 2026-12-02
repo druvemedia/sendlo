@@ -633,3 +633,43 @@ largest domains. **Read [Chapter 6](06-notifications.md) in full before building
 — in particular §6.2 for the `notifications.send` SUPER_ADMIN-only split (gates only campaign send/cancel,
 nothing else), which is the one RBAC subtlety in this entire admin panel that doesn't reduce to "read vs.
 write."
+
+## 3.12 GMB fix manual resolution — `/gmb/*` — new (GMB-AUTOFIX M2.5)
+
+For GMB fixes whose Google write **may have been applied but can no longer be checked** (for example the owner's
+account was deleted while the outcome was unknown). Such a fix blocks the same field of that Google profile until two
+different administrators record what was verified. Operator procedure and evidence rules: gmb-service runbook
+`docs/operations/gmb-services-fix-staging-runbook.md` §3.3. Nothing here calls Google or executes a fix.
+
+### `GET /gmb/fix-resolutions` — `gmb.fix_resolutions.read`
+Query: `state` = `unresolved` | `awaiting_approval` | `resolved` | `all` (default), `page`, `page_size` (≤ 100).
+`data.items[]` (oldest write first): `fix_id`, `fix_kind`, `update_mask`, `status`, `failure_code`, `location_id`,
+`unresolved_write`, `origin` (`unknown` | `pending`), `gate_open`, `escalated`, `escalation_at`, `write_started_at`,
+`completed_at`, `pending_recheck_until`, `age_seconds`, `resource_key_version`, `open_request`, `resolution`
+(`outcome`, `resolved_at`, `requested_by`, `approved_by`, `evidence_ref`, `observed_at`, `reason`), `history[]`.
+`pending_gate` (`"open"` | `"cleared"` for a fix resolved `not_applied`, otherwise null: while open, writes of that profile
+and field wait for Google to report no pending edits explicitly). `data.key_versions_in_use[]` (`version`, `fixes`):
+EVERY resource-key secret version stored on any retained fix — exactly what the worker needs before it claims anything;
+never retire one listed here. `metadata`: `page`, `page_size`, `total`.
+
+### `GET /gmb/fixes/{fix_id}/resolution` — `gmb.fix_resolutions.read`
+One item of the shape above. `404` for an unknown fix.
+
+### `POST /gmb/fixes/{fix_id}/resolution` — `gmb.fix_resolutions.resolve`
+Exactly one of these bodies; unknown fields are refused (`422`), so an administrator can never be named in the body.
+The acting administrator is the logged-in one.
+```jsonc
+{ "action": "request", "outcome": "not_applied",            // or "applied"
+  "evidence_method": "google_support_case",                 // owner_confirmed_google_ui | google_support_case | runbook_read_only_check
+  "evidence_ref": "GCASE-4821.7",                           // identifier only: [A-Za-z0-9][A-Za-z0-9._:-]{2,63}
+  "observed_at": "2026-12-01T10:00:00+00:00",               // with a zone; after the write started, not in the future
+  "reason": "google_support_confirmed" }                    // lowercase code
+{ "action": "approve", "request_id": "…", "outcome": "not_applied" }   // a DIFFERENT administrator; restate the outcome
+{ "action": "reject",  "request_id": "…", "reason": "wrong_outcome" }  // any resolver, the requester included
+```
+`201` `{fix, created: true}` when recorded; `200` `{fix, created: false}` for an identical repeat. `409` codes (in
+`errors[0].code`): `FIX_NOT_UNRESOLVED_WRITE`, `RESOLUTION_REQUEST_PENDING`, `SAME_ADMINISTRATOR`,
+`RESOLUTION_OUTCOME_MISMATCH`, `RESOLUTION_REQUEST_CLOSED`, `FIX_ALREADY_RESOLVED`. `422` codes:
+`OBSERVED_IN_FUTURE`, `OBSERVED_BEFORE_WRITE`, field validation. A recorded resolution is permanent; there is no
+edit or undo. Every step is written to the admin audit log (`gmb.fix_resolution.requested` / `.approved` /
+`.rejected`, success or failure).

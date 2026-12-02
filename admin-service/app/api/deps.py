@@ -22,6 +22,8 @@ import uuid
 from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.clients.gmb_service_client import GmbServiceClient
+from app.services.gmb_fix_resolution_admin_service import GmbFixResolutionAdminService
 from app.clients.analytics_service_client import AnalyticsServiceClient
 from app.clients.auth_service_client import AuthServiceClient
 from app.clients.payment_service_client import PaymentServiceClient
@@ -288,6 +290,18 @@ def get_feature_catalog_admin_service(
 
 def get_review_service_client() -> ReviewServiceClient:
     return ReviewServiceClient(settings)
+
+
+def get_gmb_service_client() -> GmbServiceClient:
+    return GmbServiceClient(settings)
+
+
+def get_gmb_fix_resolution_admin_service(
+    db: AsyncSession = Depends(get_db),
+    client: GmbServiceClient = Depends(get_gmb_service_client),
+) -> GmbFixResolutionAdminService:
+    """GMB-AUTOFIX M2.5: two-person manual resolution of GMB fixes (proxied to gmb-service, audited here)."""
+    return GmbFixResolutionAdminService(client=client, audit_log_repo=AuditLogRepository(db))
 
 
 def get_review_admin_service(

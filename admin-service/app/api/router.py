@@ -21,6 +21,7 @@ from app.api.v1.payments import router as payments_router
 from app.api.v1.plans import router as plans_router
 from app.api.v1.review import router as review_router
 from app.api.v1.roles import router as roles_router
+from app.api.v1.gmb_fix_resolutions import router as gmb_fix_resolutions_router
 from app.api.v1.subscriptions import router as subscriptions_router
 from app.api.v1.usage import router as usage_router
 from app.api.v1.users import router as users_router
@@ -46,6 +47,8 @@ _admin_router.include_router(operations_router, tags=["admin-operations"])
 _admin_router.include_router(deletion_requests_router, tags=["admin-deletion-requests"])
 _admin_router.include_router(admins_router, tags=["admin-admins"])
 _admin_router.include_router(roles_router, tags=["admin-roles"])
+# GMB-AUTOFIX M2.5: two-person manual resolution of GMB fixes whose write can no longer be checked.
+_admin_router.include_router(gmb_fix_resolutions_router, tags=["admin-gmb-fix-resolutions"])
 _admin_router.include_router(audit_logs_router, tags=["admin-audit-logs"])
 
 api_router = APIRouter()

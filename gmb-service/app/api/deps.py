@@ -393,6 +393,13 @@ async def get_unrestricted_user_id(user_id: uuid.UUID = Depends(get_current_user
 get_admin_service_caller = build_admin_service_auth_dependency(expected_credential=settings.admin_service_credential)
 
 
+def get_fix_resolution_service(db: AsyncSession = Depends(get_db)):
+    """GMB-AUTOFIX M2.5: two-person manual resolution of W5 fixes (admin-service only; no Google client at all)."""
+    from app.services.fix.resolution import GmbFixResolutionService
+
+    return GmbFixResolutionService(db)
+
+
 def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeService:
     return AdminPurgeService(
         session=db,

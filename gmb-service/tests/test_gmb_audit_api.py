@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, update
+from sqlalchemy import delete, text, update
 
 import app.api.deps as deps
 from app.api.v1.audits import audit_create_rate_limit
@@ -54,8 +54,25 @@ def _seed(owner: uuid.UUID, g: FakeGoogleBusinessProfileClient) -> str:
     return _seed_enabled_location(owner, g)["location_id"]
 
 
+async def remove_fix_rows_as_maintenance(session, location_id) -> None:
+    """TEST-ONLY privileged teardown (GMB-AUTOFIX M2.5). The database refuses to delete PROTECTED fixes (unresolved
+    W5, resolved, or with resolution history), their events and their history — also by a location cascade — so a
+    test removes its location's fix rows the way only a superuser can: `session_replication_role = replica` (the
+    disposable test container's role is one). That setting also switches off foreign-key cascades, so this deletes
+    the three fix tables explicitly and must run in its OWN transaction, before the ordinary cleanup (whose cascades
+    are needed for every other table). The application has no such switch."""
+    await session.execute(text("SET LOCAL session_replication_role = replica"))
+    params = {"l": location_id}
+    fixes = "SELECT id FROM gmb.gmb_audit_fixes WHERE gmb_location_id = :l"
+    await session.execute(text(f"DELETE FROM gmb.gmb_audit_fix_resolutions WHERE fix_id IN ({fixes})"), params)
+    await session.execute(text(f"DELETE FROM gmb.gmb_audit_fix_events WHERE fix_id IN ({fixes})"), params)
+    await session.execute(text("DELETE FROM gmb.gmb_audit_fixes WHERE gmb_location_id = :l"), params)
+
+
 def _cleanup(location_id: str):
     async def _impl():
+        async with database.session_scope() as session:  # privileged, own transaction (M2.5 guards)
+            await remove_fix_rows_as_maintenance(session, uuid.UUID(location_id))
         async with database.session_scope() as session:
             loc = await session.get(GmbLocation, uuid.UUID(location_id))
             account_id = loc.gmb_account_id if loc else None

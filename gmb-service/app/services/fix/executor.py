@@ -69,8 +69,17 @@ row:
     releases anything by itself: it stays "may be applied" (supersession), and a candidate is then only written
     after its OWN fresh read shows its base value, the profile's identity and `hasPendingEdits` false (the checked
     claim, `_check_unresolved_writes`); pending edits requeue it without using an attempt and, past the W5 fix's
-    escalation horizon, record `manual_resolution_required`. Manual-resolution records are NOT consumed before
-    their write-once guarantee exists (M2.5).
+    escalation horizon, record `manual_resolution_required`.
+  * M2.5 MANUAL RESOLUTION (`app.services.fix.resolution`; two administrators, write-once history — see the
+    migration for exactly what the database enforces and against whom): a resolved fix is no longer W5 — it neither
+    blocks nor needs the W5 checked claim. `not_applied` also stops it counting as "may be applied" (it never
+    supersedes), but (M3, owner decision) keeps a POST-RESOLUTION GATE: a same-field write of the profile first needs
+    a fresh read showing `hasPendingEdits` EXPLICITLY false (absent = unconfirmed, requeued); that confirmation is
+    recorded once (`pending_gate_cleared`) and only then is the gate gone. `applied` keeps "may be applied", and
+    also supersedes a waiting fix whose base was seen before the operator observed the applied value
+    (`manual_observed_at`). A waiting fix is never claimed or executed by the resolution: the worker claims it later,
+    and it makes its own fresh read and base check. The retention sweep never deletes an unresolved W5 fix or a fix
+    with resolution history (and the database refuses it too).
 """
 
 from __future__ import annotations
@@ -185,6 +194,13 @@ _FAILED_NOT_W5 = (*_FAILED_NOT_APPLIED, "readback_mismatch")
 #: Statuses a write's outcome is unresolved in; a terminal fix that LEFT one of them without a read proving the
 #: outcome is W5 (EXECUTING included for a cancellation; account deletion only cancels UNKNOWN today).
 _LEFT_UNRESOLVED_FROM = (EXECUTING, UNKNOWN, ACCEPTED_PENDING_GOOGLE)
+#: M2.5 manual-resolution outcomes (`gmb_audit_fixes.manual_resolution`).
+MANUAL_APPLIED, MANUAL_NOT_APPLIED = "applied", "not_applied"
+#: M2.5 / M3 (owner decision): after a `not_applied` resolution the pending-edits safety check stays until a fresh
+#: read shows `hasPendingEdits` EXPLICITLY false; that confirmation is recorded once, as this event on the resolved
+#: fix, and only then is the gate gone. A read that omits the flag is "unconfirmed": requeue, never written.
+PENDING_GATE_CLEARED = "pending_gate_cleared"
+POST_RESOLUTION_UNCONFIRMED_DELAY = timedelta(minutes=30)
 
 
 def _same_profile(other, *, location_id, key_pairs=(), same_key_as=None):
@@ -209,9 +225,9 @@ def _left_unresolved(other, to_status, from_statuses=_LEFT_UNRESOLVED_FROM):
 
 
 def _unreadable_unresolved(other):
-    """W5: `other`'s write started and may be on Google, and nothing can reconcile it any more. A manual-resolution
-    record is NOT consulted (M2.4): without its write-once guarantee (M2.5) it may not release anything."""
-    return and_(other.google_request_started_at.is_not(None), or_(
+    """W5: `other`'s write started and may be on Google, nothing can reconcile it any more, and no two-person manual
+    resolution (M2.5, write-once and database-enforced) has settled it."""
+    return and_(other.google_request_started_at.is_not(None), other.manual_resolution.is_(None), or_(
         and_(other.status == FAILED, or_(
             other.failure_code.startswith(OUTCOME_UNVERIFIABLE_PREFIX, autoescape=True),
             other.failure_code == "pending_review_timeout",
@@ -237,6 +253,27 @@ def _w5_gate_open(other, now):
                and_(other.pending_recheck_until.is_not(None), other.pending_recheck_until <= now))
 
 
+def _pending_gate_cleared(other):
+    """M3: a fresh read already confirmed `hasPendingEdits` explicitly false after `other`'s `not_applied` resolution."""
+    event = aliased(GmbAuditFixEvent)
+    return exists().where(event.fix_id == other.id, event.code == PENDING_GATE_CLEARED)
+
+
+def _post_resolution_gate(other):
+    """M3: `other` was resolved `not_applied` by two administrators and no fresh read has yet confirmed that Google
+    shows no pending edits — a same-field write of its profile must first see `hasPendingEdits` explicitly false."""
+    return and_(other.manual_resolution == MANUAL_NOT_APPLIED, ~_pending_gate_cleared(other))
+
+
+async def stored_key_versions(session) -> list[tuple[int, int]]:
+    """(version number, fixes) for EVERY stored resource-key version on any retained fix row — the exact set claims
+    require (`FixExecutor._claim_keyring`): no version listed here may be retired while a row still carries it."""
+    rows = await session.execute(select(GmbAuditFix.resource_key_version, func.count()).where(
+        GmbAuditFix.resource_key_version.is_not(None)).group_by(GmbAuditFix.resource_key_version)
+        .order_by(GmbAuditFix.resource_key_version))
+    return [(int(version), int(count)) for version, count in rows.all()]
+
+
 def _write_blocked(other, *, same_profile, update_mask, fix_id, now):
     """`other` (an aliased fix of the candidate's profile, `same_profile`) stops the candidate from being claimed
     now: EXECUTING (any field); or, on the same field, UNKNOWN / ACCEPTED_PENDING_GOOGLE or W5 before its gate."""
@@ -253,11 +290,12 @@ def _maybe_applied(other):
     write was unresolved (e.g. its account was disconnected during reconciliation); never `write_not_applied` /
     `attempts_exhausted`, and never a definitive rejection of the write itself (FAILED straight from EXECUTING).
     M2.4: also a CANCELLED fix that left an unresolved state (account deletion of an UNKNOWN fix) — W5 counts as
-    "may be applied" permanently, whatever its gate."""
+    "may be applied" whatever its gate. M2.5: never once two administrators resolved it `not_applied`."""
     event = aliased(GmbAuditFixEvent)
     failed_while_unresolved = exists().where(event.fix_id == other.id, event.to_status == FAILED,
                                              event.from_status.in_(_WRITE_UNRESOLVED))
-    return and_(other.google_request_started_at.is_not(None), or_(
+    return and_(other.google_request_started_at.is_not(None),
+                or_(other.manual_resolution.is_(None), other.manual_resolution != MANUAL_NOT_APPLIED), or_(
         other.status.in_((EXECUTING, UNKNOWN, ACCEPTED_PENDING_GOOGLE, APPLIED)),
         and_(other.status == FAILED,
              or_(other.failure_code.is_(None), other.failure_code.not_in(_FAILED_NOT_APPLIED)),
@@ -270,10 +308,12 @@ def _maybe_applied(other):
 def _supersedes(other, *, same_profile, update_mask, before_hash, fix_id, base_seen_at):
     """`other` replaced the candidate's approved base: same profile, same field, the SAME base value, a write that
     may be on Google, and not already settled before the candidate last saw that base (a base seen again after
-    `other` finished means the field went back to it — e.g. the owner reverted it — and is still valid)."""
+    `other` finished means the field went back to it — e.g. the owner reverted it — and is still valid). M2.5: a
+    write resolved `applied` was seen live at `manual_observed_at`, so a base seen before THAT is replaced too."""
     return and_(same_profile, other.id != fix_id, other.update_mask == update_mask,
                 other.before_hash.is_not(None), other.before_hash == before_hash, _maybe_applied(other),
-                or_(other.completed_at.is_(None), other.completed_at >= base_seen_at))
+                or_(other.completed_at.is_(None), other.completed_at >= base_seen_at,
+                    and_(other.manual_resolution == MANUAL_APPLIED, other.manual_observed_at >= base_seen_at)))
 
 
 class _ClaimLost(Exception):
@@ -354,7 +394,9 @@ class FixExecutor:
             n += 1
         await self._db.flush()
         cleared = await self._fixes.clear_expired_content(now=now)
-        deleted = await self._fixes.delete_expired_metadata(now=now)
+        # M2.5: an unresolved W5 fix keeps its coordination metadata (key, mask, marker, gates, events) however old;
+        # resolved fixes and resolution history are never deleted (the database refuses it too).
+        deleted = await self._fixes.delete_expired_metadata(now=now, protect=_unreadable_unresolved)
         if cleared or deleted:
             logger.info("gmb_fix.retention", extra={"content_cleared": cleared, "metadata_deleted": deleted})
         return n
@@ -475,9 +517,8 @@ class FixExecutor:
         no claim could be shown not to conflict with it (fail closed for all claims, decision D11)."""
         try:
             keyring = ResourceKeyring.from_settings(self._s)
-            stored = await self._db.scalars(select(GmbAuditFix.resource_key_version).where(
-                GmbAuditFix.resource_key_version.is_not(None)).distinct())
-            keyring.require_versions(version_label(number) for number in stored)
+            stored = await stored_key_versions(self._db)
+            keyring.require_versions(version_label(number) for number, _ in stored)
         except ResourceKeyConfigError as exc:
             logger.critical("gmb_fix.claims_refused", extra={"reason": exc.code})
             return None
@@ -543,24 +584,33 @@ class FixExecutor:
     async def _check_unresolved_writes(self, fix: GmbAuditFix, raw, obs: Observation, *, keyring: ResourceKeyring,
                                        canonical: str, now: datetime) -> None:
         """Called after the candidate's own fresh read showed its base value (Match.BEFORE), before anything is
-        validated or written. While a W5 fix of this profile and field exists:
-          * before its gate -> requeue, nothing written, no attempt used (the claim should have held it back);
-          * gate open -> the CHECKED CLAIM: this read must show the profile's identity, a readable pending flag and
-            no pending edits. Pending edits -> requeue (6 h, no attempt used) and, past the W5 fix's escalation
-            horizon, `manual_resolution_required`; an ambiguous read -> requeue (30 min, no attempt used).
+        validated or written. Two conditions of this profile and field can hold the write back:
+
+        1. an UNRESOLVED W5 fix (M2.4):
+           * before its gate -> requeue, nothing written, no attempt used (the claim should have held it back);
+           * gate open -> the CHECKED CLAIM: this read must show the profile's identity, a readable pending flag and
+             no pending edits (an absent flag counts as false here). Pending edits -> requeue (6 h, no attempt
+             used) and, past the W5 fix's escalation horizon, `manual_resolution_required`; an ambiguous read ->
+             requeue (30 min, no attempt used);
+        2. a fix resolved `not_applied` whose post-resolution gate is still open (M3, owner decision): the read must
+           show `hasPendingEdits` EXPLICITLY false. True -> requeue (6 h, no attempt used); absent -> "unconfirmed",
+           requeue (30 min, no attempt used); explicitly false -> the gate is recorded cleared
+           (`pending_gate_cleared`, once, on the resolved fix) and the ordinary execution goes on.
         Nothing else is consulted: no cached read, no proposal-time snapshot, no other account's reconciliation."""
         other = aliased(GmbAuditFix)
         same_profile = _same_profile(other, location_id=fix.gmb_location_id, key_pairs=self._key_pairs(keyring, canonical))
+        same_field = and_(same_profile, other.id != fix.id, other.update_mask == fix.update_mask)
         unresolved = (await self._db.execute(select(
             other.id, _w5_gate_open(other, now).label("gate_open"), _pending_origin(other).label("pending_origin"),
             other.google_request_started_at, other.pending_recheck_until).where(
-            same_profile, other.id != fix.id, other.update_mask == fix.update_mask,
-            _unreadable_unresolved(other)))).all()
-        if not unresolved:
+            same_field, _unreadable_unresolved(other)))).all()
+        gated = list((await self._db.execute(select(other.id, other.status).where(
+            same_field, _post_resolution_gate(other)))).all())
+        if not unresolved and not gated:
             return
         if not all(row.gate_open for row in unresolved):
             raise _Requeue("write_unresolved", timedelta(minutes=5), consume_attempt=False)
-        verdict = self._checked_read(raw, obs, canonical)
+        verdict = self._checked_read(raw, obs, canonical, explicit_false=bool(gated))
         if verdict == "ambiguous":
             logger.warning("gmb_fix.checked_claim_ambiguous", extra={"fix_id": str(fix.id), "fix_kind": fix.fix_kind})
             raise _Requeue("checked_claim_ambiguous", CHECKED_CLAIM_AMBIGUOUS_DELAY, consume_attempt=False)
@@ -573,12 +623,26 @@ class FixExecutor:
             logger.warning("gmb_fix.checked_claim_pending_edits", extra={"fix_id": str(fix.id),
                                                                          "fix_kind": fix.fix_kind})
             raise _Requeue("checked_claim_pending_edits", CHECKED_CLAIM_PENDING_DELAY, consume_attempt=False)
+        if verdict == "unconfirmed":
+            logger.warning("gmb_fix.post_resolution_pending_unconfirmed", extra={"fix_id": str(fix.id),
+                                                                                 "fix_kind": fix.fix_kind})
+            raise _Requeue("post_resolution_pending_unconfirmed", POST_RESOLUTION_UNCONFIRMED_DELAY,
+                           consume_attempt=False)
+        for row in gated:  # explicitly false: the post-resolution gate is cleared, durably, once
+            if not await self._db.scalar(select(exists().where(
+                    GmbAuditFixEvent.fix_id == row.id, GmbAuditFixEvent.code == PENDING_GATE_CLEARED))):
+                self._db.add(GmbAuditFixEvent(fix_id=row.id, from_status=row.status, to_status=row.status,
+                                              actor=ACTOR_SYSTEM, code=PENDING_GATE_CLEARED))
+                logger.info("gmb_fix.pending_gate_cleared", extra={"fix_id": str(row.id), "waiting_fix_id": str(fix.id)})
+        if gated:
+            await self._db.flush()
 
     @staticmethod
-    def _checked_read(raw, obs: Observation, canonical: str) -> str:
-        """"clear" only when the read names this profile, carries a `metadata` object whose `hasPendingEdits` is
-        absent (Google omits a false flag) or a boolean false, and the kind saw no pending edits; "pending" when
-        edits are pending; "ambiguous" for anything else — never read as clear."""
+    def _checked_read(raw, obs: Observation, canonical: str, *, explicit_false: bool = False) -> str:
+        """"clear" only when the read names this profile, carries a `metadata` object whose `hasPendingEdits` is a
+        boolean false — or, unless `explicit_false` (the M3 post-resolution gate), absent (Google omits a false flag)
+        — and the kind saw no pending edits; "pending" when edits are pending; "unconfirmed" when `explicit_false`
+        and the flag is absent; "ambiguous" for anything else — never read as clear."""
         if not isinstance(raw, dict):
             return "ambiguous"
         try:
@@ -589,10 +653,15 @@ class FixExecutor:
         metadata = raw.get("metadata")
         if not isinstance(metadata, dict):
             return "ambiguous"
+        present = "hasPendingEdits" in metadata
         flag = metadata.get("hasPendingEdits", False)
         if not isinstance(flag, bool):
             return "ambiguous"
-        return "pending" if flag or obs.pending else "clear"
+        if flag or obs.pending:
+            return "pending"
+        if explicit_false and not present:
+            return "unconfirmed"
+        return "clear"
 
     async def _escalate(self, w5_id: uuid.UUID, waiting: GmbAuditFix, now: datetime) -> None:
         """The W5 write still can't be told apart from pending edits after its horizon: an operator must resolve it

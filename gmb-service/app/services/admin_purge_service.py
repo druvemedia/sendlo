@@ -123,6 +123,9 @@ TABLE_DELETION_POLICY: dict[str, str | ChildOf | Exempt] = {
     "gmb_audit_fixes": STOPPED,
     # Children
     "gmb_audit_fix_events": ChildOf("gmb_audit_fixes"),
+    # GMB-AUTOFIX M2.5: two-person manual-resolution history of W5 fixes. Append-only and undeletable (database
+    # triggers; its fix FK is ON DELETE RESTRICT, not a cascade): retained unchanged and counted.
+    "gmb_audit_fix_resolutions": RETAINED,
 }
 
 #: Tables reported OUTSIDE the per-table counts (as `gmb_accounts` / `gmb_locations` totals).

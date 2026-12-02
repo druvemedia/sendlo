@@ -8,7 +8,7 @@ enqueueing, and the flag-off guarantee (no Google call at all)."""
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -360,7 +360,9 @@ def test_only_one_fix_per_location_executes_at_a_time(w):
     a = _approved(w)
     other = seed_action(w["client"], w["owner"], w["loc"], check_id="PRF_003")
     b = approve(w["client"], w["owner"], create(w["client"], w["owner"], other).json()["data"]["fix"]).json()["data"]
-    set_fix(w["client"], a["id"], status="EXECUTING", claimed_at=NOW, claim_token=uuid.uuid4())
+    # A FRESH lease: the module-level NOW is fixed at import, so in a long run (> GMB_FIX_CLAIM_TTL_SECONDS) the
+    # sweep would rightly recover this "dead" lease first (M2.5: surfaced by the longer combined suite).
+    set_fix(w["client"], a["id"], status="EXECUTING", claimed_at=datetime.now(timezone.utc), claim_token=uuid.uuid4())
     _pass(w)
     assert fix_row(w["client"], b["id"]).status == "APPROVED"  # waits for the location's in-flight write
 

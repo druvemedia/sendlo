@@ -55,6 +55,10 @@ ALL_PERMISSION_CODES = {
     # (absent from every EXPECTED_MATRIX role below), SUPER_ADMIN implicit,
     # same as `users.hard_delete`.
     "users.deletion_requests.review",
+    # GMB-AUTOFIX M2.5, migration c9e2f4a7d815 — view / record two-person manual resolutions of GMB fixes whose
+    # Google write can no longer be checked. Deliberate decision: zero explicit grants (absent from every
+    # EXPECTED_MATRIX role below), SUPER_ADMIN implicit, same as `users.hard_delete`.
+    "gmb.fix_resolutions.read", "gmb.fix_resolutions.resolve",
 }
 
 # role -> exact set of permission codes it should hold (SUPER_ADMIN excluded — see module docstring).

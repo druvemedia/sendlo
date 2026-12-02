@@ -56,6 +56,7 @@ class ServiceClient:
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
         timeout: float | None = None,
+        conflict_errors: bool = False,
     ) -> dict[str, Any]:
         """`timeout` overrides `settings.service_call_timeout_seconds` for a
         single call — needed by the one downstream route (review-service's
@@ -85,7 +86,10 @@ class ServiceClient:
             # (suspend/restore/delete state machine) and plan-delete
             # reference-protection both depend on this distinction reaching
             # the admin API caller as a real 409, not a generic failure.
-            raise ConflictException(_safe_message(response) or "Downstream service reported a conflict")
+            # GMB-AUTOFIX M2.5: opt-in (default off, so every existing caller is unchanged) — the downstream's
+            # machine-readable conflict codes (e.g. SAME_ADMINISTRATOR) are passed on to the admin caller.
+            raise ConflictException(_safe_message(response) or "Downstream service reported a conflict",
+                                    errors=_safe_errors(response) if conflict_errors else None)
         if response.status_code == 422:
             raise ValidationException("Downstream service rejected the request", errors=_safe_errors(response))
         if response.status_code == 429:

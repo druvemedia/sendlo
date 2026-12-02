@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import delete, insert, select, text, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.db.session import database
 from app.models.gmb_account import GmbAccount
@@ -37,7 +37,8 @@ from app.repositories.gmb_audit_fix_repository import GmbAuditFixRepository
 from app.services.fix import executor as executor_module
 from app.services.fix.resource_key import ResourceKeyring
 from sendlo_shared.exceptions import ExternalServiceException
-from tests.fix_test_utils import API, _auth_header, fix_row, grant_plan, run, seed_action, set_fix
+from tests.fix_test_utils import (API, _auth_header, fix_row, grant_plan, run, seed_action, set_fix,
+                                  set_fix_as_maintenance)
 from tests.test_gmb_fix_account_deletion import _purge
 from tests.test_gmb_fix_location_concurrency import (
     DESCRIPTION_A,
@@ -83,6 +84,10 @@ async def _make_twin(source_loc: str, owner: uuid.UUID, resource: str | None) ->
 
 
 async def _drop_twin(loc: str) -> None:
+    from tests.test_gmb_audit_api import remove_fix_rows_as_maintenance
+
+    async with database.session_scope() as session:  # privileged, own transaction (M2.5 guards)
+        await remove_fix_rows_as_maintenance(session, uuid.UUID(loc))
     async with database.session_scope() as session:
         row = await session.get(GmbLocation, uuid.UUID(loc))
         account_id = row.gmb_account_id if row else None
@@ -219,7 +224,8 @@ def _deleted_unknown(w, twins, kind: str, *, b_before_deletion: bool = False, ma
 
 
 def _open_gate(w, fix_id: str, *, days: float = 1.05) -> None:
-    set_fix(w["client"], fix_id, google_request_started_at=_now() - timedelta(days=days))
+    """Simulates the W5 fix's age (its write marker moves into the past) — privileged: see `set_fix_as_maintenance`."""
+    set_fix_as_maintenance(w["client"], fix_id, google_request_started_at=_now() - timedelta(days=days))
 
 
 # =========================================================================================== A / S / M. simultaneous claims
@@ -401,7 +407,7 @@ def test_i_a_deleted_accounts_pending_write_blocks_until_its_recorded_deadline(w
     _pass(w)
     _assert_waiting(w, b["id"])  # the marker is 40 days old, but the gate is the recorded deadline
     assert w["g"].fix_calls == [] and w["g"].svc_calls == []
-    set_fix(w["client"], a["id"], pending_recheck_until=_now() - timedelta(seconds=1))
+    set_fix_as_maintenance(w["client"], a["id"], pending_recheck_until=_now() - timedelta(seconds=1))
     _pass(w)  # checked claim: Google rejected A's edit (base, no pending edits) -> B is written
     assert fix_row(w["client"], b["id"]).status == "APPLIED"
 
@@ -797,14 +803,16 @@ def test_t_no_api_response_reaches_or_reveals_another_accounts_fix(w, twins):
 
 
 # =========================================================================================== manual records (M2.5)
-@pytest.mark.parametrize("resolution", ["not_applied", "applied"])
-def test_a_complete_manual_resolution_record_is_not_consumed_before_m25(w, twins, resolution):
-    """Without its write-once guarantee (M2.5) a manual record releases nothing: the W5 fix still blocks."""
+def test_a_manual_resolution_record_can_never_be_written_directly(w, twins):
+    """M2.5: the record is written only together with its two-person approval (`test_gmb_fix_manual_resolution`);
+    the database refuses a summary that no approved history row backs, so it can never release a blocker."""
     a, b = _deleted_unknown(w, twins, "P3")
     now = _now()
-    set_fix(w["client"], a["id"], manual_resolution=resolution, manual_resolved_at=now,
-            manual_requested_by=uuid.uuid4(), manual_approved_by=uuid.uuid4(), manual_evidence_ref="TICKET-123",
-            manual_observed_at=now - timedelta(minutes=1), manual_reason="owner_confirmed")
+    with pytest.raises((IntegrityError, DBAPIError)):
+        set_fix(w["client"], a["id"], manual_resolution="not_applied", manual_resolved_at=now,
+                manual_requested_by=uuid.uuid4(), manual_approved_by=uuid.uuid4(), manual_evidence_ref="TICKET-123",
+                manual_observed_at=now - timedelta(minutes=1), manual_reason="owner_confirmed")
+    assert fix_row(w["client"], a["id"]).manual_resolution is None
     assert _claim(w) == []
     _assert_waiting(w, b["id"])
 

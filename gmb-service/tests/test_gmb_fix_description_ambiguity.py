@@ -25,7 +25,8 @@ from app.models.gmb_audit_fix import GmbAuditFix
 from app.services.fix.kinds import DescriptionFixKind, FixFail
 from app.services.google_client import GoogleInvalidRequestError, GoogleRateLimitedError
 from sendlo_shared.exceptions import ExternalServiceException
-from tests.fix_test_utils import API, _auth_header, create, fix_row, run, seed_action, set_fix
+from tests.fix_test_utils import (API, _auth_header, create, fix_row, run, seed_action, set_fix,
+                                  set_fix_as_maintenance)
 from tests.test_gmb_fix_account_deletion import _purge
 from tests.test_gmb_fix_location_concurrency import (  # noqa: F401 - `loc2` / `w` are fixtures
     DESCRIPTION_A,
@@ -235,7 +236,7 @@ def test_a_post_write_comparison_failure_is_unverifiable_and_supersedes_the_wait
     assert row.status == "FAILED" and row.failure_code == "outcome_unverifiable_content_expired"
     _p2(w)
     _assert_waiting(w, b["id"])  # M2.4: A is W5 (unreadable, unresolved): B waits until A's gate (marker + 24 h) ...
-    set_fix(w["client"], a["id"], google_request_started_at=_now() - timedelta(hours=25))
+    set_fix_as_maintenance(w["client"], a["id"], google_request_started_at=_now() - timedelta(hours=25))
     _p2(w)
     _assert_superseded(w, b["id"])  # ... and A may be on Google: B never overwrites it
     assert _writes(w) == ["validate", "patch"]

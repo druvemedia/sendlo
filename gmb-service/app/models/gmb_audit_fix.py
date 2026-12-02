@@ -66,6 +66,7 @@ SOURCE_OWNER = "OWNER"
 ACTOR_OWNER = "OWNER"
 ACTOR_WORKER = "WORKER"
 ACTOR_SYSTEM = "SYSTEM"
+ACTOR_ADMIN = "ADMIN"  # GMB-AUTOFIX M2.5: a two-person manual resolution (admin-service)
 
 _ACTIVE_SQL = "status IN (" + ", ".join(f"'{s}'" for s in ACTIVE_STATUSES) + ")"
 

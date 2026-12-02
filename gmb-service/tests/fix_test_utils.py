@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 import app.api.deps as deps
 from app.api.v1 import audit_center as center_api
@@ -168,6 +168,20 @@ def fix_row(client: TestClient, fix_id: str) -> GmbAuditFix:
 def set_fix(client: TestClient, fix_id: str, **values) -> None:
     async def _impl():
         async with database.session_scope() as session:
+            await session.execute(update(GmbAuditFix).where(GmbAuditFix.id == uuid.UUID(fix_id)).values(**values))
+
+    run(client, _impl)
+
+
+def set_fix_as_maintenance(client: TestClient, fix_id: str, **values) -> None:
+    """TEST-ONLY privileged maintenance (GMB-AUTOFIX M2.5): the database refuses ordinary changes to the coordination
+    columns of a PROTECTED fix (unresolved W5 or resolved), so a test that simulates elapsed time on one — moving its
+    write marker or review deadline into the past — does it the way only a superuser can: with
+    `session_replication_role = replica` (the disposable test container's role is one). Never available to the
+    application: no session variable or flag relaxes the guards."""
+    async def _impl():
+        async with database.session_scope() as session:
+            await session.execute(text("SET LOCAL session_replication_role = replica"))
             await session.execute(update(GmbAuditFix).where(GmbAuditFix.id == uuid.UUID(fix_id)).values(**values))
 
     run(client, _impl)
