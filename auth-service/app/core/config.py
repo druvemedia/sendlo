@@ -6,6 +6,7 @@ hardcode secrets.
 """
 
 import re
+import uuid
 from functools import lru_cache
 
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -181,6 +182,45 @@ class Settings(BaseServiceSettings):
     account_deletion_notification_lease_seconds: int = Field(
         default=300, alias="ACCOUNT_DELETION_NOTIFICATION_LEASE_SECONDS"
     )
+
+    # --- Store review sign-in (Apple App Review / Google Play review) ---
+    # OFF by default. While on, one account, and only that account, can sign
+    # in with a fixed code instead of an SMS: the account whose id is
+    # STORE_REVIEW_DEMO_USER_ID, through its number
+    # `store_review.STORE_REVIEW_PHONE`, on the sign-in route only. Every
+    # other number, route and policy is unchanged. See
+    # docs/auth/STORE_REVIEW_DEMO_ACCOUNT.md.
+    store_review_demo_enabled: bool = Field(default=False, alias="STORE_REVIEW_DEMO_ENABLED")
+    store_review_demo_user_id: str = Field(default="", alias="STORE_REVIEW_DEMO_USER_ID")
+    # A secret: environment only, never in the repository or a client.
+    store_review_demo_otp: str = Field(default="", alias="STORE_REVIEW_DEMO_OTP", repr=False)
+    # Wrong codes for the review number in 24 hours before the fixed code
+    # stops working for the rest of that window (the number then gets the
+    # ordinary SMS flow). Bounds guessing of a code that never changes.
+    store_review_demo_max_failures_per_day: int = Field(
+        default=10, alias="STORE_REVIEW_DEMO_MAX_FAILURES_PER_DAY"
+    )
+
+    @model_validator(mode="after")
+    def _validate_store_review_demo(self) -> "Settings":
+        """Fail at startup, never on a reviewer's sign-in, and never with the
+        configured value in the message. No-op while disabled."""
+        if not self.store_review_demo_enabled:
+            return self
+        try:
+            uuid.UUID(self.store_review_demo_user_id)
+        except ValueError:
+            raise ValueError(
+                "Store review configuration error: STORE_REVIEW_DEMO_USER_ID must be the review account's id."
+            ) from None
+        code = self.store_review_demo_otp
+        if not (code.isascii() and code.isdigit() and len(code) == self.otp_length):
+            raise ValueError(
+                "Store review configuration error: STORE_REVIEW_DEMO_OTP must be exactly OTP_LENGTH digits."
+            )
+        if self.store_review_demo_max_failures_per_day < 1:
+            raise ValueError("Store review configuration error: STORE_REVIEW_DEMO_MAX_FAILURES_PER_DAY must be positive.")
+        return self
 
     @property
     def apple_client_id_list(self) -> list[str]:
