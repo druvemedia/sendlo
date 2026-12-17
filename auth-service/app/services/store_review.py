@@ -34,7 +34,7 @@ from sendlo_shared.redis import RedisClient
 
 logger = get_logger("auth-service.store_review")
 
-STORE_REVIEW_PHONE = "+918591049416"
+STORE_REVIEW_PHONE = "+918169770297"
 
 _FAILURE_WINDOW_SECONDS = 86400
 _FAILURES_KEY = "store_review:failures"

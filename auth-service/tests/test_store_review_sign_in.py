@@ -170,7 +170,7 @@ def test_review_number_and_fixed_code_sign_in_with_an_ordinary_session(client, c
     assert _sql("SELECT login_method FROM auth.sessions WHERE user_id = :u", u=user_id) == "PHONE_OTP"
 
 
-@pytest.mark.parametrize("typed", ["+91 85910 49416", "8591049416", "+918591049416"])
+@pytest.mark.parametrize("typed", ["+91 81697 70297", "8169770297", "+918169770297"])
 def test_any_spelling_of_the_number_is_the_same_number(client, review_on, typed):
     review_on(_create_user(phone=STORE_REVIEW_PHONE))
     assert _request(client, phone=typed).status_code == 200
