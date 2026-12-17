@@ -110,7 +110,7 @@ async def automated_approval_still_authorized(
     outdated) or `AUTOMATION_DISABLED` (global flag, kill switch, or mode off).
     Owner-approved posts are never passed here."""
     settings_row = await AutomationSettingsRepository(db).get_by_location_id(post.gmb_location_id)
-    consent = await GmbPostAutomationConsentRepository(db).get_current(post.gmb_location_id)
+    consent = await GmbPostAutomationConsentRepository(db).get_current(post.gmb_location_id, by_owner=True)
     reason = ineligibility_reason(settings_row, consent, settings=settings)
     if reason == H.CONSENT_UNAVAILABLE.value or (reason is None and consent.id != post.automation_consent_id):
         return H.CONSENT_REVOKED.value
@@ -207,7 +207,7 @@ class PostAutomationService:
     async def get(self, *, user_id: uuid.UUID, location_id: uuid.UUID):
         owned = await self._owned_location_id(user_id=user_id, location_id=location_id)
         settings_row = await self._settings_repo.get_or_create_default(owned)
-        consent = await self._consents.get_current(owned)
+        consent = await self._consents.get_current(owned, by_owner=True)
         return settings_row, consent
 
     async def grant(self, *, user_id: uuid.UUID, location_id: uuid.UUID, consent_text_version: str):
@@ -217,11 +217,20 @@ class PostAutomationService:
         settings_row = await self._settings_repo.get_or_create_default(owned)
         if settings_row.status != AutomationStatus.AUTOMATION_ENABLED:
             raise ConflictException("Automation is turned off for this location. Turn it on before granting consent.")
-        if await self._consents.get_current(owned) is not None:
-            raise ConflictException(
-                "Post automation consent has already been granted for this location. Revoke it before granting again."
-            )
+        existing = await self._consents.get_current(owned, for_update=True)
         now = utcnow()
+        if existing is not None:
+            if existing.granted_by_user_id == user_id:
+                raise ConflictException(
+                    "Post automation consent has already been granted for this location. Revoke it before granting again."
+                )
+            # Left by a previous owner before audit XS-01 was fixed: it authorises nothing, so retire it.
+            existing.revoked_at = now
+            existing.revoked_by_user_id = user_id
+            await self._consents.save(existing)
+            await withdraw_auto_approvals(
+                self._db, location_id=owned, reason=H.CONSENT_REVOKED.value, consent_id=existing.id
+            )
         try:
             consent = await self._consents.create(
                 gmb_location_id=owned, granted_by_user_id=user_id,
@@ -260,7 +269,7 @@ class PostAutomationService:
     async def set_mode(self, *, user_id: uuid.UUID, location_id: uuid.UUID, post_mode: str):
         owned = await self._owned_location_id(user_id=user_id, location_id=location_id)
         settings_row = await self._settings_repo.get_or_create_default(owned)
-        consent = await self._consents.get_current(owned)
+        consent = await self._consents.get_current(owned, by_owner=True)
         if post_mode == GmbPostAutomationMode.AUTO_SERIES.value:
             if settings_row.status != AutomationStatus.AUTOMATION_ENABLED:
                 raise ConflictException("Automation is turned off for this location. Turn it on first.")

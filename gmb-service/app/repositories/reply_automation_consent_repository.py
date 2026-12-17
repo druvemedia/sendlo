@@ -12,6 +12,8 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.gmb_account import GmbAccount
+from app.models.gmb_location import GmbLocation
 from app.models.reply_automation_consent import GmbReplyAutomationConsent
 
 
@@ -37,8 +39,23 @@ class GmbReplyAutomationConsentRepository:
         right now (see `GmbReplyAutomationConsent.is_active`) — `None`
         both when there is no current consent and when there is one but
         its `effective_from` hasn't arrived yet. The single query a future
-        automation phase would use to gate an automatic action."""
-        current = await self.get_current(gmb_location_id)
+        automation phase would use to gate an automatic action.
+
+        Audit XS-01: also `None` unless the CURRENT owner of the Google
+        account granted it, always read from the database — a consent given
+        by a previous owner never authorises anything."""
+        stmt = (
+            select(GmbReplyAutomationConsent)
+            .join(GmbLocation, GmbLocation.id == GmbReplyAutomationConsent.gmb_location_id)
+            .join(GmbAccount, GmbAccount.id == GmbLocation.gmb_account_id)
+            .where(
+                GmbReplyAutomationConsent.gmb_location_id == gmb_location_id,
+                GmbReplyAutomationConsent.revoked_at.is_(None),
+                GmbReplyAutomationConsent.granted_by_user_id == GmbAccount.user_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        current = await self._session.scalar(stmt)
         if current is not None and current.is_active(now=now):
             return current
         return None

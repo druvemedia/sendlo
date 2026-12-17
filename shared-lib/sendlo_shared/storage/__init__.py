@@ -31,10 +31,16 @@ logger = get_logger("sendlo_shared.storage")
 
 class StorageOperationError(ExternalServiceException):
     """A strict storage operation (`list_keys` / `delete_strict` /
-    `delete_prefix_strict`) did not definitely succeed. Message carries the
-    bucket only — never object keys' contents or credentials."""
+    `delete_prefix_strict` / `download_strict`) did not definitely succeed.
+    Message carries the bucket only — never object keys' contents or
+    credentials."""
 
     error_code = "STORAGE_ERROR"
+
+
+class StoredObjectTooLargeError(StorageOperationError):
+    """`download_strict`: the object exists but is larger than the caller accepts, so a retry can't help."""
+
 
 # S3/MinIO error codes that authoritatively mean "the object is not there".
 _ABSENT_CODES = frozenset({"NoSuchKey", "NoSuchObject", "NoSuchBucket"})
@@ -211,6 +217,43 @@ class MinioObjectStorage:
             response.close()
             response.release_conn()
         return data if len(data) <= max_bytes else None
+
+    async def download_strict(self, *, key: str, max_bytes: int) -> bytes | None:
+        """Like `download`, but tells "not there" from "could not be read":
+        `None` ONLY when MinIO itself answered that this key does not exist.
+        Everything else raises `StorageOperationError` — connection, timeout,
+        credentials, an incomplete body, and a missing BUCKET too (a wrong or
+        unrestored store says nothing about one object). An object above
+        `max_bytes` raises `StoredObjectTooLargeError`.
+
+        Reads with GET alone: a HEAD answer has no body, so the SDK reports a
+        missing bucket as a missing key."""
+        try:
+            return await asyncio.to_thread(self._download_strict_sync, key, max_bytes)
+        except StoredObjectTooLargeError:
+            raise
+        except S3Error as exc:
+            if exc.code in ("NoSuchKey", "NoSuchObject"):
+                return None
+            logger.warning("storage.download_failed", extra={**self._log_context(key), "code": exc.code})
+            raise StorageOperationError(f"reading an object failed in bucket {self._bucket}") from exc
+        except Exception as exc:  # noqa: BLE001 - re-raised as a typed error
+            logger.warning("storage.download_failed", extra={**self._log_context(key), "error_type": type(exc).__name__})
+            raise StorageOperationError(f"reading an object failed in bucket {self._bucket}") from exc
+
+    def _download_strict_sync(self, key: str, max_bytes: int) -> bytes:
+        response = self._client.get_object(self._bucket, key)
+        try:
+            data = response.read(max_bytes + 1)
+            declared = response.headers.get("Content-Length")
+        finally:
+            response.close()
+            response.release_conn()
+        if len(data) > max_bytes:
+            raise StoredObjectTooLargeError(f"an object in bucket {self._bucket} is larger than allowed")
+        if declared is not None and int(declared) != len(data):
+            raise StorageOperationError(f"an object in bucket {self._bucket} was only partly read")
+        return data
 
     async def delete(self, *, key: str) -> None:
         """Best-effort: callers must never fail a request over cleanup."""

@@ -199,7 +199,8 @@ class GmbLocationRepository:
             .join(
                 GmbReplyAutomationConsent,
                 (GmbReplyAutomationConsent.gmb_location_id == GmbLocation.id)
-                & GmbReplyAutomationConsent.revoked_at.is_(None),
+                & GmbReplyAutomationConsent.revoked_at.is_(None)
+                & (GmbReplyAutomationConsent.granted_by_user_id == GmbAccount.user_id),  # audit XS-01
             )
             .where(
                 GmbLocation.enabled.is_(True),

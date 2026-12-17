@@ -67,7 +67,9 @@ async def _hold_reason(
         .with_for_update(read=True)
         .execution_options(populate_existing=True)
     )
-    consent = await GmbPostAutomationConsentRepository(db).get_current(post.gmb_location_id, for_share=True)
+    consent = await GmbPostAutomationConsentRepository(db).get_current(
+        post.gmb_location_id, for_share=True, by_owner=True
+    )
     reason = ineligibility_reason(settings_row, consent, settings=settings)
     if reason is not None:
         return reason, None

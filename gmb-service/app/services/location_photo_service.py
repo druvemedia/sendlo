@@ -21,6 +21,9 @@ boundary-tested):
   UNKNOWN and is NEVER retried automatically: `media.create` has no idempotency key.
   A definitive rejection (400/422) is a permanent FAILED. A 401 gets one forced token
   refresh and one retry of the same step (a 401 means the step did nothing).
+  Sendlo's own store being unreachable is transient too (audit PH-01); only its
+  confirmed "no such object" is `LOCAL_COPY_MISSING`. A photo whose uploader no longer
+  owns the Google account is never sent (audit XS-01).
 
 Google failures are logged with ids only — never tokens, keys, URLs or file content.
 """
@@ -54,6 +57,7 @@ from app.services.google_client import (
 )
 from app.services.image.photo_normalizer import PHOTO_REJECTION_MESSAGES, PhotoValidationError, normalize_photo
 from app.services.image.photo_storage import LocationPhotoStore
+from app.services.image.processing_pool import image_processing_slot
 from app.services.series_idempotency import key_hash
 from sendlo_shared.exceptions import (
     ConflictException,
@@ -62,6 +66,7 @@ from sendlo_shared.exceptions import (
     ValidationException,
 )
 from sendlo_shared.logging import get_logger
+from sendlo_shared.storage import StorageOperationError, StoredObjectTooLargeError
 from sendlo_shared.utils import utcnow
 
 logger = get_logger("gmb-service.location_photos")
@@ -79,6 +84,11 @@ FAILURES: dict[str, tuple[str, bool]] = {
     "LOCATION_UNAVAILABLE": ("This location is not available on Google right now; retry later", True),
     "ACCOUNT_DISCONNECTED": ("The Google account is disconnected; reconnect it and retry", True),
     "LOCAL_COPY_MISSING": ("The stored photo is missing; upload it again", False),
+    "LOCAL_COPY_UNUSABLE": ("The stored photo can't be used; upload it again", False),
+    "STORAGE_UNAVAILABLE": ("The stored photo could not be read right now; retry later", True),
+    "OWNERSHIP_CHANGED": (
+        "The Google account moved to another Sendlo user before this photo was uploaded; upload it again", False,
+    ),
     "CREATE_OUTCOME_UNKNOWN": (
         "Google may or may not have added this photo (the request timed out); check the profile before retrying",
         True,
@@ -270,27 +280,27 @@ class GmbLocationPhotoService:
             if size > s.gmb_location_photo_upload_max_bytes:
                 reject(index, filename, "too_large_file")
                 continue
-            if sha in seen or await self._photos.sha256_exists(location_id=loc_id, sha256=sha):
+            if sha in seen or await self._photos.active_sha256_exists(location_id=loc_id, sha256=sha):
                 reject(index, filename, "duplicate")
                 continue
             seen.add(sha)
-            await upload.seek(0)
-            raw = await upload.read(size + 1)  # bounded: `size` was measured and capped above
+            await self._db.commit()  # end the read transaction: no connection is held while waiting for a slot
             try:
-                photo = normalize_photo(
-                    raw,
-                    max_input_dimension=s.gmb_location_photo_max_input_dimension,
-                    max_dimension=s.gmb_location_photo_max_dimension,
-                    min_dimension=s.gmb_location_photo_min_dimension,
-                    min_bytes=s.gmb_location_photo_min_bytes,
-                    max_bytes=s.gmb_location_photo_max_bytes,
-                )
+                async with image_processing_slot() as run:  # off the event loop, bounded (audit PH-05)
+                    await upload.seek(0)
+                    photo = await run(
+                        normalize_photo,
+                        await upload.read(size + 1),  # bounded: `size` was measured and capped above
+                        max_input_dimension=s.gmb_location_photo_max_input_dimension,
+                        max_dimension=s.gmb_location_photo_max_dimension,
+                        min_dimension=s.gmb_location_photo_min_dimension,
+                        min_bytes=s.gmb_location_photo_min_bytes,
+                        max_bytes=s.gmb_location_photo_max_bytes,
+                    )
             except PhotoValidationError as exc:
                 logger.info("gmb_photo.rejected", extra={"location_id": str(loc_id), "reason": exc.reason})
                 reject(index, filename, exc.reason)
                 continue
-            finally:
-                del raw
             photo_id = uuid.uuid4()
             key = self._store.key_for(loc_id, photo_id)
             try:
@@ -393,6 +403,8 @@ class GmbLocationPhotoService:
         self._require_enabled()
         location = await self._owned_location(user_id=user_id, location_id=location_id)
         photo = await self._photo(location=location, photo_id=photo_id, for_update=True)
+        if photo.uploaded_by_user_id != user_id:  # a previous owner's photo (audit XS-01)
+            raise _error(ConflictException, "This photo was added by a previous owner; upload it again", "OWNERSHIP_CHANGED")
         if photo.status == S.UNKNOWN.value:
             if not accept_duplicate_risk:
                 raise _error(
@@ -410,7 +422,11 @@ class GmbLocationPhotoService:
         photo.next_attempt_at = None
         photo.google_create_started_at = None
         photo.failure_reason = photo.failure_message = photo.failure_retryable = None
-        await self._db.commit()
+        try:
+            await self._db.commit()
+        except IntegrityError:  # the same file was uploaded again since it failed (audit PH-02)
+            await self._safe_rollback()
+            raise _error(ConflictException, PHOTO_REJECTION_MESSAGES["duplicate"], "DUPLICATE") from None
         logger.info("gmb_photo.retry_requested", extra={
             "location_id": str(location.id), "photo_id": str(photo.id), "previous_status": previous,
             "duplicate_risk_accepted": previous == S.UNKNOWN.value,
@@ -676,11 +692,21 @@ class LocationPhotoPublisher:
         account = await self._accounts.get_by_id(location.gmb_account_id)
         if account is None or not account.connected:
             return await self._fail(photo, token, "ACCOUNT_DISCONNECTED")
-        data = None
-        if photo.object_key:
-            data = await self._store.download(key=photo.object_key, max_bytes=self._settings.gmb_location_photo_max_bytes)
-        if not data:
+        if account.user_id != photo.uploaded_by_user_id:
+            return await self._fail(photo, token, "OWNERSHIP_CHANGED")
+        if not photo.object_key:
             return await self._fail(photo, token, "LOCAL_COPY_MISSING")
+        try:
+            data = await self._store.download_strict(
+                key=photo.object_key, max_bytes=self._settings.gmb_location_photo_max_bytes
+            )
+        except (StoredObjectTooLargeError, ValueError):
+            return await self._fail(photo, token, "LOCAL_COPY_UNUSABLE")
+        except StorageOperationError:
+            logger.warning("gmb_photo.storage_unavailable", extra={"photo_id": str(photo.id)})
+            return await self._requeue_or_fail(photo, token, "STORAGE_UNAVAILABLE", retry_after=None)
+        if not data:
+            return await self._fail(photo, token, "LOCAL_COPY_MISSING" if data is None else "LOCAL_COPY_UNUSABLE")
 
         resource = location.google_location_resource
         create_sent = False
@@ -695,6 +721,12 @@ class LocationPhotoPublisher:
                 return upload_resource
 
             upload_resource = await _call_with_auth_retry(self._oauth, account, _upload)
+
+            # The byte upload can take a minute: the account may have been disconnected or moved to another
+            # Sendlo user meanwhile. Read fresh, because `account` still shows the state from before.
+            owner = await self._accounts.connected_owner_id(account.id)
+            if owner != photo.uploaded_by_user_id:
+                return await self._fail(photo, token, "ACCOUNT_DISCONNECTED" if owner is None else "OWNERSHIP_CHANGED")
 
             # The crash-window marker is DURABLE before the create is sent.
             if not await self._photos.update_claimed(photo.id, token=token, google_create_started_at=utcnow()):

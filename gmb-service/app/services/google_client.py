@@ -867,11 +867,9 @@ class GoogleBusinessProfileClient:
         return exc
 
     async def revoke_token(self, *, token: str) -> None:
-        """Best-effort revocation on disconnect — failures are logged by
-        `_request`/caller but must never block the local disconnect from
-        completing (mirrors instagram-service's `unsubscribe_account_webhooks`
-        being best-effort on the disconnect path).
-        """
+        """Best-effort revocation that doesn't classify Google's answer. Not
+        used by the disconnect any more: that must know whether the token is
+        really gone (`revoke_token_for_deletion`, audit XS-03)."""
         await self._request(
             "POST",
             self._settings.gmb_oauth_revoke_url,
@@ -880,8 +878,9 @@ class GoogleBusinessProfileClient:
         )
 
     async def revoke_token_for_deletion(self, *, token: str) -> str:
-        """Sendlo V1.1.3 account deletion: revoke a Google OAuth grant and
-        CLASSIFY the outcome (unlike best-effort `revoke_token` above):
+        """Sendlo V1.1.3 account deletion, and every disconnect (audit XS-03):
+        revoke a Google OAuth grant and CLASSIFY the outcome (unlike
+        best-effort `revoke_token` above):
           - "revoked": Google confirmed (HTTP 200);
           - "already_invalid": Google answered 400 `invalid_token` — the
             token is already revoked/expired and can never be used again,

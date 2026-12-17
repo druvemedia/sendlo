@@ -101,6 +101,9 @@ _MESSAGES = {
     "POST_TYPE_UNSUPPORTED": "Only Update posts can be published, so the schedule was not run",
     "LOCATION_DISABLED": "The location is no longer enabled, so the post was not published",
     "ACCOUNT_DISCONNECTED": "The Google account is no longer connected, so the post was not published",
+    "OWNERSHIP_CHANGED": (
+        "The Google account moved to another Sendlo user after this post was scheduled, so it was not published"
+    ),
     "LOCATION_CONTENT_EXPIRED": (
         "Google Business Profile data for this location expired before the scheduled time; "
         "run location discovery again, then publish or schedule the post"
@@ -482,6 +485,8 @@ class GmbPostScheduleService:
         account = await self._accounts.get_by_id(location.gmb_account_id)
         if account is None or not account.connected:
             return await self._finish(row, S.FAILED, reason="ACCOUNT_DISCONNECTED", message=_msg("ACCOUNT_DISCONNECTED"))
+        if account.user_id != row.created_by_user_id:  # scheduled by a previous owner (audit XS-01)
+            return await self._finish(row, S.FAILED, reason="OWNERSHIP_CHANGED", message=_msg("OWNERSHIP_CHANGED"))
         if location.google_location_resource is None:
             return await self._finish(
                 row, S.FAILED, reason="LOCATION_CONTENT_EXPIRED", message=_msg("LOCATION_CONTENT_EXPIRED")

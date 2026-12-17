@@ -97,7 +97,7 @@ async def _create_consented_location(
         await location_repo.set_enabled(location, enabled=True)
 
         await AutomationSettingsRepository(session).set_reply_mode(location.id, "AUTO_4_5")
-        owner_id = uuid.uuid4()
+        owner_id = account.user_id  # audit XS-01: only the current owner's consent authorises anything
         await GmbReplyAutomationConsentRepository(session).create(
             gmb_location_id=location.id,
             granted_by_user_id=owner_id,
@@ -299,7 +299,7 @@ async def test_per_location_cap_bounds_one_cycle(fake_google):
         await location_repo.set_enabled(location, enabled=True)
         await AutomationSettingsRepository(session).set_reply_mode(location.id, "AUTO_4_5")
         await GmbReplyAutomationConsentRepository(session).create(
-            gmb_location_id=location.id, granted_by_user_id=uuid.uuid4(), mode="AUTO_4_5", min_rating=4,
+            gmb_location_id=location.id, granted_by_user_id=account.user_id, mode="AUTO_4_5", min_rating=4,
             consent_text_version="test-version", effective_from=now, granted_at=now,
         )
         for i in range(3):

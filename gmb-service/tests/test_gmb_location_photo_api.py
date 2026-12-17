@@ -231,7 +231,7 @@ async def test_a_concurrent_duplicate_only_rejects_that_file(env, monkeypatch):
     async def never_seen(self, **kw):
         return False
 
-    monkeypatch.setattr(GmbLocationPhotoRepository, "sha256_exists", never_seen)
+    monkeypatch.setattr(GmbLocationPhotoRepository, "active_sha256_exists", never_seen)
     data = (await _upload(owner, loc.id, [f, _jpeg()])).json()["data"]
     assert [p["batch_index"] for p in data["accepted"]] == [1]
     assert [(r["index"], r["reason"]) for r in data["rejected"]] == [(0, "duplicate")]
@@ -277,7 +277,7 @@ async def test_a_concurrent_request_with_the_same_key_replays_instead_of_duplica
         return False
 
     monkeypatch.setattr(GmbLocationPhotoRepository, "find_batch_by_key", miss_once)
-    monkeypatch.setattr(GmbLocationPhotoRepository, "sha256_exists", never_seen)
+    monkeypatch.setattr(GmbLocationPhotoRepository, "active_sha256_exists", never_seen)
     resp = await _upload(owner, loc.id, files, key="photo-batch-key-0003")
     assert resp.status_code == 202 and resp.json()["data"]["batch_id"] == first["batch_id"]
     assert len(env.bucket.objects) == 1  # the losing request's stored object was cleaned up

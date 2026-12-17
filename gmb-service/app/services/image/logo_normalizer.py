@@ -12,8 +12,9 @@ Pipeline (each step rejects with a stable `LogoValidationError.reason`):
   2. header probe — Pillow reads format + size WITHOUT decoding pixels;
      only JPEG/PNG/WEBP pass; dimensions are bounded here (so a tiny file
      declaring a huge canvas never reaches a decode). `Image.MAX_IMAGE_PIXELS`
-     is left at Pillow's default, and the decompression-bomb warning is
-     escalated to an error for the whole operation;
+     is left at Pillow's default and enforced here (Pillow itself only warns up
+     to twice that; escalating the warning is not thread-safe, and this runs in
+     worker threads — `processing_pool`);
   3. full decode of ONE frame — animated inputs (GIF-style multi-frame WEBP/
      PNG) deterministically use frame 0 only;
   4. EXIF orientation applied, alpha preserved (palette/LA/RGBA -> RGBA;
@@ -33,7 +34,6 @@ the GMB-10D.2 report for the decision.
 from __future__ import annotations
 
 import io
-import warnings
 from dataclasses import dataclass
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -82,32 +82,30 @@ def normalize_logo(
         raise LogoValidationError("markup_not_image")
 
     try:
-        with warnings.catch_warnings():
-            # Pillow only WARNS between 1x and 2x MAX_IMAGE_PIXELS; treat that
-            # as a rejection too, inside this operation only.
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
+        try:
+            with Image.open(io.BytesIO(raw)) as probe:
+                fmt = (probe.format or "").upper()
+                width, height = probe.size
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+            raise LogoValidationError("too_many_pixels") from None
+        except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
+            raise LogoValidationError("not_an_image") from None
+        # Pillow only WARNS between 1x and 2x MAX_IMAGE_PIXELS; refuse that too.
+        if Image.MAX_IMAGE_PIXELS is not None and width * height > Image.MAX_IMAGE_PIXELS:
+            raise LogoValidationError("too_many_pixels")
 
-            try:
-                with Image.open(io.BytesIO(raw)) as probe:
-                    fmt = (probe.format or "").upper()
-                    width, height = probe.size
-            except (Image.DecompressionBombError, Image.DecompressionBombWarning):
-                raise LogoValidationError("too_many_pixels") from None
-            except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
-                raise LogoValidationError("not_an_image") from None
+        if fmt not in _ALLOWED_FORMATS:
+            raise LogoValidationError("unsupported_format")
+        if width < 1 or height < 1 or min(width, height) < min_dimension:
+            raise LogoValidationError("too_small")
+        if max(width, height) > max_input_dimension:
+            raise LogoValidationError("too_large_dimensions")
 
-            if fmt not in _ALLOWED_FORMATS:
-                raise LogoValidationError("unsupported_format")
-            if width < 1 or height < 1 or min(width, height) < min_dimension:
-                raise LogoValidationError("too_small")
-            if max(width, height) > max_input_dimension:
-                raise LogoValidationError("too_large_dimensions")
-
-            with Image.open(io.BytesIO(raw)) as img:
-                img.seek(0)  # animated input: deterministically the first frame
-                img.load()
-                frame = ImageOps.exif_transpose(img)
-                rgba = frame.convert("RGBA")
+        with Image.open(io.BytesIO(raw)) as img:
+            img.seek(0)  # animated input: deterministically the first frame
+            img.load()
+            frame = ImageOps.exif_transpose(img)
+            rgba = frame.convert("RGBA")
     except LogoValidationError:
         raise
     except (Image.DecompressionBombError, Image.DecompressionBombWarning):

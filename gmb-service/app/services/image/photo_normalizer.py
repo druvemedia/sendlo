@@ -4,20 +4,23 @@ What is stored (and later sent to Google) is NEVER the uploaded bytes: every
 accepted file is fully decoded and re-encoded into a fresh JPEG, which drops all
 metadata (EXIF — including GPS location and camera serials —, ICC, XMP, text
 chunks) and defeats polyglot files. Same safety pipeline as `logo_normalizer`
-(markup sniff -> header probe with bounded dimensions -> decompression-bomb
-escalation -> ONE frame decoded -> EXIF orientation applied), but the output is
+(markup sniff -> header probe with bounded dimensions and pixel count ->
+ONE frame decoded -> EXIF orientation applied), but the output is
 what Google Business Profile accepts for a location photo: a JPEG between
 `min_bytes` and `max_bytes` whose short edge is at least `min_dimension`.
 
 Transparency is flattened onto white (JPEG has no alpha). The long edge is
 shrunk to `max_dimension` (shrink-only). JPEG quality steps down until the file
 fits `max_bytes`; a file that still does not fit is refused as too complex.
+
+Runs in worker threads (`processing_pool`), so it must not touch process-wide state:
+the pixel limit is compared here instead of turning Pillow's warning into an error,
+because `warnings.catch_warnings` is not thread-safe.
 """
 
 from __future__ import annotations
 
 import io
-import warnings
 from dataclasses import dataclass
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -89,31 +92,30 @@ def normalize_photo(
         raise PhotoValidationError("markup_not_image")
 
     try:
-        with warnings.catch_warnings():
-            # Pillow only WARNS between 1x and 2x MAX_IMAGE_PIXELS; refuse that too.
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
+        try:
+            with Image.open(io.BytesIO(raw)) as probe:
+                fmt = (probe.format or "").upper()
+                width, height = probe.size
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+            raise PhotoValidationError("too_many_pixels") from None
+        except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
+            raise PhotoValidationError("not_an_image") from None
+        # Pillow only WARNS between 1x and 2x MAX_IMAGE_PIXELS; refuse that too.
+        if Image.MAX_IMAGE_PIXELS is not None and width * height > Image.MAX_IMAGE_PIXELS:
+            raise PhotoValidationError("too_many_pixels")
 
-            try:
-                with Image.open(io.BytesIO(raw)) as probe:
-                    fmt = (probe.format or "").upper()
-                    width, height = probe.size
-            except (Image.DecompressionBombError, Image.DecompressionBombWarning):
-                raise PhotoValidationError("too_many_pixels") from None
-            except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
-                raise PhotoValidationError("not_an_image") from None
+        if fmt not in _ALLOWED_FORMATS:
+            raise PhotoValidationError("unsupported_format")
+        if width < 1 or height < 1 or min(width, height) < min_dimension:
+            raise PhotoValidationError("too_small")
+        if max(width, height) > max_input_dimension:
+            raise PhotoValidationError("too_large_dimensions")
 
-            if fmt not in _ALLOWED_FORMATS:
-                raise PhotoValidationError("unsupported_format")
-            if width < 1 or height < 1 or min(width, height) < min_dimension:
-                raise PhotoValidationError("too_small")
-            if max(width, height) > max_input_dimension:
-                raise PhotoValidationError("too_large_dimensions")
-
-            with Image.open(io.BytesIO(raw)) as img:
-                img.seek(0)  # animated input: deterministically the first frame
-                img.load()
-                frame = ImageOps.exif_transpose(img)
-                rgba = frame.convert("RGBA")
+        with Image.open(io.BytesIO(raw)) as img:
+            img.seek(0)  # animated input: deterministically the first frame
+            img.load()
+            frame = ImageOps.exif_transpose(img)
+            rgba = frame.convert("RGBA")
     except PhotoValidationError:
         raise
     except (Image.DecompressionBombError, Image.DecompressionBombWarning):

@@ -444,6 +444,12 @@ class Settings(BaseServiceSettings):
         default=20, alias="GMB_LOGO_UPLOAD_RATE_LIMIT_PER_HOUR"
     )
 
+    # Audit PH-05: uploaded photos and logos are decoded in this many threads, so the
+    # API keeps answering. It also bounds memory: one waiting or running image per slot.
+    gmb_image_processing_concurrency: int = Field(
+        default=2, ge=1, le=16, alias="GMB_IMAGE_PROCESSING_CONCURRENCY"
+    )
+
     # --- GMB-PHOTOS-1: owner-uploaded business photos, published to the location's
     # Google media (`accounts.locations.media`, uploaded from BYTES — no public URL).
     # Off by default: uploads are refused and the worker makes no Google call. ---

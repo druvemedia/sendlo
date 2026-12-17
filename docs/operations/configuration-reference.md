@@ -438,6 +438,7 @@ Source: [`gmb-service/app/core/config.py`](../../gmb-service/app/core/config.py)
 | `GMB_LOCATION_PHOTO_MIN_BYTES` | int | `10240` |  | yes |
 | `GMB_LOCATION_PHOTO_MAX_BYTES` | int | `5242880` |  | yes |
 | `GMB_LOCATION_PHOTO_UPLOAD_RATE_LIMIT_PER_HOUR` | int | `30` |  | yes |
+| `GMB_IMAGE_PROCESSING_CONCURRENCY` | int | `2` | 1–16. Threads per gmb-service API process that decode uploaded photos and logos (audit PH-05); a request waits for a free one before reading its image | yes |
 | `GMB_MEDIA_UPLOAD_BASE_URL` | str | `"https://mybusiness.googleapis.com/upload/v1/media"` |  | yes |
 | `GMB_MEDIA_UPLOAD_TIMEOUT_SECONDS` | float | `60.0` |  | yes |
 | `GMB_LOCATION_PHOTO_POLL_INTERVAL_SECONDS` | float | `10.0` |  | yes |

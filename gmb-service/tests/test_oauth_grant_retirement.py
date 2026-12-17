@@ -198,7 +198,9 @@ async def test_reconnect_after_disconnect_uses_the_newly_issued_refresh_token(db
     assert fresh.connected is True and fresh.refresh_token == "refresh-token-grant-2"
     _expire(reconnected)
     await service.get_valid_access_token(reconnected)
-    assert client.refresh_tokens_used == ["refresh-token-grant-2"]
+    # Task 9B: a reconnect right after a disconnect first confirms the new grant with Google (one extra refresh);
+    # only the newly issued token is ever used.
+    assert client.refresh_tokens_used == ["refresh-token-grant-2", "refresh-token-grant-2"]
 
 
 async def test_reconnect_after_invalid_grant_retirement_restores_a_working_account(db_session):

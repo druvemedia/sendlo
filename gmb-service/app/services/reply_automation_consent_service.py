@@ -81,9 +81,11 @@ class GmbReplyConsentService:
     ) -> GmbReplyAutomationConsent | None:
         """The location's current (unrevoked) consent, or `None` — "no
         consent" is a normal state, not an error, so this never raises for
-        that case (only for a location the caller doesn't own)."""
+        that case (only for a location the caller doesn't own). A previous
+        owner's consent isn't the caller's: also `None` (audit XS-01)."""
         owned_id = await self._owned_location_id(user_id=user_id, location_id=location_id)
-        return await self._consents.get_current(owned_id)
+        consent = await self._consents.get_current(owned_id)
+        return consent if consent is not None and consent.granted_by_user_id == user_id else None
 
     async def grant(
         self, *, user_id: uuid.UUID, location_id: uuid.UUID, consent_text_version: str
@@ -96,13 +98,18 @@ class GmbReplyConsentService:
             )
 
         existing = await self._consents.get_current(owned_id)
-        if existing is not None:
-            raise ConflictException(
-                "Automation consent has already been granted for this location. "
-                "Revoke it before granting again."
-            )
-
         now = utcnow()
+        if existing is not None:
+            if existing.granted_by_user_id == user_id:
+                raise ConflictException(
+                    "Automation consent has already been granted for this location. "
+                    "Revoke it before granting again."
+                )
+            # Left by a previous owner before audit XS-01 was fixed: it authorises nothing, so retire it.
+            existing.revoked_at = now
+            existing.revoked_by_user_id = user_id
+            await self._consents.save(existing)
+
         try:
             consent = await self._consents.create(
                 gmb_location_id=owned_id,

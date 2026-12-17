@@ -14,7 +14,7 @@ from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import GmbLocationPhotoStatus as S
-from app.models.gmb_location_photo import GmbLocationPhoto, GmbLocationPhotoBatch
+from app.models.gmb_location_photo import INACTIVE_PHOTO_STATUSES, GmbLocationPhoto, GmbLocationPhotoBatch
 
 P = GmbLocationPhoto
 
@@ -43,9 +43,14 @@ class GmbLocationPhotoRepository:
         return list(await self._session.scalars(select(P).where(P.batch_id == batch_id).order_by(P.batch_index, P.id)))
 
     # ------------------------------------------------------------------ photos
-    async def sha256_exists(self, *, location_id: uuid.UUID, sha256: str) -> bool:
+    async def active_sha256_exists(self, *, location_id: uuid.UUID, sha256: str) -> bool:
+        """The same file is queued, uploading, on Google or possibly on Google. FAILED and REMOVED ones don't
+        count: the owner may upload that file again (audit PH-02)."""
         return (
-            await self._session.scalar(select(P.id).where(P.gmb_location_id == location_id, P.content_sha256 == sha256))
+            await self._session.scalar(
+                select(P.id).where(P.gmb_location_id == location_id, P.content_sha256 == sha256,
+                                   P.status.not_in(INACTIVE_PHOTO_STATUSES))
+            )
         ) is not None
 
     async def get(self, *, photo_id: uuid.UUID, location_id: uuid.UUID, for_update: bool = False) -> GmbLocationPhoto | None:

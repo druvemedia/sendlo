@@ -18,9 +18,11 @@ that Google photo, exactly like an expired Local Post id. Google's `googleUrl` /
 `thumbnailUrl` are never stored. The private copy (`object_key`) is Sendlo's own data
 and is deleted `gmb_location_photo_local_retention_days` after publication/removal.
 
-Duplicates: `content_sha256` (of the UPLOADED bytes) is unique per location, so the
-same file can never be queued twice — not by a resend, a second tab, or a race between
-two concurrent batches (the database is the final guarantee).
+Duplicates: `content_sha256` (of the UPLOADED bytes) is unique per location among ACTIVE
+photos, so the same file can never be queued twice — not by a resend, a second tab, or a
+race between two concurrent batches (the database is the final guarantee). A FAILED or
+REMOVED photo is certainly not on Google, so it doesn't block uploading that file again
+(audit PH-02); its row stays as history. UNKNOWN does block: Google may have the photo.
 """
 
 import uuid
@@ -32,6 +34,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
+
+
+#: Statuses the duplicate rule ignores. The unique index below spells them out: keep both (and its migration) equal.
+INACTIVE_PHOTO_STATUSES = ("FAILED", "REMOVED")
 
 
 class GmbLocationPhotoBatch(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -120,7 +126,10 @@ class GmbLocationPhoto(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
-        Index("uq_gmb_location_photos_location_sha256", "gmb_location_id", "content_sha256", unique=True),
+        Index(
+            "uq_gmb_location_photos_active_sha256", "gmb_location_id", "content_sha256", unique=True,
+            postgresql_where=text("status NOT IN ('FAILED', 'REMOVED')"),
+        ),
         Index("ix_gmb_location_photos_location_created", "gmb_location_id", "created_at"),
         Index("ix_gmb_location_photos_batch_id", "batch_id"),
         Index("ix_gmb_location_photos_status_next_attempt", "status", "next_attempt_at"),

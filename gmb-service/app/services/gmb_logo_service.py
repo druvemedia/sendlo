@@ -49,6 +49,7 @@ from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.services.image.image_storage import PostImageStore, logo_cutout_key_for
 from app.services.image.logo_normalizer import LogoValidationError, normalize_logo
 from app.services.image.logo_processing import LogoProcessingResult, process_logo
+from app.services.image.processing_pool import image_processing_slot
 from sendlo_shared.exceptions import ExternalServiceException, NotFoundException, ValidationException
 from sendlo_shared.logging import get_logger
 
@@ -96,18 +97,19 @@ class GmbLogoService:
         location = await self._require_owned_location(user_id=user_id, location_id=location_id)
         s = self._settings
         try:
-            logo = normalize_logo(
-                raw,
-                max_input_dimension=s.gmb_logo_max_input_dimension,
-                max_dimension=s.gmb_logo_max_dimension,
-                min_dimension=s.gmb_logo_min_dimension,
-                max_output_bytes=s.gmb_post_image_logo_max_bytes,
-            )
+            async with image_processing_slot() as run:  # off the event loop (audit PH-05)
+                logo = await run(
+                    normalize_logo,
+                    raw,
+                    max_input_dimension=s.gmb_logo_max_input_dimension,
+                    max_dimension=s.gmb_logo_max_dimension,
+                    min_dimension=s.gmb_logo_min_dimension,
+                    max_output_bytes=s.gmb_post_image_logo_max_bytes,
+                )
+                processed = await run(process_logo, logo.data)  # GMB-12G-2: local, deterministic, never raises
         except LogoValidationError as exc:
             logger.info("gmb_logo.rejected", extra={"location_id": str(location.id), "reason": exc.reason})
             raise ValidationException(_MESSAGES.get(exc.reason, "File is not a valid image")) from None
-
-        processed = process_logo(logo.data)  # GMB-12G-2: local, deterministic, never raises
 
         key = self._store.logo_key_for(location.id)
         try:

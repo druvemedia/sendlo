@@ -5,7 +5,7 @@ those are service-layer concerns (see `app/services/oauth_service.py`).
 import uuid
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,6 +31,11 @@ class GmbAccountRepository:
         session is bound to — what `GmbOAuthService` opens its independent
         grant-retirement transaction against."""
         return self._session.bind
+
+    @property
+    def session(self) -> AsyncSession:
+        """The caller's session, for work that must commit together with a change to the account."""
+        return self._session
 
     async def upsert_by_google_user_id(
         self,
@@ -62,6 +67,15 @@ class GmbAccountRepository:
             (`invalid_grant` retirement), so keeping it would only defer the
             same `invalid_grant` to the next refresh. With none stored, the
             next refresh fails locally as "reconnect required" instead.
+
+        An unfinished revocation (audit XS-03) is dropped: the tokens it was
+        for are replaced here, and revoking them now could end the new grant.
+        `credential_generation` goes up by one, so a retry still running for
+        the old tokens finds it is out of date and does nothing (Task 9B).
+
+        When another user takes the row over, the caller must also stop the
+        previous owner's work in the same transaction
+        (`ownership_transition.stop_previous_owner_work`, audit XS-01).
         """
         account = await self.get_locked_by_google_user_id(google_user_id)
 
@@ -84,6 +98,8 @@ class GmbAccountRepository:
         account.scope = scope
         account.email = email
         account.connected = True
+        account.credential_generation = (account.credential_generation or 0) + 1
+        self._clear_revocation(account)
 
         if is_new:
             try:
@@ -121,13 +137,25 @@ class GmbAccountRepository:
         )
         return list(await self._session.scalars(stmt))
 
-    async def lock_unless_detached(self, account_id: uuid.UUID) -> bool:
-        """Locks the row and says whether tokens may still be stored on it: False once account deletion detached it,
-        or if it is gone. Reads one column, so the caller's loaded account keeps its state."""
-        google_user_id = await self._session.scalar(
-            select(GmbAccount.google_user_id).where(GmbAccount.id == account_id).with_for_update()
+    async def lock_unless_detached(self, account_id: uuid.UUID, *, user_id: uuid.UUID) -> tuple[str | None] | None:
+        """Locks the row and says whether tokens may still be stored on it for `user_id`: None once account deletion
+        detached it, its owner disconnected it (audit XS-03), another user took it over, or it is gone. Otherwise a
+        one-tuple with the refresh token stored right now. Reads columns, so the caller's loaded account keeps its
+        state."""
+        row = (await self._session.execute(
+            select(GmbAccount.google_user_id, GmbAccount.user_id, GmbAccount.connected, GmbAccount.refresh_token)
+            .where(GmbAccount.id == account_id).with_for_update()
+        )).first()
+        if (row is None or not row.connected or row.user_id != user_id
+                or row.google_user_id.startswith(DETACHED_GOOGLE_USER_PREFIX)):
+            return None
+        return (row.refresh_token or None,)
+
+    async def connected_owner_id(self, account_id: uuid.UUID) -> uuid.UUID | None:
+        """Who owns this account right now, always read from the database; None when it isn't connected."""
+        return await self._session.scalar(
+            select(GmbAccount.user_id).where(GmbAccount.id == account_id, GmbAccount.connected.is_(True))
         )
-        return google_user_id is not None and not google_user_id.startswith(DETACHED_GOOGLE_USER_PREFIX)
 
     async def get_locked_by_google_user_id(self, google_user_id: str) -> GmbAccount | None:
         stmt = (
@@ -144,6 +172,46 @@ class GmbAccountRepository:
     async def disconnect(self, account: GmbAccount) -> None:
         account.connected = False
         await self._session.flush()
+
+    # ------------------------------------------------------------------ revocation after a disconnect (audit XS-03)
+    @staticmethod
+    def _clear_revocation(account: GmbAccount) -> None:
+        account.revocation_requested_at = None
+        account.revocation_next_attempt_at = None
+        account.revocation_attempts = 0
+        account.revocation_generation = None
+
+    async def request_revocation(self, account: GmbAccount, *, now: datetime, next_attempt_at: datetime) -> None:
+        """Disconnected from this moment; the tokens stay until Google confirms they are revoked. The revocation is
+        for the credentials stored now (`credential_generation`) and for no later ones."""
+        account.connected = False
+        account.revocation_requested_at = now
+        account.revocation_next_attempt_at = next_attempt_at
+        account.revocation_attempts = 0
+        account.revocation_generation = account.credential_generation
+        await self._session.flush()
+
+    async def drop_revocation(self, account: GmbAccount) -> None:
+        """Forgets a revocation whose credentials were replaced; the stored ones stay."""
+        self._clear_revocation(account)
+        await self._session.flush()
+
+    async def finish_revocation(self, account: GmbAccount) -> None:
+        """Google confirmed: removes both credentials. The column is NOT NULL, so the access token is blanked."""
+        account.access_token = ""
+        account.refresh_token = None
+        account.token_expires_at = None
+        self._clear_revocation(account)
+        await self._session.flush()
+
+    async def list_revocations_due(self, *, limit: int) -> list[tuple[uuid.UUID, int | None]]:
+        """(account id, the credential generation the revocation is for) of each due retry."""
+        stmt = (
+            select(GmbAccount.id, GmbAccount.revocation_generation)
+            .where(GmbAccount.revocation_next_attempt_at <= func.now(), GmbAccount.connected.is_(False))
+            .order_by(GmbAccount.revocation_next_attempt_at).limit(limit)
+        )
+        return [(row[0], row[1]) for row in (await self._session.execute(stmt)).all()]
 
     async def save(self, account: GmbAccount) -> None:
         """Flush pending in-place attribute changes on an already-tracked

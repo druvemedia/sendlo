@@ -141,7 +141,7 @@ async def test_disconnect_revokes_and_marks_disconnected(db_session):
 
     accounts = await service.list_accounts(user_id=user_id)
     assert accounts[0].connected is False
-    assert client.revoked_tokens == [access_token]
+    assert client.revoked_tokens == ["fake-refresh-token", access_token]
 
 
 async def test_disconnect_rejects_other_users_account(db_session):

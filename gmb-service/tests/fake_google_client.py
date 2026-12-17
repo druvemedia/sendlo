@@ -41,6 +41,8 @@ class FakeGoogleBusinessProfileClient:
             ]
         }
         self.revoked_tokens: list[str] = []
+        # Audit XS-03: tokens whose revocation Google can't confirm right now (it raises, as the real client does).
+        self.unrevokable_tokens: set[str] = set()
         self.refresh_calls = 0
         # Set True to simulate a refresh_token that Google has revoked —
         # `refresh_access_token` raises `GoogleOAuthGrantInvalidError`
@@ -240,6 +242,14 @@ class FakeGoogleBusinessProfileClient:
 
     async def revoke_token(self, *, token: str) -> None:
         self.revoked_tokens.append(token)
+
+    async def revoke_token_for_deletion(self, *, token: str) -> str:
+        """Records every attempt in `revoked_tokens`, also one Google doesn't confirm."""
+        answer = "already_invalid" if token in self.revoked_tokens else "revoked"
+        self.revoked_tokens.append(token)
+        if token in self.unrevokable_tokens:
+            raise ExternalServiceException("Google token revocation failed")
+        return answer
 
     async def get_userinfo(self, *, access_token: str) -> dict:
         return {"sub": self.google_user_id, "email": self.email, "email_verified": True}

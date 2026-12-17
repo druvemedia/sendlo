@@ -48,6 +48,7 @@ class FakeMinio:
         self.delete_raises = False  # the delete call itself errors
         self.delete_is_noop = False  # returns normally but the object stays
         self.exists_answer = "real"  # "real" | None (undetermined) | Exception | "hang"
+        self.read_error: Exception | None = None  # PH-01: what `download_strict` raises while storage is down
 
     async def upload(self, *, key, data, content_type):
         await self.store(key=key, data=data, content_type=content_type)
@@ -63,6 +64,17 @@ class FakeMinio:
     async def download(self, *, key, max_bytes):
         data = self.objects.get(key)
         return data if data is not None and len(data) <= max_bytes else None
+
+    async def download_strict(self, *, key, max_bytes):
+        """Mirrors `MinioObjectStorage.download_strict`: None only when the object is confirmed absent."""
+        from sendlo_shared.storage import StoredObjectTooLargeError
+
+        if self.read_error is not None:
+            raise self.read_error
+        data = self.objects.get(key)
+        if data is not None and len(data) > max_bytes:
+            raise StoredObjectTooLargeError("too large")
+        return data
 
     async def stat(self, *, key):
         """GMB-10E: mirrors `MinioObjectStorage.stat` (None when absent)."""

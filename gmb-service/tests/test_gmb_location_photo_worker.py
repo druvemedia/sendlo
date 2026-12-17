@@ -41,8 +41,9 @@ SETTINGS = settings_with(gmb_location_photos_enabled=True)
 async def _queued(db, google, bucket, *, location=None, **over):
     """A QUEUED photo with a stored private copy. Pass `location` to add more photos to
     the same location (the fake Google client is one Google user, so one owner)."""
-    owner = uuid.uuid4()
-    location = location or await _enabled_location(db, owner, client=google)
+    if location is None:
+        location = await _enabled_location(db, uuid.uuid4(), client=google)
+    owner = (await db.get(GmbAccount, location.gmb_account_id)).user_id
     photo_id = uuid.uuid4()
     key = f"{location.id}/{photo_id}.jpg"
     data = make_image(800, 600)

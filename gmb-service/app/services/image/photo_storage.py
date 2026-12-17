@@ -19,7 +19,7 @@ import re
 import uuid
 
 from app.core.config import Settings
-from sendlo_shared.storage import MinioObjectStorage
+from sendlo_shared.storage import MinioObjectStorage, StorageOperationError
 
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 PHOTO_KEY_RE = re.compile(rf"^{_UUID}/{_UUID}\.jpg$")
@@ -31,9 +31,11 @@ def is_valid_photo_key(key: str | None) -> bool:
 
 class LocationPhotoStore:
     def __init__(
-        self, settings: Settings, *, storage: MinioObjectStorage | None = None, verify_timeout_seconds: float = 10.0
+        self, settings: Settings, *, storage: MinioObjectStorage | None = None, verify_timeout_seconds: float = 10.0,
+        download_timeout_seconds: float = 30.0,
     ) -> None:
         self._verify_timeout = verify_timeout_seconds
+        self._download_timeout = download_timeout_seconds
         self._storage = storage or MinioObjectStorage(
             endpoint=settings.minio_endpoint,
             access_key=settings.minio_access_key,
@@ -62,6 +64,24 @@ class LocationPhotoStore:
         if not is_valid_photo_key(key):
             return None
         return await self._storage.download(key=key, max_bytes=max_bytes)
+
+    async def download_strict(self, *, key: str, max_bytes: int) -> bytes | None:
+        """For the worker (audit PH-01): `None` only when the store confirmed the object
+        does not exist; `StorageOperationError` for anything that may pass (unreachable,
+        no answer in time, refused); `StoredObjectTooLargeError` for a copy that can never
+        be used. A key of another shape was never written by this class: `ValueError`."""
+        if not is_valid_photo_key(key):
+            raise ValueError("photo key has an invalid shape")
+        try:
+            return await asyncio.wait_for(
+                self._storage.download_strict(key=key, max_bytes=max_bytes), timeout=self._download_timeout
+            )
+        except TimeoutError as exc:
+            raise StorageOperationError("the photo store did not answer in time") from exc
+        except StorageOperationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - any other failure of the store is not proof the photo is gone
+            raise StorageOperationError("the photo store could not be read") from exc
 
     async def delete(self, *, key: str) -> bool:
         """Deletes the object and returns True ONLY when it is CONFIRMED absent afterwards.

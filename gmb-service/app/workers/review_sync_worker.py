@@ -9,6 +9,9 @@ One responsibility, per the approved architecture: reliably synchronize
 reviews into Postgres and publish `gmb.review.discovered`. Never calls
 OpenAI, never generates or publishes a reply, never touches usage.
 
+Audit XS-03 adds a small side duty at the start of each pass: finishing Google
+revocations a disconnect could not confirm (`finish_disconnects`).
+
 GMB-CONNECTION-1 adds one read-only side duty, because this worker already
 visits exactly the right locations on a short cadence: refreshing a
 location's Google profile (`LocationService.refresh_profile`) before its
@@ -233,6 +236,30 @@ def _log_profile_refresh_outcome(location: GmbLocation) -> None:
         logger.warning("gmb_profile_refresh.failed", extra=extra)
 
 
+_REVOCATION_BATCH = 20
+
+
+async def finish_disconnects(*, settings: Settings) -> int:
+    """Audit XS-03: retries Google revocations that a disconnect could not confirm. One session per account, one
+    after the other (there are few). Not subject to the account-restriction gate: it only ends access. Lives here
+    because this worker already calls Google with a short interval. Returns how many were finished."""
+    async with database.session_scope() as session:
+        due = await GmbAccountRepository(session).list_revocations_due(limit=_REVOCATION_BATCH)
+    finished = 0
+    for account_id, generation in due:
+        try:
+            async with database.session_scope() as session:
+                service = GmbOAuthService(
+                    settings=settings, oauth_state_repo=OAuthStateRepository(session),
+                    gmb_account_repo=GmbAccountRepository(session), google_client=google_client,
+                )
+                # Task 9B: only for the credentials it was listed for; a reconnect since then makes it a no-op.
+                finished += await service.revoke_disconnected(account_id, generation=generation) == "done"
+        except Exception:  # noqa: BLE001 - still due; tried again next pass
+            logger.exception("gmb_account.revocation_retry_failed", extra={"gmb_account_id": str(account_id)})
+    return finished
+
+
 async def run_once(*, settings: Settings | None = None) -> int:
     """Process one batch of due locations, plus one content-retention
     deletion sweep. Returns how many locations were attempted. Split out
@@ -241,6 +268,10 @@ async def run_once(*, settings: Settings | None = None) -> int:
     """
     settings = settings or get_settings()
     now = utcnow()
+    try:
+        await finish_disconnects(settings=settings)
+    except Exception:  # noqa: BLE001 - must never stop review sync
+        logger.exception("gmb_account.revocation_retries_failed")
 
     async with database.session_scope() as session:
         # H1 / M-2: restricted owners' locations are not synced (Google reads, new review rows, profile refresh) and

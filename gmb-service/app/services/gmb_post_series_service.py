@@ -114,6 +114,9 @@ _PAUSE_MESSAGES = {
     "LOCATION_CONTENT_EXPIRED": (
         "Google Business Profile data for this location has expired; run location discovery again, then resume"
     ),
+    "OWNERSHIP_CHANGED": (
+        "This series was created by the previous owner of this Google account, so it no longer runs; create a new series"
+    ),
 }
 _NOT_APPROVED_MSG = "The post was not approved before its scheduled time, so it was not published"
 # GMB-11F: plain-language messages for generation refused BEFORE any AI call.
@@ -210,13 +213,18 @@ class GmbPostSeriesService:
     def _schedule_lead(self) -> timedelta:
         return timedelta(seconds=self._settings.gmb_post_schedule_min_lead_seconds)
 
-    async def _eligibility(self, location) -> tuple[str | None, object | None]:
+    async def _eligibility(self, location, series=None) -> tuple[str | None, object | None]:
         """`(pause_reason, account)`: why a series cannot run right now, else None."""
         if location is None or not location.enabled:
             return "LOCATION_DISABLED", None
         account = await self._accounts.get_by_id(location.gmb_account_id)
         if account is None or not account.connected:
             return "ACCOUNT_DISCONNECTED", None
+        if series is not None and series.created_by_user_id != account.user_id:
+            # Task 9B: a series created by the account's previous owner (one left over from before Task 9 cancelled
+            # them at the transfer) never generates, schedules or publishes for the new owner. It is paused, not
+            # deleted; whether the new owner may take it over is an owner decision.
+            return "OWNERSHIP_CHANGED", None
         if location.google_location_resource is None:
             return "LOCATION_CONTENT_EXPIRED", account
         return None, account
@@ -571,7 +579,7 @@ class GmbPostSeriesService:
             return series
         if series.status != S.PAUSED.value:
             raise ConflictException(f"A {series.status.lower()} series cannot be resumed; create a new series")
-        reason, _account = await self._eligibility(location)
+        reason, _account = await self._eligibility(location, series)
         if reason:  # system pause reasons must be resolved first
             raise ConflictException(_PAUSE_MESSAGES[reason])
         await self._series.lock_location(location.id)
@@ -701,7 +709,7 @@ class GmbPostSeriesService:
                 logger.info("post_auto_approval_withdrawn", extra={"post_id": str(post.id), "reason": withdrawn})
                 return "automation_withdrawn"
         location = await self._locations.get_by_id(occ.gmb_location_id, now=utcnow())
-        reason, account = await self._eligibility(location)
+        reason, account = await self._eligibility(location, series)
         if reason:
             await self._db.commit()
             await self.system_pause(series.id, reason)
@@ -869,7 +877,7 @@ class GmbPostSeriesService:
             await self._db.commit()
             return 0
         location = await self._locations.get_by_id(series.gmb_location_id, now=utcnow())
-        reason, _account = await self._eligibility(location)
+        reason, _account = await self._eligibility(location, series)
         if reason:
             await self._pause_locked(series, reason=reason)
             await self._db.commit()
@@ -964,7 +972,7 @@ class GmbPostSeriesService:
         try:
             series = await self._series.get_series(occ.series_id)
             location = await self._locations.get_by_id(occ.gmb_location_id, now=utcnow())
-            reason, account = await self._eligibility(location)
+            reason, account = await self._eligibility(location, series)
             if series is None or series.status != S.ACTIVE.value or reason:
                 await self._series.cas_occurrence(occ.id, from_statuses=(O.GENERATING.value,), token=token,
                                                   values=dict(status=O.PENDING_GENERATION.value, generation_lock_token=None))

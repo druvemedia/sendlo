@@ -166,6 +166,12 @@ class GmbAuditRunner:
         if location is None or location.google_location_resource is None:
             return await self._fail(audit_id, token, "location_unavailable")
         account = await self._accounts.get_by_id(location.gmb_account_id)
+        if account is not None and account.user_id != audit.user_id:
+            # Task 9B: an audit queued by a previous owner (also one left over from before Task 9 stopped such work at
+            # the transfer) never runs with the new owner's Google token or stores their data under the previous
+            # owner. It ends before any Google or AI call, which also frees the location for the new owner's audit.
+            logger.info("gmb_audit.previous_owner_work_refused", extra={"audit_id": str(audit_id)})
+            return await self._fail(audit_id, token, "ownership_changed")
         if account is None or not account.connected:
             return await self._fail(audit_id, token, "account_disconnected")
 
