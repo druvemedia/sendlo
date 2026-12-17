@@ -12,7 +12,7 @@ While `STORE_REVIEW_DEMO_ENABLED=true`:
 
 | Rule | How it is enforced |
 |---|---|
-| Only the number **+91 85910 49416** | `STORE_REVIEW_PHONE` in `auth-service/app/services/store_review.py`, compared after the usual normalization (`8591049416`, `+91 85910 49416` and `+918591049416` are the same number). Any other number gets the ordinary SMS flow. |
+| Only the number **+91 81697 70297** | `STORE_REVIEW_PHONE` in `auth-service/app/services/store_review.py`, compared after the usual normalization (`8169770297`, `+91 81697 70297` and `+918169770297` are the same number). Any other number gets the ordinary SMS flow. |
 | Only the review account | The number must belong to the account whose id is `STORE_REVIEW_DEMO_USER_ID`. If the number ever belongs to anyone else (for example a recycled SIM now held by a customer), the fixed code does not work for it and that person gets an ordinary SMS. |
 | Only sign-in | Only `POST /auth/login/otp/request` and `/verify`. Registration, recovery, step-up, number or email change, account deletion and admin codes all keep their ordinary SMS codes. The fixed code is refused there. |
 | Not a bypass | The fixed code becomes the code *issued* by a normal sign-in request. The usual limits still apply: 60 s resend cooldown, 10 codes a day per number and 20 per destination, 100 a day per IP, 5 attempts per code, 5-minute expiry, single use, and the per-IP route limits. Suspended, deleted and deletion-pending accounts are still refused, with the same generic "Invalid credentials". |
@@ -82,22 +82,22 @@ auth-service log events (JSON, never containing the number or the code):
 | `store_review.code_refused_locked` | warning | Sign-in request while locked (got the ordinary SMS flow) |
 | `store_review.account_mismatch` | warning | Flag on, but the number does not belong to `STORE_REVIEW_DEMO_USER_ID` |
 
-Every attempt is also in `auth.login_attempts` (`identifier = '+918591049416'`) with IP and outcome, and every session in
+Every attempt is also in `auth.login_attempts` (`identifier = '+918169770297'`) with IP and outcome, and every session in
 `auth.sessions`. No alerting is wired up yet: watch for
 `store_review.locked` and `store_review.account_mismatch`.
 
 ## 5. Entering the credentials in the store consoles
 
 **App Store Connect:** My Apps > Sendlo > the version > **App Review Information** > **Sign-In Information**: tick
-"Sign-in required", User name `8591049416`, Password `<the review code>`. In **Notes**, explain:
+"Sign-in required", User name `8169770297`, Password `<the review code>`. In **Notes**, explain:
 
 > Sendlo signs in with a mobile number and a one-time code; there is no password. On the sign-in screen enter the mobile
-> number 8591049416 (India, +91), tap "Send code", then enter the code given in the Password field. No SMS is sent to this
+> number 8169770297 (India, +91), tap "Send code", then enter the code given in the Password field. No SMS is sent to this
 > review account. Instagram, Google Business Profile and WhatsApp are not connected on this account, because they need
 > the reviewer's own business accounts; the Review Collector shows a sample business.
 
 **Google Play Console:** Sendlo > **App content** > **App access** > "All or some functionality is restricted" > **Add
-instructions**: name "Store review account", username `8591049416`, password `<the review code>`, and the same notes as
+instructions**: name "Store review account", username `8169770297`, password `<the review code>`, and the same notes as
 above in "Any other information required to access your app". Tick that no other information is needed only if that is
 true.
 
