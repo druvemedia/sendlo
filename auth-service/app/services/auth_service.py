@@ -41,6 +41,7 @@ from app.services.email_sender import EmailSender
 from app.services.google_oauth_client import GoogleOAuthClient, GoogleProfile
 from app.services.otp_service import Channel, OtpService, mask_destination
 from app.services.registration_session import RegistrationSessionStore
+from app.services.store_review import StoreReviewSignIn
 from sendlo_shared.event_bus import (
     AuthSecurityEvent,
     CapabilityChangedEvent,
@@ -125,8 +126,10 @@ class AuthService:
         event_publisher: EventPublisher | None = None,
         identity_repo: UserIdentityRepository | None = None,
         apple_client: AppleIdentityClient | None = None,
+        store_review: StoreReviewSignIn | None = None,
     ) -> None:
         self._settings = settings
+        self._store_review = store_review if store_review is not None else StoreReviewSignIn(settings, redis_client)
         self._users = user_repo
         # Defaults to the same session/transaction as `user_repo`, so user +
         # identity writes always commit or roll back together.
@@ -312,6 +315,15 @@ class AuthService:
         `OtpService.request` for the decoy."""
         normalized = normalize_phone(phone)
         user = await self._users.get_by_phone(normalized)
+        review_code = await self._store_review.code_for(normalized_phone=normalized, user=user)
+        if review_code is not None:
+            # The store review account: same limits, same response, nothing
+            # sent. Its eligibility is checked at verify, as for everyone.
+            await self._otp.request(
+                channel="login_phone", identifier=normalized, ip_address=ip_address,
+                deliver=False, preset_code=review_code,
+            )
+            return
         await self._otp.request(
             channel="login_phone", identifier=normalized, ip_address=ip_address,
             deliver=self._may_sign_in_by_phone(user), background=True,
@@ -335,16 +347,20 @@ class AuthService:
         try:
             await self._otp.verify(channel="login_phone", identifier=normalized, code=code)
         except AppException as exc:
-            await self._record_failed_login(user, normalized, ip_address, exc.errors[0]["code"].lower())
+            reason = exc.errors[0]["code"].lower()
+            await self._record_failed_login(user, normalized, ip_address, reason)
+            await self._store_review.record_failure(normalized_phone=normalized, reason=reason)
             raise
         if not self._may_sign_in_by_phone(user):
             # Suspended, or the number moved, after the code was sent.
             await self._record_failed_login(user, normalized, ip_address, "not_allowed")
+            await self._store_review.record_failure(normalized_phone=normalized, reason="not_allowed")
             raise UnauthorizedException(INVALID_CREDENTIALS_MESSAGE)
 
         await self._login_attempts.record(
             identifier=normalized, identifier_type="phone", success=True, ip_address=ip_address
         )
+        self._store_review.record_success(normalized_phone=normalized)
         return await self._sign_in(
             user, login_method=PHONE_OTP, ip_address=ip_address,
             device_id=device_id, device_name=device_name, user_agent=user_agent,

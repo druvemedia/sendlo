@@ -125,6 +125,7 @@ class OtpService:
         ip_address: str | None = None,
         deliver: bool = True,
         background: bool = False,
+        preset_code: str | None = None,
     ) -> None:
         """Create a code and send it.
 
@@ -136,7 +137,14 @@ class OtpService:
         `background=True` returns before the provider answers. Flows that can
         be decoys must use it, otherwise the provider's latency alone tells a
         real send from a decoy.
+
+        `preset_code` is only for the store review account
+        (`app/services/store_review.py`): the code stored is that one instead
+        of a random one. It is accepted on the sign-in channel only and is
+        never delivered; every limit above still applies.
         """
+        if preset_code is not None and (channel != "login_phone" or deliver):
+            raise ValueError("A preset code is only for an undelivered sign-in code")
         # The requester's own limit comes first, so a blocked IP cannot use
         # up someone else's cooldown or daily allowance.
         if ip_address is not None and await self._redis.is_rate_limited(
@@ -161,7 +169,7 @@ class OtpService:
             if await self._redis.is_rate_limited(key, limit=limit, window_seconds=_DAILY_WINDOW_SECONDS):
                 raise _limited(OTP_DAILY_LIMIT, "Daily verification code limit reached for this identifier")
 
-        code = "".join(secrets.choice("0123456789") for _ in range(self._settings.otp_length))
+        code = preset_code or "".join(secrets.choice("0123456789") for _ in range(self._settings.otp_length))
         code_key = self._code_key(channel, identifier)
         code_hash = self._hash(channel=channel, identifier=identifier, code=code)
         async with self._redis.client.pipeline(transaction=True) as pipe:

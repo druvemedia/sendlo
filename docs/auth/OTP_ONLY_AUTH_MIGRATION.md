@@ -347,8 +347,9 @@ ROLLBACK;
 - There is no second way to receive a sign-in code (no WhatsApp, voice or authenticator app).
 - If an admin changes a user's number, it becomes unverified. The user needs recovery, Google or Apple to get back in.
 - Linking and unlinking Apple exists in the API, but neither the website nor the mobile app has a screen for it.
-- App-store reviewers cannot receive a code, and there is no test number or fixed code for them. Store submission needs an
-  approved answer to this.
+- App-store reviewers cannot receive a code. Since Task 12 (2026-12-17, not deployed) one dedicated account can sign in
+  with a fixed code while `STORE_REVIEW_DEMO_ENABLED` is on (off by default): see
+  [STORE_REVIEW_DEMO_ACCOUNT.md](STORE_REVIEW_DEMO_ACCOUNT.md).
 
 **Tested locally (2026-12-15):** automated tests of the shared library, auth-service and admin-service; web unit tests,
 type check, lint and build; mobile unit tests and type check. Failures that already existed before this change:
