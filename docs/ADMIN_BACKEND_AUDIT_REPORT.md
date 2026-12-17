@@ -1,5 +1,9 @@
 # Sendlo Admin Panel — Backend Audit
 
+> **Superseded on sign-in, 2026-12-15.** Admins now sign in with a code sent to their mobile number; the password, reset
+> and forced-reset endpoints described below answer 410. Current contract:
+> [Admin authentication](admin-frontend-integration/01-overview-and-auth.md). The rest is kept as written.
+
 > Produced by reading the complete `admin-service` source, plus every `/api/v1/internal/*` route it calls
 > in `auth-service` and `payment-service`, `analytics-service`'s `/platform-analytics/*`,
 > `shared-lib`'s `service_credential`/`responses`/`exceptions` modules, every admin-service Alembic

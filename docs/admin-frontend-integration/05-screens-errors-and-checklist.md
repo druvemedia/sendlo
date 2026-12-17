@@ -26,8 +26,8 @@ distinct `errors[]` shapes depending on what failed — unwrap and branch on `st
 | `403` | `FORBIDDEN` | Current admin lacks the required permission | "You don't have access to this" — should be rare if UI gating (Chapter 2.2) works, but always handle it as the final authority |
 | `404` | `NOT_FOUND` | Resource (user/plan/admin) doesn't exist | "Not found" empty state, or redirect back to the list |
 | `409` | `CONFLICT` | Duplicate (email/slug already exists), bootstrap-already-done, or a last-Super-Admin protection trip (Chapter 2.5) | Surface the message inline on the form, don't treat as a generic error toast |
-| `422` | `VALIDATION_ERROR` | Bad request body/query params, a weak password (Chapter 1.10), a wrong/expired reset code, or "password reset required" on login (Chapter 1.7) | Map `errors[].field` to form fields where possible; the login-specific "reset required" case gets its own message + link to the forgot-password flow, not a generic validation error |
-| `429` | `RATE_LIMITED` | Too many login/refresh/bootstrap/password-reset attempts from this IP | "Too many attempts, wait a minute" — see Chapter 1.7's per-IP note |
+| `422` | `VALIDATION_ERROR` | Bad request body/query params | Map `errors[].field` to form fields where possible |
+| `429` | `RATE_LIMITED` | Too many sign-in/refresh/bootstrap/enrolment attempts from this IP, or too many codes for this number or email. (Five wrong entries are `401 OTP_ATTEMPTS_EXCEEDED`, not 429) | "Too many attempts, wait a minute" — see Chapter 1.7's per-IP note |
 | `502` | `EXTERNAL_SERVICE_ERROR` | admin-service couldn't reach (or got an unexpected response from) auth-service/payment-service/analytics-service | Generic "something's wrong upstream, try again shortly" — not the admin's fault, don't imply a permission or input problem |
 | `500` | — | Unhandled backend exception | Generic error state, consider logging client-side for later reporting |
 
@@ -44,8 +44,8 @@ surface, and nothing here requires an endpoint that doesn't exist.
 
 | Screen | Endpoints | Permission | Notes |
 |---|---|---|---|
-| Login | `POST /auth/login` | none (pre-auth) | See Chapter 1.4/1.7; route a `password_reset_required` `422` to the forgot-password flow |
-| Forgot / reset password | `POST /auth/password/forgot`, `POST /auth/password/reset` | none (pre-auth, OTP-gated) | See Chapter 1.7; a successful reset ends in a forced re-login, not a same-session continuation |
+| Sign in | `POST /auth/otp/request`, `POST /auth/otp/verify` | none (pre-auth) | See Chapter 1.7; link to enrolment for first-time admins |
+| Set up a mobile number | `POST /auth/enroll/*` (4 calls) | none (pre-auth, email code) | See Chapter 1.7; ends signed in |
 | Bootstrap (one-off, likely not in main nav) | `POST /auth/bootstrap` | none (pre-auth, secret-gated) | See Chapter 1.7 |
 | Dashboard / Overview | `GET /dashboard/overview`, `/users`, `/revenue`, `/messaging`, `/channels`, `/growth` | `dashboard.read` | Period selector drives all six; consider tabs rather than one giant page |
 | Users list + detail | `GET /users`, `GET /users/{id}` | `users.read` | **Correction — no longer read-only.** See the lifecycle row below. |
@@ -55,7 +55,7 @@ surface, and nothing here requires an endpoint that doesn't exist.
 | Payments list | `GET /payments` | `payments.read` | Read-only; join user/plan client-side (Chapter 4.5). Still no standalone "refund this payment" action outside of subscription cancel — see the out-of-scope note below |
 | Feature catalog | `GET /features`, `POST /features`, `PATCH /features/{id}`, `PATCH /features/{id}/status` | `features.read` / `features.write` (**`ADMIN`-only**) | New, not in an earlier revision of this checklist — see Chapter 3.10. This is what the Plan/Subscription-override `features` editor should be built against instead of a free-text JSON box; no `DELETE` exists, only `status: DEPRECATED` |
 | Usage (per-user + platform) | `GET /usage/{user_id}`, `GET /usage/platform` | `usage.read` | Only 4 of 9 plan-limit metrics are queryable — see Chapter 3.9. Reasonable placement: a tab on the User detail screen (per-user) plus a Dashboard tab or standalone screen (platform aggregate) |
-| Admin management | `GET /admins`, `POST /admins`, `PATCH /admins/{id}/active`, `POST /admins/{id}/force-password-reset`, `POST/DELETE /admins/{id}/roles` | `admins.manage` / `roles.manage` | Chain create → assign-role (Chapter 2.4); confirm before self-modification and before force-password-reset (Chapter 1.8, 2.5); handle the last-Super-Admin `409` distinctly |
+| Admin management | `GET /admins`, `POST /admins`, `PATCH /admins/{id}/active`, `POST /admins/{id}/reset-sign-in`, `POST/DELETE /admins/{id}/roles` | `admins.manage` / `roles.manage` | Chain create → assign-role (Chapter 2.4); confirm before self-modification and before reset-sign-in (Chapter 1.8, 2.5); handle the last-Super-Admin `409` distinctly |
 | Roles reference (could be inline in Admin management rather than standalone) | `GET /roles` | `roles.manage` | Read-only catalog for populating the role multi-select |
 | Audit log | `GET /audit-logs` | `audit_logs.read` | Covers every mutation across Users/Plans/Subscriptions/Features alongside admin-identity actions — see Chapter 3.8's full action table; still not a full cross-service audit trail |
 | Notification dashboard | `GET /notifications/dashboard/overview`, `/channels`, `/health` | `notifications.read` | New — see Chapter 6.8. `dashboard/health`'s provider-configured booleans are all currently `false` in every environment (no real push credentials wired anywhere as of this writing) |
@@ -109,7 +109,7 @@ time.
       gating (Chapter 2.2) — no hardcoded role→permission table anywhere in the frontend.
 - [ ] Create-Admin flow chains `POST /admins` → `POST /admins/{id}/roles` and communicates the
       zero-permission interim state if the two calls are ever split across screens (Chapter 2.4).
-- [ ] Force-password-reset and last-Super-Admin-protected actions (deactivate, revoke `SUPER_ADMIN`) have
+- [ ] Reset-sign-in and last-Super-Admin-protected actions (deactivate, revoke `SUPER_ADMIN`) have
       real confirmation steps, and their `409`s are handled with a specific message, not a generic error
       toast (Chapter 1.8, 2.5, 3.6).
 - [ ] Plan pricing-edit UI explicitly warns that changes are forward-only, not retroactive for existing
@@ -119,8 +119,7 @@ time.
       N+1 request storm on a full page of rows (Chapter 4.4/4.5).
 - [ ] Audit Logs screen's copy/empty-state matches its real scope (Chapter 3.8's full action table,
       including `plan.create`/`plan.update` now) — still not a full cross-service audit trail.
-- [ ] Error handling branches on `error_code`/status (Chapter 5.1), not on message text — including the
-      `password_reset_required` login case, which is a `422`, not a `401`.
+- [ ] Error handling branches on `error_code`/status (Chapter 5.1), not on message text.
 - [ ] Enum-backed dropdowns/filters use the values documented in Chapter 3/4 (`BillingInterval`:
       `MONTHLY`/`YEARLY`/`ONE_TIME`; `SubscriptionStatus`: `PENDING`/`TRIAL`/`ACTIVE`/`PAST_DUE`/
       `CANCELLED`/`EXPIRED`; `PaymentStatus`: `CREATED`/`AUTHORIZED`/`CAPTURED`/`FAILED`/`REFUNDED`) —

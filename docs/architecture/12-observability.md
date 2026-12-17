@@ -75,6 +75,23 @@ Rollout, in a quiet window (no post publish or series run due; review sync betwe
 
 Rollback: redeploy the previous commit and recreate the same 8 services.
 
+### Credentials in logs: auth, admin and instagram services (2026-12-15)
+
+`httpx` logs every request URL at INFO. MSG91 takes the one-time code there and Meta takes the access token (and, when a
+token is exchanged, the app secret), so both ended up in container logs. Every process of auth-service, admin-service's
+API and instagram-service now calls `configure_logging(..., protect_credentials=True)` (`sendlo_shared/logging/privacy.py`):
+HTTP client loggers stay at WARNING, every finished line is redacted, and an exception that ends the process is logged as
+`process.crashed` instead of being printed past the logger. A new worker or script in these services must do the same;
+instagram-service has a test for it.
+
+For calls to Meta, use `graph_api.request` (method, path, status, latency), `graph_api.error` and
+`graph_api.transport_error` instead of the old `HTTP Request` lines.
+
+`_request` in instagram-service's `graph_client.py` is the only place that talks to Meta. It also removes credentials from
+Meta's answers, because its error text can quote the token, and that text goes on into `last_error` and published events.
+
+Not covered: logs written before the change. Nginx's own logs: [runbook §6.4](../operations/runbook.md#64-nginx).
+
 ### Verified 2026-10-12 (repository audit)
 
 - `GET /health` always returns HTTP 200; `data.status` is `healthy`/`degraded`. The Docker API

@@ -1,8 +1,8 @@
 # Sendlo Backend Documentation: Start Here
 
 **Scope:** a map of every maintained document in `docs/`, by question and by reader.
-**Last verified:** 2026-10-12 against `main` @ `ee0f90d` (SENDLO-BACKEND-DOC-AUDIT-1). Every link below was
-checked to resolve.
+**Last verified:** 2026-10-12 against `main` @ `ee0f90d` (SENDLO-BACKEND-DOC-AUDIT-1). The authentication documents
+were verified again on 2026-12-15 against branch `feature/otp-only-auth`.
 
 **Rule of thumb:** code is the source of truth. Where a document and the code disagree, the code wins.
 Record the mismatch in [`architecture/13-compatibility-rules.md`](architecture/13-compatibility-rules.md)
@@ -15,9 +15,9 @@ before any architectural change.
 |---|---|
 | What exists today (services, schemas, workers, integrations) | [architecture/00-current-state.md](architecture/00-current-state.md) |
 | Where the platform is going | [architecture/01-platform-architecture.md](architecture/01-platform-architecture.md), [architecture/README.md](architecture/README.md), [ADRs](architecture/decisions/README.md) |
-| **Every HTTP/WebSocket route**, who may call it, and where it's documented | [frontend-handbook/23-endpoint-index.md](frontend-handbook/23-endpoint-index.md), generated from code (450 routes + 12 `/health`) |
+| **Every HTTP/WebSocket route**, who may call it, and where it's documented | [frontend-handbook/23-endpoint-index.md](frontend-handbook/23-endpoint-index.md), generated from code (465 routes + 12 `/health`) |
 | Response envelope, error codes, pagination, uploads, realtime | [frontend-integration/05-errors-realtime-pagination-uploads.md](frontend-integration/05-errors-realtime-pagination-uploads.md), [frontend-handbook/10-error-handling.md](frontend-handbook/10-error-handling.md) |
-| **Authentication** (registration, login, Google, refresh, sessions) | [frontend-handbook/04-authentication-guide.md](frontend-handbook/04-authentication-guide.md) (flows), [frontend-integration/01-authentication.md](frontend-integration/01-authentication.md) (contracts and errors), [frontend-handbook/05-api-integration-guide.md](frontend-handbook/05-api-integration-guide.md) (request/response bodies) |
+| **Authentication** (sign-in by SMS code, registration, recovery, Google, refresh, sessions) | [auth/OTP_ONLY_AUTH_MIGRATION.md](auth/OTP_ONLY_AUTH_MIGRATION.md) (**authoritative**: flows, security, rollout, open tests), [auth/OTP_LIMITS_REVIEW.md](auth/OTP_LIMITS_REVIEW.md) (are the limits right), [frontend-handbook/04-authentication-guide.md](frontend-handbook/04-authentication-guide.md) (flows), [frontend-integration/01-authentication.md](frontend-integration/01-authentication.md) (contracts and errors), [frontend-handbook/05-api-integration-guide.md](frontend-handbook/05-api-integration-guide.md) (request/response bodies) |
 | **Mobile (Expo / React Native)** integration | [frontend-handbook/15-mobile-integration.md](frontend-handbook/15-mobile-integration.md), [frontend-handbook/03-environment-setup.md](frontend-handbook/03-environment-setup.md) |
 | Web frontend integration | [frontend-handbook/README.md](frontend-handbook/README.md), [frontend-integration/README.md](frontend-integration/README.md), [frontend-handbook/16-web-integration.md](frontend-handbook/16-web-integration.md) |
 | What's implemented, partial or missing (feature status) | [frontend-handbook/18-not-implemented.md](frontend-handbook/18-not-implemented.md) |
@@ -47,7 +47,13 @@ before any architectural change.
 
 | Kind | Examples | How to treat it |
 |---|---|---|
-| Maintained reference | `architecture/`, `frontend-handbook/`, `frontend-integration/`, `admin-frontend-integration/`, `operations/`, `GMB_FRONTEND_INTEGRATION.md`, `GMB_AUDIT_ARCHITECTURE.md` | Current; update with the code change |
+| Maintained reference | `auth/`, `architecture/`, `frontend-handbook/`, `frontend-integration/`, `admin-frontend-integration/`, `operations/`, `GMB_FRONTEND_INTEGRATION.md`, `GMB_AUDIT_ARCHITECTURE.md` | Current; update with the code change |
 | Generated snapshot | `frontend-handbook/23-endpoint-index.md`, `operations/configuration-reference.md` §8 | Regenerate after router/config changes (method in [audit §3](audits/backend-documentation-coverage.md#3-method)) |
 | Point-in-time audits, plans, checkpoints, prompts | `*_AUDIT*.md`, `*_PLAN.md`, `*_CHECKPOINT.md`, `*_PROMPT*.md`, `SENDLO_MOBILE_DOCUMENTATION_REMEDIATION_REPORT.md`, `audits/` | Historical evidence as of their date. Not a contract |
 | Historical | `architecture.md`, `docs.zip` (repo root) | Superseded; do not rely on |
+
+**Historical documents that describe password sign-in.** Passwords were removed on 2026-12-15, so ignore what these say
+about login, password reset or a password confirmation. They are kept unchanged as evidence: `BACKEND_AUDIT_REPORT.md`,
+`ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md`, `SUPER_ADMIN_CONTROL_PLANE_IMPLEMENTATION_PLAN.md`,
+`NOTIFICATION_PLATFORM_IMPLEMENTATION_PLAN.md`, `FRONTEND_REVIEW_COLLECTOR_AUDIT.md`, and in `audits/` the
+`ACCOUNT_DELETION_*` files and `backend-documentation-coverage.md`.

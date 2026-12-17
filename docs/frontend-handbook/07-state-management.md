@@ -1,5 +1,8 @@
 # 7. State Management
 
+> **Updated 2026-12-15:** people sign in with a code sent to their mobile number; passwords are gone. Contract:
+> [Authentication](../frontend-integration/01-authentication.md).
+
 ## 7.1 The rule: server state lives in React Query, client state lives in Zustand
 
 Every value that originates from a backend response belongs in **React Query's cache**, keyed and
@@ -47,7 +50,7 @@ scoped to *only* the two tokens + a status enum means it never needs to know abo
 // store/registrationStore.ts
 import { create } from "zustand";
 
-type RegistrationStep = "start" | "verify_otp" | "add_missing_identifier" | "set_password" | "done";
+type RegistrationStep = "start" | "verify_otp" | "add_missing_identifier" | "complete" | "done";
 
 interface RegistrationState {
   registrationId: string | null;
@@ -72,7 +75,7 @@ export const useRegistrationStore = create<RegistrationState>((set) => ({
 
 **Never persist this store to disk.** A `registration_id` is meant to be short-lived (30-minute server
 TTL) and single-use — persisting it across app restarts risks resuming a stale/expired registration
-attempt with confusing errors. Reset it immediately on successful `set-password`, and also on
+attempt with confusing errors. Reset it immediately on successful `register/complete`, and also on
 navigating away from the registration flow entirely (e.g. the user backs out to the login screen).
 
 ## 7.4 Onboarding / capability state — derived, never fetched or stored directly
@@ -83,7 +86,7 @@ React Query results:
 ```ts
 // hooks/useOnboardingStep.ts
 type OnboardingStep =
-  | "verify_email" | "verify_phone" | "set_credential"
+  | "verify_email" | "verify_phone"
   | "connect_instagram" | "reconnect_instagram" | "complete";
 
 function useOnboardingStep(): OnboardingStep | "loading" {
@@ -93,9 +96,8 @@ function useOnboardingStep(): OnboardingStep | "loading" {
   if (userLoading || igLoading || !user) return "loading";
   if (!user.email_verified) return "verify_email";
   if (!user.phone_verified) return "verify_phone";
-  // `has_credential` isn't directly exposed on GET /me — see Chapter 9's note. In practice this step
-  // is unreachable via the standard registration path; rely on a 403 PASSWORD_NOT_SET as the
-  // authoritative fallback signal rather than deriving it here.
+  // A verified phone is also a way to sign in, so there is no separate credential step. Treat a 403
+  // PASSWORD_NOT_SET (old name) like PHONE_NOT_VERIFIED.
   if (!igStatus?.connected) return "connect_instagram";
   if (!igStatus.token_valid) return "reconnect_instagram";
   return "complete";

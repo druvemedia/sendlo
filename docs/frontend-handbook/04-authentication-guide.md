@@ -1,5 +1,11 @@
 # 4. Authentication Guide
 
+> **Updated 2026-12-15: sign-in is by SMS code, there are no passwords.**
+> **Migrated:** Sendlo backend, website and mobile application. **Not migrated and explicitly excluded:** Admin panel
+> frontend and separate PHP landing-page CMS. **Supported numbers: India (+91) only, for now.**
+> Contract and error codes: [Authentication](../frontend-integration/01-authentication.md). Implementation record:
+> backend repository, `docs/auth/OTP_ONLY_AUTH_MIGRATION.md`.
+
 All authentication lives on **auth-service** (`{AUTH_API_URL}/auth/*`). Every other service only
 *verifies* the same JWT — they never call auth-service at request time. Full endpoint contracts are in
 [Chapter 5](05-api-integration-guide.md); this chapter is the conceptual flow guide.
@@ -18,34 +24,31 @@ All authentication lives on **auth-service** (`{AUTH_API_URL}/auth/*`). Every ot
 
 ## 4.2 Registration — OTP-first, dual-identifier
 
-This is the flow most likely to surprise a frontend engineer coming from a typical "email + password
-in one call" SaaS: Sendlo requires **both a verified email and a verified phone number** before an
-account exists at all. No user record is created until the very last step.
+Sendlo requires **both a verified phone number and a verified email** before an account exists. No user record is
+created until the last step.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> AwaitingOtp: POST /register/start (name + ONE of email/phone)
-    AwaitingOtp --> AwaitingSecondIdentifier: verify-otp -> next_step=add_missing_identifier
-    AwaitingOtp --> AwaitingPassword: verify-otp -> next_step=set_password
-    AwaitingSecondIdentifier --> AwaitingOtp: add-identifier (sends OTP to the other channel)
-    AwaitingPassword --> Authenticated: set-password (account created + auto-logged-in)
+    [*] --> PhoneCode: POST /register/start (name + phone)
+    PhoneCode --> Email: verify-otp -> next_step=add_missing_identifier
+    Email --> EmailCode: add-identifier (sends a code to the email)
+    EmailCode --> Complete: verify-otp -> next_step=complete
+    Complete --> Authenticated: register/complete (account created + signed in)
 ```
 
-Step-by-step API calls (bodies/responses fully specified in
-[Chapter 5 §Registration](05-api-integration-guide.md#post-authregisterstart)):
+1. `POST /register/start {name, phone}` → `{registration_id, next_step: "verify_otp"}`
+2. `POST /register/verify-otp {registration_id, channel: "phone", code}` → `next_step: "add_missing_identifier"`
+3. `POST /register/add-identifier {registration_id, email}` sends a code to the email. Calling it again replaces an
+   email that isn't verified yet.
+4. `POST /register/verify-otp {registration_id, channel: "email", code}` → `next_step: "complete"`
+5. `POST /register/complete {registration_id, device_id?, device_name?}` → tokens. The account exists **and** the user is
+   signed in.
 
-1. `POST /register/start {name, email XOR phone}` → `{registration_id, next_step: "verify_otp"}`
-2. `POST /register/verify-otp {registration_id, channel, code}` → `{next_step}` — either
-   `"add_missing_identifier"` (only one identifier verified so far) or `"set_password"` (both done)
-3. *(only if needed)* `POST /register/add-identifier {registration_id, the OTHER identifier}` → sends a
-   new OTP, loop back to step 2 for that channel
-4. `POST /register/set-password {registration_id, password}` → `{access_token, refresh_token, expires_in}`
-   — the account now exists **and** the user is logged in, in the same call.
+A number or email that already has an account is reported only after its code was entered (`409 ACCOUNT_EXISTS` from
+`verify-otp`).
 
-**Frontend rule**: treat `registration_id` as an opaque token — store it in a dedicated
-`registrationStore` (Zustand, not persisted to disk), never parse it, never construct one client-side.
-It expires after 30 minutes of inactivity; any call against an expired one returns `404`, meaning
-"restart from step 1."
+**Frontend rule**: treat `registration_id` as opaque. Keep it in memory or sessionStorage, never on disk. It lasts 30
+minutes; after that every call answers `404`, meaning "start again from step 1".
 
 ## 4.3 Login
 
@@ -53,21 +56,21 @@ It expires after 30 minutes of inactivity; any call against an expired one retur
 sequenceDiagram
     participant App
     participant Auth as auth-service
-    App->>Auth: POST /login {identifier, password, device_id, device_name}
-    Note over App,Auth: identifier is ONE field — email or phone, the backend infers which
-    alt credentials valid, account active
+    App->>Auth: POST /login/otp/request {phone}
+    Auth-->>App: 200, the same for known and unknown numbers
+    App->>Auth: POST /login/otp/verify {phone, code, device_id, device_name}
+    alt code correct
         Auth-->>App: 200 {access_token, refresh_token, expires_in}
         App->>App: store tokens, GET /me, navigate to Dashboard
-    else invalid identifier/password/inactive account
-        Auth-->>App: 401 "Invalid credentials" (always identical message — no enumeration)
-    else 10+ failed attempts for this identifier in 15 minutes
-        Auth-->>App: 429 Too many failed login attempts
+    else wrong / expired or used
+        Auth-->>App: 401 OTP_INVALID / OTP_EXPIRED
+    else five checks used
+        Auth-->>App: 429 OTP_ATTEMPTS_EXCEEDED
     end
 ```
 
-Send whatever the user typed (email or phone) into a **single** `identifier` field — do not build a
-channel toggle. Never build UI that tries to distinguish "wrong password" from "no such account" — the
-backend deliberately returns the identical message for both.
+Say "If this number has an account, we sent a code". Never build UI that tells known and unknown numbers apart: the
+backend deliberately doesn't.
 
 ## 4.4 Google Sign-In
 
@@ -100,11 +103,12 @@ sequenceDiagram
     else email matches an existing UNVERIFIED account
         Auth-->>App: 409 Conflict — route user to verify their existing account first
     else brand-new
-        Auth-->>App: 200 tokens (new account created, no phone/password yet)
+        Auth-->>App: 200 tokens (new account created, no phone yet)
     end
 ```
 
-**Critical UX consequence**: a brand-new Google account has **no phone number** and **no password**.
+**Critical UX consequence**: a brand-new Google account has **no phone number**, so it cannot
+sign in by SMS code yet.
 `GET /me` will show `phone: null, phone_verified: false`. Your onboarding UI must have a standalone
 "add and verify your phone" screen reachable **after** Google sign-in completes — this is the same
 `phone/change/start` + `phone/change/verify` pair used post-registration, not a special Google-only
@@ -121,22 +125,22 @@ ACCOUNT_LINK_REQUIRED`); linking is the explicit, re-authenticated `POST /auth/a
 [Authentication §4A](../frontend-integration/01-authentication.md#4a-sign-in-with-apple-native-ios); Expo
 steps: [Chapter 15 §15.2A](15-mobile-integration.md#152a-sign-in-with-apple-ios--backend-ready-flag-off).
 
-## 4.5 Password reset vs. password change — two different flows
+## 4.5 Account recovery and confirming sensitive actions
 
-| | Forgot/Reset (logged out) | Change (logged in) |
-|---|---|---|
-| Endpoints | `POST /password/forgot` → `POST /password/reset` | `POST /password/change` |
-| Requires current password? | No (OTP instead) | Yes, re-verified server-side |
-| Returns tokens? | **No** — redirect to login after | No — current session stays valid |
-| Effect on other sessions | **All** sessions revoked | **Other** sessions revoked, current one survives |
-| Enumeration-safe? | Yes — `forgot` always returns 200 regardless of whether the account exists | N/A (already authenticated) |
+**Recovery** is for people who lost their number or never had a verified one: email → code → new number → code → signed
+in (`POST /recovery/request`, `/recovery/verify`, `/recovery/phone/request`, `/recovery/phone/verify`). All other
+sessions end. The first answer is the same whether or not the account exists.
+
+**Step-up**: changing the email or phone and linking Apple need a sign-in less than 10 minutes old. Otherwise the call
+answers `403 REAUTHENTICATION_REQUIRED`; get a code with `POST /step-up/request` and repeat the call with `otp_code`.
+Account deletion always needs its own code.
 
 ## 4.6 Email / phone change (authenticated)
 
-Two structurally identical start/verify pairs. `start` checks the new value isn't already taken
-(`409` if so), stores it **pending** server-side for **10 minutes**, and sends an OTP to the **new**
-identifier. `verify` takes just the code. If 10 minutes elapse before verifying, the pending change is
-gone — restart from `start`.
+Two structurally identical start/verify pairs. `start` stores the new value **pending** server-side for
+**10 minutes** and sends a code to the **new** identifier (it may need `otp_code`, §4.5). `verify` takes just the code and
+answers `409 IDENTIFIER_IN_USE` if the value belongs to another account. If 10 minutes elapse before verifying, the
+pending change is gone — restart from `start`. Replacing a verified number signs out all other devices.
 
 ## 4.7 Token refresh, rotation, and reuse detection
 
@@ -184,14 +188,14 @@ Force a full logout (clear `authStore`, clear the entire React Query cache, redi
 screen) on:
 - Any `401` from `/refresh` itself, for any reason (expired, revoked, or reuse-detected).
 - A successful `POST /sessions/revoke-all` (this call revokes the **caller's own** session too — unlike
-  `password/change`, which does not).
+  replacing the phone number, which does not).
 - A successful `POST /logout`.
 - App boot with no refresh token in secure storage, on a route requiring authentication.
 
 Do **not** auto-logout on a `401` from an ordinary business endpoint before attempting exactly one
 silent refresh — an expired access token is the expected common case, not a security event.
 
-**Server-side revocation is not instant for access tokens.** Logout, revoke-all, password reset/change and
+**Server-side revocation is not instant for access tokens.** Logout, revoke-all, account recovery, replacing the phone number and
 admin suspension revoke *refresh* tokens/sessions only; an access token that was already issued keeps
 working on every service until its own `exp` (default 15 minutes), because services verify the JWT
 without a session lookup. Clear tokens locally first; see
@@ -224,7 +228,7 @@ flowchart TD
     B -- no --> R1["403 EMAIL_NOT_VERIFIED"]
     B -- yes --> C{"phone_verified?"}
     C -- no --> R2["403 PHONE_NOT_VERIFIED"]
-    C -- yes --> D{"has password, linked Google or linked Apple?"}
+    C -- yes --> D{"has a way to sign in: verified phone, Google or Apple?"}
     D -- no --> R3["403 PASSWORD_NOT_SET"]
     D -- yes --> E{"Instagram connected?\n(if REQUIRE_INSTAGRAM_CONNECTION)"}
     E -- no --> R4["403 INSTAGRAM_NOT_CONNECTED"]
@@ -237,7 +241,7 @@ flowchart TD
 |---|---|---|
 | `EMAIL_NOT_VERIFIED` | Account's email isn't verified | Route to email verification |
 | `PHONE_NOT_VERIFIED` | Account's phone isn't verified — **the case every Google-only signup hits** | Route to `phone/change/start` → `verify` |
-| `PASSWORD_NOT_SET` | No password, no linked Google and no linked Apple ID | Route to "set a password" |
+| `PASSWORD_NOT_SET` (old name, kept for released clients) | No verified phone, no linked Google and no linked Apple ID | Route to adding a mobile number; never show the word "password" |
 | `INSTAGRAM_NOT_CONNECTED` | No connected Instagram account | Route to the Instagram connect flow |
 | `INSTAGRAM_RECONNECT_REQUIRED` | Was connected, token has since expired | Route to reconnect (same connect flow) |
 

@@ -53,7 +53,7 @@ button's visibility off `users.delete` specifically, not off `users.update`/`.su
 | `features.read` | `GET /features` — new, see [Chapter 3.10](03-api-reference.md#310-features--features-new-not-previously-documented) |
 | `features.write` | `POST /features`, `PATCH /features/{id}`, `PATCH /features/{id}/status` — new, **`ADMIN` only** among non-`SUPER_ADMIN` roles |
 | `audit_logs.read` | `GET /audit-logs` |
-| `admins.manage` | `GET /admins`, `POST /admins`, `PATCH /admins/{id}/active`, `POST /admins/{id}/force-password-reset` |
+| `admins.manage` | `GET /admins`, `POST /admins`, `PATCH /admins/{id}/active`, `POST /admins/{id}/reset-sign-in` |
 | `roles.manage` | `GET /roles`, `POST /admins/{id}/roles`, `DELETE /admins/{id}/roles/{name}` |
 | `notifications.read` | Every `GET` route under `/notifications/*` — templates, versions, rules, deliveries, campaigns, dashboard, audit-logs, user-visibility. New, see [Chapter 6](06-notifications.md) |
 | `notifications.write` | Template/version authoring, rule create/update, delivery retry, campaign creation + audience estimate — **not** campaign send/cancel. New, `ADMIN` only |
@@ -100,7 +100,7 @@ one, if a `SUPER_ADMIN` revokes their own role, which the backend does not preve
 `POST /admins` creates an admin account with **zero roles**. A freshly created admin can log in
 immediately (`is_active` defaults to `true`) but every permission-gated route will `403` for them until a
 `roles.manage` holder calls `POST /admins/{id}/roles` separately. Design the "Create Admin" screen as a
-single wizard/form that captures email + name + password **and** at least one role, then fires both calls
+single wizard/form that captures email + name **and** at least one role, then fires both calls
 in sequence (create, then assign) before considering the flow complete — don't let a UI "Create" button
 leave an admin in the zero-permission limbo state without at least a clear next-step prompt ("this admin
 has no roles yet — assign one now").

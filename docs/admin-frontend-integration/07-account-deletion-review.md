@@ -87,8 +87,9 @@ Requests wait, still APPROVED, and the next pass retries by itself. Show it as d
   (automation, webhook, instagram, whatsapp, gmb, review ×2, notification, usage, payment ×2, analytics,
   avatar), then `auth-service` (the identity) last.
 - The lock step signs the user out everywhere and blocks login before any cleanup. Nothing is deleted by it.
-- The propagation step waits (about 20 s by default) until every service enforces the lock. The call is
-  therefore slow; show progress, and poll `GET /operations/{id}` if the request times out.
+- The propagation step waits (**about 75 s** by default; it was 20 s) until no service can still act for the account.
+  The call is therefore slow: allow it 5 minutes, show progress, and poll `GET /operations/{id}` if the request times out.
+  Don't send it again: a second start is refused (409) and names the running operation.
 - A step can now be `BLOCKED` on a manual hard delete. It means "not attempted: waiting for" the steps named in
   `error` (`error_code: PREREQUISITES_INCOMPLETE`). It is not a failure of that step.
 - If any step fails, the operation is `PARTIALLY_FAILED`, the identity step stays `BLOCKED` and the account
@@ -109,9 +110,11 @@ and records the retained counts with the decision text and `retention_period: op
 step results as "retained", never as deleted. Old operations that still hold the never-run
 `review-service:customer-data` step are migrated automatically (the step is replaced, not forced).
 
-**GMB step result.** `left_on_google.description_fixes` `{applied, accepted_pending_google, outcome_unknown}`
-counts business descriptions Sendlo wrote, or may have written, to Google. They stay on Google. Present
-`outcome_unknown` as "may have been published", never as "not published".
+**GMB step result.** `left_on_google.description_fixes` and `left_on_google.services_fixes`, each
+`{applied, accepted_pending_google, outcome_unknown}`, count business descriptions and services Sendlo wrote, or may have
+written, to Google. They stay on Google. Present `outcome_unknown` as "may have been published", never as "not
+published". `description_fixes_note` is now `fixes_note`, and `retained.objects` is an object (`logos`,
+`location_photos`, `post_images`), no longer a string.
 
 **Retained records.** Retained review, GMB and billing rows stay keyed to the deleted user id. No
 admin UI may reassign them to another account. Admin access to them follows the existing

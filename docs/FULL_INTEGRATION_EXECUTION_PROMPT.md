@@ -14,8 +14,8 @@
 Integrate the Sendlo frontend (Next.js web, and/or Expo mobile — confirm which before starting if not
 obvious from the repo) with **all four** real backend services, completely, end to end:
 
-1. **`auth-service`** — registration (OTP-first, dual-identifier), login (password + Google), token
-   refresh/rotation, sessions, login history, logout, password/email/phone change, profile.
+1. **`auth-service`** — registration (OTP-first, dual-identifier), login (mobile code + Google), account
+   recovery, token refresh/rotation, sessions, login history, logout, email/phone change, profile.
 2. **`instagram-service`** — OAuth connect flow, connection status, account list/disconnect.
 3. **`automation-service`** — full CRUD on automation rules, the capability gate.
 4. **`payment-service`** ("Payment Service 2.0") — plan catalog, checkout (one-time/MANUAL-renewal
@@ -72,8 +72,8 @@ applies identically across all four services.
 ### 2. Auth-service — full integration
 Every endpoint in Chapter 5's auth-service section, every hook in Chapter 13, every screen in Chapter 6
 §6.4–6.6 and §6.13–6.16: registration (all 5 steps + resend + add-identifier), login, Google sign-in
-(authorization-code flow, correct OAuth client type), forgot/reset password, change password (current
-session survives), change email (start/verify, 10-min TTL), change phone (start/verify — this is also
+(authorization-code flow, correct OAuth client type), account recovery by email, step-up codes,
+change email (start/verify, 10-min TTL), change phone (start/verify — this is also
 the Google-signup phone-completion path), sessions list + `is_current` handling, revoke-all (which also
 logs out the caller), login history (distinct shape from sessions), refresh rotation with reuse
 detection, logout, `GET /me`. Wire the `authStore` (Chapter 7 §7.2) and the silent-refresh timer
@@ -125,7 +125,7 @@ audit: [`PAYMENT_SERVICE_V2_AUDIT.md`](PAYMENT_SERVICE_V2_AUDIT.md).
   message, not by a per-case code that doesn't exist).
 - Loading states (Chapter 11): skeletons for every list/detail screen across all four domains, button
   loading on every mutation, empty states, retry/offline states.
-- Forms (Chapter 12): email/phone/OTP/password validation mirrors, the automation form's full field
+- Forms (Chapter 12): email/phone/OTP validation mirrors, the automation form's full field
   set, no payment form fields beyond `plan_id` (never let a user edit amount/currency).
 - Navigation (Chapter 14): all four route classes (public, guest-only, protected, capability-gated) —
   remembering **billing routes are protected but NOT capability-gated**.

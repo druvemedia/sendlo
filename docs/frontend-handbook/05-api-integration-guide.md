@@ -1,5 +1,8 @@
 # 5. Complete API Integration Guide
 
+> **Updated 2026-12-15:** people sign in with a code sent to their mobile number; passwords are gone. Contract:
+> [Authentication](../frontend-integration/01-authentication.md).
+
 Every endpoint that exists in the Sendlo backend, documented to the same depth, in one consistent
 template. **These are the only endpoints that exist.** If you need something not listed here, it is
 not implemented — see [Chapter 18](18-not-implemented.md).
@@ -16,251 +19,39 @@ Conventions used throughout this chapter:
 
 ## AUTH-SERVICE
 
-### `POST /auth/register/start`
+### Registration, login, recovery and step-up
 
-| | |
-|---|---|
-| **Purpose** | Begin registration with exactly one identifier (email or phone) |
-| **Auth** | None |
-| **Headers** | `Content-Type: application/json` |
-| **Rate limit** | 5 req / 60s per IP |
-| **Body** | `{ name: string(1-255), email?: string, phone?: string }` — exactly one of email/phone |
-| **Params** | none |
+Bodies, responses, status codes and limits are in one place: the
+[API reference](../frontend-integration/02-api-reference.md#registration). The rules around them are in
+[Authentication](../frontend-integration/01-authentication.md). This table only adds what the UI does.
 
-**Success response (201)**
-```json
-{ "registration_id": "3fa8c1e2.9e2ba4f1c8", "next_step": "verify_otp" }
-```
+| Endpoint | Body | After success |
+|---|---|---|
+| `POST /auth/register/start` (201) | `{ name, phone }` | Code screen for the phone |
+| `POST /auth/register/resend-otp` | `{ registration_id, channel }` | Restart the 60 s countdown |
+| `POST /auth/register/verify-otp` | `{ registration_id, channel, code }` | `add_missing_identifier` → email screen; `complete` → call `/register/complete` |
+| `POST /auth/register/add-identifier` | `{ registration_id, email }` | Code screen for the email |
+| `POST /auth/register/complete` (200) | `{ registration_id, device_id?, device_name? }` | Store tokens, clear the registration store, load `GET /me`, go to the Dashboard or the onboarding gate |
+| `POST /auth/login/otp/request` | `{ phone }` | Code screen. Same answer for unknown numbers |
+| `POST /auth/login/otp/verify` | `{ phone, code, device_id?, device_name? }` | Store tokens, load `GET /me` |
+| `POST /auth/recovery/request` | `{ email }` | Code screen. Same answer for unknown emails |
+| `POST /auth/recovery/verify` | `{ email, code }` | Keep `recovery_token` in memory, ask for the new number |
+| `POST /auth/recovery/phone/request` | `{ recovery_token, phone }` | Code screen for the new number |
+| `POST /auth/recovery/phone/verify` | `{ recovery_token, code, device_id?, device_name? }` | Store tokens; other devices are signed out |
+| `POST /auth/step-up/request` (signed in) | none | Show the masked `destination`, then repeat the original call with `otp_code` |
 
-**Errors**: `422` both/neither identifier given; `409` identifier already registered; `429` rate limit.
+**Errors, the same everywhere a code is checked:** `OTP_INVALID` keeps the field; `OTP_EXPIRED` and
+`OTP_ATTEMPTS_EXCEEDED` lock it and offer a new code. When requesting: `OTP_COOLDOWN` runs the countdown,
+`OTP_DAILY_LIMIT` shows a static message.
 
-**Frontend validation** (before submit): `name` non-empty; exactly one of email/phone filled — enforce
-this with a segmented control ("email" vs "phone"), not two simultaneously-visible fields.
+**Retry strategy**: never auto-retry any of these; each one sends a message or uses up an attempt. Don't refresh the
+token and repeat on a 401 `OTP_*`.
 
-**State update**: `registrationStore.set({ registrationId, step: "AWAITING_OTP", pendingChannel })`.
-
-**Cache strategy**: none — this is a mutation with no cached resource.
-
-**Retry strategy**: do not auto-retry (it sends a real OTP each success). Let the user resubmit.
-
-**Loading state**: button spinner on the submit button; disable the form during the request.
-
-**Example request**
+**TypeScript interfaces**
 ```ts
-await auth.registerStart({ name: "Jane Creator", email: "jane@example.com" });
-```
-
-**React Query hook**
-```ts
-function useRegisterStart() {
-  const setRegistration = useRegistrationStore((s) => s.start);
-  return useMutation({
-    mutationFn: auth.registerStart,
-    onSuccess: (data, variables) => {
-      setRegistration({ registrationId: data.registration_id, pendingChannel: variables.email ? "email" : "phone" });
-    },
-  });
-}
-```
-
-**TypeScript interface**
-```ts
-interface RegisterStartInput { name: string; email?: string; phone?: string; }
-interface RegistrationStep { registration_id: string; next_step: "verify_otp" | "add_missing_identifier" | "set_password"; }
-```
-
-**Example screen**: `RegisterScreen` — name + identifier-type toggle + one input. On success, navigate
-to `OtpScreen`.
-
-**Navigation after success**: → OTP verification screen.
-
-**Toast**: none needed — the OTP screen itself is the confirmation.
-
----
-
-### `POST /auth/register/resend-otp`
-
-| | |
-|---|---|
-| **Purpose** | Re-send the OTP for a channel already on the registration |
-| **Auth** | None |
-| **Rate limit** | 10 req / 60s per IP |
-| **Body** | `{ registration_id: string, channel: "email" \| "phone" }` |
-
-**Success (200)**: `null` data, `message: "Verification code sent"`.
-
-**Errors**: `422` no such channel yet on this registration; `404` registration expired; `429` resend
-cooldown (60s) or daily quota exceeded.
-
-**Frontend validation**: disable the resend button; only enable after a **60-second** client-side
-countdown matching the server cooldown.
-
-**State update**: none beyond a local "last resent at" timestamp for the countdown.
-
-**Retry strategy**: never auto-retry; this is user-initiated only.
-
-**React Query hook**
-```ts
-function useResendOtp() {
-  return useMutation({ mutationFn: auth.registerResendOtp });
-}
-```
-
-**Toast**: `"Verification code sent"` on success; on `429`, show `"Please wait before requesting another code"` and re-arm the countdown from the current moment.
-
----
-
-### `POST /auth/register/verify-otp`
-
-| | |
-|---|---|
-| **Purpose** | Verify the OTP for one channel; advances the registration state machine |
-| **Auth** | None |
-| **Body** | `{ registration_id: string, channel: "email" \| "phone", code: string(1-16) }` |
-
-**Success (200)**: `{ registration_id, next_step: "add_missing_identifier" | "set_password" }`
-
-**Errors**: `401` incorrect or expired code; `429` too many incorrect attempts (max 5) — code is
-discarded server-side, force a resend; `404` registration expired.
-
-**Frontend validation**: 6-digit numeric input (see [Chapter 12](12-forms.md#otp)); disable submit until
-6 digits entered.
-
-**State update**: `registrationStore.setStep(next_step)`.
-
-**React Query hook**
-```ts
-function useRegisterVerifyOtp() {
-  const setStep = useRegistrationStore((s) => s.setStep);
-  return useMutation({
-    mutationFn: auth.registerVerifyOtp,
-    onSuccess: (data) => setStep(data.next_step),
-  });
-}
-```
-
-**Example screen**: `OtpScreen` — on success with `next_step === "add_missing_identifier"`, navigate to
-`AddIdentifierScreen`; on `"set_password"`, navigate to `SetPasswordScreen`.
-
-**Toast**: none on success (navigation is the confirmation); inline error on failure, keep the code
-field focused and cleared.
-
----
-
-### `POST /auth/register/add-identifier`
-
-| | |
-|---|---|
-| **Purpose** | Add the second (missing) identifier to an in-progress registration |
-| **Auth** | None |
-| **Rate limit** | 10 req / 60s per IP |
-| **Body** | `{ registration_id: string, email?: string, phone?: string }` — exactly one |
-
-**Success (200)**: `null` data. **Errors**: `422` both/neither; `409` this registration already has that
-channel, or the identifier belongs to another account; `404` expired.
-
-**State update**: `registrationStore.setPendingChannel(channel)`, stay on step
-`AWAITING_SECOND_IDENTIFIER` until the subsequent `verify-otp` call advances it.
-
-**Navigation after success**: → `OtpScreen` again, now verifying the second channel.
-
----
-
-### `POST /auth/register/set-password`
-
-| | |
-|---|---|
-| **Purpose** | Create the account and log in, in one call |
-| **Auth** | None |
-| **Body** | `{ registration_id: string, password: string(8-128), device_id?: string, device_name?: string }` |
-
-**Success (201)**: `{ access_token, refresh_token, token_type: "bearer", expires_in: 900 }`
-
-**Errors**: `422` identifiers not both verified yet (shouldn't be reachable if you followed
-`next_step`), or password fails policy (see [Chapter 12](12-forms.md#password)); `404` expired.
-
-**Frontend validation**: mirror the password policy client-side (≥8 chars, ≥1 letter, ≥1 digit) before
-submit.
-
-**State update**: `authStore.setTokens(data)`; `registrationStore.reset()`; trigger `GET /me` to
-populate the user profile.
-
-**Cache strategy**: on success, invalidate/seed `qk.me`.
-
-**React Query hook**
-```ts
-function useRegisterSetPassword() {
-  const setTokens = useAuthStore((s) => s.setTokens);
-  const resetRegistration = useRegistrationStore((s) => s.reset);
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: auth.registerSetPassword,
-    onSuccess: (tokens) => {
-      setTokens(tokens);
-      resetRegistration();
-      qc.invalidateQueries({ queryKey: qk.me });
-    },
-  });
-}
-```
-
-**Navigation after success**: → Dashboard (or the onboarding/capability-gate screen if Instagram isn't
-connected yet — see [Chapter 6](06-screen-flows.md)).
-
-**Toast**: `"Account created"`.
-
----
-
-### `POST /auth/login`
-
-| | |
-|---|---|
-| **Purpose** | Authenticate with email-or-phone + password |
-| **Auth** | None |
-| **Rate limit** | 10 req / 60s per IP, **plus** a 10-failures/15-min per-identifier lock |
-| **Body** | `{ identifier: string(1-255), password: string(1-128), device_id?: string, device_name?: string }` |
-
-**Success (200)**: `TokenResponse` (same shape as above).
-
-**Errors**: `401 "Invalid credentials"` (unknown identifier / wrong password / inactive account — all
-identical); `429` (IP limit or brute-force lock — indistinguishable from the response).
-
-**Frontend validation**: non-empty identifier and password; no client-side email/phone-format
-enforcement needed (the backend accepts either transparently) beyond basic "not empty."
-
-**State update**: `authStore.setTokens(data)`, then fetch `GET /me`.
-
-**Cache strategy**: seed/invalidate `qk.me`, `qk.sessions` on success.
-
-**Retry strategy**: never auto-retry — a 401 must surface to the user; a 429 must disable the submit
-button with a message, not silently retry into a longer lock.
-
-**Loading state**: button spinner; disable form.
-
-**React Query hook**
-```ts
-function useLogin() {
-  const setTokens = useAuthStore((s) => s.setTokens);
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: auth.login,
-    onSuccess: (tokens) => {
-      setTokens(tokens);
-      qc.invalidateQueries({ queryKey: qk.me });
-    },
-    retry: false,
-  });
-}
-```
-
-**TypeScript interface**
-```ts
-interface LoginInput { identifier: string; password: string; device_id?: string; device_name?: string; }
+interface RegistrationStep { registration_id: string; next_step: "verify_otp" | "add_missing_identifier" | "complete"; }
 interface TokenResponse { access_token: string; refresh_token: string; token_type: "bearer"; expires_in: number; }
 ```
-
-**Example screen**: `LoginScreen`. **Navigation after success**: → Dashboard. **Toast**: none needed on
-success (navigation is the confirmation); inline error banner on failure.
 
 ---
 
@@ -279,7 +70,7 @@ success (navigation is the confirmation); inline error banner on failure.
 (route the user to verify that account, don't retry Google sign-in); `502` Google's token endpoint
 failed.
 
-**State update / cache / hook**: identical pattern to `useLogin` above.
+**State update / cache / hook**: store the tokens, then invalidate `qk.me`.
 
 **Navigation after success**: → Dashboard, **or** → "add and verify your phone" if `GET /me` shows
 `phone_verified: false` (near-certain for a first-time Google signup) — see
@@ -297,69 +88,21 @@ failed.
 | **Auth** | Required |
 | **Body** | none |
 
-**Success (200)**: `null`. **Errors**: `422` no password set yet, or no verified recovery identifier.
+**Success (200)**: `null`. **Errors**: `422` no verified mobile number, or no verified recovery identifier.
 
-**Frontend validation**: hide/disable this action entirely unless `GET /me` shows `google_linked: true`
-**and** the user is known to have a password (there is no direct `has_password` field — see
-[Chapter 9](09-typescript-models.md) for the workaround: treat a successful non-Google login as proof, or
-just attempt the action and handle the `422`).
+**Frontend validation**: show this action only when `GET /me` has `google_linked: true`. If `phone_verified` is false, lead
+the user to add a mobile number first.
 
 **Cache strategy**: invalidate `qk.me` on success.
 
-**Toast**: `"Google account unlinked"`; on `422`, `"Set a password before unlinking your Google account"`.
+**Toast**: `"Google account unlinked"`; on `422`, `"Verify a mobile number before unlinking your Google account"`.
 
 ---
 
-### `POST /auth/password/forgot`
+### Removed password endpoints
 
-| | |
-|---|---|
-| **Purpose** | Request a password-reset OTP |
-| **Auth** | None |
-| **Rate limit** | 10 req / 60s per IP |
-| **Body** | `{ identifier: string(1-255) }` |
-
-**Success (200), always**: `message: "If an account exists, a verification code was sent"` — **do not**
-branch UI on whether you believe the account exists; always show this exact message regardless.
-
-**Errors**: `429` only.
-
-**Toast**: show the success message verbatim, always, on every 200.
-
----
-
-### `POST /auth/password/reset`
-
-| | |
-|---|---|
-| **Purpose** | Complete a password reset with the OTP |
-| **Auth** | None |
-| **Body** | `{ identifier: string, code: string(1-16), new_password: string(8-128) }` |
-
-**Success (200)**: `null` — **no tokens returned.** **Errors**: `401` bad/expired code; `422` weak
-password; `429` too many incorrect attempts.
-
-**State update**: none (no tokens to store) — **navigate to the login screen**, do not attempt to
-auto-login.
-
-**Toast**: `"Password reset. All devices have been logged out"`.
-
----
-
-### `POST /auth/password/change`
-
-| | |
-|---|---|
-| **Purpose** | Change password while authenticated |
-| **Auth** | Required |
-| **Body** | `{ current_password: string, new_password: string(8-128) }` |
-
-**Success (200)**: `null`. Current session **stays valid** — no new tokens needed, no logout. **Errors**:
-`401` current password wrong; `422` weak new password.
-
-**Cache strategy**: invalidate `qk.sessions` (other devices were revoked server-side).
-
-**Toast**: `"Password changed. Other devices have been logged out"`.
+`POST /auth/login`, `/auth/register/set-password` and `/auth/password/{forgot,reset,change}` answer
+`410 PASSWORD_AUTH_REMOVED`. Don't call them.
 
 ---
 
@@ -370,14 +113,15 @@ auto-login.
 | **Purpose** | Change the account's email, OTP-verified |
 | **Auth** | Required |
 | **Rate limit** (`start` only) | 10 req / 60s per IP |
-| **Body (`start`)** | `{ new_email: string }` |
+| **Body (`start`)** | `{ new_email: string, otp_code?: string }` |
 | **Body (`verify`)** | `{ code: string(1-16) }` |
 
 **Success (`start`, 200)**: `null`, `message: "Verification code sent to new email"`.
 **Success (`verify`, 200)**: `null`, `message: "Email updated"`.
 
-**Errors**: `start` → `409` email already taken. `verify` → `422` no pending change found (10-minute
-window elapsed — restart from `start`); `401`/`429` bad/exhausted code.
+**Errors**: `start` → `403 REAUTHENTICATION_REQUIRED` (get a step-up code), `403 OTP_*` (wrong step-up code). `verify` →
+`409 IDENTIFIER_IN_USE` email already taken; `422` no pending change found (10-minute window elapsed — restart from
+`start`); `401`/`429` bad/exhausted code.
 
 **Cache strategy**: invalidate `qk.me` after `verify` succeeds.
 
@@ -385,7 +129,8 @@ window elapsed — restart from `start`); `401`/`429` bad/exhausted code.
 
 ### `POST /auth/phone/change/start` / `POST /auth/phone/change/verify`
 
-Identical shape to email change, substituting `new_phone: string` / phone OTP. This is the endpoint
+Identical shape to email change, substituting `new_phone: string` / phone code. Replacing a
+verified number signs out all other devices. This is the endpoint
 pair used for the **Google-signup-with-no-phone** onboarding step (see [Chapter 4 §4.4](04-authentication-guide.md#44-google-sign-in)).
 
 ---

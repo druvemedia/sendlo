@@ -70,7 +70,7 @@ Run through this before every release, not just the first one.
       virtualized if they've grown large enough to jank
 
 ## Accessibility
-- [ ] OTP input, password checklist, and the capability-gate onboarding flow are fully keyboard/
+- [ ] OTP input and the capability-gate onboarding flow are fully keyboard/
       screen-reader navigable (see [Chapter 19 §19.9](19-development-rules.md#199-accessibility))
 - [ ] Every icon-only action button has an accessible label
 - [ ] Error/success toasts are announced to assistive technology, not visual-only

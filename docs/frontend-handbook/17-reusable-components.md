@@ -10,16 +10,12 @@ with the specific Sendlo behaviors each one must support (not a generic design-s
   every mutation trigger in [Chapter 5](05-api-integration-guide.md).
 - **`DestructiveButton`** — red/danger variant, always paired with a confirm dialog (automation delete,
   Instagram disconnect, revoke-all-sessions).
-- **`LinkButton`** — text-only, for secondary actions ("Forgot password?", "Resend code").
+- **`LinkButton`** — text-only, for secondary actions ("Lost access to your number?", "Resend code").
 
 ## 17.2 Inputs
 
 - **`TextField`** — label, inline error slot (wired to `errors[].field` per
   [Chapter 10 §10.3](10-error-handling.md#103-a-single-error-mapping-utility)), disabled-while-submitting state.
-- **`PasswordField`** — show/hide toggle, plus the live 3-rule checklist from
-  [Chapter 12 §12.4](12-forms.md#124-password).
-- **`PhoneField`** — country-code-aware input (see [Chapter 12 §12.2](12-forms.md#122-phone) for why
-  this matters given the backend's India-biased default region assumption).
 - **`OTP Input`** — 6 segmented boxes, auto-advance, auto-submit on completion, paste support (a user
   pasting a 6-digit code from SMS/email should fill all boxes at once). See
   [Chapter 12 §12.3](12-forms.md#123-otp).

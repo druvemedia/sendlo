@@ -2,8 +2,8 @@
 
 All paths below are relative to `/api/v1/admin` (see Chapter 1.2 for base URLs). Every response is wrapped
 in the standard envelope — see Chapter 5.1 before reading the "data" shapes below, which show only the
-`data` field's contents unless noted. Auth routes (`bootstrap`, `login`, `refresh`, `logout`,
-`password/forgot`, `password/reset`, `me`) are covered in full in Chapter 1.7 and not repeated here.
+`data` field's contents unless noted. Auth routes (`bootstrap`, `refresh`, `logout`,
+`otp/*`, `enroll/*`, `me`) are covered in full in Chapter 1.7 and not repeated here.
 
 Legend: 🔒 = requires a valid admin access token. Permission codes are exact strings from Chapter 2.
 
@@ -148,7 +148,7 @@ should show only "Restore," never "Suspend"/"Activate," which will `409` if atte
 
 #### `PATCH /users/{user_id}`
 🔒 + `users.update`. Body: `{ name?: string, phone?: string }` — **narrow allow-list, deliberately**. There
-is no way to edit `email`, `password`, `google_id`, or `avatar_url` through this route or any other admin
+is no way to edit `email`, `google_id`, or `avatar_url` through this route or any other admin
 route; don't build form fields for them. `422` if both fields are omitted ("No editable fields provided")
 or `name` is blank after trimming. `409 CONFLICT` if `phone` collides with a different (including
 soft-deleted) account. Editing `phone` resets `phone_verified` to `false` server-side (same as the
@@ -417,15 +417,15 @@ Managing admin-service's own admin accounts. Two different permission codes gate
 
 ### `POST /admins`
 🔒 + `admins.manage`. Creates an admin with **no roles** — see Chapter 2.4, plan the follow-up
-`assignRole` call as part of the same UI flow. `password` is validated against the strength policy in
-Chapter 1.10.
+`assignRole` call as part of the same UI flow. The new admin enrols a mobile number at
+first sign-in (Chapter 1.7).
 
 ```jsonc
 // Request
-{ "email": "new.admin@sendlo.com", "name": "New Admin", "password": "at-least-8-chars-1-letter-1-digit" }
+{ "email": "new.admin@sendlo.com", "name": "New Admin" }
 ```
-`409 CONFLICT` if the email already exists. `422` for a weak password (Chapter 1.10). Response `data`: the
-created `AdminUserResponse` (`roles: []`, `password_reset_required: false`).
+`409 CONFLICT` if the email already exists. Response `data`: the
+created `AdminUserResponse` (`roles: []`, `phone_enrolled: false`).
 
 ### `PATCH /admins/{target_admin_id}/active`
 🔒 + `admins.manage`. `target_admin_id` is a UUID.
@@ -444,14 +444,10 @@ an unknown ID. **`409 CONFLICT`** ("Cannot deactivate the last active Super Admi
 platform's sole remaining active `SUPER_ADMIN` (Chapter 2.5) — handle this distinctly from a generic
 conflict. Response `data`: the updated `AdminUserResponse`.
 
-### `POST /admins/{target_admin_id}/force-password-reset`
-🔒 + `admins.manage`. No request body. Sets `password_reset_required=true` on the target and immediately
-revokes **all** of their active sessions (`admin_sessions` rows) — any device they're logged in on is
-signed out on its next API call, and their next login attempt with the old password will succeed the
-credential check but then be rejected per Chapter 1.7's login failure modes, directing them into the
-`/password/forgot` → `/password/reset` flow. Build a real confirmation step in the UI before firing this —
-see Chapter 1.8. `404 NOT_FOUND` for an unknown ID. Response `data`: the updated `AdminUserResponse`
-(`password_reset_required: true`), `message: "Password reset required for this admin"`.
+### `POST /admins/{target_admin_id}/reset-sign-in`
+🔒 + `admins.manage`. No request body. Removes the target's mobile number and revokes all their sessions; they enrol a
+new number with their email (Chapter 1.7/1.8). Build a real confirmation step. `404 NOT_FOUND` for an unknown ID.
+Response `data`: the updated `AdminUserResponse` (`phone_enrolled: false`).
 
 ### `POST /admins/{target_admin_id}/roles`
 🔒 + `roles.manage`. Assigns a role by exact name.
@@ -512,8 +508,9 @@ account existing. The complete set of `action` values you'll ever see, as of thi
 | `admin.set_active` | `admin_user` | `{previous_is_active, is_active}` |
 | `admin.assign_role` | `admin_user` | `{role}` |
 | `admin.revoke_role` | `admin_user` | `{role}` |
-| `admin.password_reset` | `admin_user` | `{method: "self_service"}` |
-| `admin.force_password_reset` | `admin_user` | `{}` |
+| `admin.phone_enrolled` | `admin_user` | `{}` (an admin enrolled their mobile number) |
+| `admin.reset_sign_in` | `admin_user` | `{}` (a Super Admin removed their number and sessions) |
+| `admin.password_reset`, `admin.force_password_reset` | `admin_user` | Old rows only; no longer written |
 | `plan.create` | `plan` | `{action_id, service: "payment-service", requested?, after?, success, error?}` |
 | `plan.update` | `plan` | `{action_id, service: "payment-service", requested_changes, after?, success, error?}` |
 | `subscription.entitlement_override.set` | `subscription` | `{action_id, service: "payment-service", requested?, after?, success, error?}` |

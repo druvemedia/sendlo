@@ -1,5 +1,10 @@
 # 23. Endpoint Index (generated)
 
+> **Updated 2026-12-15:** the auth-service and admin sign-in rows below were replaced by hand from the services' OpenAPI
+> schema after passwords were removed. The rest is still the 2026-10-12 snapshot. Routes added in between by other work are
+> **not** in these tables: Sign in with Apple ([integration 01 §4A](../frontend-integration/01-authentication.md#4a-sign-in-with-apple-native-ios))
+> and account deletion ([integration 15](../frontend-integration/15-account-deletion.md)).
+
 > **Regenerated 2026-10-12 from `main` @ `ee0f90d`** (SENDLO-BACKEND-DOC-AUDIT-1). Previous snapshot:
 > 2026-10-04 @ `ce3da4a`. Every row comes from the service's own registered FastAPI routes
 > (`app.main:app` imported per service with no lifespan, so no database, broker or external API is
@@ -25,13 +30,13 @@
 
 | Category | Who may call it | Count |
 |---|---|---|
-| [1. Creator endpoints](#1-creator-endpoints-mobile-and-web) | Signed-in creator apps (**mobile and web**), Bearer JWT unless noted | 207 |
+| [1. Creator endpoints](#1-creator-endpoints-mobile-and-web) | Signed-in creator apps (**mobile and web**), Bearer JWT unless noted | 215 |
 | [2. Public web-only endpoints](#2-public-web-only-endpoints) | Browsers only: the anonymous customer collector, and OAuth redirect targets | 20 |
-| [3. Admin-only endpoints](#3-admin-only-endpoints) | Super Admin console (admin JWT + RBAC) — **never** the creator app | 111 |
+| [3. Admin-only endpoints](#3-admin-only-endpoints) | Super Admin console (admin JWT + RBAC) — **never** the creator app | 118 |
 | [4. Internal endpoints](#4-internal-endpoints) | Service-to-service only; **not routed by Nginx** | 107 |
 | [5. Webhooks](#5-webhooks) | Meta / Razorpay only | 4 |
 | [6. Ops](#6-ops) | Monitoring | 1 |
-| **Total** | | **450** |
+| **Total** | | **465** |
 
 Each service also exposes an unversioned `GET /health`, routed publicly as `/{service}/health` (not listed below).
 
@@ -43,7 +48,7 @@ analytics events.
 
 ## 1. Creator endpoints (mobile and web)
 
-### auth-service (24)
+### auth-service (32, of which 5 answer 410)
 
 | Method | Path | Auth | Purpose | Docs |
 |---|---|---|---|---|
@@ -51,26 +56,34 @@ analytics events.
 | POST | `/api/v1/auth/email/change/verify` | Bearer JWT | Change Email Verify | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | POST | `/api/v1/auth/google/callback` | None | Google Callback | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | POST | `/api/v1/auth/google/unlink` | Bearer JWT | Google Unlink | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
-| POST | `/api/v1/auth/login` | None | Login | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
+| POST | `/api/v1/auth/login` | None | **Removed: answers 410** | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
+| POST | `/api/v1/auth/login/otp/request` | None | Send a sign-in code | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
+| POST | `/api/v1/auth/login/otp/verify` | None | Sign in with the code | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
 | GET | `/api/v1/auth/login-history` | Bearer JWT | Login History | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | POST | `/api/v1/auth/logout` | Bearer JWT | Logout | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | GET | `/api/v1/auth/me` | Bearer JWT | Me | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | PATCH | `/api/v1/auth/me` | Bearer JWT | Update Profile | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | DELETE | `/api/v1/auth/me/avatar` | Bearer JWT | Delete Avatar | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | POST | `/api/v1/auth/me/avatar` | Bearer JWT | Upload Avatar | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
-| POST | `/api/v1/auth/password/change` | Bearer JWT | Change Password | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
-| POST | `/api/v1/auth/password/forgot` | None | Forgot Password | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
-| POST | `/api/v1/auth/password/reset` | None | Reset Password | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
+| POST | `/api/v1/auth/password/change` | None | **Removed: answers 410** | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
+| POST | `/api/v1/auth/password/forgot` | None | **Removed: answers 410** | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
+| POST | `/api/v1/auth/password/reset` | None | **Removed: answers 410** | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
 | POST | `/api/v1/auth/phone/change/start` | Bearer JWT | Change Phone Start | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | POST | `/api/v1/auth/phone/change/verify` | Bearer JWT | Change Phone Verify | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
+| POST | `/api/v1/auth/recovery/phone/request` | None | Recovery: send a code to the new number | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
+| POST | `/api/v1/auth/recovery/phone/verify` | None | Recovery: set the number and sign in | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
+| POST | `/api/v1/auth/recovery/request` | None | Recovery: send a code to the email | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
+| POST | `/api/v1/auth/recovery/verify` | None | Recovery: check the email code | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
 | POST | `/api/v1/auth/refresh` | None | Refresh | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | POST | `/api/v1/auth/register/add-identifier` | None | Register Add Identifier | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | POST | `/api/v1/auth/register/resend-otp` | None | Register Resend Otp | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
-| POST | `/api/v1/auth/register/set-password` | None | Register Set Password | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
+| POST | `/api/v1/auth/register/complete` | None | Create the account and sign in | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
+| POST | `/api/v1/auth/register/set-password` | None | **Removed: answers 410** | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
 | POST | `/api/v1/auth/register/start` | None | Register Start | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | POST | `/api/v1/auth/register/verify-otp` | None | Register Verify Otp | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | GET | `/api/v1/auth/sessions` | Bearer JWT | List Sessions | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | POST | `/api/v1/auth/sessions/revoke-all` | Bearer JWT | Revoke All Sessions | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
+| POST | `/api/v1/auth/step-up/request` | Bearer JWT | Send a code to confirm a sensitive action | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
 
 ### instagram-service (8)
 
@@ -331,7 +344,7 @@ redirect targets that the provider's browser hits; apps never call them directly
 
 ## 3. Admin-only endpoints
 
-Routed publicly under `/api/v1/admin`, but they need an **admin** JWT (from `POST /api/v1/admin/auth/login`)
+Routed publicly under `/api/v1/admin`, but they need an **admin** JWT (from `POST /api/v1/admin/auth/otp/verify`)
 and per-route RBAC permissions. A creator token is rejected. Contract: `docs/admin-frontend-integration/`.
 
 | Method | Path | Auth | Purpose | Docs |
@@ -339,16 +352,23 @@ and per-route RBAC permissions. A creator token is rejected. Contract: `docs/adm
 | GET | `/api/v1/admin/admins` | Admin JWT + RBAC | List Admins | [Admin API](../admin-frontend-integration/03-api-reference.md) |
 | POST | `/api/v1/admin/admins` | Admin JWT + RBAC | Create Admin | [Admin API](../admin-frontend-integration/03-api-reference.md) |
 | PATCH | `/api/v1/admin/admins/{target_admin_id}/active` | Admin JWT + RBAC | Set Active | [Admin API](../admin-frontend-integration/03-api-reference.md) |
-| POST | `/api/v1/admin/admins/{target_admin_id}/force-password-reset` | Admin JWT + RBAC | Force Password Reset | [Admin API](../admin-frontend-integration/03-api-reference.md) |
+| POST | `/api/v1/admin/admins/{target_admin_id}/force-password-reset` | None | **Removed: answers 410** | [Admin API](../admin-frontend-integration/03-api-reference.md) |
+| POST | `/api/v1/admin/admins/{target_admin_id}/reset-sign-in` | Admin JWT + RBAC | Clear an admin's number so that they enrol again | [Admin API](../admin-frontend-integration/03-api-reference.md) |
 | POST | `/api/v1/admin/admins/{target_admin_id}/roles` | Admin JWT + RBAC | Assign Role | [Admin API](../admin-frontend-integration/03-api-reference.md) |
 | DELETE | `/api/v1/admin/admins/{target_admin_id}/roles/{role_name}` | Admin JWT + RBAC | Revoke Role | [Admin API](../admin-frontend-integration/03-api-reference.md) |
 | GET | `/api/v1/admin/audit-logs` | Admin JWT + RBAC | List Audit Logs | [Admin API](../admin-frontend-integration/03-api-reference.md) |
 | POST | `/api/v1/admin/auth/bootstrap` | None (admin auth flow) | Bootstrap | [Admin API](../admin-frontend-integration/03-api-reference.md) |
-| POST | `/api/v1/admin/auth/login` | None (admin auth flow) | Login | [Admin API](../admin-frontend-integration/03-api-reference.md) |
+| POST | `/api/v1/admin/auth/enroll/phone/request` | None (admin auth flow) | Enrol: send a code to the number | [Admin 1.7](../admin-frontend-integration/01-overview-and-auth.md) |
+| POST | `/api/v1/admin/auth/enroll/phone/verify` | None (admin auth flow) | Enrol: save the number and sign in | [Admin 1.7](../admin-frontend-integration/01-overview-and-auth.md) |
+| POST | `/api/v1/admin/auth/enroll/request` | None (admin auth flow) | Enrol: send a code to the email | [Admin 1.7](../admin-frontend-integration/01-overview-and-auth.md) |
+| POST | `/api/v1/admin/auth/enroll/verify` | None (admin auth flow) | Enrol: check the email code | [Admin 1.7](../admin-frontend-integration/01-overview-and-auth.md) |
+| POST | `/api/v1/admin/auth/login` | None (admin auth flow) | **Removed: answers 410** | [Admin 1.7](../admin-frontend-integration/01-overview-and-auth.md) |
 | POST | `/api/v1/admin/auth/logout` | Admin JWT + RBAC | Logout | [Admin API](../admin-frontend-integration/03-api-reference.md) |
 | GET | `/api/v1/admin/auth/me` | Admin JWT + RBAC | Me | [Admin API](../admin-frontend-integration/03-api-reference.md) |
-| POST | `/api/v1/admin/auth/password/forgot` | None (admin auth flow) | Forgot Password | [Admin API](../admin-frontend-integration/03-api-reference.md) |
-| POST | `/api/v1/admin/auth/password/reset` | None (admin auth flow) | Reset Password | [Admin API](../admin-frontend-integration/03-api-reference.md) |
+| POST | `/api/v1/admin/auth/otp/request` | None (admin auth flow) | Send a sign-in code | [Admin 1.7](../admin-frontend-integration/01-overview-and-auth.md) |
+| POST | `/api/v1/admin/auth/otp/verify` | None (admin auth flow) | Sign in with the code | [Admin 1.7](../admin-frontend-integration/01-overview-and-auth.md) |
+| POST | `/api/v1/admin/auth/password/forgot` | None (admin auth flow) | **Removed: answers 410** | [Admin 1.7](../admin-frontend-integration/01-overview-and-auth.md) |
+| POST | `/api/v1/admin/auth/password/reset` | None (admin auth flow) | **Removed: answers 410** | [Admin 1.7](../admin-frontend-integration/01-overview-and-auth.md) |
 | POST | `/api/v1/admin/auth/refresh` | None (admin auth flow) | Refresh | [Admin API](../admin-frontend-integration/03-api-reference.md) |
 | GET | `/api/v1/admin/automations` | Admin JWT + RBAC | List Automations | [Admin API](../admin-frontend-integration/03-api-reference.md) |
 | GET | `/api/v1/admin/automations/summary` | Admin JWT + RBAC | Get Automations Summary | [Admin API](../admin-frontend-integration/03-api-reference.md) |

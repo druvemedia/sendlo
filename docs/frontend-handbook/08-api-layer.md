@@ -1,5 +1,8 @@
 # 8. API Layer
 
+> **Updated 2026-12-15:** people sign in with a code sent to their mobile number; passwords are gone. Contract:
+> [Authentication](../frontend-integration/01-authentication.md).
+
 This chapter gives complete, ready-to-adapt implementations for every file in `api/` and `services/`
 from [Chapter 2's folder structure](02-frontend-architecture.md#22-recommended-folder-structure). These
 are framework-agnostic `fetch`-based examples — swap in `axios`/`ky` if your team prefers, but keep the
@@ -227,7 +230,7 @@ import {
 const BASE = env.authApiUrl;
 
 export const auth = {
-  registerStart: (input: { name: string; email?: string; phone?: string }) =>
+  registerStart: (input: { name: string; phone: string }) =>
     apiRequest<RegistrationStep>(BASE, "/auth/register/start", { method: "POST", body: input, auth: false }),
 
   registerResendOtp: (input: { registration_id: string; channel: "email" | "phone" }) =>
@@ -236,37 +239,45 @@ export const auth = {
   registerVerifyOtp: (input: { registration_id: string; channel: "email" | "phone"; code: string }) =>
     apiRequest<RegistrationStep>(BASE, "/auth/register/verify-otp", { method: "POST", body: input, auth: false }),
 
-  registerAddIdentifier: (input: { registration_id: string; email?: string; phone?: string }) =>
+  registerAddIdentifier: (input: { registration_id: string; email: string }) =>
     apiRequest<null>(BASE, "/auth/register/add-identifier", { method: "POST", body: input, auth: false }),
 
-  registerSetPassword: (input: {
-    registration_id: string; password: string; device_id?: string; device_name?: string;
-  }) => apiRequest<TokenResponse>(BASE, "/auth/register/set-password", { method: "POST", body: input, auth: false }),
+  registerComplete: (input: { registration_id: string; device_id?: string; device_name?: string }) =>
+    apiRequest<TokenResponse>(BASE, "/auth/register/complete", { method: "POST", body: input, auth: false }),
 
-  login: (input: { identifier: string; password: string; device_id?: string; device_name?: string }) =>
-    apiRequest<TokenResponse>(BASE, "/auth/login", { method: "POST", body: input, auth: false }),
+  requestLoginCode: (input: { phone: string }) =>
+    apiRequest<null>(BASE, "/auth/login/otp/request", { method: "POST", body: input, auth: false }),
+
+  verifyLoginCode: (input: { phone: string; code: string; device_id?: string; device_name?: string }) =>
+    apiRequest<TokenResponse>(BASE, "/auth/login/otp/verify", { method: "POST", body: input, auth: false }),
+
+  requestRecovery: (input: { email: string }) =>
+    apiRequest<null>(BASE, "/auth/recovery/request", { method: "POST", body: input, auth: false }),
+
+  verifyRecovery: (input: { email: string; code: string }) =>
+    apiRequest<{ recovery_token: string; expires_in: number }>(BASE, "/auth/recovery/verify", { method: "POST", body: input, auth: false }),
+
+  requestRecoveryPhone: (input: { recovery_token: string; phone: string }) =>
+    apiRequest<null>(BASE, "/auth/recovery/phone/request", { method: "POST", body: input, auth: false }),
+
+  verifyRecoveryPhone: (input: { recovery_token: string; code: string; device_id?: string; device_name?: string }) =>
+    apiRequest<TokenResponse>(BASE, "/auth/recovery/phone/verify", { method: "POST", body: input, auth: false }),
+
+  requestStepUp: () =>
+    apiRequest<{ channel: "phone" | "email"; destination: string }>(BASE, "/auth/step-up/request", { method: "POST" }),
 
   googleCallback: (input: { code: string; redirect_uri?: string; device_id?: string; device_name?: string }) =>
     apiRequest<TokenResponse>(BASE, "/auth/google/callback", { method: "POST", body: input, auth: false }),
 
   googleUnlink: () => apiRequest<null>(BASE, "/auth/google/unlink", { method: "POST" }),
 
-  forgotPassword: (input: { identifier: string }) =>
-    apiRequest<null>(BASE, "/auth/password/forgot", { method: "POST", body: input, auth: false }),
-
-  resetPassword: (input: { identifier: string; code: string; new_password: string }) =>
-    apiRequest<null>(BASE, "/auth/password/reset", { method: "POST", body: input, auth: false }),
-
-  changePassword: (input: { current_password: string; new_password: string }) =>
-    apiRequest<null>(BASE, "/auth/password/change", { method: "POST", body: input }),
-
-  changeEmailStart: (input: { new_email: string }) =>
+  changeEmailStart: (input: { new_email: string; otp_code?: string }) =>
     apiRequest<null>(BASE, "/auth/email/change/start", { method: "POST", body: input }),
 
   changeEmailVerify: (input: { code: string }) =>
     apiRequest<null>(BASE, "/auth/email/change/verify", { method: "POST", body: input }),
 
-  changePhoneStart: (input: { new_phone: string }) =>
+  changePhoneStart: (input: { new_phone: string; otp_code?: string }) =>
     apiRequest<null>(BASE, "/auth/phone/change/start", { method: "POST", body: input }),
 
   changePhoneVerify: (input: { code: string }) =>

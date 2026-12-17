@@ -5,6 +5,10 @@ Generated directly from the backend source in this repository (`auth-service`, `
 brief. Every claim in these documents is traceable to a specific file/line in the backend; anything the
 brief asked for that isn't implemented is explicitly labeled **"Not implemented in backend."**
 
+> **Updated 2026-12-15: sign-in is by SMS code, there are no passwords** ([Authentication](01-authentication.md)).
+> **Migrated:** Sendlo backend, website and mobile application. **Not migrated and explicitly excluded:** Admin panel
+> frontend and separate PHP landing-page CMS.
+
 > **Scope update (2026-10-03, `main` @ `9ce9b53`)**: three more creator-facing services now have chapters:
 > [12 WhatsApp](12-whatsapp-service.md), [13 Review Collector](13-review-collector.md) and
 > [14 GMB (mobile notes)](14-gmb.md). The production base URL is **`https://api.sendlo.app`** (verified
@@ -25,7 +29,7 @@ file is one page/section.
 1. [Overview](00-overview.md) — what Sendlo is, architecture, request flow, microservice-by-microservice
    breakdown, and what the brief asked for that doesn't exist in this backend.
 2. [Authentication](01-authentication.md) — every login method, registration state machine, token
-   model, refresh rotation/reuse detection, the capability gate, password policy, state diagrams.
+   model, refresh rotation/reuse detection, the capability gate, step-up, state diagrams.
 3. [API Reference](02-api-reference.md) — every real endpoint across all four services: method, URL,
    auth requirement, request/response shapes, every documented error, rate limits, frontend notes.
 4. [Data Models & TypeScript Interfaces](03-data-models-and-types.md) — every response shape and the

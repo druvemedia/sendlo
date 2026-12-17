@@ -1,5 +1,8 @@
 # 9. TypeScript Models
 
+> **Updated 2026-12-15:** people sign in with a code sent to their mobile number; passwords are gone. Contract:
+> [Authentication](../frontend-integration/01-authentication.md).
+
 The complete, canonical set of interfaces for the whole app. `api/*.ts` (Chapter 8) and every hook
 (Chapters 5, 13) should import from these files, never redeclare inline shapes.
 
@@ -29,7 +32,7 @@ export interface User {
   apple_linked: boolean;      // additive (Sign in with Apple) — treat as optional/false on older backends
   created_at: string;         // ISO 8601
 }
-// NOTE: there is no `has_password`/`has_credential` field here. See §9.7 below.
+// NOTE: there is no `has_credential` field here. See §9.7 below.
 
 export interface ProfileUpdateInput { name: string; }
 
@@ -38,7 +41,7 @@ export interface Session {
   device_name: string | null;
   browser: string | null;
   os: string | null;
-  login_method: "EMAIL_PASSWORD" | "PHONE_PASSWORD" | "GOOGLE" | "APPLE";
+  login_method: "PHONE_OTP" | "GOOGLE" | "APPLE" | "EMAIL_PASSWORD" | "PHONE_PASSWORD"; // last two: old rows only
   created_at: string;
   last_seen_at: string | null;
   is_current: boolean;
@@ -63,22 +66,26 @@ export interface TokenResponse {
 
 export interface RegistrationStep {
   registration_id: string;    // opaque — never parse
-  next_step: "verify_otp" | "add_missing_identifier" | "set_password";
+  next_step: "verify_otp" | "add_missing_identifier" | "complete";
 }
 
 // --- Request input types ---
-export interface RegisterStartInput { name: string; email?: string; phone?: string; }
+export interface RegisterStartInput { name: string; phone: string; }
 export interface RegisterResendOtpInput { registration_id: string; channel: "email" | "phone"; }
 export interface RegisterVerifyOtpInput { registration_id: string; channel: "email" | "phone"; code: string; }
-export interface RegisterAddIdentifierInput { registration_id: string; email?: string; phone?: string; }
-export interface RegisterSetPasswordInput { registration_id: string; password: string; device_id?: string; device_name?: string; }
-export interface LoginInput { identifier: string; password: string; device_id?: string; device_name?: string; }
+export interface RegisterAddIdentifierInput { registration_id: string; email: string; }
+export interface RegisterCompleteInput { registration_id: string; device_id?: string; device_name?: string; }
+export interface LoginCodeRequestInput { phone: string; }
+export interface LoginCodeVerifyInput { phone: string; code: string; device_id?: string; device_name?: string; }
+export interface RecoveryRequestInput { email: string; }
+export interface RecoveryVerifyInput { email: string; code: string; }
+export interface RecoveryToken { recovery_token: string; expires_in: number; }
+export interface RecoveryPhoneRequestInput { recovery_token: string; phone: string; }
+export interface RecoveryPhoneVerifyInput { recovery_token: string; code: string; device_id?: string; device_name?: string; }
+export interface CodeDestination { channel: "phone" | "email"; destination: string; } // masked
 export interface GoogleCallbackInput { code: string; redirect_uri?: string; device_id?: string; device_name?: string; }
-export interface ForgotPasswordInput { identifier: string; }
-export interface ResetPasswordInput { identifier: string; code: string; new_password: string; }
-export interface ChangePasswordInput { current_password: string; new_password: string; }
-export interface ChangeEmailStartInput { new_email: string; }
-export interface ChangePhoneStartInput { new_phone: string; }
+export interface ChangeEmailStartInput { new_email: string; otp_code?: string; }
+export interface ChangePhoneStartInput { new_phone: string; otp_code?: string; }
 export interface VerifyCodeInput { code: string; }
 ```
 
@@ -692,12 +699,9 @@ function isUsageLimitError(error: ApiError): boolean {
 
 ## 9.7 Known gaps between the JWT/DB model and what `GET /me` exposes
 
-- **No `has_password` / `has_credential` boolean.** The backend's capability gate checks
-  `password_hash is not None OR google_id is not None` server-side, but only the Google half
-  (`google_linked`) is visible via `GET /me`. Do not invent this field on the `User` interface — if you
-  need to reason about it client-side, treat a successful password-based login as proof a password
-  exists, and otherwise rely on the `403 PASSWORD_NOT_SET` response as the authoritative signal (see
-  [Chapter 7 §7.4](07-state-management.md#74-onboarding--capability-state--derived-never-fetched-or-stored-directly)).
+- **No `has_credential` boolean.** The backend's capability gate asks whether the account has a verified phone, Google or
+  Apple. `GET /me` shows all three (`phone_verified`, `google_linked`, `apple_linked`), so derive it if you need it. See
+  [Chapter 7 §7.4](07-state-management.md#74-onboarding--capability-state--derived-never-fetched-or-stored-directly).
 - **No `name` update field anywhere.** `User.name` is set once at registration and is not editable via
   any endpoint — do not add an `updateName` input type; see [Chapter 18](18-not-implemented.md).
 - **`MessageDelivery` (who got DM'd, when, with what) has no API-exposed TypeScript interface** — it

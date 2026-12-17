@@ -1,5 +1,8 @@
 # Frontend Architecture Guide
 
+> **Updated 2026-12-15:** people sign in with a code sent to their mobile number; passwords are gone. Contract:
+> [Authentication](01-authentication.md).
+
 This section is **recommendation**, not a description of existing frontend code (no frontend exists in
 this repository) — but every recommendation is scoped tightly to what the real API surface documented
 in [§02](02-api-reference.md) actually supports. Five domains exist: **auth**, **instagram**,
@@ -19,16 +22,17 @@ src/
     envelope.ts               # unwraps {success, message, data, errors} -> data | throws ApiError
   hooks/
     auth/
-      useLogin.ts
+      useRequestLoginCode.ts / useVerifyLoginCode.ts
       useRegisterStart.ts
       useRegisterVerifyOtp.ts
       useRegisterAddIdentifier.ts
-      useRegisterSetPassword.ts
+      useRegisterComplete.ts
       useGoogleCallback.ts
       useMe.ts
       useSessions.ts
       useLoginHistory.ts
-      useForgotPassword.ts / useResetPassword.ts / useChangePassword.ts
+      useRecovery.ts               # request, verify, phone request, phone verify
+      useStepUp.ts
       useChangeEmail.ts / useChangePhone.ts
     instagram/
       useInstagramStatus.ts
@@ -105,41 +109,34 @@ with its two sources:
 
 ```ts
 type OnboardingStep =
-  | "verify_email" | "verify_phone" | "set_credential"
+  | "verify_email" | "verify_phone"
   | "connect_instagram" | "reconnect_instagram" | "complete";
 
 function deriveOnboardingStep(user: User | null, igStatus: InstagramStatus | null): OnboardingStep {
   if (!user) return "verify_email"; // shouldn't render pre-auth; defensive default
   if (!user.email_verified) return "verify_email";
   if (!user.phone_verified) return "verify_phone";
-  if (!user.google_linked /* and no local password signal is exposed — treat absence of both as unset only if you separately track "has password" client-side after set-password/register */) {
-    // See note below — has_credential is not directly exposed on UserResponse.
-  }
   if (!igStatus?.connected) return "connect_instagram";
   if (!igStatus.token_valid) return "reconnect_instagram";
   return "complete";
 }
 ```
 
-> **Gap to be aware of**: `UserResponse` exposes `google_linked` but has **no explicit
-> `has_password`/`has_credential` boolean** — the backend's own `has_credential` capability check is
-> `password_hash is not None OR google_id is not None`, but only the Google half of that is visible on
-> `GET /me`. In practice this rarely matters (the classic OTP-registration path always sets a password
-> in the same call that creates the account), but if you build a flow where a user could theoretically
-> reach "no password, no Google" state, rely on the **403 `PASSWORD_NOT_SET`** response from a gated
-> `automation-service` call as the authoritative signal, not client-side derivation.
+> **`has_credential` is not on `GET /me`.** It means "has a verified phone, Google or Apple", so it is always true once
+> `phone_verified` is. Treat a **403 `PASSWORD_NOT_SET`** (old name) from a gated `automation-service` call like
+> `PHONE_NOT_VERIFIED`: send the user to add a mobile number.
 
 ### 2.3 Registration store (Zustand, ephemeral)
 
 Mirrors the server-side Redis-backed registration FSM described in
-[Authentication § 2.3](01-authentication.md#23-frontend-state-machine-recommendation). Keep this
+[Authentication §2](01-authentication.md#2-registration-mobile-number-then-email). Keep this
 **separate** from the auth store — a `registration_id` is meaningless once the account exists, and
 should never end up serialized alongside real session tokens.
 
 ```ts
 interface RegistrationState {
   registrationId: string | null;
-  step: "start" | "verify_otp" | "add_missing_identifier" | "set_password" | "done";
+  step: "start" | "verify_otp" | "add_missing_identifier" | "complete" | "done";
   pendingChannel: "email" | "phone" | null;  // which channel is currently awaiting an OTP
   reset: () => void;
 }
@@ -188,11 +185,11 @@ const qk = {
 | `automation` (detail) | 30s | 1 | Invalidate on any mutation to the same id |
 
 **Never set `retry` above 1–2 for anything under an interactive user flow** (login, OTP verify,
-automation create) — this backend's `429`s are meaningful (brute-force/cooldown locks), and
+automation create) — this backend's `429`s are meaningful (cooldowns and attempt limits), and
 React Query's default exponential retry will otherwise silently hammer a rate limit and turn a `401`
 the user needs to *see* into a delayed, confusing failure. Disable retries entirely
 (`retry: false`) for any mutation that itself carries side effects on the backend (OTP request/verify,
-login, password reset) — a stale network error should surface to the user to decide whether to
+account recovery) — a stale network error should surface to the user to decide whether to
 resubmit, not auto-repeat.
 
 ### 3.3 Polling: `instagramStatus`
@@ -221,11 +218,11 @@ with a manual "check again" fallback — Meta's redirect can be slow or the user
 
 | Mutation | Invalidate |
 |---|---|
-| `login` / `register/set-password` / `google/callback` | set tokens in `authStore`, then invalidate `qk.me`, `qk.sessions` |
+| `login/otp/verify` / `recovery/phone/verify` / `register/complete` / `google/callback` | set tokens in `authStore`, then invalidate `qk.me`, `qk.sessions` |
 | `refresh` | update tokens only — **do not** invalidate `qk.me` (nothing about the user changed) |
 | `logout` / `sessions/revoke-all` | clear `authStore`, clear the entire React Query cache (`queryClient.clear()`) |
-| `password/change`, `password/reset` | invalidate `qk.sessions` (other devices revoked) |
-| `email/change/verify`, `phone/change/verify` | invalidate `qk.me` |
+| `email/change/verify` | invalidate `qk.me` |
+| `phone/change/verify` | invalidate `qk.me` and `qk.sessions` (replacing a number signs other devices out) |
 | `google/unlink` | invalidate `qk.me` |
 | `oauth/connect` → browser redirect → back | invalidate `qk.instagramStatus`, `qk.instagramAccounts` |
 | `accounts/{id}/disconnect` | invalidate `qk.instagramStatus`, `qk.instagramAccounts` |
@@ -289,20 +286,23 @@ server-side if this ever needs to scale.
 
 ```ts
 // --- auth ---
-function useLogin(): UseMutationResult<TokenResponse, ApiError, LoginInput>;
+function useRequestLoginCode(): UseMutationResult<void, ApiError, { phone: string }>;
+function useVerifyLoginCode(): UseMutationResult<TokenResponse, ApiError, { phone: string; code: string; deviceId?: string; deviceName?: string }>;
 function useRegisterStart(): UseMutationResult<RegistrationStep, ApiError, RegisterStartInput>;
 function useRegisterResendOtp(): UseMutationResult<void, ApiError, { registrationId: string; channel: "email"|"phone" }>;
 function useRegisterVerifyOtp(): UseMutationResult<RegistrationStep, ApiError, { registrationId: string; channel: "email"|"phone"; code: string }>;
-function useRegisterAddIdentifier(): UseMutationResult<void, ApiError, { registrationId: string; email?: string; phone?: string }>;
-function useRegisterSetPassword(): UseMutationResult<TokenResponse, ApiError, { registrationId: string; password: string; deviceId?: string; deviceName?: string }>;
+function useRegisterAddIdentifier(): UseMutationResult<void, ApiError, { registrationId: string; email: string }>;
+function useRegisterComplete(): UseMutationResult<TokenResponse, ApiError, { registrationId: string; deviceId?: string; deviceName?: string }>;
 function useGoogleCallback(): UseMutationResult<TokenResponse, ApiError, { code: string; redirectUri?: string }>;
 function useGoogleUnlink(): UseMutationResult<void, ApiError, void>;
-function useForgotPassword(): UseMutationResult<void, ApiError, { identifier: string }>;
-function useResetPassword(): UseMutationResult<void, ApiError, { identifier: string; code: string; newPassword: string }>;
-function useChangePassword(): UseMutationResult<void, ApiError, { currentPassword: string; newPassword: string }>;
-function useChangeEmailStart(): UseMutationResult<void, ApiError, { newEmail: string }>;
+function useRequestRecovery(): UseMutationResult<void, ApiError, { email: string }>;
+function useVerifyRecovery(): UseMutationResult<{ recovery_token: string; expires_in: number }, ApiError, { email: string; code: string }>;
+function useRequestRecoveryPhone(): UseMutationResult<void, ApiError, { recoveryToken: string; phone: string }>;
+function useVerifyRecoveryPhone(): UseMutationResult<TokenResponse, ApiError, { recoveryToken: string; code: string; deviceId?: string; deviceName?: string }>;
+function useRequestStepUp(): UseMutationResult<{ channel: "phone" | "email"; destination: string }, ApiError, void>;
+function useChangeEmailStart(): UseMutationResult<void, ApiError, { newEmail: string; otpCode?: string }>;
 function useChangeEmailVerify(): UseMutationResult<void, ApiError, { code: string }>;
-function useChangePhoneStart(): UseMutationResult<void, ApiError, { newPhone: string }>;
+function useChangePhoneStart(): UseMutationResult<void, ApiError, { newPhone: string; otpCode?: string }>;
 function useChangePhoneVerify(): UseMutationResult<void, ApiError, { code: string }>;
 function useMe(): UseQueryResult<User, ApiError>;                       // staleTime 5min
 function useSessions(): UseQueryResult<Session[], ApiError>;            // staleTime 0
@@ -331,7 +331,7 @@ Four route classes map directly onto backend enforcement (not just frontend conv
 
 | Class | Backend enforcement | Frontend middleware behavior |
 |---|---|---|
-| **Public** (landing, login, register, forgot-password, OAuth callback pages) | none | Redirect to app home if already authenticated (avoid showing login to a logged-in user) |
+| **Public** (landing, login, register, recover, OAuth callback pages) | none | Redirect to app home if already authenticated (avoid showing login to a logged-in user) |
 | **Protected** (dashboard, settings, sessions) | Bearer JWT required by the underlying endpoint | Redirect to `/login` if `authStore.status !== "authenticated"`; attempt silent refresh first (§14) before deciding to redirect |
 | **Capability-gated** (create/edit automation) | `403` with a `capabilityCodes` error if unmet | Protected, **plus** run the derived `OnboardingStep` check (§2.2) client-side before rendering the form, and handle the 403 fallback if it still occurs |
 | **Meta-only** (`/oauth/callback`, `/webhook/*`) | Not a Sendlo-authenticated caller at all | These are **not frontend routes to protect** — `/oauth/callback` is a page your frontend *does* own (to receive Meta's redirect and call the backend), but it must not require a Sendlo session to render, since the user's own session cookie/token might not even be present in that browser context (e.g. an in-app browser) |

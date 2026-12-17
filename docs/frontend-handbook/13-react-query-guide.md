@@ -44,7 +44,7 @@ site, or invalidation from a different file will silently miss it.
 | `qk.media(accountId, offset)` | 30s | 1 | The one genuinely paginated query in the app — see §13.2a |
 | `qk.templates` | 30s | 1 | |
 
-All **mutations** (login, register steps, OTP, password/email/phone change, automation create/update/
+All **mutations** (login, register steps, OTP, email/phone change, automation create/update/
 delete, Instagram connect/disconnect) use `retry: false` — see
 [Chapter 1](01-project-overview.md) and [Chapter 11](11-loading-states.md#116-retry-offline-and-slow-network)
 for why blind auto-retry on a mutation is unsafe in this API (OTP sends, brute-force windows, duplicate
@@ -74,11 +74,15 @@ function useLoginHistory() {
   return useQuery({ queryKey: qk.loginHistory, queryFn: auth.getLoginHistory, staleTime: 60_000 });
 }
 
-function useLogin() {
+function useRequestLoginCode() {
+  return useMutation({ mutationFn: auth.requestLoginCode, retry: false });
+}
+
+function useVerifyLoginCode() {
   const setTokens = useAuthStore((s) => s.setTokens);
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: auth.login,
+    mutationFn: auth.verifyLoginCode,
     retry: false,
     onSuccess: (tokens) => { setTokens(tokens); qc.invalidateQueries({ queryKey: qk.me }); },
   });
@@ -89,7 +93,7 @@ function useRegisterStart() {
   return useMutation({
     mutationFn: auth.registerStart,
     retry: false,
-    onSuccess: (data, vars) => start({ registrationId: data.registration_id, pendingChannel: vars.email ? "email" : "phone" }),
+    onSuccess: (data) => start({ registrationId: data.registration_id, pendingChannel: "phone" }),
   });
 }
 
@@ -111,16 +115,16 @@ function useRegisterAddIdentifier() {
   return useMutation({
     mutationFn: auth.registerAddIdentifier,
     retry: false,
-    onSuccess: (_data, vars) => setPendingChannel(vars.email ? "email" : "phone"),
+    onSuccess: () => setPendingChannel("email"),
   });
 }
 
-function useRegisterSetPassword() {
+function useRegisterComplete() {
   const setTokens = useAuthStore((s) => s.setTokens);
   const reset = useRegistrationStore((s) => s.reset);
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: auth.registerSetPassword,
+    mutationFn: auth.registerComplete,
     retry: false,
     onSuccess: (tokens) => { setTokens(tokens); reset(); qc.invalidateQueries({ queryKey: qk.me }); },
   });
@@ -141,22 +145,11 @@ function useGoogleUnlink() {
   return useMutation({ mutationFn: auth.googleUnlink, onSuccess: () => qc.invalidateQueries({ queryKey: qk.me }) });
 }
 
-function useForgotPassword() {
-  return useMutation({ mutationFn: auth.forgotPassword, retry: false });
-}
-
-function useResetPassword() {
-  return useMutation({ mutationFn: auth.resetPassword, retry: false });
-}
-
-function useChangePassword() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: auth.changePassword,
-    retry: false,
-    onSuccess: () => qc.invalidateQueries({ queryKey: qk.sessions }),
-  });
-}
+function useRequestRecovery() { return useMutation({ mutationFn: auth.requestRecovery, retry: false }); }
+function useVerifyRecovery() { return useMutation({ mutationFn: auth.verifyRecovery, retry: false }); }
+function useRequestRecoveryPhone() { return useMutation({ mutationFn: auth.requestRecoveryPhone, retry: false }); }
+function useVerifyRecoveryPhone() { /* same as useVerifyLoginCode, with auth.verifyRecoveryPhone */ }
+function useRequestStepUp() { return useMutation({ mutationFn: auth.requestStepUp, retry: false }); }
 
 function useChangeEmailStart() { return useMutation({ mutationFn: auth.changeEmailStart, retry: false }); }
 function useChangeEmailVerify() {
@@ -369,10 +362,10 @@ function useDeleteMessageTemplate() {
 
 | Mutation | Invalidates / updates |
 |---|---|
-| `useLogin`, `useRegisterSetPassword`, `useGoogleCallback` | `qk.me` |
+| `useVerifyLoginCode`, `useVerifyRecoveryPhone`, `useRegisterComplete`, `useGoogleCallback` | `qk.me` |
 | `useRefresh` (internal to `services/refresh.ts`, not a hook) | tokens only — **never** invalidate `qk.me` |
 | `useLogout`, `useRevokeAllSessions` | clear `authStore` + `queryClient.clear()` (everything) |
-| `useChangePassword` | `qk.sessions` |
+| `useChangePhoneVerify` | also `qk.sessions` (replacing a number signs other devices out) |
 | `useChangeEmailVerify`, `useChangePhoneVerify`, `useGoogleUnlink` | `qk.me` |
 | `useConnectInstagram` → OAuth round trip → callback screen | `qk.instagramStatus`, `qk.instagramAccounts` |
 | `useDisconnectInstagram` | `qk.instagramStatus`, `qk.instagramAccounts` |

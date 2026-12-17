@@ -1,5 +1,11 @@
 # Sendlo Admin Panel — Frontend Kickoff Prompt
 
+> **2026-12-15: superseded on sign-in.** The admin API now signs admins in with a code sent to their mobile number.
+> Everything below about login screens, forgot/reset password and forced password resets no longer matches the API; use
+> [Admin authentication](admin-frontend-integration/01-overview-and-auth.md) instead.
+> **Migrated:** Sendlo backend, website and mobile application.
+> **Not migrated and explicitly excluded:** Admin panel frontend and separate PHP landing-page CMS.
+
 > Copy everything below this line and hand it to whoever is building the Admin Panel frontend — a
 > dedicated web team, or an AI coding assistant pairing with one. It's written to be pasted as-is into a
 > kickoff doc, a Jira epic description, or the first message of an AI coding session. It is the Admin

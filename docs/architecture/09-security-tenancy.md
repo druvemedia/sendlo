@@ -86,11 +86,11 @@ a secret in the auth-service environment and must not be added to
 The SENDLO-BACKEND-DOC-AUDIT-1 repository audit (`ee0f90d`) verified these in source and recorded
 them as findings. Details and recommended actions are in
 [`docs/audits/backend-documentation-coverage.md` §5](../audits/backend-documentation-coverage.md#5-findings).
-None has been changed in code.
+Only F-01 has been changed in code since.
 
-- **Client IP is client-influenced** (uvicorn `--forwarded-allow-ips=*` + Nginx-appended
-  `X-Forwarded-For`), which weakens every IP-keyed rate limit (F-01).
-- **Access tokens are stateless.** Logout, revoke-all, password reset and admin suspension stop refresh,
+- **Client IP was client-influenced** (F-01). Fixed in code 2026-12-15, not yet deployed: Nginx overwrites
+  `X-Forwarded-For` and uvicorn trusts private ranges only ([runbook §6.3](../operations/runbook.md)).
+- **Access tokens are stateless.** Logout, revoke-all, account recovery and admin suspension stop refresh,
   not access tokens already issued, which live until `exp` (F-02).
 - **Webhook HMAC secrets are not fail-closed when empty** (F-07). **instagram/gmb `TOKEN_ENCRYPTION_KEY`
   default to a committed dev key with no production guard** (F-06). Only whatsapp-service rejects

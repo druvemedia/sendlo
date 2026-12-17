@@ -26,7 +26,7 @@ Related: [configuration reference](configuration-reference.md) ·
 | Workers | 33 | Listed with roles in [00-current-state §5](../architecture/00-current-state.md#5-background-workers) |
 
 - Every API container runs `uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers
-  --forwarded-allow-ips=*` (each service's `Dockerfile`). Read §6.3 before relying on client IPs.
+  --forwarded-allow-ips=<loopback and private ranges>` (each service's `Dockerfile`). Read §6.3 before relying on client IPs.
 - Workers reuse their service's image with a different `command:` (`python -m app.workers.<name>`).
 - Every app container `depends_on` Postgres, Redis and RabbitMQ being `service_healthy`. `auth-service`
   and `review-service` also wait for MinIO. `gmb-service` does **not**, even though its logo and post-image
@@ -127,6 +127,25 @@ No deployment automation exists in the repo; CI only runs tests (see
   → `404`; `POST /api/v1/auth/google/callback` with a bogus code → `502 EXTERNAL_SERVICE_ERROR` (route
   alive, Google reached, nothing written); a real web Google sign-in and `GET /api/v1/auth/me` showing
   `apple_linked: false`; container logs free of `Traceback`/`ERROR` for auth-service.
+
+### 3.2 OTP-only sign-in release
+
+Order, configuration checks and rollback: [OTP-only authentication §5](../auth/OTP_ONLY_AUTH_MIGRATION.md#5-rollout).
+
+**Blocked until the admin panel frontend is updated:** it is excluded from this change and was built for the password
+login, which this release answers with 410.
+
+**The only Super Admin has lost their phone.** Another Super Admin would use *Reset sign-in*. With nobody left to do that,
+clear the number in the database (needs approval and a second person; take the id from a `SELECT` first):
+
+```sql
+BEGIN;
+UPDATE admin.admin_users SET phone = NULL, phone_verified_at = NULL WHERE id = '<admin id>';  -- must report 1 row
+COMMIT;
+```
+
+They then enrol a new number with their email. If the old phone may be in someone else's hands, revoke that admin's rows
+in `admin.admin_sessions` in the same transaction. Not exercised against a real deployment.
 
 ## 4. RabbitMQ topology
 
@@ -229,18 +248,24 @@ creator/public deletion endpoint and the hosted page return 404.
     rule "enforcement on before deletion is enabled". Before an operation is created, and before every retry,
     admin-service asks all seven gated services (automation, instagram, notification, review, whatsapp, gmb,
     payment) `GET /api/v1/internal/account-restrictions/status`. It refuses — nothing locked, nothing deleted — unless
-    each one answers `enabled: true, ready: true`:
-    - enforcement disabled, or `ACCOUNT_RESTRICTION_ENFORCEMENT_ENABLED` **missing** (defaults to false) →
-      409 `RESTRICTION_ENFORCEMENT_INACTIVE`;
-    - snapshot unknown (auth-service unreachable for the gate), service unreachable, credential rejected, or
-      the probe route missing (an older deployment) → 503 `RESTRICTION_ENFORCEMENT_UNAVAILABLE`.
+    each one answers `enabled: true, ready: true` and lists every required worker as `ok` (see *Worker proof*):
+    - enforcement disabled in the API or in a worker, or `ACCOUNT_RESTRICTION_ENFORCEMENT_ENABLED` **missing**
+      (defaults to false) → 409 `RESTRICTION_ENFORCEMENT_INACTIVE`;
+    - snapshot unknown (auth-service unreachable for the gate), a worker that is stale, missing or not ready, service
+      unreachable, credential rejected, or the probe route missing (an older deployment) →
+      503 `RESTRICTION_ENFORCEMENT_UNAVAILABLE`.
     The refusal is audited (`user.hard_delete_refused`, `reason` = the error code).
   - **Sequence:** preflight → `auth-service:deletion-lock` → `account-restrictions:propagation` → cleanup →
-    identity. Propagation waits until *lock time + the largest `ACCOUNT_RESTRICTION_REFRESH_SECONDS` reported
-    + 5 s* (so every process of every gated service has refreshed past the lock; at most 120 s, else it fails),
-    then requires every service to report the user `RESTRICTED`. A hard delete therefore takes at least ~20 s
-    with the default 15 s refresh. If the lock found no identity (`user_found: false`) the wait is skipped;
-    enforcement is still required.
+    identity. Propagation waits until *lock time + the longest `ACCOUNT_RESTRICTION_MAX_STALENESS_SECONDS` any API
+    process or worker reported + 15 s* (audit AD-06; at most 120 s, else it fails), then requires every service to
+    confirm enforcement again and report the user `RESTRICTED`. The staleness, not the refresh time, is the bound: a
+    process that can't reach auth-service keeps using its old copy that long. The 15 s cover an outside call that was
+    already running when the copy expired, and small clock differences. A hard delete therefore takes **at least ~75 s**
+    with the defaults. If the lock found no identity (`user_found: false`) the wait is skipped; enforcement is still
+    required.
+  - **The request is slow.** Nginx allows it 300 s (`infra/nginx/conf.d/sendlo.conf`). A proxy in front of Nginx may
+    give up earlier (504). Don't start another hard delete then: the operation goes on; a second start is refused (409)
+    and names it. Follow it with `GET /api/v1/admin/operations/{id}`.
   - **Lock first:** `auth-service:deletion-lock` sets `users.deletion_requested_at` (the same restriction a
     self-service request sets: login, refresh and JWT-loaded auth routes refused; the user enters every
     service's restricted set) and revokes all sessions. It deletes nothing and is idempotent. Every other
@@ -314,9 +339,74 @@ creator/public deletion endpoint and the hosted page return 404.
       downgrades drop the new tables; old code never reads them).
     - Turning `ACCOUNT_RESTRICTION_ENFORCEMENT_ENABLED` off in any of the seven makes every hard delete and every
       worker pass refuse (409 / `RESTRICTION_ENFORCEMENT_INACTIVE`) — it never lets one run unprotected.
+- **Worker proof (audit AD-03).** A worker is its own container and reads the enforcement flag when it starts, so the
+  API's answer proves nothing about it. Every gated worker writes a row to `<schema>.account_restriction_worker_status`
+  every 15 s: its own flag, whether its gate is ready, the enforcement version of its code, its maximum staleness. The
+  status probe returns `workers[]` with a `state` for each:
+
+  | State | Meaning | What to do |
+  |---|---|---|
+  | `ok` | enforcing, ready, heard from within 60 s | — |
+  | `disabled` | the worker runs with enforcement off | set the flag, recreate **that** container |
+  | `stale` | no report for over 60 s | check the worker. Most workers have no stop handler, so a redeploy kills them and leaves the old container's row: deletions and new requests are refused until it goes, up to 15 minutes after its last report. To end that sooner, see *Recovery: leftover row of a replaced worker* below |
+  | `missing` | never reported, or stopped cleanly | start the worker |
+  | `outdated` | runs code from before the current enforcement version | redeploy the worker |
+  | `not_ready` | it can't get a fresh restricted set | check auth-service from that container |
+  | `unavailable` | the service couldn't read the table | migration missing, or database trouble |
+
+  With several replicas the worst one counts. Required workers are listed in
+  `sendlo_shared.account_restriction_workers.REQUIRED_WORKERS`; a test compares that list with `docker-compose.yml`.
+  A worker that isn't needed in an environment still blocks deletions there: that is intended.
+  - **Wrong address.** The answer's `service` must be exactly the service that was asked. Otherwise the check refuses
+    (`does not identify itself as …; check <NAME>_SERVICE_URL`): correct that URL in auth-service and admin-service.
+  - **Recovery: leftover row of a replaced worker.** Waiting also works: the running worker removes the row once it is
+    15 minutes old. Restarting the same container instead of recreating it leaves no such row. To recover sooner:
+    1. **Identify the service.** The refusal names service and worker, e.g. `payment-service has workers …
+       (subscription_worker=stale)`: in admin-service's answer, or in auth-service's log under
+       `account_deletion.enforcement_unconfirmed`. The schema is that service's `POSTGRES_SCHEMA` (`automation`,
+       `instagram`, `notification`, `whatsapp`, `gmb` or `payment`; review-service has no required worker).
+    2. **List the rows.** `instance_id` starts with the container's hostname, by default its short container ID:
+
+       ```sql
+       SELECT instance_id, enforcement_enabled, ready, enforcement_version, service_version, started_at,
+              now() - heartbeat_at AS age
+       FROM payment.account_restriction_worker_status WHERE worker = 'subscription_worker' ORDER BY heartbeat_at;
+       ```
+    3. **Confirm the old container is gone:** `docker ps -a --filter id=<hostname from instance_id>` lists nothing, on
+       every host that runs this worker. If it is still there, stop and remove it first: it may be hung and still act
+       on an old snapshot.
+    4. **Remove only that row.** The age condition (60 s, `STALE_AFTER_SECONDS`) protects a worker that still reports:
+
+       ```sql
+       DELETE FROM payment.account_restriction_worker_status
+       WHERE worker = 'subscription_worker' AND instance_id = '<old instance_id>'
+         AND heartbeat_at < now() - interval '60 seconds';
+       ```
+
+       Expect `DELETE 1`. `DELETE 0` means the ID is wrong or that worker still reports: go back to step 2.
+    5. **Verify the replacement.** Step 2 now shows only the new container's `instance_id`, with `enforcement_enabled`
+       and `ready` true, `enforcement_version` equal to `ENFORCEMENT_VERSION` in the deployed code, the expected
+       `service_version`, and an age under 60 s that drops back about every 15 s.
+    6. **Retry.** `GET /api/v1/internal/account-restrictions/status` of that service, with the internal credential, must
+       show its own name in `service`, `enabled` and `ready` true, and every entry in `workers[]` as `ok`. Then repeat
+       the refused request; the deletion worker tries again by itself on its next pass.
+
+    Deleting a row never replaces a worker. If no worker is running, its state becomes `missing` instead of `stale` and
+    deletions stay refused. Never insert or update a row by hand: that would claim enforcement nobody confirmed.
+  - Migrations (all additive, run **before** the new code): automation `f1a6c8e3b2d7`, gmb `f2b7d9e4c3a8`, instagram
+    `f3c8e1a5d4b9`, notification `f4d9a2b6e5c1`, review `f5e1b3c7a6d2`, whatsapp `f6a2c4d8b7e3`, payment
+    `f7b3d5e9c8a4`. Without its table a worker keeps working and logs
+    `account_restriction.worker_status_not_written`; deletions are refused.
+  - Deploy all seven services and their workers before admin-service and auth-service. The other way round, both
+    refuse until the services report their workers.
+- **New requests need enforcement (audit AD-05).** auth-service asks the same seven services before it accepts a
+  **new** deletion request. If one doesn't confirm, the answer is 503 `TEMPORARILY_UNAVAILABLE` ("Account deletion is
+  temporarily unavailable"), the same for everyone and without naming a service; the reason is logged as
+  `account_deletion.enforcement_unconfirmed` (alert on it). Codes, status, cancelling and an already open request don't
+  depend on it. auth-service needs the seven `*_SERVICE_URL` settings; their defaults are the Compose names.
 - **Self-service worker preflight (H1 / M-B).** Before moving any APPROVED request to DELETING, and before
   running any cleanup step, each worker pass asks the same seven services the same status probe as the hard delete
-  (as `system:account-deletion-worker`). Unless every one answers `enabled: true, ready: true`, **neither** runs
+  (as `system:account-deletion-worker`). Unless every one confirms, its workers included, **neither** runs
   that pass: the request stays APPROVED (its 7-day cancellation window is unchanged) and an existing DELETING
   operation keeps its steps as they are. Refusal reasons: disabled or setting missing →
   `RESTRICTION_ENFORCEMENT_INACTIVE`; not ready, unreachable, 401, an old deployment without the probe (404) or
@@ -444,9 +534,14 @@ creator/public deletion endpoint and the hosted page return 404.
   Google identity creates a NEW account row) and cancels future automation; it deletes only OAuth
   state. `review-service` deactivates collection; `review-service:historical-retention` verifies and
   records. Nothing in either service is deleted. The auth identity step still runs last.
-  - gmb-service's step result `left_on_google.description_fixes` (H1) counts business descriptions written
-    by Sendlo fixes: `applied`, `accepted_pending_google`, `outcome_unknown`. `outcome_unknown` is never
-    resolved by the deletion (the write may or may not have been applied); the descriptions stay on Google.
+  - gmb-service's step result `left_on_google.description_fixes` (H1) and `.services_fixes` (audit AD-08) count
+    business descriptions and services written by Sendlo fixes: `applied`, `accepted_pending_google`,
+    `outcome_unknown`. `outcome_unknown` is never resolved by the deletion (the write may or may not have been
+    applied); the content stays on Google.
+  - `credentials_destroyed` counts account rows **read back** without credentials; if one isn't, the step fails
+    (`CREDENTIALS_NOT_CLEARED`) and can be retried. `retained.objects` says what happens to stored files later: logos
+    and never-published photos stay; copies of published or removed photos, and post images, are still deleted by their
+    usual sweeps.
   - `POST /gmb/oauth/connect`, the OAuth callback, location discovery and enabling, and automation
     settings / consent grants refuse a restricted account (H1.3 / H-1): one with an open request, one locked
     by a hard delete, and one deleted within the tombstone window. They only bite while gmb-service has
@@ -520,6 +615,108 @@ creator/public deletion endpoint and the hosted page return 404.
   due. A fix approved against a value another possibly-applied fix replaced goes `STALE` `base_superseded` with no
   Google call. Details: [staging runbook §3.1](gmb-services-fix-staging-runbook.md#31-one-write-per-location-at-a-time-enforced-p372).
 
+### 5.3 Instagram token refresh (`token-refresh-worker`)
+
+Changed in code 2026-12-15, not deployed yet. Older deployments disconnect the creator on **any** failed refresh.
+
+The worker renews tokens that expire within 10 days, once an hour. What a failure does:
+
+| Failure | Meaning | Effect on the account |
+|---|---|---|
+| `temporary` | No answer (DNS, refused, reset, timeout), HTTP 408, 429 or 5xx, `is_transient`, or Meta code 1, 2, 4, 17, 32, 341, 368 or 613 | Stays connected, token kept, retried |
+| `reauth_required` | Meta code 10, 102, 190 or 200-299 | Disconnected; the creator has to reconnect |
+| `unknown` | Anything else, including errors about Sendlo's own Meta app and unreadable answers | Stays connected, token kept, retried, **reported at once** |
+
+- **Retries:** 30 minutes, doubling up to 6 hours, plus up to 25% jitter. `Retry-After` is honoured up to a day.
+  Retries happen on the hourly poll. After 8 attempts (about 30 hours) the account needs attention and is tried once
+  a day, until 14 days after the first failure. Then the worker stops trying.
+- **Outages:** five temporary failures in a row end the pass. An app-wide rate limit pauses every account.
+
+**Alert on `token_refresh.needs_attention`** (level ERROR). It carries `instagram_account_id`, `failure`, `status`,
+`error_code`, `attempts`, `next_attempt_at` (`null`: no more attempts) and `token_expires_at`. The account has until
+`token_expires_at`; after that its automations fail although it still shows as connected. If many accounts report the same
+`unknown` code at once, check the Meta app itself before anything else.
+
+Retry state is in Redis, one key per account, removed after a successful refresh or after 30 days:
+
+```bash
+docker compose exec redis redis-cli --scan --pattern 'instagram_token_refresh:retry:*'
+docker compose exec redis redis-cli get instagram_token_refresh:retry:<account id>
+# After fixing the cause: forget the failures, so that the next poll tries again.
+docker compose exec redis redis-cli del instagram_token_refresh:retry:<account id>
+```
+
+Losing these keys is harmless: the backoff starts over.
+
+### 5.4 GMB photos and Google disconnects (audit PH-01, PH-02, PH-05, XS-01, XS-03)
+
+- **Migrations** (gmb, run **before** the new code, in this order): `a4c9e1f7b2d6` replaces the photo duplicate index
+  (builds the new one, then drops the old; brief write lock on `gmb_location_photos`), then `b8d3f6a1c5e9` adds six
+  columns and a partial index to `gmb_accounts` (no rewrite). The downgrade of `a4c9e1f7b2d6` stops without changes once
+  a file has been uploaded again; which photo record to delete is then an owner decision.
+- **Pending Google revocations.** A disconnect whose revocation Google didn't confirm keeps its tokens (unused,
+  `connected=false`) and is retried by `gmb-review-sync-worker` at the start of each pass, back-off 1 min doubling to
+  6 h, without end. Logs: `gmb_account.revoke_failed` (per attempt), `gmb_account.credentials_removed`,
+  `gmb_account.revocation_retry_failed`. Count: `SELECT count(*), max(revocation_attempts) FROM gmb.gmb_accounts WHERE
+  revocation_requested_at IS NOT NULL;`. A reconnect cancels the retry. Accounts disconnected before this release are
+  **not** revoked by it; their stored tokens stay until a separately approved clean-up.
+- **Reconnect during a revocation (Task 9B).** Each connect raises `credential_generation`; a revocation and its retries
+  act only for the generation they were created for (`gmb_account.stale_revocation_skipped` /
+  `gmb_account.stale_revocation_dropped` otherwise). A reconnect that may overlap a revocation (one still due, or one
+  sent to Google up to 2 minutes before the connect flow began, or later) first checks the new grant with
+  Google (its refresh token, or its access token when Google issued no refresh token): `gmb_account.reconnect_grant_confirmed`, or `gmb_account.reconnect_refused` and the callback redirects with
+  `token_exchange_failed`; the owner connects again and that works. Google may end the whole grant when it revokes,
+  which is why the check exists.
+- **Ownership change.** Logged as `gmb_account.ownership_changed` with counts per kind of stopped work.
+- **Photo store.** `gmb_photo.storage_unavailable` means MinIO couldn't be read; the photo is retried and fails
+  (retryable) after `GMB_LOCATION_PHOTO_MAX_ATTEMPTS`. The worker stops waiting after 30 s, but the read itself keeps a
+  thread of the process's default thread pool until the MinIO client gives up (300 s per attempt, up to 6 attempts) —
+  see §5.5 for what that means during a long outage.
+
+### 5.5 GMB work left by ownership changes before Task 9 (Task 9B)
+
+Before Task 9 a Google account reconnected by another Sendlo user kept the previous owner's consents, automatic modes,
+series, scheduled posts, audit schedules, queued audits and photo uploads. Sendlo has no record of past owners; such
+work is recognised by who authorised or created it not being the account's current owner.
+
+- **What already can't run** (no data changed until a worker meets the item):
+  - audit schedule: pauses (`LOCATION_UNAVAILABLE`) instead of queuing an audit;
+  - queued or running audit: ends `FAILED` / `ownership_changed` before any Google or AI call, which also frees the
+    location for the new owner's own audit;
+  - post series: pauses with `paused_reason` `OWNERSHIP_CHANGED` and generates nothing; the new owner can't resume it
+    (they can create their own);
+  - reply and post consents: ignored (only the current owner's count), so nothing is replied to or approved
+    automatically;
+  - queued photo: ends `FAILED` / `OWNERSHIP_CHANGED` before Google is called;
+  - scheduled post: ends `FAILED` / `OWNERSHIP_CHANGED` at fire time, before Google is called;
+  - fixes: the executor has always refused another user's fix (`ownership_changed`).
+- **Dry-run report** (read-only: the transaction is `READ ONLY` and rolled back):
+  `python -m app.scripts.ownership_history_report [--details]` in a gmb-service container. Prints JSON with, per
+  affected account, the current owner, the other user ids found and counts by kind (`reply_consents`, `post_consents`,
+  `audit_schedules`, `audits`, `photos`, `post_schedules`, `post_series`, `series_occurrences`, `audit_fixes`,
+  `automatic_replies_without_owner_consent`, `automatic_posts_without_owner_consent`); `--details` adds every item id.
+  Running it against production needs approval like any production access.
+- **Proposed clean-up — not to be run without the owner's explicit, written approval of the account list:**
+  1. The owner (with legal where personal data is involved) decides first whether the previous owners' history is
+     kept, handed to the new owner or erased. Nothing below decides that; it only ends pending work.
+  2. Take a database backup. Run the report with `--details` and keep its output as the record.
+  3. The owner approves the list of `gmb_account_id`s (and may exclude kinds).
+  4. For each approved account, in one transaction, under a lock on its `gmb_accounts` row, and only for rows
+     whose user/creator/grantor is not the current owner: revoke unrevoked consents (`revoked_at` now,
+     `revoked_by_user_id` NULL); set automatic reply/post modes back to approval where the current owner has no
+     consent; cancel `ACTIVE`/`PAUSED` series and their open occurrences except `PUBLISHING`; cancel `SCHEDULED` post
+     schedules; cancel `ACTIVE`/`PAUSED` audit schedules and withdraw their `QUEUED` run; fail `QUEUED` photos
+     (`OWNERSHIP_CHANGED`). The same statements as `ownership_transition.stop_previous_owner_work`, with the extra
+     owner condition. No row is deleted.
+  5. Run the report again; the cleaned kinds must show 0 for those accounts.
+  Out of scope: published content, what the new owner can see, tokens of accounts disconnected before Task 9.
+- **Long MinIO outage** (measured 2026-12-17 against a paused disposable MinIO). Each read keeps a default-pool
+  thread (min(32, CPUs + 4); 20 on a 16-CPU host) for as long as the MinIO client waits: 300 s per attempt, 6 attempts,
+  about 30 minutes. The photo worker stops waiting after 30 s, the API's photo preview and upload don't stop waiting.
+  With the pool full, the event loop and requests that need no new connection stay fast, but name lookups (so new
+  database and Google connections) in that process wait until MinIO answers. Once it answers, everything recovers
+  within a second. Changing the MinIO client's timeouts needs its own impact analysis and approval.
+
 ## 6. Cross-cutting behaviour on-call should know
 
 ### 6.1 Request IDs and logs
@@ -538,7 +735,7 @@ creator/public deletion endpoint and the hosted page return 404.
 
 | Dependency down | Effect |
 |---|---|
-| RabbitMQ | Outbox-based publishers (webhook, payment, review) keep accepting writes and catch up later. **auth-service publishes inside the request**, so registration completion, login, Google sign-in, password and identifier changes return `500` until the broker is back. A failed `register/set-password` rolls back the user insert, but the Redis registration session is already deleted, so the user must restart registration. |
+| RabbitMQ | Outbox-based publishers (webhook, payment, review) keep accepting writes and catch up later. **auth-service publishes inside the request**, so registration completion, login, Google sign-in, recovery and identifier changes return `500` until the broker is back. A failed `register/complete` rolls back the user insert, but the Redis registration session is already deleted, so the user must restart registration. |
 | Redis | IP rate limits, OTP issuance/verification, registration sessions, capability/entitlement caches and event idempotency locks all depend on it. Auth registration, OTP and rate-limited routes fail. |
 | MinIO | Avatar, business-image, GMB logo and post-image uploads fail. Already-stored public images are served by Nginx straight from MinIO, so they also fail. |
 | Google / Meta / Razorpay / AI providers | The owning feature fails, usually as `502 EXTERNAL_SERVICE_ERROR`. GMB AI chains can exceed the 30 s Nginx proxy timeout on `/api/v1/gmb` (§6.4). |
@@ -548,17 +745,26 @@ creator/public deletion endpoint and the hosted page return 404.
 - All route-level rate limits use `sendlo_shared.redis.build_rate_limit_dependency`, keyed by
   `{scope}:{client_ip}`. That is **per client IP, not per user**, including the GMB limits some docs call
   "per user".
-- uvicorn runs with `--forwarded-allow-ips=*`. With that setting it takes the **left-most**
-  `X-Forwarded-For` entry as the client IP. Nginx *appends* `$remote_addr` (`$proxy_add_x_forwarded_for`),
-  so a value the client sends itself stays left-most. **IP-scoped limits and logged client IPs (sessions,
-  login attempts, OTP per-IP daily caps) are therefore client-influenced.** Per-identifier limits (login
-  failures per identifier, OTP cooldown and daily cap per identifier) are not affected. Recorded as finding
-  F-01 in the [coverage audit](../audits/backend-documentation-coverage.md#5-findings); the fix is a config
-  change and needs approval.
+- **How the client IP is found** (changed in code 2026-12-15, not deployed yet; finding F-01). Nginx takes the address
+  from the proxy in front of it only when that proxy has a loopback or private address, then *overwrites*
+  `X-Forwarded-For` with the result. uvicorn trusts the header only from loopback and private ranges. A value the
+  client sends is ignored. Deployments older than that release use
+  the left-most, client-sent entry.
+- **This holds only if port 8010 cannot be reached from outside** other than through the TLS proxy. If a CDN with public
+  addresses is put in front, add its ranges to `set_real_ip_from` in `infra/nginx/conf.d/sendlo.conf`; otherwise
+  all visitors share the CDN's addresses and its rate-limit buckets.
 - Mobile users behind carrier-grade NAT share one public IP, so they share IP-scoped buckets.
 
 ### 6.4 Nginx
 
+- **URLs in logs** (changed in code 2026-12-16, not deployed yet). The access log keeps its format, but a URL or referrer
+  is cut where its query string starts: `"GET /api/v1/oauth/callback?<redacted> HTTP/1.1"`. Query strings carry OAuth
+  codes, session tokens and phone numbers. To trace one request, use its `X-Request-ID` in the service logs.
+- The error log can't be redacted: it quotes the whole request. It is therefore silenced (`emerg`) for `/api/v1/auth/`,
+  `/api/v1/oauth/`, `/api/v1/gmb/oauth/`, `/api/v1/webhook`, `/api/v1/admin`, `/api/v1/r` and the WhatsApp stream. There,
+  read upstream failures from the access log: 502 with `uct="-"` is a refused connection, 504 a timeout. Unknown paths are
+  no longer reported to it either (`log_not_found off`).
+- The TLS proxy in front of this Nginx writes its own access log, which this configuration doesn't control.
 - Default `proxy_read_timeout` is 30 s. `/api/v1/r` (90 s) and `/api/v1/whatsapp/realtime/stream`
   (3600 s) override it. `/api/v1/gmb` does not, although its synchronous AI calls can take longer, so a
   `504` can arrive while the work still completes upstream.
@@ -579,6 +785,7 @@ creator/public deletion endpoint and the hosted page return 404.
 | Messages piling up in a `*.dlq` | The consumer's logs for `rabbitmq.consume.handler_failed` with the same correlation id. Fix the cause, then move messages back to the main queue (RabbitMQ management UI "Move messages" or shovel). The idempotency lock was released on failure, so a replay will be processed. |
 | Creator gets `403 EMAIL_NOT_VERIFIED`/`PHONE_NOT_VERIFIED`/… on `/automation/*` right after verifying | `capability-cache-consumer` lag or DLQ. Recovery: `rebuild_capability_cache` (§1). |
 | WhatsApp send stuck `QUEUED`/`SENDING` | `whatsapp-outbound-worker` heartbeat and logs. Stale `SENDING` claims become `UNKNOWN` by design (see [integration ch12](../frontend-integration/12-whatsapp-service.md)). |
+| An Instagram account disconnected by itself | `token_refresh.failed` with `failure: reauth_required` and Meta's `error_code` in the `token-refresh-worker` logs (§5.3). The creator has to reconnect. |
 | GMB scheduled post/series did not fire | `gmb-post-schedule-worker` / `gmb-post-series-worker` logs. Check `GMB_POST_AUTO_APPROVAL_ENABLED` and the location's Content-expiry margin (configuration reference). |
 | A GMB description fix stays `UNKNOWN` / `ACCEPTED_PENDING_GOOGLE` | Expected while Google decides (§5.2). Check `gmb-fix-worker` logs for the fix id; never re-send it by hand. |
 | All authenticated calls to one service return 401 | That service's `JWT_*` settings differ from auth-service's ([configuration reference §3](configuration-reference.md#3-settings-that-must-agree-across-services)). |

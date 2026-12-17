@@ -5,22 +5,19 @@ markers for anything the generic brief expects but this backend doesn't support 
 [Chapter 18](18-not-implemented.md) for the full explanation of each).
 
 ## Authentication
-- [ ] Registration start (email path)
-- [ ] Registration start (phone path)
-- [ ] Registration resend OTP (+ 60s cooldown UI)
-- [ ] Registration verify OTP (both `next_step` branches)
-- [ ] Registration add missing identifier
-- [ ] Registration set password (account creation + auto-login)
-- [ ] Login (email identifier)
-- [ ] Login (phone identifier)
-- [ ] Login brute-force lock UI (429, 15-min window)
+- [ ] Registration start (name + mobile number)
+- [ ] Registration resend code (+ 60s cooldown UI)
+- [ ] Registration verify code (both `next_step` values; 409 `ACCOUNT_EXISTS`)
+- [ ] Registration add email (and replace a mistyped one)
+- [ ] Registration complete (account creation + auto-login)
+- [ ] Login: mobile number, then code (same message for known and unknown numbers)
+- [ ] Code errors: wrong, expired, five checks used, cooldown, 24-hour limit
+- [ ] Account recovery by email, ending signed in with a new number
+- [ ] Step-up code for email/phone change (403 `REAUTHENTICATION_REQUIRED`)
 - [ ] Google Sign-In (new account)
 - [ ] Google Sign-In (auto-link to existing verified account)
 - [ ] Google Sign-In (409 — existing unverified account conflict)
 - [ ] Google unlink (+ both 422 preconditions)
-- [ ] Forgot password (enumeration-safe messaging)
-- [ ] Reset password (session-wide revoke understood, no tokens returned)
-- [ ] Change password (current-session-survives behavior)
 - [ ] Change email (start + verify, 10-min pending TTL)
 - [ ] Change phone (start + verify, 10-min pending TTL — this is the Google-signup completion path)
 - [ ] Refresh (token rotation, always-overwrite-both-tokens)

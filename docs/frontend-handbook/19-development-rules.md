@@ -102,8 +102,8 @@ architectural boundaries**, not whitespace.
 
 ## 19.9 Accessibility
 
-- The OTP input, password strength checklist, and capability-gate onboarding flow are on the **critical
-  path for every single user** — these three components in particular must be fully keyboard-navigable
+- The OTP input and the capability-gate onboarding flow are on the **critical
+  path for every single user** — these two components in particular must be fully keyboard-navigable
   and screen-reader-labeled; treat their accessibility bugs as high-priority, not polish.
 - Every icon-only button (revoke session, disconnect account, delete automation) needs an accessible
   label distinct from its visual icon.

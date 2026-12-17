@@ -9,7 +9,7 @@ automatically, with no human in the loop after the rule is configured.
 
 From a frontend engineer's perspective, the whole product surface is three things:
 
-1. **Get the user authenticated** (email/phone + password, or Google).
+1. **Get the user authenticated** (a code sent to their mobile number, or Google).
 2. **Get the user's Instagram account connected** (OAuth against Meta).
 3. **Let the user manage automation rules** (create/edit/delete keyword → DM rules).
 
@@ -169,7 +169,7 @@ client app under either topology.
 - **One account type.** There is no admin/staff/creator role distinction anywhere in the system — every
   authenticated user is the same kind of principal. There is no "role" field to branch UI on.
 - **A capability gate**, not a subscription/plan gate, controls access to automation features: the
-  account must have a verified email, a verified phone, a password or linked Google account, and (by
+  account must have a verified email, a verified phone, a way to sign in, and (by
   default) a connected Instagram account. This is enforced server-side on every automation-service
   request and must be mirrored in your onboarding UI — see [Chapter 4 §Capability Gates](04-authentication-guide.md#capability-gates).
 
@@ -224,7 +224,7 @@ Your API layer should have exactly one place that unwraps this envelope (see
 
 | Service | What it owns, from your app's point of view |
 |---|---|
-| `auth-service` | Registration (OTP-first, dual-identifier), login (password/Google), tokens, sessions, password/email/phone change, profile (`GET /me`) |
+| `auth-service` | Registration (OTP-first, dual-identifier), login (mobile code/Google), account recovery, tokens, sessions, email/phone change, profile (`GET /me`) |
 | `instagram-service` | Instagram OAuth connect flow (now **Instagram Login**, not Facebook Login for Business — see below), connection status, list/disconnect/refresh-profile connected accounts, and a synced media library (posts/reels) |
 | `automation-service` | Full CRUD on automation rules (keyword → DM), gated behind the capability check; plus a standalone, non-gated message-template library (not yet cross-referenced by automations); **plus a full multi-step workflow-builder engine** (SEND_DM / PUBLIC_REPLY / HIDE_COMMENT / WAIT_FOR_MESSAGE steps, executed by instagram-service) — see [`../WORKFLOW_ENGINE_INTEGRATION.md`](../WORKFLOW_ENGINE_INTEGRATION.md), a separate document one level up from this handbook |
 | `payment-service` | **Real, implemented billing** — plan listing, Razorpay checkout (one-time orders and recurring subscriptions), subscription cancel/resume, payment history, invoice history. See [Chapter 5](05-api-integration-guide.md) for the full endpoint reference. |

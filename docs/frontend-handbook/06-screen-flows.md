@@ -1,5 +1,8 @@
 # 6. Complete Screen Flow
 
+> **Updated 2026-12-15:** people sign in with a code sent to their mobile number; passwords are gone. Contract:
+> [Authentication](../frontend-integration/01-authentication.md).
+
 This chapter walks the entire app screen-by-screen, in the order a real user encounters them. For each
 screen: which APIs it calls, what state updates, where it navigates, and how it handles loading/errors/
 caching/permissions.
@@ -15,10 +18,9 @@ flowchart TD
     SilentRefresh -- fail --> Login
 
     Login -- "no account" --> Register
-    Login -- success --> CapabilityCheck
-    Register --> Otp --> AddIdentifier -.-> Otp
-    Register --> SetPassword --> CapabilityCheck
-    Login -- "forgot password" --> ForgotPassword --> ResetPassword --> Login
+    Login --> LoginCode --> CapabilityCheck
+    Register --> PhoneCode --> AddEmail --> EmailCode --> Complete --> CapabilityCheck
+    Login -- "lost your number" --> Recover --> CapabilityCheck
 
     CapabilityCheck{"email_verified? phone_verified?\nhas_credential? instagram connected?"}
     CapabilityCheck -- "email not verified" --> VerifyEmail --> CapabilityCheck
@@ -52,39 +54,35 @@ flowchart TD
 - **Navigation**: → Login or → Register.
 - Purely static/marketing content — no backend dependency.
 
-## 6.4 Register → OTP → (Add Identifier → OTP) → Set Password
+## 6.4 Register → phone code → email → email code → done
 
-Covered in full in [Chapter 4 §4.2](04-authentication-guide.md#42-registration--otp-first-dual-identifier)
-and [Chapter 5](05-api-integration-guide.md#registration). Screen-by-screen:
+Flow: [Chapter 4 §4.2](04-authentication-guide.md#42-registration--otp-first-dual-identifier). Contract:
+[API reference](../frontend-integration/02-api-reference.md#registration).
 
-| Screen | Calls | On success | Loading | Errors shown inline |
-|---|---|---|---|---|
-| `RegisterScreen` | `POST /register/start` | → `OtpScreen` | Button spinner | Duplicate identifier (409), validation (422), rate limit (429) |
-| `OtpScreen` | `POST /register/verify-otp`, `POST /register/resend-otp` | → `AddIdentifierScreen` or `SetPasswordScreen`, per `next_step` | Button spinner; resend button disabled during 60s countdown | Wrong/expired code (401), too many attempts (429) |
-| `AddIdentifierScreen` | `POST /register/add-identifier` | → `OtpScreen` (loop) | Button spinner | Duplicate (409), validation (422) |
-| `SetPasswordScreen` | `POST /register/set-password` | → Dashboard (via capability check) | Button spinner | Weak password (422) |
+| Screen | Calls | On success | Errors shown inline |
+|---|---|---|---|
+| `RegisterScreen` (name, phone) | `POST /register/start` | → phone code | Malformed phone (422), limits (429) |
+| Code screen | `POST /register/verify-otp`, `/register/resend-otp` | → `AddEmailScreen`, or complete, per `next_step` | Wrong/expired code (401), five checks used (429), already has an account (409) |
+| `AddEmailScreen` | `POST /register/add-identifier` | → email code | Malformed email (422), limits (429) |
+| Completing | `POST /register/complete` | → Dashboard (via capability check) | Registration expired (404): start again |
 
-**Caching**: none of these are cached resources — pure mutations against ephemeral Redis-backed state.
-**Permissions**: none required (unauthenticated flow).
+Buttons show a spinner; the resend button is disabled for 60 s. Nothing here is cached. No permissions required.
 
 ## 6.5 Login
 
-- **Calls**: `POST /auth/login`, then `GET /auth/me` on success.
+- **Calls**: `POST /auth/login/otp/request`, then `POST /auth/login/otp/verify`, then `GET /auth/me`.
 - **State updates**: `authStore.setTokens`; seed `qk.me`.
-- **Navigation**: → the **capability check** (a route guard, not a visible screen — see
-  [Chapter 14](14-navigation-guide.md)), which redirects further based on `GET /me` +
-  `GET /instagram/status`.
-- **Loading**: button spinner.
-- **Errors**: inline banner for `401`/`429` (see [Chapter 10](10-error-handling.md)).
-- **Links off this screen**: "Forgot password?" → `ForgotPasswordScreen`; "Sign in with Google" →
-  Google flow → `POST /google/callback`; "Create an account" → `RegisterScreen`.
+- **Navigation**: phone screen → code screen → the **capability check** (a route guard, not a visible screen — see
+  [Chapter 14](14-navigation-guide.md)), which redirects further based on `GET /me` + `GET /instagram/status`.
+- **Errors**: inline, see [Chapter 10](10-error-handling.md).
+- **Links off this screen**: "Lost access to your number?" → `RecoverScreen`; "Sign in with Google" → Google flow →
+  `POST /google/callback`; "Create an account" → `RegisterScreen`.
 
-## 6.6 Forgot Password → Reset Password
+## 6.6 Recover the account
 
-- `ForgotPasswordScreen` calls `POST /password/forgot`, always shows the same success message, then
-  navigates to `ResetPasswordScreen` (passing the `identifier` along so the user doesn't retype it).
-- `ResetPasswordScreen` calls `POST /password/reset` with `{identifier, code, new_password}`. On
-  success (no tokens returned) → `LoginScreen` with a "password reset, please log in" toast.
+Email → code → new mobile number → code → signed in (`POST /recovery/request`, `/verify`, `/phone/request`,
+`/phone/verify`). Keep `recovery_token` in memory only. `401 RECOVERY_SESSION_INVALID` → start again from the email.
+Always show the same message after the first step.
 
 ## 6.7 Capability-check gate (not a visible "screen" — a routing guard)
 
@@ -94,7 +92,7 @@ and `GET /instagram/status` (fresh, `staleTime: 0`) and routes to the **first** 
 1. `email_verified === false` → `VerifyEmailScreen` *(rare in practice — see note below)*
 2. `phone_verified === false` → `VerifyPhoneScreen` (the standard destination for a fresh Google
    signup — reuses `phone/change/start` + `phone/change/verify`)
-3. no password and no linked Google → `SetPasswordScreen` (reused from registration)
+3. *(no separate step: a verified phone is also a way to sign in)*
 4. Instagram not connected → `ConnectInstagramScreen`
 5. Instagram token expired → `ReconnectInstagramScreen` (same screen as #4, different copy)
 6. all satisfied → `DashboardScreen`
@@ -196,7 +194,7 @@ and `GET /instagram/status` (fresh, `staleTime: 0`) and routes to the **first** 
 - **Calls**: `GET /me`, `PATCH /me` (name), `POST /me/avatar` (upload/replace picture),
   `DELETE /me/avatar` (remove picture) — see
   [Chapter 5](05-api-integration-guide.md#patch-authme--profile-management).
-- **Actions from here**: → Change Password, → Change Email, → Change Phone, → Google link/unlink, →
+- **Actions from here**: → Change Email, → Change Phone, → Google link/unlink, →
   Sessions, → Login History, → Logout.
 - **Avatar display**: show `avatar_url` if set, else an initials/placeholder avatar (never a broken
   `<img>` for a `null` URL). A creator who signed up with Google gets one automatically; anyone else
@@ -213,7 +211,7 @@ and `GET /instagram/status` (fresh, `staleTime: 0`) and routes to the **first** 
 
 ## 6.14 Settings
 
-Houses the Change Password / Change Email / Change Phone / Google link-unlink flows described in
+Houses the Change Email / Change Phone / Google link-unlink flows described in
 [Chapter 4 §4.5–4.6](04-authentication-guide.md) and [Chapter 5](05-api-integration-guide.md). Each is
 its own sub-screen with its own start/verify step where applicable.
 

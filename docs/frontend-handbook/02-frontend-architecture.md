@@ -52,21 +52,20 @@ src/
     error.ts                     # maps raw API errors -> typed ApiError + UI-friendly messages
   hooks/
     auth/
-      useLogin.ts
       useRegisterStart.ts
       useRegisterResendOtp.ts
       useRegisterVerifyOtp.ts
       useRegisterAddIdentifier.ts
-      useRegisterSetPassword.ts
+      useRegisterComplete.ts
+      useRequestLoginCode.ts / useVerifyLoginCode.ts
       useGoogleCallback.ts
       useGoogleUnlink.ts
       useMe.ts
       useSessions.ts
       useRevokeAllSessions.ts
       useLoginHistory.ts
-      useForgotPassword.ts
-      useResetPassword.ts
-      useChangePassword.ts
+      useRecovery.ts                # request, verify, phone request, phone verify
+      useStepUp.ts
       useChangeEmailStart.ts / useChangeEmailVerify.ts
       useChangePhoneStart.ts / useChangePhoneVerify.ts
       useLogout.ts

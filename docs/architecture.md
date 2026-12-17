@@ -57,7 +57,7 @@ diagram, DB schema, data-freshness model) see
 
 | Service              | Responsibility                                                                 | Owns schema  |
 |----------------------|---------------------------------------------------------------------------------|--------------|
-| `auth-service`       | User registration/login, JWT issuance & refresh, password hashing              | `auth`       |
+| `auth-service`       | User registration/login, JWT issuance & refresh, sign-in codes (OTP)          | `auth`       |
 | `instagram-service`  | Meta OAuth, access token storage/refresh, all Graph API calls, sending DMs      | `instagram`  |
 | `webhook-service`    | Webhook verification (GET challenge), signature verification, publish to MQ    | `webhook`    |
 | `automation-service` | Automation rule CRUD, keyword matching worker, orchestrates sending DMs         | `automation` |
@@ -148,7 +148,7 @@ webhook-service → automation-service → instagram-service in the logs.
 ### API versioning
 
 `create_app()` mounts every service's router under `/api/v1` (e.g.
-`POST /api/v1/auth/login`). `/health`, `/docs`, and `/openapi.json` stay
+`POST /api/v1/auth/login/otp/request`). `/health`, `/docs`, and `/openapi.json` stay
 unversioned, since those are infrastructure endpoints, not part of the
 product API surface.
 

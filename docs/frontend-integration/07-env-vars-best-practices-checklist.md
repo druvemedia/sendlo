@@ -70,10 +70,10 @@ checklist.
   with; don't build a "temporary" 2-second global poller you forget to remove.
 - **Respect the documented rate limits and cooldowns** (all cataloged per-endpoint in
   [API Reference](02-api-reference.md)) — client-side, disable the relevant button/action for the
-  known cooldown window (OTP resend: 60s; login after a failed attempt: no client-side lock needed
-  until the 10-failure/15-min server lock, but don't auto-retry a failed login) rather than letting the
+  known cooldown window (resending a code: 60s; after five wrong entries the code is dead, so lock the
+  field and offer a new one; never auto-retry a code check) rather than letting the
   user hammer the server into a 429 and then reacting.
-- **Idempotency on the client side, matching the backend's own idempotency model**: `register/set-password`,
+- **Idempotency on the client side, matching the backend's own idempotency model**: `register/complete`,
   automation `create`, and Instagram `disconnect` are all safe to naturally dedupe (the backend's own
   unique constraints/idempotency keys protect against a genuine double-submit), but a double-tapped
   "connect Instagram" button still opens two Meta OAuth flows in two tabs — disable the button
@@ -114,14 +114,13 @@ A frontend engineer can use this to verify coverage against the **real** API sur
 backend — do not block a release on them, and do not silently build fake versions of them.
 
 ### Core auth
-- [ ] Registration: start → verify-otp → (add-identifier → verify-otp) → set-password, all four
-      `next_step` transitions handled
-- [ ] Login (email or phone, single `identifier` field, no manual channel selection)
+- [ ] Registration: start → verify-otp → add-identifier → verify-otp → complete, all
+      `next_step` values handled
+- [ ] Login (mobile number, then code; the same message for known and unknown numbers)
 - [ ] Google Sign-In (authorization-code flow; handles auto-link vs. 409-unverified-conflict)
 - [ ] Google unlink (with the two precondition 422s handled)
-- [ ] Forgot / reset password (no-enumeration messaging preserved; redirect to login after reset, no
-      tokens returned)
-- [ ] Change password (current-session survives; other devices revoked)
+- [ ] Account recovery by email (no-enumeration messaging; ends signed in; other devices revoked)
+- [ ] Step-up code for email/phone change and Apple linking (403 `REAUTHENTICATION_REQUIRED`)
 - [ ] Change email (start/verify pair, 10-minute pending-change TTL handled)
 - [ ] Change phone (start/verify pair, same TTL handling)
 - [ ] Refresh (single-flight mutex; both tokens always replaced; reuse-detected 401 hard-logs-out)
@@ -195,7 +194,7 @@ backend — do not block a release on them, and do not silently build fake versi
 ### Cross-cutting
 - [ ] Error handling: all three envelope shapes (`AppException`, Pydantic validation, uncaught 500)
       mapped to UI, branching on `errors[0].code` where present
-- [ ] Rate-limit / cooldown UI (OTP resend countdown, brute-force lockout messaging, distinct from a
+- [ ] Rate-limit / cooldown UI (code resend countdown, used-up code and 24-hour limit messaging, distinct from a
       transient network error)
 - [ ] `X-Request-ID` captured into telemetry/support tooling
 - [ ] Silent refresh wired into the API client layer, proactive (before expiry) not purely reactive

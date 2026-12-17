@@ -78,7 +78,7 @@ interface Session {
   device_name: string | null;  // client-supplied at login, free-form
   browser: string | null;      // server-parsed from User-Agent
   os: string | null;           // server-parsed from User-Agent
-  login_method: "EMAIL_PASSWORD" | "PHONE_PASSWORD" | "GOOGLE" | "APPLE";
+  login_method: "PHONE_OTP" | "GOOGLE" | "APPLE" | "EMAIL_PASSWORD" | "PHONE_PASSWORD"; // the last two: old rows only
   created_at: string;
   last_seen_at: string | null; // updated on every /refresh for this session
   is_current: boolean;         // true iff this session's id === the calling request's own JWT sid
@@ -115,7 +115,7 @@ interface TokenResponse {
 ```ts
 interface RegistrationStep {
   registration_id: string;   // opaque signed token — never parse, only store/replay
-  next_step: "verify_otp" | "add_missing_identifier" | "set_password";
+  next_step: "verify_otp" | "add_missing_identifier" | "complete";
 }
 ```
 
@@ -474,7 +474,7 @@ interface AuthSecurityEvent extends BaseEvent {
   // notification/audit-dashboard service exists) — see Event Flow.
   event_name: "auth.security_event";
   user_id: string;
-  action: "PASSWORD_CHANGED" | "EMAIL_CHANGED" | "PHONE_CHANGED" | "GOOGLE_LINKED"
+  action: "PASSWORD_CHANGED" /* old events only */ | "EMAIL_CHANGED" | "PHONE_CHANGED" | "GOOGLE_LINKED"
         | "GOOGLE_UNLINKED" | "SESSIONS_REVOKED" | "LOGIN_FAILED";
   ip_address: string | null;
 }

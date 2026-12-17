@@ -2,6 +2,10 @@
 
 **Status**: Accepted (implemented for Sign in with Apple, 2026-10-14; behind `APPLE_SIGN_IN_ENABLED`, off by default)
 
+> **Note, 2026-12-15:** passwords were removed. Where this record says `current_password`, the confirmation is now a
+> step-up code (`otp_code`), and where it counts a password as a credential, a verified mobile number counts instead. The
+> decision itself is unchanged.
+
 ## Context
 
 auth-service represented the only external sign-in provider (Google) as a

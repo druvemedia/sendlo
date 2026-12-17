@@ -32,12 +32,12 @@ Every error in every service funnels through the same FastAPI exception handlers
 
 | Exception | HTTP status | `error_code` | Raised for |
 |---|---|---|---|
-| `ValidationException` | 422 | `VALIDATION_ERROR` | Business-rule validation failures raised explicitly in service code (as opposed to Pydantic schema errors — see 7.2) — weak password, empty/oversized keyword, invalid regex, mismatched registration state |
-| `UnauthorizedException` | 401 | `UNAUTHORIZED` | Missing/invalid/expired token, wrong password, bad OTP code, revoked/reused refresh token |
+| `ValidationException` | 422 | `VALIDATION_ERROR` | Business-rule validation failures raised explicitly in service code (as opposed to Pydantic schema errors — see 7.2) — empty/oversized keyword, invalid regex, mismatched registration state |
+| `UnauthorizedException` | 401 | `UNAUTHORIZED` | Missing/invalid/expired token, wrong or expired OTP code (`OTP_INVALID` / `OTP_EXPIRED`), revoked/reused refresh token |
 | `ForbiddenException` (and its subclass `CapabilityDeniedException`) | 403 | `FORBIDDEN` (base) or one of `EMAIL_NOT_VERIFIED` / `PHONE_NOT_VERIFIED` / `PASSWORD_NOT_SET` / `INSTAGRAM_NOT_CONNECTED` / `INSTAGRAM_RECONNECT_REQUIRED` | Capability gate failures (see [Authentication §9](01-authentication.md#9-the-capability-gate)); also raw Meta webhook signature failures (backend-internal, never seen by frontend) |
 | `NotFoundException` | 404 | `NOT_FOUND` | Automation/Instagram account not found or not owned by caller; expired/unknown `registration_id` |
 | `ConflictException` | 409 | `CONFLICT` | Duplicate email/phone/keyword; optimistic-concurrency version mismatch on automation update; duplicate Google-linked account |
-| `RateLimitException` | 429 | `RATE_LIMITED` | IP rate limits, OTP cooldown/daily-quota, login brute-force lock, automation cooldown/trigger-limit (backend-internal only — never surfaced to frontend, see note below) |
+| `RateLimitException` | 429 | `RATE_LIMITED` | IP rate limits; code limits (`OTP_COOLDOWN`, `OTP_DAILY_LIMIT`, `OTP_ATTEMPTS_EXCEEDED`); automation cooldown/trigger-limit (backend-internal only — never surfaced to frontend, see note below) |
 | `ExternalServiceException` | 502 | `EXTERNAL_SERVICE_ERROR` | Google token exchange failed, Meta Graph API call failed, SMTP/MSG91 send failed; also WhatsApp manual-connect credentials rejected by Meta (`WhatsAppCredentialsInvalidError`, a subclass) |
 | `UsageLimitExceededException` | 403 | **none in the body** — `errors[0]` is `{field: <metric>, message: "limit_exceeded", limit, current}`; the class's `USAGE_LIMIT_EXCEEDED` code is never serialized | A plan usage limit was hit on a write endpoint. Detect it by `status === 403 && errors[0].message === "limit_exceeded"` (see [Chapter 10](10-usage-service.md#when-a-limit-is-hit--the-exact-error-shape-read-this-before-building-an-upgrade-prompt)) |
 
@@ -63,7 +63,7 @@ one entry per invalid field:
   "data": null,
   "errors": [
     { "field": "body.email", "message": "value is not a valid email address", "type": "value_error" },
-    { "field": "body.password", "message": "String should have at least 8 characters", "type": "string_too_short" }
+    { "field": "body.name", "message": "String should have at least 1 character", "type": "string_too_short" }
   ],
   "metadata": { "request_id": "<uuid>", "page": null, "page_size": null, "total": null }
 }
@@ -101,7 +101,7 @@ goes through `AppException`.
 | 409 (duplicate identifier/keyword) | Inline field error pointing at the exact field that collided |
 | 409 (optimistic concurrency) | Toast/banner: "This was changed elsewhere — refreshing" + auto-refetch, per [§04 §5](04-frontend-architecture.md#5-optimistic-updates) |
 | 422 (schema) | Per-field inline errors from `errors[].field`/`message` |
-| 422 (business rule, e.g. weak password/invalid regex) | Inline error, ideally client-mirrored ahead of submission (password policy, regex compile check) so the round trip is rare |
+| 422 (business rule, e.g. invalid regex) | Inline error, ideally client-mirrored ahead of submission (regex compile check) so the round trip is rare |
 | 429 | Disable the retry action and show a countdown/backoff message; distinguish "resend cooldown" (short, ~60s) from "daily quota"/"brute-force lock" (long — don't show a live countdown for these, just a static "try again later") |
 | 502 | "A connected service (Google/Instagram/WhatsApp) is temporarily unavailable" — retry button, since this is usually transient. Exception: a `502` from `POST /whatsapp/accounts/connect` usually means Meta rejected the pasted credentials — show "check your token / phone number id" instead of a plain retry |
 | 504 (gateway timeout) | Comes from Nginx, not the service — the request may still have **completed** server-side. Never blindly resubmit a non-idempotent call; re-read the resource first. Most likely on synchronous AI generation (see [Chapter 14](14-gmb.md#synchronous-ai-generation-and-timeouts)) |
@@ -165,7 +165,7 @@ the four endpoints above.
 - **Live (pushed) notifications feed** — not implemented, but the feed itself now is: **correction — a
   real in-app notification feed exists** (`GET /api/v1/notifications`, unread count, mark-read — see
   [Chapter 11](11-notification-service.md)), it's just not *pushed* to the client — poll
-  `unread-count` per the table above. `AuthSecurityEvent` (password/email/phone change, Google
+  `unread-count` per the table above. `AuthSecurityEvent` (email/phone change, Google
   link/unlink, mass session revoke, failed login) is a separate, unrelated thing: auth-service still
   sends its own best-effort security **email** directly as a side effect of the mutation, outside this
   notification pipeline entirely — that event has no consumer of its own either way.

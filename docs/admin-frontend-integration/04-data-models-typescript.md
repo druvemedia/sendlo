@@ -4,7 +4,7 @@ Field names and nullability match the wire format exactly (`snake_case`, from th
 above each interface). Don't rename fields inside your `api/` layer — pass them straight from the unwrapped
 envelope into these shapes.
 
-## 4.1 Admin identity, sessions & password reset — `admin-service/app/schemas/admin_auth.py`, `admin_management.py`, `password_reset.py`
+## 4.1 Admin identity & sessions — `admin-service/app/schemas/admin_auth.py`, `admin_management.py`
 
 ```ts
 interface AdminUserResponse {
@@ -12,11 +12,11 @@ interface AdminUserResponse {
   email: string;
   name: string;
   is_active: boolean;
-  password_reset_required: boolean; // true after a Super-Admin-forced reset, until the admin completes it
+  phone_enrolled: boolean;          // false: must enrol a mobile number before signing in by phone (Chapter 1.7)
   roles: string[];                  // e.g. ["ADMIN", "SUPPORT"] — role names, not permission codes
 }
 
-interface TokenResponse {           // POST /auth/login
+interface TokenResponse {           // POST /auth/otp/verify, POST /auth/enroll/phone/verify
   access_token: string;
   refresh_token: string;
   token_type: "bearer";
@@ -37,18 +37,21 @@ interface MeResponse {
 }
 
 // Request bodies
-interface BootstrapRequest { secret: string; name: string; password: string; }
-interface LoginRequest { email: string; password: string; }
+interface BootstrapRequest { secret: string; name: string; }
+interface OtpRequest { phone: string; }                  // POST /auth/otp/request
+interface OtpVerify { phone: string; code: string; }     // POST /auth/otp/verify
 interface RefreshRequest { refresh_token: string; }
-interface CreateAdminRequest { email: string; name: string; password: string; }
+interface CreateAdminRequest { email: string; name: string; }
 interface SetActiveRequest { is_active: boolean; }
 interface RoleAssignmentRequest { role: string; }
-// POST /auth/password/forgot
-interface RequestResetRequest { email: string; }
-// POST /auth/password/reset
-interface ConfirmResetRequest { email: string; code: string; new_password: string; }
+// First sign-in: POST /auth/enroll/{request,verify,phone/request,phone/verify}
+interface EnrollRequest { email: string; }
+interface EnrollVerify { email: string; code: string; }
+interface EnrollmentToken { enrollment_token: string; }   // `data` of /auth/enroll/verify; lasts 15 minutes
+interface EnrollPhoneRequest { enrollment_token: string; phone: string; }
+interface EnrollPhoneVerify { enrollment_token: string; code: string; }       // -> TokenResponse
 ```
-`POST /auth/logout` and `POST /admins/{id}/force-password-reset` take no request body — see Chapter 3.6
+`POST /auth/logout` and `POST /admins/{id}/reset-sign-in` take no request body — see Chapter 3.6
 and 1.7/1.8 for their behavior.
 
 ## 4.2 Users — `auth-service/app/schemas/auth.py::UserResponse`
@@ -80,7 +83,7 @@ action), the response body alone won't tell you.
 ### User lifecycle mutation payloads — new, not previously documented
 
 ```ts
-interface UserUpdateRequest { name?: string; phone?: string; } // PATCH /users/{id} — no email/password/google_id/avatar_url field exists
+interface UserUpdateRequest { name?: string; phone?: string; } // PATCH /users/{id} — no email/google_id/avatar_url field exists
 interface UserSetStatusRequest { is_active: boolean; reason?: string; } // PATCH /users/{id}/status
 interface UserDeleteRequest { reason: string; } // DELETE /users/{id} — reason is REQUIRED here, optional above
 ```
@@ -289,7 +292,8 @@ interface AdminAuditLogEntry {
   admin_user_id: string | null;   // null only for the bootstrap entry
   action:
     | "admin.bootstrap_super_admin" | "admin.login" | "admin.create" | "admin.set_active"
-    | "admin.assign_role" | "admin.revoke_role" | "admin.password_reset" | "admin.force_password_reset"
+    | "admin.assign_role" | "admin.revoke_role" | "admin.phone_enrolled" | "admin.reset_sign_in"
+    | "admin.password_reset" | "admin.force_password_reset"   // old rows only
     | "plan.create" | "plan.update";                  // see Chapter 3.8's full table
   target_type: "admin_user" | "plan" | null;
   target_id: string | null;       // null for a FAILED plan.create specifically — see Chapter 3.8

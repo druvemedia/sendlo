@@ -43,7 +43,7 @@ now also analytics-service's event ingestion and usage-service's usage-ledger re
 
 | Service | Responsibility | Owns Postgres schema | Default dev port (docker-compose override) |
 |---|---|---|---|
-| `auth-service` | Registration, login (password/OTP/Google), JWT issuance & refresh, sessions, password/email/phone change | `auth` | `8015` → container `8000` |
+| `auth-service` | Registration, login (mobile code/Google/Apple), JWT issuance & refresh, sessions, account recovery, email/phone change | `auth` | `8015` → container `8000` |
 | `instagram-service` | Meta OAuth connect flow, Instagram account storage, all Graph API calls, sending DMs | `instagram` | `8016` → container `8000` |
 | `automation-service` | Automation rule CRUD, keyword-matching engine, cooldown/trigger-limit enforcement | `automation` | `8017` → container `8000` |
 | `webhook-service` | Meta webhook verification & signature check, durable intake of comment events | `webhook` | `8018` → container `8000` |
@@ -210,9 +210,8 @@ rows get into the database — there is no plan-authoring API.
 - **Purpose**: Owns the `auth.users`, `auth.sessions`, and `auth.login_attempts` tables. Is the only
   service that issues, decodes-with-authority, and refreshes JWTs (every other service only
   *verifies* a token against the same shared `JWT_SECRET_KEY`/`JWT_ISSUER`/`JWT_AUDIENCE`).
-- **Responsibilities**: OTP-first dual-identifier registration (email OR phone to start, then forced
-  to add and verify whichever is missing before a password can be set), email+password / phone+password
-  login, Google Sign-In (authorization-code flow), forgot/reset/change password, change email, change
+- **Responsibilities**: OTP-first dual-identifier registration (phone first, then email), login with a
+  code sent to the mobile number, Google Sign-In (authorization-code flow), account recovery by email, change email, change
   phone, session listing/revocation, login history, refresh-token rotation with reuse detection,
   logout.
 - **Routes**: all under `/api/v1/auth/*` — see [API Reference](02-api-reference.md#auth-service).
@@ -285,7 +284,7 @@ dependency (not per-endpoint). In order, it requires:
    completes/Google returns a verified email).
 2. `phone_verified` — the account's phone has been verified (always true once classic OTP
    registration completes; **may be false for a Google-only account that never added a phone**).
-3. `has_credential` — the account has a usable password OR a linked Google account.
+3. `has_credential` — the account has a verified phone, or a linked Google or Apple account.
 4. (if `REQUIRE_INSTAGRAM_CONNECTION=true`, the default) — the user has a **connected** Instagram
    account with a **non-expired** token.
 

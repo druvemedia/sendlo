@@ -1,5 +1,8 @@
 # 16. Web Integration (Next.js)
 
+> **Updated 2026-12-15:** people sign in with a code sent to their mobile number; passwords are gone. Contract:
+> [Authentication](../frontend-integration/01-authentication.md).
+
 ## 16.1 Token storage on web
 
 Because this backend is **bearer-token-only** (no cookie-based sessions — see
@@ -34,7 +37,7 @@ at the edge, without your JWT secret, and shouldn't have it):
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
-const PUBLIC_PATHS = ["/login", "/register", "/forgot-password", "/reset-password", "/instagram/callback", "/auth/google/callback"];
+const PUBLIC_PATHS = ["/login", "/register", "/recover", "/instagram/callback", "/auth/google/callback"];
 
 export function middleware(request: NextRequest) {
   const hasRefreshToken = request.cookies.has("sendlo_refresh_present"); // a non-httpOnly marker cookie, NOT the token itself

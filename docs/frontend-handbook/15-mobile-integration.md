@@ -1,5 +1,8 @@
 # 15. Mobile Integration (Expo)
 
+> **Updated 2026-12-15:** people sign in with a code sent to their mobile number; passwords are gone. Contract:
+> [Authentication](../frontend-integration/01-authentication.md).
+
 ## 15.1 Secure Storage
 
 Refresh tokens (and, optionally, access tokens) must go in `expo-secure-store`, never
@@ -128,22 +131,21 @@ const cred = await AppleAuthentication.signInAsync({
 //   raw_nonce: rawNonce,                                          // the RAW value, not the hash
 //   full_name: cred.fullName ? { given_name: cred.fullName.givenName, family_name: cred.fullName.familyName } : null,
 //   device_id, device_name }
-// 200 → establishSession(tokens), exactly like password/Google login.
+// 200 → establishSession(tokens), exactly like mobile-code/Google login.
 ```
 
 - Apple returns the name, and sometimes the email, **only on the first authorization**. Send what you
   get; the backend never overwrites a profile on later sign-ins.
 - An identity token is **single-use**: never resend a body; on any failure, restart the Apple flow with a new
   nonce. Add `/auth/apple/callback` to the API client's no-refresh paths (`isBypassRefreshPath`), like
-  `/auth/login`.
+  `/auth/login/otp/verify`.
 - Error handling: `ERR_REQUEST_CANCELED` → no-op. `401 INVALID_APPLE_CREDENTIAL` → generic "couldn't sign
   in with Apple". `409 ACCOUNT_LINK_REQUIRED` → "sign in with your existing method, then link Apple in
   Security". `422 APPLE_EMAIL_REQUIRED` → explain that an email must be shared (Settings › Apple ID › Sign
   in with Apple › Sendlo › stop using, then retry). `502 APPLE_PROVIDER_UNAVAILABLE` → retry later.
   `404` → feature off on this backend (the app shows "Sign in with Apple isn't available right now").
-- Linking (Security screen): same Apple flow, then `POST /auth/apple/link` with `current_password` if the
-  account has one. `403 REAUTHENTICATION_REQUIRED` → ask for the password, or sign in again for
-  password-less accounts. Unlink: `POST /auth/apple/unlink`; show it only when `GET /me` has
+- Linking (Security screen): same Apple flow, then `POST /auth/apple/link`.
+  `403 REAUTHENTICATION_REQUIRED` → `POST /auth/step-up/request`, then repeat with `otp_code`. Unlink: `POST /auth/apple/unlink`; show it only when `GET /me` has
   `apple_linked: true`.
 - Logout is unchanged (`POST /auth/logout`, clear secure storage). There is no Apple session to sign out of.
 - Private-relay emails (`…@privaterelay.appleid.com`) are normal account emails. Delivery to them needs
@@ -412,8 +414,8 @@ session. Consequences for the app:
 |---|---|---|
 | `POST /auth/logout` (this device) | Revoked | **Stay valid until `exp`** (default 15 min) |
 | `POST /auth/sessions/revoke-all` | All revoked, including this device | Stay valid until `exp` on every device |
-| `POST /auth/password/reset` | All revoked | Stay valid until `exp` |
-| `POST /auth/password/change` | All except the current session revoked | Stay valid until `exp` |
+| `POST /auth/recovery/phone/verify` | All revoked; the caller gets a new session | Stay valid until `exp` |
+| `POST /auth/phone/change/verify`, replacing a verified number | All except the current session revoked | Stay valid until `exp` |
 | Account suspended or deleted by an admin | Next `/auth/refresh` → `401` (`Account is no longer active`) | Stay valid until `exp` on services that don't load the user. auth-service's own `/auth/me` returns `401` (`Account no longer exists`) for a deleted user. |
 | Refresh-token reuse detected | Session revoked | Stay valid until `exp` |
 
@@ -428,17 +430,15 @@ What to do in the app:
 
 > Added 2026-10-12. See [operations runbook §6.3](../operations/runbook.md#63-client-ip-rate-limits-and-x-forwarded-for).
 
-Every endpoint-level rate limit is keyed on the **client IP**, not the user. Auth limits per IP:
-register `5/60s`, login and Google callback `10/60s`, OTP send/resend/forgot/identifier change `10/60s`,
-avatar upload `10/3600s`. On top of these, per-identifier limits apply: 10 failed logins per identifier
-per 15 min, and per OTP channel and identifier a 60 s resend cooldown, 5 codes per day and 5 wrong attempts
-per code. There is also a 20-codes-per-day-per-IP OTP cap.
+Every endpoint-level rate limit is keyed on the **client IP**, not the user. Auth limits per IP: `register/start` and
+`register/complete` `5/60s`; everything that sends a code `10/60s`; everything that checks a code `30/60s`; Google and
+Apple sign-in `10/60s`; avatar upload `10/3600s`. On top of these, code limits: 60 s between codes, 5 checks per code,
+and in 24 hours 10 codes per number (or email) and purpose, 20 over all purposes and 100 per IP (updated 2026-12-15).
 
 Many phones on a carrier network share one public IP (CGNAT). They share the per-IP buckets, so a user can
 hit `429` without having made many requests. Handle every `429` as "try again shortly": show the
 envelope's `message`, back off, and never auto-retry in a tight loop. The response has **no
-`Retry-After` header**. Login's own lockout message (`Too many failed login attempts. Try again later.`)
-lasts up to 15 minutes.
+`Retry-After` header**. There is no account lockout: after five wrong entries only that code is dead.
 
 ## 15.12 Account deletion (Sendlo V1.1, behind a feature flag)
 
@@ -448,8 +448,8 @@ Creator self-service deletion now exists in the backend, **behind `ACCOUNT_DELET
 OFF everywhere**. While the flag is off, every endpoint returns 404, so hide the entry point. The full
 contract is in [integration ch15](../frontend-integration/15-account-deletion.md). In short:
 
-- Settings → Delete account calls `POST /api/v1/auth/me/deletion-request` with the password, or with a
-  code from `POST /api/v1/auth/me/deletion-request/otp` for Google/Apple-only accounts.
+- Settings → Delete account calls `POST /api/v1/auth/me/deletion-request` with `otp_code`, a
+  code from `POST /api/v1/auth/me/deletion-request/otp`.
 - **All sessions are revoked on success.** Clear tokens and show the confirmation. From then on, status
   and cancellation go through the public OTP flow or the hosted page at `/api/v1/auth/public/deletion`.
 - All wording comes from `GET /api/v1/auth/public/deletion-request/info`. Never hard-code it.
@@ -470,9 +470,9 @@ release items (audit §8a). Apple token revocation runs in the auth purge step
 
 > Added 2026-10-12. Derived from code; not exercised against a live outage.
 
-- auth-service publishes events inside the request. If RabbitMQ is unavailable, `register/set-password`,
-  `login`, `google/callback` and password/identifier changes return `500`. A failed
-  `register/set-password` has already consumed the registration session, so a retry returns `404`. Send
+- auth-service publishes events inside the request. If RabbitMQ is unavailable, `register/complete`,
+  `login/otp/verify`, `google/callback`, recovery and identifier changes return `500`. A failed
+  `register/complete` has already consumed the registration session, so a retry returns `404`. Send
   the user back to the start of registration with a "something went wrong, please try again" message,
   not a dead end.
 - GMB AI calls can return `504` from the proxy while the work still completes. Re-read before retrying
@@ -482,8 +482,8 @@ release items (audit §8a). Apple token revocation runs in the auth purge step
 
 ## 15.14 Which endpoints the mobile app may call
 
-The authoritative list is [Chapter 23 §1](23-endpoint-index.md#1-creator-endpoints-mobile-and-web): 207
-creator routes, including the WhatsApp WebSocket, regenerated from code on 2026-10-12. Never call §2
+The authoritative list is [Chapter 23 §1](23-endpoint-index.md#1-creator-endpoints-mobile-and-web): 215
+creator routes, including the WhatsApp WebSocket, regenerated from code on 2026-10-12 (auth rows updated 2026-12-15). Never call §2
 (`/api/v1/r/*`, which is the web-only customer collector, or the OAuth redirect targets), §3
 (`/api/v1/admin/*`), §4 (`/api/v1/internal/*`, `/api/v1/platform-analytics/*`) or §5 (webhooks) from the
 app. The 2026-10-12 additions to §1 are the GMB Deep Audit, PDF report, Action Center and recurring-audit

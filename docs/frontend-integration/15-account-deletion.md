@@ -2,9 +2,9 @@
 
 > Added 2026-11-06. Backend contract for the **creator app** (web + mobile) and the
 > **public deletion page**. The frontend apps live outside this repository: creator web
-> `druvemedia/sendlo-frontend`, creator mobile `druvemedia/sendlo-mobile` (neither implements this
-> chapter yet, as of 2026-11-07). This chapter
-> describes what they must implement, and nothing here claims a screen already exists.
+> `druvemedia/sendlo-frontend`, creator mobile `druvemedia/sendlo-mobile`.
+> **Updated 2026-12-15:** both implement the in-app flow (15.2) with the deletion code on their
+> `feature/otp-only-auth` branches (local, not released). The password confirmation is gone.
 > Spec: `docs/audits/ACCOUNT_DELETION_FINAL_AUDIT.md` §4–§5, status §8a.
 
 ## 15.0 Feature flag
@@ -35,16 +35,16 @@ the text changes, only the config or `deletion_copy.py` should need to change.
 ## 15.2 In-app flow (authenticated creator)
 
 1. **Settings → Delete account.** Show `info` (15.1) and a required confirmation checkbox.
-2. **Re-verify.**
-   - Accounts with a password send `password`.
-   - Google- or Apple-only accounts first call
-     `POST /api/v1/auth/me/deletion-request/otp` (Bearer JWT), which returns 202 and emails a
-     deletion-scoped code. Then send `otp_code`.
-3. `POST /api/v1/auth/me/deletion-request` (Bearer JWT), body
-   `{password? | otp_code?, reason?(≤2000)}`:
+2. **Re-verify.** `POST /api/v1/auth/me/deletion-request/otp` (Bearer JWT) returns 202 with `{channel, destination}`: a
+   deletion-only code went to the verified phone, or to the email without one. Show the (masked) `destination`.
+3. `POST /api/v1/auth/me/deletion-request` (Bearer JWT), body `{otp_code, reason?}`:
    - **202**: request created. **200**: a request is already open, and its data is returned.
-   - **401**: wrong password or code. **422**: neither credential sent. **429**: rate-limited
-     (respect `Retry-After`).
+   - **401** `OTP_INVALID` / `OTP_EXPIRED`: wrong, expired or used code. Don't refresh the token and retry.
+   - **422**: `otp_code` missing or malformed, or `reason` longer than 500 characters.
+   - **429**: `OTP_ATTEMPTS_EXCEEDED` (ask for a new code) or a rate limit. The code request answers 429
+     `OTP_COOLDOWN` or `OTP_DAILY_LIMIT`.
+   - **503** `TEMPORARILY_UNAVAILABLE`: new deletion requests can't be accepted right now. Nothing was created, the
+     session stays valid and the code was not used. Show the message and offer to try again later.
 4. **Every session is revoked on creation.** The app must clear its tokens and show a
    confirmation screen with `requested_at`, `cancel_until`, `deadline_at` and the
    `server_time`-based countdown. Do not try to refresh the token.
@@ -52,8 +52,9 @@ the text changes, only the config or `deletion_copy.py` should need to change.
    hosted page (`/api/v1/auth/public/deletion` on the API host, or wherever
    `ACCOUNT_DELETION_PUBLIC_PAGE_URL` points), or implement the same calls natively. While
    that setting is empty, emails contain **no** status link.
-6. A user with an open request **cannot log in**. The login error stays generic 401 (audit §7
-   item 7), so show a hint linking to the status page.
+6. A user with an open request **cannot log in**, and nothing says why (audit §7 item 7). With a mobile number the
+   code request answers 200 as usual but no code arrives; Google and Apple answer the generic 401. Show a hint linking
+   to the status page.
 
 ## 15.3 Public flow (no account session)
 
@@ -65,7 +66,7 @@ All calls go under `/api/v1/auth/public/deletion-request`. The token is sent in 
 | `POST /otp {identifier}` | Always **202** "If an account exists…". The response never confirms whether an account exists. |
 | `POST /verify {identifier, code}` | `{deletion_token, expires_in}` (default 900 s). 401 = invalid or expired code. |
 | `GET` | `{request: DeletionRequestView \| null}` |
-| `POST {reason?}` | 202 created, or 200 for an already-open request. |
+| `POST {reason?}` | 202 created, or 200 for an already-open request. **503** `TEMPORARILY_UNAVAILABLE`: new requests can't be accepted right now; nothing was created. Show the message and offer to try again later. Viewing and cancelling an open request still work. |
 | `POST /cancel` | 200 cancelled. **409** once `cancel_until` has passed by the DB clock, or deletion has started, or a decision won. The body's `errors[0]` is `{field:"status", message:<current status>}`, so re-fetch with `GET` and show the current state. |
 | `GET /info` | 15.1 |
 

@@ -60,11 +60,9 @@ Base: `/api/v1/auth`
 ```ts
 {
   name: string;          // 1–255 chars
-  email?: string;        // valid email
-  phone?: string;        // ≤32 chars, any format — normalized server-side to E.164
+  phone: string;         // ≤32 chars, any format — normalized server-side to E.164
 }
 ```
-Exactly one of `email`/`phone` must be present — both or neither → `422`.
 
 **Success — `201`**
 ```json
@@ -72,8 +70,7 @@ Exactly one of `email`/`phone` must be present — both or neither → `422`.
   "data": { "registration_id": "3fa8...c1.9e2b...a4", "next_step": "verify_otp" } }
 ```
 
-**Failure modes**: `422` (both/neither identifier, or malformed email/phone), `409` (`"An account with
-this email already exists"` / `"...phone already exists"`), `429` (rate limit).
+**Failure modes**: `422` (malformed phone), `429` (rate limit). An existing account is not reported here.
 
 **Frontend notes**: `registration_id` is an opaque signed string (`"{uuid}.{hmac}"`) — treat it as a
 black box, store it verbatim, never parse it. `next_step` is always `"verify_otp"` here.
@@ -97,8 +94,8 @@ channel you haven't added yet via `add-identifier`).
 **Success — `200`**: `{"success": true, "message": "Verification code sent", "data": null}`
 
 **Failure**: `422` (`"No {channel} on this registration yet"`), `404` (registration expired/not found —
-see [§01 Authentication](01-authentication.md#23-frontend-state-machine-recommendation)), `429` (resend
-cooldown — 60s default — or daily quota).
+see [§01 Authentication](01-authentication.md#2-registration-mobile-number-then-email)), `429` (resend
+cooldown — 60s default — or the 24-hour limit).
 
 ---
 
@@ -107,7 +104,7 @@ cooldown — 60s default — or daily quota).
 | | |
 |---|---|
 | Auth | None |
-| Rate limit | none dedicated (shares whatever led here) |
+| Rate limit | 30 req / 60s per IP (`auth-otp-verify` scope) |
 
 ```ts
 // Request
@@ -117,11 +114,12 @@ cooldown — 60s default — or daily quota).
 **Success — `200`**
 ```json
 { "success": true, "message": "Verified",
-  "data": { "registration_id": "...", "next_step": "add_missing_identifier" | "set_password" } }
+  "data": { "registration_id": "...", "next_step": "add_missing_identifier" | "complete" } }
 ```
 
 **Failure**: `401` (`"Incorrect code"` / `"Code expired or not found"`), `429` (`"Too many incorrect
-attempts; request a new code"` — after `OTP_MAX_ATTEMPTS`, default 5), `404` (registration expired).
+attempts; request a new code"` — after `OTP_MAX_ATTEMPTS`, default 5), `404` (registration expired), `409
+ACCOUNT_EXISTS` (the now verified email or phone already has an account).
 
 ---
 
@@ -134,77 +132,77 @@ attempts; request a new code"` — after `OTP_MAX_ATTEMPTS`, default 5), `404` (
 
 ```ts
 // Request
-{ registration_id: string; email?: string; phone?: string; } // exactly one required
+{ registration_id: string; email: string; } // call again to replace an email that isn't verified yet
 ```
 
 **Success — `200`**: `{"success": true, "message": "Verification code sent", "data": null}`
 
-**Failure**: `422` (both/neither), `409` (this registration already has that channel, **or** that
-identifier belongs to an existing account), `404` (registration expired).
+**Failure**: `422` (malformed email, or the phone isn't verified yet), `409` (this registration already has a verified email), `404`
+(registration expired).
 
 ---
 
-#### `POST /register/set-password`
+#### `POST /register/complete`
 
 | | |
 |---|---|
 | Auth | None |
-| Rate limit | none dedicated |
-| Status code | `201` |
+| Rate limit | 5 req / 60s per IP (`auth-register` scope) |
 
 ```ts
-// Request
-{
-  registration_id: string;
-  password: string;       // 8–128 chars, see password policy
-  device_id?: string;     // ≤255 chars
-  device_name?: string;   // ≤255 chars
-}
+{ registration_id: string; device_id?: string; device_name?: string; }
 ```
 
-**Success — `201`**: creates the account **and** logs in, in one call.
-```json
-{ "success": true, "message": "Account created",
-  "data": { "access_token": "...", "refresh_token": "...", "token_type": "bearer", "expires_in": 900 } }
-```
+**Success — `200`**: creates the account **and** signs in. `data` is a `TokenResponse`.
 
-**Failure**: `422` (identifiers not both present/verified yet — see
-[§01](01-authentication.md#22-endpoints-in-this-flow); or password doesn't meet policy), `404`
-(registration expired).
-
-**Frontend notes**: store both tokens immediately, transition auth state to logged-in, and route to
-the app's home/onboarding — there is no separate "login" call needed after this.
+**Failure**: `422` (phone or email not verified yet), `404` (registration expired), `409 ACCOUNT_EXISTS`.
 
 ---
 
 ### Login
 
-#### `POST /login`
+#### `POST /login/otp/request`
 
-| | |
-|---|---|
-| Auth | None |
-| Rate limit | 10 req / 60s per IP (`auth-login` scope) — **plus** a separate 10-failures/15-min per-identifier brute-force lock (see [§01](01-authentication.md#3-login-email-or-phone--password)) |
+No auth. 10 req / 60s per IP (`auth-otp`). `{ phone: string; }` → **`200`**, the same for known and unknown numbers.
+**Failure**: `422` (malformed phone), `429` (`OTP_COOLDOWN`, `OTP_DAILY_LIMIT`, or the IP limit).
 
-```ts
-// Request
-{
-  identifier: string;     // email OR phone, 1–255 chars — backend infers which by presence of "@"
-  password: string;       // 1–128 chars
-  device_id?: string;
-  device_name?: string;
-}
-```
+#### `POST /login/otp/verify`
 
-**Success — `200`**
-```json
-{ "success": true, "message": "Login successful",
-  "data": { "access_token": "...", "refresh_token": "...", "token_type": "bearer", "expires_in": 900 } }
-```
+No auth. 30 req / 60s per IP (`auth-otp-verify`).
+`{ phone: string; code: string; device_id?: string; device_name?: string; }` → **`200`** `TokenResponse`.
+**Failure**: `401 OTP_INVALID` / `OTP_EXPIRED`, `429 OTP_ATTEMPTS_EXCEEDED`.
 
-**Failure**: `401 "Invalid credentials"` (unknown identifier, wrong password, or inactive account — all
-identical, deliberately), `429` (either the IP rate limit or the per-identifier brute-force lock —
-same status code, cannot be distinguished from the response alone).
+---
+
+### Account recovery
+
+No auth; same limits as login. Flow and rules: [§01](01-authentication.md#5-account-recovery).
+
+| Endpoint | Body | `data` |
+|---|---|---|
+| `POST /recovery/request` | `{ email }` | `null`, always `200` |
+| `POST /recovery/verify` | `{ email, code }` | `{ recovery_token, expires_in }` |
+| `POST /recovery/phone/request` | `{ recovery_token, phone }` | `null` |
+| `POST /recovery/phone/verify` | `{ recovery_token, code, device_id?, device_name? }` | `TokenResponse` |
+
+**Failure**: the code errors above, `401 RECOVERY_SESSION_INVALID`, `409 IDENTIFIER_IN_USE`.
+
+---
+
+### Confirming a sensitive action
+
+#### `POST /step-up/request`
+
+Auth required. 10 req / 60s per IP (`auth-otp`). No body → **`200`** `{ channel: "phone" | "email", destination: string }`
+(masked). Use the code as `otp_code` in `/email/change/start`, `/phone/change/start` or `/apple/link`.
+**Failure**: `403 REAUTHENTICATION_REQUIRED` (no verified phone or email to send to: sign in again), `429`.
+
+---
+
+### Removed
+
+`POST /login`, `/register/set-password`, `/password/forgot`, `/password/reset`, `/password/change` answer
+`410 PASSWORD_AUTH_REMOVED`.
 
 ---
 
@@ -233,7 +231,7 @@ send `code_challenge` to Google's authorization endpoint, then hand `code_verifi
 must keep omitting this field — sending it changes nothing for web since Google only requires
 `code_verifier` when the original authorization request carried a matching `code_challenge`.
 
-**Success — `200`**: identical shape to `/login`:
+**Success — `200`**: a `TokenResponse`, like every sign-in:
 
 ```json
 {
@@ -279,8 +277,7 @@ No request body.
 
 **Success — `200`**: `{"success": true, "message": "Google account unlinked", "data": null}`
 
-**Failure**: `422` (`"Set a password before unlinking your Google account"` or `"Add a verified
-recovery identifier before unlinking..."`).
+**Failure**: `422` (`"Verify a mobile number before unlinking your Google account"`).
 
 ---
 
@@ -295,7 +292,7 @@ Error codes are in `errors[0].code`.
 | | |
 |---|---|
 | Auth | None |
-| Rate limit | 10 req / 60s per IP (`auth-login` scope, shared with `/login` and `/google/callback`) |
+| Rate limit | 10 req / 60s per IP (`auth-login` scope, shared with `/google/callback` and `/apple/link`) |
 
 ```ts
 // Request — unknown fields are rejected (422): the backend never accepts a client-supplied
@@ -313,7 +310,7 @@ Error codes are in `errors[0].code`.
 }
 ```
 
-**Success — `200`**: identical shape to `/login` (`TokenResponse`); the session's `login_method` is
+**Success — `200`**: `TokenResponse`; the session's `login_method` is
 `"APPLE"`.
 
 ```json
@@ -372,7 +369,7 @@ Error codes are in `errors[0].code`.
   identity_token: string;
   authorization_code: string;
   raw_nonce: string;
-  current_password?: string;   // required if the account has a password (step-up)
+  otp_code?: string;           // step-up code, when the sign-in isn't recent
 }
 ```
 
@@ -380,8 +377,8 @@ Error codes are in `errors[0].code`.
 if this exact Apple ID is already linked to the caller).
 
 **Failure** (`403`, never `401`, so clients don't refresh-and-retry a one-time Apple credential):
-`403 REAUTHENTICATION_REQUIRED` (wrong/missing `current_password`, or — password-less account — the
-session is older than `APPLE_LINK_REAUTH_MAX_AGE_SECONDS`), `403 INVALID_APPLE_CREDENTIAL`,
+`403 REAUTHENTICATION_REQUIRED` (the sign-in is older than `APPLE_LINK_REAUTH_MAX_AGE_SECONDS` and no
+`otp_code` was sent), `403 OTP_INVALID` / `OTP_EXPIRED` (wrong or expired step-up code), `403 INVALID_APPLE_CREDENTIAL`,
 `409 APPLE_ALREADY_LINKED` (the Apple ID belongs to another account, or a different Apple ID is
 already linked here), `502 APPLE_PROVIDER_UNAVAILABLE`. `401` only for a missing/invalid Sendlo access
 token.
@@ -398,66 +395,9 @@ No request body. Revokes the stored Apple token with Apple, then removes the lin
 
 **Success — `200`**: `{"success": true, "message": "Apple ID unlinked", "data": null}`
 
-**Failure**: `422 APPLE_NOT_LINKED`, `422` (`"Set a password before unlinking your Apple ID"` — no
-other sign-in method would remain — or `"Add a verified recovery identifier..."`),
+**Failure**: `422 APPLE_NOT_LINKED`, `422` (`"Verify a mobile number before unlinking your Apple ID"` — no
+other sign-in method would remain),
 `502 APPLE_PROVIDER_UNAVAILABLE` (Apple revocation failed; **nothing was changed**, retry later).
-
----
-
-### Password reset / change
-
-#### `POST /password/forgot`
-
-| | |
-|---|---|
-| Auth | None |
-| Rate limit | 10 req / 60s per IP (`auth-otp` scope) |
-
-```ts
-{ identifier: string; } // 1–255 chars
-```
-
-**Success — `200`** (always, regardless of whether the account exists):
-`{"success": true, "message": "If an account exists, a verification code was sent", "data": null}`
-
-**Failure**: `429` only (rate limit / OTP daily quota if the account does exist).
-
----
-
-#### `POST /password/reset`
-
-| | |
-|---|---|
-| Auth | None |
-| Rate limit | none dedicated (protected transitively by the OTP verify's own attempt cap) |
-
-```ts
-{ identifier: string; code: string; new_password: string; } // new_password: 8–128 chars
-```
-
-**Success — `200`**: `{"success": true, "message": "Password reset. All devices have been logged out", "data": null}`
-— **no tokens returned.** Redirect to login.
-
-**Failure**: `401` (`"Code expired or not found"` — also returned, deliberately, if the identifier
-simply doesn't exist, matching `forgot`'s no-enumeration behavior; also `"Incorrect code"`), `422`
-(weak password), `429` (OTP attempt cap).
-
----
-
-#### `POST /password/change`
-
-| | |
-|---|---|
-| Auth | **Required** |
-
-```ts
-{ current_password: string; new_password: string; } // both 8–128 / 1–128 chars per schema
-```
-
-**Success — `200`**: `{"success": true, "message": "Password changed. Other devices have been logged out", "data": null}`
-— caller's own session is **not** revoked; no new tokens needed.
-
-**Failure**: `401 "Current password is incorrect"`, `422` (weak new password).
 
 ---
 
@@ -470,14 +410,16 @@ simply doesn't exist, matching `forgot`'s no-enumeration behavior; also `"Incorr
 | Required | 10 req/60s per IP (`auth-otp`) |
 
 ```ts
-{ new_email: string; } // valid email
+{ new_email: string; otp_code?: string; } // valid email; otp_code: step-up code
 ```
-**Success `200`**: `"Verification code sent to new email"`. **Failure**: `409` (email taken).
+**Success `200`**: `"Verification code sent to new email"`. **Failure**: `403 REAUTHENTICATION_REQUIRED` (get a
+step-up code), `403 OTP_INVALID` / `OTP_EXPIRED` (wrong step-up code), `422` (malformed email), `429`. A taken email is
+reported by `verify`.
 
 #### `POST /email/change/verify`
-Auth required. `{ code: string; }` → **Success `200`**: `"Email updated"`. **Failure**: `422` (`"No
-pending email change found"` — TTL 10 min elapsed), `401`/`429` (bad/exhausted code, same as OTP
-elsewhere).
+Auth required. 30 req / 60s per IP (`auth-otp-verify`). `{ code: string; }` → **Success `200`**: `"Email updated"`.
+**Failure**: `422` (`"No pending email change found"` — TTL 10 min elapsed), `409 IDENTIFIER_IN_USE`, `401`/`429`
+(bad/exhausted code, same as elsewhere).
 
 #### `POST /phone/change/start`
 
@@ -486,13 +428,16 @@ elsewhere).
 | Required | 10 req/60s per IP (`auth-otp`) |
 
 ```ts
-{ new_phone: string; } // ≤32 chars
+{ new_phone: string; otp_code?: string; } // ≤32 chars; otp_code: step-up code
 ```
-**Success `200`**: `"Verification code sent to new phone number"`. **Failure**: `409` (phone taken).
+**Success `200`**: `"Verification code sent to new phone number"`. **Failure**: `403 REAUTHENTICATION_REQUIRED` (get a
+step-up code), `403 OTP_INVALID` / `OTP_EXPIRED` (wrong step-up code), `422` (malformed phone), `429`. A taken phone is
+reported by `verify`.
 
 #### `POST /phone/change/verify`
-Auth required. `{ code: string; }` → **Success `200`**: `"Phone number updated"`. **Failure**: `422`
-(`"No pending phone change found"`), `401`/`429`.
+Auth required. 30 req / 60s per IP (`auth-otp-verify`). `{ code: string; }` → **Success `200`**: `"Phone number updated"`.
+**Failure**: `422` (`"No pending phone change found"`), `409 IDENTIFIER_IN_USE`, `401`/`429`. Other devices are signed
+out if this replaced a verified number, not if it was the account's first.
 
 ---
 
@@ -508,7 +453,7 @@ Array<{
   device_name: string | null;
   browser: string | null;     // parsed from User-Agent at login time
   os: string | null;
-  login_method: string;       // "EMAIL_PASSWORD" | "PHONE_PASSWORD" | "GOOGLE" | "APPLE"
+  login_method: string;       // "PHONE_OTP" | "GOOGLE" | "APPLE"; old rows: "EMAIL_PASSWORD" | "PHONE_PASSWORD"
   created_at: string;         // ISO 8601
   last_seen_at: string | null;
   is_current: boolean;

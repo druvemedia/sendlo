@@ -1,5 +1,8 @@
 # 18. Backend Feature Status: What Exists, What's Partial, What's Missing
 
+> **Updated 2026-12-15:** people sign in with a code sent to their mobile number; passwords are gone. Contract:
+> [Authentication](../frontend-integration/01-authentication.md).
+
 > **Rewritten 2026-10-03 against `main` @ `9ce9b53`.** Earlier revisions of this chapter were written
 > when the backend had only `auth-service`, `instagram-service`, `automation-service` and
 > `webhook-service`. They said there was **no AI, no admin, no inbox, no pagination, no realtime and no
@@ -13,8 +16,9 @@
 
 | Capability | Status | Mobile clients | Where it's documented |
 |---|---|---|---|
-| Auth: email/phone + password, OTP-first registration, Google (auth-code + PKCE), refresh rotation, sessions list, password/email/phone change, avatar | **Implemented** | Yes | [Ch 4](04-authentication-guide.md), [Ch 5](05-api-integration-guide.md) |
-| Login **by phone OTP** (passwordless) | **Not implemented** — OTP is used only for registration, password reset and identifier change | — | §18.15 |
+| Auth: sign-in by mobile code (+91 is the supported scope), registration (phone, then email), recovery by email, step-up codes, Google (auth-code + PKCE), refresh rotation, sessions list, email/phone change, avatar | **Implemented** | Yes | [Ch 4](04-authentication-guide.md), [Ch 5](05-api-integration-guide.md) |
+| Login **with a password** | **Removed** 2026-12-15 — the old endpoints answer `410 PASSWORD_AUTH_REMOVED` | No | §18.15 |
+| A second way to get a sign-in code (WhatsApp, voice, authenticator app), passkeys, a test number | **Not implemented** | — | §18.15 |
 | Revoke **one** session | **Not implemented** — only `POST /auth/sessions/revoke-all` | — | [Ch 4 §4.10](04-authentication-guide.md#410-device-sessions-your-devices) |
 | **Self-service account deletion** ("delete my account") | **Implemented behind `ACCOUNT_DELETION_ENABLED` (OFF)** — not live; D6: account and access removed, historical data retained; email notices only, no SMS (updated 2026-11-06) | No (flag off) | [Ch 15 §15.12](15-mobile-integration.md#1512-account-deletion-sendlo-v11-behind-a-feature-flag), [integration ch15](../frontend-integration/15-account-deletion.md) |
 | Instagram connect, media library, automations, workflows, message templates | **Implemented** | Yes | [Ch 5](05-api-integration-guide.md) |
@@ -151,7 +155,7 @@ What genuinely remains unbuilt/unavailable within analytics, so you don't over-b
 > [frontend-integration Chapter 11](../frontend-integration/11-notification-service.md) for the complete
 > API.
 
-- **Still true and worth knowing**: `AuthSecurityEvent` (password/email/phone change, Google link/unlink,
+- **Still true and worth knowing**: `AuthSecurityEvent` (email/phone change, Google link/unlink,
   mass session revoke, failed login) still also triggers auth-service's own **separate, best-effort
   security email** sent directly via SMTP as a side effect of the mutation itself — that path is unchanged
   and is not part of the notification-service pipeline described in Chapter 11.
@@ -277,8 +281,9 @@ What genuinely remains unbuilt/unavailable within analytics, so you don't over-b
   notifications or analytics. Poll those (Instagram connection status after OAuth, GMB sync, etc.).
 - Push notifications: see §18.4.
 
-## 18.15 Passwordless / phone-OTP login
+## 18.15 Sign-in by mobile code
 
-- **Not implemented**: `POST /auth/login` takes `{identifier, password}`; there is no
-  "send me a login code" endpoint. OTPs are used for registration (`/auth/register/*`), password reset
-  (`/auth/password/forgot` → `/reset`) and email/phone change only. Do not build an OTP-login screen.
+- **Implemented 2026-12-15** and the only way to sign in besides Google and Apple: `POST /auth/login/otp/request` and
+  `/auth/login/otp/verify`. Contract: [Authentication](../frontend-integration/01-authentication.md).
+- **Not implemented**: another delivery channel for the code, passkeys or an authenticator app, and a test number or fixed
+  code for app-store reviewers.

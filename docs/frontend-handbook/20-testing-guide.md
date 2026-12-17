@@ -6,40 +6,37 @@ Redis + RabbitMQ) unless noted.
 
 ## 20.1 Registration
 
-- Start with email only → verify OTP → confirm `next_step === "add_missing_identifier"` → add phone →
-  verify OTP → confirm `next_step === "set_password"` → set password → confirm tokens returned and
-  `GET /me` shows both `email_verified` and `phone_verified` true.
-- Repeat starting with phone only, to cover the symmetric path.
-- Submit both email and phone (or neither) to `/register/start` → expect `422`.
-- Register with an email that already has an account → expect `409`.
-- Enter a wrong OTP code 5 times → expect the 6th attempt to be `429` and the code invalidated
-  (subsequent correct-code submission should now fail as "expired/not found" — confirm it does).
-- Request a resend before 60 seconds has elapsed → expect `429`.
+- Name + phone → verify code → confirm `next_step === "add_missing_identifier"` → add email → verify code → confirm
+  `next_step === "complete"` → complete → confirm tokens returned and `GET /me` shows both `email_verified` and
+  `phone_verified` true.
+- Call `add-identifier` twice with different emails before verifying → only the second one's code works.
+- Register with a phone that already has an account → `start` answers as usual; `verify-otp` with the right code answers
+  `409 ACCOUNT_EXISTS`.
+- Enter a wrong code 5 times → each is `401 OTP_INVALID`; the 6th attempt, even with the right code, is
+  `429 OTP_ATTEMPTS_EXCEEDED`.
+- Request a resend before 60 seconds has elapsed → expect `429 OTP_COOLDOWN`.
 - Let a registration sit for 31 minutes → confirm any subsequent call returns `404`.
-- Submit a weak password (`"abc"`, `"alllettersnodigit"`, `"12345678"`) → confirm all three policy
-  rules are individually testable via distinct inputs, and `errors[]` names each violated rule.
 
-## 20.2 Login
+## 20.2 Login and recovery
 
-- Correct identifier + password → tokens returned, `GET /me` succeeds with the bearer token.
-- Wrong password, 1–9 times → each returns `401 "Invalid credentials"`.
-- Wrong password a 10th time within 15 minutes → expect `429`, **even with the correct password on the
-  11th attempt** — confirm the lock is time-windowed, not attempt-cleared by a correct guess.
-- Log in with a phone number instead of email, same account → confirm identical success behavior.
-- Log in to a deliberately-deactivated account (if you have a way to set `is_active=false` in a test
-  fixture) → confirm identical `401 "Invalid credentials"` (no enumeration signal).
+- Known number → code → tokens returned, `GET /me` succeeds with the bearer token.
+- Unknown number → the same `200`, and a wrong code gives the same `401 OTP_INVALID` as for a known number.
+- Use the same code twice → the second time is `401 OTP_EXPIRED`.
+- A deactivated account (if a test fixture lets you set `is_active=false`) → same answers as an unknown number.
+- Recovery: email → code → new number → code → signed in; a session on a second device fails on its next `/refresh`.
+- `POST /auth/login` (old endpoint) → `410 PASSWORD_AUTH_REMOVED`.
 
 ## 20.3 Google
 
 - Full flow with a real (or sandboxed) Google test account, brand new email → confirm account created
   with `phone: null`, `phone_verified: false`.
 - Same Google account, second login → confirm it logs into the **same** account (not a duplicate).
-- A Google account whose email matches an existing **verified** Sendlo account (created via password
+- A Google account whose email matches an existing **verified** Sendlo account (created via
   registration) → confirm auto-link (`google_linked: true` afterward) and that a security-notice email
   is attempted (check your SMTP dev-catcher, e.g. Mailhog).
 - A Google account whose email matches an existing **unverified** account → confirm `409`, and that the
   existing account remains un-linked.
-- `google/unlink` with no password set → confirm `422`. Set a password first, retry → confirm success
+- `google/unlink` with no verified phone → confirm `422`. Add a mobile number first, retry → confirm success
   and `google_linked: false` afterward on `GET /me`.
 
 ## 20.4 Instagram
@@ -132,19 +129,16 @@ Redis + RabbitMQ) unless noted.
 - `POST /sessions/revoke-all` from device A → confirm device A itself is also logged out (not just
   device B) — this is a common integration bug (teams sometimes assume "revoke-all" means "revoke
   others").
-- `POST /password/change` → confirm the **current** session survives (can still call `GET /me` with the
+- Replace a verified phone number → confirm the **current** session survives (can still call `GET /me` with the
   same access token) while a second device's session is now invalid on its next `/refresh`.
-- `POST /password/reset` (the logged-out flow) → confirm **every** session, including what would have
-  been "current" had you been logged in, is revoked — there is no tokens response to test with directly
-  here, so verify by attempting to `/refresh` a pre-existing token from before the reset and confirming
-  it now fails.
+- `POST /recovery/phone/verify` → confirm every earlier session is revoked and the returned tokens work.
 
 ## 20.7 Error Handling
 
 - Trigger at least one real example of each status code documented in
   [Chapter 10](10-error-handling.md): 401, 403 (all five capability codes), 404, 409 (both causes on
   automation PATCH), 422 (both schema and business-rule sub-cases), 429 (at least the OTP cooldown and
-  the login brute-force lock), 502 (hardest to trigger deliberately — e.g. temporarily point
+  a used-up code), 502 (hardest to trigger deliberately — e.g. temporarily point
   `GOOGLE_CLIENT_SECRET`/Meta app config to something invalid in a throwaway test environment, never in
   shared staging).
 - Confirm your app's UI response matches the table in [Chapter 10 §10.2](10-error-handling.md#102-status-by-status-catalog-and-required-frontend-behavior)

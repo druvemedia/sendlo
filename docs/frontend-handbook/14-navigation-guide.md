@@ -1,10 +1,13 @@
 # 14. Navigation Guide
 
+> **Updated 2026-12-15:** people sign in with a code sent to their mobile number; passwords are gone. Contract:
+> [Authentication](../frontend-integration/01-authentication.md).
+
 ## 14.1 Route classes
 
 | Class | Screens | Guard condition |
 |---|---|---|
-| **Public** | Onboarding/marketing, Login, Register + OTP steps, Forgot/Reset Password, Instagram OAuth callback | None — must render even with no valid session (the OAuth callback in particular may be opened in a browser context with no app session at all) |
+| **Public** | Onboarding/marketing, Login + code, Register + code steps, Recover, Instagram OAuth callback | None — must render even with no valid session (the OAuth callback in particular may be opened in a browser context with no app session at all) |
 | **Guest-only** | Login, Register | Redirect **away** to Dashboard if already authenticated — don't show a login form to a logged-in user who deep-links back to `/login` |
 | **Protected** | Dashboard, Profile, Settings, Sessions, Login History, **Billing/Plans/Checkout/Subscription/Payments/Invoices**, **Analytics Dashboard** | Redirect to Login if `authStore.status !== "authenticated"` (after attempting one silent refresh — see [Chapter 4 §4.8](04-authentication-guide.md#48-session-expiry--silent-refresh)) |
 | **Capability-gated** | Automation List/Create/Detail/Edit | Protected, **plus** the derived onboarding-step check from [Chapter 7 §7.4](07-state-management.md#74-onboarding--capability-state--derived-never-fetched-or-stored-directly) — **billing routes are NOT capability-gated**; a user can view plans/manage a subscription regardless of email/phone/Instagram state, since payment-service checks none of those |
@@ -77,9 +80,9 @@ app/
     onboarding.tsx
     login.tsx
     register.tsx
+    login-code.tsx
     register-otp.tsx
-    forgot-password.tsx
-    reset-password.tsx
+    recover.tsx
     instagram-callback.tsx     # deep-link target, no auth guard
   (protected)/
     _layout.tsx                 # wraps children in the auth guard
@@ -124,8 +127,7 @@ app/
     login/page.tsx
     register/page.tsx
     register/otp/page.tsx
-    forgot-password/page.tsx
-    reset-password/page.tsx
+    recover/page.tsx
     instagram/callback/page.tsx   # matches NEXT_PUBLIC_INSTAGRAM_OAUTH_CALLBACK_PATH — no auth guard
     auth/google/callback/page.tsx
   (protected)/

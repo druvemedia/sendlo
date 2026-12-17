@@ -18,9 +18,9 @@ confusion).
 
 | Event | Published by | Consumed by | Frontend-observable effect |
 |---|---|---|---|
-| `user.registered` | auth-service, on `register/set-password` and new-Google-account | `analytics-service` (raw event storage; feeds platform `new_users`); `notification-service`'s event consumer is also bound to this key (part of its fixed 17-key allowlist — same as `subscription.*`/`payment.*`/`trial.*`, none individually broken out in this table) but **no rule matches it today**, same no-op-until-a-rule-exists status as `auth.security_event` above | None directly-observable by the frontend — moves a platform-only, admin-facing metric on the next hourly aggregation pass |
-| `user.logged_in` | auth-service, every successful login (password or Google) | `analytics-service` (raw event storage; qualifies as DAU/WAU/MAU activity) | None directly — contributes to platform-only DAU/WAU/MAU, not creator-visible |
-| `auth.security_event` | auth-service, on password/email/phone change, Google link/unlink, mass session revoke, failed login | `analytics-service` (raw event storage only — not read by any metric today); **correction: `notification-service` is also bound to this routing key** (it's in the event consumer's fixed 17-key allowlist) — but **no `NotificationRule` currently matches `trigger_source: "auth.security_event"`**, so it's received and checked against rules, then discarded as a no-op today. Creating a matching rule via the Super Admin notification panel (`admin-service/app/api/v1/notifications.py`, see the admin-frontend-integration handbook's Chapter 6) would make it fire with zero code changes | None directly — a best-effort **email** is sent by auth-service itself alongside most of these (a separate, synchronous side effect, not via this event) |
+| `user.registered` | auth-service, on `register/complete` and new-Google-account | `analytics-service` (raw event storage; feeds platform `new_users`); `notification-service`'s event consumer is also bound to this key (part of its fixed 17-key allowlist — same as `subscription.*`/`payment.*`/`trial.*`, none individually broken out in this table) but **no rule matches it today**, same no-op-until-a-rule-exists status as `auth.security_event` above | None directly-observable by the frontend — moves a platform-only, admin-facing metric on the next hourly aggregation pass |
+| `user.logged_in` | auth-service, every successful login (mobile code, Google or Apple) | `analytics-service` (raw event storage; qualifies as DAU/WAU/MAU activity) | None directly — contributes to platform-only DAU/WAU/MAU, not creator-visible |
+| `auth.security_event` | auth-service, on email/phone change, account recovery, Google link/unlink, mass session revoke, failed login | `analytics-service` (raw event storage only — not read by any metric today); **correction: `notification-service` is also bound to this routing key** (it's in the event consumer's fixed 17-key allowlist) — but **no `NotificationRule` currently matches `trigger_source: "auth.security_event"`**, so it's received and checked against rules, then discarded as a no-op today. Creating a matching rule via the Super Admin notification panel (`admin-service/app/api/v1/notifications.py`, see the admin-frontend-integration handbook's Chapter 6) would make it fire with zero code changes | None directly — a best-effort **email** is sent by auth-service itself alongside most of these (a separate, synchronous side effect, not via this event) |
 | `capability.changed` | auth-service, whenever email/phone verification or credential state changes | automation-service's `capability_cache_consumer` (writes Redis) | Makes `/automation/*`'s capability gate reflect the change — practically instantly, since the consumer just writes a Redis key |
 | `instagram_status.changed` | instagram-service, on connect/disconnect | automation-service's `capability_cache_consumer` (writes Redis); `analytics-service` (raw event storage only) | Same automation-gate effect as above; also stored for analytics but not read by any metric today |
 | `instagram_account.connected` | instagram-service, once OAuth completes | `analytics-service` (raw event storage; feeds platform `new_instagram_connections`) | None directly — moves a platform-only metric on the next hourly aggregation pass |
@@ -49,7 +49,7 @@ event now has an analytics consumer; check [Chapter 9](09-analytics-service.md) 
 
 ## 17. Complete Sequence Diagrams
 
-### 17.1 Login (password)
+### 17.1 Login (mobile number + code)
 
 ```mermaid
 sequenceDiagram
@@ -57,24 +57,26 @@ sequenceDiagram
     participant Auth as auth-service
     participant DB as Postgres (auth schema)
     participant Redis
+    participant Ext as MSG91
     participant MQ as RabbitMQ
 
-    FE->>Auth: POST /login {identifier, password, device_id, device_name}
-    Auth->>DB: count recent failed attempts for identifier (15 min window)
-    alt >= 10 failures
-        Auth-->>FE: 429 Too many failed login attempts
-    else
-        Auth->>DB: lookup user by email/phone
-        alt not found, inactive, or wrong password
-            Auth->>DB: record failed login_attempt
-            Auth-->>FE: 401 Invalid credentials
-        else valid
-            Auth->>DB: record successful login_attempt
-            Auth->>MQ: publish CapabilityChangedEvent
-            Auth->>DB: create sessions row (refresh_token_hash, device metadata)
-            Auth->>MQ: publish UserLoggedInEvent
-            Auth-->>FE: 200 {access_token, refresh_token, expires_in}
-        end
+    FE->>Auth: POST /login/otp/request {phone}
+    Auth->>DB: lookup user by verified phone
+    Auth->>Redis: claim cooldown + daily limits, store code hash
+    opt an active account has this verified number
+        Auth->>Ext: send SMS code
+    end
+    Auth-->>FE: 200 (same answer either way)
+
+    FE->>Auth: POST /login/otp/verify {phone, code, device_id, device_name}
+    Auth->>Redis: reserve one attempt, then compare and delete
+    alt wrong, expired or used code
+        Auth->>DB: record failed login_attempt
+        Auth-->>FE: 401 OTP_INVALID / OTP_EXPIRED
+    else valid
+        Auth->>DB: create sessions row, record successful login_attempt
+        Auth->>MQ: publish UserLoggedInEvent
+        Auth-->>FE: 200 {access_token, refresh_token, expires_in}
     end
 ```
 
@@ -87,30 +89,28 @@ sequenceDiagram
     participant Redis
     participant Ext as SMTP / MSG91
 
-    FE->>Auth: POST /register/start {name, email XOR phone}
+    FE->>Auth: POST /register/start {name, phone}
     Auth->>Redis: store registration session (signed id)
     Auth->>Ext: send OTP
     Auth-->>FE: 201 {registration_id, next_step: verify_otp}
 
     FE->>Auth: POST /register/verify-otp {registration_id, channel, code}
     Auth->>Redis: verify code hash, mark channel verified
-    Auth-->>FE: 200 {next_step}
+    Auth-->>FE: 200 {next_step: add_missing_identifier}
 
-    opt second identifier still missing
-        FE->>Auth: POST /register/add-identifier {registration_id, the other of email/phone}
-        Auth->>Ext: send OTP to new identifier
-        FE->>Auth: POST /register/verify-otp {...}
-        Auth-->>FE: 200 {next_step: set_password}
-    end
+    FE->>Auth: POST /register/add-identifier {registration_id, email}
+    Auth->>Ext: send code to the email
+    FE->>Auth: POST /register/verify-otp {registration_id, channel: email, code}
+    Auth-->>FE: 200 {next_step: complete}
 
-    FE->>Auth: POST /register/set-password {registration_id, password}
+    FE->>Auth: POST /register/complete {registration_id}
     Auth->>Auth: create auth.users row
     Auth->>Redis: delete registration session
     Note over Auth: publishes UserRegisteredEvent, CapabilityChangedEvent,<br/>then immediately logs in (creates sessions row, publishes UserLoggedInEvent)
-    Auth-->>FE: 201 {access_token, refresh_token, expires_in}
+    Auth-->>FE: 200 {access_token, refresh_token, expires_in}
 ```
 
-### 17.3 OTP verification detail (shared by registration, password reset, email/phone change)
+### 17.3 OTP verification detail (shared by registration, login, recovery, step-up, email/phone change)
 
 ```mermaid
 sequenceDiagram
@@ -119,17 +119,15 @@ sequenceDiagram
     participant Redis
 
     FE->>Auth: POST .../verify(-otp) {..., code}
-    Auth->>Redis: GET otp:{channel}:{identifier}
-    alt key missing (expired or never requested)
-        Auth-->>FE: 401 Code expired or not found
-    else attempts >= OTP_MAX_ATTEMPTS
-        Auth->>Redis: DELETE otp key
-        Auth-->>FE: 429 Too many incorrect attempts; request a new code
+    Auth->>Redis: atomically count this attempt and read the code hash
+    alt key missing (expired, used or never requested)
+        Auth-->>FE: 401 OTP_EXPIRED
+    else attempts already used up
+        Auth-->>FE: 429 OTP_ATTEMPTS_EXCEEDED
     else hash mismatch
-        Auth->>Redis: increment attempts, re-store with same TTL
-        Auth-->>FE: 401 Incorrect code
+        Auth-->>FE: 401 OTP_INVALID (expiry unchanged)
     else match
-        Auth->>Redis: DELETE otp key
+        Auth->>Redis: compare-and-delete (only one parallel request wins)
         Auth-->>FE: 200 (caller-specific success payload)
     end
 ```
@@ -157,7 +155,7 @@ sequenceDiagram
     else email matches an existing UNVERIFIED account
         Auth-->>FE: 409 Conflict — account exists but not verified
     else no match at all
-        Auth->>DB: create new verified (per Google's email_verified claim) user, no phone/password
+        Auth->>DB: create new verified (per Google's email_verified claim) user, no phone
         Note over Auth: publishes UserRegisteredEvent
     end
     Auth->>DB: create sessions row (login_method=GOOGLE)

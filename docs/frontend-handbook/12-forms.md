@@ -21,7 +21,7 @@ validated client-side without an extra lookup call that doesn't exist).
   **assuming region `IN`** for a bare national number with no country code. If you support international
   creators, use a phone-input component that lets the user pick a country code explicitly (e.g.
   `react-phone-number-input` / Expo equivalent) rather than relying on the backend's India-biased
-  default assumption.
+  default assumption. **Only India (+91) is supported for now** (2026-12-15); the backend does not enforce it.
 - Client-side: validate non-empty and a plausible length (7–15 digits); leave full E.164 validity
   checking to the backend's `422` response (`"Invalid phone number"`).
 
@@ -34,33 +34,12 @@ validated client-side without an extra lookup call that doesn't exist).
   focus per digit, auto-submit on the 6th digit filled.
 - Disable the resend action for 60 seconds after each send/resend (`OTP_RESEND_COOLDOWN_SECONDS`), with
   a live countdown.
-- Cap visible "attempts remaining" messaging: the backend allows 5 wrong attempts before discarding the
-  code entirely (`OTP_MAX_ATTEMPTS`) — after a `429`, force a resend rather than continuing to show the
-  same 6 boxes.
+- The backend allows 5 checks per code (`OTP_MAX_ATTEMPTS`). On `OTP_ATTEMPTS_EXCEEDED` or `OTP_EXPIRED` the code is dead:
+  lock the field and offer a new one.
 
 ## 12.4 Password
 
-Mirror the backend's exact policy (`sendlo_shared/validators/password.py`) — nothing more, nothing
-less:
-- Minimum **8** characters
-- At least **1 letter**
-- At least **1 digit**
-- **No** special-character requirement, **no** uppercase/lowercase mix requirement — don't add a
-  stricter client-only rule; it will reject passwords the backend would accept.
-
-```ts
-function validatePasswordClientSide(password: string): string[] {
-  const errors: string[] = [];
-  if (password.length < 8) errors.push("Must be at least 8 characters");
-  if (!/[a-zA-Z]/.test(password)) errors.push("Must contain at least one letter");
-  if (!/[0-9]/.test(password)) errors.push("Must contain at least one digit");
-  return errors;
-}
-```
-
-Show all three rules as a live checklist (✓/✗ per rule) as the user types, matching exactly what the
-server will check — this is the one password policy in the whole app, used identically at
-registration, reset, and change.
+Removed on 2026-12-15. Sendlo accounts have no password; don't build a password field or rule.
 
 ## 12.5 Automation form
 

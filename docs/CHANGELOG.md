@@ -7,6 +7,86 @@
 
 ---
 
+## 2026-12-17 — GMB photos: final edge cases (Task 9B)
+
+Local only; not committed, released or deployed. All flags stay off.
+
+- **Reconnect during a revocation:** every connect raises a credential generation; a disconnect's revocation and its
+  retries act only for the generation they were created for, so they never touch newer credentials. A reconnect that
+  may overlap a revocation checks the new grant with Google (refresh token, else access token) before storing it; if Google rejects it the
+  callback redirects with `token_exchange_failed` and connecting again works. Migration `b8d3f6a1c5e9` (not applied
+  anywhere yet) gains `credential_generation`, `revocation_generation`, `revocation_last_call_at`. Disconnect API
+  unchanged.
+- **Work left by ownership changes before Task 9:** a previous owner's queued audit ends as `FAILED` /
+  `ownership_changed` before any Google or AI call; a previous owner's post series pauses with `paused_reason`
+  `OWNERSHIP_CHANGED` and can't be resumed. New read-only report `python -m app.scripts.ownership_history_report`.
+  Nothing is deleted; the clean-up procedure (runbook §5.5) needs the owner's approval.
+- **Docs:** `GMB_FRONTEND_INTEGRATION.md` (audit `ownership_changed`, series `OWNERSHIP_CHANGED`, callback
+  `token_exchange_failed`), `GMB_AUDIT_ARCHITECTURE.md`, runbook §5.4–§5.5. No endpoint or response shape changed.
+
+---
+
+## 2026-12-17 — GMB photos and Google account safety fixes (audit PH-01, PH-02, PH-05, XS-01, XS-03)
+
+Local only; not committed, released or deployed. All flags stay off (`GMB_LOCATION_PHOTOS_ENABLED` included).
+
+- **Photo store outages (PH-01):** a photo is marked `LOCAL_COPY_MISSING` only when MinIO confirms the object doesn't
+  exist. Unreachable, slow or failing storage is retried like a Google outage (new `failure_reason`
+  `STORAGE_UNAVAILABLE`, retryable); an unusable stored copy is `LOCAL_COPY_UNUSABLE`.
+- **Re-upload (PH-02):** a `FAILED` or `REMOVED` photo no longer blocks uploading the same file again; the old row stays.
+  `UNKNOWN` and `PUBLISHED` still do. Retrying the old failed row after that is `409 DUPLICATE`. Migration
+  `a4c9e1f7b2d6` swaps the unique index.
+- **Image processing (PH-05):** photo and logo uploads are decoded in a small thread pool, so the gmb-service API keeps
+  answering during a batch. New setting `GMB_IMAGE_PROCESSING_CONCURRENCY` (default 2).
+- **Google account moved to another Sendlo user (XS-01):** the previous owner's reply and post consents are revoked
+  (kept as records), automatic reply and post modes go back to approval, post series, scheduled posts, audit schedules
+  and queued photos are cancelled. A consent counts only when granted by the current owner. New reason
+  `OWNERSHIP_CHANGED` on photos, schedules and series occurrences.
+- **Disconnect (XS-03):** revokes the refresh token and the access token at Google and removes both once Google confirms;
+  otherwise the review-sync worker retries with back-off. A refresh can't put a token back after a disconnect.
+  Migration `b8d3f6a1c5e9` (additive columns).
+- **Docs:** `GMB_FRONTEND_INTEGRATION.md` (photo reasons, duplicate rule, schedule reason, disconnect), configuration
+  reference, `gmb-service/.env.example`, runbook §5.4. No endpoint or response shape changed.
+
+---
+
+## 2026-12-16 — Account deletion: safety fixes (audit AD-03, AD-05, AD-06, AD-08, AD-10, AD-12)
+
+Local only; not committed, released or deployed. All flags stay off.
+
+- **Seven gated services:** workers report their own enforcement state; `GET /internal/account-restrictions/status` gains
+  `enforcement_version` and `workers[]`. Seven additive migrations (runbook §5.1). An older restriction snapshot can no
+  longer replace a newer one.
+- **Identity check (Task 8C, D1):** a service's answer counts only if its `service` is exactly the one asked, so a wrong
+  `*_SERVICE_URL` can't let another service vouch for it. Runbook §5.1 has the recovery steps for a replaced worker's row.
+- **admin-service:** a deletion is refused unless every required worker confirms enforcement too. The manual hard delete
+  waits about 75 s (was 20 s) before cleanup; Nginx allows that request 300 s.
+- **auth-service:** a **new** deletion request is refused with 503 `TEMPORARILY_UNAVAILABLE` while a gated service or
+  worker doesn't confirm. A request and a manual hard delete at the same moment: exactly one wins.
+- **gmb-service deletion report:** `services_fixes` is separate from `description_fixes`; `description_fixes_note` is now
+  `fixes_note`; `retained.objects` is an object; `credentials_destroyed` is verified by reading back.
+- **Docs:** runbook §5.1, configuration reference §7, `admin-frontend-integration/07`, `GMB_AUDIT_ARCHITECTURE.md`.
+
+---
+
+## 2026-12-15 — Passwords removed: sign-in by SMS code
+
+**Breaking for every client.** Local on branch `feature/otp-only-auth`; not committed, released or deployed.
+
+- **Migrated:** Sendlo backend, website and mobile application. **Not migrated and explicitly excluded:** Admin panel
+  frontend and separate PHP landing-page CMS.
+- **auth-service:** new `/login/otp/*`, `/register/complete`, `/recovery/*`, `/step-up/request`. Email and phone change,
+  Apple linking and account deletion take `otp_code`. The five password endpoints answer `410 PASSWORD_AUTH_REMOVED`.
+- **admin-service:** new `/auth/otp/*`, `/auth/enroll/*`, `/admins/{id}/reset-sign-in`; the four password endpoints answer
+  410. Migration `d7a1c5e9b3f2` adds `phone` and `phone_verified_at`. Password columns stay, unused.
+- **Limits:** 10 codes a day per number and purpose (was 5), 20 per number, 100 per IP (was 20).
+- **Docs:** [authoritative document](auth/OTP_ONLY_AUTH_MIGRATION.md) and [limits review](auth/OTP_LIMITS_REVIEW.md) are new.
+  Updated: `frontend-integration/` 00–07 and 15, `frontend-handbook/` 01, 02, 04–10, 12–23, `admin-frontend-integration/`,
+  `operations/`, ADR 0009 (note). Corrected against the code: `/register/complete` answers 200 (not 201), the admin
+  enrolment token has no `expires_in`, admin code errors differ from the user API.
+
+---
+
 ## 2026-11-24 — H1: admin hard delete runs the full deletion plan, locks first, deletes the identity last
 
 **Backend change (admin-service, auth-service, gmb-service):**

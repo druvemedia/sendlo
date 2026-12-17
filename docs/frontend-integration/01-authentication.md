@@ -3,6 +3,12 @@
 All authentication endpoints live on **auth-service** (`http://localhost:8015/api/v1/auth/*` in dev).
 Every other service verifies the same JWT — it never calls auth-service at request time.
 
+> **Updated 2026-12-15: sign-in is by SMS code, there are no passwords.**
+> **Migrated:** Sendlo backend, website and mobile application. **Not migrated and explicitly excluded:** Admin panel
+> frontend and separate PHP landing-page CMS.
+> **Supported numbers: Indian mobile numbers (+91) only.** The backend answers `422` to any other number.
+> Implementation record, limits, rollout and open tests: backend repository, `docs/auth/OTP_ONLY_AUTH_MIGRATION.md`.
+
 ## 1. The token model
 
 - **Access token**: JWT, `HS256`, default lifetime **15 minutes** (`ACCESS_TOKEN_EXPIRE_MINUTES`).
@@ -26,133 +32,60 @@ the JWT client-side to make authorization decisions beyond reading `sub`/`exp` f
 backend is the source of truth, and in particular the **capability gate** (§9) is enforced from Redis,
 not from anything in the token.
 
-## 2. Registration — OTP-first, dual-identifier
+## 2. Registration: mobile number, then email
 
-Unlike a typical "sign up with email+password in one call" flow, Sendlo's registration is a
-**multi-step, OTP-verified, dual-identifier** flow. No `auth.users` row is created until the very last
-step; everything before that lives in Redis under a signed `registration_id`
-(`RegistrationSessionStore`, TTL `REGISTRATION_SESSION_TTL_SECONDS`, default 1800s = 30 minutes).
-
-**Why dual-identifier:** the account must end up with *both* a verified email and a verified phone
-number before a password can be set — you start with one, verify it, then are forced to add and verify
-the other.
-
-### 2.1 Step-by-step
+There are no passwords. No `auth.users` row exists until the last step; everything before it lives in Redis under an
+opaque `registration_id` (30 minutes, `REGISTRATION_SESSION_TTL_SECONDS`).
 
 ```mermaid
 sequenceDiagram
     participant FE as Frontend
     participant Auth as auth-service
-    participant Redis
-    participant SMTP/MSG91
-
-    FE->>Auth: POST /register/start {name, email XOR phone}
-    Auth->>Redis: create registration session (signed registration_id)
-    Auth->>SMTP/MSG91: send OTP to the one identifier given
-    Auth-->>FE: 201 {registration_id, next_step: "verify_otp"}
-
-    FE->>Auth: POST /register/verify-otp {registration_id, channel, code}
-    Auth->>Redis: mark that channel verified
-    alt only one identifier so far
-        Auth-->>FE: 200 {next_step: "add_missing_identifier"}
-    else both present and verified
-        Auth-->>FE: 200 {next_step: "set_password"}
-    end
-
-    opt next_step was add_missing_identifier
-        FE->>Auth: POST /register/add-identifier {registration_id, the OTHER of email/phone}
-        Auth->>SMTP/MSG91: send OTP to the new identifier
-        Auth-->>FE: 200 (no next_step returned here)
-        FE->>Auth: POST /register/verify-otp {registration_id, channel, code}
-        Auth-->>FE: 200 {next_step: "set_password"}
-    end
-
-    FE->>Auth: POST /register/set-password {registration_id, password, device_id?, device_name?}
-    Auth->>Auth: create auth.users row (only now does the account exist)
-    Auth->>Auth: create auth.sessions row, issue tokens
-    Auth-->>FE: 201 {access_token, refresh_token, expires_in}
+    FE->>Auth: POST /register/start {name, phone}
+    Auth-->>FE: 201 {registration_id, next_step: "verify_otp"} + SMS code
+    FE->>Auth: POST /register/verify-otp {registration_id, channel: "phone", code}
+    Auth-->>FE: 200 {next_step: "add_missing_identifier"}
+    FE->>Auth: POST /register/add-identifier {registration_id, email}
+    Auth-->>FE: 200 + email code
+    FE->>Auth: POST /register/verify-otp {registration_id, channel: "email", code}
+    Auth-->>FE: 200 {next_step: "complete"}
+    FE->>Auth: POST /register/complete {registration_id, device_id?, device_name?}
+    Auth-->>FE: 200 {access_token, refresh_token, expires_in}
 ```
 
-### 2.2 Endpoints in this flow
+Drive the screens from `next_step`, never from which fields are filled in. Keep `registration_id` in memory or
+sessionStorage. A stale one answers 404 `"Registration session expired or not found"`: restart from `/register/start`.
 
-See full request/response schemas in [API Reference § Registration](02-api-reference.md#registration).
-Quick summary of the state machine `next_step` can be:
+### 2.1 Edge cases the frontend must handle
 
-- `"verify_otp"` — returned by `/register/start`. Always the very next step.
-- `"add_missing_identifier"` — returned by `/register/verify-otp` when only one of email/phone has been
-  verified so far.
-- `"set_password"` — returned by `/register/verify-otp` once **both** email and phone are verified.
-  This is the signal to show the "create a password" screen.
-
-`/register/resend-otp` and `/register/add-identifier` do not return a `next_step` — the frontend
-should already know what screen it's on from its own local flow state, keyed by `registration_id`.
-
-### 2.3 Frontend state machine recommendation
-
-Model registration as an explicit finite state machine keyed by `registration_id`, not by guessing from
-which fields are filled in:
-
-```
-START ──(register/start 201)──▶ AWAITING_OTP
-AWAITING_OTP ──(verify-otp, next_step=add_missing_identifier)──▶ AWAITING_SECOND_IDENTIFIER
-AWAITING_OTP ──(verify-otp, next_step=set_password)──▶ AWAITING_PASSWORD
-AWAITING_SECOND_IDENTIFIER ──(add-identifier 200)──▶ AWAITING_OTP  (loop back, for the 2nd identifier)
-AWAITING_PASSWORD ──(set-password 201)──▶ AUTHENTICATED
-```
-
-Persist `registration_id` in memory/sessionStorage (not localStorage — it's meant to be short-lived and
-single-use) so a page refresh mid-registration doesn't lose the user's place. If the Redis session
-expires (30 min default) any call against a stale `registration_id` returns
-**404 `"Registration session expired or not found"`** — on that response, restart from `/register/start`.
-
-### 2.4 Registration edge cases the frontend must handle
-
-| Scenario | Backend behavior | Frontend behavior |
+| Scenario | Response | Do |
 |---|---|---|
-| Both `email` and `phone` omitted, or both provided, to `/register/start` | `422` — Pydantic model validator `_exactly_one_identifier` | Client-side validate before submit; only one field should ever be enterable at a time in the UI |
-| Email/phone already belongs to an existing account | `409 Conflict` — `"An account with this {channel} already exists"` | Show "already have an account? Log in" — do not silently retry |
-| Wrong/expired OTP code | `401` — `"Incorrect code"` (or `"Code expired or not found"`) | Show inline error, keep the code input focused. Attempts are capped — see below |
-| Too many wrong OTP attempts (`OTP_MAX_ATTEMPTS`, default 5) | `429` — `"Too many incorrect attempts; request a new code"` (the OTP is deleted from Redis) | Force a "resend code" action; do not keep showing a code-entry field for the same code |
-| Resend requested before cooldown (`OTP_RESEND_COOLDOWN_SECONDS`, default 60s) elapses | `429` — `"Please wait before requesting another code"` | Disable the resend button and run a client-side 60s countdown to match |
-| Daily OTP quota hit (per-identifier: `OTP_MAX_PER_DAY_PER_IDENTIFIER`=5, per-IP: `OTP_MAX_PER_DAY_PER_IP`=20) | `429` | Show a "try again tomorrow" / "contact support" message — this is not resolvable by waiting a short time |
-| `/register/add-identifier` called with a channel that's already set on this registration | `409 Conflict` — `"This registration already has a {channel}"` | Should be unreachable if the frontend follows the state machine; treat as a bug signal, not a user-facing retry |
-| `/register/set-password` called before both identifiers are verified | `422 Validation failed` | Should be unreachable if following `next_step`; do not show a password screen until `next_step === "set_password"` |
-| Password too weak | `422` with `errors: [{field: "password", message: ...}]` (see [§10 Password policy](#10-password-policy)) | Show field-level errors from `errors[]`, not just `message` |
+| The phone or email already has an account | 409 `ACCOUNT_EXISTS` **from `/register/verify-otp`**, once the code proved it is the caller's. `/register/start` and `/add-identifier` never say so | Phone: offer sign-in. Email: offer recovery, or another address on the same registration |
+| Email typed wrong | Call `/register/add-identifier` again with another one; it replaces an unverified email | After it is verified: 409 `"This registration already has a verified email"` |
+| Wrong code | 401 `OTP_INVALID` | Inline error, keep the field |
+| Expired or used code | 401 `OTP_EXPIRED` | Offer a new code |
+| Five checks used | 429 `OTP_ATTEMPTS_EXCEEDED` | Only a new code helps |
+| Resend within 60 s | 429 `OTP_COOLDOWN` | Run a 60 s countdown |
+| 24-hour cap: 10 codes per number or email and purpose, 20 over all purposes, 100 per IP | 429 `OTP_DAILY_LIMIT` | "Too many codes requested. Try again later." The 24 hours start at the first code, not at midnight |
+| Per-minute limit of the endpoint | 429 `RATE_LIMITED` | Try again in a minute |
+| `/register/complete` too early | 422 | Unreachable when following `next_step` |
 
-## 3. Login (email or phone + password)
+Branch on `errors[0].code`, not on the message.
 
-`POST /auth/login` accepts a single `identifier` field — the backend infers channel by checking for
-`"@"` in the string (`"@"` present → email channel, else phone channel) and normalizes accordingly
-(lowercase+trim for email, E.164 via `phonenumbers` assuming region `IN` for a bare national number,
-for phone). The frontend does **not** need to pick a channel — send whatever the user typed into one
-field.
+## 3. Login: mobile number + code
 
-```json
-POST /api/v1/auth/login
-{
-  "identifier": "creator@example.com",
-  "password": "hunter22",
-  "device_id": "web-chrome-9f2a",
-  "device_name": "Chrome on macOS"
-}
+```
+POST /auth/login/otp/request {phone}                              → 200, always the same answer
+POST /auth/login/otp/verify  {phone, code, device_id?, device_name?} → tokens
 ```
 
-- `device_id`/`device_name` are optional, free-form, and never validated against a device registry —
-  they only populate the `auth.sessions` row for the "your devices" screen. Send a stable per-install
-  identifier here if you have one (e.g. a persisted UUID in `localStorage`/mobile keychain) so returning
-  logins on the same device show up as "the same session" line in the UI, rather than generating one
-  new-looking row per login.
-- The backend also parses the `User-Agent` header server-side (via `user_agents`) to populate
-  `browser`/`os` on the session — you do not need to send these.
-- **Never reveals which part was wrong.** Unknown identifier, inactive account, and wrong password all
-  return the identical `401 "Invalid credentials"` — this is deliberate (anti account-enumeration). Do
-  not build UI that tries to guess "email not found" vs "wrong password" from the response; there is no
-  signal to distinguish them.
-- **Brute-force lock**: after **10** failed attempts for the same normalized identifier within a
-  **15-minute** rolling window, login is rejected with `429 "Too many failed login attempts. Try again
-  later."` — regardless of whether the 11th attempt would have had the correct password. There's also a
-  coarser **per-IP** rate limit (`10 requests/60s`, `Depends(login_rate_limit)`) in front of the whole
-  endpoint, independent of the per-identifier brute-force counter.
+- `phone` in any common format; a bare national number is read as Indian. Store and show E.164.
+- The request answers the same whether or not the number has an account. Say "If this number has an account, we sent a
+  code", never "code sent to your account".
+- A suspended or deleted account, one with an open deletion request, or a number that is on an account but was never
+  verified, gets no code. The way in for the last is [recovery](#5-account-recovery).
+- `device_id` / `device_name` are optional and only fill the "your devices" screen. Send a stable per-install id.
+- Codes are 6 digits, valid for 5 minutes, usable once. `verify` has the same error codes as §2.1.
 
 ## 4. Google Sign-In
 
@@ -221,25 +154,24 @@ tokens are never stored or returned; the Google login only proves identity once.
        account (found by `sub`) keeps signing in exactly as before.
      - If that existing account's email is **not yet verified** → `409 Conflict`
        `"An account with this email already exists but is not yet verified"`. The frontend should route
-       the user to complete email verification on their existing (password-based, presumably) account
+       the user to complete email verification on their existing account (sign in, or recover it by email)
        first, not silently link.
      - Otherwise, the Google identity is **linked** to the existing account (an
        `AuthSecurityEvent(action="GOOGLE_LINKED")` fires and a best-effort security email is sent) and
        login proceeds.
    - **Not found at all** → a brand-new account is created with `email_verified` set from **Google's own
-     `email_verified` claim** (not hardcoded true — a Workspace account can report false), no phone, no
-     password. (Unchanged by the 2026-10 fix. Note the residual signal: with an unverified Google
+     `email_verified` claim** (not hardcoded true — a Workspace account can report false), no
+     phone. (Unchanged by the 2026-10 fix. Note the residual signal: with an unverified Google
      email, "no matching account" succeeds while "matching account" returns 401.)
    - Two concurrent first sign-ins for the same Google account (double tap, retried request) resolve to
      the same new account — the losing request no longer fails with a 500.
-3. A session/token pair is issued exactly like password login, with `login_method: "GOOGLE"`.
+3. A session/token pair is issued exactly like mobile-number login, with `login_method: "GOOGLE"`.
 
 ### 4.2 Frontend implications of a Google-only account
 
 A user who registered purely via Google may have:
 - `phone: null`, `phone_verified: false` on `GET /auth/me`
-- No password set (`password_hash is null` server-side — not exposed in the API, but relevant to your
-  UI logic below)
+- no way to sign in by SMS until a number is added and verified
 
 This means such an account **will fail the capability gate**'s `phone_verified` check (see
 [§9](#9-the-capability-gate)) until the user goes through `phone/change/start` +
@@ -251,14 +183,13 @@ step; it's the same authenticated change-phone endpoint pair used post-registrat
 
 `POST /auth/google/unlink` (authenticated). Two preconditions enforced server-side, both surfaced as
 `422 Validation failed`:
-- The account must already have a password set (`"Set a password before unlinking your Google
-  account"`) — otherwise unlinking would leave the account with **no** way to log in at all.
+- The account needs a verified mobile number (`"Verify a mobile number before unlinking your Google account"`);
+  otherwise no way to sign in would be left.
 - The account must have at least one verified recovery identifier — practically always true, since
   email is required, but defensively checked.
 
 Frontend: don't show an "unlink Google" action at all until you know (from `GET /auth/me`,
-`google_linked: true`) it's linked, and disable/hide it if the user has no password yet — or better,
-force a "set a password first" interstitial when they try.
+`google_linked: true`) it's linked, and lead the user to add a number first when `phone_verified` is false.
 
 ## 4A. Sign in with Apple (native iOS)
 
@@ -279,7 +210,7 @@ per-provider readiness matrix: [frontend handbook §15.2A–15.2B](../frontend-h
 3. Post `identity_token`, `authorization_code`, the **raw** nonce and (if Apple returned it) the name to
    `POST /auth/apple/callback`. Apple returns the name — and sometimes the email — only on the user's
    **first** authorization, so send whatever you got; omit `full_name` otherwise.
-4. On `200`, store tokens exactly as for password/Google login (same `TokenResponse`, same refresh
+4. On `200`, store tokens exactly as for mobile-number/Google login (same `TokenResponse`, same refresh
    rotation, `login_method: "APPLE"` in sessions/login history).
 
 Each identity token is **single-use**: a second submission of the same token fails (`401`), even if
@@ -305,7 +236,7 @@ new nonce — never by resending the same body. Add `/auth/apple/callback` to th
      has just verified owns that email.)
    - **New Apple ID, verified email, no conflict** → the authorization code is exchanged with Apple
      (Sendlo keeps Apple's refresh token, encrypted, solely to revoke it later), then a new account is
-     created: `email_verified: true`, no phone, no password, name from `full_name` or the email's
+     created: `email_verified: true`, no phone, name from `full_name` or the email's
      local part. A private-relay address (`…@privaterelay.appleid.com`) is a normal email here.
 3. A standard Sendlo session is issued (`login_method: "APPLE"`).
 
@@ -320,10 +251,8 @@ prerequisite, see §4A.6).
 ### 4A.4 Linking an Apple ID to an existing account
 
 `POST /auth/apple/link` (authenticated) with a fresh Apple credential. Requires **re-authentication**:
-- account has a password → send `current_password`;
-- password-less (Google-only) account → the current session must come from a login within
-  `APPLE_LINK_REAUTH_MAX_AGE_SECONDS` (default 600); otherwise `403 REAUTHENTICATION_REQUIRED` —
-  sign in again, then retry.
+- signed in within `APPLE_LINK_REAUTH_MAX_AGE_SECONDS` (default 600) → nothing more is needed;
+- otherwise `403 REAUTHENTICATION_REQUIRED` → `POST /auth/step-up/request`, then retry with `otp_code` (§10).
 
 The Apple ID's email plays no part (it may differ, or be a relay address). An Apple ID linked to
 another account → `409 APPLE_ALREADY_LINKED`; one Apple ID per account. Failures on this route are
@@ -331,8 +260,8 @@ another account → `409 APPLE_ALREADY_LINKED`; one Apple ID per account. Failur
 
 ### 4A.5 Unlinking
 
-`POST /auth/apple/unlink` (authenticated). Requires another sign-in method to remain (a password or a
-linked Google account) and a verified email or phone — otherwise `422`. Sendlo revokes the token with
+`POST /auth/apple/unlink` (authenticated). Requires another sign-in method to remain (a verified
+mobile number or a linked Google account) and a verified email or phone — otherwise `422`. Sendlo revokes the token with
 Apple **first**; if Apple is unreachable the unlink fails with `502` and nothing changes (safe to
 retry). On success the Apple ID no longer signs in to this account.
 
@@ -351,40 +280,22 @@ retry). On success the Apple ID no longer signs in to this account.
   adding `APPLE_LINKED`/`APPLE_UNLINKED` needs those consumers redeployed in the same release. The
   security-notice email is still sent.
 
-## 5. Password reset (forgotten password) vs. password change (logged in)
+## 5. Account recovery
 
-These are two entirely separate endpoint pairs — do not conflate them in your routing.
-
-### 5.1 Forgot/reset (unauthenticated)
+For anyone who lost their number, or whose account never had a verified one:
 
 ```
-POST /auth/password/forgot   {identifier}              → always 200, never reveals if the account exists
-POST /auth/password/reset    {identifier, code, new_password} → verifies OTP, sets new password
+POST /auth/recovery/request       {email}                      → 200, always the same answer
+POST /auth/recovery/verify        {email, code}                → {recovery_token, expires_in}
+POST /auth/recovery/phone/request {recovery_token, phone}      → code to the new number
+POST /auth/recovery/phone/verify  {recovery_token, code, device_id?, device_name?} → tokens
 ```
 
-- `forgot` **always** returns `200 "If an account exists, a verification code was sent"` — including
-  for an identifier that doesn't exist at all (silent no-op server-side, no enumeration). **Never**
-  show a different message based on whether you think the account exists.
-- `reset` re-uses the exact same OTP machinery as registration (same Redis key shape, same
-  cooldown/attempt/daily limits described in [§2.4](#24-registration-edge-cases-the-frontend-must-handle)).
-- On success: **every session for that user is revoked** (`AuthSecurityEvent(action="SESSIONS_REVOKED")`
-  fires, a best-effort security email is sent). The frontend must treat this exactly like a fresh login
-  is required afterward — `reset` does **not** return tokens; redirect to the login screen after a
-  successful reset.
-
-### 5.2 Change (authenticated)
-
-```
-POST /auth/password/change {current_password, new_password}
-```
-
-- Requires the **current** password (re-verified server-side even though the caller is already
-  authenticated) — `401 "Current password is incorrect"` if wrong.
-- On success: **every other session is revoked, but the session making the change survives** — the
-  caller stays logged in on the device they're using right now. No new tokens are returned/needed.
-- If you show a "log out other devices" confirmation UI, this is the endpoint that already does that
-  as a side effect — don't call `sessions/revoke-all` afterward too, or you'll also log out the
-  current device.
+- The number becomes the account's sign-in number, every other session is revoked, and the account's email is told.
+- The token lasts 15 minutes. `401 RECOVERY_SESSION_INVALID` → start again from the email. Keep it in memory only.
+- `409 IDENTIFIER_IN_USE`: the number belongs to another account. The user can enter a different one.
+- It needs the account's *verified* email. Without one, Google or Apple is the only other way in.
+- Don't run refresh-and-retry on these calls; there is no Sendlo session yet.
 
 ## 6. Refresh token rotation & reuse detection
 
@@ -403,7 +314,7 @@ POST /auth/refresh {refresh_token} → {access_token, refresh_token, expires_in}
   signal something went wrong with your token storage (e.g. two tabs/processes both tried to refresh
   concurrently with the same stale token, or a token was leaked) — consider logging/reporting this case
   distinctly from an ordinary expiry.
-- A revoked session (via `logout`, `sessions/revoke-all`, `password/reset`, or `password/change`) makes
+- A revoked session (via `logout`, `sessions/revoke-all`, account recovery, or a phone change) makes
   every future `/refresh` call for it fail with `401 "Session has been revoked"`.
 - An access token that has simply expired (normal 15-minute lifetime) is not itself an error condition
   to surface to the user — that's what triggers a silent refresh (see
@@ -444,8 +355,7 @@ Two distinct endpoints, easy to conflate:
   too, each flagged `active: boolean` (`revoked_at is None`). No `is_current` here at all — don't try
   to compute one from this list.
 
-`sessions/revoke-all` logs the caller out too (unlike `password/change`'s "except current session"
-behavior) — after calling it, the frontend must clear its own tokens and redirect to login
+`sessions/revoke-all` logs the caller out too — after calling it, the frontend must clear its own tokens and redirect to login
 immediately; there is no session left to keep using.
 
 ## 9. The capability gate
@@ -462,7 +372,7 @@ effect immediately without waiting for a token to expire.
 |---|---|---|---|---|
 | 1 | Email verified | `EMAIL_NOT_VERIFIED` | "Please verify your email address." | Route to email verification (a Google account almost never hits this — email comes pre-verified) |
 | 2 | Phone verified | `PHONE_NOT_VERIFIED` | "Please verify your phone number." | Route to `phone/change/start` → `phone/change/verify` — **this is the one a Google-only signup will hit** |
-| 3 | Has a credential (password or Google) | `PASSWORD_NOT_SET` | "Please set a password or link a Google account." | Should be unreachable via the OTP registration path (password is mandatory there); relevant only for defensive coding |
+| 3 | Has a way to sign in (verified phone, Google or Apple) | `PASSWORD_NOT_SET` (old name, kept for released clients) | "Please add a verified mobile number or link a Google account." | Route to adding a phone number. Never show the word "password" |
 | 4 (if `REQUIRE_INSTAGRAM_CONNECTION=true`) | Instagram connected | `INSTAGRAM_NOT_CONNECTED` | "Please connect your Instagram account first." | Route to the Instagram connect flow ([§ below](#instagram-oauth-connect-flow) in the next doc) |
 | 4b | Instagram token not expired | `INSTAGRAM_RECONNECT_REQUIRED` | "Your Instagram connection has expired. Please reconnect." | Route to reconnect (same connect flow — Meta will silently refresh if the user is still authorized) |
 
@@ -482,48 +392,35 @@ Build a single "onboarding checklist" gate component that:
    marketing pages, settings, etc. on this; the backend only actually enforces it on
    `/automation/*` routes.
 
-## 10. Password policy
+## 10. Confirming a sensitive action (step-up)
 
-Enforced identically everywhere a password is accepted (`sendlo_shared/validators/password.py`) — one
-policy, one place:
+Changing the email or phone and linking an Apple ID need a recent sign-in. When the session is older than 10 minutes
+the call answers `403 REAUTHENTICATION_REQUIRED`:
 
-- Minimum **8** characters
-- At least one letter
-- At least one digit
-- No special-character or uppercase/lowercase-mix requirement (deliberately — the codebase's own
-  comment cites NIST 800-63B favoring length over complexity rules)
+1. `POST /auth/step-up/request` (authenticated) → `{channel, destination}`: a code goes to the account's verified phone,
+   or to its email if it has none. `destination` is already masked; show it.
+   An account with neither gets `403 REAUTHENTICATION_REQUIRED` from this call too: sign out and in again.
+2. Repeat the original call with `otp_code`. A wrong or expired code is `403` (`OTP_INVALID`, `OTP_EXPIRED`), not 401, so
+   clients don't refresh. After five checks it is `429 OTP_ATTEMPTS_EXCEEDED`.
 
-A violation returns `422` with `errors` containing one entry per failed rule, e.g.:
-
-```json
-{
-  "success": false,
-  "message": "Password does not meet strength requirements",
-  "data": null,
-  "errors": [
-    {"field": "password", "message": "Must be at least 8 characters"},
-    {"field": "password", "message": "Must contain at least one digit"}
-  ]
-}
-```
-
-Mirror all three rules client-side for instant feedback, but always defer to the server's `errors[]`
-as the actual gate — don't hardcode a stricter or looser client-only rule.
+Deleting the account always needs its own code, however recent the sign-in: [ch15](15-account-deletion.md).
 
 ## 11. Email/phone change (authenticated)
 
 Two structurally identical pairs:
 
 ```
-POST /auth/email/change/start  {new_email}
+POST /auth/email/change/start  {new_email, otp_code?}
 POST /auth/email/change/verify {code}
-POST /auth/phone/change/start  {new_phone}
+POST /auth/phone/change/start  {new_phone, otp_code?}
 POST /auth/phone/change/verify {code}
 ```
 
-- `start` checks the new identifier isn't already taken (`409 Conflict` if so), stores it **pending**
-  in Redis (`otp:pending_change:{user_id}:{channel}`, 10-minute TTL — hardcoded, not configurable),
-  and sends an OTP to the **new** identifier (not the old one).
+- `start` may need `otp_code` (§10). It stores the new identifier **pending** for 10 minutes and sends a code to the
+  **new** identifier. It does not say whether that is taken.
+- `verify` answers `409 IDENTIFIER_IN_USE` if it belongs to another account. Replacing a verified
+  number signs out all other devices; adding a first number doesn't.
+- A wrong code is `401 OTP_INVALID`: don't refresh-and-retry it, that would spend a second attempt.
 - `verify` takes just `{code}` — no need to resend the new identifier, it's already pending
   server-side keyed by the authenticated user.
 - If the 10-minute pending-change TTL lapses before `verify` is called: `422 "No pending email/phone
@@ -537,13 +434,13 @@ POST /auth/phone/change/verify {code}
 There is **no explicit "merge accounts" endpoint or flow** in this backend. What exists instead is
 conflict *prevention*, surfaced as `409 Conflict` at each of these call sites:
 
-- `/register/start`, `/register/add-identifier` — identifier already belongs to another account.
+- `/register/verify-otp` — the verified identifier already belongs to another account.
 - `/google/callback` — Google's email matches an existing, verified account → **auto-links** (not a
   conflict) only when Google reports that email as verified (otherwise `401`, see §4.1); if the
   existing account's email isn't verified yet it **is** a `409`.
 - `/apple/callback` — **never auto-links.** A new Apple ID whose email matches any existing account is
   `409 ACCOUNT_LINK_REQUIRED`; linking is the explicit, re-authenticated `/apple/link` (§4A.4).
-- `/email/change/start`, `/phone/change/start` — target identifier already belongs to another account.
+- `/email/change/verify`, `/phone/change/verify`, `/recovery/phone/verify` — target identifier already belongs to another account.
 
 There is no path anywhere for a user to combine two separate Sendlo accounts into one (e.g. "I signed
 up with email first, then later with Google using the same email, now I have two accounts and want to
@@ -556,11 +453,11 @@ merge them and their automations"). If your product needs this, it needs a new b
 stateDiagram-v2
     [*] --> Registering: register/start
     Registering --> Registering: verify-otp (add_missing_identifier)
-    Registering --> Active: set-password (creates auth.users row + logs in)
+    Registering --> Active: register/complete (creates auth.users row + logs in)
     [*] --> Active: google/callback (new Google user)
 
     Active --> Active: login / refresh / logout (any device)
-    Active --> Active: password change/reset (may revoke other sessions)
+    Active --> Active: recovery / phone change (revokes other sessions)
     Active --> IncompleteProfile: Google login with no phone yet
     IncompleteProfile --> Active: phone/change/start + verify
 
