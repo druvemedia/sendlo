@@ -10,60 +10,99 @@ follow Meta's documented Graph API v21.0 contracts; `tests/test_graph_client.py`
 verifies this client builds the right requests using mocked HTTP responses.
 """
 
-import re
-from urllib.parse import urlencode
+import time
+from collections.abc import Callable
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+from enum import StrEnum
+from functools import partial
+from typing import Any
+from urllib.parse import quote, urlencode
 
 import httpx
 
 from app.core.config import Settings
 from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.logging import get_logger
+from sendlo_shared.logging.privacy import REDACTED, redact
+from sendlo_shared.utils import utcnow
 
 logger = get_logger("instagram-service.graph_client")
 
-# Redacts `access_token=...`/`client_secret=...` out of a logged URL —
-# `exchange_for_long_lived_token` passes `client_secret` as a query param
-# (via `_get`), so it lands in the built request URL exactly like
-# `access_token` does; both must never land in logs verbatim.
-_ACCESS_TOKEN_IN_URL_RE = re.compile(r"(access_token=)[^&]+")
-_CLIENT_SECRET_IN_URL_RE = re.compile(r"(client_secret=)[^&]+")
-_REDACTED = "<redacted>"
+# Meta takes the account's access token (and, for one call, the platform-wide
+# app secret) as URL parameters, and may quote a token back in its own error
+# text ("Malformed access token ..."). So neither a request URL, nor an httpx
+# exception (which quotes the URL), nor anything Meta answers may be logged or
+# raised before `_scrub`. `sendlo_shared.logging.privacy` guards the log
+# output as a whole; this keeps the credentials out of what is passed on:
+# exceptions, `last_error` columns and published events.
+_SECRET_PARAM_KEYS = frozenset({"access_token", "client_secret", "code"})
+# In Meta's answers `code` is the error code, not a credential.
+_SECRET_TOKEN_FIELDS = frozenset({"access_token", "client_secret"})
 
-_REDACTED_PARAM_KEYS = frozenset({"access_token", "client_secret"})
+_MAX_DIAGNOSTIC_LENGTH = 200
 
 
 def _redact_params(params: dict | None) -> dict | None:
     if params is None:
         return None
-    return {key: (_REDACTED if key in _REDACTED_PARAM_KEYS else value) for key, value in params.items()}
+    return {key: (REDACTED if key in _SECRET_PARAM_KEYS else value) for key, value in params.items()}
 
 
-def _redact_url(url: str) -> str:
-    url = _ACCESS_TOKEN_IN_URL_RE.sub(rf"\1{_REDACTED}", url)
-    return _CLIENT_SECRET_IN_URL_RE.sub(rf"\1{_REDACTED}", url)
+def _scrub(value: Any, secrets: tuple[str, ...]) -> Any:
+    """`value` (text, or parsed JSON) without the credentials this request
+    was made with, and without anything else that looks like one."""
+    if isinstance(value, dict):
+        return {
+            key: REDACTED if key in _SECRET_TOKEN_FIELDS and item else _scrub(item, secrets)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrub(item, secrets) for item in value]
+    if not isinstance(value, str):
+        return value
+    for secret in secrets:
+        value = value.replace(secret, REDACTED).replace(quote(secret, safe=""), REDACTED)
+    return redact(value)
 
 
-_MAX_DIAGNOSTIC_LENGTH = 200
+def _response_body(response: httpx.Response) -> Any:
+    try:
+        return response.json()
+    except ValueError:
+        return {"raw_text": response.text}
 
 
-def _safe_meta_error_detail(response: httpx.Response) -> str:
+def _meta_error(body: Any) -> dict:
+    error = body.get("error") if isinstance(body, dict) else None
+    return error if isinstance(error, dict) else {}
+
+
+# The documented fields of Meta's error object, and the only part of its
+# answer that is logged. The rest of the body is free-form and may hold
+# anything, including the request it is answering.
+_LOGGED_ERROR_FIELDS = ("message", "type", "code", "error_subcode", "is_transient", "fbtrace_id")
+
+
+def _loggable_error(body: Any) -> dict:
+    meta_error = _meta_error(body)
+    return {"error": {field: meta_error[field] for field in _LOGGED_ERROR_FIELDS if field in meta_error}}
+
+
+def _safe_meta_error_detail(body: Any) -> str:
     """Meta's documented error shape is `{"error": {"code": ..., "message":
     ...}}` — extracting just those two fields (and truncating) keeps a
     raised exception's message diagnostic without embedding the full raw
     response body, which the shared exception handler would otherwise log
-    verbatim via `AppException.message`. Same extraction `_log_graph_error`
-    already does for its own log line, reused here so a raised exception's
-    message never carries more than that log line does.
+    verbatim via `AppException.message`. `body` is already scrubbed.
     """
-    try:
-        body = response.json()
-    except ValueError:
-        return "non-JSON response"
-    meta_error = body.get("error", {}) if isinstance(body, dict) else {}
-    if not isinstance(meta_error, dict):
+    if not isinstance(body, dict):
         return "unexpected response shape"
-    code = meta_error.get("code", "unknown_error")
-    message = meta_error.get("message", "")
+    if "raw_text" in body:
+        return "non-JSON response"
+    error = _meta_error(body)
+    code = error.get("code", "unknown_error")
+    message = error.get("message", "")
     detail = f"{code}: {message}" if message else str(code)
     return detail[:_MAX_DIAGNOSTIC_LENGTH]
 
@@ -94,7 +133,7 @@ class MetaGraphRateLimitedError(ExternalServiceException):
 _RATE_LIMIT_ERROR_CODES = frozenset({4, 17, 32, 613})
 
 
-def _classify_follow_status_error(response: httpx.Response) -> ExternalServiceException:
+def _classify_follow_status_error(response: httpx.Response, body: Any) -> ExternalServiceException:
     """Meta's exact error code/subcode for "user consent required" isn't
     confirmed by documentation alone (see `get_user_follow_status`'s
     docstring) — this pattern-matches defensively on the response body's
@@ -103,11 +142,7 @@ def _classify_follow_status_error(response: httpx.Response) -> ExternalServiceEx
     for anything unrecognized. Callers must map that generic case to
     `FollowCheckStatus.UNKNOWN`/`TEMPORARY_ERROR`, never to NOT_FOLLOWING.
     """
-    try:
-        body = response.json()
-    except ValueError:
-        body = {}
-    meta_error = body.get("error", {}) if isinstance(body, dict) else {}
+    meta_error = _meta_error(body)
     message = str(meta_error.get("message", ""))
     code = meta_error.get("code")
 
@@ -115,9 +150,99 @@ def _classify_follow_status_error(response: httpx.Response) -> ExternalServiceEx
         return MetaConsentRequiredError(f"Meta requires user consent for this profile lookup: {message}")
     if response.status_code == 429 or code in _RATE_LIMIT_ERROR_CODES:
         return MetaGraphRateLimitedError(
-            f"Meta Graph API rate limit: {message or _safe_meta_error_detail(response)}"
+            f"Meta Graph API rate limit: {message or _safe_meta_error_detail(body)}"
         )
-    return ExternalServiceException(f"Meta Graph API request failed: {_safe_meta_error_detail(response)}")
+    return ExternalServiceException(f"Meta Graph API request failed: {_safe_meta_error_detail(body)}")
+
+
+class TokenRefreshFailure(StrEnum):
+    """What a failed token refresh says about the creator's connection."""
+
+    TEMPORARY = "temporary"  # Meta or the network is having a problem: try again later
+    REAUTH_REQUIRED = "reauth_required"  # Meta confirmed that only the creator can fix this
+    UNKNOWN = "unknown"  # anything else: proves nothing about the creator's token
+
+
+class TokenRefreshError(ExternalServiceException):
+    """`refresh_long_lived_token` failed. Only `REAUTH_REQUIRED` is a reason
+    to disconnect the account."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failure: TokenRefreshFailure,
+        status: int | None = None,
+        error_code: int | None = None,
+        error_subcode: int | None = None,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.failure = failure
+        self.status = status
+        self.error_code = error_code
+        self.error_subcode = error_subcode
+        self.retry_after_seconds = retry_after_seconds
+
+
+# Codes whose documented advice is "wait and retry" (1 and 2 downtime, 341
+# application limit, 368 temporary block), plus the rate-limit codes above:
+# developers.facebook.com/docs/graph-api/guides/error-handling
+_TEMPORARY_ERROR_CODES = _RATE_LIMIT_ERROR_CODES | {1, 2, 341, 368}
+# Same page: 102/190 "get a new access token", 10 and 200-299 "permission is
+# either not granted or has been removed".
+_REAUTH_ERROR_CODES = frozenset({10, 102, 190, *range(200, 300)})
+
+
+def _as_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _retry_after_seconds(response: httpx.Response) -> float | None:
+    """`Retry-After`, as a number of seconds or an HTTP date."""
+    header = response.headers.get("Retry-After", "").strip()
+    if header.isascii() and header.isdigit():
+        return float(header)
+    try:
+        at = parsedate_to_datetime(header)
+    except ValueError:
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return max((at - utcnow()).total_seconds(), 0.0)
+
+
+def _classify_refresh_error(response: httpx.Response, body: Any) -> TokenRefreshError:
+    """The HTTP status alone never condemns a token: a 400 or 401 counts as
+    `REAUTH_REQUIRED` only if Meta's error code says so. An error about
+    Sendlo's own app (e.g. 101, or `invalid_client`) is `UNKNOWN`:
+    reconnecting would not help the creator.
+    """
+    status = response.status_code
+    meta_error = _meta_error(body)
+    code = _as_int(meta_error.get("code"))
+    if (
+        status in (408, 429)
+        or status >= 500
+        or meta_error.get("is_transient") is True
+        or code in _TEMPORARY_ERROR_CODES
+    ):
+        failure = TokenRefreshFailure.TEMPORARY
+    elif code in _REAUTH_ERROR_CODES:
+        failure = TokenRefreshFailure.REAUTH_REQUIRED
+    else:
+        failure = TokenRefreshFailure.UNKNOWN
+    return TokenRefreshError(
+        f"Instagram token refresh failed (status={status}): {_safe_meta_error_detail(body)}",
+        failure=failure,
+        status=status,
+        error_code=code,
+        error_subcode=_as_int(meta_error.get("error_subcode")),
+        retry_after_seconds=_retry_after_seconds(response),
+    )
 
 
 def _build_message_body(message: str, buttons: list[dict] | None) -> dict:
@@ -151,25 +276,75 @@ class InstagramGraphClient:
     async def close(self) -> None:
         await self._http.aclose()
 
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        failure: str,
+        params: dict | None = None,
+        json_body: dict | None = None,
+        form: dict | None = None,
+        classify: Callable[[httpx.Response, Any], ExternalServiceException] | None = None,
+        unreachable: Callable[[str], ExternalServiceException] = ExternalServiceException,
+    ) -> dict:
+        """Every call to Meta goes through here, so that logging and error
+        handling keep credentials out in one place.
+
+        `failure` starts the message of the raised `ExternalServiceException`;
+        `classify` builds a more specific exception from the response and its
+        (scrubbed) body, `unreachable` one for when there was no answer.
+        """
+        sent = {**(params or {}), **(form or {})}
+        secrets = tuple(str(sent[key]) for key in _SECRET_PARAM_KEYS if sent.get(key))
+        started = time.perf_counter()
+        response: httpx.Response | None = None
+        transport_error: dict = {}
+        try:
+            response = await self._http.request(method, path, params=params, json=json_body, data=form)
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            transport_error = {"error_type": type(exc).__name__, "error": _scrub(str(exc), secrets)}
+        outcome = {
+            "method": method,
+            "path": path,
+            "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+        }
+
+        # Raised here, not inside an `except`, and without
+        # `raise_for_status()`: an httpx exception kept as `__context__` would
+        # carry the URL, and so the token, into every traceback.
+        if response is None:
+            logger.error("graph_api.transport_error", extra={**outcome, **transport_error})
+            raise unreachable(f"{failure}: {transport_error['error'] or transport_error['error_type']}")
+        body = _response_body(response)
+        # A 2xx without JSON (a proxy's page, a cut-off answer) is a failure
+        # too. Parsing it here would raise an error that quotes the answer.
+        if not response.is_success or (isinstance(body, dict) and "raw_text" in body):
+            body = _scrub(body, secrets)
+            self._log_graph_error(
+                outcome=outcome, params=sent, json_body=json_body, status=response.status_code, body=body
+            )
+            if classify is not None:
+                raise classify(response, body)
+            raise ExternalServiceException(
+                f"{failure} (status={response.status_code}): {_safe_meta_error_detail(body)}"
+            )
+        logger.info("graph_api.request", extra={**outcome, "status_code": response.status_code})
+        return body
+
     def _log_graph_error(
-        self, *, path: str, params: dict | None, json_body: dict | None, response: httpx.Response
+        self, *, outcome: dict, params: dict, json_body: dict | None, status: int, body: Any
     ) -> None:
         """Structured logging for any failed Graph API call: HTTP status,
         Meta's own `error.code`/`error_subcode`/`message`/`fbtrace_id` (the
         fields Meta support actually asks for when you file a ticket), the
-        request URL and payload (`access_token`/`client_secret` redacted
-        from both), and
-        the raw response body. Replaces the old status-code-only logging,
+        request and its payload (credentials redacted), and the documented
+        fields of Meta's error (scrubbed by the caller), never its raw
+        answer. Replaces the old status-code-only logging,
         which wasn't enough to diagnose a 403 without re-running the
         request by hand.
         """
-        try:
-            response_body = response.json()
-        except ValueError:
-            response_body = {"raw_text": response.text}
-
-        meta_error = response_body.get("error", {}) if isinstance(response_body, dict) else {}
-        url = str(response.request.url) if response.request is not None else path
+        meta_error = _meta_error(body)
 
         # Nested under one `graph_error` key rather than spread across
         # top-level `extra` fields: stdlib `logging` unconditionally raises
@@ -177,84 +352,41 @@ class InstagramGraphClient:
         # `LogRecord`) — Meta's own error field is called exactly that.
         # Nesting sidesteps this (and any other accidental collision) for
         # every field at once instead of one at a time.
+        safe_params = _redact_params(params)
         logger.error(
             "graph_api.error",
             extra={
                 "graph_error": {
-                    "status": response.status_code,
+                    "status": status,
                     "error_code": meta_error.get("code"),
                     "error_subcode": meta_error.get("error_subcode"),
                     "message": meta_error.get("message"),
                     "fbtrace_id": meta_error.get("fbtrace_id"),
-                    "url": _redact_url(url),
-                    "payload": {"params": _redact_params(params), "json_body": json_body},
-                    "response": response_body,
+                    "url": f"{outcome['path']}?{urlencode(safe_params, safe='<>')}",
+                    "payload": {"params": safe_params, "json_body": json_body},
+                    "response": _loggable_error(body),
+                    "method": outcome["method"],
+                    "latency_ms": outcome["latency_ms"],
                 }
             },
         )
 
     async def _get(self, path: str, *, params: dict) -> dict:
-        try:
-            response = await self._http.get(path, params=params)
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            self._log_graph_error(path=path, params=params, json_body=None, response=exc.response)
-            raise ExternalServiceException(
-                f"Meta Graph API request to {path} failed (status={exc.response.status_code}): "
-                f"{_safe_meta_error_detail(exc.response)}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            logger.error("graph_api.transport_error", extra={"path": path, "error": str(exc)})
-            raise ExternalServiceException(f"Meta Graph API request to {path} failed: {exc}") from exc
-        return response.json()
+        return await self._request("GET", path, params=params, failure=f"Meta Graph API request to {path} failed")
 
     async def _post(self, path: str, *, params: dict) -> dict:
-        try:
-            response = await self._http.post(path, params=params)
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            self._log_graph_error(path=path, params=params, json_body=None, response=exc.response)
-            raise ExternalServiceException(
-                f"Meta Graph API request to {path} failed (status={exc.response.status_code}): "
-                f"{_safe_meta_error_detail(exc.response)}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            logger.error("graph_api.transport_error", extra={"path": path, "error": str(exc)})
-            raise ExternalServiceException(f"Meta Graph API request to {path} failed: {exc}") from exc
-        return response.json()
+        return await self._request("POST", path, params=params, failure=f"Meta Graph API request to {path} failed")
 
     async def _post_json(self, path: str, *, params: dict, json_body: dict) -> dict:
         """Like `_post`, but for endpoints (like Send API) that take a JSON
         body rather than encoding everything as query params.
         """
-        try:
-            response = await self._http.post(path, params=params, json=json_body)
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            self._log_graph_error(path=path, params=params, json_body=json_body, response=exc.response)
-            raise ExternalServiceException(
-                f"Meta Graph API request to {path} failed (status={exc.response.status_code}): "
-                f"{_safe_meta_error_detail(exc.response)}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            logger.error("graph_api.transport_error", extra={"path": path, "error": str(exc)})
-            raise ExternalServiceException(f"Meta Graph API request to {path} failed: {exc}") from exc
-        return response.json()
+        return await self._request(
+            "POST", path, params=params, json_body=json_body, failure=f"Meta Graph API request to {path} failed"
+        )
 
     async def _delete(self, path: str, *, params: dict) -> dict:
-        try:
-            response = await self._http.delete(path, params=params)
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            self._log_graph_error(path=path, params=params, json_body=None, response=exc.response)
-            raise ExternalServiceException(
-                f"Meta Graph API request to {path} failed (status={exc.response.status_code}): "
-                f"{_safe_meta_error_detail(exc.response)}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            logger.error("graph_api.transport_error", extra={"path": path, "error": str(exc)})
-            raise ExternalServiceException(f"Meta Graph API request to {path} failed: {exc}") from exc
-        return response.json()
+        return await self._request("DELETE", path, params=params, failure=f"Meta Graph API request to {path} failed")
 
     # ------------------------------------------------------------------
     # LEGACY: Facebook Login for Business (commented out, not deleted).
@@ -394,34 +526,18 @@ class InstagramGraphClient:
         step needed to find out which account just authorized — it IS the
         account. Returns (access_token, instagram_user_id).
         """
-        try:
-            response = await self._http.post(
-                f"{self._settings.meta_token_exchange_base_url}/oauth/access_token",
-                data={
-                    "client_id": self._settings.meta_app_id,
-                    "client_secret": self._settings.meta_app_secret,
-                    "grant_type": "authorization_code",
-                    "redirect_uri": self._settings.meta_redirect_uri,
-                    "code": code,
-                },
-            )
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            self._log_graph_error(
-                path="/oauth/access_token",
-                params={"client_id": self._settings.meta_app_id, "redirect_uri": self._settings.meta_redirect_uri},
-                json_body=None,
-                response=exc.response,
-            )
-            raise ExternalServiceException(
-                f"Instagram token exchange failed (status={exc.response.status_code}): "
-                f"{_safe_meta_error_detail(exc.response)}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            logger.error("graph_api.transport_error", extra={"path": "/oauth/access_token", "error": str(exc)})
-            raise ExternalServiceException(f"Instagram token exchange failed: {exc}") from exc
-
-        data = response.json()
+        data = await self._request(
+            "POST",
+            f"{self._settings.meta_token_exchange_base_url}/oauth/access_token",
+            form={
+                "client_id": self._settings.meta_app_id,
+                "client_secret": self._settings.meta_app_secret,
+                "grant_type": "authorization_code",
+                "redirect_uri": self._settings.meta_redirect_uri,
+                "code": code,
+            },
+            failure="Instagram token exchange failed",
+        )
         return data["access_token"], str(data["user_id"])
 
     async def exchange_for_long_lived_token(self, *, short_lived_token: str) -> tuple[str, int | None]:
@@ -445,18 +561,30 @@ class InstagramGraphClient:
         """Refresh an existing long-lived token before its 60-day expiry.
 
         Documented as `GET graph.instagram.com/refresh_access_token` —
-        Meta requires the token be at least 24h old; calling this too soon
-        returns an error, which surfaces as `ExternalServiceException` like
-        any other failed Graph call. This is genuinely load-bearing now
+        Meta requires the token be at least 24h old. Every failure raises
+        `TokenRefreshError`, which says whether the creator has to reconnect.
+        This is genuinely load-bearing now
         (see `app/workers/token_refresh_worker.py`) — under the legacy flow
         this method existed but was never called, since Page tokens don't
         expire in practice.
         """
-        data = await self._get(
+        data = await self._request(
+            "GET",
             f"{self._settings.meta_graph_api_host}/refresh_access_token",
             params={"grant_type": "ig_refresh_token", "access_token": current_token},
+            failure="Instagram token refresh failed",
+            classify=_classify_refresh_error,
+            unreachable=partial(TokenRefreshError, failure=TokenRefreshFailure.TEMPORARY),
         )
-        return data["access_token"], data.get("expires_in")
+        token = data.get("access_token") if isinstance(data, dict) else None
+        expires_in = data.get("expires_in") if isinstance(data, dict) else None
+        if not token or not isinstance(token, str) or not (expires_in is None or (_as_int(expires_in) or 0) > 0):
+            raise TokenRefreshError(
+                "Instagram token refresh failed: Meta's answer holds no usable token",
+                failure=TokenRefreshFailure.UNKNOWN,
+                status=200,
+            )
+        return token, _as_int(expires_in)
 
     # ------------------------------------------------------------------
     # Account details
@@ -511,28 +639,13 @@ class InstagramGraphClient:
         for anything else — callers must never guess at what an
         unrecognized error means (see `FollowCheckStatus.UNKNOWN`).
         """
-        try:
-            response = await self._http.get(
-                f"/{instagram_scoped_id}",
-                params={"fields": self._FOLLOW_STATUS_FIELDS, "access_token": access_token},
-            )
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            self._log_graph_error(
-                path=f"/{instagram_scoped_id}",
-                params={"fields": self._FOLLOW_STATUS_FIELDS},
-                json_body=None,
-                response=exc.response,
-            )
-            raise _classify_follow_status_error(exc.response) from exc
-        except httpx.HTTPError as exc:
-            logger.error(
-                "graph_api.transport_error", extra={"path": f"/{instagram_scoped_id}", "error": str(exc)}
-            )
-            raise ExternalServiceException(
-                f"Meta Graph API request to /{instagram_scoped_id} failed: {exc}"
-            ) from exc
-        return response.json()
+        return await self._request(
+            "GET",
+            f"/{instagram_scoped_id}",
+            params={"fields": self._FOLLOW_STATUS_FIELDS, "access_token": access_token},
+            failure=f"Meta Graph API request to /{instagram_scoped_id} failed",
+            classify=_classify_follow_status_error,
+        )
 
     # ------------------------------------------------------------------
     # Webhook subscription

@@ -1,4 +1,4 @@
-"""Tests for `AdminAuthService` — bootstrap, login, refresh, and logout.
+"""Tests for `AdminAuthService` — bootstrap, session issue, refresh, and logout.
 
 `admin_user_repo`/`audit_log_repo`/`session_repo` use `db_session` (rolled
 back after every test, as usual). `rbac_repo` for the bootstrap-success/
@@ -97,11 +97,12 @@ async def test_bootstrap_creates_a_super_admin(db_session):
     service = await _service_with_fake_rbac(db_session, _settings())
 
     admin_user = await service.bootstrap_super_admin(
-        presented_secret="correct-secret", name="Root Admin", password="a-real-password-1"
+        presented_secret="correct-secret", name="Root Admin"
     )
 
     assert admin_user.email == "root@example.com"
     assert admin_user.is_active is True
+    assert admin_user.phone_verified_at is None  # must still enrol a number
 
 
 @pytest.mark.asyncio
@@ -111,7 +112,7 @@ async def test_bootstrap_rejects_wrong_secret(db_session):
 
     with pytest.raises(UnauthorizedException):
         await service.bootstrap_super_admin(
-            presented_secret="wrong-secret", name="Root Admin", password="a-real-password-1"
+            presented_secret="wrong-secret", name="Root Admin"
         )
 
 
@@ -121,55 +122,27 @@ async def test_bootstrap_is_inert_when_unconfigured(db_session):
 
     with pytest.raises(ValidationException):
         await service.bootstrap_super_admin(
-            presented_secret="anything", name="Root Admin", password="a-real-password-1"
+            presented_secret="anything", name="Root Admin"
         )
-
-
-@pytest.mark.asyncio
-async def test_bootstrap_rejects_weak_password(db_session):
-    """Admin Panel Phase 1.1 hardening, Phase 6: admin passwords now go
-    through the same `validate_password_strength` policy every other
-    password in this codebase does."""
-    service = await _service_with_fake_rbac(db_session, _settings())
-
-    with pytest.raises(ValidationException):
-        await service.bootstrap_super_admin(presented_secret="correct-secret", name="Root Admin", password="allletters")
 
 
 @pytest.mark.asyncio
 async def test_bootstrap_refuses_a_second_time_once_a_super_admin_exists(db_session):
     settings = _settings()
     service = await _service_with_fake_rbac(db_session, settings)
-    await service.bootstrap_super_admin(presented_secret="correct-secret", name="Root Admin", password="a-real-password-1")
+    await service.bootstrap_super_admin(presented_secret="correct-secret", name="Root Admin")
 
     with pytest.raises(ConflictException):
-        await service.bootstrap_super_admin(
-            presented_secret="correct-secret", name="Someone Else", password="another-password-1"
-        )
+        await service.bootstrap_super_admin(presented_secret="correct-secret", name="Someone Else")
 
 
 @pytest.mark.asyncio
-async def test_login_succeeds_with_correct_credentials(db_session):
+async def test_start_session_persists_a_session(db_session):
     settings = _settings()
     service = await _service_with_fake_rbac(db_session, settings)
-    await service.bootstrap_super_admin(presented_secret="correct-secret", name="Root Admin", password="a-real-password-1")
+    admin_user = await service.bootstrap_super_admin(presented_secret="correct-secret", name="Root Admin")
 
-    admin_user, tokens = await service.login(email="root@example.com", password="a-real-password-1")
-
-    assert admin_user.email == "root@example.com"
-    assert isinstance(tokens.access_token, str) and tokens.access_token
-    assert isinstance(tokens.refresh_token, str) and tokens.refresh_token
-    assert tokens.access_token != tokens.refresh_token
-    assert tokens.expires_in == settings.access_token_expire_minutes * 60
-
-
-@pytest.mark.asyncio
-async def test_login_persists_a_session(db_session):
-    settings = _settings()
-    service = await _service_with_fake_rbac(db_session, settings)
-    await service.bootstrap_super_admin(presented_secret="correct-secret", name="Root Admin", password="a-real-password-1")
-
-    admin_user, tokens = await service.login(email="root@example.com", password="a-real-password-1")
+    tokens = await service.start_session(admin_user)
 
     session_id = await _session_id_from_token(settings, tokens.access_token)
     session_record = await AdminSessionRepository(db_session).get_by_id(session_id)
@@ -179,62 +152,11 @@ async def test_login_persists_a_session(db_session):
 
 
 @pytest.mark.asyncio
-async def test_login_rejects_wrong_password(db_session):
-    settings = _settings()
-    service = await _service_with_fake_rbac(db_session, settings)
-    await service.bootstrap_super_admin(presented_secret="correct-secret", name="Root Admin", password="a-real-password-1")
-
-    with pytest.raises(UnauthorizedException):
-        await service.login(email="root@example.com", password="wrong-password-1")
-
-
-@pytest.mark.asyncio
-async def test_login_rejects_unknown_email(db_session):
-    service = _service_with_real_rbac(db_session, _settings())
-
-    with pytest.raises(UnauthorizedException):
-        await service.login(email="nobody@example.com", password="whatever-1")
-
-
-@pytest.mark.asyncio
-async def test_login_blocked_when_password_reset_required(db_session):
-    """Checked only after credentials are confirmed correct — see the
-    service's own comment on why the order matters."""
-    settings = _settings()
-    service = await _service_with_fake_rbac(db_session, settings)
-    admin_user = await service.bootstrap_super_admin(
-        presented_secret="correct-secret", name="Root Admin", password="a-real-password-1"
-    )
-    admin_user.password_reset_required = True
-    await AdminUserRepository(db_session).save(admin_user)
-
-    with pytest.raises(ValidationException):
-        await service.login(email="root@example.com", password="a-real-password-1")
-
-
-@pytest.mark.asyncio
-async def test_login_with_reset_required_still_rejects_wrong_password_first(db_session):
-    """A wrong password must still fail as "invalid credentials," not leak
-    "this account requires a reset" to someone who doesn't know the
-    password."""
-    settings = _settings()
-    service = await _service_with_fake_rbac(db_session, settings)
-    admin_user = await service.bootstrap_super_admin(
-        presented_secret="correct-secret", name="Root Admin", password="a-real-password-1"
-    )
-    admin_user.password_reset_required = True
-    await AdminUserRepository(db_session).save(admin_user)
-
-    with pytest.raises(UnauthorizedException):
-        await service.login(email="root@example.com", password="totally-wrong-1")
-
-
-@pytest.mark.asyncio
 async def test_refresh_rotates_the_token_and_keeps_the_same_session(db_session):
     settings = _settings()
     service = await _service_with_fake_rbac(db_session, settings)
-    await service.bootstrap_super_admin(presented_secret="correct-secret", name="Root Admin", password="a-real-password-1")
-    _, first_tokens = await service.login(email="root@example.com", password="a-real-password-1")
+    admin_user = await service.bootstrap_super_admin(presented_secret="correct-secret", name="Root Admin")
+    first_tokens = await service.start_session(admin_user)
 
     second_tokens = await service.refresh(raw_refresh_token=first_tokens.refresh_token)
 
@@ -249,8 +171,8 @@ async def test_refresh_reuse_detection_revokes_the_session(db_session):
     identical reuse-detection check."""
     settings = _settings()
     service = await _service_with_fake_rbac(db_session, settings)
-    await service.bootstrap_super_admin(presented_secret="correct-secret", name="Root Admin", password="a-real-password-1")
-    _, first_tokens = await service.login(email="root@example.com", password="a-real-password-1")
+    admin_user = await service.bootstrap_super_admin(presented_secret="correct-secret", name="Root Admin")
+    first_tokens = await service.start_session(admin_user)
 
     await service.refresh(raw_refresh_token=first_tokens.refresh_token)  # rotates it out
 
@@ -270,8 +192,8 @@ async def test_refresh_reuse_detection_revokes_the_session(db_session):
 async def test_refresh_rejects_a_revoked_session(db_session):
     settings = _settings()
     service = await _service_with_fake_rbac(db_session, settings)
-    await service.bootstrap_super_admin(presented_secret="correct-secret", name="Root Admin", password="a-real-password-1")
-    _, tokens = await service.login(email="root@example.com", password="a-real-password-1")
+    admin_user = await service.bootstrap_super_admin(presented_secret="correct-secret", name="Root Admin")
+    tokens = await service.start_session(admin_user)
 
     session_id = await _session_id_from_token(settings, tokens.access_token)
     await service.logout(session_id=session_id)

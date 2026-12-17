@@ -12,12 +12,11 @@ from app.models.admin_user import AdminUser
 from app.repositories.admin_user_repository import AdminUserRepository
 from app.repositories.rbac_repository import RbacRepository
 from app.services.rbac_service import RbacService
-from sendlo_shared.security import hash_password
 
 
 async def _create_admin_with_role(db_session, role_name: str) -> uuid.UUID:
     admin_user = AdminUser(
-        email=f"{uuid.uuid4().hex[:8]}@example.com", name="Test Admin", password_hash=hash_password("password123")
+        email=f"{uuid.uuid4().hex[:8]}@example.com", name="Test Admin"
     )
     await AdminUserRepository(db_session).save(admin_user)
 
@@ -76,7 +75,7 @@ async def test_admin_role_cannot_manage_other_admins(db_session):
 @pytest.mark.asyncio
 async def test_admin_with_no_roles_has_no_permissions(db_session):
     admin_user = AdminUser(
-        email=f"{uuid.uuid4().hex[:8]}@example.com", name="Roleless", password_hash=hash_password("password123")
+        email=f"{uuid.uuid4().hex[:8]}@example.com", name="Roleless"
     )
     await AdminUserRepository(db_session).save(admin_user)
     service = RbacService(RbacRepository(db_session))

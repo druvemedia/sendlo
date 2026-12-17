@@ -44,7 +44,6 @@ from sendlo_shared.exceptions import (
     ValidationException,
 )
 from sendlo_shared.redis import RedisClient
-from sendlo_shared.security import hash_password
 from sendlo_shared.security.jwt import TokenType, decode_token
 
 from tests.apple_test_utils import (
@@ -249,7 +248,7 @@ async def test_private_relay_email_creates_a_normal_account(db_session, redis_cl
 @respx.mock
 async def test_matching_email_never_auto_merges(db_session, redis_client):
     existing = await UserRepository(db_session).create_verified_user(
-        name="Existing", email=_unique_email(), password_hash=hash_password("correcthorse123")
+        name="Existing", email=_unique_email()
     )
     sub = unique_sub()
     routes = mock_apple(respx.mock, sub=sub)
@@ -268,7 +267,7 @@ async def test_matching_email_never_auto_merges(db_session, redis_client):
 @pytest.mark.parametrize("state", ["suspended", "deleted"])
 async def test_matching_email_of_inactive_account_fails_generically(db_session, redis_client, state):
     users = UserRepository(db_session)
-    existing = await users.create_verified_user(name="X", email=_unique_email(), password_hash="h")
+    existing = await users.create_verified_user(name="X", email=_unique_email())
     if state == "suspended":
         await users.set_active(existing, is_active=False)
     else:
@@ -430,9 +429,9 @@ async def test_concurrent_first_sign_in_creates_exactly_one_account(redis_client
 # ------------------------------------------------------------------
 # Explicit linking
 # ------------------------------------------------------------------
-async def _password_user(db_session, *, password="correcthorse123") -> User:
+async def _phone_user(db_session) -> User:
     return await UserRepository(db_session).create_verified_user(
-        name="Linker", email=_unique_email(), password_hash=hash_password(password)
+        name="Linker", email=_unique_email(), phone=f"+9198{uuid.uuid4().int % 10**8:08d}"
     )
 
 
@@ -447,24 +446,24 @@ async def _session_for(db_session, user, *, created_ago=timedelta(0)) -> uuid.UU
     return sid
 
 
-async def _link(service, user, sid, *, sub, password=None, email=None):
+async def _link(service, user, sid, *, sub, otp_code=None, email=None):
     nonce = new_nonce()
     await service.link_apple(
         user_id=user.id, session_id=sid,
         identity_token=sign_identity_token(sub=sub, raw_nonce=nonce, email=email or _unique_email()),
-        authorization_code="code", raw_nonce=nonce, current_password=password,
+        authorization_code="code", raw_nonce=nonce, otp_code=otp_code,
     )
 
 
 @respx.mock
-async def test_link_with_password_reauth_then_sign_in_with_apple(db_session, redis_client):
-    user = await _password_user(db_session)
+async def test_link_after_a_recent_sign_in_then_sign_in_with_apple(db_session, redis_client):
+    user = await _phone_user(db_session)
     sub = unique_sub()
     mock_apple(respx.mock, sub=sub)
     service, notices, _ = _make(db_session, redis_client)
     sid = await _session_for(db_session, user)
 
-    await _link(service, user, sid, sub=sub, password="correcthorse123")
+    await _link(service, user, sid, sub=sub)
 
     assert await service.is_apple_linked(user_id=user.id)
     assert notices.security_notices[-1]["message"] == "An Apple ID was linked to your Sendlo account."
@@ -473,21 +472,37 @@ async def test_link_with_password_reauth_then_sign_in_with_apple(db_session, red
 
 
 @respx.mock
-@pytest.mark.parametrize("password", [None, "wrong-password"])
-async def test_link_requires_correct_password_when_account_has_one(db_session, redis_client, password):
-    user = await _password_user(db_session)
-    routes = mock_apple(respx.mock, sub=unique_sub())
+async def test_link_on_an_old_session_needs_the_right_step_up_code(db_session, redis_client):
+    user = await _phone_user(db_session)
+    sub = unique_sub()
+    routes = mock_apple(respx.mock, sub=sub)
     service, _, _ = _make(db_session, redis_client)
-    sid = await _session_for(db_session, user)
+    sms = []
+
+    async def send_otp_sms(*, phone, code):
+        sms.append({"phone": phone, "code": code})
+
+    service._otp._sms_sender.send_otp_sms = send_otp_sms
+    sid = await _session_for(db_session, user, created_ago=timedelta(hours=2))
+
+    target = await service.step_up_request(user_id=user.id)
+    assert target["channel"] == "phone" and sms[0]["phone"] == user.phone
+    assert user.phone not in target["destination"]
 
     with pytest.raises(ForbiddenException) as exc_info:
-        await _link(service, user, sid, sub=unique_sub(), password=password)
-    assert exc_info.value.errors[0]["code"] == "REAUTHENTICATION_REQUIRED"
+        await _link(service, user, sid, sub=sub, otp_code="nope")
+    assert exc_info.value.errors[0]["code"] == "OTP_INVALID"
     assert routes["jwks"].call_count == 0  # rejected before touching the Apple credential
+
+    await _link(service, user, sid, sub=sub, otp_code=sms[0]["code"])
+    assert await service.is_apple_linked(user_id=user.id)
+
+    with pytest.raises(ForbiddenException):  # the code was used up
+        await _link(service, user, sid, sub=sub, otp_code=sms[0]["code"])
 
 
 @respx.mock
-async def test_link_for_passwordless_account_requires_a_recent_login(db_session, redis_client):
+async def test_link_requires_a_recent_login(db_session, redis_client):
     google_only = await UserRepository(db_session).create_verified_user(
         name="G", email=_unique_email(), google_id=f"g-{uuid.uuid4().hex}"
     )
@@ -526,44 +541,44 @@ async def test_apple_id_linked_to_another_account_cannot_be_linked_again(db_sess
     service, _, _ = _make(db_session, redis_client)
     await _apple_login(service, sub=sub)  # owned by an Apple-created account
 
-    other = await _password_user(db_session)
+    other = await _phone_user(db_session)
     sid = await _session_for(db_session, other)
     with pytest.raises(ConflictException) as exc_info:
-        await _link(service, other, sid, sub=sub, password="correcthorse123")
+        await _link(service, other, sid, sub=sub)
     assert exc_info.value.errors[0]["code"] == "APPLE_ALREADY_LINKED"
 
 
 @respx.mock
 async def test_second_different_apple_id_cannot_be_linked(db_session, redis_client):
-    user = await _password_user(db_session)
+    user = await _phone_user(db_session)
     first_sub = unique_sub()
     mock_apple(respx.mock, sub=first_sub)
     service, _, _ = _make(db_session, redis_client)
     sid = await _session_for(db_session, user)
-    await _link(service, user, sid, sub=first_sub, password="correcthorse123")
+    await _link(service, user, sid, sub=first_sub)
 
     with pytest.raises(ConflictException) as exc_info:
-        await _link(service, user, sid, sub=unique_sub(), password="correcthorse123")
+        await _link(service, user, sid, sub=unique_sub())
     assert exc_info.value.errors[0]["code"] == "APPLE_ALREADY_LINKED"
 
 
 @respx.mock
 async def test_relinking_the_same_apple_id_is_idempotent(db_session, redis_client):
-    user = await _password_user(db_session)
+    user = await _phone_user(db_session)
     sub = unique_sub()
     routes = mock_apple(respx.mock, sub=sub)
     service, _, _ = _make(db_session, redis_client)
     sid = await _session_for(db_session, user)
-    await _link(service, user, sid, sub=sub, password="correcthorse123")
+    await _link(service, user, sid, sub=sub)
 
-    await _link(service, user, sid, sub=sub, password="correcthorse123")
+    await _link(service, user, sid, sub=sub)
     assert routes["token"].call_count == 1
 
 
 @respx.mock
 async def test_link_with_invalid_apple_credential_is_403_not_401(db_session, redis_client):
     """401 on an authenticated route makes clients refresh-and-retry."""
-    user = await _password_user(db_session)
+    user = await _phone_user(db_session)
     mock_apple(respx.mock, sub=unique_sub())
     service, _, _ = _make(db_session, redis_client)
     sid = await _session_for(db_session, user)
@@ -572,7 +587,7 @@ async def test_link_with_invalid_apple_credential_is_403_not_401(db_session, red
         await service.link_apple(
             user_id=user.id, session_id=sid,
             identity_token=sign_identity_token(sub=unique_sub(), raw_nonce=new_nonce()),
-            authorization_code="c", raw_nonce=new_nonce(), current_password="correcthorse123",
+            authorization_code="c", raw_nonce=new_nonce(),
         )
     assert exc_info.value.errors[0]["code"] == "INVALID_APPLE_CREDENTIAL"
 
@@ -582,12 +597,12 @@ async def test_link_with_invalid_apple_credential_is_403_not_401(db_session, red
 # ------------------------------------------------------------------
 @respx.mock
 async def test_unlink_revokes_apple_then_removes_identity(db_session, redis_client):
-    user = await _password_user(db_session)
+    user = await _phone_user(db_session)
     sub = unique_sub()
     routes = mock_apple(respx.mock, sub=sub, refresh_token="rt-to-revoke")
     service, notices, _ = _make(db_session, redis_client)
     sid = await _session_for(db_session, user)
-    await _link(service, user, sid, sub=sub, password="correcthorse123")
+    await _link(service, user, sid, sub=sub)
 
     await service.unlink_apple(user_id=user.id)
 
@@ -603,12 +618,12 @@ async def test_unlink_revokes_apple_then_removes_identity(db_session, redis_clie
 
 @respx.mock
 async def test_unlink_with_apple_outage_changes_nothing_and_is_retryable(db_session, redis_client):
-    user = await _password_user(db_session)
+    user = await _phone_user(db_session)
     sub = unique_sub()
     mock_apple(respx.mock, sub=sub)
     service, _, _ = _make(db_session, redis_client)
     sid = await _session_for(db_session, user)
-    await _link(service, user, sid, sub=sub, password="correcthorse123")
+    await _link(service, user, sid, sub=sub)
     respx.post(REVOKE_URL).mock(return_value=httpx.Response(503))
 
     with pytest.raises(AppleProviderUnavailable):
@@ -631,7 +646,7 @@ async def test_unlink_refused_when_apple_is_the_only_credential(db_session, redi
 
 
 async def test_unlink_when_nothing_linked_is_a_clear_error(db_session, redis_client):
-    user = await _password_user(db_session)
+    user = await _phone_user(db_session)
     service, _, _ = _make(db_session, redis_client)
 
     with pytest.raises(ValidationException) as exc_info:
@@ -736,7 +751,7 @@ async def test_apple_only_account_has_credential_but_still_needs_phone(db_sessio
 
 
 @pytest.mark.parametrize(
-    ("password", "google", "identity", "expected"),
+    ("phone", "google", "identity", "expected"),
     [
         (True, False, False, True),
         (False, True, False, True),
@@ -744,14 +759,15 @@ async def test_apple_only_account_has_credential_but_still_needs_phone(db_sessio
         (True, True, True, True),
         (False, False, False, False),
     ],
-    ids=["password-only", "google-only", "apple-only", "all-three", "none"],
+    ids=["phone-only", "google-only", "apple-only", "all-three", "leftover-password-only"],
 )
-async def test_credential_helper_matrix(db_session, password, google, identity, expected):
+async def test_credential_helper_matrix(db_session, phone, google, identity, expected):
     users = UserRepository(db_session)
     user = await users.create_verified_user(
-        name="M", email=_unique_email(), password_hash="h" if password else None,
+        name="M", email=_unique_email(), phone=f"+9198{uuid.uuid4().int % 10**8:08d}" if phone else None,
         google_id=f"g-{uuid.uuid4().hex}" if google else None,
     )
+    user.password_hash = "leftover"  # never counts
     identities = UserIdentityRepository(db_session)
     if identity:
         await identities.create(

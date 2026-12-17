@@ -46,7 +46,7 @@ async def _make_session(db_session, user_id):
         user_id=user_id,
         refresh_token_hash=hash_refresh_token(f"raw-{uuid.uuid4().hex}"),
         expires_at=datetime.now(timezone.utc) + timedelta(days=30),
-        login_method="EMAIL_PASSWORD",
+        login_method="PHONE_OTP",
     )
 
 
@@ -65,10 +65,10 @@ async def test_update_profile_valid_name_and_phone(db_session):
     user = await _make_user(db_session)
     service = _service(db_session)
 
-    updated = await service.update_profile(user_id=user.id, name="New Name", phone="+14155550001")
+    updated = await service.update_profile(user_id=user.id, name="New Name", phone="+919845550001")
 
     assert updated.name == "New Name"
-    assert updated.phone == "+14155550001"
+    assert updated.phone == "+919845550001"
     # Admin-set phone is not OTP-verified — must not silently claim it is.
     assert updated.phone_verified_at is None
 
@@ -82,12 +82,12 @@ async def test_update_profile_rejects_empty_name(db_session):
 
 
 async def test_update_profile_rejects_duplicate_phone(db_session):
-    other = await _make_user(db_session, phone="+14155559999")
+    other = await _make_user(db_session, phone="+919845559999")
     user = await _make_user(db_session)
     service = _service(db_session)
 
     with pytest.raises(ConflictException):
-        await service.update_profile(user_id=user.id, phone="+14155559999")
+        await service.update_profile(user_id=user.id, phone="+919845559999")
 
 
 async def test_update_profile_raises_not_found_for_unknown_user(db_session):

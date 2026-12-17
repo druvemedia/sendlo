@@ -16,20 +16,25 @@ from app.models.base import Base
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
 
 
+# What `password_hash` holds for admins created since passwords were removed.
+# The column is NOT NULL; this is not a valid hash of anything.
+UNUSABLE_PASSWORD_HASH = "!"
+
+
 class AdminUser(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "admin_users"
 
     email: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
-    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    # The sign-in number, verified by SMS code. NULL until enrolled.
+    phone: Mapped[str | None] = mapped_column(String(20), nullable=True, unique=True, index=True)
+    phone_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Unused since OTP-only sign-in: nothing reads it. Dropping it (and
+    # `password_reset_required` below) needs its own reviewed migration
+    # (docs/auth/OTP_ONLY_AUTH_MIGRATION.md §4).
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False, default=UNUSABLE_PASSWORD_HASH)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-    # Set by a Super Admin (`admins.manage`-gated force-reset) to require
-    # this admin to complete the password-reset flow before their next
-    # login succeeds normally — Admin Panel Phase 1.1 hardening, Phase 4.
-    # Cleared automatically once the reset flow completes (self-service or
-    # forced), never set by the admin themselves.
     password_reset_required: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )

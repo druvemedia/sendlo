@@ -23,13 +23,13 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     """A registered Sendlo user (Instagram creator).
 
     Milestone 9: a row is only ever created once fully formed (see
-    `UserRepository.create_verified_user` / `AuthService.register_set_password`)
+    `UserRepository.create_verified_user` / `AuthService.register_complete`)
     — there is no "partially registered" user; in-progress registration lives
     entirely in Redis (`RegistrationSessionStore`), never as a row here. That
-    is why `email` stays required while `phone`/`password_hash` are nullable:
+    is why `email` stays required while `phone` is nullable:
     the classic OTP flow always has both identifiers verified before a row
     exists, and Google always supplies a verified email, but only Google
-    accounts can legitimately have no phone or no password yet.
+    accounts can legitimately have no phone yet.
     """
 
     __tablename__ = "users"
@@ -37,6 +37,8 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     email: Mapped[str] = mapped_column(String(255), nullable=False)
     phone: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # Unused since OTP-only sign-in: nothing reads or writes it. Dropping the
+    # column needs its own reviewed migration (docs/auth/OTP_ONLY_AUTH_MIGRATION.md §4).
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     google_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
 

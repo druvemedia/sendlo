@@ -1,5 +1,5 @@
 """Holds an in-progress registration entirely in Redis — no `users` row
-exists until `AuthService.register_set_password` creates one in a single
+exists until `AuthService.register_complete` creates one in a single
 shot. Abandoning a registration just lets the Redis key expire; there's
 nothing to clean up and no half-created account to ever leak.
 

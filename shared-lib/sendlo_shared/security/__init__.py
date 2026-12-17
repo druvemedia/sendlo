@@ -9,7 +9,6 @@ from sendlo_shared.security.jwt import (
     create_refresh_token,
     decode_token,
 )
-from sendlo_shared.security.password import hash_password, verify_password
 from sendlo_shared.security.service_credential import (
     AdminServiceCaller,
     build_admin_service_auth_dependency,
@@ -28,6 +27,4 @@ __all__ = [
     "create_refresh_token",
     "decode_token",
     "generate_encryption_key",
-    "hash_password",
-    "verify_password",
 ]

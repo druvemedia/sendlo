@@ -62,7 +62,7 @@ async def run_once(*, settings: Settings | None = None) -> int:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.dm-delivery-worker", settings.log_level)
+    configure_logging(f"{settings.service_name}.dm-delivery-worker", settings.log_level, protect_credentials=True)
 
     await rabbitmq_client.connect()
     heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=rabbitmq_client.check_connection))

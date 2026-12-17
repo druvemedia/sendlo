@@ -109,33 +109,40 @@ def _make_service(db_session, redis_client, *, google_client=None):
     return service, email_sender, sms_sender, events
 
 
-async def _register_full(service, email_sender, sms_sender, *, password="correcthorse123"):
+async def _register_full(service, email_sender, sms_sender):
     email, phone = _unique_email(), _unique_phone()
-    registration_id = await service.register_start(name="Ada", email=email)
-    code = email_sender.otp_emails[-1]["code"]
-    await service.register_verify_otp(registration_id=registration_id, channel="email", code=code)
+    registration_id = await service.register_start(name="Ada", phone=phone)
+    code = sms_sender.otp_sms[-1]["code"]
+    await service.register_verify_otp(registration_id=registration_id, channel="phone", code=code)
 
-    await service.register_add_identifier(registration_id=registration_id, phone=phone)
-    phone_code = sms_sender.otp_sms[-1]["code"]
-    await service.register_verify_otp(registration_id=registration_id, channel="phone", code=phone_code)
+    await service.register_add_identifier(registration_id=registration_id, email=email)
+    email_code = email_sender.otp_emails[-1]["code"]
+    await service.register_verify_otp(registration_id=registration_id, channel="email", code=email_code)
 
-    tokens = await service.register_set_password(registration_id=registration_id, password=password)
+    tokens = await service.register_complete(registration_id=registration_id)
     return tokens, email, phone
 
 
-def _user_id_from_token(tokens) -> uuid.UUID:
+def _claims(tokens):
     settings = get_settings()
-    payload = decode_token(
+    return decode_token(
         tokens.access_token,
         secret_key=settings.jwt_secret_key,
         algorithm=settings.jwt_algorithm,
         issuer=settings.jwt_issuer,
         audience=settings.jwt_audience,
     )
-    return uuid.UUID(payload.sub)
 
 
-async def test_register_set_password_publishes_fully_satisfied_event(db_session, redis_client):
+def _user_id_from_token(tokens) -> uuid.UUID:
+    return uuid.UUID(_claims(tokens).sub)
+
+
+def _session_id_from_token(tokens) -> uuid.UUID:
+    return uuid.UUID(_claims(tokens).sid)
+
+
+async def test_register_complete_publishes_fully_satisfied_event(db_session, redis_client):
     service, email_sender, sms_sender, events = _make_service(db_session, redis_client)
 
     tokens, _, _ = await _register_full(service, email_sender, sms_sender)
@@ -149,17 +156,18 @@ async def test_register_set_password_publishes_fully_satisfied_event(db_session,
 
 async def test_login_republishes_capability_event(db_session, redis_client):
     service, email_sender, sms_sender, events = _make_service(db_session, redis_client)
-    _, email, _ = await _register_full(service, email_sender, sms_sender)
+    _, _, phone = await _register_full(service, email_sender, sms_sender)
     events.published.clear()
 
-    await service.login(identifier=email, password="correcthorse123")
+    await service.login_request_otp(phone=phone)
+    await service._otp.drain()
+    await service.login_verify_otp(phone=phone, code=sms_sender.otp_sms[-1]["code"])
 
     assert len(events.capability_events()) == 1
 
 
 async def test_google_only_account_has_phone_unverified_but_has_credential_via_google(db_session, redis_client):
-    """`has_credential` is `password_hash is not None OR google_id is not
-    None` — a freshly-created Google account has no password, but is
+    """A freshly-created Google account has no verified phone, but is
     already credentialed via `google_id`. `phone_verified` is the one that
     stays `False` (Google never supplies a phone).
     """
@@ -187,36 +195,31 @@ async def test_google_only_account_verifying_phone_flips_event(db_session, redis
     events.published.clear()
 
     new_phone = _unique_phone()
-    await service.change_phone_start(user_id=user_id, new_phone=new_phone)
+    session_id = _session_id_from_token(tokens)
+    await service.change_phone_start(user_id=user_id, session_id=session_id, new_phone=new_phone)
     code = sms_sender.otp_sms[-1]["code"]
-    await service.change_phone_verify(user_id=user_id, code=code)
+    await service.change_phone_verify(user_id=user_id, session_id=session_id, code=code)
 
     event = events.last_capability_event()
     assert event.phone_verified is True
 
 
-async def test_reset_password_on_google_only_account_publishes_event_with_credential_true(db_session, redis_client):
-    """`reset_password` sets `password_hash` unconditionally, even if it was
-    `None` before (the only path by which a Google-only account could ever
-    get a password) — `has_credential` was already `True` via `google_id`
-    either way, so this confirms the event still publishes correctly
-    through that path, not a `False->True` flip (no reachable account state
-    has `has_credential=False`: every account is created with either a
-    password or a `google_id`, never neither).
-    """
+async def test_recovery_publishes_phone_verified(db_session, redis_client):
     profile = GoogleProfile(sub=f"g-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=True, name="Ada")
-    service, email_sender, _, events = _make_service(
+    service, email_sender, sms_sender, events = _make_service(
         db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=profile)
     )
     await service.login_with_google(code="auth-code")
     events.published.clear()
 
-    await service.forgot_password(identifier=profile.email)
-    code = email_sender.otp_emails[-1]["code"]
-    await service.reset_password(identifier=profile.email, code=code, new_password="brandnewpassword123")
+    await service.recovery_request(email=profile.email)
+    await service._otp.drain()
+    token = await service.recovery_verify(email=profile.email, code=email_sender.otp_emails[-1]["code"])
+    await service.recovery_phone_request(recovery_token=token, phone=_unique_phone())
+    await service.recovery_phone_verify(recovery_token=token, code=sms_sender.otp_sms[-1]["code"])
 
     event = events.last_capability_event()
-    assert event.has_credential is True
+    assert event.phone_verified is True and event.has_credential is True
 
 
 async def test_unlink_google_publishes_capability_event(db_session, redis_client):
@@ -224,29 +227,12 @@ async def test_unlink_google_publishes_capability_event(db_session, redis_client
     service, _, _, events = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=profile))
     tokens = await service.login_with_google(code="auth-code")
     user_id = _user_id_from_token(tokens)
-    await UserRepository(db_session).set_password(await service.get_current_user(user_id=user_id), password_hash="hash")
+    await UserRepository(db_session).update_phone(
+        await service.get_current_user(user_id=user_id), new_phone=_unique_phone()
+    )
     events.published.clear()
 
     await service.unlink_google(user_id=user_id)
-
-    assert len(events.capability_events()) == 1
-
-
-async def test_change_password_publishes_capability_event(db_session, redis_client):
-    service, email_sender, sms_sender, events = _make_service(db_session, redis_client)
-    tokens, _, _ = await _register_full(service, email_sender, sms_sender, password="oldpassword123")
-    user_id = _user_id_from_token(tokens)
-    settings = get_settings()
-    payload = decode_token(
-        tokens.access_token, secret_key=settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
-        issuer=settings.jwt_issuer, audience=settings.jwt_audience,
-    )
-    events.published.clear()
-
-    await service.change_password(
-        user_id=user_id, current_password="oldpassword123", new_password="newpassword456",
-        current_session_id=uuid.UUID(payload.sid),
-    )
 
     assert len(events.capability_events()) == 1
 
@@ -258,7 +244,9 @@ async def test_change_email_verify_publishes_capability_event(db_session, redis_
     events.published.clear()
 
     new_email = _unique_email()
-    await service.change_email_start(user_id=user_id, new_email=new_email)
+    await service.change_email_start(
+        user_id=user_id, session_id=_session_id_from_token(tokens), new_email=new_email
+    )
     code = email_sender.otp_emails[-1]["code"]
     await service.change_email_verify(user_id=user_id, code=code)
 

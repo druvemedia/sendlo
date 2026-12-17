@@ -8,6 +8,7 @@ everything else real" tiering as every other service's tests.
 """
 
 import io
+import time
 import uuid
 
 import pytest
@@ -79,38 +80,46 @@ def _unique_phone() -> str:
     return f"+9198{uuid.uuid4().int % 10**8:08d}"
 
 
-def _register_full_via_api(client, captured, *, name="Ada", password="correcthorse123"):
+def _register_full_via_api(client, captured, *, name="Ada"):
     email, phone = _unique_email(), _unique_phone()
 
-    start = client.post("/api/v1/auth/register/start", json={"name": name, "email": email})
+    start = client.post("/api/v1/auth/register/start", json={"name": name, "phone": phone})
     assert start.status_code == 201
     registration_id = start.json()["data"]["registration_id"]
 
     verify = client.post(
         "/api/v1/auth/register/verify-otp",
-        json={"registration_id": registration_id, "channel": "email", "code": captured["email"][email]},
+        json={"registration_id": registration_id, "channel": "phone", "code": captured["phone"][phone]},
     )
     assert verify.status_code == 200
     assert verify.json()["data"]["next_step"] == "add_missing_identifier"
 
     add = client.post(
-        "/api/v1/auth/register/add-identifier", json={"registration_id": registration_id, "phone": phone}
+        "/api/v1/auth/register/add-identifier", json={"registration_id": registration_id, "email": email}
     )
     assert add.status_code == 200
 
     verify2 = client.post(
         "/api/v1/auth/register/verify-otp",
-        json={"registration_id": registration_id, "channel": "phone", "code": captured["phone"][phone]},
+        json={"registration_id": registration_id, "channel": "email", "code": captured["email"][email]},
     )
     assert verify2.status_code == 200
-    assert verify2.json()["data"]["next_step"] == "set_password"
+    assert verify2.json()["data"]["next_step"] == "complete"
 
-    set_password = client.post(
-        "/api/v1/auth/register/set-password",
-        json={"registration_id": registration_id, "password": password},
-    )
-    assert set_password.status_code == 200
-    return set_password.json()["data"], email, phone
+    complete = client.post("/api/v1/auth/register/complete", json={"registration_id": registration_id})
+    assert complete.status_code == 200
+    return complete.json()["data"], email, phone
+
+
+def _login_via_api(client, captured, phone):
+    """Full OTP sign-in. Waits for the code, which is sent in the background."""
+    captured["phone"].pop(phone, None)
+    sync_redis.Redis.from_url(get_settings().redis_url).delete(f"otp:cooldown:login_phone:{phone}")
+    assert client.post("/api/v1/auth/login/otp/request", json={"phone": phone}).status_code == 200
+    deadline = time.monotonic() + 5
+    while phone not in captured["phone"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return client.post("/api/v1/auth/login/otp/verify", json={"phone": phone, "code": captured["phone"][phone]})
 
 
 def test_health_reports_all_dependencies_healthy(client):
@@ -141,29 +150,9 @@ def test_full_registration_creates_account_and_auto_logs_in(client, _capture_otp
     assert no_token_response.status_code == 401
 
 
-def test_register_start_rejects_duplicate_email(client, _capture_otp_codes):
-    _, email, _ = _register_full_via_api(client, _capture_otp_codes)
-
-    duplicate = client.post("/api/v1/auth/register/start", json={"name": "Eve", "email": email})
-    assert duplicate.status_code == 409
-
-
-def test_register_start_rejects_both_identifiers(client):
-    response = client.post(
-        "/api/v1/auth/register/start",
-        json={"name": "Ada", "email": _unique_email(), "phone": _unique_phone()},
-    )
+def test_register_start_requires_a_phone(client):
+    response = client.post("/api/v1/auth/register/start", json={"name": "Ada", "email": _unique_email()})
     assert response.status_code == 422
-
-
-def test_login_by_email_and_by_phone(client, _capture_otp_codes):
-    _, email, phone = _register_full_via_api(client, _capture_otp_codes, password="correcthorse123")
-
-    email_login = client.post("/api/v1/auth/login", json={"identifier": email, "password": "correcthorse123"})
-    assert email_login.status_code == 200
-
-    phone_login = client.post("/api/v1/auth/login", json={"identifier": phone, "password": "correcthorse123"})
-    assert phone_login.status_code == 200
 
 
 def test_refresh_rotation_and_reuse_detection(client, _capture_otp_codes):
@@ -195,16 +184,13 @@ def test_logout_revokes_current_session(client, _capture_otp_codes):
     assert refresh_response.status_code == 401
 
 
-def test_login_rate_limit_by_ip(client):
-    """The 11th login attempt within a minute from the same IP is rejected."""
-    identifier = _unique_email()
-    last_status = None
-    for _ in range(11):
-        response = client.post(
-            "/api/v1/auth/login", json={"identifier": identifier, "password": "irrelevant123"}
-        )
-        last_status = response.status_code
-    assert last_status == 429
+def test_login_request_rate_limit_by_ip(client):
+    """The 11th request within a minute from the same IP is rejected, even
+    though every one is for a different number."""
+    statuses = [
+        client.post("/api/v1/auth/login/otp/request", json={"phone": _unique_phone()}).status_code for _ in range(11)
+    ]
+    assert statuses == [200] * 10 + [429]
 
 
 def test_google_callback_creates_account_and_logs_in(client, monkeypatch):
@@ -282,7 +268,7 @@ def test_google_callback_forwards_code_verifier_for_pkce(client, monkeypatch):
     assert captured["code_verifier"] == "pkce-verifier-mobile"
 
 
-def test_google_unlink_requires_password(client, monkeypatch):
+def test_google_unlink_requires_a_verified_phone(client, monkeypatch):
     profile = GoogleProfile(
         sub=f"g-api-{uuid.uuid4().hex[:8]}", email=_unique_email(), email_verified=True, name="Ada"
     )
@@ -298,52 +284,6 @@ def test_google_unlink_requires_password(client, monkeypatch):
         "/api/v1/auth/google/unlink", headers={"Authorization": f"Bearer {tokens['access_token']}"}
     )
     assert response.status_code == 422
-
-
-def test_forgot_and_reset_password(client, _capture_otp_codes):
-    tokens, email, _ = _register_full_via_api(client, _capture_otp_codes, password="oldpassword123")
-
-    # Registration already sent (and cooled down) an OTP to this same
-    # email; clear that cooldown key so this test's own forgot_password
-    # call isn't rejected by the real 60s cooldown it would otherwise hit.
-    sync_redis.Redis.from_url(get_settings().redis_url).delete(f"otp:cooldown:email:{email}")
-
-    forgot = client.post("/api/v1/auth/password/forgot", json={"identifier": email})
-    assert forgot.status_code == 200
-    code = _capture_otp_codes["email"][email]
-
-    reset = client.post(
-        "/api/v1/auth/password/reset",
-        json={"identifier": email, "code": code, "new_password": "newpassword456"},
-    )
-    assert reset.status_code == 200
-
-    # Old refresh token was revoked by the reset.
-    old_refresh = client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
-    assert old_refresh.status_code == 401
-
-    new_login = client.post("/api/v1/auth/login", json={"identifier": email, "password": "newpassword456"})
-    assert new_login.status_code == 200
-
-
-def test_change_password_keeps_current_session_revokes_others(client, _capture_otp_codes):
-    tokens, email, _ = _register_full_via_api(client, _capture_otp_codes, password="oldpassword123")
-    other_session = client.post(
-        "/api/v1/auth/login", json={"identifier": email, "password": "oldpassword123"}
-    ).json()["data"]
-
-    change = client.post(
-        "/api/v1/auth/password/change",
-        json={"current_password": "oldpassword123", "new_password": "newpassword456"},
-        headers={"Authorization": f"Bearer {tokens['access_token']}"},
-    )
-    assert change.status_code == 200
-
-    still_works = client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
-    assert still_works.status_code == 200
-
-    other_revoked = client.post("/api/v1/auth/refresh", json={"refresh_token": other_session["refresh_token"]})
-    assert other_revoked.status_code == 401
 
 
 def test_change_email_flow(client, _capture_otp_codes):
@@ -370,8 +310,8 @@ def test_change_email_flow(client, _capture_otp_codes):
 
 
 def test_sessions_list_and_revoke_all(client, _capture_otp_codes):
-    tokens, email, _ = _register_full_via_api(client, _capture_otp_codes)
-    client.post("/api/v1/auth/login", json={"identifier": email, "password": "correcthorse123"})
+    tokens, _, phone = _register_full_via_api(client, _capture_otp_codes)
+    assert _login_via_api(client, _capture_otp_codes, phone).status_code == 200
 
     sessions = client.get("/api/v1/auth/sessions", headers={"Authorization": f"Bearer {tokens['access_token']}"})
     assert sessions.status_code == 200
@@ -397,7 +337,7 @@ def test_login_history_redacts_ip(client, _capture_otp_codes):
     entries = history.json()["data"]
     assert len(entries) == 1
     assert "ip_address" not in entries[0]
-    assert entries[0]["login_method"] == "EMAIL_PASSWORD"
+    assert entries[0]["login_method"] == "PHONE_OTP"
 
 
 # ----------------------------------------------------------------------
@@ -570,7 +510,7 @@ def test_google_login_avatar_failure_does_not_block_login(client, monkeypatch):
 
 
 def test_uploaded_avatar_survives_a_later_google_login_via_email_account(client, _capture_otp_codes, monkeypatch):
-    """A creator who registered by email/password, uploaded their own
+    """A creator who registered with a mobile number, uploaded their own
     avatar, then links/logs in with Google (same email) must keep their
     own picture — Google must never silently overwrite it."""
     tokens, email, _ = _register_full_via_api(client, _capture_otp_codes)

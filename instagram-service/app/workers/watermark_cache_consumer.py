@@ -109,7 +109,7 @@ async def _log_watermark_events_dlq_depth(settings) -> None:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.watermark-cache-consumer", settings.log_level)
+    configure_logging(f"{settings.service_name}.watermark-cache-consumer", settings.log_level, protect_credentials=True)
 
     await rabbitmq_client.connect()
     await declare_dead_letter_queue(

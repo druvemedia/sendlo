@@ -19,6 +19,9 @@ class AdminUserRepository:
         stmt = select(AdminUser).where(func.lower(AdminUser.email) == email.lower())
         return await self._session.scalar(stmt)
 
+    async def get_by_phone(self, phone: str) -> AdminUser | None:
+        return await self._session.scalar(select(AdminUser).where(AdminUser.phone == phone))
+
     async def count_all(self) -> int:
         stmt = select(func.count()).select_from(AdminUser)
         return int(await self._session.scalar(stmt) or 0)

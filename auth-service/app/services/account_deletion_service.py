@@ -39,11 +39,10 @@ from app.repositories.account_deletion_request_repository import AccountDeletion
 from app.repositories.session_repository import SessionRepository
 from app.repositories.user_repository import UserRepository
 from app.services.deletion_session import DeletionSessionStore
-from app.services.otp_service import Channel, OtpService
+from app.services.otp_service import Channel, OtpService, mask_destination
 from sendlo_shared.exceptions import ConflictException, NotFoundException, UnauthorizedException, ValidationException
 from sendlo_shared.logging import get_logger
-from sendlo_shared.security import verify_password
-from sendlo_shared.validators import normalize_email, normalize_phone, sanitize_text
+from sendlo_shared.validators import normalize_email, normalize_phone_any_country, sanitize_text
 
 logger = get_logger("auth-service.account_deletion_service")
 
@@ -104,7 +103,9 @@ def _deletion_channel_for(identifier: str) -> tuple[Channel, str]:
     """Public flow identifier → (OTP channel, normalized identifier)."""
     if "@" in identifier:
         return "deletion_email", normalize_email(identifier)
-    return "deletion_phone", normalize_phone(identifier)
+    # Not limited to +91: an account that already has a foreign number must
+    # still be deletable. Codes are only sent to numbers on an account.
+    return "deletion_phone", normalize_phone_any_country(identifier)
 
 
 class AccountDeletionService:
@@ -207,21 +208,30 @@ class AccountDeletionService:
         )
         return await self._snapshot(request), True
 
-    async def request_reverification_otp(self, *, user_id: uuid.UUID, ip_address: str | None) -> None:
-        """In-app re-verification for accounts without a password
-        (Google/Apple-only): sends a deletion-scoped OTP to the account
-        email."""
+    @staticmethod
+    def _reverification_target(user: User) -> tuple[Channel, str]:
+        if user.phone is not None and user.phone_verified_at is not None:
+            return "deletion_phone", user.phone
+        return "deletion_email", user.email
+
+    async def request_reverification_otp(self, *, user_id: uuid.UUID, ip_address: str | None) -> dict[str, str]:
+        """In-app re-verification: a deletion-scoped code to the account's
+        verified mobile number, or to its email if it has none."""
         user = await self._users.get_by_id(user_id)
         if user is None:
             raise UnauthorizedException("Account no longer exists")
-        await self._otp.request(channel="deletion_email", identifier=user.email, ip_address=ip_address)
+        channel, identifier = self._reverification_target(user)
+        await self._otp.request(channel=channel, identifier=identifier, ip_address=ip_address)
+        return {
+            "channel": "phone" if channel == "deletion_phone" else "email",
+            "destination": mask_destination(identifier),
+        }
 
     async def create_for_current_user(
         self,
         *,
         user_id: uuid.UUID,
-        password: str | None,
-        otp_code: str | None,
+        otp_code: str,
         reason: str | None,
     ) -> tuple[DeletionRequestSnapshot, bool]:
         user = await self._users.get_by_id(user_id)
@@ -232,16 +242,8 @@ class AccountDeletionService:
         if existing is not None:
             return await self._snapshot(existing), False
 
-        if password is not None:
-            if user.password_hash is None or not verify_password(password, user.password_hash):
-                raise UnauthorizedException("Password is incorrect")
-        elif otp_code is not None:
-            await self._otp.verify(channel="deletion_email", identifier=user.email, code=otp_code)
-        else:
-            raise ValidationException(
-                "Re-verify with your password or a verification code to delete your account",
-                errors=[{"field": "password", "message": "password or otp_code required"}],
-            )
+        channel, identifier = self._reverification_target(user)
+        await self._otp.verify(channel=channel, identifier=identifier, code=otp_code)
         return await self._create(user=user, channel=DeletionRequestChannel.APP, reason=reason)
 
     # ------------------------------------------------------------------
@@ -257,18 +259,18 @@ class AccountDeletionService:
         return user, channel, normalized
 
     async def public_request_otp(self, *, identifier: str, ip_address: str | None) -> None:
-        """No enumeration: an unknown identifier is a silent no-op, same as
-        `/auth/password/forgot`."""
+        """No enumeration: an unknown identifier gets a decoy (same limits and
+        errors, nothing sent), as in `AuthService.login_request_otp`."""
         user, channel, normalized = await self._user_for_identifier(identifier)
-        if user is None:
-            return
-        await self._otp.request(channel=channel, identifier=normalized, ip_address=ip_address)
+        await self._otp.request(
+            channel=channel, identifier=normalized, ip_address=ip_address, deliver=user is not None, background=True
+        )
 
     async def public_verify(self, *, identifier: str, code: str) -> str:
         user, channel, normalized = await self._user_for_identifier(identifier)
+        await self._otp.verify(channel=channel, identifier=normalized, code=code)
         if user is None:
             raise UnauthorizedException("Code expired or not found")
-        await self._otp.verify(channel=channel, identifier=normalized, code=code)
         return await self._deletion_sessions.create(user_id=user.id)
 
     async def public_status(self, *, token: str | None) -> DeletionRequestSnapshot | None:

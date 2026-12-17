@@ -40,6 +40,7 @@ class EmailSender:
         message["Subject"] = subject
         message.set_content(body)
 
+        failure: str | None = None
         try:
             await aiosmtplib.send(
                 message,
@@ -64,7 +65,11 @@ class EmailSender:
                     "smtp_status": getattr(exc, "code", None),
                 },
             )
-            raise ExternalServiceException(f"Failed to send email: {exc}") from exc
+            failure = type(exc).__name__
+        if failure is not None:
+            # Raised outside the `except` so that the SMTP error, which can quote
+            # the recipient, is neither in this message nor in its traceback.
+            raise ExternalServiceException(f"Failed to send email ({failure})")
 
     async def send_otp_email(self, *, to: str, code: str) -> None:
         await self._send(

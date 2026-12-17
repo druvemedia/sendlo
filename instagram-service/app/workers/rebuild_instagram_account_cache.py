@@ -27,7 +27,9 @@ logger = get_logger("instagram-service.rebuild_instagram_account_cache")
 
 async def rebuild() -> int:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.rebuild-instagram-account-cache", settings.log_level)
+    configure_logging(
+        f"{settings.service_name}.rebuild-instagram-account-cache", settings.log_level, protect_credentials=True
+    )
 
     try:
         async with database.session_scope() as session:

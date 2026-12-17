@@ -1,7 +1,6 @@
 """API-layer tests for `/api/v1/internal/otp/*` — admin-scoped OTP send/
-verify, consumed only by admin-service's password-reset flow (Admin Panel
-Phase 1.1 hardening, Phase 4). Uses a real Redis-backed `otp_service` (same
-as `test_otp_service.py`), on the dedicated `admin_email` channel.
+verify, consumed only by admin-service's sign-in. Uses a real Redis-backed
+`otp_service` (same as `test_otp_service.py`), on the `admin_*` channels.
 """
 
 import uuid
@@ -110,3 +109,64 @@ def test_otp_request_then_verify_round_trip(client, monkeypatch):
         json={"identifier": identifier, "code": captured["code"]},
     )
     assert verify_response.status_code == 200
+
+
+def _capture_sms(monkeypatch) -> dict[str, str]:
+    from app.api.deps import otp_service
+
+    captured: dict[str, str] = {}
+
+    async def _capture(*, phone: str, code: str) -> None:
+        captured[phone] = code
+
+    monkeypatch.setattr(otp_service._sms_sender, "send_otp_sms", _capture)
+    return captured
+
+
+def _phone() -> str:
+    return f"+9195{uuid.uuid4().int % 10**8:08d}"
+
+
+def test_admin_phone_round_trip_is_single_use(client, monkeypatch):
+    captured, phone = _capture_sms(monkeypatch), _phone()
+    body = {"channel": "admin_phone", "identifier": phone}
+    assert client.post("/api/v1/internal/otp/request", headers=_admin_headers(), json=body).status_code == 200
+
+    verify = {**body, "code": captured[phone]}
+    assert client.post("/api/v1/internal/otp/verify", headers=_admin_headers(), json=verify).status_code == 200
+    replay = client.post("/api/v1/internal/otp/verify", headers=_admin_headers(), json=verify)
+    assert replay.status_code == 422
+    assert replay.json()["errors"][0]["code"] == "OTP_EXPIRED"
+
+
+def test_undelivered_request_looks_the_same_but_sends_nothing(client, monkeypatch):
+    captured, phone = _capture_sms(monkeypatch), _phone()
+    body = {"channel": "admin_phone", "identifier": phone, "deliver": False}
+    assert client.post("/api/v1/internal/otp/request", headers=_admin_headers(), json=body).status_code == 200
+    assert captured == {}
+    wrong = client.post(
+        "/api/v1/internal/otp/verify", headers=_admin_headers(), json={**body, "code": "nope"}
+    )
+    assert wrong.json()["errors"][0]["code"] == "OTP_INVALID"
+
+
+def test_only_admin_channels_are_reachable(client):
+    """admin-service must not be able to mint a creator's sign-in code."""
+    for path, extra in (("request", {}), ("verify", {"code": "000000"})):
+        response = client.post(
+            f"/api/v1/internal/otp/{path}", headers=_admin_headers(),
+            json={"channel": "login_phone", "identifier": _phone(), **extra},
+        )
+        assert response.status_code == 422
+
+
+def test_an_admin_number_must_be_an_indian_mobile_number(client, monkeypatch):
+    captured = _capture_sms(monkeypatch)
+    for path, extra in (("request", {}), ("verify", {"code": "000000"})):
+        response = client.post(
+            f"/api/v1/internal/otp/{path}", headers=_admin_headers(),
+            json={"channel": "admin_phone", "identifier": "+14155552671", **extra},
+        )
+        assert response.status_code == 422
+        assert response.json()["errors"][0]["field"] == "phone"
+    assert captured == {}

@@ -24,8 +24,6 @@ from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.rbac_repository import RbacRepository
 from app.services.rbac_service import SUPER_ADMIN_ROLE_NAME
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
-from sendlo_shared.security import hash_password
-from sendlo_shared.validators.password import validate_password_strength
 
 
 class AdminManagementService:
@@ -40,15 +38,13 @@ class AdminManagementService:
         self._rbac_repo = rbac_repo
         self._audit_log_repo = audit_log_repo
 
-    async def create_admin(
-        self, *, acting_admin_id: uuid.UUID, email: str, name: str, password: str
-    ) -> AdminUser:
+    async def create_admin(self, *, acting_admin_id: uuid.UUID, email: str, name: str) -> AdminUser:
+        """The new admin enrols their own mobile number through a code sent to
+        this email; nobody else ever holds a credential of theirs."""
         if await self._admin_user_repo.get_by_email(email) is not None:
             raise ConflictException("An admin with this email already exists")
 
-        validate_password_strength(password)
-
-        admin_user = AdminUser(email=email, name=name, password_hash=hash_password(password), is_active=True)
+        admin_user = AdminUser(email=email, name=name, is_active=True)
         await self._admin_user_repo.save(admin_user)
 
         await self._audit_log_repo.record(

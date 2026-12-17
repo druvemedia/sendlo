@@ -13,6 +13,7 @@ import httpx
 from app.core.config import get_settings
 from app.db.session import database
 from app.repositories.instagram_account_repository import InstagramAccountRepository
+from sendlo_shared.logging.privacy import REDACTED, install_log_privacy, redact
 
 COMMENT_ID = "18105164057519673"
 
@@ -50,10 +51,11 @@ async def main() -> None:
         )
 
     print(f"HTTP status: {response.status_code}")
-    print(f"Response body: {response.text}")
+    print(f"Response body: {redact(response.text.replace(access_token, REDACTED))}")
 
     await database.dispose()
 
 
 if __name__ == "__main__":
+    install_log_privacy()
     asyncio.run(main())

@@ -15,7 +15,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
-from tests._helpers import auth_header, create_real_admin, create_real_admin_with_password
+from tests._helpers import auth_header, create_real_admin, create_enrolled_admin
+
+AUTH = "/api/v1/admin/auth"
 
 
 @pytest.fixture
@@ -41,13 +43,8 @@ def test_bootstrap_rejects_wrong_secret(client, monkeypatch):
     monkeypatch.setattr(admin_settings, "admin_bootstrap_secret", "test-only-bootstrap-secret")
 
     response = client.post(
-        "/api/v1/admin/auth/bootstrap", json={"secret": "definitely-wrong", "name": "Nope", "password": "a-password"}
+        "/api/v1/admin/auth/bootstrap", json={"secret": "definitely-wrong", "name": "Nope"}
     )
-    assert response.status_code == 401
-
-
-def test_login_rejects_unknown_email(client):
-    response = client.post("/api/v1/admin/auth/login", json={"email": "nobody@example.com", "password": "whatever"})
     assert response.status_code == 401
 
 
@@ -89,28 +86,17 @@ def test_creator_jwt_is_rejected_by_admin_auth(client):
     assert response.status_code == 401
 
 
-@pytest.mark.asyncio
-async def test_login_returns_access_and_refresh_tokens(client):
-    admin_user = await create_real_admin_with_password(roles=["ANALYST"])
-
-    response = client.post(
-        "/api/v1/admin/auth/login", json={"email": admin_user.email, "password": "a-real-password-1"}
-    )
-
-    assert response.status_code == 200
-    body = response.json()["data"]
-    assert body["access_token"] and body["refresh_token"]
-    assert body["access_token"] != body["refresh_token"]
-    assert body["expires_in"] > 0
+def _sign_in(client, otp, admin_user) -> dict:
+    client.post(f"{AUTH}/otp/request", json={"phone": admin_user.phone})
+    response = client.post(f"{AUTH}/otp/verify", json={"phone": admin_user.phone, "code": otp.CODE})
+    assert response.status_code == 200, response.text
+    return response.json()["data"]
 
 
 @pytest.mark.asyncio
-async def test_refresh_issues_a_new_token_pair(client):
-    admin_user = await create_real_admin_with_password(roles=["ANALYST"])
-    login_response = client.post(
-        "/api/v1/admin/auth/login", json={"email": admin_user.email, "password": "a-real-password-1"}
-    )
-    refresh_token = login_response.json()["data"]["refresh_token"]
+async def test_refresh_issues_a_new_token_pair(client, otp):
+    admin_user = await create_enrolled_admin(roles=["ANALYST"])
+    refresh_token = _sign_in(client, otp, admin_user)["refresh_token"]
 
     response = client.post("/api/v1/admin/auth/refresh", json={"refresh_token": refresh_token})
 
@@ -119,12 +105,9 @@ async def test_refresh_issues_a_new_token_pair(client):
 
 
 @pytest.mark.asyncio
-async def test_refresh_rejects_a_reused_token(client):
-    admin_user = await create_real_admin_with_password(roles=["ANALYST"])
-    login_response = client.post(
-        "/api/v1/admin/auth/login", json={"email": admin_user.email, "password": "a-real-password-1"}
-    )
-    refresh_token = login_response.json()["data"]["refresh_token"]
+async def test_refresh_rejects_a_reused_token(client, otp):
+    admin_user = await create_enrolled_admin(roles=["ANALYST"])
+    refresh_token = _sign_in(client, otp, admin_user)["refresh_token"]
     client.post("/api/v1/admin/auth/refresh", json={"refresh_token": refresh_token})  # rotates it out
 
     response = client.post("/api/v1/admin/auth/refresh", json={"refresh_token": refresh_token})
@@ -132,12 +115,9 @@ async def test_refresh_rejects_a_reused_token(client):
 
 
 @pytest.mark.asyncio
-async def test_logout_revokes_the_session_so_refresh_then_fails(client):
-    admin_user = await create_real_admin_with_password(roles=["ANALYST"])
-    login_response = client.post(
-        "/api/v1/admin/auth/login", json={"email": admin_user.email, "password": "a-real-password-1"}
-    )
-    data = login_response.json()["data"]
+async def test_logout_revokes_the_session_so_refresh_then_fails(client, otp):
+    admin_user = await create_enrolled_admin(roles=["ANALYST"])
+    data = _sign_in(client, otp, admin_user)
 
     logout_response = client.post("/api/v1/admin/auth/logout", headers=auth_header(data["access_token"]))
     assert logout_response.status_code == 200
@@ -151,18 +131,31 @@ def test_logout_requires_authentication(client):
     assert response.status_code == 401
 
 
-@pytest.mark.asyncio
-async def test_password_forgot_does_not_reveal_whether_the_email_exists(client):
-    response = client.post("/api/v1/admin/auth/password/forgot", json={"email": "nobody-at-all@example.com"})
-    assert response.status_code == 200
+@pytest.mark.parametrize("phone", ["+14155552671", "+447911123456", "+912223456789"])
+def test_sign_in_accepts_indian_mobile_numbers_only(client, phone):
+    for path, extra in (("request", {}), ("verify", {"code": "000000"})):
+        response = client.post(f"{AUTH}/otp/{path}", json={"phone": phone, **extra})
+        assert response.status_code == 422
+        assert response.json()["errors"] == [
+            {"field": "phone", "message": "Only Indian mobile numbers (+91) are supported"}
+        ]
 
 
-@pytest.mark.asyncio
-async def test_password_reset_rejects_wrong_code(client):
-    admin_user = await create_real_admin_with_password(roles=["ANALYST"])
+def test_searching_users_by_number_does_not_log_the_number(capfd):
+    """The number goes to auth-service as a URL parameter, which httpx logs."""
+    import logging
 
-    response = client.post(
-        "/api/v1/admin/auth/password/reset",
-        json={"email": admin_user.email, "code": "000000", "new_password": "a-new-password-1"},
-    )
-    assert response.status_code == 422
+    from sendlo_shared.logging import configure_logging
+
+    root, httpx_logger = logging.getLogger(), logging.getLogger("httpx")
+    saved = list(root.handlers), root.level, httpx_logger.level
+    try:
+        configure_logging("admin-service", "DEBUG", protect_credentials=True)
+        assert not httpx_logger.isEnabledFor(logging.INFO)
+        httpx_logger.warning("GET http://auth-service/api/v1/internal/users?search=%2B919876543210")
+    finally:
+        root.handlers[:] = saved[0]
+        root.setLevel(saved[1])
+        httpx_logger.setLevel(saved[2])
+    out = capfd.readouterr().out
+    assert "internal/users?search=" in out and "9876543210" not in out

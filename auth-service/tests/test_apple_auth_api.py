@@ -216,7 +216,7 @@ def test_link_requires_auth_and_maps_failures_to_403(client, apple_enabled):
 
     assert client.post("/api/v1/auth/apple/link", json=body).status_code == 401  # no bearer token
 
-    # An Apple-only account (no password) on a fresh session can link... its
+    # An Apple-only account on a fresh session can link... its
     # own Apple ID again (idempotent) — and a wrong Apple credential is 403.
     sub = unique_sub()
     mock_apple(respx.mock, sub=sub)

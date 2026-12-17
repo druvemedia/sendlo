@@ -94,6 +94,14 @@ class InstagramAccountRepository:
     async def get_by_id(self, account_id: uuid.UUID) -> InstagramAccount | None:
         return await self._session.get(InstagramAccount, account_id)
 
+    async def get_locked_by_id(self, account_id: uuid.UUID) -> InstagramAccount | None:
+        """`get_by_id` with a row lock (`SELECT ... FOR UPDATE`) held for the
+        rest of this transaction. Used by `token_refresh_worker`, so a
+        reconnect or disconnect can't slip in between its check and its write.
+        """
+        stmt = select(InstagramAccount).where(InstagramAccount.id == account_id).with_for_update()
+        return await self._session.scalar(stmt)
+
     async def get_by_instagram_user_id(self, instagram_user_id: str) -> InstagramAccount | None:
         stmt = select(InstagramAccount).where(
             InstagramAccount.instagram_user_id == instagram_user_id
@@ -145,6 +153,22 @@ class InstagramAccountRepository:
             InstagramAccount.token_expires_at <= cutoff,
         )
         return list(await self._session.scalars(stmt))
+
+    async def list_token_refresh_due(self, cutoff: datetime) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        """`(id, user_id)` of the accounts `get_by_token_expiring_before`
+        would return, the most urgent first. Ids only: `token_refresh_worker`
+        reads each account again when its turn comes.
+        """
+        stmt = (
+            select(InstagramAccount.id, InstagramAccount.user_id)
+            .where(
+                InstagramAccount.connected.is_(True),
+                InstagramAccount.token_expires_at.is_not(None),
+                InstagramAccount.token_expires_at <= cutoff,
+            )
+            .order_by(InstagramAccount.token_expires_at)
+        )
+        return [(row.id, row.user_id) for row in await self._session.execute(stmt)]
 
     async def get_by_profile_refresh_due(self, cutoff: datetime) -> list[InstagramAccount]:
         """Connected accounts whose profile data hasn't been refreshed since

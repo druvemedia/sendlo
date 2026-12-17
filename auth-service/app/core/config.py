@@ -46,8 +46,16 @@ class Settings(BaseServiceSettings):
     # not jwt_secret_key, so a JWT secret rotation and an OTP secret rotation
     # are independent operations.
     otp_hmac_secret: str = Field(default="change-me-otp-hmac-secret", alias="OTP_HMAC_SECRET")
-    otp_max_per_day_per_identifier: int = Field(default=5, alias="OTP_MAX_PER_DAY_PER_IDENTIFIER")
-    otp_max_per_day_per_ip: int = Field(default=20, alias="OTP_MAX_PER_DAY_PER_IP")
+    # A code is needed for every sign-in, so these leave room for several
+    # sign-ins a day. The IP limit is higher because mobile carriers put many
+    # customers behind one address.
+    otp_max_per_day_per_identifier: int = Field(default=10, alias="OTP_MAX_PER_DAY_PER_IDENTIFIER")
+    otp_max_per_day_per_destination: int = Field(default=20, alias="OTP_MAX_PER_DAY_PER_DESTINATION")
+    otp_max_per_day_per_ip: int = Field(default=100, alias="OTP_MAX_PER_DAY_PER_IP")
+
+    # --- Account recovery: time allowed between proving the email address and
+    # verifying the mobile number ---
+    recovery_session_ttl_seconds: int = Field(default=900, alias="RECOVERY_SESSION_TTL_SECONDS")
 
     # --- Registration session (Milestone 9) ---
     registration_session_ttl_seconds: int = Field(
@@ -99,8 +107,8 @@ class Settings(BaseServiceSettings):
 
     # --- Sign in with Apple (native iOS, identity token + authorization code) ---
     # Off by default: while disabled, every /auth/apple/* route responds 404
-    # and none of the settings below are required, so password/Google auth
-    # are unaffected by missing Apple configuration.
+    # and none of the settings below are required, so OTP/Google sign-in is
+    # unaffected by missing Apple configuration.
     apple_sign_in_enabled: bool = Field(default=False, alias="APPLE_SIGN_IN_ENABLED")
     apple_team_id: str = Field(default="", alias="APPLE_TEAM_ID")
     # Comma-separated exact allow-list of accepted identity-token audiences
@@ -116,9 +124,10 @@ class Settings(BaseServiceSettings):
     # Apple issues it; anything older than this is refused regardless of
     # its own `exp`. Also bounds the replay-protection record's lifetime.
     apple_id_token_max_age_seconds: int = Field(default=600, alias="APPLE_ID_TOKEN_MAX_AGE_SECONDS")
-    # Step-up for linking Apple to an existing account when the account has
-    # no password to re-enter: the current session must have been created
-    # by a real credential login within this window.
+    # Step-up for every sensitive action (linking Apple, changing the mobile
+    # number or email): a session created by a real sign-in within this window
+    # is enough; an older one also needs a step-up code. The variable keeps
+    # its original name so existing deployments need no change.
     apple_link_reauth_max_age_seconds: int = Field(default=600, alias="APPLE_LINK_REAUTH_MAX_AGE_SECONDS")
 
     # --- Account deletion (Sendlo V1.1, docs/audits/ACCOUNT_DELETION_FINAL_AUDIT.md) ---

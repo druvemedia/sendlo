@@ -1,28 +1,25 @@
 """Request/response schemas for the `/auth` endpoints.
 
-Password strength / email / phone normalization are deliberately NOT
-enforced here via Pydantic validators — they live in
-`sendlo_shared.validators` so the same rules apply wherever else a
-password/email/phone is accepted, not just at one call site.
+Email / phone normalization is deliberately NOT enforced here via Pydantic
+validators — it lives in `sendlo_shared.validators` so the same rules apply
+wherever else an email/phone is accepted, not just at one call site.
 """
 
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field, model_validator
+from pydantic import BaseModel, EmailStr, Field
+
+
+_PHONE = Field(min_length=1, max_length=32)
+_CODE = Field(min_length=1, max_length=16)
+_DEVICE = Field(default=None, max_length=255)
 
 
 class RegisterStartRequest(BaseModel):
     name: str = Field(min_length=1, max_length=255)
-    email: EmailStr | None = None
-    phone: str | None = Field(default=None, max_length=32)
-
-    @model_validator(mode="after")
-    def _exactly_one_identifier(self) -> "RegisterStartRequest":
-        if (self.email is None) == (self.phone is None):
-            raise ValueError("Provide exactly one of email or phone")
-        return self
+    phone: str = _PHONE
 
 
 class RegisterResendOtpRequest(BaseModel):
@@ -38,21 +35,13 @@ class RegisterVerifyOtpRequest(BaseModel):
 
 class RegisterAddIdentifierRequest(BaseModel):
     registration_id: str
-    email: EmailStr | None = None
-    phone: str | None = Field(default=None, max_length=32)
-
-    @model_validator(mode="after")
-    def _exactly_one_identifier(self) -> "RegisterAddIdentifierRequest":
-        if (self.email is None) == (self.phone is None):
-            raise ValueError("Provide exactly one of email or phone")
-        return self
+    email: EmailStr
 
 
-class RegisterSetPasswordRequest(BaseModel):
+class RegisterCompleteRequest(BaseModel):
     registration_id: str
-    password: str = Field(min_length=8, max_length=128)
-    device_id: str | None = Field(default=None, max_length=255)
-    device_name: str | None = Field(default=None, max_length=255)
+    device_id: str | None = _DEVICE
+    device_name: str | None = _DEVICE
 
 
 class RegistrationStepResponse(BaseModel):
@@ -60,11 +49,36 @@ class RegistrationStepResponse(BaseModel):
     next_step: str
 
 
-class LoginRequest(BaseModel):
-    identifier: str = Field(min_length=1, max_length=255)
-    password: str = Field(min_length=1, max_length=128)
-    device_id: str | None = Field(default=None, max_length=255)
-    device_name: str | None = Field(default=None, max_length=255)
+class LoginOtpRequest(BaseModel):
+    phone: str = _PHONE
+
+
+class LoginOtpVerifyRequest(BaseModel):
+    phone: str = _PHONE
+    code: str = _CODE
+    device_id: str | None = _DEVICE
+    device_name: str | None = _DEVICE
+
+
+class RecoveryRequest(BaseModel):
+    email: EmailStr
+
+
+class RecoveryVerifyRequest(BaseModel):
+    email: EmailStr
+    code: str = _CODE
+
+
+class RecoveryPhoneRequest(BaseModel):
+    recovery_token: str = Field(min_length=1, max_length=128)
+    phone: str = _PHONE
+
+
+class RecoveryPhoneVerifyRequest(BaseModel):
+    recovery_token: str = Field(min_length=1, max_length=128)
+    code: str = _CODE
+    device_id: str | None = _DEVICE
+    device_name: str | None = _DEVICE
 
 
 class GoogleCallbackRequest(BaseModel):
@@ -116,24 +130,8 @@ class AppleLinkRequest(BaseModel):
     identity_token: str = Field(min_length=1, max_length=8192)
     authorization_code: str = Field(min_length=1, max_length=1024)
     raw_nonce: str = Field(min_length=16, max_length=256)
-    # Required when the account has a password (step-up re-authentication);
-    # omitted for password-less accounts, which instead need a recent login.
-    current_password: str | None = Field(default=None, max_length=128)
-
-
-class ForgotPasswordRequest(BaseModel):
-    identifier: str = Field(min_length=1, max_length=255)
-
-
-class ResetPasswordRequest(BaseModel):
-    identifier: str = Field(min_length=1, max_length=255)
-    code: str = Field(min_length=1, max_length=16)
-    new_password: str = Field(min_length=8, max_length=128)
-
-
-class ChangePasswordRequest(BaseModel):
-    current_password: str = Field(min_length=1, max_length=128)
-    new_password: str = Field(min_length=8, max_length=128)
+    # From POST /auth/step-up/request. Optional within 10 minutes of signing in.
+    otp_code: str | None = Field(default=None, min_length=1, max_length=16)
 
 
 class ProfileUpdateRequest(BaseModel):
@@ -144,10 +142,14 @@ class ProfileUpdateRequest(BaseModel):
 
 class ChangeEmailStartRequest(BaseModel):
     new_email: EmailStr
+    # Step-up code, as in `AppleLinkRequest`.
+    otp_code: str | None = Field(default=None, min_length=1, max_length=16)
 
 
 class ChangePhoneStartRequest(BaseModel):
     new_phone: str = Field(max_length=32)
+    # Step-up code, as in `AppleLinkRequest`.
+    otp_code: str | None = Field(default=None, min_length=1, max_length=16)
 
 
 class VerifyCodeRequest(BaseModel):

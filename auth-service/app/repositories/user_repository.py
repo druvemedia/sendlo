@@ -1,4 +1,4 @@
-"""Persistence for `User`. No password hashing, no JWT issuance, no HTTP calls —
+"""Persistence for `User`. No JWT issuance, no HTTP calls —
 those are service-layer concerns. This layer only knows how to read/write rows.
 """
 
@@ -42,7 +42,6 @@ class UserRepository:
         name: str,
         email: str,
         phone: str | None = None,
-        password_hash: str | None = None,
         google_id: str | None = None,
         email_verified: bool = True,
     ) -> User:
@@ -60,7 +59,6 @@ class UserRepository:
             name=name,
             email=email,
             phone=phone,
-            password_hash=password_hash,
             google_id=google_id,
             email_verified_at=now if email_verified else None,
             phone_verified_at=now if phone else None,
@@ -136,10 +134,6 @@ class UserRepository:
     async def update_phone(self, user: User, *, new_phone: str) -> None:
         user.phone = new_phone
         user.phone_verified_at = datetime.now(timezone.utc)
-        await self._session.flush()
-
-    async def set_password(self, user: User, *, password_hash: str) -> None:
-        user.password_hash = password_hash
         await self._session.flush()
 
     async def update_name(self, user: User, *, new_name: str) -> None:

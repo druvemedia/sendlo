@@ -9,6 +9,7 @@ hold). The rules under test then run against the real database clock.
 """
 
 import asyncio
+import time
 import uuid
 from datetime import datetime
 
@@ -115,34 +116,56 @@ def _bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _register(client, captured, *, password="correcthorse123", email=None, phone=None):
+def _wait_for(store: dict, key: str) -> str:
+    """Codes that could be a decoy are sent in the background."""
+    deadline = time.monotonic() + 5
+    while key not in store and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return store[key]
+
+
+def _register(client, captured, *, email=None, phone=None):
     email = email or f"del-api-{uuid.uuid4().hex[:10]}@example.com"
     phone = phone or f"+9197{uuid.uuid4().int % 10**8:08d}"
-    start = client.post("/api/v1/auth/register/start", json={"name": "Del", "email": email})
+    start = client.post("/api/v1/auth/register/start", json={"name": "Del", "phone": phone})
     assert start.status_code in (200, 201, 202), start.text
     rid = start.json()["data"]["registration_id"]
     assert client.post(
         "/api/v1/auth/register/verify-otp",
-        json={"registration_id": rid, "channel": "email", "code": captured["email"][email]},
+        json={"registration_id": rid, "channel": "phone", "code": captured["phone"].pop(phone)},
     ).status_code == 200
-    assert client.post("/api/v1/auth/register/add-identifier", json={"registration_id": rid, "phone": phone}).status_code == 200
+    assert client.post("/api/v1/auth/register/add-identifier", json={"registration_id": rid, "email": email}).status_code == 200
     assert client.post(
         "/api/v1/auth/register/verify-otp",
-        json={"registration_id": rid, "channel": "phone", "code": captured["phone"][phone]},
+        json={"registration_id": rid, "channel": "email", "code": captured["email"].pop(email)},
     ).status_code == 200
-    tokens = client.post(
-        "/api/v1/auth/register/set-password", json={"registration_id": rid, "password": password}
-    ).json()["data"]
+    tokens = client.post("/api/v1/auth/register/complete", json={"registration_id": rid}).json()["data"]
     return tokens, email, phone
 
 
-def _login(client, email, password="correcthorse123"):
-    return client.post("/api/v1/auth/login", json={"identifier": email, "password": password})
+def _can_login(client, captured, identifier) -> bool:
+    """True if a sign-in code is sent to the account's number and works."""
+    phone = _sql("SELECT phone FROM auth.users WHERE email = :e", {"e": identifier}) if "@" in identifier else identifier
+    captured["phone"].pop(phone, None)
+    sync_redis.Redis.from_url(settings.redis_url).delete(f"otp:cooldown:login_phone:{phone}")
+    assert client.post("/api/v1/auth/login/otp/request", json={"phone": phone}).status_code == 200
+    time.sleep(0.2)
+    code = captured["phone"].pop(phone, None)
+    if code is None:
+        return False
+    return client.post("/api/v1/auth/login/otp/verify", json={"phone": phone, "code": code}).status_code == 200
+
+
+def _reverify(client, captured, tokens, phone) -> str:
+    response = client.post("/api/v1/auth/me/deletion-request/otp", headers=_bearer(tokens["access_token"]))
+    assert response.status_code == 202, response.text
+    assert response.json()["data"]["channel"] == "phone"
+    return captured["phone"].pop(phone)
 
 
 def _public_token(client, captured, identifier):
     assert client.post("/api/v1/auth/public/deletion-request/otp", json={"identifier": identifier}).status_code == 202
-    code = captured["email"].get(identifier) or captured["phone"].get(identifier)
+    code = _wait_for(captured["email" if "@" in identifier else "phone"], identifier)
     response = client.post("/api/v1/auth/public/deletion-request/verify", json={"identifier": identifier, "code": code})
     assert response.status_code == 200, response.text
     return response.json()["data"]["deletion_token"]
@@ -170,11 +193,12 @@ def test_internal_review_routes_are_not_gated_so_requests_cannot_be_stranded(cli
 # ---------------------------------------------------------------------------
 # In-app request
 # ---------------------------------------------------------------------------
-def test_in_app_request_with_password_restricts_account_immediately(client, captured, enabled):
-    tokens, email, _ = _register(client, captured)
+def test_in_app_request_with_sms_code_restricts_account_immediately(client, captured, enabled):
+    tokens, _, phone = _register(client, captured)
+    code = _reverify(client, captured, tokens, phone)
 
     response = client.post(
-        "/api/v1/auth/me/deletion-request", json={"password": "correcthorse123"}, headers=_bearer(tokens["access_token"])
+        "/api/v1/auth/me/deletion-request", json={"otp_code": code}, headers=_bearer(tokens["access_token"])
     )
     assert response.status_code == 202, response.text
     data = response.json()["data"]
@@ -186,12 +210,12 @@ def test_in_app_request_with_password_restricts_account_immediately(client, capt
 
     # Restricted on every path: refresh, login, and auth-service's own JWT routes.
     assert client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]}).status_code == 401
-    assert _login(client, email).status_code == 401
+    assert not _can_login(client, captured, phone)
     assert client.get("/api/v1/auth/me", headers=_bearer(tokens["access_token"])).status_code == 401
 
     # A repeated submission returns the same open request, never a second one.
     again = client.post(
-        "/api/v1/auth/me/deletion-request", json={"password": "correcthorse123"}, headers=_bearer(tokens["access_token"])
+        "/api/v1/auth/me/deletion-request", json={"otp_code": code}, headers=_bearer(tokens["access_token"])
     )
     assert again.status_code == 200 and again.json()["data"]["id"] == data["id"]
 
@@ -201,13 +225,15 @@ def test_in_app_request_requires_correct_reverification(client, captured, enable
     headers = _bearer(tokens["access_token"])
 
     assert client.post("/api/v1/auth/me/deletion-request", json={}, headers=headers).status_code == 422
-    assert client.post("/api/v1/auth/me/deletion-request", json={"password": "wrong-password-1"}, headers=headers).status_code == 401
+    # A password is no longer a way to confirm.
+    assert client.post("/api/v1/auth/me/deletion-request", json={"password": "correcthorse123"}, headers=headers).status_code == 422
+    assert client.post("/api/v1/auth/me/deletion-request", json={"otp_code": "000000"}, headers=headers).status_code == 401
     # Nothing was created by the failed attempts: the account is not restricted.
     assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
-    assert client.post("/api/v1/auth/me/deletion-request", headers={}, json={"password": "x"}).status_code == 401  # no JWT
+    assert client.post("/api/v1/auth/me/deletion-request", headers={}, json={"otp_code": "000000"}).status_code == 401  # no JWT
 
 
-def test_in_app_request_for_account_without_password_uses_deletion_otp(client, captured, enabled):
+def test_in_app_request_for_account_without_phone_uses_the_email_code(client, captured, enabled):
     email = f"del-oauth-{uuid.uuid4().hex[:10]}@example.com"
 
     async def make_user():
@@ -246,7 +272,7 @@ def test_public_otp_does_not_reveal_whether_an_account_exists(client, captured, 
 
 
 def test_public_full_flow_request_status_cancel_and_access_restored(client, captured, enabled):
-    _, email, phone = _register(client, captured)
+    _, _, phone = _register(client, captured)
     token = _public_token(client, captured, phone)  # phone channel works too
     headers = _token_headers(token)
 
@@ -256,7 +282,7 @@ def test_public_full_flow_request_status_cancel_and_access_restored(client, capt
     assert created.status_code == 202
     request_id = created.json()["data"]["id"]
     assert created.json()["data"]["channel"] == "WEB"
-    assert _login(client, email).status_code == 401  # restricted
+    assert not _can_login(client, captured, phone)  # restricted
 
     status = client.get("/api/v1/auth/public/deletion-request", headers=headers).json()["data"]["request"]
     assert status["id"] == request_id and status["status"] == "PENDING" and status["can_cancel"] is True
@@ -267,7 +293,7 @@ def test_public_full_flow_request_status_cancel_and_access_restored(client, capt
     cancelled = client.post("/api/v1/auth/public/deletion-request/cancel", headers=headers)
     assert cancelled.status_code == 200
     assert cancelled.json()["data"]["status"] == "CANCELLED"
-    assert _login(client, email).status_code == 200  # restriction lifted (fresh login)
+    assert _can_login(client, captured, phone)  # restriction lifted (fresh login)
 
 
 def test_public_cancel_after_window_is_409_with_current_status(client, captured, enabled):
@@ -281,7 +307,7 @@ def test_public_cancel_after_window_is_409_with_current_status(client, captured,
     response = client.post("/api/v1/auth/public/deletion-request/cancel", headers=headers)
     assert response.status_code == 409
     assert response.json()["errors"] == [{"field": "status", "message": "PENDING"}]
-    assert _login(client, email).status_code == 401  # still restricted
+    assert not _can_login(client, captured, email)  # still restricted
 
 
 def test_public_cancel_after_early_approval_within_window_succeeds(client, captured, enabled):
@@ -302,14 +328,11 @@ def test_public_token_is_required_and_verified(client, enabled):
     assert client.post("/api/v1/auth/public/deletion-request/cancel", headers=forged).status_code == 401
 
 
-def test_password_reset_code_cannot_be_used_for_deletion(client, captured, enabled):
+def test_recovery_code_cannot_be_used_for_deletion(client, captured, enabled):
     _, email, _ = _register(client, captured)
-    # Registration just used the `email` channel; clear its resend cooldown
-    # (same as test_auth_api.test_forgot_and_reset_password).
-    sync_redis.Redis.from_url(settings.redis_url).delete(f"otp:cooldown:email:{email}")
-    assert client.post("/api/v1/auth/password/forgot", json={"identifier": email}).status_code == 200
-    reset_code = captured["email"][email]
-    response = client.post("/api/v1/auth/public/deletion-request/verify", json={"identifier": email, "code": reset_code})
+    assert client.post("/api/v1/auth/recovery/request", json={"email": email}).status_code == 200
+    recovery_code = _wait_for(captured["email"], email)
+    response = client.post("/api/v1/auth/public/deletion-request/verify", json={"identifier": email, "code": recovery_code})
     assert response.status_code == 401  # separate OTP namespace
 
 
@@ -354,7 +377,7 @@ def test_admin_approve_is_a_decision_only_and_repeat_is_409(client, captured, en
     assert data["status"] == "APPROVED" and data["decided_by_admin_id"] == "super-admin-test"
     assert data["deletion_started_at"] is None and data["can_cancel"] is True
     assert [e["actor_type"] for e in data["events"]] == ["USER", "ADMIN"]
-    assert _login(client, email).status_code == 401  # still restricted, not deleted
+    assert not _can_login(client, captured, email)  # still restricted, not deleted
 
     again = client.post(f"/api/v1/internal/deletion-requests/{request_id}/approve", headers=_admin_headers())
     assert again.status_code == 409 and again.json()["errors"][0]["message"] == "APPROVED"
@@ -378,7 +401,7 @@ def test_admin_reject_only_with_predefined_reason_and_lifts_restriction(client, 
     )
     assert ok.status_code == 200
     assert ok.json()["data"]["status"] == "REJECTED"
-    assert _login(client, email).status_code == 200
+    assert _can_login(client, captured, email)
 
 
 def test_admin_decisions_refused_after_the_deadline(client, captured, enabled):
@@ -411,37 +434,43 @@ def test_activate_does_not_lift_deletion_restriction(client, captured, enabled):
             f"/api/v1/internal/users/{user_id}/status", json={"is_active": active, "reason": "t"}, headers=_admin_headers()
         )
         assert response.status_code == 200
-    assert _login(client, email).status_code == 401
+    assert not _can_login(client, captured, email)
 
 
 # ---------------------------------------------------------------------------
 # B9: re-registration with a soft-deleted account's identifiers
 # ---------------------------------------------------------------------------
-def test_register_with_soft_deleted_email_is_409_not_500(client, captured):
-    _, email, _ = _register(client, captured)
-    user_id = _sql("SELECT id FROM auth.users WHERE lower(email) = lower(:e)", {"e": email})
+def test_register_with_soft_deleted_phone_is_409_not_500(client, captured):
+    _, email, phone = _register(client, captured)
+    user_id = _user_id_for(email)
     assert client.request(
-        "DELETE", f"/api/v1/internal/users/{user_id}", json={"reason": "test"}, headers=_admin_headers()
+        "DELETE", f"/api/v1/internal/users/{user_id}", json={"reason": "t"}, headers=_admin_headers()
     ).status_code == 200
+    sync_redis.Redis.from_url(settings.redis_url).flushdb()  # resend cooldown
 
-    response = client.post("/api/v1/auth/register/start", json={"name": "Again", "email": email})
+    start = client.post("/api/v1/auth/register/start", json={"name": "Again", "phone": phone})
+    assert start.status_code == 201  # says nothing yet
+    response = client.post(
+        "/api/v1/auth/register/verify-otp",
+        json={"registration_id": start.json()["data"]["registration_id"], "channel": "phone", "code": captured["phone"][phone]},
+    )
     assert response.status_code == 409
 
 
-def test_register_set_password_losing_the_uniqueness_race_is_409_not_500(client, captured):
+def test_register_complete_losing_the_uniqueness_race_is_409_not_500(client, captured):
     email = f"del-race-reg-{uuid.uuid4().hex[:10]}@example.com"
     phone = f"+9196{uuid.uuid4().int % 10**8:08d}"
-    rid = client.post("/api/v1/auth/register/start", json={"name": "Race", "email": email}).json()["data"]["registration_id"]
-    client.post("/api/v1/auth/register/verify-otp", json={"registration_id": rid, "channel": "email", "code": captured["email"][email]})
-    client.post("/api/v1/auth/register/add-identifier", json={"registration_id": rid, "phone": phone})
+    rid = client.post("/api/v1/auth/register/start", json={"name": "Race", "phone": phone}).json()["data"]["registration_id"]
     client.post("/api/v1/auth/register/verify-otp", json={"registration_id": rid, "channel": "phone", "code": captured["phone"][phone]})
+    client.post("/api/v1/auth/register/add-identifier", json={"registration_id": rid, "email": email})
+    client.post("/api/v1/auth/register/verify-otp", json={"registration_id": rid, "channel": "email", "code": captured["email"][email]})
 
-    # Someone else takes the email between verification and set-password.
+    # Someone else takes the email between verification and the final step.
     _sql(
         "INSERT INTO auth.users (id, name, email, is_active) VALUES (:id, 'Other', :e, true)",
         {"id": uuid.uuid4(), "e": email},
     )
-    response = client.post("/api/v1/auth/register/set-password", json={"registration_id": rid, "password": "correcthorse123"})
+    response = client.post("/api/v1/auth/register/complete", json={"registration_id": rid})
     assert response.status_code == 409, response.text
 
 
@@ -551,8 +580,7 @@ def test_after_identity_purge_old_credentials_are_dead_and_re_registration_is_a_
     assert client.post(f"/api/v1/internal/deletion-requests/{request_id}/complete", headers=h).status_code == 200
 
     # Every old credential is dead.
-    assert _login(client, email).status_code == 401
-    assert _login(client, phone).status_code == 401
+    assert not _can_login(client, captured, phone)
     assert client.post("/api/v1/auth/refresh", json={"refresh_token": old_refresh}).status_code == 401
     assert client.get("/api/v1/auth/me", headers=_bearer(old_access)).status_code == 401
 
@@ -608,7 +636,7 @@ def test_deletion_lock_refuses_login_refresh_and_jwt_routes_and_restore(client, 
 
     assert locked.status_code == 200, locked.text
     assert locked.json()["data"] == {"user_found": True, "locked": True, "already_locked": False}
-    assert _login(client, email).status_code == 401
+    assert not _can_login(client, captured, email)
     assert client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]}).status_code == 401
     assert client.get("/api/v1/auth/me", headers=me).status_code == 401
     assert client.request(
@@ -637,7 +665,7 @@ def test_deletion_lock_requires_the_admin_service_credential(client, captured):
         f"/api/v1/internal/users/{user_id}/deletion-lock", headers={"Authorization": f"Bearer {tokens['access_token']}"}
     )
     assert response.status_code in (401, 403)
-    assert _login(client, email).status_code == 200  # nothing was locked
+    assert _can_login(client, captured, email)  # nothing was locked
 
 
 def test_deletion_lock_refused_while_a_self_service_request_is_open(client, captured, enabled):
@@ -657,7 +685,7 @@ def test_a_locked_account_cannot_open_and_cancel_a_public_request_to_unlock_itse
     created = client.post("/api/v1/auth/public/deletion-request", json={}, headers=_token_headers(token))
 
     assert created.status_code == 409, created.text
-    assert _login(client, email).status_code == 401  # still locked
+    assert not _can_login(client, captured, email)  # still locked
 
 
 # ---------------------------------------------------------------------------

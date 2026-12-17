@@ -1,26 +1,27 @@
-"""`/api/v1/admin/auth/*` — Super Admin bootstrap, admin login, session
-refresh, logout, and `me`.
+"""`/api/v1/admin/auth/*` — Super Admin bootstrap, sign-in by SMS code,
+enrolment of a mobile number, session refresh, logout, and `me`. The old
+password routes are in `retired_password_auth.py`: they answer 410.
 
-No permission check on any of these routes: `bootstrap`/`login` happen
-before an admin has a session at all, `refresh`/`logout` are authenticated
+No permission check on any of these routes: bootstrap, sign-in and enrolment
+happen before an admin has a session at all, `refresh`/`logout` are authenticated
 by the token/session itself (not RBAC — logging out never requires a
 permission), and `me` only ever returns the caller's own identity/
 permissions (never anyone else's — no `admin_id` path param exists here
 for that reason).
 """
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
     bootstrap_rate_limit,
     get_admin_auth_service,
+    get_admin_sign_in_service,
     get_current_admin_id,
     get_current_admin_session_id,
     get_db,
-    get_password_reset_service,
-    login_rate_limit,
-    password_reset_rate_limit,
+    otp_request_rate_limit,
+    otp_verify_rate_limit,
     refresh_rate_limit,
 )
 from app.models.admin_user import AdminUser
@@ -29,15 +30,19 @@ from app.repositories.rbac_repository import RbacRepository
 from app.schemas.admin_auth import (
     AdminUserResponse,
     BootstrapRequest,
-    LoginRequest,
+    EnrollPhoneRequest,
+    EnrollPhoneVerifyRequest,
+    EnrollRequest,
+    EnrollVerifyRequest,
     MeResponse,
     RefreshRequest,
     RefreshResponse,
+    SignInCodeRequest,
+    SignInVerifyRequest,
     TokenResponse,
 )
-from app.schemas.password_reset import ConfirmResetRequest, RequestResetRequest
-from app.services.admin_auth_service import AdminAuthService
-from app.services.password_reset_service import PasswordResetService
+from app.services.admin_auth_service import AdminAuthService, TokenPair
+from app.services.admin_sign_in_service import AdminSignInService
 from app.services.rbac_service import RbacService
 from sendlo_shared.exceptions import NotFoundException
 from sendlo_shared.responses import success_response
@@ -49,8 +54,22 @@ async def _to_response(admin_user: AdminUser, db: AsyncSession) -> AdminUserResp
     roles = await RbacService(RbacRepository(db)).get_role_names(admin_user.id)
     return AdminUserResponse(
         id=str(admin_user.id), email=admin_user.email, name=admin_user.name,
-        is_active=admin_user.is_active, password_reset_required=admin_user.password_reset_required, roles=roles,
+        is_active=admin_user.is_active, phone_enrolled=admin_user.phone_verified_at is not None, roles=roles,
     )
+
+
+async def _signed_in(admin_user: AdminUser, tokens: TokenPair, db: AsyncSession) -> dict:
+    response = TokenResponse(
+        access_token=tokens.access_token,
+        refresh_token=tokens.refresh_token,
+        expires_in=tokens.expires_in,
+        admin=await _to_response(admin_user, db),
+    )
+    return success_response(data=response.model_dump())
+
+
+def _client_ip(request: Request) -> str | None:
+    return request.client.host if request.client else None
 
 
 @router.post("/bootstrap", dependencies=[Depends(bootstrap_rate_limit)])
@@ -59,26 +78,72 @@ async def bootstrap(
     db: AsyncSession = Depends(get_db),
     service: AdminAuthService = Depends(get_admin_auth_service),
 ) -> dict:
-    admin_user = await service.bootstrap_super_admin(
-        presented_secret=payload.secret, name=payload.name, password=payload.password
-    )
+    admin_user = await service.bootstrap_super_admin(presented_secret=payload.secret, name=payload.name)
     return success_response(data=(await _to_response(admin_user, db)).model_dump(), message="Super Admin created")
 
 
-@router.post("/login", dependencies=[Depends(login_rate_limit)])
-async def login(
-    payload: LoginRequest,
-    db: AsyncSession = Depends(get_db),
-    service: AdminAuthService = Depends(get_admin_auth_service),
+@router.post("/otp/request", dependencies=[Depends(otp_request_rate_limit)])
+async def request_sign_in_code(
+    payload: SignInCodeRequest,
+    request: Request,
+    service: AdminSignInService = Depends(get_admin_sign_in_service),
 ) -> dict:
-    admin_user, tokens = await service.login(email=payload.email, password=payload.password)
-    response = TokenResponse(
-        access_token=tokens.access_token,
-        refresh_token=tokens.refresh_token,
-        expires_in=tokens.expires_in,
-        admin=await _to_response(admin_user, db),
+    await service.request_code(phone=payload.phone, ip_address=_client_ip(request))
+    return success_response(message="If this number belongs to an admin, a verification code was sent")
+
+
+@router.post("/otp/verify", dependencies=[Depends(otp_verify_rate_limit)])
+async def verify_sign_in_code(
+    payload: SignInVerifyRequest,
+    db: AsyncSession = Depends(get_db),
+    service: AdminSignInService = Depends(get_admin_sign_in_service),
+) -> dict:
+    admin_user, tokens = await service.verify_code(phone=payload.phone, code=payload.code)
+    return await _signed_in(admin_user, tokens, db)
+
+
+# Enrolment: only for an admin with no verified number (new, created before
+# passwords were removed, or reset by a Super Admin).
+@router.post("/enroll/request", dependencies=[Depends(otp_request_rate_limit)])
+async def enroll_request(
+    payload: EnrollRequest,
+    request: Request,
+    service: AdminSignInService = Depends(get_admin_sign_in_service),
+) -> dict:
+    await service.enroll_request(email=payload.email, ip_address=_client_ip(request))
+    return success_response(message="If this admin still has to set up a number, a verification code was sent")
+
+
+@router.post("/enroll/verify", dependencies=[Depends(otp_verify_rate_limit)])
+async def enroll_verify(
+    payload: EnrollVerifyRequest, service: AdminSignInService = Depends(get_admin_sign_in_service)
+) -> dict:
+    token = await service.enroll_verify(email=payload.email, code=payload.code)
+    return success_response(data={"enrollment_token": token})
+
+
+@router.post("/enroll/phone/request", dependencies=[Depends(otp_request_rate_limit)])
+async def enroll_phone_request(
+    payload: EnrollPhoneRequest,
+    request: Request,
+    service: AdminSignInService = Depends(get_admin_sign_in_service),
+) -> dict:
+    await service.enroll_phone_request(
+        enrollment_token=payload.enrollment_token, phone=payload.phone, ip_address=_client_ip(request)
     )
-    return success_response(data=response.model_dump())
+    return success_response(message="Verification code sent")
+
+
+@router.post("/enroll/phone/verify", dependencies=[Depends(otp_verify_rate_limit)])
+async def enroll_phone_verify(
+    payload: EnrollPhoneVerifyRequest,
+    db: AsyncSession = Depends(get_db),
+    service: AdminSignInService = Depends(get_admin_sign_in_service),
+) -> dict:
+    admin_user, tokens = await service.enroll_phone_verify(
+        enrollment_token=payload.enrollment_token, code=payload.code
+    )
+    return await _signed_in(admin_user, tokens, db)
 
 
 @router.post("/refresh", dependencies=[Depends(refresh_rate_limit)])
@@ -100,24 +165,6 @@ async def logout(
 ) -> dict:
     await service.logout(session_id=session_id)
     return success_response(message="Logged out")
-
-
-@router.post("/password/forgot", dependencies=[Depends(password_reset_rate_limit)])
-async def forgot_password(
-    payload: RequestResetRequest,
-    service: PasswordResetService = Depends(get_password_reset_service),
-) -> dict:
-    await service.request_reset(email=payload.email)
-    return success_response(message="If an account exists, a verification code was sent")
-
-
-@router.post("/password/reset", dependencies=[Depends(password_reset_rate_limit)])
-async def reset_password(
-    payload: ConfirmResetRequest,
-    service: PasswordResetService = Depends(get_password_reset_service),
-) -> dict:
-    await service.confirm_reset(email=payload.email, code=payload.code, new_password=payload.new_password)
-    return success_response(message="Password reset. All sessions have been logged out")
 
 
 @router.get("/me")

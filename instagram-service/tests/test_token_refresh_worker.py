@@ -20,9 +20,9 @@ import pytest_asyncio
 from app.core.config import get_settings
 from app.db.session import database
 from app.repositories.instagram_account_repository import InstagramAccountRepository
+from app.services.graph_client import TokenRefreshError, TokenRefreshFailure
 from app.workers import token_refresh_worker
 from sendlo_shared.event_bus import EventConsumer, InstagramStatusChangedEvent
-from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.rabbitmq import RabbitMQClient
 from sendlo_shared.redis import RedisClient
 
@@ -136,8 +136,11 @@ async def test_run_once_ignores_accounts_not_yet_due(fake_graph_client):
 
 
 @pytest.mark.asyncio
-async def test_run_once_disconnects_account_on_refresh_failure(fake_graph_client):
-    fake_graph_client.raise_on_refresh = ExternalServiceException("Token has been revoked")
+async def test_run_once_disconnects_account_when_meta_rejects_the_token(fake_graph_client):
+    """Every other kind of failure: `test_token_refresh_resilience.py`."""
+    fake_graph_client.raise_on_refresh = TokenRefreshError(
+        "Token has been revoked", failure=TokenRefreshFailure.REAUTH_REQUIRED
+    )
     account_id, instagram_user_id = await _create_account(expires_in_days=1)
 
     await token_refresh_worker.run_once(settings=get_settings())

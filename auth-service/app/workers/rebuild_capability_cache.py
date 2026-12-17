@@ -27,7 +27,9 @@ logger = get_logger("auth-service.rebuild_capability_cache")
 
 async def rebuild() -> int:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.rebuild-capability-cache", settings.log_level)
+    configure_logging(
+        f"{settings.service_name}.rebuild-capability-cache", settings.log_level, protect_credentials=True
+    )
 
     await rabbitmq_client.connect()
     try:

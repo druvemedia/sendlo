@@ -19,6 +19,7 @@ from app.api.v1.notifications import router as notifications_router
 from app.api.v1.operations import router as operations_router
 from app.api.v1.payments import router as payments_router
 from app.api.v1.plans import router as plans_router
+from app.api.v1.retired_password_auth import router as retired_password_auth_router
 from app.api.v1.review import router as review_router
 from app.api.v1.roles import router as roles_router
 from app.api.v1.gmb_fix_resolutions import router as gmb_fix_resolutions_router
@@ -28,6 +29,7 @@ from app.api.v1.users import router as users_router
 
 _admin_router = APIRouter(prefix="/admin")
 _admin_router.include_router(auth_router, tags=["admin-auth"])
+_admin_router.include_router(retired_password_auth_router, tags=["admin-auth"])
 _admin_router.include_router(dashboard_router, tags=["admin-dashboard"])
 _admin_router.include_router(users_router, tags=["admin-users"])
 _admin_router.include_router(plans_router, tags=["admin-plans"])

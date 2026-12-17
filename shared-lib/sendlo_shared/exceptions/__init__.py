@@ -73,6 +73,16 @@ class ConflictException(AppException):
         super().__init__(message, **kwargs)
 
 
+class GoneException(AppException):
+    """An endpoint that was deliberately removed and will not come back."""
+
+    status_code = 410
+    error_code = "GONE"
+
+    def __init__(self, message: str = "This endpoint has been removed", **kwargs: Any) -> None:
+        super().__init__(message, **kwargs)
+
+
 class RateLimitException(AppException):
     status_code = 429
     error_code = "RATE_LIMITED"
@@ -124,6 +134,7 @@ __all__ = [
     "ForbiddenException",
     "NotFoundException",
     "ConflictException",
+    "GoneException",
     "RateLimitException",
     "ExternalServiceException",
     "UsageLimitExceededException",

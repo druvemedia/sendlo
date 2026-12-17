@@ -4,12 +4,34 @@ from pydantic import BaseModel, EmailStr, Field
 class BootstrapRequest(BaseModel):
     secret: str
     name: str = Field(min_length=1, max_length=255)
-    password: str = Field(min_length=8, max_length=255)
 
 
-class LoginRequest(BaseModel):
+class SignInCodeRequest(BaseModel):
+    phone: str = Field(min_length=1, max_length=32)
+
+
+class SignInVerifyRequest(BaseModel):
+    phone: str = Field(min_length=1, max_length=32)
+    code: str = Field(min_length=1, max_length=16)
+
+
+class EnrollRequest(BaseModel):
     email: EmailStr
-    password: str = Field(min_length=1, max_length=255)
+
+
+class EnrollVerifyRequest(BaseModel):
+    email: EmailStr
+    code: str = Field(min_length=1, max_length=16)
+
+
+class EnrollPhoneRequest(BaseModel):
+    enrollment_token: str = Field(min_length=1, max_length=128)
+    phone: str = Field(min_length=1, max_length=32)
+
+
+class EnrollPhoneVerifyRequest(BaseModel):
+    enrollment_token: str = Field(min_length=1, max_length=128)
+    code: str = Field(min_length=1, max_length=16)
 
 
 class RefreshRequest(BaseModel):
@@ -21,7 +43,8 @@ class AdminUserResponse(BaseModel):
     email: str
     name: str
     is_active: bool
-    password_reset_required: bool = False
+    # False until the admin has enrolled a mobile number to sign in with.
+    phone_enrolled: bool = False
     roles: list[str] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}

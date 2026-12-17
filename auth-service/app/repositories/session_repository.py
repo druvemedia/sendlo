@@ -16,7 +16,7 @@ def hash_refresh_token(raw_token: str) -> str:
     """SHA-256 hex digest of a raw refresh token, for storage/lookup.
 
     Not Argon2: this is a lookup key for a high-entropy random/JWT secret
-    (not a low-entropy human password), so a fast, deterministic hash is
+    (not a low-entropy human secret), so a fast, deterministic hash is
     correct here — Argon2's slowness would make every `/auth/refresh` call
     needlessly expensive without adding any real protection.
     """
@@ -118,11 +118,8 @@ class SessionRepository:
         await self._session.commit()
 
     async def revoke_all_for_user_except(self, user_id: uuid.UUID, *, keep_session_id: uuid.UUID) -> None:
-        """Used by `change_password`: every other device is signed out, but
-        the session making the change survives (a stolen refresh token from
-        yesterday shouldn't survive today's password change, but the user
-        making the change right now shouldn't be logged out by their own
-        action).
+        """Used when the sign-in number is replaced: every other device is
+        signed out, but the session making the change survives.
         """
         stmt = select(Session).where(
             Session.user_id == user_id,

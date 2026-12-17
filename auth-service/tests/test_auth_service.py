@@ -14,13 +14,12 @@ from app.core.config import Settings, get_settings
 from app.repositories.login_attempt_repository import LoginAttemptRepository
 from app.repositories.session_repository import SessionRepository
 from app.repositories.user_repository import UserRepository
-from app.services.auth_service import BRUTE_FORCE_MAX_FAILURES, AuthService
+from app.services.auth_service import AuthService
 from app.services.google_oauth_client import GoogleProfile
 from app.services.otp_service import OtpService
 from app.services.registration_session import RegistrationSessionStore
 from sendlo_shared.exceptions import (
     ConflictException,
-    RateLimitException,
     UnauthorizedException,
     ValidationException,
 )
@@ -106,185 +105,127 @@ def _make_service(
     return service, email_sender, sms_sender
 
 
-async def _register_full(service, email_sender, sms_sender, *, name="Ada", password="correcthorse123"):
-    """Drives the full email-then-phone registration chain to a ready-made
+async def _register_full(service, email_sender, sms_sender, *, name="Ada"):
+    """Drives the full phone-then-email registration chain to a ready-made
     account, returning (tokens, email, phone).
     """
     email, phone = _unique_email(), _unique_phone()
-    registration_id = await service.register_start(name=name, email=email)
-    code = email_sender.otp_emails[-1]["code"]
-    next_step = await service.register_verify_otp(registration_id=registration_id, channel="email", code=code)
+    registration_id = await service.register_start(name=name, phone=phone)
+    code = sms_sender.otp_sms[-1]["code"]
+    next_step = await service.register_verify_otp(registration_id=registration_id, channel="phone", code=code)
     assert next_step == "add_missing_identifier"
 
-    await service.register_add_identifier(registration_id=registration_id, phone=phone)
-    phone_code = sms_sender.otp_sms[-1]["code"]
-    next_step = await service.register_verify_otp(registration_id=registration_id, channel="phone", code=phone_code)
-    assert next_step == "set_password"
+    await service.register_add_identifier(registration_id=registration_id, email=email)
+    email_code = email_sender.otp_emails[-1]["code"]
+    next_step = await service.register_verify_otp(registration_id=registration_id, channel="email", code=email_code)
+    assert next_step == "complete"
 
-    tokens = await service.register_set_password(registration_id=registration_id, password=password)
+    tokens = await service.register_complete(registration_id=registration_id)
     return tokens, email, phone
+
+
+async def _login(service, sms_sender, phone):
+    """Request and verify a sign-in code, ignoring the resend cooldown."""
+    await service._redis.delete(f"otp:cooldown:login_phone:{phone}")
+    await service.login_request_otp(phone=phone)
+    await service._otp.drain()
+    return await service.login_verify_otp(phone=phone, code=sms_sender.otp_sms[-1]["code"])
+
+
+def _claims(tokens):
+    settings = get_settings()
+    return decode_token(
+        tokens.access_token, secret_key=settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
+        issuer=settings.jwt_issuer, audience=settings.jwt_audience,
+    )
 
 
 # ------------------------------------------------------------------
 # Registration
 # ------------------------------------------------------------------
-async def test_full_registration_starting_with_email_creates_no_user_until_final_step(db_session, redis_client):
+async def test_full_registration_creates_no_user_until_final_step(db_session, redis_client):
     service, email_sender, sms_sender = _make_service(db_session, redis_client)
     users = UserRepository(db_session)
-    email = _unique_email()
-
-    registration_id = await service.register_start(name="Ada", email=email)
-    assert await users.get_by_email(email) is None  # no partial row created
-
-    code = email_sender.otp_emails[-1]["code"]
-    await service.register_verify_otp(registration_id=registration_id, channel="email", code=code)
-    assert await users.get_by_email(email) is None  # still nothing after first verify
-
-    phone = _unique_phone()
-    await service.register_add_identifier(registration_id=registration_id, phone=phone)
-    phone_code = sms_sender.otp_sms[-1]["code"]
-    await service.register_verify_otp(registration_id=registration_id, channel="phone", code=phone_code)
-    assert await users.get_by_email(email) is None  # still nothing before set_password
-
-    tokens = await service.register_set_password(registration_id=registration_id, password="correcthorse123")
-
-    assert tokens.access_token
-    assert tokens.refresh_token
-    user = await users.get_by_email(email)
-    assert user is not None
-    assert user.phone == phone
-    assert user.email_verified_at is not None
-    assert user.phone_verified_at is not None
-
-
-async def test_full_registration_starting_with_phone(db_session, redis_client):
-    service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    users = UserRepository(db_session)
-    phone = _unique_phone()
+    email, phone = _unique_email(), _unique_phone()
 
     registration_id = await service.register_start(name="Ada", phone=phone)
-    phone_code = sms_sender.otp_sms[-1]["code"]
-    next_step = await service.register_verify_otp(registration_id=registration_id, channel="phone", code=phone_code)
-    assert next_step == "add_missing_identifier"
-
-    email = _unique_email()
+    await service.register_verify_otp(
+        registration_id=registration_id, channel="phone", code=sms_sender.otp_sms[-1]["code"]
+    )
     await service.register_add_identifier(registration_id=registration_id, email=email)
-    email_code = email_sender.otp_emails[-1]["code"]
-    next_step = await service.register_verify_otp(registration_id=registration_id, channel="email", code=email_code)
-    assert next_step == "set_password"
+    await service.register_verify_otp(
+        registration_id=registration_id, channel="email", code=email_sender.otp_emails[-1]["code"]
+    )
+    assert await users.get_by_phone(phone) is None  # still nothing before the final step
 
-    tokens = await service.register_set_password(registration_id=registration_id, password="correcthorse123")
-    assert tokens.access_token
+    tokens = await service.register_complete(registration_id=registration_id)
 
+    assert tokens.access_token and tokens.refresh_token
     user = await users.get_by_phone(phone)
-    assert user is not None
     assert user.email == email
+    assert user.password_hash is None
+    assert user.email_verified_at is not None and user.phone_verified_at is not None
 
 
-async def test_register_start_rejects_both_identifiers(db_session, redis_client):
-    service, _, _ = _make_service(db_session, redis_client)
-    with pytest.raises(ValidationException):
-        await service.register_start(name="Ada", email=_unique_email(), phone=_unique_phone())
-
-
-async def test_register_start_rejects_existing_email(db_session, redis_client):
-    service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    _, email, _ = await _register_full(service, email_sender, sms_sender)
-
-    with pytest.raises(ConflictException):
-        await service.register_start(name="Eve", email=email)
-
-
-async def test_register_add_identifier_rejects_existing_phone(db_session, redis_client):
+async def test_register_with_an_existing_phone_is_only_revealed_after_proving_it(db_session, redis_client):
     service, email_sender, sms_sender = _make_service(db_session, redis_client)
     _, _, phone = await _register_full(service, email_sender, sms_sender)
+    await redis_client.delete(f"otp:cooldown:phone:{phone}")
 
-    registration_id = await service.register_start(name="Eve", email=_unique_email())
-    with pytest.raises(ConflictException):
-        await service.register_add_identifier(registration_id=registration_id, phone=phone)
-
-
-async def test_register_verify_otp_with_wrong_code_raises(db_session, redis_client):
-    service, email_sender, _ = _make_service(db_session, redis_client)
-    registration_id = await service.register_start(name="Ada", email=_unique_email())
-
+    registration_id = await service.register_start(name="Eve", phone=phone)  # must not raise
     with pytest.raises(UnauthorizedException):
-        await service.register_verify_otp(registration_id=registration_id, channel="email", code="000000")
+        await service.register_verify_otp(registration_id=registration_id, channel="phone", code="nope")
+    with pytest.raises(ConflictException) as exc_info:
+        await service.register_verify_otp(
+            registration_id=registration_id, channel="phone", code=sms_sender.otp_sms[-1]["code"]
+        )
+    assert exc_info.value.errors[0]["code"] == "ACCOUNT_EXISTS"
 
 
-async def test_register_set_password_before_both_verified_raises(db_session, redis_client):
+async def test_register_with_an_existing_email_lets_the_user_choose_another(db_session, redis_client):
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    _, taken_email, _ = await _register_full(service, email_sender, sms_sender)
+    await redis_client.delete(f"otp:cooldown:email:{taken_email}")
+
+    registration_id = await service.register_start(name="Eve", phone=_unique_phone())
+    await service.register_verify_otp(
+        registration_id=registration_id, channel="phone", code=sms_sender.otp_sms[-1]["code"]
+    )
+    await service.register_add_identifier(registration_id=registration_id, email=taken_email)
+    with pytest.raises(ConflictException):
+        await service.register_verify_otp(
+            registration_id=registration_id, channel="email", code=email_sender.otp_emails[-1]["code"]
+        )
+    with pytest.raises(ValidationException):
+        await service.register_complete(registration_id=registration_id)
+
+    await service.register_add_identifier(registration_id=registration_id, email=_unique_email())
+    assert await service.register_verify_otp(
+        registration_id=registration_id, channel="email", code=email_sender.otp_emails[-1]["code"]
+    ) == "complete"
+
+
+async def test_register_email_cannot_be_added_before_the_phone_is_verified(db_session, redis_client):
     service, email_sender, _ = _make_service(db_session, redis_client)
-    registration_id = await service.register_start(name="Ada", email=_unique_email())
-    code = email_sender.otp_emails[-1]["code"]
-    await service.register_verify_otp(registration_id=registration_id, channel="email", code=code)
+    registration_id = await service.register_start(name="Ada", phone=_unique_phone())
 
     with pytest.raises(ValidationException):
-        await service.register_set_password(registration_id=registration_id, password="correcthorse123")
+        await service.register_add_identifier(registration_id=registration_id, email=_unique_email())
+    assert email_sender.otp_emails == []
 
 
-# ------------------------------------------------------------------
-# Login
-# ------------------------------------------------------------------
-async def test_login_by_email_succeeds(db_session, redis_client):
+async def test_register_complete_before_both_verified_raises(db_session, redis_client):
     service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    _, email, _ = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
+    registration_id = await service.register_start(name="Ada", phone=_unique_phone())
+    with pytest.raises(ValidationException):
+        await service.register_complete(registration_id=registration_id)
 
-    tokens = await service.login(identifier=email, password="correcthorse123")
-    assert tokens.access_token
-    assert tokens.token_type == "bearer"
-
-
-async def test_login_by_phone_succeeds(db_session, redis_client):
-    service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    _, _, phone = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
-
-    tokens = await service.login(identifier=phone, password="correcthorse123")
-    assert tokens.access_token
-
-
-async def test_login_wrong_password_raises_generic_error(db_session, redis_client):
-    service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    _, email, _ = await _register_full(service, email_sender, sms_sender)
-
-    with pytest.raises(UnauthorizedException):
-        await service.login(identifier=email, password="wrong-password")
-
-
-async def test_login_unknown_identifier_raises_same_generic_error(db_session, redis_client):
-    service, _, _ = _make_service(db_session, redis_client)
-
-    with pytest.raises(UnauthorizedException) as exc_info:
-        await service.login(identifier=_unique_email(), password="whatever123")
-    with pytest.raises(UnauthorizedException) as exc_info_2:
-        await service.login(identifier=_unique_phone(), password="whatever123")
-
-    assert exc_info.value.message == exc_info_2.value.message
-
-
-async def test_login_google_only_account_with_password_fails_generically(db_session, redis_client):
-    """A Google-only account has no password_hash — logging in with a
-    password must fail the same generic way, not crash.
-    """
-    service, _, _ = _make_service(db_session, redis_client)
-    google_profile = GoogleProfile(sub="g-1", email=_unique_email(), email_verified=True, name="Ada")
-    fake_google = FakeGoogleOAuthClient(profile=google_profile)
-    service_g, _, _ = _make_service(db_session, redis_client, google_client=fake_google)
-    await service_g.login_with_google(code="whatever")
-
-    with pytest.raises(UnauthorizedException):
-        await service.login(identifier=google_profile.email, password="anything123")
-
-
-async def test_brute_force_lockout_after_repeated_failures(db_session, redis_client):
-    service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    _, email, _ = await _register_full(service, email_sender, sms_sender)
-
-    for _ in range(BRUTE_FORCE_MAX_FAILURES):
-        with pytest.raises(UnauthorizedException):
-            await service.login(identifier=email, password="wrong-password")
-
-    with pytest.raises(RateLimitException):
-        await service.login(identifier=email, password="wrong-password")
+    await service.register_verify_otp(
+        registration_id=registration_id, channel="phone", code=sms_sender.otp_sms[-1]["code"]
+    )
+    await service.register_add_identifier(registration_id=registration_id, email=_unique_email())
+    with pytest.raises(ValidationException):  # email entered but not verified
+        await service.register_complete(registration_id=registration_id)
 
 
 # ------------------------------------------------------------------
@@ -533,122 +474,29 @@ async def test_login_with_google_omits_code_verifier_for_web(db_session, redis_c
     assert fake_google.exchange_calls[-1]["code_verifier"] is None
 
 
-async def test_unlink_google_rejects_when_no_password(db_session, redis_client):
-    profile = GoogleProfile(sub="g-nopass", email=_unique_email(), email_verified=True, name="Ada")
+async def test_unlink_google_rejects_without_a_verified_phone(db_session, redis_client):
+    """A leftover password is not a way to sign in, so it must not count."""
+    profile = GoogleProfile(sub="g-nophone", email=_unique_email(), email_verified=True, name="Ada")
     service, _, _ = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=profile))
     await service.login_with_google(code="auth-code")
-    user = await UserRepository(db_session).get_by_google_id("g-nopass")
+    user = await UserRepository(db_session).get_by_google_id("g-nophone")
+    user.password_hash = "leftover"
 
     with pytest.raises(ValidationException):
         await service.unlink_google(user_id=user.id)
 
 
-async def test_unlink_google_rejects_when_no_verified_recovery_identifier(db_session, redis_client):
-    """Guard tested directly via repository setup: a password alone isn't
-    enough to unlink if there's also no verified channel to reset via.
-    """
-    users = UserRepository(db_session)
-    user = await users.create_verified_user(
-        name="Ada", email=_unique_email(), google_id="g-edge", email_verified=False, password_hash="hash"
-    )
-    service, _, _ = _make_service(db_session, redis_client)
-
-    with pytest.raises(ValidationException):
-        await service.unlink_google(user_id=user.id)
-
-
-async def test_unlink_google_succeeds_when_password_and_verified_identifier_present(db_session, redis_client):
+async def test_unlink_google_succeeds_with_a_verified_phone(db_session, redis_client):
     profile = GoogleProfile(sub="g-ok", email=_unique_email(), email_verified=True, name="Ada")
     service, _, _ = _make_service(db_session, redis_client, google_client=FakeGoogleOAuthClient(profile=profile))
-    tokens = await service.login_with_google(code="auth-code")
+    await service.login_with_google(code="auth-code")
     users = UserRepository(db_session)
     user = await users.get_by_google_id("g-ok")
-    await users.set_password(user, password_hash="a-real-hash")
+    await users.update_phone(user, new_phone=_unique_phone())
 
     await service.unlink_google(user_id=user.id)
 
     assert user.google_id is None
-
-
-# ------------------------------------------------------------------
-# Password reset / change
-# ------------------------------------------------------------------
-async def test_forgot_and_reset_password_revokes_all_sessions(db_session, redis_client):
-    service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    tokens, email, _ = await _register_full(service, email_sender, sms_sender, password="oldpassword123")
-
-    # Registration already sent (and cooled down) an OTP to this same
-    # email; clear that cooldown key so this test's own forgot_password
-    # call isn't rejected by the real 60s cooldown it would otherwise hit.
-    await redis_client.client.delete(f"otp:cooldown:email:{email}")
-
-    await service.forgot_password(identifier=email)
-    code = email_sender.otp_emails[-1]["code"]
-    await service.reset_password(identifier=email, code=code, new_password="newpassword123")
-
-    # Old refresh token was revoked by the reset.
-    with pytest.raises(UnauthorizedException):
-        await service.refresh(raw_refresh_token=tokens.refresh_token)
-
-    # New password works.
-    new_tokens = await service.login(identifier=email, password="newpassword123")
-    assert new_tokens.access_token
-
-
-async def test_forgot_password_silently_noops_for_unknown_identifier(db_session, redis_client):
-    service, email_sender, _ = _make_service(db_session, redis_client)
-    await service.forgot_password(identifier=_unique_email())  # must not raise
-    assert email_sender.otp_emails == []
-
-
-async def test_change_password_keeps_current_session_revokes_others(db_session, redis_client):
-    service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    settings = get_settings()
-    tokens, email, _ = await _register_full(service, email_sender, sms_sender, password="oldpassword123")
-    other_session_tokens = await service.login(identifier=email, password="oldpassword123")
-
-    payload = decode_token(
-        tokens.access_token,
-        secret_key=settings.jwt_secret_key,
-        algorithm=settings.jwt_algorithm,
-        issuer=settings.jwt_issuer,
-        audience=settings.jwt_audience,
-    )
-    await service.change_password(
-        user_id=uuid.UUID(payload.sub),
-        current_password="oldpassword123",
-        new_password="newpassword456",
-        current_session_id=uuid.UUID(payload.sid),
-    )
-
-    # The session that made the change still works.
-    refreshed = await service.refresh(raw_refresh_token=tokens.refresh_token)
-    assert refreshed.access_token
-
-    # Every other session was revoked.
-    with pytest.raises(UnauthorizedException):
-        await service.refresh(raw_refresh_token=other_session_tokens.refresh_token)
-
-
-async def test_change_password_rejects_wrong_current_password(db_session, redis_client):
-    service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    settings = get_settings()
-    tokens, _, _ = await _register_full(service, email_sender, sms_sender, password="oldpassword123")
-    payload = decode_token(
-        tokens.access_token,
-        secret_key=settings.jwt_secret_key,
-        algorithm=settings.jwt_algorithm,
-        issuer=settings.jwt_issuer,
-        audience=settings.jwt_audience,
-    )
-
-    with pytest.raises(UnauthorizedException):
-        await service.change_password(
-            user_id=uuid.UUID(payload.sub),
-            current_password="wrong",
-            new_password="newpassword456",
-            current_session_id=uuid.UUID(payload.sid),
-        )
 
 
 # ------------------------------------------------------------------
@@ -657,15 +505,11 @@ async def test_change_password_rejects_wrong_current_password(db_session, redis_
 async def test_change_email_notifies_old_address(db_session, redis_client):
     service, email_sender, sms_sender = _make_service(db_session, redis_client)
     tokens, old_email, _ = await _register_full(service, email_sender, sms_sender)
-    settings = get_settings()
-    payload = decode_token(
-        tokens.access_token, secret_key=settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
-        issuer=settings.jwt_issuer, audience=settings.jwt_audience,
-    )
-    user_id = uuid.UUID(payload.sub)
+    claims = _claims(tokens)
+    user_id = uuid.UUID(claims.sub)
     new_email = _unique_email()
 
-    await service.change_email_start(user_id=user_id, new_email=new_email)
+    await service.change_email_start(user_id=user_id, session_id=uuid.UUID(claims.sid), new_email=new_email)
     code = email_sender.otp_emails[-1]["code"]
     await service.change_email_verify(user_id=user_id, code=code)
 
@@ -674,23 +518,46 @@ async def test_change_email_notifies_old_address(db_session, redis_client):
     assert any(n["to"] == old_email for n in email_sender.security_notices)
 
 
-async def test_change_phone_updates_user(db_session, redis_client):
+async def test_change_phone_replaces_the_credential_and_signs_other_devices_out(db_session, redis_client):
     service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    tokens, _, _ = await _register_full(service, email_sender, sms_sender)
-    settings = get_settings()
-    payload = decode_token(
-        tokens.access_token, secret_key=settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
-        issuer=settings.jwt_issuer, audience=settings.jwt_audience,
-    )
-    user_id = uuid.UUID(payload.sub)
+    tokens, _, old_phone = await _register_full(service, email_sender, sms_sender)
+    other = await _login(service, sms_sender, old_phone)
+    claims = _claims(tokens)
+    user_id, session_id = uuid.UUID(claims.sub), uuid.UUID(claims.sid)
     new_phone = _unique_phone()
 
-    await service.change_phone_start(user_id=user_id, new_phone=new_phone)
-    code = sms_sender.otp_sms[-1]["code"]
-    await service.change_phone_verify(user_id=user_id, code=code)
+    await service.change_phone_start(user_id=user_id, session_id=session_id, new_phone=new_phone)
+    await service.change_phone_verify(
+        user_id=user_id, session_id=session_id, code=sms_sender.otp_sms[-1]["code"]
+    )
 
-    user = await UserRepository(db_session).get_by_id(user_id)
-    assert user.phone == new_phone
+    assert (await service.refresh(raw_refresh_token=tokens.refresh_token)).access_token
+    with pytest.raises(UnauthorizedException):
+        await service.refresh(raw_refresh_token=other.refresh_token)
+    assert (await _login(service, sms_sender, new_phone)).access_token
+
+    # The old number no longer gets a code.
+    sent = len(sms_sender.otp_sms)
+    await redis_client.delete(f"otp:cooldown:login_phone:{old_phone}")
+    await service.login_request_otp(phone=old_phone)
+    await service._otp.drain()
+    assert len(sms_sender.otp_sms) == sent
+
+
+async def test_change_to_a_taken_phone_is_only_revealed_after_proving_it(db_session, redis_client):
+    service, email_sender, sms_sender = _make_service(db_session, redis_client)
+    _, _, taken = await _register_full(service, email_sender, sms_sender)
+    tokens, _, own = await _register_full(service, email_sender, sms_sender)
+    claims = _claims(tokens)
+    user_id, session_id = uuid.UUID(claims.sub), uuid.UUID(claims.sid)
+
+    await service.change_phone_start(user_id=user_id, session_id=session_id, new_phone=taken)  # must not raise
+    with pytest.raises(ConflictException) as exc_info:
+        await service.change_phone_verify(
+            user_id=user_id, session_id=session_id, code=sms_sender.otp_sms[-1]["code"]
+        )
+    assert exc_info.value.errors[0]["code"] == "IDENTIFIER_IN_USE"
+    assert (await UserRepository(db_session).get_by_id(user_id)).phone == own
 
 
 # ------------------------------------------------------------------
@@ -698,14 +565,9 @@ async def test_change_phone_updates_user(db_session, redis_client):
 # ------------------------------------------------------------------
 async def test_list_sessions_and_revoke_all(db_session, redis_client):
     service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    tokens, email, _ = await _register_full(service, email_sender, sms_sender)
-    settings = get_settings()
-    payload = decode_token(
-        tokens.access_token, secret_key=settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
-        issuer=settings.jwt_issuer, audience=settings.jwt_audience,
-    )
-    user_id = uuid.UUID(payload.sub)
-    await service.login(identifier=email, password="correcthorse123")
+    tokens, _, phone = await _register_full(service, email_sender, sms_sender)
+    user_id = uuid.UUID(_claims(tokens).sub)
+    await _login(service, sms_sender, phone)
 
     sessions = await service.list_sessions(user_id=user_id)
     assert len(sessions) == 2
@@ -759,7 +621,7 @@ async def test_login_history_redacts_ip_and_includes_device_info(db_session, red
     assert len(history) == 1
     entry = history[0]
     assert "ip_address" not in entry
-    assert entry["login_method"] == "EMAIL_PASSWORD"
+    assert entry["login_method"] == "PHONE_OTP"
     assert entry["active"] is True
 
 
@@ -969,26 +831,20 @@ async def _delete(db_session, user_id) -> None:
     await admin_service.soft_delete(user_id=user_id, reason="test")
 
 
-async def test_password_login_rejected_after_suspension(db_session, redis_client):
+@pytest.mark.parametrize("block", ["suspend", "delete"])
+async def test_phone_login_rejected_even_with_a_code_sent_before_the_block(db_session, redis_client, block):
     service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    _, email, _ = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
-    user = await UserRepository(db_session).get_by_email(email)
+    _, _, phone = await _register_full(service, email_sender, sms_sender)
+    user = await UserRepository(db_session).get_by_phone(phone)
+    await service.login_request_otp(phone=phone)
+    await service._otp.drain()
+    code = sms_sender.otp_sms[-1]["code"]
 
-    await _suspend(db_session, user.id)
+    await (_suspend if block == "suspend" else _delete)(db_session, user.id)
 
-    with pytest.raises(UnauthorizedException):
-        await service.login(identifier=email, password="correcthorse123")
-
-
-async def test_password_login_rejected_after_soft_delete(db_session, redis_client):
-    service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    _, email, _ = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
-    user = await UserRepository(db_session).get_by_email(email)
-
-    await _delete(db_session, user.id)
-
-    with pytest.raises(UnauthorizedException):
-        await service.login(identifier=email, password="correcthorse123")
+    with pytest.raises(UnauthorizedException) as exc_info:
+        await service.login_verify_otp(phone=phone, code=code)
+    assert exc_info.value.message == "Invalid credentials"
 
 
 async def test_refresh_rejected_after_suspension_even_with_a_still_valid_token(db_session, redis_client):
@@ -997,7 +853,7 @@ async def test_refresh_rejected_after_suspension_even_with_a_still_valid_token(d
     must still reject it (it already checked this before the Admin Control
     Plane project; this pins that suspending doesn't silently bypass it)."""
     service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    tokens, email, _ = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
+    tokens, email, _ = await _register_full(service, email_sender, sms_sender)
     user = await UserRepository(db_session).get_by_email(email)
 
     await _suspend(db_session, user.id)
@@ -1008,7 +864,7 @@ async def test_refresh_rejected_after_suspension_even_with_a_still_valid_token(d
 
 async def test_refresh_rejected_after_soft_delete_even_with_a_still_valid_token(db_session, redis_client):
     service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    tokens, email, _ = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
+    tokens, email, _ = await _register_full(service, email_sender, sms_sender)
     user = await UserRepository(db_session).get_by_email(email)
 
     await _delete(db_session, user.id)
@@ -1022,7 +878,7 @@ async def test_suspending_a_user_revokes_the_refresh_token_directly_too(db_sessi
     session itself is revoked at suspend time, so even a bug in the
     `is_active` check would still be caught by `revoked_at`."""
     service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    tokens, email, _ = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
+    tokens, email, _ = await _register_full(service, email_sender, sms_sender)
     user = await UserRepository(db_session).get_by_email(email)
 
     await _suspend(db_session, user.id)
@@ -1079,7 +935,7 @@ async def test_login_succeeds_again_after_restore(db_session, redis_client):
     from app.services.admin_user_service import AdminUserService
 
     service, email_sender, sms_sender = _make_service(db_session, redis_client)
-    _, email, _ = await _register_full(service, email_sender, sms_sender, password="correcthorse123")
+    _, email, phone = await _register_full(service, email_sender, sms_sender)
     user = await UserRepository(db_session).get_by_email(email)
     await _suspend(db_session, user.id)
 
@@ -1088,5 +944,5 @@ async def test_login_succeeds_again_after_restore(db_session, redis_client):
     )
     await admin_service.set_active(user_id=user.id, is_active=True)
 
-    tokens = await service.login(identifier=email, password="correcthorse123")
+    tokens = await _login(service, sms_sender, phone)
     assert tokens.access_token

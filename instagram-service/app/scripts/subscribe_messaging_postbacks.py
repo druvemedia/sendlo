@@ -10,6 +10,7 @@ from app.core.config import get_settings
 from app.db.session import database
 from app.repositories.instagram_account_repository import InstagramAccountRepository
 from app.services.graph_client import InstagramGraphClient
+from sendlo_shared.logging.privacy import install_log_privacy
 
 
 async def main() -> None:
@@ -32,4 +33,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    install_log_privacy()
     asyncio.run(main())

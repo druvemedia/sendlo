@@ -1,6 +1,8 @@
 """`/auth/*` routes. Thin: validate input via Pydantic, delegate to
 `AuthService`, wrap the result in the standard response envelope. All rules
-(brute-force limits, token rotation, event publishing) live in the service.
+(step-up, token rotation, event publishing) live in the service.
+
+The old password endpoints are in `retired_password_auth.py`: they answer 410.
 """
 
 import uuid
@@ -20,21 +22,23 @@ from app.schemas.auth import (
     AppleCallbackRequest,
     AppleLinkRequest,
     ChangeEmailStartRequest,
-    ChangePasswordRequest,
     ChangePhoneStartRequest,
-    ForgotPasswordRequest,
     GoogleCallbackRequest,
     LoginHistoryEntryResponse,
-    LoginRequest,
+    LoginOtpRequest,
+    LoginOtpVerifyRequest,
     ProfileUpdateRequest,
+    RecoveryPhoneRequest,
+    RecoveryPhoneVerifyRequest,
+    RecoveryRequest,
+    RecoveryVerifyRequest,
     RefreshRequest,
     RegisterAddIdentifierRequest,
+    RegisterCompleteRequest,
     RegisterResendOtpRequest,
-    RegisterSetPasswordRequest,
     RegisterStartRequest,
     RegisterVerifyOtpRequest,
     RegistrationStepResponse,
-    ResetPasswordRequest,
     SessionResponse,
     TokenResponse,
     UserResponse,
@@ -50,7 +54,7 @@ settings = get_settings()
 router = APIRouter()
 
 # Redis-backed, per-IP rate limits — a coarser, IP-scoped complement to
-# AuthService's/OtpService's own per-identifier limits (independent layers).
+# OtpService's own per-identifier limits (independent layers).
 register_rate_limit = build_rate_limit_dependency(
     redis_client, limit=5, window_seconds=60, scope="auth-register"
 )
@@ -59,6 +63,11 @@ login_rate_limit = build_rate_limit_dependency(
 )
 otp_rate_limit = build_rate_limit_dependency(
     redis_client, limit=10, window_seconds=60, scope="auth-otp"
+)
+# Every route that checks a code, so one client cannot spread guesses across
+# many numbers. Guesses at a single code are limited by OtpService itself.
+otp_verify_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=30, window_seconds=60, scope="auth-otp-verify"
 )
 # Avatar uploads are the one endpoint here that downloads/decodes/re-encodes
 # a file server-side — a coarser cap than the others, cheap insurance
@@ -73,7 +82,7 @@ def _client_ip(request: Request) -> str | None:
 
 
 # ------------------------------------------------------------------
-# Registration (OTP-first, dual-identifier)
+# Registration (mobile number first, then email)
 # ------------------------------------------------------------------
 @router.post(
     "/register/start",
@@ -85,10 +94,10 @@ async def register_start(
     request: Request,
     auth_service: AuthService = Depends(get_auth_service),
 ) -> dict:
-    """Begin registration with exactly one of email or phone. No account
-    exists yet — this only starts an OTP-verified Redis-backed session."""
+    """Send a code to the mobile number. No account exists yet — this only
+    starts an OTP-verified Redis-backed session."""
     registration_id = await auth_service.register_start(
-        name=payload.name, email=payload.email, phone=payload.phone, ip_address=_client_ip(request)
+        name=payload.name, phone=payload.phone, ip_address=_client_ip(request)
     )
     return success_response(
         message="Verification code sent",
@@ -108,7 +117,7 @@ async def register_resend_otp(
     return success_response(message="Verification code sent")
 
 
-@router.post("/register/verify-otp")
+@router.post("/register/verify-otp", dependencies=[Depends(otp_verify_rate_limit)])
 async def register_verify_otp(
     payload: RegisterVerifyOtpRequest, auth_service: AuthService = Depends(get_auth_service)
 ) -> dict:
@@ -128,24 +137,21 @@ async def register_add_identifier(
     auth_service: AuthService = Depends(get_auth_service),
 ) -> dict:
     await auth_service.register_add_identifier(
-        registration_id=payload.registration_id,
-        email=payload.email,
-        phone=payload.phone,
-        ip_address=_client_ip(request),
+        registration_id=payload.registration_id, email=payload.email, ip_address=_client_ip(request)
     )
     return success_response(message="Verification code sent")
 
 
-@router.post("/register/set-password")
-async def register_set_password(
-    payload: RegisterSetPasswordRequest,
+@router.post("/register/complete", dependencies=[Depends(register_rate_limit)])
+async def register_complete(
+    payload: RegisterCompleteRequest,
     request: Request,
     auth_service: AuthService = Depends(get_auth_service),
 ) -> dict:
-    """Creates the account and immediately logs in — no separate login step."""
-    tokens: TokenResponse = await auth_service.register_set_password(
+    """Creates the account and immediately signs in. Both the mobile number
+    and the email must have been verified on this registration."""
+    tokens: TokenResponse = await auth_service.register_complete(
         registration_id=payload.registration_id,
-        password=payload.password,
         ip_address=_client_ip(request),
         device_id=payload.device_id,
         device_name=payload.device_name,
@@ -155,18 +161,29 @@ async def register_set_password(
 
 
 # ------------------------------------------------------------------
-# Login
+# Sign-in
 # ------------------------------------------------------------------
-@router.post("/login", dependencies=[Depends(login_rate_limit)])
-async def login(
-    payload: LoginRequest,
+@router.post("/login/otp/request", dependencies=[Depends(otp_rate_limit)])
+async def login_request_otp(
+    payload: LoginOtpRequest,
     request: Request,
     auth_service: AuthService = Depends(get_auth_service),
 ) -> dict:
-    """Authenticate with an email or phone identifier and start a new session."""
-    tokens: TokenResponse = await auth_service.login(
-        identifier=payload.identifier,
-        password=payload.password,
+    """Text a sign-in code. The response never says whether the number has an
+    account."""
+    await auth_service.login_request_otp(phone=payload.phone, ip_address=_client_ip(request))
+    return success_response(message="If this number has a Sendlo account, a verification code is being sent")
+
+
+@router.post("/login/otp/verify", dependencies=[Depends(otp_verify_rate_limit)])
+async def login_verify_otp(
+    payload: LoginOtpVerifyRequest,
+    request: Request,
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    tokens: TokenResponse = await auth_service.login_verify_otp(
+        phone=payload.phone,
+        code=payload.code,
         ip_address=_client_ip(request),
         device_id=payload.device_id,
         device_name=payload.device_name,
@@ -175,6 +192,82 @@ async def login(
     return success_response(message="Login successful", data=tokens.model_dump())
 
 
+# ------------------------------------------------------------------
+# Account recovery — no access to the sign-in number, or none on the account
+# ------------------------------------------------------------------
+@router.post("/recovery/request", dependencies=[Depends(otp_rate_limit)])
+async def recovery_request(
+    payload: RecoveryRequest,
+    request: Request,
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    await auth_service.recovery_request(email=payload.email, ip_address=_client_ip(request))
+    return success_response(message="If an account exists, a verification code is being sent")
+
+
+@router.post("/recovery/verify", dependencies=[Depends(otp_verify_rate_limit)])
+async def recovery_verify(
+    payload: RecoveryVerifyRequest,
+    request: Request,
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    token = await auth_service.recovery_verify(
+        email=payload.email, code=payload.code, ip_address=_client_ip(request)
+    )
+    return success_response(
+        message="Verified", data={"recovery_token": token, "expires_in": settings.recovery_session_ttl_seconds}
+    )
+
+
+@router.post("/recovery/phone/request", dependencies=[Depends(otp_rate_limit)])
+async def recovery_phone_request(
+    payload: RecoveryPhoneRequest,
+    request: Request,
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    await auth_service.recovery_phone_request(
+        recovery_token=payload.recovery_token, phone=payload.phone, ip_address=_client_ip(request)
+    )
+    return success_response(message="Verification code sent")
+
+
+@router.post("/recovery/phone/verify", dependencies=[Depends(otp_verify_rate_limit)])
+async def recovery_phone_verify(
+    payload: RecoveryPhoneVerifyRequest,
+    request: Request,
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    """Sets the verified number as the sign-in number, signs out every other
+    device and signs in."""
+    tokens: TokenResponse = await auth_service.recovery_phone_verify(
+        recovery_token=payload.recovery_token,
+        code=payload.code,
+        ip_address=_client_ip(request),
+        device_id=payload.device_id,
+        device_name=payload.device_name,
+        user_agent=request.headers.get("user-agent"),
+    )
+    return success_response(message="Account recovered", data=tokens.model_dump())
+
+
+# ------------------------------------------------------------------
+# Step-up — confirm a sensitive action while signed in
+# ------------------------------------------------------------------
+@router.post("/step-up/request", dependencies=[Depends(otp_rate_limit)])
+async def step_up_request(
+    request: Request,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    """Send a code to the account's verified number (or email, if it has no
+    verified number) for use as `otp_code` on a sensitive route."""
+    target = await auth_service.step_up_request(user_id=user_id, ip_address=_client_ip(request))
+    return success_response(message="Verification code sent", data=target)
+
+
+# ------------------------------------------------------------------
+# Google
+# ------------------------------------------------------------------
 @router.post("/google/callback", dependencies=[Depends(login_rate_limit)])
 async def google_callback(
     payload: GoogleCallbackRequest,
@@ -244,7 +337,7 @@ async def apple_link(
         identity_token=payload.identity_token,
         authorization_code=payload.authorization_code,
         raw_nonce=payload.raw_nonce,
-        current_password=payload.current_password,
+        otp_code=payload.otp_code,
     )
     return success_response(message="Apple ID linked")
 
@@ -259,61 +352,24 @@ async def apple_unlink(
 
 
 # ------------------------------------------------------------------
-# Password reset / change
-# ------------------------------------------------------------------
-@router.post("/password/forgot", dependencies=[Depends(otp_rate_limit)])
-async def forgot_password(
-    payload: ForgotPasswordRequest,
-    request: Request,
-    auth_service: AuthService = Depends(get_auth_service),
-) -> dict:
-    await auth_service.forgot_password(identifier=payload.identifier, ip_address=_client_ip(request))
-    return success_response(message="If an account exists, a verification code was sent")
-
-
-@router.post("/password/reset")
-async def reset_password(
-    payload: ResetPasswordRequest, auth_service: AuthService = Depends(get_auth_service)
-) -> dict:
-    await auth_service.reset_password(
-        identifier=payload.identifier, code=payload.code, new_password=payload.new_password
-    )
-    return success_response(message="Password reset. All devices have been logged out")
-
-
-@router.post("/password/change")
-async def change_password(
-    payload: ChangePasswordRequest,
-    user_id: uuid.UUID = Depends(get_current_user_id),
-    current_session_id: uuid.UUID = Depends(get_current_session_id),
-    auth_service: AuthService = Depends(get_auth_service),
-) -> dict:
-    await auth_service.change_password(
-        user_id=user_id,
-        current_password=payload.current_password,
-        new_password=payload.new_password,
-        current_session_id=current_session_id,
-    )
-    return success_response(message="Password changed. Other devices have been logged out")
-
-
-# ------------------------------------------------------------------
-# Email / phone change (authenticated, OTP-gated)
+# Email / phone change (authenticated, step-up + OTP-gated)
 # ------------------------------------------------------------------
 @router.post("/email/change/start", dependencies=[Depends(otp_rate_limit)])
 async def change_email_start(
     payload: ChangeEmailStartRequest,
     request: Request,
     user_id: uuid.UUID = Depends(get_current_user_id),
+    current_session_id: uuid.UUID = Depends(get_current_session_id),
     auth_service: AuthService = Depends(get_auth_service),
 ) -> dict:
     await auth_service.change_email_start(
-        user_id=user_id, new_email=payload.new_email, ip_address=_client_ip(request)
+        user_id=user_id, session_id=current_session_id, new_email=payload.new_email,
+        otp_code=payload.otp_code, ip_address=_client_ip(request),
     )
     return success_response(message="Verification code sent to new email")
 
 
-@router.post("/email/change/verify")
+@router.post("/email/change/verify", dependencies=[Depends(otp_verify_rate_limit)])
 async def change_email_verify(
     payload: VerifyCodeRequest,
     user_id: uuid.UUID = Depends(get_current_user_id),
@@ -328,21 +384,24 @@ async def change_phone_start(
     payload: ChangePhoneStartRequest,
     request: Request,
     user_id: uuid.UUID = Depends(get_current_user_id),
+    current_session_id: uuid.UUID = Depends(get_current_session_id),
     auth_service: AuthService = Depends(get_auth_service),
 ) -> dict:
     await auth_service.change_phone_start(
-        user_id=user_id, new_phone=payload.new_phone, ip_address=_client_ip(request)
+        user_id=user_id, session_id=current_session_id, new_phone=payload.new_phone,
+        otp_code=payload.otp_code, ip_address=_client_ip(request),
     )
     return success_response(message="Verification code sent to new phone number")
 
 
-@router.post("/phone/change/verify")
+@router.post("/phone/change/verify", dependencies=[Depends(otp_verify_rate_limit)])
 async def change_phone_verify(
     payload: VerifyCodeRequest,
     user_id: uuid.UUID = Depends(get_current_user_id),
+    current_session_id: uuid.UUID = Depends(get_current_session_id),
     auth_service: AuthService = Depends(get_auth_service),
 ) -> dict:
-    await auth_service.change_phone_verify(user_id=user_id, code=payload.code)
+    await auth_service.change_phone_verify(user_id=user_id, session_id=current_session_id, code=payload.code)
     return success_response(message="Phone number updated")
 
 

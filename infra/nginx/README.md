@@ -152,3 +152,16 @@ local development changes. Nginx runs *in addition to* those, reachable at
 `localhost:80`. A real deployment should exclude the override file (e.g.
 `docker compose -f docker-compose.yml up`, or set `COMPOSE_FILE=docker-compose.yml`)
 so only Nginx's ports 80/443 are actually published.
+
+## No secrets in logs
+
+Query strings are never written to the access log, and locations that receive secrets in them silence the error log. Before
+adding a `log_format`, an `access_log` or a location with a credential in its URL, read the comments in `nginx.conf` and
+`conf.d/sendlo.conf`. `auth-service/tests/test_nginx_log_privacy.py` runs this configuration and reads what it logs.
+
+## Real client IP
+
+`conf.d/sendlo.conf` accepts `X-Forwarded-For` only from a proxy with a loopback or private address
+(`set_real_ip_from`) and sends the services a single, overwritten value. Rate limits and one-time-code limits depend on
+it. If a CDN with public addresses is added in front, add its ranges there. See
+[`docs/operations/runbook.md` §6.3](../../docs/operations/runbook.md#63-client-ip-rate-limits-and-x-forwarded-for).

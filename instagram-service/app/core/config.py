@@ -119,6 +119,20 @@ class Settings(BaseServiceSettings):
     token_refresh_before_expiry_days: int = Field(
         default=10, alias="TOKEN_REFRESH_BEFORE_EXPIRY_DAYS"
     )
+    # After a failure that doesn't need the creator: exponential backoff (plus
+    # jitter) from BASE up to MAX seconds. With these defaults 8 attempts take
+    # about 30 hours; the account is then marked as needing attention and
+    # tried once a day. Retries happen on a poll, so a delay shorter than the
+    # poll interval means "next poll".
+    token_refresh_retry_base_seconds: int = Field(
+        default=1800, ge=1, alias="TOKEN_REFRESH_RETRY_BASE_SECONDS"
+    )
+    token_refresh_retry_max_seconds: int = Field(
+        default=21600, ge=1, alias="TOKEN_REFRESH_RETRY_MAX_SECONDS"
+    )
+    token_refresh_max_attempts: int = Field(
+        default=8, ge=1, alias="TOKEN_REFRESH_MAX_ATTEMPTS"
+    )
 
     # --- Profile refresh worker (Foundation Sprint, Feature 1) ---
     # Deliberately separate cadence from token refresh — profile data

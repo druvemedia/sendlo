@@ -48,10 +48,10 @@ async def test_send_security_notice_calls_aiosmtplib(monkeypatch):
 
     monkeypatch.setattr("app.services.email_sender.aiosmtplib.send", fake_send)
 
-    await sender.send_security_notice(to="user@example.com", message="Your password was changed.")
+    await sender.send_security_notice(to="user@example.com", message="Your phone number was changed.")
 
     assert captured["to"] == "user@example.com"
-    assert "password was changed" in captured["body"]
+    assert "phone number was changed" in captured["body"]
 
 
 @pytest.mark.asyncio

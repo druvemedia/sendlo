@@ -171,29 +171,33 @@ class AuthServiceClient:
             "DELETE", f"/api/v1/internal/users/{user_id}/purge", admin_user_id=admin_user_id, action_id=action_id
         )
 
-    async def request_password_reset_otp(self, *, admin_user_id: str, action_id: str, email: str) -> dict[str, Any]:
-        """`admin_user_id` here is the TARGET admin the reset concerns, not
-        necessarily an authenticated caller — the self-service "forgot
-        password" flow happens before the admin has a session at all. The
-        header is audit context ("which admin this action is about"), never
-        authorization — see `sendlo_shared.security.service_credential`."""
+    # ------------------------------------------------------------------
+    # Admin sign-in codes. `admin_user_id` is the admin the code concerns, not
+    # an authenticated caller: these calls happen before there is a session.
+    # The header is audit context, never authorization — see
+    # `sendlo_shared.security.service_credential`.
+    # ------------------------------------------------------------------
+    async def request_otp(
+        self, *, admin_user_id: str, action_id: str, channel: str, identifier: str, deliver: bool,
+        ip_address: str | None,
+    ) -> dict[str, Any]:
         return await self._client.request(
             "POST",
             "/api/v1/internal/otp/request",
             admin_user_id=admin_user_id,
             action_id=action_id,
-            json={"identifier": email},
+            json={"channel": channel, "identifier": identifier, "deliver": deliver, "ip_address": ip_address},
         )
 
-    async def verify_password_reset_otp(
-        self, *, admin_user_id: str, action_id: str, email: str, code: str
+    async def verify_otp(
+        self, *, admin_user_id: str, action_id: str, channel: str, identifier: str, code: str
     ) -> dict[str, Any]:
         return await self._client.request(
             "POST",
             "/api/v1/internal/otp/verify",
             admin_user_id=admin_user_id,
             action_id=action_id,
-            json={"identifier": email, "code": code},
+            json={"channel": channel, "identifier": identifier, "code": code},
         )
 
     # H1.1b (2026-11-24): first step of the manual USER_HARD_DELETE saga.

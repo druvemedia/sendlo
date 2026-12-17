@@ -429,9 +429,9 @@ class UserLoggedInEvent(BaseEvent):
     session_id: str
     ip_address: str | None = None
     # Milestone 9: which credential this session was actually issued from
-    # ("EMAIL_PASSWORD" / "PHONE_PASSWORD" / "GOOGLE") — lets analytics
-    # answer "how many logins are Google vs password" without joining back
-    # to `auth.sessions`.
+    # ("PHONE_OTP" / "GOOGLE" / "APPLE"; "EMAIL_PASSWORD" / "PHONE_PASSWORD"
+    # only in events from before OTP-only sign-in) — lets analytics compare
+    # sign-in methods without joining back to `auth.sessions`.
     auth_method: str | None = None
 
 
@@ -449,6 +449,7 @@ class AuthSecurityEvent(BaseEvent):
 
     user_id: str
     action: Literal[
+        # No longer published (OTP-only sign-in); kept so stored events still parse.
         "PASSWORD_CHANGED",
         "EMAIL_CHANGED",
         "PHONE_CHANGED",

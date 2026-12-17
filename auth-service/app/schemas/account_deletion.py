@@ -17,8 +17,7 @@ from app.services.deletion_copy import render_progress
 
 
 class InAppDeletionRequest(BaseModel):
-    password: str | None = Field(default=None, max_length=256)
-    otp_code: str | None = Field(default=None, max_length=12)
+    otp_code: str = Field(min_length=4, max_length=12)
     reason: str | None = Field(default=None, max_length=2000)
 
 

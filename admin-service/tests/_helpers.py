@@ -10,14 +10,17 @@ data in an isolated dev DB), same tradeoff already made throughout this
 codebase's test suite.
 """
 
+import random
 import uuid
+from datetime import datetime, timezone
 
 from app.core.config import get_settings
 from app.db.session import database
 from app.models.admin_user import AdminUser
 from app.repositories.admin_user_repository import AdminUserRepository
 from app.repositories.rbac_repository import RbacRepository
-from sendlo_shared.security import create_access_token, hash_password
+from sendlo_shared.exceptions import ValidationException
+from sendlo_shared.security import create_access_token
 
 
 async def create_real_admin(*, roles: list[str]) -> tuple[AdminUser, str]:
@@ -25,7 +28,6 @@ async def create_real_admin(*, roles: list[str]) -> tuple[AdminUser, str]:
         admin_user = AdminUser(
             email=f"test-{uuid.uuid4().hex[:10]}@example.com",
             name="Test Admin",
-            password_hash=hash_password("irrelevant-for-token-auth"),
         )
         await AdminUserRepository(session).save(admin_user)
 
@@ -51,24 +53,48 @@ def auth_header(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-async def create_real_admin_with_password(*, roles: list[str], password: str = "a-real-password-1") -> AdminUser:
-    """Unlike `create_real_admin`, this sets a REAL, known password so the
-    caller can exercise `/auth/login` for real — needed for
-    refresh/logout/password-reset tests, since only a genuine `/auth/login`
-    call creates an `AdminSession` row and embeds a `sid` claim (`
-    create_real_admin`'s directly-minted token has neither)."""
+def new_phone() -> str:
+    return f"+919{random.randrange(10**9):09d}"
+
+
+async def create_enrolled_admin(*, roles: list[str]) -> AdminUser:
+    """Unlike `create_real_admin`, this one has a verified mobile number, so
+    the caller can sign in for real (see `FakeOtpClient`) — only a genuine
+    sign-in creates an `AdminSession` row and embeds a `sid` claim."""
+    admin_user, _ = await create_real_admin(roles=roles)
     async with database.session_scope() as session:
-        admin_user = AdminUser(
-            email=f"test-{uuid.uuid4().hex[:10]}@example.com",
-            name="Test Admin",
-            password_hash=hash_password(password),
-        )
-        await AdminUserRepository(session).save(admin_user)
-
-        rbac_repo = RbacRepository(session)
-        for role_name in roles:
-            role = await rbac_repo.get_role_by_name(role_name)
-            await rbac_repo.assign_role(admin_user_id=admin_user.id, role_id=role.id)
-
+        row = await AdminUserRepository(session).get_by_id(admin_user.id)
+        row.phone = new_phone()
+        row.phone_verified_at = datetime.now(timezone.utc)
     await database.dispose()
-    return admin_user
+    return row
+
+
+class FakeOtpClient:
+    """Stands in for `AuthServiceClient`'s code methods. Like the real thing
+    it accepts a code once, only for the channel and identifier it was
+    delivered to."""
+
+    CODE = "123456"
+
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+        self._live: set[tuple[str, str]] = set()
+
+    @property
+    def delivered(self) -> list[tuple[str, str]]:
+        return [(r["channel"], r["identifier"]) for r in self.requests if r["deliver"]]
+
+    async def request_otp(self, **kwargs) -> dict:
+        self.requests.append(kwargs)
+        if kwargs["deliver"]:
+            self._live.add((kwargs["channel"], kwargs["identifier"]))
+        return {"success": True}
+
+    async def verify_otp(self, *, admin_user_id: str, action_id: str, channel: str, identifier: str, code: str) -> dict:
+        if code != self.CODE or (channel, identifier) not in self._live:
+            raise ValidationException(
+                "Code verification failed", errors=[{"field": "code", "message": "wrong", "code": "OTP_INVALID"}]
+            )
+        self._live.discard((channel, identifier))
+        return {"success": True}

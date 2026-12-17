@@ -21,12 +21,11 @@ from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.rbac_repository import RbacRepository
 from app.services.admin_management_service import AdminManagementService
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
-from sendlo_shared.security import hash_password
 
 
 async def _create_acting_admin(db_session) -> uuid.UUID:
     admin_user = AdminUser(
-        email=f"actor-{uuid.uuid4().hex[:8]}@example.com", name="Acting Admin", password_hash=hash_password("x")
+        email=f"actor-{uuid.uuid4().hex[:8]}@example.com", name="Acting Admin"
     )
     await AdminUserRepository(db_session).save(admin_user)
     return admin_user.id
@@ -46,7 +45,7 @@ async def test_create_admin(db_session):
     acting_admin_id = await _create_acting_admin(db_session)
 
     admin_user = await service.create_admin(
-        acting_admin_id=acting_admin_id, email="new-admin@example.com", name="New Admin", password="a-password-1"
+        acting_admin_id=acting_admin_id, email="new-admin@example.com", name="New Admin"
     )
 
     assert admin_user.email == "new-admin@example.com"
@@ -61,25 +60,12 @@ async def test_create_admin_rejects_duplicate_email(db_session):
     service = _service(db_session)
     acting_admin_id = await _create_acting_admin(db_session)
     await service.create_admin(
-        acting_admin_id=acting_admin_id, email="dup@example.com", name="First", password="a-password-1"
+        acting_admin_id=acting_admin_id, email="dup@example.com", name="First"
     )
 
     with pytest.raises(ConflictException):
         await service.create_admin(
-            acting_admin_id=acting_admin_id, email="dup@example.com", name="Second", password="another-password-1"
-        )
-
-
-@pytest.mark.asyncio
-async def test_create_admin_rejects_weak_password(db_session):
-    """Admin Panel Phase 1.1 hardening, Phase 6: same `validate_password_strength`
-    policy every other password in this codebase already goes through."""
-    service = _service(db_session)
-    acting_admin_id = await _create_acting_admin(db_session)
-
-    with pytest.raises(ValidationException):
-        await service.create_admin(
-            acting_admin_id=acting_admin_id, email="weak@example.com", name="Weak", password="alllettersnodigits"
+            acting_admin_id=acting_admin_id, email="dup@example.com", name="Second"
         )
 
 
@@ -88,7 +74,7 @@ async def test_set_active_toggles_and_audits(db_session):
     service = _service(db_session)
     acting_admin_id = await _create_acting_admin(db_session)
     admin_user = await service.create_admin(
-        acting_admin_id=acting_admin_id, email="togglable@example.com", name="Togglable", password="a-password-1"
+        acting_admin_id=acting_admin_id, email="togglable@example.com", name="Togglable"
     )
 
     disabled = await service.set_active(
@@ -110,7 +96,7 @@ async def test_assign_and_revoke_role(db_session):
     service = _service(db_session)
     acting_admin_id = await _create_acting_admin(db_session)
     admin_user = await service.create_admin(
-        acting_admin_id=acting_admin_id, email="rolable@example.com", name="Rolable", password="a-password-1"
+        acting_admin_id=acting_admin_id, email="rolable@example.com", name="Rolable"
     )
     rbac_repo = RbacRepository(db_session)
 
@@ -128,7 +114,7 @@ async def test_assign_role_rejects_unknown_role_name(db_session):
     service = _service(db_session)
     acting_admin_id = await _create_acting_admin(db_session)
     admin_user = await service.create_admin(
-        acting_admin_id=acting_admin_id, email="badrole@example.com", name="Bad Role", password="a-password-1"
+        acting_admin_id=acting_admin_id, email="badrole@example.com", name="Bad Role"
     )
 
     with pytest.raises(ValidationException):
@@ -187,7 +173,6 @@ async def _create_admin_with_role(
         acting_admin_id=acting_admin_id,
         email=f"{role_name.lower()}-{uuid.uuid4().hex[:8]}@example.com",
         name=role_name,
-        password="a-password-1",
     )
     await service.assign_role(acting_admin_id=acting_admin_id, target_admin_id=admin_user.id, role_name=role_name)
     if scoped is not None and role_name == "SUPER_ADMIN":

@@ -13,6 +13,8 @@ from typing import Any
 
 from pythonjsonlogger.json import JsonFormatter
 
+from sendlo_shared.logging.privacy import install_log_privacy
+
 _request_id_ctx: ContextVar[str | None] = ContextVar("request_id", default=None)
 _user_id_ctx: ContextVar[str | None] = ContextVar("user_id", default=None)
 
@@ -45,8 +47,12 @@ class RequestContextFilter(logging.Filter):
         return True
 
 
-def configure_logging(service_name: str, log_level: str = "INFO") -> None:
-    """Configure the root logger to emit structured JSON to stdout."""
+def configure_logging(service_name: str, log_level: str = "INFO", *, protect_credentials: bool = False) -> None:
+    """Configure the root logger to emit structured JSON to stdout.
+
+    `protect_credentials` is for services that handle one-time codes or phone
+    numbers; see `sendlo_shared.logging.privacy`.
+    """
     handler = logging.StreamHandler(sys.stdout)
     formatter = JsonFormatter(
         "%(asctime)s %(levelname)s %(service)s %(name)s %(message)s "
@@ -65,6 +71,9 @@ def configure_logging(service_name: str, log_level: str = "INFO") -> None:
     # Quiet noisy third-party loggers to WARNING unless the app is in DEBUG.
     for noisy_logger in ("uvicorn.access", "aio_pika", "aiormq"):
         logging.getLogger(noisy_logger).setLevel(logging.WARNING)
+
+    if protect_credentials:
+        install_log_privacy()
 
 
 def set_request_context(*, request_id: str | None = None, user_id: str | None = None) -> None:

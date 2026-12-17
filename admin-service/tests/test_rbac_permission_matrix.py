@@ -19,7 +19,6 @@ from app.models.admin_user import AdminUser
 from app.repositories.admin_user_repository import AdminUserRepository
 from app.repositories.rbac_repository import RbacRepository
 from app.services.rbac_service import RbacService
-from sendlo_shared.security import hash_password
 
 # The complete, current permission catalog (26 codes: 11 pre-existing +
 # 7 added by the e6a2c9f3d817 migration + 1 added by the Super Admin
@@ -91,7 +90,7 @@ EXPECTED_MATRIX: dict[str, set[str]] = {
 
 async def _create_admin_with_role(db_session, role_name: str) -> uuid.UUID:
     admin_user = AdminUser(
-        email=f"{uuid.uuid4().hex[:8]}@example.com", name="Matrix Test Admin", password_hash=hash_password("password123")
+        email=f"{uuid.uuid4().hex[:8]}@example.com", name="Matrix Test Admin"
     )
     await AdminUserRepository(db_session).save(admin_user)
     rbac_repo = RbacRepository(db_session)

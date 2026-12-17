@@ -11,14 +11,14 @@ import uuid
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db, get_password_reset_service, require_permission
+from app.api.deps import get_admin_sign_in_service, get_db, require_permission
 from app.core.config import get_settings
 from app.repositories.admin_user_repository import AdminUserRepository
 from app.repositories.rbac_repository import RbacRepository
 from app.schemas.admin_auth import AdminUserResponse
 from app.schemas.admin_management import CreateAdminRequest, RoleAssignmentRequest, SetActiveRequest
 from app.services.admin_management_service import AdminManagementService
-from app.services.password_reset_service import PasswordResetService
+from app.services.admin_sign_in_service import AdminSignInService
 from app.services.rbac_service import RbacService
 from sendlo_shared.responses import ResponseMetadata, success_response
 
@@ -38,7 +38,7 @@ async def _to_response(admin_user, db: AsyncSession) -> AdminUserResponse:
     roles = await RbacService(RbacRepository(db)).get_role_names(admin_user.id)
     return AdminUserResponse(
         id=str(admin_user.id), email=admin_user.email, name=admin_user.name,
-        is_active=admin_user.is_active, password_reset_required=admin_user.password_reset_required, roles=roles,
+        is_active=admin_user.is_active, phone_enrolled=admin_user.phone_verified_at is not None, roles=roles,
     )
 
 
@@ -63,9 +63,7 @@ async def create_admin(
     db: AsyncSession = Depends(get_db),
     service: AdminManagementService = Depends(_get_service),
 ) -> dict:
-    admin_user = await service.create_admin(
-        acting_admin_id=admin_id, email=payload.email, name=payload.name, password=payload.password
-    )
+    admin_user = await service.create_admin(acting_admin_id=admin_id, email=payload.email, name=payload.name)
     return success_response(data=(await _to_response(admin_user, db)).model_dump(), message="Admin created")
 
 
@@ -83,16 +81,16 @@ async def set_active(
     return success_response(data=(await _to_response(admin_user, db)).model_dump())
 
 
-@router.post("/{target_admin_id}/force-password-reset")
-async def force_password_reset(
+@router.post("/{target_admin_id}/reset-sign-in")
+async def reset_sign_in(
     target_admin_id: uuid.UUID,
     admin_id=Depends(require_permission("admins.manage")),
     db: AsyncSession = Depends(get_db),
-    service: PasswordResetService = Depends(get_password_reset_service),
+    service: AdminSignInService = Depends(get_admin_sign_in_service),
 ) -> dict:
-    admin_user = await service.force_reset(acting_admin_id=admin_id, target_admin_id=target_admin_id)
+    admin_user = await service.reset_sign_in(acting_admin_id=admin_id, target_admin_id=target_admin_id)
     return success_response(
-        data=(await _to_response(admin_user, db)).model_dump(), message="Password reset required for this admin"
+        data=(await _to_response(admin_user, db)).model_dump(), message="This admin must set up a mobile number again"
     )
 
 

@@ -151,7 +151,7 @@ async def run_once(*, settings: Settings | None = None) -> int:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.media-url-refresh-worker", settings.log_level)
+    configure_logging(f"{settings.service_name}.media-url-refresh-worker", settings.log_level, protect_credentials=True)
 
     heartbeat_task = asyncio.create_task(run_heartbeat())
     logger.info(

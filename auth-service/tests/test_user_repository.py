@@ -27,7 +27,7 @@ async def test_create_verified_user_sets_email_verified_at(db_session):
     repo = UserRepository(db_session)
     email = _unique_email()
 
-    user = await repo.create_verified_user(name="Ada", email=email, password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=email)
 
     assert user.email == email
     assert user.email_verified_at is not None
@@ -41,7 +41,7 @@ async def test_create_verified_user_with_phone_sets_phone_verified_at(db_session
     repo = UserRepository(db_session)
     email, phone = _unique_email(), _unique_phone()
 
-    user = await repo.create_verified_user(name="Ada", email=email, phone=phone, password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=email, phone=phone)
 
     assert user.phone == phone
     assert user.phone_verified_at is not None
@@ -66,7 +66,7 @@ async def test_create_verified_user_respects_email_verified_false(db_session):
 async def test_get_by_email_is_case_insensitive(db_session):
     repo = UserRepository(db_session)
     email = _unique_email()
-    await repo.create_verified_user(name="Ada", email=email.upper(), password_hash="hashed")
+    await repo.create_verified_user(name="Ada", email=email.upper())
 
     fetched = await repo.get_by_email(email.lower())
     assert fetched is not None
@@ -81,7 +81,7 @@ async def test_get_by_email_returns_none_for_unknown_email(db_session):
 async def test_get_by_phone_returns_matching_user(db_session):
     repo = UserRepository(db_session)
     email, phone = _unique_email(), _unique_phone()
-    user = await repo.create_verified_user(name="Ada", email=email, phone=phone, password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=email, phone=phone)
 
     assert (await repo.get_by_phone(phone)).id == user.id
     assert await repo.get_by_phone(_unique_phone()) is None
@@ -99,7 +99,7 @@ async def test_get_by_google_id_returns_matching_user(db_session):
 
 async def test_update_email_sets_new_verified_at(db_session):
     repo = UserRepository(db_session)
-    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=_unique_email())
     new_email = _unique_email()
 
     await repo.update_email(user, new_email=new_email)
@@ -110,7 +110,7 @@ async def test_update_email_sets_new_verified_at(db_session):
 
 async def test_update_phone_sets_new_verified_at(db_session):
     repo = UserRepository(db_session)
-    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=_unique_email())
     new_phone = _unique_phone()
 
     await repo.update_phone(user, new_phone=new_phone)
@@ -119,18 +119,9 @@ async def test_update_phone_sets_new_verified_at(db_session):
     assert user.phone_verified_at is not None
 
 
-async def test_set_password_updates_hash(db_session):
-    repo = UserRepository(db_session)
-    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="old-hash")
-
-    await repo.set_password(user, password_hash="new-hash")
-
-    assert user.password_hash == "new-hash"
-
-
 async def test_link_google_account_sets_google_id(db_session):
     repo = UserRepository(db_session)
-    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=_unique_email())
 
     await repo.link_google_account(user, google_id="google-sub-3")
 
@@ -139,7 +130,7 @@ async def test_link_google_account_sets_google_id(db_session):
 
 async def test_link_google_account_rejects_relink_to_different_account(db_session):
     repo = UserRepository(db_session)
-    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=_unique_email())
     await repo.link_google_account(user, google_id="google-sub-4")
 
     with pytest.raises(ConflictException):
@@ -148,7 +139,7 @@ async def test_link_google_account_rejects_relink_to_different_account(db_sessio
 
 async def test_link_google_account_is_idempotent_for_same_id(db_session):
     repo = UserRepository(db_session)
-    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=_unique_email())
 
     await repo.link_google_account(user, google_id="google-sub-6")
     await repo.link_google_account(user, google_id="google-sub-6")  # must not raise
@@ -169,7 +160,7 @@ async def test_unlink_google_account_clears_google_id(db_session):
 
 async def test_update_name_sets_new_name(db_session):
     repo = UserRepository(db_session)
-    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=_unique_email())
 
     await repo.update_name(user, new_name="Ada Lovelace")
 
@@ -178,7 +169,7 @@ async def test_update_name_sets_new_name(db_session):
 
 async def test_update_avatar_sets_url_and_source(db_session):
     repo = UserRepository(db_session)
-    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=_unique_email())
 
     await repo.update_avatar(user, url="http://localhost/avatars/x/y.webp", source=AvatarSource.UPLOADED)
 
@@ -188,7 +179,7 @@ async def test_update_avatar_sets_url_and_source(db_session):
 
 async def test_update_avatar_can_switch_source(db_session):
     repo = UserRepository(db_session)
-    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=_unique_email())
     await repo.update_avatar(user, url="http://localhost/avatars/x/google.webp", source=AvatarSource.GOOGLE)
 
     await repo.update_avatar(user, url="http://localhost/avatars/x/uploaded.webp", source=AvatarSource.UPLOADED)
@@ -199,7 +190,7 @@ async def test_update_avatar_can_switch_source(db_session):
 
 async def test_clear_avatar_resets_both_fields(db_session):
     repo = UserRepository(db_session)
-    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=_unique_email())
     await repo.update_avatar(user, url="http://localhost/avatars/x/y.webp", source=AvatarSource.UPLOADED)
 
     await repo.clear_avatar(user)
@@ -210,7 +201,7 @@ async def test_clear_avatar_resets_both_fields(db_session):
 
 async def test_new_user_has_no_avatar_by_default(db_session):
     repo = UserRepository(db_session)
-    user = await repo.create_verified_user(name="Ada", email=_unique_email(), password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=_unique_email())
 
     assert user.avatar_url is None
     assert user.avatar_source is None
@@ -219,7 +210,7 @@ async def test_new_user_has_no_avatar_by_default(db_session):
 async def test_soft_delete_hides_user_from_default_queries(db_session):
     repo = UserRepository(db_session)
     email = _unique_email()
-    user = await repo.create_verified_user(name="Ada", email=email, password_hash="hashed")
+    user = await repo.create_verified_user(name="Ada", email=email)
 
     await repo.soft_delete(user)
 

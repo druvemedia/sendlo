@@ -13,6 +13,18 @@ from sendlo_shared.logging import get_logger
 
 logger = get_logger("sendlo.redis")
 
+# One atomic step. INCR followed by a separate EXPIRE leaves a counter that
+# never resets if the process dies (or the connection drops) in between,
+# which would lock the identifier out permanently. The TTL check also
+# repairs any such counter left behind by the old two-step version.
+_COUNT_IN_WINDOW_LUA = """
+local count = redis.call('INCR', KEYS[1])
+if redis.call('TTL', KEYS[1]) < 0 then
+  redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return count
+"""
+
 
 class RedisClient:
     """Thin wrapper around `redis.asyncio.Redis` with app-level helpers."""
@@ -56,10 +68,8 @@ class RedisClient:
     ) -> bool:
         """Return True if `identifier` has exceeded `limit` requests in the window."""
         key = f"ratelimit:{identifier}"
-        count = await self.client.incr(key)
-        if count == 1:
-            await self.client.expire(key, window_seconds)
-        return count > limit
+        count = await self.client.eval(_COUNT_IN_WINDOW_LUA, 1, key, window_seconds)
+        return int(count) > limit
 
     # ------------------------------------------------------------------
     # Idempotency
@@ -91,6 +101,6 @@ class RedisClient:
         return await self.get_json(f"webhook:temp:{key}")
 
 
-from sendlo_shared.redis.rate_limit import build_rate_limit_dependency  # noqa: E402
+from sendlo_shared.redis.rate_limit import build_rate_limit_dependency, rate_limit_ip_key  # noqa: E402
 
-__all__ = ["RedisClient", "build_rate_limit_dependency"]
+__all__ = ["RedisClient", "build_rate_limit_dependency", "rate_limit_ip_key"]

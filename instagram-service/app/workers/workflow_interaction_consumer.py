@@ -214,7 +214,9 @@ async def _log_workflow_interaction_dlq_depth(settings) -> None:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.workflow-interaction-consumer", settings.log_level)
+    configure_logging(
+        f"{settings.service_name}.workflow-interaction-consumer", settings.log_level, protect_credentials=True
+    )
 
     await rabbitmq_client.connect()
     await declare_dead_letter_queue(

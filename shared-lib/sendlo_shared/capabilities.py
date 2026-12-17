@@ -1,5 +1,6 @@
 """Milestone 10: gates access to the platform until a user has verified
-email, verified phone, a usable credential (password or Google), and
+email, verified phone, a usable credential (verified phone, Google or
+Apple), and
 (optionally, per-service) a connected Instagram account.
 
 All mutable authorization state lives in Redis, not the JWT — a JWT stays
@@ -65,8 +66,10 @@ async def check_account_capability(redis_client: RedisClient, user_id: str) -> N
     if not entry.phone_verified:
         raise CapabilityDeniedException(code="PHONE_NOT_VERIFIED", message="Please verify your phone number.")
     if not entry.has_credential:
+        # The code's name predates OTP-only sign-in. It is kept because
+        # released clients match on it; it now means "no way to sign in".
         raise CapabilityDeniedException(
-            code="PASSWORD_NOT_SET", message="Please set a password or link a Google account."
+            code="PASSWORD_NOT_SET", message="Please add a verified mobile number or link a Google account."
         )
 
 

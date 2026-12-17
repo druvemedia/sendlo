@@ -246,8 +246,10 @@ Source: [`auth-service/app/core/config.py`](../../auth-service/app/core/config.p
 | `OTP_RESEND_COOLDOWN_SECONDS` | int | `60` |  | yes |
 | `OTP_MAX_ATTEMPTS` | int | `5` |  | yes |
 | `OTP_HMAC_SECRET` | str | *(placeholder — must be set)* | yes | yes |
-| `OTP_MAX_PER_DAY_PER_IDENTIFIER` | int | `5` |  | yes |
-| `OTP_MAX_PER_DAY_PER_IP` | int | `20` |  | yes |
+| `OTP_MAX_PER_DAY_PER_IDENTIFIER` | int | `10` |  | yes |
+| `OTP_MAX_PER_DAY_PER_DESTINATION` | int | `20` |  | yes |
+| `OTP_MAX_PER_DAY_PER_IP` | int | `100` |  | yes |
+| `RECOVERY_SESSION_TTL_SECONDS` | int | `900` |  | yes |
 | `REGISTRATION_SESSION_TTL_SECONDS` | int | `1800` |  | yes |
 | `REGISTRATION_SESSION_SECRET` | str | *(placeholder — must be set)* | yes | yes |
 | `SMTP_HOST` | str | `""` |  | yes |
@@ -538,6 +540,9 @@ Source: [`instagram-service/app/core/config.py`](../../instagram-service/app/cor
 | `INSTAGRAM_CONNECT_ANDROID_REDIRECT_URL` | str | `"sendlo://instagram/callback"` |  | yes |
 | `TOKEN_REFRESH_POLL_INTERVAL_SECONDS` | float | `3600.0` |  | yes |
 | `TOKEN_REFRESH_BEFORE_EXPIRY_DAYS` | int | `10` |  | yes |
+| `TOKEN_REFRESH_RETRY_BASE_SECONDS` | int | `1800` |  | yes |
+| `TOKEN_REFRESH_RETRY_MAX_SECONDS` | int | `21600` |  | yes |
+| `TOKEN_REFRESH_MAX_ATTEMPTS` | int | `8` |  | yes |
 | `PROFILE_REFRESH_POLL_INTERVAL_SECONDS` | float | `3600.0` |  | yes |
 | `PROFILE_REFRESH_INTERVAL_HOURS` | int | `24` |  | yes |
 | `MEDIA_URL_REFRESH_POLL_INTERVAL_SECONDS` | float | `3600.0` |  | yes |

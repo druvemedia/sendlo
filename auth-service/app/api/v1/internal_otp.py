@@ -1,25 +1,17 @@
-"""`/api/v1/internal/otp/*` — generic email-OTP send/verify, admin-scoped.
+"""`/api/v1/internal/otp/*` — OTP send/verify for admin-service.
 
-Consumed exclusively by admin-service for its own password-reset flow
-(Admin Panel Phase 1.1 hardening, Phase 4 — the audit's investigation
-concluded this is cleaner than extracting `OtpService` into shared-lib or
-duplicating OTP logic in admin-service: it reuses the EXISTING `otp_service`
-singleton unchanged, over the same internal service-credential mechanism
-every other `/api/v1/internal/*` route already uses).
+admin-service owns admin identity but has no SMS or email sender, so it
+borrows this service's `OtpService` over the internal service-credential
+mechanism every other `/api/v1/internal/*` route uses.
 
-Deliberately identifier-agnostic and admin-agnostic: this uses a dedicated
-`channel="admin_email"`, distinct from the `"email"` channel auth-service's
-own creator-facing `/auth/password/forgot`/`/reset` uses — both services
-share one physical Redis, so without a distinct channel, an admin's reset
-and a creator's reset for the same email address would collide on the same
-Redis keys (`otp:{channel}:{identifier}`). Auth-service never learns that
-the identifier belongs to an admin; it only ever sees an email string and
-reports back whether a code was sent / whether a presented code was
-correct. `auth.users` is never queried by either route below.
+Only the `admin_email` and `admin_phone` channels are reachable here. They
+are separate Redis namespaces from every creator-facing channel, so an
+admin's code and a creator's code for the same email or number can never be
+used for each other. `auth.users` is never queried: whether an identifier
+may receive a code is decided by admin-service and passed as `deliver`.
 
 Not registered in nginx's public ingress — internal-network-only, gated by
-`get_admin_service_caller` (the shared `ADMIN_SERVICE_CREDENTIAL`), same
-trust boundary as `internal_users.py`.
+`get_admin_service_caller` (the shared `ADMIN_SERVICE_CREDENTIAL`).
 """
 
 from fastapi import APIRouter, Depends
@@ -29,10 +21,13 @@ from app.schemas.internal_otp import InternalOtpRequestRequest, InternalOtpVerif
 from sendlo_shared.exceptions import RateLimitException, UnauthorizedException, ValidationException
 from sendlo_shared.responses import success_response
 from sendlo_shared.security import AdminServiceCaller
+from sendlo_shared.validators import normalize_email, normalize_phone
 
 router = APIRouter()
 
-ADMIN_EMAIL_CHANNEL = "admin_email"
+
+def _normalize(channel: str, identifier: str) -> str:
+    return normalize_phone(identifier) if channel == "admin_phone" else normalize_email(identifier)
 
 
 @router.post("/otp/request")
@@ -40,15 +35,16 @@ async def request_otp(
     payload: InternalOtpRequestRequest,
     _caller: AdminServiceCaller = Depends(get_admin_service_caller),
 ) -> dict:
-    # No `ip_address` forwarded — the IP reaching this endpoint is
-    # admin-service's own container IP (meaningless for per-requester rate
-    # limiting), and `OtpService.request`'s per-identifier cooldown/daily
-    # cap already bounds abuse per email without it.
-    #
-    # `RateLimitException` is re-raised as-is (429 is unambiguous — it
-    # never collides with the service-credential's own 401/403 meaning).
-    await otp_service.request(channel=ADMIN_EMAIL_CHANNEL, identifier=payload.identifier)
-    return success_response(message="Verification code sent")
+    # Always in the background, so the response time cannot tell a real send
+    # from a decoy. `RateLimitException` (429) passes through unchanged.
+    await otp_service.request(
+        channel=payload.channel,
+        identifier=_normalize(payload.channel, payload.identifier),
+        ip_address=payload.ip_address,
+        deliver=payload.deliver,
+        background=True,
+    )
+    return success_response(message="Verification code requested")
 
 
 @router.post("/otp/verify")
@@ -59,18 +55,15 @@ async def verify_otp(
     # `OtpService.verify` raises `UnauthorizedException` for a wrong/expired
     # code — deliberately NOT re-raised as-is here. Admin-service's
     # `ServiceClient` treats any 401 from a downstream service as "our own
-    # service credential was rejected" (a systemic/security condition), so
-    # letting a routine "wrong code" collide with that would misreport a
-    # normal user-facing outcome as a credential failure. Re-raised as a
-    # 422 instead, which `ServiceClient` already passes through with the
-    # original message intact.
+    # service credential was rejected", so a routine "wrong code" would be
+    # misreported as a credential failure. It becomes a 422, whose `errors`
+    # (only those) `ServiceClient` passes through.
     try:
-        await otp_service.verify(channel=ADMIN_EMAIL_CHANNEL, identifier=payload.identifier, code=payload.code)
+        await otp_service.verify(
+            channel=payload.channel, identifier=_normalize(payload.channel, payload.identifier), code=payload.code
+        )
     except (UnauthorizedException, RateLimitException) as exc:
-        # Structured `errors`, not just `message` — admin-service's
-        # `ServiceClient` only forwards the `errors` list on a 422, not the
-        # top-level message (see that module's own generic mapping).
         raise ValidationException(
-            "Code verification failed", errors=[{"field": "code", "message": exc.message}]
+            "Code verification failed", errors=[{"field": "code", "message": exc.message, **exc.errors[0]}]
         ) from exc
     return success_response(message="Code verified")

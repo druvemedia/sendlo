@@ -90,7 +90,7 @@ async def test_create_restricts_account_and_revokes_every_session(db_session):
     for _ in range(2):
         await sessions.create(
             session_id=uuid.uuid4(), user_id=user.id, refresh_token_hash=uuid.uuid4().hex + uuid.uuid4().hex,
-            login_method="EMAIL_PASSWORD", expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+            login_method="PHONE_OTP", expires_at=datetime.now(timezone.utc) + timedelta(days=1),
         )
     assert len(await sessions.list_active_for_user(user.id)) == 2
     request = await _create(db_session, user)
@@ -414,7 +414,7 @@ async def _with_sessions(db_session, user, n=2):
     for _ in range(n):
         await sessions.create(
             session_id=uuid.uuid4(), user_id=user.id, refresh_token_hash=uuid.uuid4().hex + uuid.uuid4().hex,
-            login_method="EMAIL_PASSWORD", expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+            login_method="PHONE_OTP", expires_at=datetime.now(timezone.utc) + timedelta(days=1),
         )
     return sessions
 

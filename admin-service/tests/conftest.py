@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.core.config import get_settings
 from app.db.session import database
+from tests._helpers import FakeOtpClient
 
 
 @pytest.fixture(autouse=True)
@@ -51,3 +52,22 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
         await outer_transaction.rollback()
 
     await engine.dispose()
+
+
+@pytest.fixture
+def otp():
+    """Replaces the code endpoints of auth-service and lifts the per-IP
+    limits, which every test would otherwise share (one client address)."""
+    from app.api import deps
+    from app.main import app
+
+    fake = FakeOtpClient()
+    overrides = {
+        deps.get_auth_service_client: lambda: fake,
+        deps.otp_request_rate_limit: lambda: None,
+        deps.otp_verify_rate_limit: lambda: None,
+    }
+    app.dependency_overrides.update(overrides)
+    yield fake
+    for dependency in overrides:
+        app.dependency_overrides.pop(dependency, None)

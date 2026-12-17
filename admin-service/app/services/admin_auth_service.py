@@ -1,9 +1,10 @@
-"""Super Admin bootstrap, admin login, session-backed refresh, and logout.
+"""Super Admin bootstrap, session issue, session-backed refresh, and logout.
+Who may sign in is decided in `admin_sign_in_service.py`.
 
 Bootstrap is a one-time, environment-protected path (Admin Panel Phase 0
 audit, approved addition to Phase 1): `ADMIN_BOOTSTRAP_EMAIL`/
-`ADMIN_BOOTSTRAP_SECRET` are env-supplied, never DB-stored, and no password
-is ever seeded — the caller sets their own password at bootstrap time. It
+`ADMIN_BOOTSTRAP_SECRET` are env-supplied, never DB-stored. The new Super
+Admin then enrols a mobile number through a code sent to that email. It
 becomes permanently inert the moment any `SUPER_ADMIN` role assignment
 exists, checked freshly on every call, so leaving the env vars set after
 first use is inert rather than merely discouraged.
@@ -36,22 +37,10 @@ from app.repositories.rbac_repository import RbacRepository
 from app.services.rbac_service import SUPER_ADMIN_ROLE_NAME
 from sendlo_shared.exceptions import ConflictException, UnauthorizedException, ValidationException
 from sendlo_shared.logging import get_logger
-from sendlo_shared.security import create_access_token, create_refresh_token, hash_password, verify_password
+from sendlo_shared.security import create_access_token, create_refresh_token
 from sendlo_shared.security.jwt import TokenType, decode_token
-from sendlo_shared.validators.password import validate_password_strength
 
 logger = get_logger("admin-service.admin_auth_service")
-
-# A precomputed Argon2 hash of a fixed, never-used password. Verified
-# against on every login attempt for an email that doesn't exist, so
-# `verify_password`'s Argon2 cost is paid identically whether the account
-# exists or not (Admin Panel Phase 1.1 hardening, Phase 6) — closes the
-# timing side-channel the audit found: without this, an unknown email
-# short-circuited before ever calling the deliberately-slow Argon2 verify,
-# letting a timed request distinguish "unknown email" from "known email,
-# wrong password" even though the response body is identical either way.
-_DUMMY_PASSWORD_HASH = hash_password("dummy-password-never-assigned-to-any-real-account")
-
 
 class TokenPair:
     """Plain data holder — not a Pydantic schema, since this is an internal
@@ -80,14 +69,12 @@ class AdminAuthService:
         self._audit_log_repo = audit_log_repo
         self._session_repo = session_repo
 
-    async def bootstrap_super_admin(self, *, presented_secret: str, name: str, password: str) -> AdminUser:
+    async def bootstrap_super_admin(self, *, presented_secret: str, name: str) -> AdminUser:
         if not self._settings.admin_bootstrap_email or not self._settings.admin_bootstrap_secret:
             raise ValidationException("Bootstrap is not configured on this deployment")
 
         if not secrets.compare_digest(presented_secret, self._settings.admin_bootstrap_secret):
             raise UnauthorizedException("Invalid bootstrap secret")
-
-        validate_password_strength(password)
 
         if await self._rbac_repo.any_admin_has_role(SUPER_ADMIN_ROLE_NAME):
             raise ConflictException("A Super Admin already exists; bootstrap is disabled")
@@ -99,9 +86,7 @@ class AdminAuthService:
         email = self._settings.admin_bootstrap_email
         admin_user = await self._admin_user_repo.get_by_email(email)
         if admin_user is None:
-            admin_user = AdminUser(
-                email=email, name=name, password_hash=hash_password(password), is_active=True
-            )
+            admin_user = AdminUser(email=email, name=name, is_active=True)
             await self._admin_user_repo.save(admin_user)
 
         await self._rbac_repo.assign_role(admin_user_id=admin_user.id, role_id=role.id)
@@ -138,26 +123,8 @@ class AdminAuthService:
             expires_in=self._settings.access_token_expire_minutes * 60,
         )
 
-    async def login(self, *, email: str, password: str) -> tuple[AdminUser, TokenPair]:
-        admin_user = await self._admin_user_repo.get_by_email(email)
-        # Always verify against *something* — a real hash if the account
-        # exists, the fixed dummy hash otherwise — so Argon2's cost is paid
-        # on every attempt regardless of whether `email` is real. See
-        # `_DUMMY_PASSWORD_HASH`'s comment.
-        password_hash = admin_user.password_hash if admin_user is not None else _DUMMY_PASSWORD_HASH
-        password_valid = verify_password(password, password_hash)
-        if admin_user is None or not admin_user.is_active or not password_valid:
-            raise UnauthorizedException("Invalid email or password")
-
-        if admin_user.password_reset_required:
-            # Checked only AFTER confirming the presented credentials are
-            # actually correct — an unauthenticated attacker who doesn't
-            # know the password must never learn "this account requires a
-            # reset" before proving they know the current password.
-            raise ValidationException(
-                "Password reset required before login. Use the password reset flow to continue."
-            )
-
+    async def start_session(self, admin_user: AdminUser) -> TokenPair:
+        """The caller has already established that `admin_user` may sign in."""
         admin_user.last_login_at = datetime.now(timezone.utc)
         await self._admin_user_repo.save(admin_user)
 
@@ -176,7 +143,7 @@ class AdminAuthService:
             target_type="admin_user",
             target_id=str(admin_user.id),
         )
-        return admin_user, tokens
+        return tokens
 
     async def refresh(self, *, raw_refresh_token: str) -> TokenPair:
         try:

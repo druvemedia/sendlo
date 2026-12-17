@@ -25,7 +25,7 @@ logger = get_logger("instagram-service.rebuild_instagram_status")
 
 async def rebuild() -> int:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.rebuild-instagram-status", settings.log_level)
+    configure_logging(f"{settings.service_name}.rebuild-instagram-status", settings.log_level, protect_credentials=True)
 
     await rabbitmq_client.connect()
     try:

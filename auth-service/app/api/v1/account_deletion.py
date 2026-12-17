@@ -5,8 +5,8 @@ already serves them; no ingress change). Every route here is gated by
 `require_account_deletion_enabled`: with `ACCOUNT_DELETION_ENABLED` off
 (the default) they all return 404.
 
-Creator, in-app (`/auth/me/deletion-request*`): re-verification by password,
-or by a deletion-scoped OTP for accounts without a password.
+Creator, in-app (`/auth/me/deletion-request*`): re-verification by a
+deletion-scoped OTP sent to the account's mobile number (or email).
 
 Public (`/auth/public/deletion-request*`), for users who no longer have the
 app or whose sessions were revoked at submission (Google Play's web
@@ -74,10 +74,10 @@ async def request_in_app_reverification_otp(
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: AccountDeletionService = Depends(get_account_deletion_service),
 ) -> dict:
-    """Sends a deletion-scoped code to the account email — the
-    re-verification path for Google/Apple-only accounts (no password)."""
-    await service.request_reverification_otp(user_id=user_id, ip_address=_client_ip(request))
-    return success_response(message="A verification code was sent to your account email")
+    """Sends a deletion-scoped code to the account's verified mobile number,
+    or to its email when it has none. `data` says which one was used."""
+    target = await service.request_reverification_otp(user_id=user_id, ip_address=_client_ip(request))
+    return success_response(message="A verification code was sent", data=target)
 
 
 @router.post("/me/deletion-request", dependencies=[*_GATED, Depends(deletion_action_rate_limit)])
@@ -92,7 +92,7 @@ async def create_in_app_deletion_request(
     On creation every session is revoked; status/cancel continue through
     the public OTP flow."""
     snapshot, created = await service.create_for_current_user(
-        user_id=user_id, password=payload.password, otp_code=payload.otp_code, reason=payload.reason
+        user_id=user_id, otp_code=payload.otp_code, reason=payload.reason
     )
     return _created_response(response, snapshot, created)
 

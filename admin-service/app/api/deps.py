@@ -44,11 +44,11 @@ from app.repositories.deletion_operation_repository import DeletionOperationRepo
 from app.repositories.rbac_repository import RbacRepository
 from app.services.admin_auth_service import AdminAuthService
 from app.services.admin_management_service import AdminManagementService
+from app.services.admin_sign_in_service import AdminSignInService
 from app.services.entitlement_override_admin_service import EntitlementOverrideAdminService
 from app.services.feature_catalog_admin_service import FeatureCatalogAdminService
 from app.services.audience_resolver_service import AudienceResolverService
 from app.services.notification_admin_service import NotificationAdminService
-from app.services.password_reset_service import PasswordResetService
 from app.services.plan_admin_service import PlanAdminService
 from app.services.rbac_service import RbacService
 from app.services.review_admin_service import ReviewAdminService
@@ -58,6 +58,7 @@ from app.services.deletion_plan import RestrictionGuard, build_admin_purge_clien
 from app.services.user_deletion_service import UserDeletionService
 from sendlo_shared.exceptions import ForbiddenException, UnauthorizedException
 from sendlo_shared.redis import build_rate_limit_dependency
+from sendlo_shared.redis.one_time_session import OneTimeSessionStore
 from sendlo_shared.security import TokenPayload
 from sendlo_shared.security.dependencies import build_current_token_dependency
 
@@ -89,11 +90,18 @@ async def get_current_admin_session_id(token: TokenPayload = Depends(get_current
     return uuid.UUID(token.sid)
 
 
-login_rate_limit = build_rate_limit_dependency(redis_client, limit=10, window_seconds=60, scope="admin-login")
+otp_request_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=5, window_seconds=60, scope="admin-otp-request"
+)
+otp_verify_rate_limit = build_rate_limit_dependency(
+    redis_client, limit=10, window_seconds=60, scope="admin-otp-verify"
+)
 bootstrap_rate_limit = build_rate_limit_dependency(redis_client, limit=5, window_seconds=60, scope="admin-bootstrap")
 refresh_rate_limit = build_rate_limit_dependency(redis_client, limit=20, window_seconds=60, scope="admin-refresh")
-password_reset_rate_limit = build_rate_limit_dependency(
-    redis_client, limit=5, window_seconds=60, scope="admin-password-reset"
+
+enrollment_sessions = OneTimeSessionStore(
+    redis_client, namespace="admin_enrollment", ttl_seconds=900,
+    error_code="ENROLLMENT_SESSION_INVALID", error_message="Enrolment session expired. Start again",
 )
 
 
@@ -154,15 +162,18 @@ def get_auth_service_client() -> AuthServiceClient:
     return AuthServiceClient(settings)
 
 
-def get_password_reset_service(
+def get_admin_sign_in_service(
     db: AsyncSession = Depends(get_db),
+    auth_service: AdminAuthService = Depends(get_admin_auth_service),
     auth_client: AuthServiceClient = Depends(get_auth_service_client),
-) -> PasswordResetService:
-    return PasswordResetService(
+) -> AdminSignInService:
+    return AdminSignInService(
         admin_user_repo=AdminUserRepository(db),
         session_repo=AdminSessionRepository(db),
         audit_log_repo=AuditLogRepository(db),
+        auth_service=auth_service,
         auth_client=auth_client,
+        enrollments=enrollment_sessions,
     )
 
 

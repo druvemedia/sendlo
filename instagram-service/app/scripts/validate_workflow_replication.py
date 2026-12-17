@@ -77,5 +77,5 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    configure_logging("instagram-service.validate_workflow_replication", "INFO")
+    configure_logging("instagram-service.validate_workflow_replication", "INFO", protect_credentials=True)
     sys.exit(asyncio.run(main()))
