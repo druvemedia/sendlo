@@ -98,3 +98,22 @@ class FakeOtpClient:
             )
         self._live.discard((channel, identifier))
         return {"success": True}
+
+
+def healthy_status(service: str, /, **over) -> dict:
+    """What a gated service's status probe answers when its API and every required worker enforce restrictions."""
+    from sendlo_shared.account_restriction_workers import ENFORCEMENT_VERSION, REQUIRED_WORKERS
+
+    workers = [{"worker": w, "state": "ok", "instances": 1, "max_staleness_seconds": 60.0} for w in REQUIRED_WORKERS[service]]
+    return {"service": service, "enabled": True, "ready": True, "refresh_after_seconds": 15.0, "max_staleness_seconds": 60.0,
+            "user_state": None, "enforcement_version": ENFORCEMENT_VERSION, "workers": workers, **over}
+
+
+def worker_state(service: str, worker: str, state: str | None, **over) -> dict:
+    """`healthy_status`, but one worker reports `state` (None: the service doesn't mention it at all)."""
+    status = healthy_status(service)
+    status["workers"] = [
+        {**w, "state": state, **over} if w["worker"] == worker else w
+        for w in status["workers"] if state is not None or w["worker"] != worker
+    ]
+    return status

@@ -10,8 +10,10 @@ location block (internal-network-only, same as analytics-service's
 from fastapi import APIRouter
 
 import app.core.account_restriction as account_restriction
-from app.api.deps import get_admin_service_caller as _restriction_status_caller
+from app.core.config import get_settings
+from app.models.account_restriction_snapshot import account_restriction_worker_status
 from sendlo_shared.account_restriction_status import build_restriction_status_router
+from sendlo_shared.security import build_service_auth_dependency
 
 from app.api.v1.billing import router as billing_router
 from app.api.v1.checkout import router as checkout_router
@@ -43,8 +45,11 @@ api_router.include_router(internal_payment_router, prefix="/internal", tags=["in
 api_router.include_router(
     build_restriction_status_router(
         gate_provider=lambda: account_restriction.restriction_gate,
-        caller_dependency=_restriction_status_caller,
+        # Plain internal caller: admin-service and auth-service (audit AD-05) both ask.
+        caller_dependency=build_service_auth_dependency(expected_credential=get_settings().admin_service_credential),
         service="payment-service",
+        worker_table=account_restriction_worker_status,
+        session_factory=account_restriction.worker_status_sessions,
     ),
     prefix="/internal",
     tags=["internal-admin"],

@@ -34,6 +34,7 @@ from app.services.deletion_notification_service import DeletionNotificationServi
 from app.services.deletion_session import DeletionSessionStore
 from app.services.otp_service import OtpService
 from app.services.registration_session import RegistrationSessionStore
+from app.services.restriction_enforcement import RestrictionEnforcementCheck
 from sendlo_shared.security import (
     TokenPayload,
     build_admin_service_auth_dependency,
@@ -46,6 +47,7 @@ settings = get_settings()
 otp_service = OtpService(redis_client, settings, email_sender=email_sender, sms_sender=sms_sender)
 registration_sessions = RegistrationSessionStore(redis_client, settings)
 deletion_sessions = DeletionSessionStore(redis_client, settings)
+restriction_enforcement = RestrictionEnforcementCheck(settings)
 
 
 def require_apple_sign_in_enabled() -> None:
@@ -74,6 +76,7 @@ def get_account_deletion_service(db: AsyncSession = Depends(get_db)) -> AccountD
         session_repo=SessionRepository(db),
         otp_service=otp_service,
         deletion_sessions=deletion_sessions,
+        enforcement=restriction_enforcement,
     )
 
 

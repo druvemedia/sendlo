@@ -232,8 +232,12 @@ class AdminUserService:
         again — harmless). A user that no longer exists returns
         `user_found: false` (nothing to lock; the saga's cleanup steps are
         keyed by id and still run). A user with an open self-service request
-        is refused (409): that request owns the lifecycle."""
-        user = await self._users.get_by_id(user_id, include_deleted=True)
+        is refused (409): that request owns the lifecycle.
+
+        Takes the user row lock before looking for that request, as creating
+        one does (audit AD-10): of the two at the same moment exactly one
+        wins, so a request can't stay cancellable once this lock is held."""
+        user = await self._users.get_locked_by_id(user_id)
         if user is None:
             return {"user_found": False, "locked": False, "already_locked": False}
         open_request = await self._deletion_requests.get_open_for_user(user.id)

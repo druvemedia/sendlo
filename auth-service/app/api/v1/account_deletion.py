@@ -14,6 +14,11 @@ deletion-resource requirement): OTP proves control of the email/phone and
 yields a short-lived `deletion_token`, sent back as the `X-Deletion-Token`
 header. `/otp` never reveals whether an account exists.
 
+Both create routes refuse a NEW request with 503 `TEMPORARILY_UNAVAILABLE`
+while any gated service doesn't confirm that it enforces account restrictions
+(audit AD-05). `/otp`, `/verify`, status and cancel don't depend on that: a
+user with an open request must always be able to cancel it.
+
 Spec: docs/audits/ACCOUNT_DELETION_FINAL_AUDIT.md §4.1, §5.1.
 """
 

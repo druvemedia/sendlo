@@ -15,6 +15,10 @@ from sendlo_shared.exceptions import ConflictException
 _ALREADY_CONNECTED_MESSAGE = "This Google account is already connected to another Sendlo workspace."
 
 
+#: `google_user_id` of an account whose owner was deleted (`admin_purge_service`): no credentials may be stored on it.
+DETACHED_GOOGLE_USER_PREFIX = "deleted-account:"
+
+
 class GmbAccountRepository:
     """CRUD access to the `gmb.gmb_accounts` table."""
 
@@ -104,6 +108,26 @@ class GmbAccountRepository:
             .execution_options(populate_existing=True)
         )
         return await self._session.scalar(stmt)
+
+    async def lock_all_for_user(self, user_id: uuid.UUID) -> list[GmbAccount]:
+        """Every account of this user, locked until the transaction ends and read as committed right now. In id
+        order, so two callers can't deadlock."""
+        stmt = (
+            select(GmbAccount)
+            .where(GmbAccount.user_id == user_id)
+            .order_by(GmbAccount.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def lock_unless_detached(self, account_id: uuid.UUID) -> bool:
+        """Locks the row and says whether tokens may still be stored on it: False once account deletion detached it,
+        or if it is gone. Reads one column, so the caller's loaded account keeps its state."""
+        google_user_id = await self._session.scalar(
+            select(GmbAccount.google_user_id).where(GmbAccount.id == account_id).with_for_update()
+        )
+        return google_user_id is not None and not google_user_id.startswith(DETACHED_GOOGLE_USER_PREFIX)
 
     async def get_locked_by_google_user_id(self, google_user_id: str) -> GmbAccount | None:
         stmt = (

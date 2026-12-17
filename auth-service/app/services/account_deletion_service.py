@@ -40,6 +40,7 @@ from app.repositories.session_repository import SessionRepository
 from app.repositories.user_repository import UserRepository
 from app.services.deletion_session import DeletionSessionStore
 from app.services.otp_service import Channel, OtpService, mask_destination
+from app.services.restriction_enforcement import AccountDeletionUnavailableException, RestrictionEnforcementCheck
 from sendlo_shared.exceptions import ConflictException, NotFoundException, UnauthorizedException, ValidationException
 from sendlo_shared.logging import get_logger
 from sendlo_shared.validators import normalize_email, normalize_phone_any_country, sanitize_text
@@ -117,12 +118,14 @@ class AccountDeletionService:
         session_repo: SessionRepository,
         otp_service: OtpService,
         deletion_sessions: DeletionSessionStore,
+        enforcement: RestrictionEnforcementCheck | None = None,
     ) -> None:
         self._requests = request_repo
         self._users = user_repo
         self._sessions = session_repo
         self._otp = otp_service
         self._deletion_sessions = deletion_sessions
+        self._enforcement = enforcement  # None = not wired: new requests are refused
 
     # ------------------------------------------------------------------
     # Helpers
@@ -167,14 +170,38 @@ class AccountDeletionService:
     # ------------------------------------------------------------------
     # Create
     # ------------------------------------------------------------------
+    async def _open_request(self, user: User) -> DeletionRequestSnapshot | None:
+        existing = await self._requests.get_open_for_user(user.id)
+        return await self._snapshot(existing) if existing is not None else None
+
+    async def _require_enforcement(self) -> None:
+        """Audit AD-05: no new request unless every gated service enforces
+        restrictions. Runs after the caller proved who they are and the check
+        for an existing request, so status, cancellation and an open request
+        don't depend on it, and everyone refused gets the same answer."""
+        if self._enforcement is None:
+            raise AccountDeletionUnavailableException()
+        # Nothing is written yet: give the database connection back instead of
+        # holding it while other services are asked.
+        await self._users.session.commit()
+        await self._enforcement.require_confirmed()
+
     async def _create(
         self, *, user: User, channel: DeletionRequestChannel, reason: str | None
     ) -> tuple[DeletionRequestSnapshot, bool]:
         """Returns `(snapshot, created)`. A user with an open request gets
-        that request back (`created=False`) — never a second row."""
-        existing = await self._requests.get_open_for_user(user.id)
+        that request back (`created=False`) — never a second row.
+
+        The user row is locked before anything is checked, as in the manual
+        hard delete's lock (`AdminUserService.lock_for_deletion`; audit
+        AD-10), and stays locked until the request and the restriction are
+        committed together."""
+        user = await self._users.get_locked_by_id(user.id)
+        if user is None or user.deleted_at is not None:
+            raise UnauthorizedException("Account no longer exists")
+        existing = await self._open_request(user)
         if existing is not None:
-            return await self._snapshot(existing), False
+            return existing, False
         if user.deletion_requested_at is not None:
             # H1.1b: locked by a manual admin hard delete (restriction set, no
             # request row). A request created now could later be cancelled,
@@ -238,9 +265,10 @@ class AccountDeletionService:
         if user is None:
             raise UnauthorizedException("Account no longer exists")
 
-        existing = await self._requests.get_open_for_user(user.id)
+        existing = await self._open_request(user)
         if existing is not None:
-            return await self._snapshot(existing), False
+            return existing, False
+        await self._require_enforcement()  # before the code is used up
 
         channel, identifier = self._reverification_target(user)
         await self._otp.verify(channel=channel, identifier=identifier, code=otp_code)
@@ -283,6 +311,10 @@ class AccountDeletionService:
         user = await self._users.get_by_id(user_id)
         if user is None:
             raise UnauthorizedException("Deletion session expired or invalid")
+        existing = await self._open_request(user)
+        if existing is not None:
+            return existing, False
+        await self._require_enforcement()
         return await self._create(user=user, channel=DeletionRequestChannel.WEB, reason=reason)
 
     async def public_cancel(self, *, token: str | None) -> DeletionRequestSnapshot:

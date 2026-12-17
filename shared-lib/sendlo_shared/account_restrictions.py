@@ -2,9 +2,9 @@
 V1.1; docs/audits/ACCOUNT_DELETION_FINAL_AUDIT.md §5.7, fallback §5.7.8).
 
 While a user's account-deletion request is PENDING, APPROVED or DELETING,
-the six outbound-action services must not act on that user's behalf (DMs,
-WhatsApp sends, Google replies and posts, review collection, notification
-campaigns). This module is the ONE reader every one of them uses.
+the seven gated services must not act on that user's behalf (DMs, WhatsApp
+sends, Google replies and posts, review collection, notification campaigns,
+new payments and mandates). This module is the ONE reader every one of them uses.
 
 Why not Redis: production Redis was found publicly published without
 authentication (2026-11-05), so a Redis restriction set could be erased or
@@ -30,6 +30,10 @@ Guarantees (unit- and integration-tested):
    source endpoint; it never reads `capability:*` or any Redis key.
 5. **No TTL deletes anything.** Staleness only degrades the answer to
    `UNKNOWN`; it never drops a restriction.
+6. **An older snapshot never replaces a newer one** (audit AD-06), in memory
+   or in the table: snapshots are ordered by auth-service's own clock
+   (`source_time`), and a snapshot's age counts from BEFORE the request that
+   fetched it, so a slow answer can't look fresher than it is.
 
 Bounded windows (documented, alerted via `account_restriction.not_ready`):
 - a just-restricted user may still be `ALLOW`ed for at most
@@ -42,7 +46,8 @@ Bounded windows (documented, alerted via `account_restriction.not_ready`):
 Enforcement is OFF unless `ACCOUNT_RESTRICTION_ENFORCEMENT_ENABLED=true`
 (then the gate always answers `ALLOW` without any call), so deploying this
 code with account deletion still disabled changes no behaviour. It MUST be
-switched on in all six services before `ACCOUNT_DELETION_ENABLED` is.
+switched on in all seven services, API and workers, before
+`ACCOUNT_DELETION_ENABLED` is (`sendlo_shared.account_restriction_workers`).
 """
 
 from __future__ import annotations
@@ -56,7 +61,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
 import httpx
-from sqlalchemy import Column, DateTime, MetaData, SmallInteger, Table, func, select
+from sqlalchemy import Column, DateTime, MetaData, SmallInteger, Table, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -67,6 +72,11 @@ logger = get_logger("sendlo_shared.account_restrictions")
 
 TABLE_NAME = "account_restriction_snapshot"
 SNAPSHOT_PATH = "/api/v1/internal/account-restrictions"
+
+#: The answer fetched during a call may be this old when the call uses it (the fetch itself times out after 3 s), even
+#: if `max_staleness_seconds` is shorter: 0 means "always ask", not "never trust". The margin the deletion saga adds to
+#: its wait covers it.
+_JUST_FETCHED_SECONDS = 5.0
 
 
 class RestrictionState(str, enum.Enum):
@@ -248,7 +258,8 @@ class AccountRestrictionGate:
         self._enabled = enabled
         self._refresh_after = refresh_after_seconds
         self._max_staleness = max_staleness_seconds
-        self._mem: tuple[frozenset[str], float] | None = None  # (members, monotonic time it was synced)
+        # (members, monotonic time it was synced, auth-service's clock when it was read)
+        self._mem: tuple[frozenset[str], float, datetime] | None = None
         self._locks: dict[int, asyncio.Lock] = {}
 
     @property
@@ -257,13 +268,13 @@ class AccountRestrictionGate:
 
     @property
     def refresh_after_seconds(self) -> float:
-        """Longest a process may keep answering from its in-memory copy (H1:
-        the deletion saga waits this long after locking an account, so every
-        process of every gated service has seen the lock)."""
+        """How old the in-memory copy may get before a refresh is attempted."""
         return self._refresh_after
 
     @property
     def max_staleness_seconds(self) -> float:
+        """Longest a process may keep answering from a snapshot it can't refresh. The deletion saga waits this long,
+        plus a margin, after locking an account (audit AD-06)."""
         return self._max_staleness
 
     # -- sources ---------------------------------------------------------
@@ -272,10 +283,15 @@ class AccountRestrictionGate:
             return None
         return self._mem[0], time.monotonic() - self._mem[1]
 
-    def _remember(self, members, age: float) -> None:
-        synced = time.monotonic() - age
-        if self._mem is None or synced >= self._mem[1]:
-            self._mem = (frozenset(members), synced)
+    def _remember(self, members, age: float, source_time: datetime) -> None:
+        now = time.monotonic()
+        synced = now - age
+        # A copy that is still trusted is only replaced by a newer reading of the source, or by the same one synced
+        # later. An expired copy is always replaced, so a step back of auth-service's clock heals by itself.
+        if self._mem is not None and now - self._mem[1] <= self._max_staleness:
+            if (source_time, synced) < (self._mem[2], self._mem[1]):
+                return
+        self._mem = (frozenset(members), synced, source_time)
 
     def _lock(self) -> asyncio.Lock:
         key = id(asyncio.get_running_loop())
@@ -284,29 +300,40 @@ class AccountRestrictionGate:
             lock = self._locks[key] = asyncio.Lock()
         return lock
 
-    async def _read(self) -> tuple[set[str], float] | None:
+    async def _read(self) -> tuple[set[str], float, datetime] | None:
         t = self._table
+        started = time.monotonic()
         async with self._sessions() as session:
             row = (
                 await session.execute(
-                    select(t.c.user_ids, func.extract("epoch", func.now() - t.c.synced_at)).where(t.c.id == 1)
+                    select(t.c.user_ids, func.extract("epoch", func.now() - t.c.synced_at), t.c.source_time)
+                    .where(t.c.id == 1)
                 )
             ).first()
         if row is None:
             return None
-        return {str(u) for u in row[0]}, float(row[1])
+        return {str(u) for u in row[0]}, float(row[1]) + (time.monotonic() - started), row[2]
 
-    async def _store(self, user_ids: list[str], source_time) -> None:
-        if isinstance(source_time, str):
-            source_time = datetime.fromisoformat(source_time)
+    async def _store(self, user_ids: list[str], source_time: datetime, *, requested_at: float) -> None:
+        """Write the snapshot back for the service's other processes, unless one of them already stored a newer one
+        (a conditional upsert: the database decides, whatever order the writes arrive in). As in `_remember`, an
+        expired row is always replaced. `requested_at`: monotonic time the fetch started."""
         t = self._table
-        stmt = pg_insert(t).values(id=1, user_ids=user_ids, source_time=source_time, synced_at=func.now())
-        stmt = stmt.on_conflict_do_update(
-            index_elements=[t.c.id],
-            set_={"user_ids": stmt.excluded.user_ids, "source_time": stmt.excluded.source_time, "synced_at": func.now()},
-        )
+
+        def interval(seconds: float):
+            return func.make_interval(0, 0, 0, 0, 0, 0, seconds)
+
         async with self._sessions() as session:
-            await session.execute(stmt)
+            await session.connection()  # wait for the connection first, so that wait counts towards the age
+            synced_at = func.now() - interval(time.monotonic() - requested_at)
+            stmt = pg_insert(t).values(id=1, user_ids=user_ids, source_time=source_time, synced_at=synced_at)
+            await session.execute(stmt.on_conflict_do_update(
+                index_elements=[t.c.id],
+                set_={"user_ids": stmt.excluded.user_ids, "source_time": stmt.excluded.source_time,
+                      "synced_at": stmt.excluded.synced_at},
+                where=or_(t.c.source_time <= stmt.excluded.source_time,
+                          t.c.synced_at < func.now() - interval(self._max_staleness)),
+            ))
 
     async def _snapshot(self) -> tuple[frozenset[str], float] | None:
         """The freshest TRUSTED snapshot as (members, age), or None = UNKNOWN."""
@@ -323,12 +350,17 @@ class AccountRestrictionGate:
                 table = None
                 logger.warning("account_restriction.snapshot_unreadable", extra={"error_type": type(exc).__name__})
             if table is not None:
-                self._remember(table[0], table[1])
-                if table[1] <= self._refresh_after:
-                    return self._mem_view()
+                self._remember(*table)
+                mem = self._mem_view()
+                if mem is not None and mem[1] <= self._refresh_after:
+                    return mem
+            requested_at = time.monotonic()
             try:
                 fetched = await self._fetch()
                 members = sorted({str(uuid.UUID(str(u))) for u in fetched["user_ids"]})
+                source_time = datetime.fromisoformat(fetched["server_time"])
+                if source_time.tzinfo is None:
+                    raise ValueError("account-restriction snapshot without a timezone")
             except Exception as exc:  # noqa: BLE001
                 best = self._mem_view()
                 if best is not None and best[1] <= self._max_staleness:
@@ -338,12 +370,15 @@ class AccountRestrictionGate:
                     extra={"reason": "refresh_failed", "error_type": type(exc).__name__},
                 )
                 return None
-            self._remember(members, 0.0)  # authoritative and fresh, even if the write-back below fails
+            # Kept even if the write-back below fails.
+            self._remember(members, time.monotonic() - requested_at, source_time)
             try:
-                await self._store(members, fetched["server_time"])
+                await self._store(members, source_time, requested_at=requested_at)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("account_restriction.snapshot_store_failed", extra={"error_type": type(exc).__name__})
-            return self._mem_view()
+            best = self._mem_view()
+            usable = max(self._max_staleness, _JUST_FETCHED_SECONDS)
+            return best if best is not None and best[1] <= usable else None
 
     # -- public ------------------------------------------------------------
     async def state(self, user_id: uuid.UUID | str | None) -> RestrictionState:

@@ -28,7 +28,7 @@ from app.api.v1.post_series import series_create_rate_limit
 from app.db.session import database
 from app.main import app
 from app.models.base import Base
-from app.models.gmb_audit_fix import GmbAuditFix, GmbAuditFixEvent
+from app.models.gmb_audit_fix import FIX_KIND_DESCRIPTION, FIX_KIND_SERVICE_ITEMS, GmbAuditFix, GmbAuditFixEvent
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_location_photo import GmbLocationPhotoBatch
 from app.models.gmb_post_series import GmbPostSeries, GmbPostSeriesCreateKey, GmbPostSeriesOccurrence
@@ -241,7 +241,7 @@ def test_left_on_google_reports_description_fixes_truthfully_and_repeatably(w):
 
     expected = {"applied": 1, "accepted_pending_google": 1, "outcome_unknown": 2}
     assert result["left_on_google"]["description_fixes"] == expected
-    assert "never confirmed" in result["left_on_google"]["description_fixes_note"]
+    assert "never confirmed" in result["left_on_google"]["fixes_note"]
     assert fix_row(c, unknown).status == "CANCELLED"  # work stopped …
     assert events(c, unknown)[-1][0] == "UNKNOWN"  # … and the log still says it was UNKNOWN when stopped
     assert fix_row(c, never_sent).status == "CANCELLED"
@@ -252,6 +252,31 @@ def test_left_on_google_reports_description_fixes_truthfully_and_repeatably(w):
 
     assert _purge(c, owner)["left_on_google"]["description_fixes"] == expected  # repeatable
 
+
+
+def test_description_and_services_fixes_are_counted_separately(w):
+    """Audit AD-08: services fixes used to be counted as descriptions."""
+    c, owner, loc = w["client"], w["owner"], w["loc"]
+    grant_plan(c, w["redis"], owner)
+    started = datetime.now(timezone.utc)
+
+    def fix(check: str, kind: str, status: str) -> str:
+        fid = create(c, owner, seed_action(c, owner, loc, check), source="OWNER", text=OWNER_TEXT).json()["data"]["fix"]["id"]
+        set_fix(c, fid, fix_kind=kind, status=status, google_request_started_at=started)
+        return fid
+
+    fix("PRF_002", FIX_KIND_DESCRIPTION, "APPLIED")
+    fix("PRF_003", FIX_KIND_SERVICE_ITEMS, "APPLIED")
+    fix("PRF_004", FIX_KIND_SERVICE_ITEMS, "APPLIED")
+    fix("PRF_005", FIX_KIND_SERVICE_ITEMS, "ACCEPTED_PENDING_GOOGLE")
+    fix("REL_001", FIX_KIND_SERVICE_ITEMS, "UNKNOWN")
+    fix("REL_002", FIX_KIND_DESCRIPTION, "UNKNOWN")
+
+    for _ in range(2):  # a retried step reports the same
+        left = _purge(c, owner)["left_on_google"]
+        assert left["description_fixes"] == {"applied": 1, "accepted_pending_google": 0, "outcome_unknown": 1}
+        assert left["services_fixes"] == {"applied": 2, "accepted_pending_google": 1, "outcome_unknown": 1}
+        assert "description_fixes_note" not in left
 
 
 def test_a_pending_description_is_reconciled_after_deletion_without_google_and_stays_counted(w):
@@ -317,8 +342,9 @@ def test_purge_of_a_user_without_any_gmb_account_is_a_clean_no_op(w):
     result = _purge(w["client"], uuid.uuid4())
     assert result["gmb_accounts_found"] == 0 and result["gmb_locations_found"] == 0
     assert result["google_token_revocation"] == {"revoked": 0, "already_invalid": 0, "no_token": 0}
-    assert result["left_on_google"]["description_fixes"] == {
-        "applied": 0, "accepted_pending_google": 0, "outcome_unknown": 0}
+    none = {"applied": 0, "accepted_pending_google": 0, "outcome_unknown": 0}
+    assert result["left_on_google"]["description_fixes"] == result["left_on_google"]["services_fixes"] == none
+    assert result["credentials_destroyed"] == 0
 
 def test_a_new_registration_with_the_same_google_identity_inherits_no_fixes(monkeypatch):
     owner, g = uuid.uuid4(), FixFakeGoogle()

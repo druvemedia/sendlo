@@ -1,5 +1,5 @@
 """`GET /api/v1/internal/account-restrictions` — the authoritative snapshot
-of restricted user ids that the six outbound-action services mirror into
+of restricted user ids that the seven gated services mirror into
 their own `account_restriction_snapshot` table (Sendlo V1.1,
 docs/audits/ACCOUNT_DELETION_FINAL_AUDIT.md §5.7 / §5.7.8;
 `sendlo_shared.account_restrictions`).

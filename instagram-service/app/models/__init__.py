@@ -20,4 +20,7 @@ __all__ = [
     "WorkflowVersion",
 ]
 
-from app.models.account_restriction_snapshot import account_restriction_snapshot  # noqa: F401,E402
+from app.models.account_restriction_snapshot import (  # noqa: F401,E402
+    account_restriction_snapshot,
+    account_restriction_worker_status,
+)

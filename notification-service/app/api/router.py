@@ -16,8 +16,10 @@ from app.api.v1.internal_templates import router as internal_templates_router
 from app.api.v1.internal_users import router as internal_users_router
 from app.api.v1.notifications import router as notifications_router
 import app.core.account_restriction as account_restriction
-from app.api.deps import get_admin_service_caller as _restriction_status_caller
+from app.core.config import get_settings
+from app.models.account_restriction_snapshot import account_restriction_worker_status
 from sendlo_shared.account_restriction_status import build_restriction_status_router
+from sendlo_shared.security import build_service_auth_dependency
 
 api_router = APIRouter()
 api_router.include_router(internal_templates_router, prefix="/internal", tags=["internal-admin"])
@@ -33,8 +35,11 @@ api_router.include_router(notifications_router, prefix="/notifications", tags=["
 api_router.include_router(
     build_restriction_status_router(
         gate_provider=lambda: account_restriction.restriction_gate,
-        caller_dependency=_restriction_status_caller,
+        # Plain internal caller: admin-service and auth-service (audit AD-05) both ask.
+        caller_dependency=build_service_auth_dependency(expected_credential=get_settings().admin_service_credential),
         service="notification-service",
+        worker_table=account_restriction_worker_status,
+        session_factory=account_restriction.worker_status_sessions,
     ),
     prefix="/internal",
     tags=["internal-admin"],

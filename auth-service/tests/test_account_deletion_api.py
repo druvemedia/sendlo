@@ -19,10 +19,12 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
+import app.api.deps as deps
 from app.core.config import get_settings
 from app.main import app
 from app.repositories.user_repository import UserRepository
 from app.services.email_sender import EmailSender
+from app.services.restriction_enforcement import AccountDeletionUnavailableException
 from app.services.sms_sender import SmsSender
 from sendlo_shared.security import create_access_token
 
@@ -67,8 +69,21 @@ def captured(monkeypatch):
     return sent
 
 
+class _Enforcement:
+    """Stands in for the seven gated services (the real check: `test_restriction_enforcement.py`)."""
+
+    def __init__(self) -> None:
+        self.confirmed, self.asked = True, 0
+
+    async def require_confirmed(self) -> None:
+        self.asked += 1
+        if not self.confirmed:
+            raise AccountDeletionUnavailableException()
+
+
 @pytest.fixture
 def enabled(monkeypatch):
+    monkeypatch.setattr(deps, "restriction_enforcement", _Enforcement())
     monkeypatch.setattr(settings, "account_deletion_enabled", True)
 
 
@@ -294,6 +309,77 @@ def test_public_full_flow_request_status_cancel_and_access_restored(client, capt
     assert cancelled.status_code == 200
     assert cancelled.json()["data"]["status"] == "CANCELLED"
     assert _can_login(client, captured, phone)  # restriction lifted (fresh login)
+
+
+# ---------------------------------------------------------------------------
+# Audit AD-05: no new request unless every gated service enforces restrictions
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def enforcement(enabled):
+    return deps.restriction_enforcement
+
+
+def _refusal(response) -> dict:
+    body = response.json()
+    assert response.status_code == 503 and body["message"] == (
+        "Account deletion is temporarily unavailable. Please try again later.")
+    return {k: v for k, v in body.items() if k not in ("metadata", "request_id")}
+
+
+def test_a_new_in_app_request_is_refused_without_enforcement_and_the_code_stays_usable(
+    client, captured, enabled, enforcement
+):
+    tokens, _, phone = _register(client, captured)
+    code = _reverify(client, captured, tokens, phone)
+    headers = _bearer(tokens["access_token"])
+    enforcement.confirmed = False
+
+    _refusal(client.post("/api/v1/auth/me/deletion-request", json={"otp_code": code}, headers=headers))
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 200  # not restricted, still signed in
+    assert client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]}).status_code == 200
+
+    enforcement.confirmed = True
+    again = client.post("/api/v1/auth/me/deletion-request", json={"otp_code": code}, headers=headers)
+    assert again.status_code == 202, again.text
+
+
+def test_a_new_public_request_is_refused_without_enforcement(client, captured, enabled, enforcement):
+    _, _, phone = _register(client, captured)
+    headers = _token_headers(_public_token(client, captured, phone))
+    enforcement.confirmed = False
+
+    _refusal(client.post("/api/v1/auth/public/deletion-request", json={}, headers=headers))
+    assert client.get("/api/v1/auth/public/deletion-request", headers=headers).json()["data"]["request"] is None
+    assert _can_login(client, captured, phone)
+
+
+def test_missing_enforcement_does_not_reveal_whether_an_account_exists(client, captured, enabled, enforcement):
+    _, _, phone = _register(client, captured)
+    unknown = f"+9196{uuid.uuid4().int % 10**8:08d}"
+
+    def ask(identifier: str) -> list[tuple[int, object]]:
+        sent = client.post("/api/v1/auth/public/deletion-request/otp", json={"identifier": identifier})
+        wrong = client.post("/api/v1/auth/public/deletion-request/verify",
+                            json={"identifier": identifier, "code": "000000"})
+        create = client.post("/api/v1/auth/public/deletion-request", json={}, headers=_token_headers("guessed"))
+        return [(r.status_code, r.json()["message"]) for r in (sent, wrong, create)]
+
+    enforcement.confirmed = False
+    assert ask(phone) == ask(unknown)
+    assert enforcement.asked == 0  # nobody without a verified code gets as far as the check
+
+
+def test_an_open_request_can_be_seen_and_cancelled_without_enforcement(client, captured, enabled, enforcement):
+    _, _, phone = _register(client, captured)
+    headers = _token_headers(_public_token(client, captured, phone))
+    created = client.post("/api/v1/auth/public/deletion-request", json={}, headers=headers)
+    assert created.status_code == 202
+    enforcement.confirmed = False
+
+    repeated = client.post("/api/v1/auth/public/deletion-request", json={}, headers=headers)
+    assert repeated.status_code == 200 and repeated.json()["data"]["id"] == created.json()["data"]["id"]
+    assert client.get("/api/v1/auth/public/deletion-request", headers=headers).status_code == 200
+    assert client.post("/api/v1/auth/public/deletion-request/cancel", headers=headers).status_code == 200
 
 
 def test_public_cancel_after_window_is_409_with_current_status(client, captured, enabled):

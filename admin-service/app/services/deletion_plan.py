@@ -21,9 +21,13 @@ The admin path adds two steps in front:
     sessions at submission, days before any cleanup), so the admin lock reuses
     that same restriction instead of inventing a second "deleted" state;
   * `ADMIN_PROPAGATION_STEP` (H1 / H-2) — proves the lock has reached every
-    service that gates outbound actions on it: waits out the gates' cache
-    window measured from the lock, then requires every gated service to report
-    the user RESTRICTED. Only then does cleanup start.
+    service that gates outbound actions on it: waits, measured from the lock,
+    until no process can still be using a snapshot from before it, then
+    requires every gated service to report the user RESTRICTED. Only then does
+    cleanup start. The wait is the longest `max_staleness_seconds` any API
+    process or worker reported plus `PROPAGATION_MARGIN_SECONDS` (audit AD-06):
+    a process that can't reach auth-service keeps using its old copy for that
+    long, not just until its next refresh.
 
 Every cleanup step depends on both; nothing is cleaned up for an account that
 could still act.
@@ -35,7 +39,9 @@ NOT gated by `ACCOUNT_DELETION_ENABLED`, so it can't rely on the runbook rule
 every gated service (`RESTRICTION_GATED_SERVICES`) before a hard delete starts
 and before every retry; any service that is disabled (including a missing
 setting), not ready, unreachable or without the probe route stops the
-operation before anything happens.
+operation before anything happens. The answer covers the service's workers, not
+only the API process that gives it (audit AD-03): a required worker that is
+disabled, stale, missing or not ready stops the operation too.
 """
 
 import asyncio
@@ -58,6 +64,11 @@ from app.clients.whatsapp_service_client import WhatsAppServiceClient
 from app.core.config import Settings
 from app.models.deletion_operation import STEP_COMPLETED
 from app.services.account_deletion_worker_service import DEPENDS_ON, FINAL_STEP, STEP_PLAN, dependencies_met
+from sendlo_shared.account_restriction_workers import (
+    RESTRICTION_GATED_SERVICES,
+    enforcement_problem,
+    longest_staleness_seconds,
+)
 from sendlo_shared.exceptions import AppException, ConflictException
 from sendlo_shared.utils import utcnow
 
@@ -75,19 +86,10 @@ ADMIN_PRELUDE: list[str] = [ADMIN_LOCK_STEP, ADMIN_PROPAGATION_STEP]
 #: The manual admin hard delete's full plan: lock, propagation, then the shared plan.
 ADMIN_STEP_PLAN: list[str] = [*ADMIN_PRELUDE, *STEP_PLAN]
 
-#: Every service whose outbound actions are gated on the account-restriction snapshot (H-2). Each serves
-#: `GET /api/v1/internal/account-restrictions/status` (`sendlo_shared.account_restriction_status`).
-RESTRICTION_GATED_SERVICES: dict[str, str] = {
-    "automation-service": "automation_service_url",
-    "instagram-service": "instagram_service_url",
-    "notification-service": "notification_service_url",
-    "review-service": "review_service_url",
-    "whatsapp-service": "whatsapp_service_url",
-    "gmb-service": "gmb_service_url",
-    # H1 (2026-11-25): payment-service refuses new orders, mandates, renewals and plan changes for a restricted account,
-    # and its webhooks never activate one — so it must be enforcing before any deletion runs, like the six above.
-    "payment-service": "payment_service_url",
-}
+#: Added to the longest staleness before cleanup starts. Covers what the staleness bound itself can't: an action a
+#: process had already started when its snapshot expired (one outside HTTP call), and small clock differences between
+#: this service, which timed the lock, and the gates.
+PROPAGATION_MARGIN_SECONDS = 15.0
 
 
 def admin_dependencies_met(step_name: str, statuses: dict[str, str]) -> bool:
@@ -168,15 +170,15 @@ def build_admin_purge_clients(settings: Settings, *, auth: AuthServiceClient | N
 # H1 / H-2: restriction-enforcement guard
 # ---------------------------------------------------------------------------------------------------------------------
 class RestrictionEnforcementInactiveException(ConflictException):
-    """409: a gated service's account-restriction enforcement is disabled (or its setting is missing). The hard
-    delete would run without the protection it depends on, so it does not run."""
+    """409: account-restriction enforcement is disabled (or its setting is missing) in a gated service or in one of
+    its workers. The hard delete would run without the protection it depends on, so it does not run."""
 
     error_code = "RESTRICTION_ENFORCEMENT_INACTIVE"
 
 
 class RestrictionEnforcementUnavailableException(AppException):
-    """503: a gated service couldn't confirm its enforcement (unreachable, no probe route, not ready, or the user
-    not yet RESTRICTED there). Fail closed; retry later."""
+    """503: a gated service couldn't confirm its enforcement (unreachable, no probe route, not ready, a worker that is
+    stale, missing or not ready, or the user not yet RESTRICTED there). Fail closed; retry later."""
 
     status_code = 503
     error_code = "RESTRICTION_ENFORCEMENT_UNAVAILABLE"
@@ -198,11 +200,12 @@ def http_status_fetcher(settings: Settings) -> StatusFetcher:
 
 
 class RestrictionGuard:
-    """`preflight`: every gated service must answer `enabled: true, ready: true`.
+    """`preflight`: every gated service must answer `enabled: true, ready: true`
+    and confirm the same for each of its required workers (`enforcement_problem`).
     `propagate`: the admin plan's `ADMIN_PROPAGATION_STEP` — after the lock, wait
-    until every gate's in-memory copy must have refreshed (lock time + the
-    largest `refresh_after_seconds` reported + `margin`), then require every
-    gated service to report the user RESTRICTED."""
+    until no process can still be using a snapshot from before it (lock time +
+    the longest `max_staleness_seconds` reported + `margin`), then require every
+    gated service to confirm enforcement again and report the user RESTRICTED."""
 
     def __init__(
         self,
@@ -211,7 +214,7 @@ class RestrictionGuard:
         services: list[str] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], datetime] = utcnow,
-        margin_seconds: float = 5.0,
+        margin_seconds: float = PROPAGATION_MARGIN_SECONDS,
         max_wait_seconds: float = 120.0,
     ) -> None:
         self._fetch = fetch_status
@@ -234,21 +237,21 @@ class RestrictionGuard:
                 "the hard delete does not run without it"
             ) from None
 
+    async def _confirmed(self, service: str, *, admin_user_id: str, action_id: str, user_id: str | None) -> dict:
+        data = await self._status(service, admin_user_id=admin_user_id, action_id=action_id, user_id=user_id)
+        problem = enforcement_problem(service, data)
+        if problem is None:
+            return data
+        if problem.disabled:
+            raise RestrictionEnforcementInactiveException(
+                f"{problem.message}; a deletion needs it in every gated service and worker")
+        raise RestrictionEnforcementUnavailableException(f"{problem.message}; try again shortly")
+
     async def preflight(self, *, admin_user_id: str, action_id: str) -> dict[str, dict]:
-        statuses: dict[str, dict] = {}
-        for service in self._services:
-            data = await self._status(service, admin_user_id=admin_user_id, action_id=action_id, user_id=None)
-            if data.get("enabled") is not True:
-                raise RestrictionEnforcementInactiveException(
-                    f"Account-restriction enforcement is not enabled in {service} "
-                    "(ACCOUNT_RESTRICTION_ENFORCEMENT_ENABLED); a hard delete needs it in every gated service"
-                )
-            if data.get("ready") is not True:
-                raise RestrictionEnforcementUnavailableException(
-                    f"{service}'s account-restriction state is unknown right now; try again shortly"
-                )
-            statuses[service] = data
-        return statuses
+        return {
+            service: await self._confirmed(service, admin_user_id=admin_user_id, action_id=action_id, user_id=None)
+            for service in self._services
+        }
 
     async def propagate(
         self, *, admin_user_id: str, action_id: str, user_id: str, locked_at: datetime | None, identity_present: bool
@@ -260,17 +263,22 @@ class RestrictionGuard:
             return {"identity_present": False, "services": sorted(statuses)}
         if locked_at is None:
             raise RestrictionEnforcementUnavailableException("The lock step has no completion time")
-        window = max(float(d.get("refresh_after_seconds") or 0.0) for d in statuses.values()) + self._margin
+        staleness = longest_staleness_seconds(statuses.values())
+        if staleness is None:
+            raise RestrictionEnforcementUnavailableException(
+                "A gated service or worker did not report how stale its restriction snapshot may get")
+        window = staleness + self._margin
         if window > self._max_wait:
             raise RestrictionEnforcementUnavailableException(
-                f"Restriction refresh window ({window:.0f}s) exceeds the {self._max_wait:.0f}s the hard delete waits"
+                f"Restriction propagation window ({window:.0f}s: ACCOUNT_RESTRICTION_MAX_STALENESS_SECONDS plus "
+                f"margin) exceeds the {self._max_wait:.0f}s the hard delete waits"
             )
         remaining = (locked_at + timedelta(seconds=window) - self._clock()).total_seconds()
         if remaining > 0:
             await self._sleep(remaining)
         not_restricted = []
         for service in self._services:
-            data = await self._status(service, admin_user_id=admin_user_id, action_id=action_id, user_id=user_id)
+            data = await self._confirmed(service, admin_user_id=admin_user_id, action_id=action_id, user_id=user_id)
             if data.get("user_state") != "RESTRICTED":
                 not_restricted.append(f"{service}={data.get('user_state')}")
         if not_restricted:

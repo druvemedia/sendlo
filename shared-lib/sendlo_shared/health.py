@@ -25,6 +25,15 @@ DEFAULT_HEARTBEAT_PATH = "/tmp/worker_healthy"
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
 DEFAULT_DLQ_CHECK_EVERY_N_TICKS = 4
 
+_companions: list[Callable[[], Awaitable[None]]] = []
+
+
+def add_heartbeat_companion(run: Callable[[], Awaitable[None]]) -> None:
+    """Register a coroutine function to run beside `run_heartbeat` for as long as it runs, in a task of its own (a
+    slow or failing one can't hold up the liveness file). It is cancelled with the heartbeat, and gets to finish its
+    own clean-up before the worker closes its database. Used by `sendlo_shared.account_restriction_workers`."""
+    _companions.append(run)
+
 
 async def run_heartbeat(
     *,
@@ -56,22 +65,28 @@ async def run_heartbeat(
     swallowed the same way, for the same reason.
     """
     heartbeat_file = Path(path)
+    companions = [asyncio.ensure_future(run()) for run in _companions]
     tick = 0
-    while True:
-        healthy = True
-        if is_healthy is not None:
-            try:
-                healthy = await is_healthy()
-            except Exception:
-                healthy = False
-        if healthy:
-            heartbeat_file.touch()
+    try:
+        while True:
+            healthy = True
+            if is_healthy is not None:
+                try:
+                    healthy = await is_healthy()
+                except Exception:
+                    healthy = False
+            if healthy:
+                heartbeat_file.touch()
 
-        if dlq_check is not None and tick % dlq_check_every == 0:
-            try:
-                await dlq_check()
-            except Exception:
-                logger.exception("heartbeat.dlq_check_failed")
+            if dlq_check is not None and tick % dlq_check_every == 0:
+                try:
+                    await dlq_check()
+                except Exception:
+                    logger.exception("heartbeat.dlq_check_failed")
 
-        tick += 1
-        await asyncio.sleep(interval_seconds)
+            tick += 1
+            await asyncio.sleep(interval_seconds)
+    finally:
+        for task in companions:
+            task.cancel()
+        await asyncio.gather(*companions, return_exceptions=True)

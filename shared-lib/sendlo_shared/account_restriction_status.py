@@ -12,10 +12,16 @@ gated service, and refuses to run (fail closed) unless each one answers
 `enabled: true, ready: true`. A missing setting reads as `enabled: false`; an
 unreachable service or a service without this route is treated the same way.
 
+`enabled` and `ready` describe the API process that answers. The service's
+workers are separate containers, so `workers` lists what each of them last
+reported about itself (audit AD-03); callers judge the whole answer with
+`sendlo_shared.account_restriction_workers.enforcement_problem`. auth-service
+asks the same question before it accepts a deletion request (audit AD-05).
+
 The same probe, with `?user_id=`, lets the saga confirm a just-locked account
 is RESTRICTED in every service before any cleanup runs.
 
-Admin-service credential only (`caller_dependency`); returns no user data
+Internal service credential only (`caller_dependency`); returns no user data
 beyond the one state asked about. Mounted by each gated service under
 `/internal`.
 """
@@ -27,15 +33,23 @@ from collections.abc import Callable
 
 from fastapi import APIRouter, Depends, Query
 
+from sqlalchemy import Table
+
+from sendlo_shared.account_restriction_workers import ENFORCEMENT_VERSION, SessionFactory, read_worker_statuses
 from sendlo_shared.account_restrictions import RestrictionState
 from sendlo_shared.responses import success_response
 
 STATUS_PATH = "/account-restrictions/status"
 
 
-def build_restriction_status_router(*, gate_provider: Callable[[], object], caller_dependency, service: str) -> APIRouter:
+def build_restriction_status_router(
+    *, gate_provider: Callable[[], object], caller_dependency, service: str, worker_table: Table,
+    session_factory: SessionFactory,
+) -> APIRouter:
     """`gate_provider` returns the service's `AccountRestrictionGate` at call
-    time (so tests that replace the module-level gate are honoured)."""
+    time (so tests that replace the module-level gate are honoured).
+    `worker_table` / `session_factory`: where the service's workers record
+    their own enforcement state."""
     router = APIRouter()
 
     @router.get(STATUS_PATH)
@@ -64,6 +78,10 @@ def build_restriction_status_router(*, gate_provider: Callable[[], object], call
             "refresh_after_seconds": float(getattr(gate, "refresh_after_seconds", 0.0)),
             "max_staleness_seconds": float(getattr(gate, "max_staleness_seconds", 0.0)),
             "user_state": user_state,
+            "enforcement_version": ENFORCEMENT_VERSION,
+            "workers": await read_worker_statuses(
+                service=service, table=worker_table, session_factory=session_factory
+            ),
         })
 
     return router

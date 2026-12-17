@@ -259,6 +259,12 @@ class GmbOAuthService:
                 oauth_error="missing_access_token",
             )
 
+        if not await self._accounts.lock_unless_detached(account.id):
+            # Account deletion cleared this row while Google was answering. Storing the new token would put a
+            # credential back on a deleted account (audit AD-08); its grant is revoked, so it is simply dropped.
+            logger.info("gmb_account.refreshed_token_discarded", extra={"gmb_account_id": str(account.id)})
+            raise GoogleRefreshTokenMissingError()
+
         now = datetime.now(timezone.utc)
         expires_in = token_response.get("expires_in")
         account.access_token = new_access_token

@@ -12,14 +12,14 @@ from datetime import date, datetime, timedelta, timezone
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.core.config import get_settings
 from app.models.gmb_account import GmbAccount
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 from app.repositories.gmb_review_repository import GmbReviewRepository
-from app.services.admin_purge_service import AdminPurgeService
+from app.services.admin_purge_service import AdminPurgeService, CredentialsNotClearedException
 from app.services.google_client import GoogleBusinessProfileClient
 from app.services.image.image_storage import MinioPostImageStore
 from app.services.image.photo_storage import LocationPhotoStore
@@ -119,6 +119,12 @@ async def test_d6_revokes_and_destroys_access_but_retains_all_history_and_object
         assert await image_store._logo_storage.list_keys(prefix=f"{seeded.location_id}/") != []
         assert result["retained"]["counts"]["gmb_reviews"] == reviews_before
         assert result["deleted"] == {"oauth_states": 0} and "D1" in result["retained"]["retention_period"]
+        assert result["credentials_destroyed"] == 1  # counted from the rows read back (audit AD-08)
+        # Stored files: nothing is deleted now, and the report says what the ordinary sweeps delete later.
+        objects, settings = result["retained"]["objects"], get_settings()
+        assert objects["logos"] == "retained"
+        assert f"{settings.gmb_location_photo_local_retention_days} days after the photo was published" in objects["location_photos"]
+        assert f"{settings.gmb_post_image_retention_days} days after it was generated" in objects["post_images"]
         # Future actions stopped.
         series = await db_session.scalar(
             select(GmbPostSeries).where(GmbPostSeries.gmb_location_id == seeded.location_id)
@@ -180,6 +186,22 @@ async def test_revocation_failure_changes_nothing(db_session):
         assert account.connected is True and account.refresh_token == "fake-refresh"
     finally:
         await _cleanup_objects(seeded, thumb_key, image_store, photo_store)
+
+
+async def test_credentials_that_are_still_stored_afterwards_fail_the_step(db_session):
+    """Audit AD-08: the result comes from reading the row back. Here the database keeps the token (a trigger, created
+    inside this rolled-back transaction) although the update itself succeeds."""
+    account = await db_session.get(GmbAccount, (await seed_location(db_session)).account_id)
+    account.refresh_token = "still-there"
+    await db_session.flush()
+    await db_session.execute(text(
+        "CREATE FUNCTION pg_temp.keep_token() RETURNS trigger LANGUAGE plpgsql AS "
+        "'BEGIN NEW.refresh_token := OLD.refresh_token; RETURN NEW; END'"))
+    await db_session.execute(text(
+        "CREATE TRIGGER keep_token BEFORE UPDATE ON gmb.gmb_accounts FOR EACH ROW EXECUTE FUNCTION pg_temp.keep_token()"))
+    with pytest.raises(CredentialsNotClearedException) as failed:
+        await AdminPurgeService(session=db_session, google_client=FakeGoogle()).purge_user(account.user_id)
+    assert failed.value.error_code == "CREDENTIALS_NOT_CLEARED" and "still-there" not in str(failed.value)
 
 
 async def test_already_invalid_token_is_an_acceptable_end_state(db_session):

@@ -85,10 +85,10 @@ class BaseServiceSettings(BaseSettings):
     )
 
     # --- Account-restriction enforcement (Sendlo V1.1, §5.7.8 fallback) ---
-    # Read only by the six outbound-action services through
+    # Read only by the seven gated services (API and workers) through
     # `sendlo_shared.account_restrictions`. OFF by default: then the gate
     # answers ALLOW without any call, so this code ships dark. Must be ON in
-    # all six services before auth-service's ACCOUNT_DELETION_ENABLED is.
+    # all seven services before auth-service's ACCOUNT_DELETION_ENABLED is.
     account_restriction_enforcement_enabled: bool = Field(
         default=False, alias="ACCOUNT_RESTRICTION_ENFORCEMENT_ENABLED"
     )

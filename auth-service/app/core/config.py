@@ -147,6 +147,16 @@ class Settings(BaseServiceSettings):
     @property
     def effective_tombstone_minutes(self) -> int:
         return max(self.account_deletion_tombstone_minutes, self.access_token_expire_minutes + 5)
+    # The seven gated services, asked to confirm restriction enforcement
+    # before a new deletion request is accepted (audit AD-05;
+    # `app/services/restriction_enforcement.py`).
+    automation_service_url: str = Field(default="http://automation-service:8000", alias="AUTOMATION_SERVICE_URL")
+    instagram_service_url: str = Field(default="http://instagram-service:8000", alias="INSTAGRAM_SERVICE_URL")
+    notification_service_url: str = Field(default="http://notification-service:8000", alias="NOTIFICATION_SERVICE_URL")
+    review_service_url: str = Field(default="http://review-service:8000", alias="REVIEW_SERVICE_URL")
+    whatsapp_service_url: str = Field(default="http://whatsapp-service:8000", alias="WHATSAPP_SERVICE_URL")
+    gmb_service_url: str = Field(default="http://gmb-service:8000", alias="GMB_SERVICE_URL")
+    payment_service_url: str = Field(default="http://payment-service:8000", alias="PAYMENT_SERVICE_URL")
     # Lifetime of the OTP-verified public `deletion_token` (status / create /
     # cancel without a JWT, since sessions are revoked at submission).
     account_deletion_session_ttl_seconds: int = Field(default=900, alias="ACCOUNT_DELETION_SESSION_TTL_SECONDS")

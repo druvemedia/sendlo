@@ -22,8 +22,9 @@ H1 (2026-11-24) — what changed and why:
   (`RestrictionGuard.preflight`). Otherwise nothing happens (409 / 503).
 * **Lock, then propagation.** Step `auth-service:deletion-lock` sets the same
   `deletion_requested_at` restriction a self-service request sets and revokes
-  all sessions. Step `account-restrictions:propagation` then waits out the
-  gates' cache window and requires every gated service to report the user
+  all sessions. Step `account-restrictions:propagation` then waits until no
+  process can still use a snapshot from before the lock (about 75 s by
+  default, AD-06) and requires every gated service to report the user
   RESTRICTED. Every cleanup step depends on both.
 * **Identity last, and only when everything else is COMPLETED.** A failed
   step leaves the identity step BLOCKED, the account locked and the operation

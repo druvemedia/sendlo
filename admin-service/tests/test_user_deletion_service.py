@@ -51,6 +51,7 @@ from app.services.deletion_plan import (
     ADMIN_PRELUDE,
     ADMIN_PROPAGATION_STEP,
     ADMIN_STEP_PLAN,
+    PROPAGATION_MARGIN_SECONDS,
     RESTRICTION_GATED_SERVICES,
     RestrictionEnforcementInactiveException,
     RestrictionEnforcementUnavailableException,
@@ -59,6 +60,7 @@ from app.services.deletion_plan import (
     build_purge_clients,
 )
 from app.services.user_deletion_service import PREREQUISITES_INCOMPLETE, UserDeletionService
+from sendlo_shared.account_restriction_workers import REQUIRED_WORKERS
 from sendlo_shared.exceptions import (
     ConflictException,
     ExternalServiceException,
@@ -67,7 +69,7 @@ from sendlo_shared.exceptions import (
     ValidationException,
 )
 from sendlo_shared.utils import utcnow
-from tests._helpers import create_real_admin
+from tests._helpers import create_real_admin, healthy_status, worker_state
 
 pytestmark = pytest.mark.asyncio
 
@@ -623,11 +625,6 @@ async def test_a_retry_is_refused_when_enforcement_has_been_switched_off_since(d
 
 
 # ------------------------------------------------------------------------- H-2: RestrictionGuard (fake fetch + clock)
-def _healthy(**over) -> dict:
-    return {"enabled": True, "ready": True, "refresh_after_seconds": 15.0, "max_staleness_seconds": 60.0,
-            "user_state": None, **over}
-
-
 class _Fetch:
     def __init__(self, per_service=None, user_state="RESTRICTED", raise_for=None) -> None:
         self.per_service = per_service or {}
@@ -639,7 +636,7 @@ class _Fetch:
         self.calls.append((service, user_id))
         if service in self.raise_for:
             raise self.raise_for[service]
-        data = dict(self.per_service.get(service, _healthy()))
+        data = dict(self.per_service.get(service, healthy_status(service)))
         if user_id is not None and "user_state_for_user" not in data:
             data["user_state"] = data.get("user_state") or self.user_state
         return data
@@ -660,7 +657,7 @@ class _Clock:
 
 def _guard(fetch, clock=None) -> RestrictionGuard:
     clock = clock or _Clock(datetime(2026, 11, 24, tzinfo=timezone.utc))
-    return RestrictionGuard(fetch_status=fetch, sleep=clock.sleep, clock=clock, margin_seconds=5.0, max_wait_seconds=120.0)
+    return RestrictionGuard(fetch_status=fetch, sleep=clock.sleep, clock=clock)  # the shipped margin and limit
 
 
 async def test_preflight_passes_only_when_every_gated_service_is_enabled_and_ready():
@@ -692,17 +689,98 @@ async def test_preflight_fails_closed_when_a_service_cannot_be_asked(exc):
         await _guard(_Fetch(raise_for={"review-service": exc})).preflight(admin_user_id="a", action_id="x")
 
 
-async def test_propagation_waits_out_the_largest_refresh_window_from_the_lock_then_checks_every_service():
+WORKERS = [(service, worker) for service, names in REQUIRED_WORKERS.items() for worker in names]
+
+
+@pytest.mark.parametrize("service, worker", WORKERS)
+async def test_preflight_refuses_a_worker_with_enforcement_off_although_its_api_reports_on(service, worker):
+    """Audit T-05: a partial restart left one worker container on the old setting."""
+    fetch = _Fetch({service: worker_state(service, worker, "disabled")})
+    with pytest.raises(RestrictionEnforcementInactiveException, match=worker):
+        await _guard(fetch).preflight(admin_user_id="a", action_id="x")
+
+
+@pytest.mark.parametrize("service, worker", WORKERS)
+@pytest.mark.parametrize("state", ["stale", "missing", "outdated", "not_ready", "unavailable", None])
+async def test_preflight_refuses_a_worker_that_does_not_confirm(service, worker, state):
+    fetch = _Fetch({service: worker_state(service, worker, state)})
+    with pytest.raises(RestrictionEnforcementUnavailableException, match=worker):
+        await _guard(fetch).preflight(admin_user_id="a", action_id="x")
+
+
+async def test_preflight_refuses_a_service_that_only_vouches_for_its_api():
+    """The answer of a service from before AD-03: healthy API, nothing about its workers."""
+    old = {k: v for k, v in healthy_status("gmb-service").items() if k not in ("workers", "enforcement_version")}
+    with pytest.raises(RestrictionEnforcementUnavailableException, match="gmb-service"):
+        await _guard(_Fetch({"gmb-service": old})).preflight(admin_user_id="a", action_id="x")
+
+
+@pytest.mark.parametrize("answer", [
+    healthy_status("payment-service"),  # REVIEW_SERVICE_URL points at payment-service (D1, Task 8C)
+    {k: v for k, v in healthy_status("review-service").items() if k != "service"},
+    healthy_status("review-service", service=""),
+    healthy_status("review-service", service="Review-Service"),
+    healthy_status("review-service", service=["review-service"]),
+], ids=["another-service", "missing", "empty", "wrong-case", "not-a-string"])
+async def test_preflight_refuses_an_answer_that_is_not_from_the_service_asked(answer):
+    with pytest.raises(RestrictionEnforcementUnavailableException, match="REVIEW_SERVICE_URL"):
+        await _guard(_Fetch({"review-service": answer})).preflight(admin_user_id="a", action_id="x")
+
+
+async def test_propagation_waits_out_the_longest_staleness_from_the_lock_then_checks_every_service():
+    """Audit AD-06: a process that can't reach auth-service uses its old copy for the whole staleness limit, so the
+    refresh time (15 s) is not enough."""
     clock = _Clock(datetime(2026, 11, 24, 12, 0, 3, tzinfo=timezone.utc))
     locked_at = datetime(2026, 11, 24, 12, 0, 0, tzinfo=timezone.utc)
-    fetch = _Fetch({"gmb-service": _healthy(refresh_after_seconds=30.0)})
+    fetch = _Fetch({"gmb-service": healthy_status("gmb-service", max_staleness_seconds=90.0)})
 
     result = await _guard(fetch, clock).propagate(admin_user_id="a", action_id="x", user_id="u",
                                                   locked_at=locked_at, identity_present=True)
 
-    assert clock.slept == [32.0]  # 30 s (largest) + 5 s margin - 3 s already elapsed
+    assert clock.slept == [102.0]  # 90 s (longest) + 15 s margin - 3 s already elapsed
     assert {s for s, u in fetch.calls if u == "u"} == set(RESTRICTION_GATED_SERVICES)
-    assert result["identity_present"] is True and result["waited_seconds"] == 32
+    assert result["identity_present"] is True and result["waited_seconds"] == 102
+
+
+async def test_propagation_with_the_default_settings_outlasts_the_maximum_staleness():
+    now = datetime(2026, 12, 16, tzinfo=timezone.utc)
+    clock = _Clock(now)
+    await _guard(_Fetch(), clock).propagate(admin_user_id="a", action_id="x", user_id="u", locked_at=now,
+                                            identity_present=True)
+    default = get_settings().account_restriction_max_staleness_seconds
+    assert default == 60.0 and clock.slept == [default + PROPAGATION_MARGIN_SECONDS] == [75.0]
+
+
+async def test_propagation_waits_for_a_worker_that_tolerates_older_snapshots_than_its_api():
+    now = datetime(2026, 12, 16, tzinfo=timezone.utc)
+    clock = _Clock(now)
+    service, worker = "whatsapp-service", "whatsapp_outbound_worker"
+    fetch = _Fetch({service: worker_state(service, worker, "ok", max_staleness_seconds=100.0)})
+    await _guard(fetch, clock).propagate(admin_user_id="a", action_id="x", user_id="u", locked_at=now,
+                                         identity_present=True)
+    assert clock.slept == [115.0]
+
+
+async def test_propagation_fails_if_a_worker_stops_confirming_during_the_wait():
+    service, worker = "gmb-service", "post_schedule_worker"
+    now = datetime(2026, 12, 16, tzinfo=timezone.utc)
+    clock = _Clock(now)
+    fetch = _Fetch()
+
+    async def sleep(seconds: float) -> None:
+        await clock.sleep(seconds)
+        fetch.per_service[service] = worker_state(service, worker, "missing")
+
+    guard = RestrictionGuard(fetch_status=fetch, sleep=sleep, clock=clock)
+    with pytest.raises(RestrictionEnforcementUnavailableException, match=worker):
+        await guard.propagate(admin_user_id="a", action_id="x", user_id="u", locked_at=now, identity_present=True)
+
+
+async def test_propagation_refuses_when_a_staleness_limit_is_not_reported():
+    fetch = _Fetch({"gmb-service": healthy_status("gmb-service", max_staleness_seconds=None)})
+    with pytest.raises(RestrictionEnforcementUnavailableException, match="did not report"):
+        await _guard(fetch).propagate(admin_user_id="a", action_id="x", user_id="u",
+                                      locked_at=datetime(2026, 11, 24, tzinfo=timezone.utc), identity_present=True)
 
 
 async def test_propagation_does_not_sleep_once_the_window_has_passed():
@@ -715,7 +793,8 @@ async def test_propagation_does_not_sleep_once_the_window_has_passed():
 
 @pytest.mark.parametrize("user_state", ["ALLOW", "UNKNOWN", None])
 async def test_propagation_fails_unless_every_service_reports_the_user_restricted(user_state):
-    fetch = _Fetch({"instagram-service": _healthy(user_state=user_state, user_state_for_user=True)})
+    fetch = _Fetch({"instagram-service": healthy_status("instagram-service", user_state=user_state,
+                                                        user_state_for_user=True)})
     with pytest.raises(RestrictionEnforcementUnavailableException, match="instagram-service"):
         await _guard(fetch).propagate(admin_user_id="a", action_id="x", user_id="u",
                                       locked_at=datetime(2026, 11, 23, tzinfo=timezone.utc), identity_present=True)
@@ -733,8 +812,8 @@ async def test_propagation_skips_the_wait_when_no_identity_was_found_but_still_r
             admin_user_id="a", action_id="x", user_id="u", locked_at=None, identity_present=False)
 
 
-async def test_propagation_refuses_a_refresh_window_longer_than_it_will_wait():
-    fetch = _Fetch({"gmb-service": _healthy(refresh_after_seconds=600.0)})
+async def test_propagation_refuses_a_staleness_longer_than_it_will_wait():
+    fetch = _Fetch({"gmb-service": healthy_status("gmb-service", max_staleness_seconds=600.0)})
     with pytest.raises(RestrictionEnforcementUnavailableException, match="exceeds"):
         await _guard(fetch).propagate(admin_user_id="a", action_id="x", user_id="u",
                                       locked_at=datetime(2026, 11, 24, tzinfo=timezone.utc), identity_present=True)

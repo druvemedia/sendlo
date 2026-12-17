@@ -177,6 +177,10 @@ the default (for example `SERVICE_NAME`, `POSTGRES_SCHEMA`, and admin-service's 
 | `JWT_ISSUER` | str | `"sendlo"` |  | |
 | `JWT_AUDIENCE` | str | `"sendlo-api"` |  | |
 | `ADMIN_SERVICE_CREDENTIAL` | str | *(placeholder — must be set)* | yes | |
+| `ACCOUNT_RESTRICTION_ENFORCEMENT_ENABLED` | bool | `false` |  | See below |
+| `ACCOUNT_RESTRICTION_AUTH_URL` | str | `"http://auth-service:8000"` |  | See below |
+| `ACCOUNT_RESTRICTION_REFRESH_SECONDS` | float | `15.0` |  | See below |
+| `ACCOUNT_RESTRICTION_MAX_STALENESS_SECONDS` | float | `60.0` |  | See below |
 | `CORS_ORIGINS` | list[str] | `[]` |  | |
 | `LOG_LEVEL` | str | `"INFO"` |  | |
 | `RATE_LIMIT_PER_MINUTE` | int | `60` |  | |
@@ -185,6 +189,27 @@ the default (for example `SERVICE_NAME`, `POSTGRES_SCHEMA`, and admin-service's 
 | `ENABLE_RATE_LIMIT` | bool | `true` |  | |
 | `ENABLE_METRICS` | bool | `false` |  | |
 | `ENABLE_TRACING` | bool | `false` |  | |
+### Account-restriction enforcement
+
+The four `ACCOUNT_RESTRICTION_*` settings exist everywhere but are read only by the **seven gated services**:
+`automation-service`, `instagram-service`, `notification-service`, `review-service`, `whatsapp-service`,
+`gmb-service` and `payment-service`. Each one's `.env.example` lists them (checked by a test).
+
+- `ACCOUNT_RESTRICTION_ENFORCEMENT_ENABLED`: off, the service and its workers act for a restricted account as for any
+  other. It is read at process start, so after a change **every container of the service** must be recreated, workers
+  included. A deletion, and a new deletion request, are refused unless all seven services and their workers confirm it.
+- `ACCOUNT_RESTRICTION_AUTH_URL`: auth-service's internal address, the source of the restricted set.
+- `ACCOUNT_RESTRICTION_REFRESH_SECONDS`: how old a copy may get before a refresh is attempted.
+- `ACCOUNT_RESTRICTION_MAX_STALENESS_SECONDS`: how long a copy that can't be refreshed is still trusted; after that the
+  state is unknown and the action is refused. Must be at least the refresh time. The manual hard delete waits this long
+  plus 15 s, and refuses to run above 105 s.
+
+auth-service asks the seven services before it accepts a new deletion request, at `AUTOMATION_SERVICE_URL`,
+`INSTAGRAM_SERVICE_URL`, `NOTIFICATION_SERVICE_URL`, `REVIEW_SERVICE_URL`, `WHATSAPP_SERVICE_URL`, `GMB_SERVICE_URL` and
+`PAYMENT_SERVICE_URL` (defaults: `http://<service>:8000`; added 2026-12-16, not in the generated table below).
+
+Workers and the status probe: [runbook §5.1](runbook.md#51-account-deletion-pipeline-sendlo-v11).
+
 ## 8. Per-service settings (generated)
 
 Generated 2026-10-12 from `Settings.model_fields` at `ee0f90d`. `**required**` means the field has no code

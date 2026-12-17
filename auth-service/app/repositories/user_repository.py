@@ -73,6 +73,16 @@ class UserRepository:
             stmt = stmt.where(User.deleted_at.is_(None))
         return await self._session.scalar(stmt)
 
+    async def get_locked_by_id(self, user_id: uuid.UUID) -> User | None:
+        """`SELECT ... FOR UPDATE`, soft-deleted users included, always read
+        as committed right now (never a copy loaded earlier in this session).
+        Creating a deletion request and the manual hard delete's lock both
+        start here, so they run one after the other (audit AD-10)."""
+        stmt = (
+            select(User).where(User.id == user_id).with_for_update().execution_options(populate_existing=True)
+        )
+        return await self._session.scalar(stmt)
+
     async def get_by_email(self, email: str, *, include_deleted: bool = False) -> User | None:
         stmt = select(User).where(func.lower(User.email) == email.lower())
         if not include_deleted:
