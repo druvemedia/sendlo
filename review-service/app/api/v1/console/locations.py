@@ -4,8 +4,19 @@ import uuid
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_current_user_id, get_location_service, get_unrestricted_user_id
-from app.schemas.location import LocationCreateRequest, LocationResponse, LocationUpdateRequest
+from app.api.deps import (
+    get_current_user_id,
+    get_gmb_service_client,
+    get_location_service,
+    get_unrestricted_user_id,
+)
+from app.schemas.location import (
+    GoogleLocationLinkRequest,
+    LocationCreateRequest,
+    LocationResponse,
+    LocationUpdateRequest,
+)
+from app.services.gmb_client import GmbServiceClient
 from app.services.location_service import LocationService
 from sendlo_shared.responses import success_response
 
@@ -65,6 +76,23 @@ async def update_location(
         user_id=user_id, location_id=location_id, fields=payload.model_dump(exclude_unset=True)
     )
     return success_response(data=_dump(location), message="Location updated")
+
+
+@router.put("/locations/{location_id}/google-location")
+async def link_google_location(
+    location_id: uuid.UUID,
+    payload: GoogleLocationLinkRequest,
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
+    service: LocationService = Depends(get_location_service),
+    gmb: GmbServiceClient = Depends(get_gmb_service_client),
+) -> dict:
+    """Task 16: says which Google Business Profile location this is, so that QR results can be shown next to its Google
+    figures. 404 unless both locations are the caller's; 502 if that can't be checked right now."""
+    location = await service.link_google_location(
+        user_id=user_id, location_id=location_id, gmb_location_id=payload.gmb_location_id, gmb=gmb
+    )
+    linked = payload.gmb_location_id is not None
+    return success_response(data=_dump(location), message=f"Google location {'linked' if linked else 'unlinked'}")
 
 
 @router.delete("/locations/{location_id}")

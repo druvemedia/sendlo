@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.automation_settings import GmbAutomationSettings
@@ -401,6 +401,9 @@ class GmbLocationRepository:
         "service_items",
         "google_account_resource",
         "google_location_resource",
+        "google_review_total",
+        "google_review_average",
+        "google_review_totals_at",
     )
 
     async def _apply_content_expiry(self, location: GmbLocation, *, now: datetime) -> bool:
@@ -465,3 +468,14 @@ class GmbLocationRepository:
             if await self._apply_content_expiry(location, now=now):
                 cleared += 1
         return cleared
+
+    async def clear_expired_review_totals(self, *, read_before: datetime) -> int:
+        """Task 16: the review totals have their own read time. Discovery can keep a location's other Content fresh
+        while its reviews are no longer synced (a disabled location), and must not keep these with it."""
+        result = await self._session.execute(
+            update(GmbLocation)
+            .where(GmbLocation.google_review_totals_at <= read_before)
+            .values(google_review_total=None, google_review_average=None, google_review_totals_at=None)
+            .execution_options(synchronize_session=False)
+        )
+        return result.rowcount or 0

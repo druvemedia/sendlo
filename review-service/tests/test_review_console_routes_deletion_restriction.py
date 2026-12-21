@@ -58,6 +58,7 @@ GATED: list[tuple[str, str]] = [
     ("POST", "/api/v1/review/campaigns/{campaign_id}/activate"),
     ("PATCH", "/api/v1/review/locations/{location_id}"),
     ("DELETE", "/api/v1/review/locations/{location_id}"),
+    ("PUT", "/api/v1/review/locations/{location_id}/google-location"),
     ("POST", "/api/v1/review/locations/{location_id}/campaigns"),
 ]
 

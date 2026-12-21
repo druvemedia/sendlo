@@ -7,6 +7,7 @@ import uuid
 from app.models.location import Location
 from app.repositories.business_repository import BusinessRepository
 from app.repositories.location_repository import LocationRepository
+from app.services.gmb_client import GmbServiceClient
 from sendlo_shared.exceptions import NotFoundException
 
 
@@ -56,6 +57,18 @@ class LocationService:
         for key in ("name", "address", "area_served", "google_review_url", "is_active"):
             if key in fields and fields[key] is not None:
                 setattr(location, key, fields[key])
+        return location
+
+    async def link_google_location(
+        self, *, user_id: uuid.UUID, location_id: uuid.UUID, gmb_location_id: uuid.UUID | None, gmb: GmbServiceClient
+    ) -> Location:
+        """Task 16. Both sides must belong to the caller: this location is checked here, the Google location by
+        gmb-service, which alone knows its owner. If gmb-service can't answer, nothing is saved. Removing a link needs
+        no question."""
+        location = await self.get(user_id=user_id, location_id=location_id)
+        if gmb_location_id is not None and not await gmb.owns_location(user_id=user_id, gmb_location_id=gmb_location_id):
+            raise NotFoundException("Google location not found")
+        location.gmb_location_id = gmb_location_id
         return location
 
     async def delete(self, *, user_id: uuid.UUID, location_id: uuid.UUID) -> None:

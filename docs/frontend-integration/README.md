@@ -77,6 +77,8 @@ file is one page/section.
     deep link, and how to handle `504`s from synchronous AI generation.
 16. [Account deletion](15-account-deletion.md) — in-app request, the public OTP status/cancel flow, the
     hosted page, progress states and notifications (Sendlo V1.1.4; feature flag OFF).
+17. [Business analytics](16-business-analytics.md) — Google profile performance, reviews, posts, QR campaigns and automation
+    with period comparisons, for the Analytics screens (Task 16; Google figures behind `GMB_ANALYTICS_ENABLED`, OFF).
 
 ## Reading order
 

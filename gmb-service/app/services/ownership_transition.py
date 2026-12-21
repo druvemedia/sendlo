@@ -10,11 +10,12 @@ the new owner and the stopped work become visible together or not at all. For ev
   * cancels live post series, their open occurrences and every waiting post schedule; returns system-approved posts to
     draft. Posts the previous owner approved stay approved, but only an explicit publish by the new owner sends them;
   * cancels audit schedules and withdraws their not yet started run;
-  * fails QUEUED photo uploads (`OWNERSHIP_CHANGED`).
+  * fails QUEUED photo uploads (`OWNERSHIP_CHANGED`);
+  * deletes the stored Google performance data (Task 16; a temporary copy that the next sync fetches again).
 
 Work a worker has already claimed is left to that worker, which compares the owner again before it calls Google
 (`LocationPhotoPublisher.run`, `GmbPostScheduleService._execute_claimed`); fixes have had such a check all along
-(`fix/executor.py`). No row is deleted except a queued audit run, which holds no data. Whether the new owner should see
+(`fix/executor.py`). No other row is deleted except a queued audit run, which holds no data. Whether the new owner should see
 the previous owner's history is a product decision that this module doesn't touch.
 """
 
@@ -45,6 +46,7 @@ from app.models.gmb_post_series import GmbPostSeries, GmbPostSeriesOccurrence
 from app.models.post_automation_consent import GmbPostAutomationConsent
 from app.models.reply_automation_consent import GmbReplyAutomationConsent
 from app.repositories.gmb_audit_repository import GmbAuditRepository
+from app.repositories.gmb_performance_repository import GmbPerformanceRepository
 from app.services.location_photo_service import FAILURES
 from app.services.post_automation_service import withdraw_auto_approvals
 from sendlo_shared.logging import get_logger
@@ -125,6 +127,9 @@ async def stop_previous_owner_work(session: AsyncSession, *, account_id: uuid.UU
         status=GmbLocationPhotoStatus.FAILED.value, next_attempt_at=None, failure_reason=OWNERSHIP_CHANGED,
         failure_message=message, failure_retryable=retryable,
     )
+    # Task 16: Google performance data read with the previous owner's access is not shown to the new one.
+    deleted = await GmbPerformanceRepository(session).delete_for_locations(location_ids)
+    counts["performance_rows_deleted"] = sum(deleted.values())
     logger.warning("gmb_account.ownership_changed", extra={
         "gmb_account_id": str(account_id), "locations": len(location_ids), **counts,
     })

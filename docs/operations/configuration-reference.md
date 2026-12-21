@@ -60,6 +60,7 @@ Defaults are the **code** defaults. A deployment's `.env` may differ.
 | `GMB_POST_AUTO_APPROVAL_ENABLED` | gmb | `false` | Global kill switch for consented auto-approval of series posts. Off: the system never approves; already auto-approved schedules fail at fire time. |
 | `GMB_LOCATION_PHOTOS_ENABLED` | gmb | `false` | GMB-PHOTOS-1 business photos. Off: `POST /gmb/locations/{id}/photos`, retry, Google delete and sync return `409 FEATURE_DISABLED`; `gmb-location-photo-worker` makes no Google call (it still runs the photo retention sweeps). Listing, preview and local delete stay available. Needs `MINIO_*`. |
 | `GMB_AUDIT_PERFORMANCE_ENABLED` | gmb | `false` | Off: the audit's Performance domain is `UNAVAILABLE` / `INSUFFICIENT_DATA` (never a zero score). Turn on only after the Performance API is enabled in the Google Cloud project. |
+| `GMB_ANALYTICS_ENABLED` | gmb | `false` | Task 16. Off: `gmb-performance-worker` makes no Google call and the Google figures in `/gmb/analytics/*` are `unavailable`; reviews, posts and automation still work. Turn on only after migration `d7b4e2f9a1c6` and the legal review ([runbook §5.6](runbook.md#56-business-analytics-task-16)). |
 | `GMB_AUDIT_VERIFICATION_ENABLED`, `GMB_AUDIT_PLACE_ACTIONS_ENABLED` | gmb | `true` | Off: those audit collectors are skipped. |
 | `GMB_AUDIT_SCHEDULES_ENABLED` | gmb | `false` | Off: creating/resuming a schedule returns `409 SCHEDULES_DISABLED`; the worker queues no scheduled runs; existing schedules are untouched. |
 | `GMB_PLACES_ENABLED` | gmb | `false` | Off: the Places client refuses before any network call. A key being present does not enable it. No caller exists yet. |
@@ -498,6 +499,21 @@ Source: [`gmb-service/app/core/config.py`](../../gmb-service/app/core/config.py)
 | `GMB_AUDIT_MEDIA_MAX_PAGES` | int | `3` |  | yes |
 | `GMB_AUDIT_PERFORMANCE_ENABLED` | bool | `false` |  | yes |
 | `GMB_PERFORMANCE_BASE_URL` | str | `"https://businessprofileperformance.googleapis.com/v1"` |  | **no** |
+| `GMB_ANALYTICS_ENABLED` | bool | `false` | See §4 | yes |
+| `GMB_PERFORMANCE_RETENTION_DAYS` | int | `29` | 1–30. Google allows at most 30 days of storage | yes |
+| `GMB_PERFORMANCE_HISTORY_DAYS` | int | `400` | 60–540. Days requested per sync | **no** |
+| `GMB_PERFORMANCE_LAG_DAYS` | int | `3` | Google has no figures for the last few days | **no** |
+| `GMB_PERFORMANCE_SYNC_INTERVAL_SECONDS` | int | `86400` |  | **no** |
+| `GMB_PERFORMANCE_SYNC_JITTER_SECONDS` | int | `7200` |  | **no** |
+| `GMB_PERFORMANCE_KEYWORD_INTERVAL_DAYS` | int | `7` |  | **no** |
+| `GMB_PERFORMANCE_KEYWORD_MAX_PAGES` | int | `5` |  | **no** |
+| `GMB_PERFORMANCE_RETRY_BASE_SECONDS` | int | `900` | Doubles per failure in a row; Google’s Retry-After wins when longer | **no** |
+| `GMB_PERFORMANCE_RETRY_MAX_SECONDS` | int | `21600` |  | **no** |
+| `GMB_PERFORMANCE_POLL_INTERVAL_SECONDS` | float | `60.0` |  | **no** |
+| `GMB_PERFORMANCE_BATCH_SIZE` | int | `50` |  | **no** |
+| `GMB_PERFORMANCE_CONCURRENCY` | int | `3` |  | **no** |
+| `GMB_PERFORMANCE_CLAIM_TTL_SECONDS` | int | `600` |  | **no** |
+| `GMB_ANALYTICS_RATE_LIMIT_PER_MINUTE` | int | `120` | Requests per user to `/gmb/analytics/*` | **no** |
 | `GMB_AUDIT_VERIFICATION_ENABLED` | bool | `true` |  | **no** |
 | `GMB_VERIFICATIONS_BASE_URL` | str | `"https://mybusinessverifications.googleapis.com/v1"` |  | **no** |
 | `GMB_AUDIT_PLACE_ACTIONS_ENABLED` | bool | `true` |  | **no** |
@@ -702,6 +718,8 @@ Source: [`review-service/app/core/config.py`](../../review-service/app/core/conf
 | `REVIEW_EDIT_MAX_LENGTH` | int | `1500` |  | yes |
 | `REVIEW_HANDOFF_RATE_LIMIT` | int | `30` |  | yes |
 | `REVIEW_ANALYTICS_MAX_RANGE_DAYS` | int | `366` |  | yes |
+| `GMB_SERVICE_URL` | str | `"http://gmb-service:8000"` | Task 16: asks whether a Google location belongs to the owner before a link is saved. Uses `ADMIN_SERVICE_CREDENTIAL` | yes |
+| `GMB_SERVICE_TIMEOUT_SECONDS` | float | `5.0` |  | yes |
 | `REVIEW_INBOX_DEFAULT_PAGE_SIZE` | int | `25` |  | yes |
 | `REVIEW_INBOX_MAX_PAGE_SIZE` | int | `100` |  | yes |
 | `REVIEW_RETENTION_REDACT_AFTER_DAYS` | int | `90` |  | yes |

@@ -24,6 +24,8 @@ dependencies = [
     "phonenumbers>=8.13",
     # sendlo_shared.storage — thin MinIO wrapper (see that module's docstring).
     "minio>=7.2.9",
+    # sendlo_shared.comparison reports in IANA time zones; slim images may have no system time zone data.
+    "tzdata>=2024.1",
 ]
 
 [tool.setuptools.packages.find]

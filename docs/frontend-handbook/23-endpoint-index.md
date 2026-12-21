@@ -3,7 +3,8 @@
 > **Updated 2026-12-15:** the auth-service and admin sign-in rows below were replaced by hand from the services' OpenAPI
 > schema after passwords were removed. The rest is still the 2026-10-12 snapshot. Routes added in between by other work are
 > **not** in these tables: Sign in with Apple ([integration 01 §4A](../frontend-integration/01-authentication.md#4a-sign-in-with-apple-native-ios))
-> and account deletion ([integration 15](../frontend-integration/15-account-deletion.md)).
+> and account deletion ([integration 15](../frontend-integration/15-account-deletion.md)), and business analytics
+> ([integration 16](../frontend-integration/16-business-analytics.md)).
 
 > **Regenerated 2026-10-12 from `main` @ `ee0f90d`** (SENDLO-BACKEND-DOC-AUDIT-1). Previous snapshot:
 > 2026-10-04 @ `ce3da4a`. Every row comes from the service's own registered FastAPI routes

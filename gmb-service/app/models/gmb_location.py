@@ -100,7 +100,7 @@ happens; not solved here, per this phase's explicit scope boundary.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Index, String
+from sqlalchemy import Boolean, DateTime, Enum, Float, ForeignKey, Index, Integer, String
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -203,6 +203,12 @@ class GmbLocation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=False,
     )
     last_review_sync_error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # Task 16: Google's own review count and average rating, read with every review sync. The sync stops at
+    # `gmb_review_sync_max_pages`, so counting `gmb_reviews` rows is wrong for a location with more reviews than that.
+    # Google Content: cleared with the rest on expiry, and by its own age if only discovery kept the row fresh.
+    google_review_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    google_review_average: Mapped[float | None] = mapped_column(Float, nullable=True)
+    google_review_totals_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # --- Google profile sync (GMB-2) ---
     # GOOGLE-OWNED fields, populated by `locations.get` at enable-time (see

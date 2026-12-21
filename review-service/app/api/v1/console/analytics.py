@@ -15,7 +15,7 @@ from datetime import date as date_type
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import get_analytics_service, get_current_user_id
+from app.api.deps import get_analytics_service, get_current_user_id, get_qr_summary_service
 from app.core.config import get_settings
 from app.schemas.analytics import (
     CampaignsResponse,
@@ -26,6 +26,8 @@ from app.schemas.analytics import (
     TimeseriesResponse,
 )
 from app.services.analytics_service import TIMESERIES_METRICS, AnalyticsService
+from app.services.qr_summary_service import DEFAULT_TIME_ZONE, QrSummaryService
+from sendlo_shared.comparison import AnalyticsPeriod, CompareWith
 from sendlo_shared.exceptions import ValidationException
 from sendlo_shared.period import DateRange, InvalidPeriodError, resolve_period
 from sendlo_shared.responses import success_response
@@ -48,6 +50,28 @@ def _date_range(
     if dr.days > cap:
         raise ValidationException(f"Date range must be {cap} days or fewer")
     return dr
+
+
+@router.get(_BASE + "/summary")
+async def summary(
+    period: AnalyticsPeriod = Query("last_30_days"),
+    date_from: date_type | None = Query(None),
+    date_to: date_type | None = Query(None),
+    compare: CompareWith = Query("previous", description="`previous` period or the same dates last `year`."),
+    time_zone: str = Query(DEFAULT_TIME_ZONE, max_length=64, description="IANA name; decides where a day begins."),
+    gmb_location_id: uuid.UUID | None = Query(
+        None, description="Only campaigns of the Sendlo locations linked to this Google location."),
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: QrSummaryService = Depends(get_qr_summary_service),
+) -> dict:
+    """Task 16: QR and link results over all of the caller's businesses, compared with an earlier period. A Google
+    location that isn't linked to anything of the caller's simply matches no campaign."""
+    data = await service.summary(
+        user_id=user_id, period=period, date_from=date_from, date_to=date_to, compare=compare, time_zone=time_zone,
+        gmb_location_id=gmb_location_id,
+    )
+    data["metrics"] = {name: block.model_dump(mode="json", by_alias=True) for name, block in data["metrics"].items()}
+    return success_response(data=data)
 
 
 @router.get(_BASE + "/overview")

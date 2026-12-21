@@ -26,6 +26,7 @@ Paths are under `/api/v1`. Section references (§) point into `GMB_FRONTEND_INTE
 | Edit / unpublish a live post (GMB-12H-1) | `POST /gmb/posts/{post_id}/google-update` · `DELETE /gmb/posts/{post_id}/google` | §27.17 |
 | One-time scheduling | `POST/PUT/DELETE /gmb/posts/{post_id}/schedule` | §27.14 |
 | Recurring series | `POST/GET /gmb/locations/{location_id}/post-series` · `GET/PUT/DELETE /gmb/post-series/{series_id}` · `POST …/pause` · `POST …/resume` · `GET …/occurrences` · `POST …/occurrences/{occurrence_id}/skip` | §27.15 |
+| Analytics (Task 16) | `GET /gmb/analytics/{locations,performance,keywords,reviews,posts,automation,compare-locations,insights}` | [Chapter 16](16-business-analytics.md) |
 
 Pagination for the four list endpoints (`page`, `page_size` default 20 / max 100, `metadata.total`) is in
 [Chapter 5 §10](05-errors-realtime-pagination-uploads.md#10-pagination).

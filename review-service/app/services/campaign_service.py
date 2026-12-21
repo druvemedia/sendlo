@@ -68,6 +68,11 @@ class CampaignService:
         base = self._settings.public_base_url.rstrip("/")
         return f"{base}/r/{campaign.public_token}"
 
+    def qr_url(self, campaign: Campaign) -> str:
+        """Task 16: what a QR code contains. The same address with a marker, so scans can be told apart from opened
+        links. QR codes made before this contain the plain address and keep working."""
+        return f"{self.public_review_url(campaign)}?s=qr"
+
     async def effective_google_review_url(self, campaign: Campaign) -> str | None:
         if campaign.google_review_url:
             return campaign.google_review_url

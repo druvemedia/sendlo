@@ -136,3 +136,18 @@ GENERATION_ERROR_KINDS = (
 # to private feedback. Central so the API, the state machine, and the
 # emitted `review.rating_selected` event all agree.
 GOOGLE_ROUTE_MIN_RATING = 4
+
+
+class SessionSource(StrEnum):
+    """Task 16: how a customer opened the review page. A plain string column, so a later value needs no migration."""
+
+    QR = "QR"
+    LINK = "LINK"
+
+    @classmethod
+    def parse(cls, marker: str | None) -> "SessionSource | None":
+        """The `s` parameter of the opened address; anything unknown counts as not recorded."""
+        try:
+            return cls((marker or "").strip().upper())
+        except ValueError:
+            return None

@@ -42,6 +42,9 @@ class StartSessionRequest(BaseModel):
 
     device: str | None = Field(default=None, max_length=32)
     referrer: str | None = Field(default=None, max_length=512)
+    # Task 16: the `s` parameter of the address the customer opened ("qr" in every newly made QR code), passed on as it
+    # is. An unknown value is ignored rather than refused: a changed address must never keep a customer from reviewing.
+    source: str | None = Field(default=None, max_length=64)
 
 
 class StartSessionResponse(BaseModel):

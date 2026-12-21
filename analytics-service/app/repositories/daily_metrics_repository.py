@@ -133,6 +133,28 @@ class DailyMetricsRepository:
             stmt = stmt.where(DailyWorkspaceMetric.channel_account_id == channel_account_id)
         return list((await self._session.scalars(stmt)).all())
 
+    async def last_aggregated_day(self) -> date | None:
+        """Task 16: the last day the aggregation worker has finished. It writes `mrr` last and for every day, also one
+        without events, so this isn't mistaken for a day on which nothing happened."""
+        return await self._session.scalar(
+            select(func.max(DailyPlatformMetric.metric_date)).where(DailyPlatformMetric.metric_name == "mrr")
+        )
+
+    async def first_metric_day(self, *, workspace_id: str, metric_names: list[str], channel: str) -> date | None:
+        return await self._metric_day(func.min, workspace_id, metric_names, channel)
+
+    async def last_metric_day(self, *, workspace_id: str, metric_names: list[str], channel: str) -> date | None:
+        return await self._metric_day(func.max, workspace_id, metric_names, channel)
+
+    async def _metric_day(self, pick, workspace_id: str, metric_names: list[str], channel: str) -> date | None:
+        return await self._session.scalar(
+            select(pick(DailyWorkspaceMetric.metric_date)).where(
+                DailyWorkspaceMetric.workspace_id == workspace_id,
+                DailyWorkspaceMetric.metric_name.in_(metric_names),
+                DailyWorkspaceMetric.channel == channel,
+            )
+        )
+
     async def get_platform_metrics(
         self, *, metric_names: list[str], date_from: date, date_to: date, channel: str | None = None
     ) -> list[DailyPlatformMetric]:

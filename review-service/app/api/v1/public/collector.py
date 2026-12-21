@@ -13,7 +13,7 @@ from app.api.deps import (
     session_create_rate_limit,
     session_read_rate_limit,
 )
-from app.models.enums import GOOGLE_ROUTE_MIN_RATING, ReviewRoute
+from app.models.enums import GOOGLE_ROUTE_MIN_RATING, ReviewRoute, SessionSource
 from app.schemas.public import (
     PublicBusinessInfo,
     PublicLandingResponse,
@@ -79,6 +79,7 @@ async def start_session(
         device=payload.device,
         referrer=payload.referrer or request.headers.get("referer"),
         ip=_client_ip(request),
+        source=SessionSource.parse(payload.source),
     )
     return success_response(
         data=StartSessionResponse(session_token=session.session_token, state=session.state).model_dump(

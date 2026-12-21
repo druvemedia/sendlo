@@ -81,8 +81,8 @@ REQUIRED_WORKERS: dict[str, tuple[str, ...]] = {
     "review-service": (),  # its gate guards the public page and the console, both served by the API process
     "whatsapp-service": ("whatsapp_outbound_worker",),
     "gmb-service": (
-        "gmb_audit_worker", "gmb_fix_worker", "location_photo_worker", "post_schedule_worker", "post_series_worker",
-        "reply_automation_worker", "review_sync_worker",
+        "gmb_audit_worker", "gmb_fix_worker", "location_photo_worker", "performance_sync_worker", "post_schedule_worker",
+        "post_series_worker", "reply_automation_worker", "review_sync_worker",
     ),
     "payment-service": ("payment_outbox_worker", "subscription_worker"),
 }

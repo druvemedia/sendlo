@@ -60,6 +60,10 @@ class ReviewSession(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=True,
     )
 
+    # Task 16: how the customer got here (`SessionSource`: QR or LINK), as marked in the address they opened. NULL means
+    # not recorded: a QR printed before the marker existed, or a collector website that doesn't pass it on. Never
+    # guessed from anything else.
+    source: Mapped[str | None] = mapped_column(String(16), nullable=True)
     device: Mapped[str | None] = mapped_column(String(32), nullable=True)
     referrer: Mapped[str | None] = mapped_column(String(512), nullable=True)
     ip_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)

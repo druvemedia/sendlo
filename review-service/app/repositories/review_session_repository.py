@@ -24,6 +24,7 @@ class ReviewSessionRepository:
         device: str | None,
         referrer: str | None,
         ip_hash: str | None,
+        source: str | None = None,
     ) -> ReviewSession:
         row = ReviewSession(
             campaign_id=campaign_id,
@@ -32,6 +33,7 @@ class ReviewSessionRepository:
             device=device,
             referrer=referrer,
             ip_hash=ip_hash,
+            source=source,
         )
         self._session.add(row)
         await self._session.flush()

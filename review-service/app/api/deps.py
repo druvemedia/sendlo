@@ -18,6 +18,7 @@ from app.repositories.analytics_repository import AnalyticsRepository
 from app.repositories.catalog_repository import CatalogRepository
 from app.repositories.generated_review_repository import GeneratedReviewRepository
 from app.repositories.location_repository import LocationRepository
+from app.repositories.qr_summary_repository import QrSummaryRepository
 from app.repositories.private_feedback_repository import PrivateFeedbackRepository
 from app.repositories.review_collection_repository import ReviewCollectionRepository
 from app.repositories.review_handoff_repository import ReviewHandoffRepository
@@ -41,7 +42,9 @@ from app.services.campaign_service import CampaignService
 from app.services.catalog_service import CatalogService
 from app.services.collector_service import CollectorService
 from app.services.completion_service import CompletionService
+from app.services.gmb_client import GmbServiceClient
 from app.services.location_service import LocationService
+from app.services.qr_summary_service import QrSummaryService
 from app.services.questionnaire_draft_service import QuestionnaireDraftService
 from app.services.questionnaire_service import QuestionnaireService
 from app.services.review_generation_service import ReviewGenerationService
@@ -113,6 +116,15 @@ def get_location_service(db: AsyncSession = Depends(get_db)) -> LocationService:
         business_repo=BusinessRepository(db),
         location_repo=LocationRepository(db),
     )
+
+
+def get_gmb_service_client() -> GmbServiceClient:
+    return GmbServiceClient(settings)
+
+
+def get_qr_summary_service(db: AsyncSession = Depends(get_db)) -> QrSummaryService:
+    """Task 16: QR results over all of the owner's businesses."""
+    return QrSummaryService(repo=QrSummaryRepository(db))
 
 
 def get_campaign_service(db: AsyncSession = Depends(get_db)) -> CampaignService:

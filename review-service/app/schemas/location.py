@@ -25,6 +25,14 @@ class LocationUpdateRequest(BaseModel):
     is_active: bool | None = None
 
 
+class GoogleLocationLinkRequest(BaseModel):
+    """Task 16: which Google Business Profile location this is; null removes the link."""
+
+    model_config = {"extra": "forbid"}
+
+    gmb_location_id: UUID | None
+
+
 class LocationResponse(BaseModel):
     id: UUID
     business_id: UUID
@@ -32,6 +40,8 @@ class LocationResponse(BaseModel):
     address: str | None
     area_served: str | None
     google_review_url: str | None
+    # Task 16: see `Location.gmb_location_id`.
+    gmb_location_id: UUID | None = None
     is_active: bool
     created_at: datetime
     updated_at: datetime

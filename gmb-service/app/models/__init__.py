@@ -24,6 +24,7 @@ from app.models.gmb_post_series import GmbPostSeries, GmbPostSeriesCreateKey, Gm
 from app.models.gmb_reply_generation_attempt import GmbReplyGenerationAttempt
 from app.models.gmb_review import GmbReview
 from app.models.oauth_state import OAuthState
+from app.models.gmb_performance import GmbPerformanceDaily, GmbPerformanceKeyword, GmbPerformanceSync
 from app.models.post_automation_consent import GmbPostAutomationConsent
 from app.models.reply_automation_consent import GmbReplyAutomationConsent
 
@@ -44,6 +45,9 @@ __all__ = [
     "GmbLocationPhotoBatch",
     "GmbOwnerService",
     "GmbPostGenerationAttempt",
+    "GmbPerformanceDaily",
+    "GmbPerformanceKeyword",
+    "GmbPerformanceSync",
     "GmbPostAutomationConsent",
     "GmbPostGenerationStatus",
     "GmbPostGoogleActionRecord",

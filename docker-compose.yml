@@ -391,6 +391,21 @@ services:
       - ./gmb-service/.env
     healthcheck: *worker-healthcheck
 
+  # Task 16: daily Google performance figures (impressions, calls, directions, website clicks, search terms) for the
+  # Analytics screens — see gmb-service/app/workers/performance_sync_worker.py. Postgres and Google (read only), no
+  # RabbitMQ. Idles while GMB_ANALYTICS_ENABLED is off. Safe to run more than one replica (row claims).
+  gmb-performance-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: gmb-service/Dockerfile
+    container_name: sendlo-gmb-performance-worker
+    logging: *gmb-logging
+    command: ["python", "-m", "app.workers.performance_sync_worker"]
+    env_file:
+      - ./gmb-service/.env
+    healthcheck: *worker-healthcheck
+
   # --- WhatsApp Channel (Phase 1A-1D) ---
   # Manual connection (System User access token + WABA id + phone_number_id,
   # pasted in directly — no Embedded Signup yet), an authenticated

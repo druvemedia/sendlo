@@ -12,8 +12,9 @@ from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import get_current_user_id, get_metrics_repo
 from app.repositories.daily_metrics_repository import DailyMetricsRepository
-from app.services import creator_analytics_service
+from app.services import automation_summary_service, creator_analytics_service
 from app.services.metric_definitions import METRIC_DEFINITIONS
+from sendlo_shared.comparison import AnalyticsPeriod, CompareWith
 from sendlo_shared.period import DateRange, InvalidPeriodError, resolve_period
 from sendlo_shared.exceptions import ValidationException
 from sendlo_shared.responses import success_response
@@ -102,6 +103,23 @@ async def get_conversions(
     repo: DailyMetricsRepository = Depends(get_metrics_repo),
 ):
     data = await creator_analytics_service.get_conversions(workspace_id=user_id, date_range=date_range, repo=repo)
+    return success_response(data=data)
+
+
+@router.get("/automation-summary")
+async def get_automation_summary(
+    period: AnalyticsPeriod = Query("last_30_days"),
+    date_from: date_type | None = Query(None),
+    date_to: date_type | None = Query(None),
+    compare: CompareWith = Query("previous", description="`previous` period or the same dates last `year`."),
+    user_id: str = Depends(get_current_user_id),
+    repo: DailyMetricsRepository = Depends(get_metrics_repo),
+):
+    """Task 16: Instagram automation with a fair comparison. UTC days, up to the last finished day."""
+    data = await automation_summary_service.get_automation_summary(
+        workspace_id=user_id, period=period, date_from=date_from, date_to=date_to, compare=compare, repo=repo
+    )
+    data["metrics"] = {name: block.model_dump(mode="json", by_alias=True) for name, block in data["metrics"].items()}
     return success_response(data=data)
 
 

@@ -30,16 +30,34 @@ Same `run_once` / `run_forever` shape as every other worker in this repo.
 import asyncio
 import contextlib
 import signal
+from datetime import datetime, timedelta
 
 from app.core.config import Settings, get_settings
 from app.db.session import database
 from app.repositories.gmb_location_repository import GmbLocationRepository
+from app.repositories.gmb_performance_repository import GmbPerformanceRepository
 from sendlo_shared.health import run_heartbeat
 from app.core.log_privacy import configure_gmb_logging
 from sendlo_shared.logging import get_logger
 from sendlo_shared.utils import utcnow
 
 logger = get_logger("gmb-service.profile_retention_worker")
+
+
+async def _sweep_analytics(*, settings: Settings, now: datetime) -> None:
+    """Task 16: expired Google performance data and review totals. Here rather than in the performance worker, so
+    stored Content still expires on time when that worker is switched off or fails."""
+    try:
+        async with database.session_scope() as session:
+            deleted = await GmbPerformanceRepository(session).delete_expired(now=now)
+            deleted["review_totals"] = await GmbLocationRepository(session).clear_expired_review_totals(
+                read_before=now - timedelta(days=settings.gmb_performance_retention_days)
+            )
+    except Exception:  # noqa: BLE001 - retried next tick; must not stop the profile sweep
+        logger.exception("gmb_profile_retention.analytics_sweep_failed")
+        return
+    if any(deleted.values()):
+        logger.info("gmb_profile_retention.analytics_expired", extra=deleted)
 
 
 async def run_once(*, settings: Settings | None = None) -> int:
@@ -65,6 +83,8 @@ async def run_once(*, settings: Settings | None = None) -> int:
         total_cleared += cleared
         if cleared < settings.gmb_profile_retention_batch_size:
             break
+
+    await _sweep_analytics(settings=settings, now=started)
 
     if total_cleared:
         logger.info(

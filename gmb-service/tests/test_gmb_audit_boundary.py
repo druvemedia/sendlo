@@ -47,10 +47,12 @@ def test_collector_allow_list_is_read_only_and_exists_on_the_real_client():
 
 def test_audit_only_client_methods_are_called_only_by_the_collector():
     collector = ROOT / "services" / "audit" / "collector.py"
+    # Task 16: the analytics sync reads the same Performance API, and nothing else of the audit's.
+    allowed = {ROOT / "services" / "performance_sync_service.py": {"fetch_daily_metrics", "list_search_keywords_monthly"}}
     for path in ROOT.rglob("*.py"):
         if path in (collector, ROOT / "services" / "google_client.py"):
             continue
-        assert not (_called(path) & AUDIT_ONLY_CLIENT_METHODS), path
+        assert not (_called(path) & AUDIT_ONLY_CLIENT_METHODS) - allowed.get(path, set()), path
 
 
 def test_audit_profile_mask_does_not_change_the_sync_profile_mask():

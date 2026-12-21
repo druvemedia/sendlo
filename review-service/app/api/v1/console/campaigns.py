@@ -121,9 +121,9 @@ async def get_campaign_qr(
     service: CampaignService = Depends(get_campaign_service),
 ) -> Response:
     """Returns the QR image (PNG or SVG) encoding the campaign's public
-    review URL. A raw image body, not the JSON envelope — same escape hatch
+    review URL with the `?s=qr` marker (Task 16). A raw image body, not the JSON envelope — same escape hatch
     webhook-service uses for its non-JSON external contract. Nothing is
     stored: the QR is rendered fresh from the URL on every call."""
     campaign = await service.get(user_id=user_id, campaign_id=campaign_id)
-    body, media_type = render_qr(service.public_review_url(campaign), fmt=fmt)
+    body, media_type = render_qr(service.qr_url(campaign), fmt=fmt)
     return Response(content=body, media_type=media_type)

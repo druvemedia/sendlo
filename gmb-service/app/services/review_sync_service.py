@@ -217,6 +217,17 @@ class ReviewSyncService:
             content_retention_expires_at=retention_expires_at,
         )
 
+    @staticmethod
+    def _store_totals(location: GmbLocation, page: dict, *, now: datetime) -> None:
+        """Task 16: Google's own count and average, which every page carries. Its JSON leaves out a zero, so a page
+        with neither reviews nor a count means there are none; reviews without a count means it is unknown."""
+        total, average = page.get("totalReviewCount"), page.get("averageRating")
+        if total is None and not page.get("reviews"):
+            total = 0
+        location.google_review_total = int(total) if total is not None else None
+        location.google_review_average = float(average) if average is not None and total else None
+        location.google_review_totals_at = now
+
     async def sync_location(self, *, location: GmbLocation, account: GmbAccount) -> ReviewSyncResult:
         """Full pagination walk for one location. Never raises — every
         failure mode is captured into the returned result and persisted
@@ -235,6 +246,8 @@ class ReviewSyncService:
             while True:
                 page = await self._fetch_page(account=account, location=location, page_token=page_token)
 
+                if pages_fetched == 0:
+                    self._store_totals(location, page, now=now)
                 for raw_review in page.get("reviews", []):
                     review, is_new, changed = await self._upsert_review(location=location, raw=raw_review, now=now)
                     if is_new:

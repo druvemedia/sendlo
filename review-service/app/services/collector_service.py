@@ -14,7 +14,7 @@ from datetime import timedelta
 
 from app.core.config import Settings
 from app.core.exceptions import SessionExpiredError
-from app.models.enums import GOOGLE_ROUTE_MIN_RATING, ReviewRoute, SessionState
+from app.models.enums import GOOGLE_ROUTE_MIN_RATING, ReviewRoute, SessionSource, SessionState
 from app.models.review_session import ReviewSession
 from app.repositories.business_repository import BusinessRepository
 from app.repositories.campaign_repository import CampaignRepository
@@ -90,7 +90,8 @@ class CollectorService:
         return ctx
 
     async def start_session(
-        self, public_token: str, *, device: str | None, referrer: str | None, ip: str | None
+        self, public_token: str, *, device: str | None, referrer: str | None, ip: str | None,
+        source: SessionSource | None = None,
     ) -> tuple[CampaignContext, ReviewSession]:
         ctx = await self._resolve_active(public_token)
         session = await self._sessions.create(
@@ -100,6 +101,7 @@ class CollectorService:
             device=device,
             referrer=referrer,
             ip_hash=hash_ip(ip, salt=self._settings.ip_hash_salt),
+            source=source.value if source is not None else None,
         )
         await self._outbox.enqueue(
             ReviewSessionStartedEvent(

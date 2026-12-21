@@ -632,6 +632,16 @@ OPEN_OCCURRENCE_STATUSES = (
 )
 
 
+class GmbPerformanceSyncStatus(str, Enum):
+    """Task 16: outcome of a location's latest performance sync. A plain string column, like `GmbAuditStatus`."""
+
+    PENDING = "PENDING"  # never finished yet
+    OK = "OK"
+    RETRYING = "RETRYING"  # temporary failure (rate limit, Google error); tried again soon
+    BLOCKED = "BLOCKED"  # Google refused or doesn't know the location; tried again the next day
+    RECONNECT_REQUIRED = "RECONNECT_REQUIRED"  # access was revoked; continues once the owner reconnects
+
+
 class GmbAuditStatus(str, Enum):
     """GMB-AUDIT-1 lifecycle of one Google Business Profile audit. Stored as a
     plain string (same reasoning as `GmbReview.reply_state`): later phases add

@@ -245,6 +245,9 @@ one conversion rate.
 
 Frontend usage: a single two-stage funnel visualization or one conversion-rate tile.
 
+### `GET /automation-summary`
+Instagram automation compared with an earlier period, for the Analytics screens: [chapter 16](16-business-analytics.md).
+
 ### `GET /metric-definitions`
 Returns the same static dictionary [Metric definitions](#metric-definitions--growth-fields) below
 describes — **unfiltered**, including definitions for metrics this creator-facing API never actually

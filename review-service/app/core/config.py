@@ -10,7 +10,7 @@ wired (see `app/services/ai/`), no Google API, no questionnaire engine.
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from sendlo_shared.config import BaseServiceSettings
 
 
@@ -22,6 +22,20 @@ class Settings(BaseServiceSettings):
     # `${public_base_url}/r/{public_token}`; Nginx's `sendlo.one` vhost
     # proxies `/api/v1/r/*` to this service.
     public_base_url: str = Field(default="https://sendlo.one", alias="REVIEW_PUBLIC_BASE_URL")
+
+    # Task 16: asked whether a Google location belongs to the caller before a link to it is saved. Deployment
+    # configuration only, never public; authenticated with ADMIN_SERVICE_CREDENTIAL.
+    gmb_service_url: str = Field(default="http://gmb-service:8000", alias="GMB_SERVICE_URL")
+    gmb_service_timeout_seconds: float = Field(default=5.0, gt=0, le=30, alias="GMB_SERVICE_TIMEOUT_SECONDS")
+
+    @field_validator("gmb_service_url")
+    @classmethod
+    def _validate_gmb_service_url(cls, value: str) -> str:
+        """Catches a misconfiguration at startup, as gmb-service does for REVIEW_SERVICE_URL."""
+        value = value.strip()
+        if not value.startswith(("http://", "https://")) or not value.split("://", 1)[1]:
+            raise ValueError("GMB_SERVICE_URL must start with http:// or https:// and include a host")
+        return value
 
     # Review session lifetime. A session older than this is rejected (410)
     # by the rating endpoint; a sweeper deletes stale rows in RC-7.

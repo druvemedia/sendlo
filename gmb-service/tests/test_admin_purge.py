@@ -118,7 +118,9 @@ async def test_d6_revokes_and_destroys_access_but_retains_all_history_and_object
         assert await photo_store._storage.list_keys(prefix=f"{seeded.location_id}/") != []
         assert await image_store._logo_storage.list_keys(prefix=f"{seeded.location_id}/") != []
         assert result["retained"]["counts"]["gmb_reviews"] == reviews_before
-        assert result["deleted"] == {"oauth_states": 0} and "D1" in result["retained"]["retention_period"]
+        assert result["deleted"] == {
+            "oauth_states": 0, "gmb_performance_daily": 0, "gmb_performance_keywords": 0, "gmb_performance_sync": 0}
+        assert "D1" in result["retained"]["retention_period"]
         assert result["credentials_destroyed"] == 1  # counted from the rows read back (audit AD-08)
         # Stored files: nothing is deleted now, and the report says what the ordinary sweeps delete later.
         objects, settings = result["retained"]["objects"], get_settings()

@@ -16,14 +16,14 @@ Related: [configuration reference](configuration-reference.md) ·
 
 ## 1. Process inventory (`docker-compose.yml`)
 
-50 Compose services:
+52 Compose services:
 
 | Kind | Count | Names |
 |---|---|---|
 | Infrastructure | 4 | `postgres` (16-alpine), `redis` (7-alpine, AOF on), `rabbitmq` (3.13-management), `minio` (pinned release) |
 | Edge | 1 | `nginx` (1.27-alpine). The only port published in production mode: `${NGINX_HTTP_PORT:-8010}:80` |
 | HTTP APIs | 12 | `auth-service`, `instagram-service`, `automation-service`, `webhook-service`, `payment-service`, `analytics-service`, `admin-service`, `usage-service`, `notification-service`, `gmb-service`, `whatsapp-service`, `review-service` |
-| Workers | 33 | Listed with roles in [00-current-state §5](../architecture/00-current-state.md#5-background-workers) |
+| Workers | 35 | Listed with roles in [00-current-state §5](../architecture/00-current-state.md#5-background-workers) |
 
 - Every API container runs `uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers
   --forwarded-allow-ips=<loopback and private ranges>` (each service's `Dockerfile`). Read §6.3 before relying on client IPs.
@@ -716,6 +716,54 @@ work is recognised by who authorised or created it not being the account's curre
   With the pool full, the event loop and requests that need no new connection stay fast, but name lookups (so new
   database and Google connections) in that process wait until MinIO answers. Once it answers, everything recovers
   within a second. Changing the MinIO client's timeouts needs its own impact analysis and approval.
+
+### 5.6 Business analytics (Task 16)
+
+What it does: [integration 16](../frontend-integration/16-business-analytics.md). Flag: `GMB_ANALYTICS_ENABLED` (gmb-service,
+off by default).
+
+**Before the flag goes on in production**
+
+- **Legal review.** Google allows its content to be stored for at most 30 days and says it "cannot be manipulated or
+  aggregated in any way" ([policies](https://developers.google.com/my-business/content/policies)). Sendlo stores only raw daily
+  values and monthly search terms for 29 days, works out totals and comparisons when they are shown, and stores none of them.
+  Whether showing such totals is allowed is an interpretation nobody has confirmed. The product owner's approval doesn't replace
+  this review.
+- The Google OAuth app is published, not in "Testing" (otherwise access ends 7 days after each connection), and the quota of the
+  Business Profile Performance API in the Cloud Console covers one request per location a day.
+
+**Release order.** Each step needs its own approval.
+
+1. Migrations from the new images: gmb `d7b4e2f9a1c6`, review `a6c1e8d3b5f7`. Both only add; the old code ignores them.
+2. gmb-service with all its workers, then review-service and analytics-service, flag off. auth-service and admin-service too:
+   they check that every worker listed in `sendlo_shared.account_restriction_workers` runs.
+3. Start `gmb-performance-worker` (idle while the flag is off). While it is missing, account deletion refuses to start.
+4. After the legal review: `GMB_ANALYTICS_ENABLED=true`, restart gmb-service and `gmb-performance-worker`.
+5. Compare one location with Google's own dashboard for the same dates (last 7 days, up to "data through").
+6. Website, then the mobile app (needs a new store build: `react-native-svg` is native code).
+7. The collector website, only after review-service ([change](../analytics/COLLECTOR_QR_SOURCE_CHANGE.md)).
+
+**Is it healthy?** No Google content is in this query:
+
+```sql
+SELECT status, reason, count(*), min(data_through), max(last_success_at) FROM gmb.gmb_performance_sync GROUP BY 1, 2;
+SELECT count(*) FROM gmb.gmb_performance_daily WHERE expires_at < now() - interval '2 hours';  -- must be 0
+```
+
+| Seen | Meaning |
+|---|---|
+| `RECONNECT_REQUIRED` | Access was revoked. The owner reconnects Google; the sync then continues by itself |
+| `failures` rising, `next_run_at` in the future | Temporary Google errors; retried with growing delays. The last good figures stay until they expire |
+| Second query above 0 | `gmb-profile-retention-worker` isn't running. Expired rows are never shown, but must be deleted |
+
+**Switch off:** `GMB_ANALYTICS_ENABLED=false` and restart both. Google figures show as unavailable; stored rows expire within
+29 days, or at once with `TRUNCATE gmb.gmb_performance_daily, gmb.gmb_performance_keywords, gmb.gmb_performance_sync;` (needs
+approval; Google returns the data again at the next sync).
+
+**Roll back:** deploy the previous images and leave the columns and tables. A downgrade of the review migration loses the links
+owners made and the recorded QR sources.
+
+**No Instagram figures since 31 August 2026:** [cause and repair](../analytics/INSTAGRAM_EVENT_GAP.md).
 
 ## 6. Cross-cutting behaviour on-call should know
 

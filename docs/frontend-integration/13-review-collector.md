@@ -119,7 +119,10 @@ await api.post(`/review/businesses/${businessId}/logo`, form); // let the client
 `is_active` on update only.
 
 `LocationResponse`: `id, business_id, name, address, area_served, google_review_url, is_active,
-created_at, updated_at`. The list is unpaginated.
+gmb_location_id, created_at, updated_at`. The list is unpaginated.
+
+`gmb_location_id` is the Google location the owner linked, or null. It is set only with
+`PUT /review/locations/{location_id}/google-location` ([chapter 16](16-business-analytics.md#qr-campaigns)).
 
 ---
 
@@ -146,8 +149,8 @@ created_at, updated_at`. The list is unpaginated.
 }
 ```
 `effective_google_review_url` is the campaign override, falling back to the location's URL.
-`public_review_url` is what the QR encodes (`REVIEW_PUBLIC_BASE_URL`, default `https://sendlo.one`, +
-`/r/{public_token}`). A deactivated campaign's link returns `410` to customers.
+The QR encodes `public_review_url` (`REVIEW_PUBLIC_BASE_URL`, default `https://sendlo.one`, + `/r/{public_token}`) with
+`?s=qr` added, so scans can be told apart from opened links. Codes made before Task 16 lack it and keep working. A deactivated campaign's link returns `410` to customers.
 
 ### QR code — `GET /review/campaigns/{campaign_id}/qr?format=png|svg`
 
@@ -175,7 +178,7 @@ const { uri, status, headers } = await FileSystem.downloadAsync(
 ```
 The QR is rendered fresh on every call and nothing is stored. Cache it client-side per campaign id;
 it only changes if the public token or base URL changes. Alternatively, render your own QR from
-`public_review_url`.
+`public_review_url` + `?s=qr`.
 
 ---
 
@@ -240,6 +243,9 @@ range may be at most 366 days (`REVIEW_ANALYTICS_MAX_RANGE_DAYS`), else `422`.
 | `/services` | — | per-service selection stats |
 
 Analytics are counts only; no customer text appears here. Read the text in the inbox.
+
+`GET /review/analytics/summary` covers all of the owner's businesses, with comparisons and how the page was opened:
+[chapter 16](16-business-analytics.md).
 
 ## Inbox — reviews and private feedback
 

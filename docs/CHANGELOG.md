@@ -7,6 +7,24 @@
 
 ---
 
+## 2026-12-22 — Business analytics (Task 16)
+
+On `feature/business-analytics`; not released or deployed. Not breaking: every existing endpoint stays as it is.
+
+- **gmb-service:** eight read-only endpoints `GET /gmb/analytics/*` and the internal
+  `GET /internal/gmb/users/{user_id}/locations/{location_id}`; new `gmb-performance-worker` (flag `GMB_ANALYTICS_ENABLED`, off)
+  that stores Google's raw daily figures for at most 30 days. Review sync also keeps Google's own review total and average,
+  because Sendlo reads at most 1,000 reviews per location. Migration `d7b4e2f9a1c6`.
+- **review-service:** `GET /review/analytics/summary`; `PUT /review/locations/{id}/google-location`; `gmb_location_id` in
+  location responses; optional `source` when a customer session starts; new QR codes end in `?s=qr`. Migration `a6c1e8d3b5f7`.
+- **analytics-service:** `GET /analytics/automation-summary`.
+- **shared-lib:** `sendlo_shared.comparison` (periods and changes for all three). `gmb-performance-worker` is now a required
+  worker for account deletion.
+- **Docs:** new `frontend-integration/16-business-analytics.md`, `analytics/`, runbook §5.6; `frontend-integration` 09, 13, 14,
+  `frontend-handbook` 23, `architecture/00-current-state.md`, `operations/configuration-reference.md`.
+
+---
+
 ## 2026-12-21 — One entry for signing in and signing up (Task 13)
 
 On `feature/unified-auth`; not released or deployed. Not breaking: every existing endpoint stays.

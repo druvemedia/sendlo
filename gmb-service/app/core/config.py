@@ -664,6 +664,33 @@ class Settings(BaseServiceSettings):
     gmb_performance_base_url: str = Field(
         default="https://businessprofileperformance.googleapis.com/v1", alias="GMB_PERFORMANCE_BASE_URL"
     )
+    # --- Task 16: business analytics (docs/analytics/) ---
+    # The daily Google performance sync, and the Google figures in /gmb/analytics. Needs the Performance API ENABLED in
+    # the Cloud project. Off: the worker idles and those figures are "unavailable"; reviews, posts and automation
+    # analytics use data that is synced anyway and stay available.
+    gmb_analytics_enabled: bool = Field(default=False, alias="GMB_ANALYTICS_ENABLED")
+    # Google allows Content to be stored for at most 30 days. 29, so the sweep has deleted a row before day 30.
+    gmb_performance_retention_days: int = Field(default=29, ge=1, le=30, alias="GMB_PERFORMANCE_RETENTION_DAYS")
+    # Days requested per sync. 400 covers a year-over-year view of 30 days; proven in production by the audit.
+    gmb_performance_history_days: int = Field(default=400, ge=60, le=540, alias="GMB_PERFORMANCE_HISTORY_DAYS")
+    # Google has no figures for the last few days; asking for them would return days that look empty.
+    gmb_performance_lag_days: int = Field(default=3, ge=1, le=10, alias="GMB_PERFORMANCE_LAG_DAYS")
+    gmb_performance_sync_interval_seconds: int = Field(
+        default=86400, ge=3600, alias="GMB_PERFORMANCE_SYNC_INTERVAL_SECONDS"
+    )
+    gmb_performance_sync_jitter_seconds: int = Field(default=7200, ge=0, alias="GMB_PERFORMANCE_SYNC_JITTER_SECONDS")
+    gmb_performance_keyword_interval_days: int = Field(
+        default=7, ge=1, le=20, alias="GMB_PERFORMANCE_KEYWORD_INTERVAL_DAYS"
+    )
+    gmb_performance_keyword_max_pages: int = Field(default=5, ge=1, le=20, alias="GMB_PERFORMANCE_KEYWORD_MAX_PAGES")
+    # Delay after a temporary failure: doubles per failure in a row. Google's Retry-After wins when it is longer.
+    gmb_performance_retry_base_seconds: int = Field(default=900, ge=60, alias="GMB_PERFORMANCE_RETRY_BASE_SECONDS")
+    gmb_performance_retry_max_seconds: int = Field(default=21600, ge=60, alias="GMB_PERFORMANCE_RETRY_MAX_SECONDS")
+    gmb_performance_poll_interval_seconds: float = Field(default=60.0, alias="GMB_PERFORMANCE_POLL_INTERVAL_SECONDS")
+    gmb_performance_batch_size: int = Field(default=50, ge=1, alias="GMB_PERFORMANCE_BATCH_SIZE")
+    gmb_performance_concurrency: int = Field(default=3, ge=1, alias="GMB_PERFORMANCE_CONCURRENCY")
+    gmb_performance_claim_ttl_seconds: int = Field(default=600, ge=60, alias="GMB_PERFORMANCE_CLAIM_TTL_SECONDS")
+    gmb_analytics_rate_limit_per_minute: int = Field(default=120, ge=1, alias="GMB_ANALYTICS_RATE_LIMIT_PER_MINUTE")
     # GMB-AUDIT-2: read-only verification state and place action links. Each
     # needs its API enabled in the Cloud project (both are, for `sendlo`, since
     # 2026-10-10); a 403 SERVICE_DISABLED is recorded as UNAVAILABLE, never a

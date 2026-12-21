@@ -18,6 +18,7 @@ from app.core.account_restriction import require_unrestricted
 from app.core.config import Settings
 from app.models.gmb_account import GmbAccount
 from app.repositories.gmb_account_repository import GmbAccountRepository
+from app.repositories.gmb_performance_repository import GmbPerformanceRepository
 from app.repositories.oauth_state_repository import OAuthStateRepository
 from app.services.google_client import (
     GoogleBusinessProfileClient,
@@ -269,6 +270,8 @@ class GmbOAuthService:
         now = datetime.now(timezone.utc)
         await self._accounts.request_revocation(account, now=now, next_attempt_at=now + _REVOCATION_RETRY_BASE)
         generation = account.revocation_generation
+        # Task 16: the temporary copy of Google performance data goes with the access it was read with.
+        await GmbPerformanceRepository(self._accounts.session).delete_for_account(account_id)
         await self._accounts.session.commit()
         await self.revoke_disconnected(account_id, generation=generation)
 
