@@ -24,7 +24,12 @@ All authentication lives on **auth-service** (`{AUTH_API_URL}/auth/*`). Every ot
 
 ## 4.2 Registration — OTP-first, dual-identifier
 
-Sendlo requires **both a verified phone number and a verified email** before an account exists. No user record is
+> **Since 2026-12-21 (`feature/unified-auth`, not deployed yet) there is one flow for signing in and signing up:**
+> `POST /phone/start` → `POST /phone/verify` → `GET /me`, then a short onboarding step when `onboarding_required` is true.
+> Build that one: [Authentication §3](../frontend-integration/01-authentication.md#3-sign-in-or-sign-up-mobile-number--code). The steps below
+> and §4.3 stay for released app versions.
+
+This older flow requires **both a verified phone number and a verified email** before an account exists. No user record is
 created until the last step.
 
 ```mermaid

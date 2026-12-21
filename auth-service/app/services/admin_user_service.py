@@ -122,6 +122,17 @@ class AdminUserService:
             existing = await self._users.get_by_phone(normalized_phone, include_deleted=True)
             if existing is not None and existing.id != user.id:
                 raise ConflictException("An account with this phone number already exists")
+            if (
+                user.email is None
+                and user.google_id is None
+                and not await self._identities.has_any_for_user(user.id)
+            ):
+                # Any number saved here, even the same one, counts as
+                # unverified: it could not sign in, and without an email the
+                # account could not be recovered.
+                raise ValidationException(
+                    "This account's mobile number is its only way to sign in. The user must add an email first."
+                )
 
         if cleaned_name is None and normalized_phone is None:
             raise ValidationException("No editable fields provided")

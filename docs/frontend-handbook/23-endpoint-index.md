@@ -30,7 +30,7 @@
 
 | Category | Who may call it | Count |
 |---|---|---|
-| [1. Creator endpoints](#1-creator-endpoints-mobile-and-web) | Signed-in creator apps (**mobile and web**), Bearer JWT unless noted | 215 |
+| [1. Creator endpoints](#1-creator-endpoints-mobile-and-web) | Signed-in creator apps (**mobile and web**), Bearer JWT unless noted | 217 |
 | [2. Public web-only endpoints](#2-public-web-only-endpoints) | Browsers only: the anonymous customer collector, and OAuth redirect targets | 20 |
 | [3. Admin-only endpoints](#3-admin-only-endpoints) | Super Admin console (admin JWT + RBAC) — **never** the creator app | 118 |
 | [4. Internal endpoints](#4-internal-endpoints) | Service-to-service only; **not routed by Nginx** | 107 |
@@ -48,7 +48,7 @@ analytics events.
 
 ## 1. Creator endpoints (mobile and web)
 
-### auth-service (32, of which 5 answer 410)
+### auth-service (34, of which 5 answer 410)
 
 | Method | Path | Auth | Purpose | Docs |
 |---|---|---|---|---|
@@ -70,6 +70,8 @@ analytics events.
 | POST | `/api/v1/auth/password/reset` | None | **Removed: answers 410** | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
 | POST | `/api/v1/auth/phone/change/start` | Bearer JWT | Change Phone Start | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
 | POST | `/api/v1/auth/phone/change/verify` | Bearer JWT | Change Phone Verify | [Ch4](04-authentication-guide.md) · [Ch5](05-api-integration-guide.md) |
+| POST | `/api/v1/auth/phone/start` | None | Send a code to sign in or sign up | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
+| POST | `/api/v1/auth/phone/verify` | None | Sign in, or create the account, with the code | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
 | POST | `/api/v1/auth/recovery/phone/request` | None | Recovery: send a code to the new number | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
 | POST | `/api/v1/auth/recovery/phone/verify` | None | Recovery: set the number and sign in | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |
 | POST | `/api/v1/auth/recovery/request` | None | Recovery: send a code to the email | [I-1](../frontend-integration/01-authentication.md) · [I-2](../frontend-integration/02-api-reference.md) |

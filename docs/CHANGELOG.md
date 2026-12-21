@@ -7,6 +7,20 @@
 
 ---
 
+## 2026-12-21 — One entry for signing in and signing up (Task 13)
+
+On `feature/unified-auth`; not released or deployed. Not breaking: every existing endpoint stays.
+
+- **auth-service:** new `POST /auth/phone/start` and `POST /auth/phone/verify`: signs an existing number in, creates an account
+  for a new one. User objects gain `onboarding_required`, and `email` can be `null` while it is true. Recovery and number
+  change may take a number from an unfinished sign-up less than 24 hours old. An admin can no longer edit the number of an
+  account that has no other way in (422). Migration `a6d3f9b2c8e4` drops `NOT NULL` on `auth.users.email`.
+- **shared-lib:** `user.registered` may carry `email: null`. Deploy analytics-service and notification-service first.
+- **Docs:** new `auth/UNIFIED_AUTH.md`; `frontend-integration` 01, 02, 03, 06; `frontend-handbook` 04, 05, 06, 08, 09, 15, 18,
+  22, 23; `auth/OTP_ONLY_AUTH_MIGRATION.md`, `auth/STORE_REVIEW_DEMO_ACCOUNT.md`, `architecture/00-current-state.md`.
+
+---
+
 ## 2026-12-17 — GMB photos: final edge cases (Task 9B)
 
 Local only; not committed, released or deployed. All flags stay off.

@@ -123,6 +123,9 @@ check the same rule before sending. Accounts that already have another number: �
 
 ### 2.1 Users
 
+> Since 2026-12-21 the clients use one flow for signing in and signing up, `/phone/start` and `/phone/verify`:
+> [UNIFIED_AUTH.md](UNIFIED_AUTH.md). "Register" and "Sign in" below stay for released app versions.
+
 | Flow | Calls |
 |---|---|
 | Register | `POST /register/start {name, phone}` → code by SMS → `/register/verify-otp {registration_id, channel: "phone", code}` → `/register/add-identifier {registration_id, email}` → code by email → `/register/verify-otp {…, channel: "email", code}` → `/register/complete {registration_id, device_id?, device_name?}` → tokens (200) |
@@ -202,8 +205,8 @@ Requests per IP and minute (429 `RATE_LIMITED`):
 | Limit | Endpoints |
 |---|---|
 | 5 | `/register/start`, `/register/complete` |
-| 10 | Everything that sends a code: `/register/resend-otp`, `/register/add-identifier`, `/login/otp/request`, `/recovery/request`, `/recovery/phone/request`, `/step-up/request`, `/{email,phone}/change/start` |
-| 30 | Everything that checks a code: `/register/verify-otp`, `/login/otp/verify`, `/recovery/verify`, `/recovery/phone/verify`, `/{email,phone}/change/verify` |
+| 10 | Everything that sends a code: `/register/resend-otp`, `/register/add-identifier`, `/login/otp/request`, `/phone/start`, `/recovery/request`, `/recovery/phone/request`, `/step-up/request`, `/{email,phone}/change/start` |
+| 30 | Everything that checks a code: `/register/verify-otp`, `/login/otp/verify`, `/phone/verify`, `/recovery/verify`, `/recovery/phone/verify`, `/{email,phone}/change/verify` |
 | 10 | `/google/callback`, `/apple/callback`, `/apple/link` (one shared counter) |
 | 10 / 30 | Account deletion: code requests and the public code check / all other deletion calls |
 | 5 / 10 / 5 / 20 | Admin: code requests / code checks / bootstrap / refresh |

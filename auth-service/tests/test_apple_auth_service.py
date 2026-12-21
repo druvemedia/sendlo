@@ -32,7 +32,7 @@ from app.services.apple_identity_client import (
     AppleProviderUnavailable,
     InvalidAppleCredential,
 )
-from app.services.auth_service import AuthService
+from app.services.auth_service import PLACEHOLDER_NAME, AuthService
 from app.services.credentials import compute_has_credential, has_usable_credential
 from app.services.otp_service import OtpService
 from app.services.registration_session import RegistrationSessionStore
@@ -242,7 +242,7 @@ async def test_private_relay_email_creates_a_normal_account(db_session, redis_cl
     assert user.email == relay
     identity = await UserIdentityRepository(db_session).get_for_user(user_id=user.id, provider=IdentityProvider.APPLE)
     assert identity.is_private_email is True
-    assert user.name == relay.split("@")[0]
+    assert user.name == PLACEHOLDER_NAME  # a relay address has a random local part
 
 
 @respx.mock

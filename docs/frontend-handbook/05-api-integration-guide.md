@@ -27,7 +27,9 @@ Bodies, responses, status codes and limits are in one place: the
 
 | Endpoint | Body | After success |
 |---|---|---|
-| `POST /auth/register/start` (201) | `{ name, phone }` | Code screen for the phone |
+| `POST /auth/phone/start` | `{ phone }` | Code screen: "We sent a code". Same answer for every number |
+| `POST /auth/phone/verify` | `{ phone, code, device_id?, device_name? }` | Store tokens, load `GET /me`; `onboarding_required` → onboarding, else the app |
+| *Older clients:* `POST /auth/register/start` (201) | `{ name, phone }` | Code screen for the phone |
 | `POST /auth/register/resend-otp` | `{ registration_id, channel }` | Restart the 60 s countdown |
 | `POST /auth/register/verify-otp` | `{ registration_id, channel, code }` | `add_missing_identifier` → email screen; `complete` → call `/register/complete` |
 | `POST /auth/register/add-identifier` | `{ registration_id, email }` | Code screen for the email |

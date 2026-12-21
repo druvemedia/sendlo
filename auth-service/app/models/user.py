@@ -22,20 +22,18 @@ from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
 class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     """A registered Sendlo user (Instagram creator).
 
-    Milestone 9: a row is only ever created once fully formed (see
-    `UserRepository.create_verified_user` / `AuthService.register_complete`)
-    — there is no "partially registered" user; in-progress registration lives
-    entirely in Redis (`RegistrationSessionStore`), never as a row here. That
-    is why `email` stays required while `phone` is nullable:
-    the classic OTP flow always has both identifiers verified before a row
-    exists, and Google always supplies a verified email, but only Google
-    accounts can legitimately have no phone yet.
+    Every account has at least one verified identity: a mobile number, Google
+    or Apple. Either contact can be missing at first: Google and Apple
+    accounts start without a phone, and accounts created by unified phone
+    sign-in start without an email. No email means the user has not finished
+    onboarding (`UserResponse.onboarding_required`); it is their recovery
+    credential, so the clients ask for it before anything else.
     """
 
     __tablename__ = "users"
 
     name: Mapped[str] = mapped_column(String(255), nullable=False)
-    email: Mapped[str] = mapped_column(String(255), nullable=False)
+    email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     phone: Mapped[str | None] = mapped_column(String(20), nullable=True)
     # Unused since OTP-only sign-in: nothing reads or writes it. Dropping the
     # column needs its own reviewed migration (docs/auth/OTP_ONLY_AUTH_MIGRATION.md §4).

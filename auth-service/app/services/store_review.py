@@ -4,7 +4,8 @@ Store reviewers cannot receive an SMS, so while `STORE_REVIEW_DEMO_ENABLED`
 is on, one dedicated account can sign in with a fixed code. The exception is
 as narrow as it can be:
 
-- Only the `login_phone` channel (`POST /auth/login/otp/*`). Registration,
+- Only the `login_phone` channel (`POST /auth/phone/start` and `/verify`,
+  `POST /auth/login/otp/*`). Registration,
   recovery, step-up, number/email change and account deletion keep their
   ordinary SMS codes.
 - Only the number `STORE_REVIEW_PHONE`, compared after normalization, and

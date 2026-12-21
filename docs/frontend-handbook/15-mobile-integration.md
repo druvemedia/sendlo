@@ -138,7 +138,7 @@ const cred = await AppleAuthentication.signInAsync({
   get; the backend never overwrites a profile on later sign-ins.
 - An identity token is **single-use**: never resend a body; on any failure, restart the Apple flow with a new
   nonce. Add `/auth/apple/callback` to the API client's no-refresh paths (`isBypassRefreshPath`), like
-  `/auth/login/otp/verify`.
+  `/auth/phone/start` and `/auth/phone/verify` (exactly those: `/auth/phone/change/*` must refresh).
 - Error handling: `ERR_REQUEST_CANCELED` → no-op. `401 INVALID_APPLE_CREDENTIAL` → generic "couldn't sign
   in with Apple". `409 ACCOUNT_LINK_REQUIRED` → "sign in with your existing method, then link Apple in
   Security". `422 APPLE_EMAIL_REQUIRED` → explain that an email must be shared (Settings › Apple ID › Sign

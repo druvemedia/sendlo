@@ -284,6 +284,6 @@ What genuinely remains unbuilt/unavailable within analytics, so you don't over-b
 ## 18.15 Sign-in by mobile code
 
 - **Implemented 2026-12-15** and the only way to sign in besides Google and Apple: `POST /auth/login/otp/request` and
-  `/auth/login/otp/verify`. Contract: [Authentication](../frontend-integration/01-authentication.md).
+  `/auth/login/otp/verify`; since 2026-12-21 `/auth/phone/start` and `/auth/phone/verify`, which also create accounts. Contract: [Authentication](../frontend-integration/01-authentication.md).
 - **Not implemented**: another delivery channel for the code, passkeys or an authenticator app, and a test number or fixed
   code for app-store reviewers.

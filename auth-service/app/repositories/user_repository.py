@@ -40,15 +40,14 @@ class UserRepository:
         self,
         *,
         name: str,
-        email: str,
+        email: str | None,
         phone: str | None = None,
         google_id: str | None = None,
         email_verified: bool = True,
     ) -> User:
-        """The only way a `users` row comes into existence (Milestone 9): no
-        row is ever partially created — the classic OTP flow only calls this
-        once both identifiers are verified, and Google sign-in calls it with
-        whatever Google actually supplied.
+        """The only way a `users` row comes into existence. Unified phone
+        sign-in passes no email: the user adds one right after signing in.
+        Google and Apple sign-in pass whatever the provider supplied.
 
         `email_verified` is **not** hardcoded to `True` for the Google path —
         it's passed through from Google's own `email_verified` claim, since a
@@ -60,7 +59,7 @@ class UserRepository:
             email=email,
             phone=phone,
             google_id=google_id,
-            email_verified_at=now if email_verified else None,
+            email_verified_at=now if email and email_verified else None,
             phone_verified_at=now if phone else None,
         )
         self._session.add(user)
@@ -144,6 +143,11 @@ class UserRepository:
     async def update_phone(self, user: User, *, new_phone: str) -> None:
         user.phone = new_phone
         user.phone_verified_at = datetime.now(timezone.utc)
+        await self._session.flush()
+
+    async def release_phone(self, user: User) -> None:
+        user.phone = None
+        user.phone_verified_at = None
         await self._session.flush()
 
     async def update_name(self, user: User, *, new_name: str) -> None:

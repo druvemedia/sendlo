@@ -51,10 +51,13 @@ flowchart TD
 ## 6.3 Onboarding (marketing/first-run, optional)
 
 - **APIs called**: none.
-- **Navigation**: → Login or → Register.
+- **Navigation**: → Login.
 - Purely static/marketing content — no backend dependency.
 
 ## 6.4 Register → phone code → email → email code → done
+
+> **Replaced by one entry screen (2026-12-21):** number → code → app, or → onboarding (name, email, email code) for a new
+> account. See [Authentication §3](../frontend-integration/01-authentication.md#3-sign-in-or-sign-up-mobile-number--code). Below: older clients.
 
 Flow: [Chapter 4 §4.2](04-authentication-guide.md#42-registration--otp-first-dual-identifier). Contract:
 [API reference](../frontend-integration/02-api-reference.md#registration).
@@ -70,13 +73,13 @@ Buttons show a spinner; the resend button is disabled for 60 s. Nothing here is 
 
 ## 6.5 Login
 
-- **Calls**: `POST /auth/login/otp/request`, then `POST /auth/login/otp/verify`, then `GET /auth/me`.
+- **Calls**: `POST /auth/phone/start`, then `POST /auth/phone/verify`, then `GET /auth/me`. Creates the account for a new number.
 - **State updates**: `authStore.setTokens`; seed `qk.me`.
 - **Navigation**: phone screen → code screen → the **capability check** (a route guard, not a visible screen — see
   [Chapter 14](14-navigation-guide.md)), which redirects further based on `GET /me` + `GET /instagram/status`.
 - **Errors**: inline, see [Chapter 10](10-error-handling.md).
 - **Links off this screen**: "Lost access to your number?" → `RecoverScreen`; "Sign in with Google" → Google flow →
-  `POST /google/callback`; "Create an account" → `RegisterScreen`.
+  `POST /google/callback`. There is no "Create an account".
 
 ## 6.6 Recover the account
 

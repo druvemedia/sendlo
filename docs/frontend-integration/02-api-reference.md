@@ -159,7 +159,26 @@ ACCOUNT_EXISTS` (the now verified email or phone already has an account).
 
 ---
 
-### Login
+### Sign in or sign up (added 2026-12-21, not deployed yet)
+
+Flow and rules: [§01](01-authentication.md#3-sign-in-or-sign-up-mobile-number--code).
+
+#### `POST /phone/start`
+
+No auth. 10 req / 60s per IP (`auth-otp`). `{ phone: string; }` → **`200`**, the same for every number.
+**Failure**: `422` (malformed phone), `429` (`OTP_COOLDOWN`, `OTP_DAILY_LIMIT`, or the IP limit).
+
+#### `POST /phone/verify`
+
+No auth. 30 req / 60s per IP (`auth-otp-verify`).
+`{ phone: string; code: string; device_id?: string; device_name?: string; }` → **`200`** `TokenResponse`, for the existing
+account or a new one.
+**Failure**: `401 OTP_INVALID` / `OTP_EXPIRED`, `429 OTP_ATTEMPTS_EXCEEDED`, `401 UNAUTHORIZED` (the account may not sign in),
+`409 ACCOUNT_EXISTS` (the number was never verified on its account: use recovery).
+
+---
+
+### Login (older clients)
 
 #### `POST /login/otp/request`
 

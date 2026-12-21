@@ -40,7 +40,8 @@ everywhere else; `metadata.request_id` is set on error responses (corrected 2026
 |---|---|---|---|---|
 | `id` | `string` (UUID) | no | no | Stable identity; this is the JWT `sub` claim |
 | `name` | `string` | no | **yes** — `PATCH /me` | Set at registration, editable afterward (Profile Management) |
-| `email` | `string` | no | indirectly, via `email/change/start`+`verify` | Always present — Google accounts get a verified email from Google; classic OTP accounts require it at registration |
+| `email` | `string \| null` | yes | indirectly, via `email/change/start`+`verify` | `null` only while `onboarding_required`: an account just created from a mobile number |
+| `onboarding_required` | `boolean` | no | no (derived: the account has no email) | `true`: show only the [onboarding step](01-authentication.md#31-finishing-a-new-account). Absent on older backends: treat as `false` |
 | `phone` | `string \| null` | **yes** | indirectly, via `phone/change/start`+`verify` | Null for a Google-only account that hasn't added a phone yet |
 | `avatar_url` | `string \| null` | **yes** | yes — `POST`/`DELETE /me/avatar` | Always a Sendlo-hosted MinIO URL, even when sourced from Google — see Profile Management in [§02](02-api-reference.md) |
 | `is_active` | `boolean` | no | no (no self-service deactivation endpoint) | A `false` account cannot log in (`401 Invalid credentials`, same message as any other login failure) |
@@ -54,7 +55,8 @@ everywhere else; `metadata.request_id` is set on error responses (corrected 2026
 interface User {
   id: string;
   name: string;
-  email: string;
+  email: string | null;       // null only while onboarding_required
+  onboarding_required: boolean;
   phone: string | null;
   avatar_url: string | null;
   is_active: boolean;
@@ -463,7 +465,7 @@ interface LinkClickedEvent extends BaseEvent {
 }
 interface UserRegisteredEvent extends BaseEvent {
   event_name: "user.registered";
-  user_id: string; email: string; phone: string | null;
+  user_id: string; email: string | null; phone: string | null; // no email yet when created from a mobile number
 }
 interface UserLoggedInEvent extends BaseEvent {
   event_name: "user.logged_in";

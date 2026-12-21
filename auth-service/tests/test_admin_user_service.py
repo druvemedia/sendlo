@@ -73,6 +73,20 @@ async def test_update_profile_valid_name_and_phone(db_session):
     assert updated.phone_verified_at is None
 
 
+async def test_update_profile_keeps_the_only_credential_of_an_account(db_session):
+    """No email yet: an unverified replacement number would lock the user out."""
+    service = _service(db_session)
+    user = await _make_user(db_session, email=None, phone="+919845550011")
+    for phone in ("+919845550012", "+919845550011"):  # saving the same number un-verifies it too
+        with pytest.raises(ValidationException):
+            await service.update_profile(user_id=user.id, phone=phone)
+    assert (user.phone, user.phone_verified_at is not None) == ("+919845550011", True)
+    await service.update_profile(user_id=user.id, name="New")
+
+    await UserRepository(db_session).update_email(user, new_email=_unique_email())
+    assert (await service.update_profile(user_id=user.id, phone="+919845550012")).phone == "+919845550012"
+
+
 async def test_update_profile_rejects_empty_name(db_session):
     user = await _make_user(db_session)
     service = _service(db_session)
