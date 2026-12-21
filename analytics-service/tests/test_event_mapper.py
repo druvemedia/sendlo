@@ -31,6 +31,15 @@ def test_user_registered_maps_to_auth_with_workspace():
     assert dims.source == "auth-service"
 
 
+def test_user_registered_without_an_email_is_accepted():
+    """An account created from a verified mobile number has no email yet
+    (docs/auth/UNIFIED_AUTH.md). Goes through the registry, as the consumer does."""
+    user_id = str(uuid.uuid4())
+    payload = {"event_name": "user.registered", "user_id": user_id, "email": None, "phone": "+919845550001"}
+    event = EVENT_REGISTRY["user.registered"].model_validate(payload)
+    assert map_event(event).workspace_id == user_id
+
+
 def test_user_logged_in_maps_session_entity():
     user_id, session_id = str(uuid.uuid4()), str(uuid.uuid4())
     dims = map_event(UserLoggedInEvent(user_id=user_id, session_id=session_id))

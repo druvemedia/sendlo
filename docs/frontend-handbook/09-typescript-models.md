@@ -20,7 +20,7 @@ export interface ApiEnvelope<T> { success: boolean; message: string; data: T | n
 export interface User {
   id: string;                 // UUID
   name: string;
-  email: string;
+  email: string | null;       // null only while onboarding_required
   phone: string | null;
   avatar_url: string | null;  // NEW (Profile Management) — always a Sendlo-hosted
                                // MinIO URL (under /avatars/...), never a raw Google
@@ -29,6 +29,7 @@ export interface User {
   email_verified: boolean;
   phone_verified: boolean;
   google_linked: boolean;
+  onboarding_required: boolean; // additive (2026-12-21) — show only onboarding while true; absent = false
   apple_linked: boolean;      // additive (Sign in with Apple) — treat as optional/false on older backends
   created_at: string;         // ISO 8601
 }

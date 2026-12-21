@@ -34,6 +34,9 @@ not from anything in the token.
 
 ## 2. Registration: mobile number, then email
 
+> **Older clients only. New ones use [§3](#3-sign-in-or-sign-up-mobile-number--code).** One flow signs people in and creates accounts. This one stays for
+> released app versions.
+
 There are no passwords. No `auth.users` row exists until the last step; everything before it lives in Redis under an
 opaque `registration_id` (30 minutes, `REGISTRATION_SESSION_TTL_SECONDS`).
 
@@ -72,18 +75,57 @@ sessionStorage. A stale one answers 404 `"Registration session expired or not fo
 
 Branch on `errors[0].code`, not on the message.
 
-## 3. Login: mobile number + code
+## 3. Sign in or sign up: mobile number + code
+
+> Added 2026-12-21 (`feature/unified-auth`, not deployed yet). Design: backend repository, `docs/auth/UNIFIED_AUTH.md`.
+
+```
+POST /auth/phone/start   {phone}                                 → 200, always the same answer
+POST /auth/phone/verify  {phone, code, device_id?, device_name?} → tokens
+```
+
+One screen for everyone: never ask whether someone has an account. The backend decides once the code is accepted:
+
+| The number | Answer | Do |
+|---|---|---|
+| Has an account | Tokens | `GET /me`, open the app |
+| Has none | Tokens for a new account | `GET /me` says `onboarding_required: true`: see §3.1 |
+| Is on a suspended or deleted account, or one with an open deletion request | 401 `UNAUTHORIZED` | "This number can't sign in right now." Don't call the code wrong and don't guess the reason |
+| Is on an account that never verified it | 409 `ACCOUNT_EXISTS` | Lead to [recovery](#5-account-recovery) |
+
+- A code is sent to every valid number, so "we sent a code" is always true and says nothing about an account.
+- Both calls are sent without a token. A 401 from `verify` is the answer: never refresh and repeat it.
+
+### 3.1 Finishing a new account
+
+A new account has a verified number, no email (`email: null`) and the name `"Sendlo user"`. While `GET /me` returns
+`onboarding_required: true`, show one screen and nothing else:
+
+1. `PATCH /auth/me {name}`. Leave the field empty when the name is still `"Sendlo user"`.
+2. `POST /auth/email/change/start {new_email}`. 403 `REAUTHENTICATION_REQUIRED` (signed in more than 10 minutes ago): get a
+   code with `POST /auth/step-up/request` and send it as `otp_code`.
+3. `POST /auth/email/change/verify {code}`, then `GET /me` again.
+
+409 `IDENTIFIER_IN_USE` in step 3 means the person already has an account with that email. Sign out and open recovery with
+the email filled in: it moves their number to that account and closes the empty one. Offer "Sign out" on this screen.
+
+### 3.2 The older sign-in calls
 
 ```
 POST /auth/login/otp/request {phone}                              → 200, always the same answer
 POST /auth/login/otp/verify  {phone, code, device_id?, device_name?} → tokens
 ```
 
-- `phone` in any common format; a bare national number is read as Indian. Store and show E.164.
+For released app versions. They share codes and limits with `/auth/phone/*` but never create an account:
+
 - The request answers the same whether or not the number has an account. Say "If this number has an account, we sent a
   code", never "code sent to your account".
-- A suspended or deleted account, one with an open deletion request, or a number that is on an account but was never
+- An unknown number, a suspended or deleted account, one with an open deletion request, or a number that was never
   verified, gets no code. The way in for the last is [recovery](#5-account-recovery).
+
+For both pairs:
+
+- `phone` in any common format; a bare national number is read as Indian. Store and show E.164.
 - `device_id` / `device_name` are optional and only fill the "your devices" screen. Send a stable per-install id.
 - Codes are 6 digits, valid for 5 minutes, usable once. `verify` has the same error codes as §2.1.
 
@@ -451,7 +493,9 @@ merge them and their automations"). If your product needs this, it needs a new b
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Registering: register/start
+    [*] --> Onboarding: phone/verify (new number)
+    Onboarding --> Active: email/change/verify
+    [*] --> Registering: register/start (older clients)
     Registering --> Registering: verify-otp (add_missing_identifier)
     Registering --> Active: register/complete (creates auth.users row + logs in)
     [*] --> Active: google/callback (new Google user)
@@ -466,7 +510,7 @@ stateDiagram-v2
     InstagramConnected --> InstagramDisconnected: accounts/{id}/disconnect, or token expiry
 ```
 
-`IncompleteProfile` and `InstagramDisconnected` are not real backend states/columns — they are
+`Onboarding` is `onboarding_required: true` on `GET /me`. `IncompleteProfile` and `InstagramDisconnected` are not real backend states/columns — they are
 **derived** client-side (and via the capability gate) from `email_verified` / `phone_verified` /
 `has_credential` / instagram-status, not stored as an explicit enum anywhere. Model them the same way
 in your frontend store rather than inventing a `status` field the API doesn't return.

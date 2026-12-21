@@ -413,10 +413,10 @@ class UserRegisteredEvent(BaseEvent):
     event_name: Literal["user.registered"] = "user.registered"
 
     user_id: str
-    email: str
-    # Milestone 9: a user always has an email by creation time (see
-    # AuthService), but may or may not have added a phone yet (Google-only
-    # accounts). Optional so this stays additive/non-breaking.
+    # None for an account created from a verified mobile number, which adds
+    # its email after signing in (docs/auth/UNIFIED_AUTH.md).
+    email: str | None = None
+    # None for an account created with Google or Apple.
     phone: str | None = None
 
 

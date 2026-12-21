@@ -580,3 +580,28 @@ async def test_provisioning_does_not_repair_a_restricted_review_account(db_sessi
     assert outcome.action == "refused" and "suspended" in outcome.detail
     still = (await db_session.execute(text("SELECT is_active FROM auth.users WHERE id = :i"), {"i": created.user_id})).scalar()
     assert still is False
+
+
+# ------------------------------------------------------------------
+# The unified route (docs/auth/UNIFIED_AUTH.md): the current apps use it
+# ------------------------------------------------------------------
+def test_fixed_code_works_on_the_unified_route_too(client, captured, review_on):
+    user_id = _create_user(phone=STORE_REVIEW_PHONE)
+    review_on(user_id)
+    assert client.post(f"{A}/phone/start", json={"phone": STORE_REVIEW_PHONE}).status_code == 200
+    response = client.post(f"{A}/phone/verify", json={"phone": STORE_REVIEW_PHONE, "code": FIXED})
+    assert response.status_code == 200
+    me = client.get(f"{A}/me", headers={"Authorization": f"Bearer {response.json()['data']['access_token']}"})
+    assert me.json()["data"]["id"] == str(user_id)
+    assert captured["phone"] == {}
+
+
+def test_fixed_code_never_creates_an_account_on_the_unified_route(client, captured, review_on):
+    """Flag on but the number has no account: the ordinary flow, with a random
+    code by SMS."""
+    review_on(uuid.uuid4())
+    client.post(f"{A}/phone/start", json={"phone": STORE_REVIEW_PHONE})
+    assert captured["phone"][STORE_REVIEW_PHONE] != FIXED
+    response = client.post(f"{A}/phone/verify", json={"phone": STORE_REVIEW_PHONE, "code": FIXED})
+    assert response.status_code == 401
+    assert _sql("SELECT count(*) FROM auth.users WHERE phone = :p", p=STORE_REVIEW_PHONE) == 0

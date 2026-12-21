@@ -50,10 +50,14 @@ class RegistrationStepResponse(BaseModel):
 
 
 class LoginOtpRequest(BaseModel):
+    """Also the body of `/phone/start`."""
+
     phone: str = _PHONE
 
 
 class LoginOtpVerifyRequest(BaseModel):
+    """Also the body of `/phone/verify`."""
+
     phone: str = _PHONE
     code: str = _CODE
     device_id: str | None = _DEVICE
@@ -170,7 +174,8 @@ class TokenResponse(BaseModel):
 class UserResponse(BaseModel):
     id: UUID
     name: str
-    email: str
+    # None only until an account created by `/phone/verify` adds one.
+    email: str | None
     phone: str | None
     avatar_url: str | None
     is_active: bool
@@ -186,6 +191,8 @@ class UserResponse(BaseModel):
     # Sign in with Apple (additive). Computed from `auth.user_identities`,
     # so callers pass it in explicitly — see `from_user`.
     apple_linked: bool = False
+    # The account still needs a name and a verified email.
+    onboarding_required: bool = False
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -204,6 +211,7 @@ class UserResponse(BaseModel):
             phone_verified=user.phone_verified_at is not None,
             google_linked=user.google_id is not None,
             apple_linked=apple_linked,
+            onboarding_required=user.email is None,
             created_at=user.created_at,
         )
 

@@ -118,7 +118,7 @@ Contact / Workspace model — see `03-data-architecture.md` and
 
 | Schema | Owning service | Key tables |
 |---|---|---|
-| `auth` | auth-service | `users`, `sessions`, `login_attempts`, `user_identities` (Sign in with Apple links, ADR 0009; revision `7527306e842a`), `deleted_user_tombstones` (H1, revision `f4b8d2c6a1e9`: short-lived ids of just-deleted users kept in the account-restriction snapshot) |
+| `auth` | auth-service | `users` (`email` nullable since revision `a6d3f9b2c8e4`: an account created from a mobile number has none until onboarding), `sessions`, `login_attempts`, `user_identities` (Sign in with Apple links, ADR 0009; revision `7527306e842a`), `deleted_user_tombstones` (H1, revision `f4b8d2c6a1e9`: short-lived ids of just-deleted users kept in the account-restriction snapshot) |
 | `instagram` | instagram-service | `instagram_accounts`, `oauth_states`, `message_deliveries`, `workflow_versions`, `workflow_executions`, `workflow_execution_steps`, `creator_media` |
 | `automation` | automation-service | `automations`, `workflows`, `workflow_steps`, `message_templates` |
 | `webhook` | webhook-service | `events` (doubles as transactional outbox) |

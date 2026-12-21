@@ -5,7 +5,9 @@ markers for anything the generic brief expects but this backend doesn't support 
 [Chapter 18](18-not-implemented.md) for the full explanation of each).
 
 ## Authentication
-- [ ] Registration start (name + mobile number)
+- [ ] One entry screen: mobile number → code (`/auth/phone/*`), existing and new number
+- [ ] Onboarding while `onboarding_required` (name, email, email code; step-up; `IDENTIFIER_IN_USE` → recovery; sign out)
+- [ ] Older clients only, the next five: registration start (name + mobile number)
 - [ ] Registration resend code (+ 60s cooldown UI)
 - [ ] Registration verify code (both `next_step` values; 409 `ACCOUNT_EXISTS`)
 - [ ] Registration add email (and replace a mistyped one)

@@ -8,10 +8,14 @@ plus an SMS code (Google and Apple are the alternatives), and the verified
 email address is the recovery credential. `users.password_hash` still
 exists in the database but nothing reads or writes it.
 
-Registration verifies the mobile number, then the email address. The whole
-in-progress flow lives in Redis (`RegistrationSessionStore`); a `users` row
-is only created once fully formed, by `register_complete`, which also signs
-the new user in.
+Unified sign-in (`phone_start` / `phone_verify`): one flow for new and
+existing numbers. A new number gets an account as soon as its code is
+verified; its name and email are collected afterwards, signed in. Google and
+Apple work the same way. See docs/auth/UNIFIED_AUTH.md.
+
+The older separate flows stay for released clients: `login_*`, and
+`register_*`, which keeps an in-progress registration in Redis
+(`RegistrationSessionStore`) until both number and email are verified.
 """
 
 import hashlib
@@ -76,6 +80,13 @@ INVALID_CREDENTIALS_MESSAGE = "Invalid credentials"
 PHONE_OTP = "PHONE_OTP"
 
 _PENDING_CHANGE_TTL_SECONDS = 600
+
+# Shown until the user enters a name. Never empty: released clients take the
+# first letter of it.
+PLACEHOLDER_NAME = "Sendlo user"
+# How long a number can still be moved off an account that never got further
+# than verifying it (see `_release_unfinished_sign_up`).
+_UNFINISHED_SIGN_UP_MAX_AGE = timedelta(hours=24)
 
 # Sign in with Apple — stable, documented error codes (`errors[0].code`).
 ACCOUNT_LINK_REQUIRED = "ACCOUNT_LINK_REQUIRED"
@@ -344,6 +355,15 @@ class AuthService:
         per day, and a lockout would let anyone block someone else's number."""
         normalized = normalize_phone(phone)
         user = await self._users.get_by_phone(normalized)
+        await self._check_login_code(user, normalized, code, ip_address)
+        return await self._finish_phone_sign_in(
+            user, normalized, ip_address=ip_address,
+            device_id=device_id, device_name=device_name, user_agent=user_agent,
+        )
+
+    async def _check_login_code(
+        self, user: User | None, normalized: str, code: str, ip_address: str | None
+    ) -> None:
         try:
             await self._otp.verify(channel="login_phone", identifier=normalized, code=code)
         except AppException as exc:
@@ -351,6 +371,18 @@ class AuthService:
             await self._record_failed_login(user, normalized, ip_address, reason)
             await self._store_review.record_failure(normalized_phone=normalized, reason=reason)
             raise
+
+    async def _finish_phone_sign_in(
+        self,
+        user: User | None,
+        normalized: str,
+        *,
+        ip_address: str | None,
+        device_id: str | None,
+        device_name: str | None,
+        user_agent: str | None,
+    ) -> TokenResponse:
+        """The caller has checked the code for `normalized`."""
         if not self._may_sign_in_by_phone(user):
             # Suspended, or the number moved, after the code was sent.
             await self._record_failed_login(user, normalized, ip_address, "not_allowed")
@@ -365,6 +397,64 @@ class AuthService:
             user, login_method=PHONE_OTP, ip_address=ip_address,
             device_id=device_id, device_name=device_name, user_agent=user_agent,
         )
+
+    # ------------------------------------------------------------------
+    # Unified sign-in with a mobile number (new and existing accounts)
+    # ------------------------------------------------------------------
+    async def phone_start(self, *, phone: str, ip_address: str | None = None) -> None:
+        """Always sends a code, so the answer says nothing about whether the
+        number has an account. Same purpose as `login_request_otp`, so the
+        limits are shared: calling both gains nothing."""
+        normalized = normalize_phone(phone)
+        user = await self._users.get_by_phone(normalized)
+        review_code = await self._store_review.code_for(normalized_phone=normalized, user=user)
+        await self._otp.request(
+            channel="login_phone", identifier=normalized, ip_address=ip_address,
+            deliver=review_code is None, preset_code=review_code,
+        )
+
+    async def phone_verify(
+        self,
+        *,
+        phone: str,
+        code: str,
+        ip_address: str | None = None,
+        device_id: str | None = None,
+        device_name: str | None = None,
+        user_agent: str | None = None,
+    ) -> TokenResponse:
+        """Sign in the account that has this number, or create one."""
+        normalized = normalize_phone(phone)
+        await self._check_login_code(await self._users.get_by_phone(normalized), normalized, code, ip_address)
+
+        # From here on the caller has proven the number is theirs. A deleted
+        # account still holds its number, so it is refused, not replaced.
+        user = await self._users.get_by_phone(normalized, include_deleted=True)
+        if user is None:
+            user = await self._create_phone_user(normalized)
+        if self._may_sign_in(user) and user.phone_verified_at is None:
+            # Typed in by an admin, never confirmed: not proof of ownership
+            # of the account. Its email is (account recovery).
+            raise _conflict(
+                ACCOUNT_EXISTS,
+                "An account with this phone number exists but the number was never verified. Recover it by email.",
+            )
+        return await self._finish_phone_sign_in(
+            user, normalized, ip_address=ip_address,
+            device_id=device_id, device_name=device_name, user_agent=user_agent,
+        )
+
+    async def _create_phone_user(self, normalized: str) -> User:
+        try:
+            async with self._users.savepoint():
+                user = await self._users.create_verified_user(name=PLACEHOLDER_NAME, email=None, phone=normalized)
+        except IntegrityError:
+            # Another request created the account meanwhile: use that one,
+            # subject to the same checks as any existing account.
+            return await self._users.get_by_phone(normalized, include_deleted=True)
+        await self._publish(UserRegisteredEvent(user_id=str(user.id), email=None, phone=user.phone))
+        logger.info("user.registered", extra={"user_id": str(user.id)})
+        return user
 
     async def _sign_in(
         self,
@@ -475,13 +565,39 @@ class AuthService:
         number. Only reveals that a number is taken to someone who holds it."""
         message = "An account with this phone number already exists"
         owner = await self._users.get_by_phone(phone, include_deleted=True)
-        if owner is not None and owner.id != user.id:
-            raise _conflict(IDENTIFIER_IN_USE, message)
+        held_by_other = owner is not None and owner.id != user.id
         try:
             async with self._users.savepoint():
+                if held_by_other and not await self._release_unfinished_sign_up(owner.id, phone):
+                    raise _conflict(IDENTIFIER_IN_USE, message)
                 await self._users.update_phone(user, new_phone=phone)
         except IntegrityError as exc:
             raise _conflict(IDENTIFIER_IN_USE, message) from exc
+        if held_by_other:
+            # Commits, so only once the savepoint is done.
+            await self._sessions.revoke_all_for_user(owner.id)
+            logger.info("auth.unfinished_sign_up_closed", extra={"closed_user_id": str(owner.id)})
+
+    async def _release_unfinished_sign_up(self, owner_id: uuid.UUID, phone: str) -> bool:
+        """Someone whose account has no number signs in by phone and gets a
+        new, empty account; they then prove their old account and want the
+        number on it. Allowed only while the number is the new account's sole
+        credential (so whoever verified it is its owner), the account never
+        got an email, and it is recent. The account is closed, not erased."""
+        owner = await self._users.get_locked_by_id(owner_id)
+        if (
+            owner is None
+            or owner.phone != phone
+            or not self._may_sign_in_by_phone(owner)
+            or owner.email is not None
+            or owner.google_id is not None
+            or await self._identities.has_any_for_user(owner.id)
+            or datetime.now(timezone.utc) - owner.created_at > _UNFINISHED_SIGN_UP_MAX_AGE
+        ):
+            return False
+        await self._users.release_phone(owner)
+        await self._users.soft_delete(owner)
+        return True
 
     def _reject_if_inactive(self, user: User) -> None:
         """Admin Control Plane project: the one shared check every
@@ -721,10 +837,10 @@ class AuthService:
         given_name: str | None,
         family_name: str | None,
     ) -> User:
-        # `users.email` is required, so a brand-new account needs a usable
-        # email — and since it becomes the account's verified email, only
-        # one Apple itself asserts as verified (a private-relay address
-        # counts: Apple verifies those too).
+        # A brand-new account needs a usable email: without one we could not
+        # tell that the person already has an account. Since it becomes the
+        # account's verified email, only one Apple itself asserts as verified
+        # counts (a private-relay address does: Apple verifies those too).
         if apple_identity.email is None or not apple_identity.email_verified:
             raise ValidationException(
                 _APPLE_EMAIL_REQUIRED_MESSAGE,
@@ -749,7 +865,9 @@ class AuthService:
             await self._revoke_apple_token_quietly(grant.refresh_token, client_id=apple_identity.audience)
             raise InvalidAppleCredential()
 
-        name = _apple_display_name(given_name, family_name) or normalized_email.split("@", 1)[0]
+        # The local part of a relay address is random, so it is no name.
+        fallback_name = PLACEHOLDER_NAME if apple_identity.is_private_email else normalized_email.split("@", 1)[0]
+        name = _apple_display_name(given_name, family_name) or fallback_name
         try:
             async with self._users.savepoint():
                 user = await self._users.create_verified_user(

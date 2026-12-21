@@ -230,6 +230,13 @@ import {
 const BASE = env.authApiUrl;
 
 export const auth = {
+  phoneStart: (input: { phone: string }) =>
+    apiRequest<null>(BASE, "/auth/phone/start", { method: "POST", body: input, auth: false }),
+
+  phoneVerify: (input: { phone: string; code: string; device_id?: string; device_name?: string }) =>
+    apiRequest<TokenResponse>(BASE, "/auth/phone/verify", { method: "POST", body: input, auth: false }),
+
+  // register* and *LoginCode below: older clients only (01-authentication.md §3).
   registerStart: (input: { name: string; phone: string }) =>
     apiRequest<RegistrationStep>(BASE, "/auth/register/start", { method: "POST", body: input, auth: false }),
 

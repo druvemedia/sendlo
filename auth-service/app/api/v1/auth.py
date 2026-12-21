@@ -82,7 +82,7 @@ def _client_ip(request: Request) -> str | None:
 
 
 # ------------------------------------------------------------------
-# Registration (mobile number first, then email)
+# Registration, mobile number first, then email (released clients)
 # ------------------------------------------------------------------
 @router.post(
     "/register/start",
@@ -161,7 +161,41 @@ async def register_complete(
 
 
 # ------------------------------------------------------------------
-# Sign-in
+# Unified sign-in with a mobile number: new and existing accounts
+# ------------------------------------------------------------------
+@router.post("/phone/start", dependencies=[Depends(otp_rate_limit)])
+async def phone_start(
+    payload: LoginOtpRequest,
+    request: Request,
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    """Text a code to any valid number. Says nothing about whether the number
+    has an account."""
+    await auth_service.phone_start(phone=payload.phone, ip_address=_client_ip(request))
+    return success_response(message="Verification code sent")
+
+
+@router.post("/phone/verify", dependencies=[Depends(otp_verify_rate_limit)])
+async def phone_verify(
+    payload: LoginOtpVerifyRequest,
+    request: Request,
+    auth_service: AuthService = Depends(get_auth_service),
+) -> dict:
+    """Signs in the account with this number, or creates one. A new account
+    has `onboarding_required: true` in `/auth/me`."""
+    tokens: TokenResponse = await auth_service.phone_verify(
+        phone=payload.phone,
+        code=payload.code,
+        ip_address=_client_ip(request),
+        device_id=payload.device_id,
+        device_name=payload.device_name,
+        user_agent=request.headers.get("user-agent"),
+    )
+    return success_response(message="Login successful", data=tokens.model_dump())
+
+
+# ------------------------------------------------------------------
+# Sign-in, existing accounts only (released clients)
 # ------------------------------------------------------------------
 @router.post("/login/otp/request", dependencies=[Depends(otp_rate_limit)])
 async def login_request_otp(

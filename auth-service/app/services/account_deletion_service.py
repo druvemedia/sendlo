@@ -239,6 +239,8 @@ class AccountDeletionService:
     def _reverification_target(user: User) -> tuple[Channel, str]:
         if user.phone is not None and user.phone_verified_at is not None:
             return "deletion_phone", user.phone
+        if user.email is None:
+            raise UnauthorizedException("This account has no verified mobile number or email")
         return "deletion_email", user.email
 
     async def request_reverification_otp(self, *, user_id: uuid.UUID, ip_address: str | None) -> dict[str, str]:
