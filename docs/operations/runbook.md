@@ -735,9 +735,18 @@ off by default).
 **Release order.** Each step needs its own approval.
 
 1. Migrations from the new images: gmb `d7b4e2f9a1c6`, review `a6c1e8d3b5f7`. Both only add; the old code ignores them.
-2. gmb-service with all its workers, then review-service and analytics-service, flag off. auth-service and admin-service too:
-   they check that every worker listed in `sendlo_shared.account_restriction_workers` runs.
-3. Start `gmb-performance-worker` (idle while the flag is off). While it is missing, account deletion refuses to start.
+2. gmb-service, all its workers and `gmb-performance-worker` together (the new worker idles while the flag is off), then
+   review-service and analytics-service, flag off. auth-service, admin-service and `account-deletion-worker` aren't part of
+   this step: Task 16 changes none of their code.
+3. Which gmb workers must report before an account deletion is decided by the caller, not by gmb-service. auth-service (before
+   it accepts a deletion request) and admin-service with `account-deletion-worker` (before they delete) compare gmb's answer
+   with their own copy of `REQUIRED_WORKERS` in `sendlo_shared.account_restriction_workers`.
+   - Builds from before Task 16, which production runs until they are rebuilt, don't know `performance_sync_worker`. They
+     neither wait for it nor check it, so deletions carry on as before whether or not `gmb-performance-worker` runs.
+   - Builds with Task 16's shared library require it. Until `gmb-performance-worker` has a fresh, ready row in
+     `gmb.account_restriction_worker_status`, auth-service refuses deletion requests and admin-service refuses deletions.
+   - Rebuild auth-service, admin-service and `account-deletion-worker` only once that row is there, each with its own
+     approval, and before the flag goes on, so that deletions also wait for this worker.
 4. After the legal review: `GMB_ANALYTICS_ENABLED=true`, restart gmb-service and `gmb-performance-worker`.
 5. Compare one location with Google's own dashboard for the same dates (last 7 days, up to "data through").
 6. Website, then the mobile app (needs a new store build: `react-native-svg` is native code).
@@ -761,7 +770,8 @@ SELECT count(*) FROM gmb.gmb_performance_daily WHERE expires_at < now() - interv
 approval; Google returns the data again at the next sync).
 
 **Roll back:** deploy the previous images and leave the columns and tables. A downgrade of the review migration loses the links
-owners made and the recorded QR sources.
+owners made and the recorded QR sources. Once auth-service and admin-service run the new list, roll them back before
+gmb-service: an older gmb-service doesn't report `performance_sync_worker`, and they would refuse every deletion.
 
 **No Instagram figures since 31 August 2026:** [cause and repair](../analytics/INSTAGRAM_EVENT_GAP.md).
 

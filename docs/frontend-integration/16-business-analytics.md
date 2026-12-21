@@ -38,6 +38,12 @@ them calls Google or Meta.
 `404`: unknown, not enabled or someone else's `location_id` (they can't be told apart). `422`: invalid dates or period.
 `429`: more than `GMB_ANALYTICS_RATE_LIMIT_PER_MINUTE` (120) gmb requests in a minute.
 
+**Google profile figures switched off** (`GMB_ANALYTICS_ENABLED` false): `google_performance_enabled` is `false` and every
+location's `performance` is `unavailable` with reason `feature_disabled`; performance and keywords then only say
+`unavailable`. Reviews, posts, automation, insights and the review summary work as usual. The website and the app ask
+for neither performance nor keywords then, leave out the Google profile figures and say once that they aren't switched
+on yet, instead of "no data for these dates" on every card.
+
 ## A metric
 
 Every figure in `metrics` has this shape:
