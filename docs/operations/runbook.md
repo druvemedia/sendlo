@@ -23,7 +23,7 @@ Related: [configuration reference](configuration-reference.md) ·
 | Infrastructure | 4 | `postgres` (16-alpine), `redis` (7-alpine, AOF on), `rabbitmq` (3.13-management), `minio` (pinned release) |
 | Edge | 1 | `nginx` (1.27-alpine). The only port published in production mode: `${NGINX_HTTP_PORT:-8010}:80` |
 | HTTP APIs | 12 | `auth-service`, `instagram-service`, `automation-service`, `webhook-service`, `payment-service`, `analytics-service`, `admin-service`, `usage-service`, `notification-service`, `gmb-service`, `whatsapp-service`, `review-service` |
-| Workers | 35 | Listed with roles in [00-current-state §5](../architecture/00-current-state.md#5-background-workers) |
+| Workers | 36 | Listed with roles in [00-current-state §5](../architecture/00-current-state.md#5-background-workers) |
 
 - Every API container runs `uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers
   --forwarded-allow-ips=<loopback and private ranges>` (each service's `Dockerfile`). Read §6.3 before relying on client IPs.
@@ -79,7 +79,7 @@ Migration heads at `ee0f90d` (parsed from `alembic/versions/*.py`; every service
 | automation-service | 11 | `d3a6f8c2b715` |
 | gmb-service | 35 | `f7c2a9d4e1b6` (GMB-AUTOFIX-P2, additive; parent `e4d1b6c3a5f8`) |
 | instagram-service | 19 | `e8f2a4c6b910` |
-| notification-service | 6 | `c3d8f6a1b524` |
+| notification-service | 11 | `c9a4d7e2f6b8` (Unified Notifications Phase 0, 2026-12-22, local branch `feature/unified-notifications`; production was at `f4d9a2b6e5c1` on 2026-12-22) |
 | payment-service | 12 | `a4c8e1f9d372` |
 | review-service | 16 | `b5d8f2a91c47` |
 | usage-service | 1 | `a1f4c8e2b6d3` |

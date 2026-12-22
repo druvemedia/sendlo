@@ -382,20 +382,23 @@ Do **not** send:
 - an **Expo push token** (`ExponentPushToken[…]` from `getExpoPushTokenAsync()`), or
 - an **FCM token obtained on iOS** (for example React Native Firebase `messaging().getToken()` on iOS).
 
-The server stores `credential` as an opaque JSON object without validating its contents, so a wrong token
-type is accepted at registration (`200`). It only fails at send time, when APNs rejects it and the server
-marks the device `is_valid=false` with no signal back to the app.
+Since Unified Notifications Phase 0 (2026-12-22) the server validates the token format per platform and
+answers `422` for a wrong shape (an Expo push token, an FCM token sent as `IOS`, extra keys). See
+[integration ch11](../frontend-integration/11-notification-service.md) for the exact rules.
 
 Firebase still has a supporting role on mobile (FCM transport on Android, Crashlytics, Analytics, Remote
 Config). Sendlo Auth stays the only primary sign-in; there is no Firebase Auth integration in the backend.
 
 Other rules:
-- `APNS_USE_SANDBOX` (server, default `true`) selects `api.sandbox.push.apple.com`. TestFlight and App
-  Store builds produce production-environment tokens, so the server must run with `false` for them. A
-  sandbox/production mismatch also fails silently at send time. Agree the value with backend per
-  environment.
+- Send `apns_environment` with every iOS registration: `"sandbox"` from development / dev-client builds,
+  `"production"` from TestFlight and App Store builds. The server then picks the matching APNs host per
+  device. Without it the server's `APNS_USE_SANDBOX` (default `true`) decides, and a mismatch invalidates
+  the token at the first send.
+- Android: create the notification channel `sendlo_default` (server `FCM_ANDROID_CHANNEL_ID`); pushes
+  are sent to it with high priority.
 - Re-register on every launch/foreground: it's an upsert keyed on `(user, device_id)`.
-- **On logout, call `DELETE /notifications/device-tokens/{id}` before `POST /auth/logout`.** The delete
+- **On logout, call `DELETE /notifications/device-tokens/{id}` before `POST /auth/logout`** (find `{id}`
+  with `GET /notifications/device-tokens` by your `device_id` if you did not keep it). The delete
   needs a valid access token, and auth-service's logout does not touch device tokens. Skipping this keeps
   sending the previous user's notifications to the device.
 - Push delivery is **not live in any environment** yet (no APNs/FCM credentials provisioned; see

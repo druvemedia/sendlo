@@ -135,7 +135,8 @@ leaves `push`/`in_app`/`sms` exactly as they were, never resets them to defaults
 
 | | |
 |---|---|
-| **Body** | `{ "platform": "IOS" \| "ANDROID" \| "WEB", "device_id": string, "credential": { ... } }` |
+| **Body** | `{ "platform": "IOS" \| "ANDROID" \| "WEB", "device_id": string, "credential": { ... }, "apns_environment"?: "sandbox" \| "production", "app_version"?: string }` |
+| **Rate limit** | 10 registrations per minute per user (`NOTIFICATION_DEVICE_REGISTER_RATE_LIMIT_PER_MINUTE`) → `429` |
 
 `credential`'s shape depends on `platform` — this is the exact payload each native/web SDK gives you,
 passed through opaquely:
@@ -150,9 +151,25 @@ type DeviceCredential =
 > **Native tokens only (added 2026-10-12).** iOS delivery goes **directly to APNs** and Android to FCM
 > HTTP v1 (`app/providers/apns.py`, `fcm_android.py`); there is no Expo-push or FCM-for-iOS path. Send the
 > raw APNs token for `IOS` and the FCM registration token for `ANDROID`. In Expo that is
-> `getDevicePushTokenAsync()`, **not** `getExpoPushTokenAsync()`. The server does not validate the
-> `credential` contents, so a wrong token type is accepted here and only fails, silently, at send time.
+> `getDevicePushTokenAsync()`, **not** `getExpoPushTokenAsync()`.
 > See [handbook ch15 §15.9](../frontend-handbook/15-mobile-integration.md#159-push-notifications-which-token-to-register).
+
+> **Validation (Unified Notifications Phase 0, 2026-12-22).** The request is now checked strictly and
+> answers `422` (the message never echoes the token) when:
+> - `device_id` is not 1–255 characters of `A–Z a–z 0–9 . _ : -`;
+> - IOS `device_token` is not 64–200 hex characters (an Expo push token is rejected);
+> - ANDROID `registration_token` is not 20–4096 characters of `A–Z a–z 0–9 _ : - .`;
+> - WEB `endpoint` is not `https` on a browser push service (FCM, Mozilla, Windows, Apple), or `keys` is missing;
+> - `credential` has any other key, or `apns_environment` is sent for a non-IOS platform.
+>
+> Send `apns_environment` on iOS: `"sandbox"` from development / dev-client builds, `"production"`
+> from TestFlight and App Store builds. Without it the server's `APNS_USE_SANDBOX` decides, and a
+> mismatch invalidates the token at the first send.
+>
+> One physical token belongs to one account: registering a token that another account (or another
+> `device_id`) holds switches the older registration off. A user keeps at most 10 devices; the least
+> recently seen is removed first. When every session of a user is revoked (`SESSIONS_REVOKED`, phone
+> change), all their devices are switched off; register again on the next launch.
 
 Re-registering the same `(your JWT's user, device_id)` **upserts in place** — call this again whenever a
 token rotates (APNs/FCM tokens do rotate) rather than trying to delete-then-recreate; the server also
@@ -166,11 +183,17 @@ re-read the secret it just submitted:
   "data": {
     "id": "d2faedb0-1feb-4e7c-9b61-ce559269ae73",
     "platform": "IOS", "device_id": "iphone-15-abc123",
-    "is_valid": true, "last_used_at": null,
+    "is_valid": true, "apns_environment": "production", "app_version": "1.0.1",
+    "last_used_at": null, "last_seen_at": "2026-08-19T07:49:02.993379Z",
     "created_at": "2026-08-19T07:49:02.993379Z"
   }
 }
 ```
+
+### `GET /notifications/device-tokens` — list my devices (Phase 0, 2026-12-22)
+
+Returns the caller's own devices, valid or not, in the same shape as above (never `credential`).
+Use it to find your own row by `device_id`, for example to `DELETE` it before logging out.
 
 ### `DELETE /notifications/device-tokens/{device_token_id}`
 
