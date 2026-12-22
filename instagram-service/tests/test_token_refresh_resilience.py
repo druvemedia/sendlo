@@ -137,6 +137,10 @@ class RecordingPublisher:
     def of(self, account) -> list[tuple[bool, bool]]:
         return [(e.connected, e.token_expired) for e in self.events if e.user_id == str(account.user_id)]
 
+    def reasons(self, account) -> list[tuple[str | None, str | None]]:
+        # Unified Notifications Phase 1: which account and why, so a consumer can tell a change from a replay.
+        return [(e.instagram_account_id, e.reason) for e in self.events if e.user_id == str(account.user_id)]
+
 
 class Gate:
     async def restricted_set(self):
@@ -323,6 +327,7 @@ async def test_a_refresh_after_a_temporary_failure_succeeds(meta, published, clo
     assert renewed.access_token == f"{account.access_token}+1" and renewed.connected is True
     assert renewed.token_expires_at > account.token_expires_at + timedelta(days=40)
     assert published.of(account) == [(True, False)]
+    assert published.reasons(account) == [(str(account.id), "token_refreshed")]
     assert await retry_state(account) is None
 
 
@@ -354,6 +359,7 @@ async def test_confirmed_rejections_ask_the_creator_to_reconnect(meta, published
     assert now.connected is False
     assert now.access_token == account.access_token  # the row is kept for the reconnect
     assert published.of(account) == [(False, True)]
+    assert published.reasons(account) == [(str(account.id), "token_refresh_failed")]
     mapping = await worker.redis_client.get_json(instagram_account_cache_key(account.instagram_user_id))
     assert mapping["connected"] is False
 

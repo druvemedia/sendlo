@@ -172,7 +172,7 @@ in `admin.admin_sessions` in the same transaction. Not exercised against a real 
 | `watermark_events` · `WATERMARK_EVENTS_QUEUE` | `watermark-cache-consumer` (instagram) | `entitlement.changed`, `plan.free_changed` |
 | `usage_events` · `USAGE_EVENTS_QUEUE` | `usage-event-consumer` (usage) | `automation.matched`, `dm.sent`, `public_reply.sent` |
 | `analytics-service.raw_events` · `EVENT_CONSUMER_QUEUE` | `analytics-event-consumer` (analytics) | 28 keys: `SUBSCRIBED_EVENT_NAMES` in `analytics-service/app/services/event_mapper.py` (no `review.*`, `gmb.*` or `whatsapp_*`) |
-| `notification_events` · `NOTIFICATION_EVENTS_QUEUE` | `notification-event-consumer` (notification) | 17 keys: `ROUTING_KEYS` in `notification-service/app/workers/notification_event_consumer.py` |
+| `notification_events` · `NOTIFICATION_EVENTS_QUEUE` | `notification-event-consumer` (notification) | 22 keys: `ROUTING_KEYS` in `notification-service/app/workers/notification_event_consumer.py` |
 | `whatsapp_inbound_events` · `WHATSAPP_INBOUND_QUEUE` | `whatsapp-inbound-consumer` (whatsapp) | `whatsapp_message.received`, `whatsapp_message.status_updated` |
 | `gmb_review_discovered_events` · `GMB_REVIEW_DISCOVERED_QUEUE` | **none.** Declared and bound by `gmb-review-sync-worker` "for a future consumer" | `gmb.review.discovered` |
 
@@ -196,6 +196,7 @@ Events published with **no bound queue**, which the broker drops as unroutable: 
 | `instagram-service` | `instagram_account.*`, `instagram_status.changed`, `dm.sent`, `public_reply.sent`, `workflow_step.*`, `workflow.completed`, `follow_gate.checked` | Direct publish from services/workers |
 | `automation-service` | `automation.matched` (comment-consumer), `workflow.published` (API) | Direct publish |
 | `gmb-service` `gmb-review-sync-worker` | `gmb.review.discovered`, `gmb.status.changed` | Direct publish |
+| `gmb-service` `gmb-event-publisher` | `gmb.reply.published`, `gmb.post.published`, `gmb.post.failed` | Transactional outbox (`gmb.gmb_event_outbox`) |
 
 ## 5. Health signals
 

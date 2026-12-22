@@ -23,6 +23,7 @@ from app.repositories.gmb_account_repository import GmbAccountRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.workers.post_schedule_worker import build_schedule_service
 from tests.image_test_utils import make_image, make_store, settings_with
+from tests.outbox_test_utils import delete_outbox_for_location
 
 PUBLIC_BASE = "https://sendlo.one/gmb-post-images"
 JPEG = make_image(1200, 800)  # noisy, well above Google's 10,240-byte floor
@@ -175,6 +176,7 @@ async def insert_schedule(session, seeded: Seeded, *, minutes_ago: float = 1, st
 
 async def cleanup(session, *seeded: Seeded) -> None:
     for s in seeded:
+        await delete_outbox_for_location(session, s.location_id)  # schedule outcomes (Unified Notifications Phase 1)
         await session.execute(delete(GmbPostSchedule).where(GmbPostSchedule.gmb_location_id == s.location_id))
         await session.execute(delete(GmbPostGenerationAttempt).where(GmbPostGenerationAttempt.gmb_location_id == s.location_id))
         await session.execute(delete(GmbBusinessContext).where(GmbBusinessContext.gmb_location_id == s.location_id))

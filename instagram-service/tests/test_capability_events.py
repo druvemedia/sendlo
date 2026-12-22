@@ -56,6 +56,9 @@ async def test_connect_publishes_connected_true(db_session):
     assert status_events[0].user_id == str(user_id)
     assert status_events[0].connected is True
     assert status_events[0].token_expired is False
+    # Unified Notifications Phase 1: which account, and that this is a real connect (not a replay).
+    assert status_events[0].instagram_account_id == str(account.id)
+    assert status_events[0].reason == "oauth_connected"
 
 
 async def test_disconnect_publishes_connected_false(db_session):
@@ -71,6 +74,8 @@ async def test_disconnect_publishes_connected_false(db_session):
     status_events = events.status_events()
     assert len(status_events) == 1
     assert status_events[0].connected is False
+    assert status_events[0].reason == "user_disconnected"
+    assert status_events[0].instagram_account_id == str(account.id)
 
 
 async def test_connect_with_expired_token_publishes_token_expired_true(db_session):
@@ -85,7 +90,7 @@ async def test_connect_with_expired_token_publishes_token_expired_true(db_sessio
     # and re-triggering the publish path the same way a future token-refresh
     # worker would (out of scope for this milestone).
     account.token_expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
-    await service._publish_instagram_status_changed(account)  # noqa: SLF001 - exercising the real method directly
+    await service._publish_instagram_status_changed(account, reason="oauth_connected")  # noqa: SLF001 - exercising the real method directly
 
     status_events = events.status_events()
     assert status_events[-1].token_expired is True

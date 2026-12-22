@@ -25,15 +25,26 @@ from app.core.notification_links import ROUTE_MAP
 from app.models.enums import Channel, DeliveryStatus, PreferenceTier, TriggerType
 from app.models.notification_delivery import NotificationDelivery
 from app.repositories.device_token_repository import DeviceTokenRepository
+from app.repositories.notification_condition_state_repository import NotificationConditionStateRepository
 from app.repositories.notification_delivery_repository import NotificationDeliveryRepository
 from app.repositories.notification_preference_repository import NotificationPreferenceRepository
 from app.repositories.notification_rule_repository import NotificationRuleRepository
 from app.repositories.notification_template_repository import NotificationTemplateRepository
 from app.repositories.notification_template_version_repository import NotificationTemplateVersionRepository
 from app.repositories.purged_subject_repository import PurgedSubjectRepository
+from app.services.event_notifications import (
+    COLLAPSE_KEYS,
+    CONDITION_FIELDS,
+    CONDITION_TRANSITIONS,
+    EVENT_EXTRACTORS,
+    EVENT_GATES,
+    NOTIFY_ON_ACTIVATION,
+    matches_condition,
+)
 from app.services.scheduled_checks import ScheduledCheckHit
 from sendlo_shared.event_bus import BaseEvent, WorkflowStepFailedEvent
 from sendlo_shared.logging import get_logger
+from sendlo_shared.utils import utcnow
 
 logger = get_logger("notification-service.rules_engine_service")
 
@@ -61,6 +72,8 @@ def _extract_workflow_step_failed_variables(event: WorkflowStepFailedEvent, sett
 
 _VARIABLE_EXTRACTORS: dict[str, _VariableExtractor] = {
     "workflow_step.failed": _extract_workflow_step_failed_variables,
+    # Unified Notifications Phase 1 — see `app/services/event_notifications.py`.
+    **EVENT_EXTRACTORS,
 }
 
 # Per-`trigger_source` condition matchers (plan §5's `NotificationRule.
@@ -69,7 +82,10 @@ _VARIABLE_EXTRACTORS: dict[str, _VariableExtractor] = {
 # no condition); a `trigger_source` with no registered matcher fails
 # closed if a rule ever sets a condition on it, rather than silently
 # matching everything.
-_CONDITION_MATCHERS: dict[str, Callable[[BaseEvent, dict], bool]] = {}
+_CONDITION_MATCHERS: dict[str, Callable[[BaseEvent, dict], bool]] = {
+    # Unified Notifications Phase 1: field equality / membership on an allowlisted set of fields per event.
+    source: matches_condition for source in CONDITION_FIELDS
+}
 
 
 def _matches_condition(event: BaseEvent, trigger_source: str, condition: dict) -> bool:
@@ -98,8 +114,11 @@ class RulesEngineService:
         preference_repo: NotificationPreferenceRepository,
         device_token_repo: DeviceTokenRepository,
         purged_subject_repo: PurgedSubjectRepository | None = None,
+        condition_state_repo: NotificationConditionStateRepository | None = None,
     ) -> None:
         self._settings = settings
+        # Unified Notifications Phase 1: same session (and so the same transaction) as the deliveries.
+        self._conditions = condition_state_repo or NotificationConditionStateRepository(delivery_repo.session)
         self._rules = rule_repo
         # H1 / M-1: defaults to the delivery repository's session, so the guard can never be left out and always runs
         # in the same transaction as the delivery it protects.
@@ -128,6 +147,20 @@ class RulesEngineService:
             )
             return
 
+        # Unified Notifications Phase 1: events that must never notify anyone (first-sync backfill, a replay,
+        # an abandoned checkout, a failed sign-in, ...) stop here, before any state is touched.
+        gate = EVENT_GATES.get(event.event_name)
+        if gate is not None and not gate(event, utcnow()):
+            logger.info(
+                "rules_engine_service.event_not_notifiable",
+                extra={"event_name": event.event_name, "event_id": event.event_id},
+            )
+            return
+
+        # Condition state is recorded even when no rule is enabled, so enabling one later does not
+        # announce a condition that was already open.
+        activated = await self._apply_condition(event, recipient_user_id)
+
         rules = await self._rules.list_enabled_for_trigger(
             trigger_type=TriggerType.EVENT, trigger_source=event.event_name
         )
@@ -139,16 +172,41 @@ class RulesEngineService:
         for rule in rules:
             if rule.condition and not _matches_condition(event, rule.trigger_source, rule.condition):
                 continue
+            required_condition = NOTIFY_ON_ACTIVATION.get(rule.notification_key)
+            if required_condition is not None and required_condition not in activated:
+                logger.info(
+                    "rules_engine_service.condition_already_open",
+                    extra={"notification_key": rule.notification_key, "event_id": event.event_id},
+                )
+                continue
+            # Burst control / idempotency beyond the event id (see `event_notifications.COLLAPSE_KEYS`).
+            collapse = COLLAPSE_KEYS.get(rule.notification_key)
+            triggering_event_id = collapse(event) if collapse is not None else event.event_id
 
             for channel_value in rule.channels:
                 await self._dispatch_channel_for_recipient(
                     rule_notification_key=rule.notification_key,
                     channel=Channel(channel_value),
                     recipient_user_id=recipient_user_id,
-                    triggering_event_id=event.event_id,
+                    triggering_event_id=triggering_event_id,
                     correlation_id=event.correlation_id,
                     variables=variables,
                 )
+
+    async def _apply_condition(self, event: BaseEvent, recipient_user_id: uuid.UUID) -> set[str]:
+        """Unified Notifications Phase 1: the condition this event opens or closes, if any. Returns the
+        condition keys this event turned from resolved to unresolved (at most one)."""
+        transition = CONDITION_TRANSITIONS.get(event.event_name)
+        update = transition(event) if transition is not None else None
+        if update is None:
+            return set()
+        if await self._purged_subjects.is_purged(recipient_user_id):
+            return set()  # nothing is ever written for a deleted account
+        opened = await self._conditions.apply(
+            user_id=recipient_user_id, condition_key=update.condition_key, subject_key=update.subject_key,
+            active=update.active, occurred_at=event.occurred_at,
+        )
+        return {update.condition_key} if opened else set()
 
     async def handle_scheduled_check(self, *, check_name: str, hits: list[ScheduledCheckHit]) -> int:
         """Gate 6 — the `SCHEDULED_CHECK` counterpart to `handle_event`.

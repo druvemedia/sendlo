@@ -40,6 +40,25 @@ NOTIFICATION_VARIABLE_ALLOWLIST: dict[str, frozenset[str]] = {
     # instagram-accounts/token-expiring-soon` response fields, see
     # `ScheduledCheckService.check_instagram_token_expiring_soon`.
     "instagram_token_expiring_soon": frozenset({"username", "token_expires_at"}),
+    # Unified Notifications Phase 1 — each sourced from `app/services/event_notifications.EVENT_EXTRACTORS`
+    # for the rule's trigger event (ids, fixed wording, formatted amounts and dates; never provider text).
+    "gmb_review_received": frozenset({"gmb_review_id"}),
+    "gmb_reply_published": frozenset({"gmb_review_id"}),
+    "gmb_post_published": frozenset({"post_id"}),
+    "gmb_post_failed": frozenset({"post_id", "failure_message"}),
+    "gmb_connection_lost": frozenset(),
+    "instagram_connected": frozenset({"account_label"}),
+    "instagram_connection_lost": frozenset({"account_label"}),
+    "instagram_disconnected": frozenset({"account_label"}),
+    "account_security_alert": frozenset({"security_title", "security_message"}),
+    "payment_succeeded": frozenset({"amount"}),
+    "payment_failed": frozenset({"amount"}),
+    "payment_refunded": frozenset({"amount", "refund_kind"}),
+    "subscription_activated": frozenset({"plan_name"}),
+    "subscription_renewed": frozenset({"plan_name", "amount"}),
+    "subscription_cancelled": frozenset({"plan_name"}),
+    "subscription_expired": frozenset({"plan_name"}),
+    "trial_started": frozenset({"trial_end"}),
 }
 
 

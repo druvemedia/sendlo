@@ -4,8 +4,9 @@ Admin Control Plane project — see
 into notification-service in the Notification Platform project's Gate 9).
 
 Only genuinely user-owned rows are deleted: `notification_preferences`,
-`device_tokens`, `in_app_notifications`, and `notification_deliveries`
-scoped to `recipient_user_id`. Shared/global content — `notification_
+`device_tokens`, `in_app_notifications`, `notification_deliveries` and
+(Unified Notifications Phase 1) `notification_condition_states`, scoped to
+`recipient_user_id`. Shared/global content — `notification_
 templates`/`notification_template_versions`, `notification_rules` (no
 `user_id` column at all; confirmed via audit, nothing to purge there), and
 `notification_campaigns` themselves — is never deleted, matching the
@@ -37,6 +38,7 @@ import uuid
 from app.repositories.device_token_repository import DeviceTokenRepository
 from app.repositories.in_app_notification_repository import InAppNotificationRepository
 from app.repositories.notification_campaign_repository import NotificationCampaignRepository
+from app.repositories.notification_condition_state_repository import NotificationConditionStateRepository
 from app.repositories.notification_delivery_repository import NotificationDeliveryRepository
 from app.repositories.notification_preference_repository import NotificationPreferenceRepository
 from app.repositories.purged_subject_repository import PurgedSubjectRepository
@@ -52,6 +54,7 @@ class AdminPurgeService:
         delivery_repo: NotificationDeliveryRepository,
         campaign_repo: NotificationCampaignRepository,
         purged_subject_repo: PurgedSubjectRepository | None = None,
+        condition_state_repo: NotificationConditionStateRepository | None = None,
     ) -> None:
         self._preferences = preference_repo
         # H1 / M-1: same session as the deletes below (the marker must commit with them).
@@ -60,6 +63,8 @@ class AdminPurgeService:
         self._in_app = in_app_repo
         self._deliveries = delivery_repo
         self._campaigns = campaign_repo
+        # Unified Notifications Phase 1: same session as the deletes below.
+        self._condition_states = condition_state_repo or NotificationConditionStateRepository(delivery_repo.session)
 
     async def purge_user(self, user_id: uuid.UUID) -> dict[str, int]:
         # H1 / M-1: the late-event guard FIRST, under the subject's exclusive advisory lock, in this transaction:
@@ -72,6 +77,7 @@ class AdminPurgeService:
         device_tokens_deleted = await self._device_tokens.delete_all_for_user(user_id)
         preferences_deleted = await self._preferences.delete_for_user(user_id)
         campaigns_updated = await self._campaigns.remove_recipient_for_user(user_id)
+        condition_states_deleted = await self._condition_states.delete_for_user(user_id)
 
         return {
             "in_app_notifications_deleted": in_app_deleted,
@@ -79,5 +85,6 @@ class AdminPurgeService:
             "device_tokens_deleted": device_tokens_deleted,
             "notification_preferences_deleted": preferences_deleted,
             "campaigns_recipient_reference_removed": campaigns_updated,
+            "notification_condition_states_deleted": condition_states_deleted,
             "purged_subject_tombstone_new": 1 if tombstone_new else 0,
         }

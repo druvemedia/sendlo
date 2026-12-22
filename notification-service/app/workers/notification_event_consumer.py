@@ -58,6 +58,13 @@ ROUTING_KEYS = [
     "subscription.expired",
     "trial.started",
     "trial.ended",
+    # Unified Notifications Phase 1 (gmb-service). High-volume events (comments, DMs, automation matches) are
+    # deliberately never bound: see `app/services/event_notifications.NEVER_BOUND_HIGH_VOLUME_EVENTS`.
+    "gmb.review.discovered",
+    "gmb.status.changed",
+    "gmb.reply.published",
+    "gmb.post.published",
+    "gmb.post.failed",
 ]
 
 

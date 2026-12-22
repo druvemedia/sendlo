@@ -14,6 +14,7 @@ from app.models.gmb_audit_action import GmbAuditAction
 from app.models.gmb_audit_fix import GmbAuditFix, GmbAuditFixEvent
 from app.models.gmb_audit_fix_resolution import GmbAuditFixResolution
 from app.models.gmb_audit_schedule import GmbAuditSchedule
+from app.models.gmb_event_outbox import GmbEventOutbox
 from app.models.gmb_location import GmbLocation
 from app.models.gmb_owner_service import GmbOwnerService
 from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
@@ -40,6 +41,7 @@ __all__ = [
     "GmbAuditSchedule",
     "GmbAutomationSettings",
     "GmbBusinessContext",
+    "GmbEventOutbox",
     "GmbLocation",
     "GmbLocationPhoto",
     "GmbLocationPhotoBatch",

@@ -28,10 +28,19 @@ each destination uses a path that exists on both.
 | `usage` | `/billing` (the website has no usage page) | `sendlo://usage` | usage threshold reached |
 | `instagram_connection` | `/instagram` | `sendlo://connected-accounts` | Instagram token expiring soon |
 | `instagram_automations` | `/instagram` | `sendlo://instagram/automations` | workflow step failed |
+| `gmb` | `/gmb` | `sendlo://gmb`; one item: `sendlo://gmb/review/{{gmb_review_id}}`, `sendlo://gmb/post/{{post_id}}` | Phase 1 GMB notifications |
+| `security` | `/settings` (website) | `sendlo://security` | Phase 1 account security alert |
+| `billing` (Phase 1) | `/billing` | `sendlo://billing` | payment and subscription notifications |
+| `instagram_connection` (Phase 1) | `/instagram` | `sendlo://connected-accounts` | Instagram connected, disconnected, reconnect needed |
 | `activity` (fallback) | `/dashboard` | `sendlo://activity` | not used by a template yet |
 
 There is no per-automation page keyed by `automation_id` on either client, so the workflow-failure
 notification opens the automations list.
+
+`security` is the one exception to "a path on both clients": the website keeps account security in
+`/settings` and the mobile app in `/security`. The in-app link uses `/settings`; mobile push uses
+`sendlo://security`. Until Phase 4's fallback, the mobile Activity screen ignores `/settings`.
+The mobile `gmb/review/[id]` route takes Sendlo's review id, which is the event's `gmb_review_id`.
 
 ## Seeded templates corrected
 

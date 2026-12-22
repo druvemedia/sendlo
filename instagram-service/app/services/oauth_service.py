@@ -92,7 +92,7 @@ class InstagramOAuthService:
             return
         await cache_account_mapping(self._redis, account)
 
-    async def _publish_instagram_status_changed(self, account: InstagramAccount) -> None:
+    async def _publish_instagram_status_changed(self, account: InstagramAccount, *, reason: str) -> None:
         """Milestone 10: the only way `instagram_status:{user_id}` in Redis
         ever gets (re)populated — instagram-service never writes that key
         itself, so automation-service's `capability_cache_consumer` (or any
@@ -106,6 +106,10 @@ class InstagramOAuthService:
                 user_id=str(account.user_id),
                 connected=account.connected,
                 token_expired=token_expired,
+                # Unified Notifications Phase 1: lets notification-service tell a real change from a replay.
+                instagram_account_id=str(account.id),
+                username=account.username,
+                reason=reason,
             )
         )
 
@@ -289,7 +293,7 @@ class InstagramOAuthService:
 
         await self._graph.subscribe_account_webhooks(access_token=long_lived_token)
         await self._cache_account_mapping(account)
-        await self._publish_instagram_status_changed(account)
+        await self._publish_instagram_status_changed(account, reason="oauth_connected")
 
         await self._publish(
             InstagramAccountConnectedEvent(
@@ -348,4 +352,4 @@ class InstagramOAuthService:
         await self._graph.unsubscribe_account_webhooks(access_token=account.access_token)
         await self._accounts.disconnect(account)
         await self._cache_account_mapping(account)
-        await self._publish_instagram_status_changed(account)
+        await self._publish_instagram_status_changed(account, reason="user_disconnected")

@@ -156,6 +156,7 @@ from app.models.gmb_review import GmbReview
 from app.repositories.automation_settings_repository import AutomationSettingsRepository
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.gmb_account_repository import GmbAccountRepository
+from app.repositories.gmb_event_outbox_repository import GmbEventOutboxRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_reply_generation_attempt_repository import (
     GmbReplyGenerationAttemptRepository,
@@ -195,6 +196,7 @@ from sendlo_shared.exceptions import (
 )
 import app.core.account_restriction as account_restriction
 from sendlo_shared.account_restrictions import RestrictionState
+from sendlo_shared.event_bus import GmbReplyPublishedEvent
 from sendlo_shared.logging import get_logger
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.utils import utcnow
@@ -958,12 +960,36 @@ class GmbReplyGenerationService:
         # change out from under it.
         current.published_text = current.approved_text
         await self._attempts.save(current)
+        await self._enqueue_reply_published(current)
         await self._db.commit()
         logger.info(
             "gmb_reply_publish.published",
             extra={"gmb_review_id": str(current.gmb_review_id), "attempt": current.attempt},
         )
         return self._outcome(current)
+
+    async def _enqueue_reply_published(self, current: GmbReplyGenerationAttempt) -> None:
+        """Unified Notifications Phase 1: announce the confirmed reply through the outbox, in the
+        same transaction that records it. The recipient is the owner of the location's Google
+        account now, i.e. the account whose token just published it. Identifiers only."""
+        location = await self._locations.get_by_id(current.gmb_location_id)
+        account = await self._accounts.get_by_id(location.gmb_account_id) if location is not None else None
+        if account is None:
+            logger.warning(
+                "gmb_reply_publish.event_skipped_no_owner",
+                extra={"gmb_review_id": str(current.gmb_review_id), "attempt": current.attempt},
+            )
+            return
+        GmbEventOutboxRepository(self._db).enqueue(
+            GmbReplyPublishedEvent(
+                user_id=str(account.user_id),
+                gmb_account_id=str(account.id),
+                gmb_location_id=str(location.id),
+                gmb_review_id=str(current.gmb_review_id),
+                reply_attempt_id=str(current.id),
+                origin=current.origin,
+            )
+        )
 
     async def _mark_conflict(self, current: GmbReplyGenerationAttempt) -> dict:
         current.workflow_status = GmbReplyWorkflowStatus.CONFLICT.value

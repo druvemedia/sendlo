@@ -57,6 +57,7 @@ NOT_REQUIRED = {
     "gmb-service": {
         "profile_retention_worker": "only clears expired content; never calls Google",
         "post_content_retention_worker": "only clears expired content; never calls Google",
+        "gmb_event_publisher": "only publishes outbox events written by gated work; never calls Google",
     },
     "payment-service": {},
 }

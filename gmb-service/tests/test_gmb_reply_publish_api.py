@@ -35,9 +35,14 @@ from app.services.oauth_service import GmbOAuthService
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.security import create_access_token
 from tests.fake_google_client import FakeGoogleBusinessProfileClient
+from tests.outbox_test_utils import delete_outbox_for_location
 
 _FAR_FUTURE = datetime(2099, 1, 1, tzinfo=timezone.utc)
 _APPROVED_TEXT = "Thank you so much for your kind review!"
+# Locations seeded (and committed) by the current test: a confirmed reply writes a
+# `gmb_event_outbox` row (Unified Notifications Phase 1) that has no foreign key to cascade from,
+# so `_publish_api_env` deletes those rows after each test.
+_SEEDED_LOCATION_IDS: list[uuid.UUID] = []
 
 
 class _FixedTextGenerator:
@@ -64,11 +69,22 @@ def _publish_api_env(monkeypatch, fake_client):
     app.dependency_overrides[reply_edit_rate_limit] = lambda: None
     app.dependency_overrides[reply_approve_rate_limit] = lambda: None
     app.dependency_overrides[reply_publish_rate_limit] = lambda: None
+    _SEEDED_LOCATION_IDS.clear()
     yield
+    if _SEEDED_LOCATION_IDS:
+        asyncio.run(_delete_outbox_rows(list(_SEEDED_LOCATION_IDS)))
+        _SEEDED_LOCATION_IDS.clear()
     app.dependency_overrides.pop(reply_generate_rate_limit, None)
     app.dependency_overrides.pop(reply_edit_rate_limit, None)
     app.dependency_overrides.pop(reply_approve_rate_limit, None)
     app.dependency_overrides.pop(reply_publish_rate_limit, None)
+
+
+async def _delete_outbox_rows(location_ids: list[uuid.UUID]) -> None:
+    async with database.session_scope() as session:
+        for location_id in location_ids:
+            await delete_outbox_for_location(session, location_id)
+    await database.dispose()
 
 
 def _auth_header(user_id: uuid.UUID) -> dict[str, str]:
@@ -108,6 +124,7 @@ def _seed_enabled_location_with_review(user_id: uuid.UUID, client: FakeGoogleBus
             location = await location_service.enable_location(user_id=user_id, location_id=locations[0].id)
             location.next_review_sync_at = _FAR_FUTURE
             await session.flush()
+            _SEEDED_LOCATION_IDS.append(location.id)
 
             review_repo = GmbReviewRepository(session)
             now = datetime.now(timezone.utc)

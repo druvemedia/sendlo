@@ -49,6 +49,12 @@ ROUTE_MAP: dict[str, NotificationDestination] = {
     "instagram_automations": NotificationDestination(
         in_app_path="/instagram", deep_link="sendlo://instagram/automations"
     ),
+    # Unified Notifications Phase 1. `/gmb` exists on both clients; mobile also opens one review or post
+    # (`sendlo://gmb/review/<gmb_review_id>`, `sendlo://gmb/post/<post_id>`, ids from the event).
+    "gmb": NotificationDestination(in_app_path="/gmb", deep_link="sendlo://gmb"),
+    # No path exists on both clients: the website's account security lives in `/settings`, mobile's in
+    # `/security`. The in-app link uses the website path (mobile ignores a route it doesn't know).
+    "security": NotificationDestination(in_app_path="/settings", deep_link="sendlo://security"),
     # Fallback when a notification has no specific destination.
     "activity": NotificationDestination(in_app_path="/dashboard", deep_link="sendlo://activity"),
 }

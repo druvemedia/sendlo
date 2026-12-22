@@ -467,6 +467,10 @@ Source: [`gmb-service/app/core/config.py`](../../gmb-service/app/core/config.py)
 | `GMB_POST_SCHEDULE_CLAIM_TTL_SECONDS` | int | `600` |  | **no** |
 | `GMB_POST_SCHEDULE_OVERDUE_GRACE_SECONDS` | int | `900` |  | **no** |
 | `GMB_POST_SCHEDULE_MAX_CLAIM_ATTEMPTS` | int | `3` |  | **no** |
+| `GMB_EVENT_OUTBOX_BATCH_SIZE` | int | `100` |  | yes |
+| `GMB_EVENT_OUTBOX_POLL_INTERVAL_SECONDS` | float | `2.0` |  | yes |
+| `GMB_EVENT_OUTBOX_MAX_PUBLISH_ATTEMPTS` | int | `10` |  | yes |
+| `GMB_EVENT_OUTBOX_RETENTION_DAYS` | int | `7` |  | yes |
 | `GMB_POST_SERIES_HORIZON_DAYS` | int | `7` |  | **no** |
 | `GMB_POST_AUTO_APPROVAL_ENABLED` | bool | `false` |  | yes |
 | `GMB_POST_VERIFY_MIN_AGE_SECONDS` | int | `300` |  | **no** |
