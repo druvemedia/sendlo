@@ -32,6 +32,7 @@ from app.repositories.notification_rule_repository import NotificationRuleReposi
 from app.repositories.notification_template_repository import NotificationTemplateRepository
 from app.repositories.notification_template_version_repository import NotificationTemplateVersionRepository
 from app.repositories.purged_subject_repository import PurgedSubjectRepository
+from app.services.delivery_dispatch_service import PUSH_DISABLED_REASON
 from app.services.event_notifications import (
     COLLAPSE_KEYS,
     CONDITION_FIELDS,
@@ -331,6 +332,10 @@ class RulesEngineService:
                     extra={"notification_key": rule_notification_key, "user_id": str(recipient_user_id)},
                 )
                 return
+            # Unified Notifications Phase 2 (E1): push switched off (`NOTIFICATIONS_PUSH_ENABLED`) -> every PUSH row
+            # is written SUPPRESSED with the reason, whatever the tier (MANDATORY too), so nothing is queued. The
+            # rows are still written: redelivery stays deduplicated, and switching push on later sends no backlog.
+            push_disabled = not self._settings.notifications_push_enabled
             for device_token in device_tokens:
                 delivery = NotificationDelivery(
                     notification_key=rule_notification_key,
@@ -342,7 +347,8 @@ class RulesEngineService:
                     correlation_id=correlation_id,
                     variables=variables,
                     device_token_id=device_token.id,
-                    status=DeliveryStatus.SUPPRESSED if suppressed else DeliveryStatus.PENDING,
+                    status=DeliveryStatus.SUPPRESSED if suppressed or push_disabled else DeliveryStatus.PENDING,
+                    last_error=PUSH_DISABLED_REASON if push_disabled else None,
                 )
                 created = await self._deliveries.create_if_not_duplicate(delivery)
                 logger.info(
@@ -350,7 +356,7 @@ class RulesEngineService:
                     extra={
                         "notification_key": rule_notification_key, "channel": channel.value,
                         "triggering_event_id": triggering_event_id, "campaign_id": str(campaign_id) if campaign_id else None,
-                        "suppressed": suppressed, "device_token_id": str(device_token.id),
+                        "suppressed": suppressed, "push_disabled": push_disabled, "device_token_id": str(device_token.id),
                     },
                 )
             return

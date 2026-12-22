@@ -105,6 +105,15 @@ class Settings(BaseServiceSettings):
     # A contact `mailto:` URL, required by the Web Push VAPID spec.
     vapid_subject: str = Field(default="", alias="VAPID_SUBJECT")
 
+    # Unified Notifications Phase 2 (E1): the one switch for push delivery, for every rule, scheduled
+    # check and campaign. Off by default, so supplying the credentials above never starts push on its
+    # own. While off, the rules engine writes each PUSH row SUPPRESSED (reason `PUSH_DISABLED_REASON`)
+    # instead of PENDING, and the dispatcher suppresses any PUSH row still PENDING without calling a
+    # provider. SUPPRESSED is terminal: nothing is retried or sent later when the switch is turned on.
+    # An admin retry of a FAILED push is refused (409) and leaves the row FAILED. Email and in-app are
+    # unaffected. On: push behaves exactly as before.
+    notifications_push_enabled: bool = Field(default=False, alias="NOTIFICATIONS_PUSH_ENABLED")
+
     # Gate 6: peer-service URLs for the three real scheduled checks — same
     # plain `get_service_caller` peer-read pattern as `auth_service_url`
     # (Gate 2), presenting the shared `admin_service_credential` as a

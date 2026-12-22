@@ -114,6 +114,7 @@ async def run_forever() -> None:
         extra={
             "interval_seconds": settings.notification_dispatch_poll_interval_seconds,
             "batch_size": settings.notification_dispatch_batch_size,
+            "push_enabled": settings.notifications_push_enabled,
         },
     )
     heartbeat_task = asyncio.create_task(run_heartbeat())
