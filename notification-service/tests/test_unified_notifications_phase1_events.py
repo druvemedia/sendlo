@@ -5,6 +5,10 @@ Covers: genuinely new Google reviews only (first-sync backfill, updates, old rev
 events suppressed; the same review rediscovered stays one notification), burst control, one
 notification per unresolved Instagram condition, replays ignored, security / payment / subscription
 gates, preference tiers, owner resolution, and the account-deletion purge of condition state.
+
+The migration seeds every Phase 1 rule DISABLED (an administrator enables each one); this module's
+`db_session` enables them inside each test's own rolled-back transaction, as an administrator would.
+The seed's own state is checked in `test_unified_notifications_phase1_rule_seed.py`.
 """
 
 import importlib.util
@@ -13,7 +17,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from sqlalchemy import func, select
+import pytest_asyncio
+from sqlalchemy import func, select, update
 
 from app.core.config import Settings
 from app.core.notification_links import safe_action_url, safe_deep_link
@@ -21,6 +26,7 @@ from app.core.variable_allowlist import NOTIFICATION_VARIABLE_ALLOWLIST
 from app.models.enums import Channel, DeliveryStatus
 from app.models.notification_condition_state import NotificationConditionState
 from app.models.notification_delivery import NotificationDelivery
+from app.models.notification_rule import NotificationRule
 from app.repositories.device_token_repository import DeviceTokenRepository
 from app.repositories.notification_condition_state_repository import NotificationConditionStateRepository
 from app.repositories.notification_delivery_repository import NotificationDeliveryRepository
@@ -61,6 +67,19 @@ _MIGRATION = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "d3e
 _spec = importlib.util.spec_from_file_location("phase1_migration", _MIGRATION)
 phase1_migration = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(phase1_migration)
+
+PHASE1_RULE_IDS = [uuid.UUID(phase1_migration.rule_id(key)) for key, *_ in phase1_migration.SPECS]
+
+
+@pytest_asyncio.fixture
+async def db_session(db_session):
+    """The conftest session, with the 17 seeded Phase 1 rules enabled in this test's transaction only
+    (rolled back with it; the seeded rows stay disabled)."""
+    result = await db_session.execute(
+        update(NotificationRule).where(NotificationRule.id.in_(PHASE1_RULE_IDS)).values(enabled=True)
+    )
+    assert result.rowcount == len(PHASE1_RULE_IDS) == 17
+    yield db_session
 
 
 def _service(session) -> RulesEngineService:

@@ -35,6 +35,12 @@
    whose (notification_key, channel) already exists is left alone (an admin may have made it),
    and a rule is added only when no rule for that key and trigger exists.
 
+   Every rule is seeded DISABLED (`enabled = false`): deploying this migration and the new image
+   sends nothing. Each rule is enabled deliberately, per notification key, by an administrator
+   (admin-service `PATCH /api/v1/admin/notifications/rules/{rule_id}`) once product has approved it.
+   Re-running the seed never enables a rule and never changes an existing rule, so an
+   administrator's enabled/disabled choice is kept.
+
 Order: run this before (or with) the new notification-service image; the old image ignores the
 new rules (no extractor for those events) and never reads the new table.
 
@@ -239,8 +245,13 @@ def upgrade() -> None:
                             name='uq_notification_condition_states_subject'),
         schema=SCHEMA,
     )
+    seed_templates_and_rules(op.get_bind())
 
-    connection = op.get_bind()
+
+def seed_templates_and_rules(connection) -> None:
+    """Inserts each missing template (with its PUBLISHED version 1) and each missing rule. Rules are
+    inserted DISABLED. Anything that already exists is left exactly as it is: a re-run never enables
+    a rule, re-enables one an administrator disabled, or edits a template."""
     for key, trigger_source, condition, category, channels in SPECS:
         for channel, tier, content in channels:
             exists = connection.execute(
@@ -298,7 +309,7 @@ def upgrade() -> None:
                     id, notification_key, trigger_type, trigger_source, condition, channels, enabled
                 ) VALUES (
                     :id, :key, CAST('EVENT' AS {SCHEMA}.notification_trigger_type_enum), :source,
-                    CAST(:condition AS jsonb), CAST(:channels AS jsonb), true
+                    CAST(:condition AS jsonb), CAST(:channels AS jsonb), false
                 )
                 """
             ),
