@@ -853,6 +853,16 @@ class AuthService:
             # Never auto-merge on email equality. Suspended/deleted accounts
             # fail exactly like every other credential failure.
             self._reject_if_inactive(existing)
+            # A concurrent first sign-in with this same Apple ID may have
+            # committed between `login_with_apple`'s identity lookup and this
+            # email lookup. Then this account is already linked to this Apple
+            # ID: use it, exactly as a returning sign-in would. Any other
+            # account that merely has the email still needs explicit linking.
+            linked = await self._identities.get_by_subject(
+                provider=IdentityProvider.APPLE, provider_subject=apple_identity.sub
+            )
+            if linked is not None and linked.user_id == existing.id:
+                return existing
             raise self._account_link_required()
 
         # Before any row exists: fail the whole sign-up if Apple can't hand
