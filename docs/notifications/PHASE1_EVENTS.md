@@ -193,7 +193,7 @@ Right after the migration: 17 Phase 1 rows with `enabled = false`, plus Phase 0'
 | `payment_refunded` (EMAIL **mandatory**) | Product **and legal** approval | Same |
 | `subscription_expired` (IN_APP and EMAIL **mandatory**; PUSH optional) | Product **and legal** approval | Same |
 | Any rule with an EMAIL channel (`gmb_post_failed`, `gmb_connection_lost`, `instagram_connection_lost`, `payment_refunded`, `subscription_cancelled`, `subscription_expired`) | SMTP configured for notification-service (`SMTP_*`, sender address), a separate operations requirement | Without it each email send fails (the default host is `localhost`) |
-| Any rule with a PUSH channel (all 5 gmb rules, `instagram_connection_lost`, `account_security_alert`, `subscription_expired`) | APNs / FCM credentials configured (`APNS_*`, `FCM_*`) and the mobile app registering device tokens, a separate requirement | Without them push fails as "not configured" (retryable); in-app still works |
+| Any rule with a PUSH channel (all 5 gmb rules, `instagram_connection_lost`, `account_security_alert`, `subscription_expired`) | APNs / FCM credentials configured (`APNS_*`, `FCM_*`), the mobile app registering device tokens, and push delivery switched on (`NOTIFICATIONS_PUSH_ENABLED`, default off; Phase 2 E1), each a separate requirement | Without credentials push fails as "not configured" (retryable). With the switch off every push is recorded SUPPRESSED and never sent, whatever the credentials. In-app still works |
 
 Enabling a rule turns on **all** of its channels. To start with fewer, change `channels` in the
 same approved request; leave it out otherwise (a `channels` value replaces the whole list).

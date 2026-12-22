@@ -777,6 +777,48 @@ gmb-service: an older gmb-service doesn't report `performance_sync_worker`, and 
 
 **No Instagram figures since 31 August 2026:** [cause and repair](../analytics/INSTAGRAM_EVENT_GAP.md).
 
+### 5.7 Push delivery switch (Unified Notifications Phase 2, E1)
+
+`NOTIFICATIONS_PUSH_ENABLED` (notification-service, **off by default**) is the one switch for push delivery: every rule,
+scheduled check and campaign, every tier. While it is off:
+
+- each new PUSH delivery is recorded `SUPPRESSED` with `last_error` = `push delivery disabled (NOTIFICATIONS_PUSH_ENABLED is off)`;
+- the dispatch worker suppresses any PUSH row still `PENDING` the same way, without calling APNs, FCM or Web Push;
+- an admin retry of a `FAILED` push returns `409` and leaves the row `FAILED`.
+
+Email and in-app are unaffected. Turning it on needs a separate approval.
+
+**The setting is read once, when a process starts.** All four notification processes read it from
+`notification-service/.env`, and each enforces part of it:
+
+| Process | Uses the switch for |
+|---|---|
+| `notification-service` (API) | admin retry of a `FAILED` push |
+| `notification-event-consumer` | PUSH rows created for events |
+| `notification-scheduled-poller` | PUSH rows created for scheduled checks and campaigns |
+| `notification-dispatch-worker` | `PENDING` PUSH rows, before any device token or provider is touched |
+
+**Changing it:** edit `notification-service/.env`, then restart all four together. Recreate the containers
+(`docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d <the four services>` in production);
+`docker compose restart` keeps the old environment. Until all four have restarted they disagree, with these effects:
+
+- **Turning on** with the event consumer or scheduled poller not yet restarted: they keep recording new pushes as
+  `SUPPRESSED`, and those are never sent.
+- **Turning off** with the dispatch worker not yet restarted: it keeps sending `PENDING` pushes.
+
+**Emergency stop:** set it to `false` and restart `notification-dispatch-worker` alone. Once it is back up, no further
+push is sent: every `PENDING` PUSH row is suppressed as it comes due. The row being sent at the moment of the restart may
+still go out. Restart the other three afterwards, so that new pushes are recorded `SUPPRESSED` straight away.
+
+**Switching on does not release anything.** Rows suppressed while the switch was off stay `SUPPRESSED` and are never
+sent; the events behind them are not re-sent either. Only notifications created after all four processes restart are
+delivered by push. Rows can be counted without any personal data:
+
+```sql
+SELECT count(*) FROM notification.notification_deliveries
+WHERE channel = 'PUSH' AND status = 'SUPPRESSED' AND last_error = 'push delivery disabled (NOTIFICATIONS_PUSH_ENABLED is off)';
+```
+
 ## 6. Cross-cutting behaviour on-call should know
 
 ### 6.1 Request IDs and logs

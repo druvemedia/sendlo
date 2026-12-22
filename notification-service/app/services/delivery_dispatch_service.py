@@ -60,6 +60,10 @@ logger = get_logger("notification-service.delivery_dispatch_service")
 
 _PUSH_PROVIDER_NAMES = {Platform.IOS: "apns", Platform.ANDROID: "fcm", Platform.WEB: "webpush"}
 
+# Unified Notifications Phase 2 (E1): the reason stored on a PUSH row suppressed because push delivery is
+# switched off (`NOTIFICATIONS_PUSH_ENABLED`). Also written by the rules engine.
+PUSH_DISABLED_REASON = "push delivery disabled (NOTIFICATIONS_PUSH_ENABLED is off)"
+
 
 class DeliveryDispatchService:
     def __init__(
@@ -127,6 +131,16 @@ class DeliveryDispatchService:
         # this transaction and then deletes what it wrote.
         if await self._purged_subjects.is_purged(delivery.recipient_user_id):
             logger.info("delivery_dispatch_service.dropped_purged_subject", extra={"delivery_id": str(delivery.id)})
+            return
+        # Unified Notifications Phase 2 (E1): with push switched off, a PUSH row that is still PENDING (written
+        # before the switch went off, or reset by an admin retry) is suppressed here, before any token or provider
+        # is touched. Not an attempt, and terminal: it is never sent later.
+        if delivery.channel == Channel.PUSH and not self._settings.notifications_push_enabled:
+            delivery.status = DeliveryStatus.SUPPRESSED
+            delivery.last_error = PUSH_DISABLED_REASON
+            delivery.next_retry_at = None
+            await self._deliveries.save(delivery)
+            logger.info("delivery_dispatch_service.push_disabled_suppressed", extra={"delivery_id": str(delivery.id)})
             return
         delivery.attempts += 1
 

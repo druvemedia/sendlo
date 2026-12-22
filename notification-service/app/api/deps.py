@@ -122,7 +122,9 @@ def get_notification_rule_service(db: AsyncSession = Depends(get_db)) -> Notific
 
 
 def get_notification_delivery_service(db: AsyncSession = Depends(get_db)) -> NotificationDeliveryService:
-    return NotificationDeliveryService(delivery_repo=NotificationDeliveryRepository(db))
+    return NotificationDeliveryService(
+        delivery_repo=NotificationDeliveryRepository(db), push_enabled=settings.notifications_push_enabled
+    )
 
 
 def get_rules_engine_service(db: AsyncSession = Depends(get_db)) -> RulesEngineService:
