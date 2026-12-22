@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import select, update
 
 from app.core.config import Settings, get_settings
@@ -34,11 +35,25 @@ from sendlo_shared.exceptions import ExternalServiceException
 from tests.fake_event_publisher import FakeEventPublisher
 from tests.fake_google_client import FakeGoogleBusinessProfileClient
 from tests.image_test_utils import FakeRedis, make_store
+from tests.outbox_test_utils import committed_outbox_count
 from tests.schedule_test_utils import graph, insert_schedule, schedule_settings, seed_post
 from tests.test_gmb_reply_publishing_service import _approved_review, _enabled_location_with_review, _make_service
 from tests.test_review_sync_service import _LOCATION_RESOURCE, _review, _setup
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _outbox_isolation():
+    """Every test here counts outbox rows exactly, and the publisher drains every due row, so each
+    test must start from an outbox with no committed rows and must leave none behind (its own rows
+    live in the rolled-back `db_session`). Leftovers are reported, never filtered out: they mean a
+    committed-data test's cleanup missed `tests.outbox_test_utils.delete_outbox_for_location`."""
+    leftover = await committed_outbox_count()
+    assert leftover == 0, f"{leftover} committed gmb_event_outbox rows were left behind by an earlier test"
+    yield
+    committed = await committed_outbox_count()
+    assert committed == 0, f"this test committed {committed} gmb_event_outbox rows; it must not commit any"
 
 
 async def _outbox(db, **where) -> list[GmbEventOutbox]:

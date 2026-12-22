@@ -34,6 +34,7 @@ from app.repositories.reply_automation_consent_repository import GmbReplyAutomat
 from app.workers import reply_automation_worker
 from tests.conftest import safe_close_redis_client
 from tests.fake_google_client import FakeGoogleBusinessProfileClient
+from tests.outbox_test_utils import delete_outbox_for_location
 
 pytestmark = pytest.mark.asyncio
 
@@ -133,6 +134,7 @@ async def _create_consented_location(
 
 async def _cleanup(location_id: uuid.UUID, account_id: uuid.UUID) -> None:
     async with database.session_scope() as session:
+        await delete_outbox_for_location(session, location_id)  # reply confirmations (Unified Notifications Phase 1)
         await session.execute(
             delete(GmbReplyGenerationAttempt).where(GmbReplyGenerationAttempt.gmb_location_id == location_id)
         )
