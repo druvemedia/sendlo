@@ -44,6 +44,10 @@ NOT_REQUIRED = {
     "notification-service": {
         "notification_event_consumer": "only records deliveries; notification_dispatch_worker sends them",
         "notification_scheduled_poller": "only records deliveries; notification_dispatch_worker sends them",
+        "notification_retention_worker": (
+            "only deletes aged notification rows; off by default (NOTIFICATION_RETENTION_ENABLED=false); "
+            "sends nothing and consumes no account-restriction events"
+        ),
     },
     "review-service": {
         "retention_worker": "only deletes expired rows",
@@ -205,6 +209,12 @@ def test_every_worker_container_of_a_gated_service_is_required_or_exempt_with_a_
         required, exempt = set(REQUIRED_WORKERS[service]), set(NOT_REQUIRED[service])
         assert not required & exempt
         assert required | exempt == running, f"{service}: {sorted((required | exempt) ^ running)}"
+
+
+def test_the_notification_retention_worker_runs_but_is_exempt_not_required():
+    assert "notification_retention_worker" in _compose_workers()["notification-service"]
+    assert NOT_REQUIRED["notification-service"]["notification_retention_worker"]
+    assert "notification_retention_worker" not in REQUIRED_WORKERS["notification-service"]
 
 
 @pytest.mark.parametrize("service, worker", ALL_WORKERS)
