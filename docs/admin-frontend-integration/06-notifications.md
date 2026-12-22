@@ -218,10 +218,20 @@ interface NotificationDelivery {
 }
 ```
 
-`SUPPRESSED` means the rules engine deliberately didn't send it because of the recipient's own preference
-(marketing opt-out, or a channel-specific opt-out) — this is a correct, expected outcome, not a failure;
+`SUPPRESSED` means the delivery was deliberately not sent — a correct, expected outcome, not a failure;
 render it distinctly from `FAILED` in any delivery-log UI (a `FAILED` row is worth investigating/retrying,
-a `SUPPRESSED` one is working as designed).
+a `SUPPRESSED` one is working as designed). It has two causes:
+
+- **The recipient's own preference** (marketing opt-out, or a channel-specific opt-out). `last_error` is
+  `null`.
+- **Push delivery is switched off** for the whole platform (`NOTIFICATIONS_PUSH_ENABLED=false`, the default).
+  PUSH rows only, every tier including mandatory. `last_error` is exactly
+  `"push delivery disabled (NOTIFICATIONS_PUSH_ENABLED is off)"`. The row is never sent, not even after push
+  is switched on.
+
+Tell the two apart by `last_error`, not by `status`: show the switch reason as "Push switched off" rather
+than as a user opt-out. While the switch is off, a PUSH row for a user who has also opted out carries the
+switch reason.
 
 **`recipient_user_id` and `recipient_admin_user_id` are mutually exclusive, different id spaces** — never
 resolve a `recipient_admin_user_id` against your creator-user lookup, and vice versa.
@@ -235,6 +245,14 @@ not "successfully delivered" — the actual outcome only appears in the delivery
 (longer if the platform has a large pending backlog at that moment, since dispatch is oldest-first FIFO —
 observed live this session). Poll or re-fetch the delivery a few seconds after retry, don't treat the
 retry response itself as the final status.
+
+**`409` while push is switched off.** Retrying a `FAILED` **PUSH** delivery while push delivery is switched off
+(`NOTIFICATIONS_PUSH_ENABLED=false`, the default) returns `409` with the message
+`Push delivery is disabled (NOTIFICATIONS_PUSH_ENABLED is off), so a PUSH delivery cannot be retried; it stays FAILED`.
+Nothing is changed: the row stays `FAILED` with the same `attempts`, `last_error`, timestamps and device, and
+no provider is contacted. Show the message as it is; the same retry works once push is switched on. EMAIL
+and IN_APP retries are unaffected. A delivery that isn't `FAILED` (a `SUPPRESSED` one included) still gets
+the existing `409` ("Only FAILED deliveries can be retried …"); that check comes first.
 
 ## 6.7 Campaigns — `/notifications/campaigns/*` — manual Super Admin broadcasts
 
