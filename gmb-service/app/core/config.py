@@ -247,6 +247,31 @@ class Settings(BaseServiceSettings):
     gmb_event_outbox_max_publish_attempts: int = Field(default=10, alias="GMB_EVENT_OUTBOX_MAX_PUBLISH_ATTEMPTS")
     # PUBLISHED rows older than this are deleted by the publisher (identifiers only; nothing reads them).
     gmb_event_outbox_retention_days: int = Field(default=7, alias="GMB_EVENT_OUTBOX_RETENTION_DAYS")
+    # Phase 1.1 monitoring (`app/services/gmb_event_outbox_monitor.py`): read-only, never changes delivery.
+    # A PENDING row older than this is a backlog. Rows normally publish within seconds; a RabbitMQ blip of a
+    # few minutes clears within ~10 minutes of backoff, so 30 minutes means "not draining".
+    gmb_event_outbox_stale_pending_seconds: int = Field(
+        default=1800, ge=60, alias="GMB_EVENT_OUTBOX_STALE_PENDING_SECONDS"
+    )
+    # This many rows turned FAILED within the alert window degrade health. FAILED rows are never pruned or
+    # retried automatically, so only recent ones alert; the total stays visible on the internal endpoint.
+    gmb_event_outbox_failed_alert_threshold: int = Field(
+        default=1, ge=1, alias="GMB_EVENT_OUTBOX_FAILED_ALERT_THRESHOLD"
+    )
+    gmb_event_outbox_failed_alert_window_seconds: int = Field(
+        default=86400, ge=60, alias="GMB_EVENT_OUTBOX_FAILED_ALERT_WINDOW_SECONDS"
+    )
+    # The publisher completes a pass at least every poll interval (2 s idle); no completed pass for this long
+    # means it is down or stuck.
+    gmb_event_publisher_stale_seconds: int = Field(default=120, ge=10, alias="GMB_EVENT_PUBLISHER_STALE_SECONDS")
+    # How often the publisher writes its status to Redis.
+    gmb_event_publisher_status_interval_seconds: float = Field(
+        default=15.0, gt=0, alias="GMB_EVENT_PUBLISHER_STATUS_INTERVAL_SECONDS"
+    )
+    # The public `/health` answer is reused for this long, so polling it can't load the database.
+    gmb_event_outbox_health_cache_seconds: float = Field(
+        default=30.0, ge=0, alias="GMB_EVENT_OUTBOX_HEALTH_CACHE_SECONDS"
+    )
 
     # --- AI-COMMON-3/5: review-reply generation ---
     # Provider-neutral execution (adapters, fallback router, error

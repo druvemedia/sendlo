@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.api.deps import get_outbox_health_monitor
 from app.api.router import api_router
 from app.core.google_client import google_client
 from app.core.config import get_settings
@@ -98,12 +99,24 @@ async def _post_ai_generation_ready() -> bool:
         return False
 
 
+async def _outbox_publishing_healthy() -> bool:
+    """Unified Notifications Phase 1.1: is gmb's event outbox draining and its publisher alive?
+    One cached boolean here (this endpoint is public as `/gmb/health`); the detail is on the
+    internal `GET /api/v1/internal/gmb/event-outbox/health`. Never raises."""
+    try:
+        return await get_outbox_health_monitor().is_healthy()
+    except Exception as exc:  # noqa: BLE001 - a health check must never raise
+        logger.warning("outbox_health_check_failed", extra={"error_type": type(exc).__name__})
+        return False
+
+
 async def health_check() -> dict[str, bool]:
     return {
         "database": await database.check_connection(),
         "redis": await redis_client.check_connection(),
         "ai_generation": await _ai_generation_ready(),
         "post_ai_generation": await _post_ai_generation_ready(),
+        "outbox_publishing": await _outbox_publishing_healthy(),
     }
 
 

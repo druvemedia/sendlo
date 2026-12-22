@@ -18,6 +18,7 @@ from app.api.v1.business_context import router as business_context_router
 from app.api.v1.internal_locations import router as internal_locations_router
 from app.api.v1.internal_users import router as internal_users_router
 from app.api.v1.internal_fix_resolutions import router as internal_fix_resolutions_router
+from app.api.v1.internal_event_outbox import router as internal_event_outbox_router
 from app.api.v1.location_photos import router as location_photos_router
 from app.api.v1.locations import router as locations_router
 from app.api.v1.oauth import router as oauth_router
@@ -60,6 +61,8 @@ api_router.include_router(internal_locations_router, tags=["internal"])
 api_router.include_router(internal_users_router, tags=["internal-admin"])
 # GMB-AUTOFIX M2.5: two-person manual resolution of W5 fixes (admin-service credential only).
 api_router.include_router(internal_fix_resolutions_router, tags=["internal-admin"])
+# Unified Notifications Phase 1.1: read-only event outbox / publisher health (internal credential only).
+api_router.include_router(internal_event_outbox_router, tags=["internal-admin"])
 
 # H1 / H-2 (2026-11-24): read-only probe admin-service's manual hard delete uses to refuse to run unless this
 # service's account-restriction gate is enabled and ready (fail closed). Admin-service credential only.
