@@ -71,11 +71,16 @@ class WebPushProvider:
                 vapid_claims={"sub": self._settings.vapid_subject},
             )
         except WebPushException as exc:
+            # Unified Notifications Phase 0: never `str(exc)` — it embeds the subscription endpoint URL.
             status_code = exc.response.status_code if exc.response is not None else None
+            error = f"Web Push rejected: HTTP {status_code}" if status_code else "Web Push request failed"
             if status_code in _PERMANENT_STATUS_CODES:
                 logger.warning("webpush_provider.permanent_failure", extra={"status_code": status_code})
-                return ProviderResult(success=False, error=str(exc), retryable=False)
-            logger.warning("webpush_provider.transient_failure", extra={"status_code": status_code, "error": str(exc)})
-            return ProviderResult(success=False, error=str(exc), retryable=True)
+                return ProviderResult(success=False, error=error, retryable=False)
+            logger.warning("webpush_provider.transient_failure", extra={"status_code": status_code})
+            return ProviderResult(success=False, error=error, retryable=True)
+        except Exception as exc:  # noqa: BLE001 - bad VAPID key / malformed subscription keys: never crash dispatch
+            logger.warning("webpush_provider.unexpected_failure", extra={"error_type": type(exc).__name__})
+            return ProviderResult(success=False, error=f"Web Push failed: {type(exc).__name__}", retryable=True)
 
         return ProviderResult(success=True)

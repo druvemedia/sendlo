@@ -11,10 +11,13 @@ the same shape).
 
 import uuid
 
-from sqlalchemy import delete, select
+from datetime import datetime, timezone
+
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.device_token_hash import token_hash as compute_token_hash
 from app.models.device_token import DeviceToken
 from app.models.enums import Platform
 
@@ -34,33 +37,127 @@ class DeviceTokenRepository:
         stmt = select(DeviceToken).where(DeviceToken.user_id == user_id, DeviceToken.device_id == device_id)
         return await self._session.scalar(stmt)
 
-    async def upsert(
-        self, *, user_id: uuid.UUID, platform: Platform, device_id: str, credential: dict
-    ) -> DeviceToken:
-        existing = await self.get_by_user_and_device(user_id=user_id, device_id=device_id)
-        if existing is not None:
-            existing.platform = platform
-            existing.credential = credential
-            existing.is_valid = True
-            return await self.save(existing)
+    async def invalidate_token_elsewhere(
+        self, *, platform: Platform, token_hash: str, keep_user_id: uuid.UUID, keep_device_id: str
+    ) -> int:
+        """Unified Notifications Phase 0: one valid row per physical token.
+        Invalidates every OTHER valid row holding this token (another user,
+        or the same user under an older device id). Returns how many."""
+        result = await self._session.execute(
+            update(DeviceToken)
+            .where(
+                DeviceToken.platform == platform,
+                DeviceToken.token_hash == token_hash,
+                DeviceToken.is_valid.is_(True),
+                or_(DeviceToken.user_id != keep_user_id, DeviceToken.device_id != keep_device_id),
+            )
+            .values(is_valid=False)
+            # "fetch": objects already loaded in this session see the new value (else a later
+            # re-registration in the same session would set is_valid=True as a no-op).
+            .execution_options(synchronize_session="fetch")
+        )
+        return result.rowcount or 0
 
-        token = DeviceToken(user_id=user_id, platform=platform, device_id=device_id, credential=credential)
-        try:
-            async with self._session.begin_nested():
-                self._session.add(token)
-                await self._session.flush()
-        except IntegrityError:
-            # Lost a concurrent-registration race for the same brand-new
-            # (user_id, device_id) — the row now exists, update it instead
-            # of erroring.
-            existing = await self.get_by_user_and_device(user_id=user_id, device_id=device_id)
-            assert existing is not None
-            existing.platform = platform
-            existing.credential = credential
-            existing.is_valid = True
-            return await self.save(existing)
-        await self._session.refresh(token)
+    def _apply(
+        self, token: DeviceToken, *, platform: Platform, credential: dict, token_hash: str | None,
+        apns_environment: str | None, app_version: str | None,
+    ) -> None:
+        token.platform = platform
+        token.credential = credential
+        token.token_hash = token_hash
+        token.apns_environment = apns_environment
+        token.app_version = app_version
+        token.is_valid = True
+        token.last_seen_at = datetime.now(timezone.utc)
+
+    async def upsert(
+        self, *, user_id: uuid.UUID, platform: Platform, device_id: str, credential: dict,
+        token_hash: str | None = None, apns_environment: str | None = None, app_version: str | None = None,
+    ) -> DeviceToken:
+        token, _ = await self.register(
+            user_id=user_id, platform=platform, device_id=device_id, credential=credential,
+            token_hash=token_hash, apns_environment=apns_environment, app_version=app_version,
+        )
         return token
+
+    async def register(
+        self, *, user_id: uuid.UUID, platform: Platform, device_id: str, credential: dict,
+        token_hash: str | None = None, apns_environment: str | None = None, app_version: str | None = None,
+    ) -> tuple[DeviceToken, int]:
+        """Registers (or refreshes) `(user_id, device_id)`. Returns the row and
+        how many other rows holding the same token were invalidated. Retries
+        once if a concurrent registration of the same device or the same
+        token wins the race (both are unique indexes)."""
+        if token_hash is None:
+            token_hash = compute_token_hash(platform, credential)
+        fields = {
+            "platform": platform, "credential": credential, "token_hash": token_hash,
+            "apns_environment": apns_environment, "app_version": app_version,
+        }
+        invalidated = 0
+        for attempt in range(2):
+            try:
+                async with self._session.begin_nested():
+                    if token_hash is not None:
+                        invalidated += await self.invalidate_token_elsewhere(
+                            platform=platform, token_hash=token_hash, keep_user_id=user_id, keep_device_id=device_id
+                        )
+                    existing = await self.get_by_user_and_device(user_id=user_id, device_id=device_id)
+                    if existing is not None:
+                        self._apply(existing, **fields)
+                        token = existing
+                    else:
+                        token = DeviceToken(user_id=user_id, device_id=device_id)
+                        self._apply(token, **fields)
+                        self._session.add(token)
+                    await self._session.flush()
+            except IntegrityError:
+                if attempt == 1:
+                    raise
+                continue
+            await self._session.refresh(token)
+            return token, invalidated
+        raise AssertionError("unreachable")
+
+    async def enforce_device_cap(self, *, user_id: uuid.UUID, max_devices: int, keep_id: uuid.UUID) -> int:
+        """Unified Notifications Phase 0: at most `max_devices` rows per user.
+        Deletes the excess, invalid rows first, then the least recently seen
+        (never `keep_id`, the device that just registered). Delivery history
+        survives through `ON DELETE SET NULL`. Returns how many were deleted."""
+        rows = list(
+            await self._session.scalars(
+                select(DeviceToken)
+                .where(DeviceToken.user_id == user_id)
+                .order_by(
+                    DeviceToken.is_valid.desc(),
+                    func.coalesce(DeviceToken.last_seen_at, DeviceToken.updated_at, DeviceToken.created_at).desc(),
+                    DeviceToken.id.desc(),
+                )
+                .with_for_update()
+            )
+        )
+        if len(rows) <= max_devices:
+            return 0
+        keep = [r for r in rows if r.id == keep_id] + [r for r in rows if r.id != keep_id]
+        excess = keep[max_devices:]
+        for token in excess:
+            await self._session.delete(token)
+        await self._session.flush()
+        return len(excess)
+
+    async def invalidate_all_for_user(self, user_id: uuid.UUID) -> int:
+        """Unified Notifications Phase 0: every session was revoked, so no
+        device of this user should keep receiving pushes until it signs in and
+        registers again."""
+        result = await self._session.execute(
+            update(DeviceToken)
+            .where(DeviceToken.user_id == user_id, DeviceToken.is_valid.is_(True))
+            .values(is_valid=False)
+            # "fetch": objects already loaded in this session see the new value (else a later
+            # re-registration in the same session would set is_valid=True as a no-op).
+            .execution_options(synchronize_session="fetch")
+        )
+        return result.rowcount or 0
 
     async def list_valid_for_user(self, user_id: uuid.UUID) -> list[DeviceToken]:
         stmt = select(DeviceToken).where(DeviceToken.user_id == user_id, DeviceToken.is_valid.is_(True))

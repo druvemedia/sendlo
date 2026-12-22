@@ -21,6 +21,7 @@ import uuid
 from collections.abc import Callable
 
 from app.core.config import Settings
+from app.core.notification_links import ROUTE_MAP
 from app.models.enums import Channel, DeliveryStatus, PreferenceTier, TriggerType
 from app.models.notification_delivery import NotificationDelivery
 from app.repositories.device_token_repository import DeviceTokenRepository
@@ -52,7 +53,9 @@ def _extract_workflow_step_failed_variables(event: WorkflowStepFailedEvent, sett
         "error_message": event.error_message,
         "step_type": event.step_type,
         "attempts": str(event.attempts),
-        "dashboard_url": f"{settings.frontend_base_url}/automations/{event.automation_id}",
+        # Unified Notifications Phase 0: `/automations/{id}` does not exist on the website; the route map's
+        # `instagram_automations` destination is where automations are listed (app/core/notification_links.py).
+        "dashboard_url": f"{settings.frontend_base_url}{ROUTE_MAP['instagram_automations'].in_app_path}",
     }
 
 

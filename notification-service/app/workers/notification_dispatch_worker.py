@@ -12,12 +12,20 @@ selected per-device off `device_token.platform` — real network calls, so
 transient/permanent/not-configured failures are all in play the same way
 EMAIL's are). SMS is not polled yet — no rule targets it (plan §17 item
 9).
+
+Unified Notifications Phase 0: rows are claimed one at a time with
+`FOR UPDATE SKIP LOCKED` and each is dispatched in its own transaction, so
+running more than one replica is safe and no row's failure can roll back or
+block another (see `DeliveryDispatchService`'s docstring for the remaining
+at-least-once window). Unexpected per-row exceptions quarantine that row;
+unexpected per-channel or per-tick exceptions are logged and the loop goes on.
 """
 
 import asyncio
 import contextlib
 
 from app.api.deps import get_delivery_dispatch_service
+from app.core.account_restriction import restriction_gate
 from app.core.config import get_settings
 from app.db.session import database
 from app.models.enums import Channel
@@ -32,12 +40,68 @@ logger = get_logger("notification-service.notification_dispatch_worker")
 _DISPATCHABLE_CHANNELS = (Channel.EMAIL, Channel.IN_APP, Channel.PUSH)
 
 
+async def _dispatch_channel(channel: Channel, *, batch_size: int, restricted: set[str] | None) -> int:
+    """Up to `batch_size` rows of one channel, ONE transaction per row.
+    Returns how many rows were handled (sent, retried, failed or quarantined)."""
+    handled = 0
+    seen: set = set()  # rows handled this tick; a row left PENDING is not claimed again until the next tick
+    while handled < batch_size:
+        claimed_id = None
+        try:
+            async with database.session_scope() as session:
+                service = get_delivery_dispatch_service(session)
+                delivery = await service.claim_next(channel=channel, restricted_user_ids=restricted, exclude_ids=seen)
+                if delivery is None:
+                    return handled
+                claimed_id = delivery.id
+                seen.add(claimed_id)
+                await service.dispatch_claimed(delivery)
+        except Exception as exc:  # noqa: BLE001 - isolate one row; it is quarantined below
+            if claimed_id is None:
+                # Claiming itself failed (database trouble): stop this channel for this tick.
+                logger.error(
+                    "notification_dispatch_worker.claim_failed",
+                    extra={"channel": channel.value, "error_type": type(exc).__name__},
+                )
+                return handled
+            logger.error(
+                "notification_dispatch_worker.row_failed",
+                extra={"delivery_id": str(claimed_id), "channel": channel.value, "error_type": type(exc).__name__},
+            )
+            try:
+                async with database.session_scope() as session:
+                    quarantined = await get_delivery_dispatch_service(session).quarantine(
+                        delivery_id=claimed_id, error_type=type(exc).__name__
+                    )
+                logger.warning(
+                    "notification_dispatch_worker.row_quarantined",
+                    extra={"delivery_id": str(claimed_id), "quarantined": quarantined},
+                )
+            except Exception as quarantine_exc:  # noqa: BLE001 - leave it PENDING; stop this channel for this tick
+                logger.error(
+                    "notification_dispatch_worker.quarantine_failed",
+                    extra={"delivery_id": str(claimed_id), "error_type": type(quarantine_exc).__name__},
+                )
+                return handled
+        handled += 1
+    return handled
+
+
 async def _dispatch_tick(*, batch_size: int) -> int:
+    """Unified Notifications Phase 0: each channel and each row are isolated.
+    A failure in one channel never stops the others."""
+    restricted = await restriction_gate.restricted_set()
+    if restricted is None:
+        logger.warning("delivery_dispatch_service.user_deliveries_deferred_restriction_unknown")
     dispatched_total = 0
-    async with database.session_scope() as session:
-        dispatch_service = get_delivery_dispatch_service(session)
-        for channel in _DISPATCHABLE_CHANNELS:
-            dispatched_total += await dispatch_service.dispatch_batch(channel=channel, limit=batch_size)
+    for channel in _DISPATCHABLE_CHANNELS:
+        try:
+            dispatched_total += await _dispatch_channel(channel, batch_size=batch_size, restricted=restricted)
+        except Exception as exc:  # noqa: BLE001 - defence in depth: one channel never blocks the next
+            logger.error(
+                "notification_dispatch_worker.channel_failed",
+                extra={"channel": channel.value, "error_type": type(exc).__name__},
+            )
     return dispatched_total
 
 
@@ -55,7 +119,11 @@ async def run_forever() -> None:
     heartbeat_task = asyncio.create_task(run_heartbeat())
     try:
         while True:
-            dispatched = await _dispatch_tick(batch_size=settings.notification_dispatch_batch_size)
+            try:
+                dispatched = await _dispatch_tick(batch_size=settings.notification_dispatch_batch_size)
+            except Exception as exc:  # noqa: BLE001 - a failed tick (e.g. restriction lookup) must not kill the worker
+                logger.error("notification_dispatch_worker.tick_failed", extra={"error_type": type(exc).__name__})
+                dispatched = 0
             if dispatched:
                 logger.info("notification_dispatch_worker.tick", extra={"dispatched": dispatched})
             await asyncio.sleep(settings.notification_dispatch_poll_interval_seconds)

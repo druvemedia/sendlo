@@ -97,7 +97,7 @@ async def test_matched_event_creates_a_pending_delivery_with_extracted_variables
     assert delivery.variables["error_message"] == "SMTP timeout"
     assert delivery.variables["step_type"] == "SEND_DM"
     assert delivery.variables["attempts"] == "2"
-    assert delivery.variables["dashboard_url"] == f"https://app.example.com/automations/{event.automation_id}"
+    assert delivery.variables["dashboard_url"] == "https://app.example.com/instagram"
 
 
 async def test_redelivered_event_does_not_create_a_duplicate(db_session):

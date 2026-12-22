@@ -54,7 +54,8 @@ class NotificationDeliveryRepository:
         await self._session.refresh(delivery)
 
     async def list_dispatchable(
-        self, *, channel: Channel, limit: int, restricted_user_ids: set[str] | frozenset | None = frozenset()
+        self, *, channel: Channel, limit: int, restricted_user_ids: set[str] | frozenset | None = frozenset(),
+        lock: bool = False, exclude_ids: set[uuid.UUID] | None = None,
     ) -> list[NotificationDelivery]:
         """The dispatch worker's sweep query — PENDING rows whose backoff
         window (if any) has elapsed. `FAILED` is always terminal in this
@@ -67,7 +68,11 @@ class NotificationDeliveryRepository:
         those users are excluded IN the query (left PENDING, untouched);
         `None` (restriction state UNKNOWN) → only rows with no end-user
         recipient (admin recipients) are returned: fail closed for users,
-        admin alerting keeps working. Empty (default) → no restriction filter."""
+        admin alerting keeps working. Empty (default) → no restriction filter.
+
+        Unified Notifications Phase 0 (`lock=True`): `FOR UPDATE SKIP LOCKED`,
+        so concurrent dispatch workers each claim different rows; a row stays
+        locked until the claiming transaction ends."""
         now = datetime.now(timezone.utc)
         if restricted_user_ids is None:
             restriction_filter = NotificationDelivery.recipient_user_id.is_(None)
@@ -85,11 +90,30 @@ class NotificationDeliveryRepository:
                 NotificationDelivery.status == DeliveryStatus.PENDING,
                 or_(NotificationDelivery.next_retry_at.is_(None), NotificationDelivery.next_retry_at <= now),
                 restriction_filter,
+                NotificationDelivery.id.not_in(exclude_ids) if exclude_ids else true(),
             )
             .order_by(NotificationDelivery.created_at)
             .limit(limit)
         )
+        if lock:
+            stmt = stmt.with_for_update(skip_locked=True)
         return list(await self._session.scalars(stmt))
+
+    async def claim_next_dispatchable(
+        self, *, channel: Channel, restricted_user_ids: set[str] | frozenset | None,
+        exclude_ids: set[uuid.UUID] | None = None,
+    ) -> NotificationDelivery | None:
+        """Unified Notifications Phase 0: the dispatch worker's per-row claim
+        (one row, locked, skipping rows another worker holds and rows this
+        tick already handled)."""
+        rows = await self.list_dispatchable(
+            channel=channel, limit=1, restricted_user_ids=restricted_user_ids, lock=True, exclude_ids=exclude_ids
+        )
+        return rows[0] if rows else None
+
+    async def get_for_update(self, delivery_id: uuid.UUID) -> NotificationDelivery | None:
+        stmt = select(NotificationDelivery).where(NotificationDelivery.id == delivery_id).with_for_update()
+        return await self._session.scalar(stmt)
 
     async def list_page(
         self,

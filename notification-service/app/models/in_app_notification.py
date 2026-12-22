@@ -24,7 +24,12 @@ class InAppNotification(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     notification_key: Mapped[str] = mapped_column(String(100), nullable=False)
     delivery_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),
-        ForeignKey(f"{Base.metadata.schema}.notification_deliveries.id", name="fk_in_app_notifications_delivery_id"),
+        # Unified Notifications Phase 0: SET NULL, because delivery records are kept 90 days and
+        # in-app rows up to 365; an aged-out delivery must not take the user's notification with it.
+        ForeignKey(
+            f"{Base.metadata.schema}.notification_deliveries.id", name="fk_in_app_notifications_delivery_id",
+            ondelete="SET NULL",
+        ),
         nullable=True,
     )
     title: Mapped[str] = mapped_column(String(200), nullable=False)
@@ -49,4 +54,6 @@ class InAppNotification(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             "ux_in_app_notifications_delivery_id", "delivery_id", unique=True,
             postgresql_where=delivery_id.is_not(None),
         ),
+        # Unified Notifications Phase 0: the retention sweep's range scan.
+        Index("ix_in_app_notifications_created_at", "created_at"),
     )

@@ -81,7 +81,11 @@ async def test_list_user_device_tokens_never_exposes_credential():
     assert any(item["id"] == token_id for item in data)
     for item in data:
         assert "credential" not in item
-        assert set(item.keys()) == {"id", "platform", "device_id", "is_valid", "last_used_at", "created_at"}
+        assert set(item.keys()) == {
+            "id", "platform", "device_id", "is_valid", "apns_environment", "app_version", "last_used_at",
+            "last_seen_at", "created_at",
+        }
+        assert "credential" not in item and "token_hash" not in item
     assert "super-secret-apns-token" not in response.text
 
     async with database.session_scope() as session:

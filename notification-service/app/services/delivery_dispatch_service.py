@@ -14,6 +14,21 @@ this deployment, so an intermediate `SENDING` marker (crash-safety for
 concurrent workers) isn't needed yet; both enum values stay defined for
 channels/providers that do need them later (push, Gate 5).
 
+Unified Notifications Phase 0 — reliability:
+- The worker claims ONE row at a time (`claim_next`, `FOR UPDATE SKIP
+  LOCKED`) and dispatches it in its own transaction, so several workers can
+  run side by side and one row's outcome never rolls back another's: an
+  email that was sent stays SENT even if a later push in the same tick fails.
+- A row whose dispatch raises an unexpected exception is rolled back and then
+  QUARANTINED (`quarantine`): FAILED with a safe reason naming only the
+  exception type, never retried automatically (an admin can retry it). One
+  poison row can no longer crash-loop the worker or block other channels.
+- At-least-once remains for one case: a process killed after the provider
+  accepted the message and before the row's transaction committed. That row is
+  still PENDING and is sent again. In-app writes are idempotent on
+  `delivery_id`; an email or push can arrive twice. A SENDING marker would
+  trade that for rows stuck mid-send, which needs a reaper; not done.
+
 Gate 3: adds the IN_APP channel via the SAME dispatch pipeline built in
 Gate 2 — `_dispatch_one` gains one more `elif`, not a parallel code path.
 Gate 5: PUSH the same way — one more `elif`, plus `device_tokens.is_valid`
@@ -71,6 +86,28 @@ class DeliveryDispatchService:
         self._device_tokens = device_token_repo
         self._push_providers = push_providers
 
+    async def claim_next(
+        self, *, channel: Channel, restricted_user_ids: set[str] | None, exclude_ids: set[uuid.UUID] | None = None
+    ) -> NotificationDelivery | None:
+        return await self._deliveries.claim_next_dispatchable(
+            channel=channel, restricted_user_ids=restricted_user_ids, exclude_ids=exclude_ids
+        )
+
+    async def dispatch_claimed(self, delivery: NotificationDelivery) -> None:
+        await self._dispatch_one(delivery)
+
+    async def quarantine(self, *, delivery_id: uuid.UUID, error_type: str) -> bool:
+        """Marks a PENDING row FAILED after an unexpected dispatch exception.
+        Called in a NEW transaction (the failed one was rolled back). Returns
+        False when the row is gone or no longer PENDING."""
+        delivery = await self._deliveries.get_for_update(delivery_id)
+        if delivery is None or delivery.status != DeliveryStatus.PENDING:
+            return False
+        delivery.attempts += 1
+        self._mark_permanent_failure(delivery, f"quarantined: unexpected {error_type} during dispatch")
+        await self._deliveries.save(delivery)
+        return True
+
     async def dispatch_batch(self, *, channel: Channel, limit: int) -> int:
         # Sendlo V1.1 §5.7: never notify a user with an open account-deletion
         # request (campaigns, rules); UNKNOWN → admin-recipient rows only.
@@ -78,7 +115,7 @@ class DeliveryDispatchService:
         if restricted is None:
             logger.warning("delivery_dispatch_service.user_deliveries_deferred_restriction_unknown")
         deliveries = await self._deliveries.list_dispatchable(
-            channel=channel, limit=limit, restricted_user_ids=restricted
+            channel=channel, limit=limit, restricted_user_ids=restricted, lock=True
         )
         for delivery in deliveries:
             await self._dispatch_one(delivery)
@@ -187,12 +224,19 @@ class DeliveryDispatchService:
 
         title, body, deep_link, image_url = render_push(content=content, variables=delivery.variables)
         delivery.provider = _PUSH_PROVIDER_NAMES[device_token.platform]
+        credential = dict(device_token.credential)
+        if device_token.platform == Platform.IOS and device_token.apns_environment:
+            # Unified Notifications Phase 0: per-device APNs host (sandbox / production).
+            credential["environment"] = device_token.apns_environment
         result = await provider.send(
-            credential=device_token.credential, title=title, body=body,
+            credential=credential, title=title, body=body,
             data={"deep_link": deep_link, "image_url": image_url, "notification_key": delivery.notification_key},
         )
 
-        if not result.success and not result.retryable:
+        if result.success:
+            device_token.last_used_at = datetime.now(timezone.utc)
+            await self._device_tokens.save(device_token)
+        elif not result.retryable:
             # Plan §12: a provider-confirmed invalid/unregistered/expired
             # token flips `is_valid=False` here — retained for audit, never
             # deleted (same "flag, don't erase" convention as the model's

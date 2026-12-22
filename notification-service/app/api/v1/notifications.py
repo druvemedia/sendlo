@@ -19,15 +19,14 @@ from app.api.deps import (
     get_in_app_notification_service,
     get_notification_preference_service,
     get_unrestricted_user_id,
+    limit_device_registration,
 )
-from app.models.enums import Platform
 from app.schemas.device_token import DeviceTokenResponse, RegisterDeviceTokenRequest
 from app.schemas.in_app_notification import InAppNotificationResponse, MarkAllReadResponse, UnreadCountResponse
 from app.schemas.notification_preference import NotificationPreferenceResponse, NotificationPreferenceUpdateRequest
 from app.services.device_token_service import DeviceTokenService
 from app.services.in_app_notification_service import InAppNotificationService
 from app.services.notification_preference_service import NotificationPreferenceService
-from sendlo_shared.exceptions import ValidationException
 from sendlo_shared.responses import ResponseMetadata, success_response
 
 router = APIRouter()
@@ -89,18 +88,29 @@ async def update_preferences(
     )
 
 
-@router.post("/device-tokens")
+@router.get("/device-tokens")
+async def list_device_tokens(
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    service: DeviceTokenService = Depends(get_device_token_service),
+) -> dict:
+    """Unified Notifications Phase 0: the caller's own devices, valid or not. Never returns
+    `credential`. A client finds its own row by `device_id` (for example to unregister on logout).
+    Registered before `/{notification_id}` so the path is never read as a notification id."""
+    tokens = await service.list_for_user(user_id)
+    return success_response(data=[DeviceTokenResponse.model_validate(t).model_dump(mode="json") for t in tokens])
+
+
+@router.post("/device-tokens", dependencies=[Depends(limit_device_registration)])
 async def register_device_token(
     payload: RegisterDeviceTokenRequest,
     user_id: uuid.UUID = Depends(get_unrestricted_user_id),
     service: DeviceTokenService = Depends(get_device_token_service),
 ) -> dict:
-    try:
-        platform = Platform(payload.platform)
-    except ValueError as exc:
-        raise ValidationException(f"Invalid platform {payload.platform!r}") from exc
+    # Unified Notifications Phase 0: platform, device_id and the credential shape are validated by
+    # `RegisterDeviceTokenRequest` (422 on anything else).
     token = await service.register(
-        user_id=user_id, platform=platform, device_id=payload.device_id, credential=payload.credential
+        user_id=user_id, platform=payload.platform, device_id=payload.device_id, credential=payload.credential,
+        apns_environment=payload.apns_environment, app_version=payload.app_version,
     )
     return success_response(
         data=DeviceTokenResponse.model_validate(token).model_dump(mode="json"), message="Device token registered"

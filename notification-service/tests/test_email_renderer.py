@@ -4,6 +4,7 @@ palette coverage, unsupported-block-type rejection (plan §11/§14)."""
 
 import pytest
 
+from app.core.config import get_settings
 from app.services.email_renderer import render_email
 from sendlo_shared.exceptions import ValidationException
 
@@ -20,16 +21,31 @@ _CONTENT = {
 
 
 def test_render_email_substitutes_variables():
-    subject, html, text = render_email(
-        content=_CONTENT, variables={"name": "Ada", "error": "boom", "url": "https://example.com/x"}
-    )
+    app_url = get_settings().frontend_base_url + "/billing"
+    subject, html, text = render_email(content=_CONTENT, variables={"name": "Ada", "error": "boom", "url": app_url})
     assert subject == "Hi Ada"
     assert "Hello Ada" in html
     assert "Error: boom" in html
-    assert 'href="https://example.com/x"' in html
+    assert f'href="{app_url}"' in html
     assert "Go" in html
     assert "HELLO ADA" in text  # plain-text headings are upper-cased for visual hierarchy, no HTML available
-    assert "https://example.com/x" in text
+    assert app_url in text
+
+
+def test_render_email_resolves_a_relative_button_url_against_the_app_origin():
+    _, html, text = render_email(content=_CONTENT, variables={"name": "A", "error": "e", "url": "/instagram"})
+    expected = get_settings().frontend_base_url.rstrip("/") + "/instagram"
+    assert f'href="{expected}"' in html
+    assert expected in text
+
+
+@pytest.mark.parametrize("unsafe", ["https://example.com/x", "javascript:alert(1)", "http://app.sendlo.app.evil.example/"])
+def test_render_email_renders_an_unsafe_button_as_plain_text(unsafe):
+    """Unified Notifications Phase 0: a button only links to the app origin."""
+    _, html, text = render_email(content=_CONTENT, variables={"name": "A", "error": "e", "url": unsafe})
+    assert "href=" not in html
+    assert "<p>Go</p>" in html
+    assert unsafe not in text
 
 
 def test_render_email_escapes_variable_values_not_the_template():

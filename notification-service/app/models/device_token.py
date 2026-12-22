@@ -6,12 +6,23 @@ Re-registering the same `(user_id, device_id)` upserts in place (token
 rotation); an invalid/expired token is flagged `is_valid=false` on
 provider rejection, never hard-deleted (retained for audit/debugging, same
 "flag, don't erase" convention as `Payment.status` transitions).
+
+Unified Notifications Phase 0:
+- `token_hash` = sha256 (hex) of the provider token (APNs device token, FCM
+  registration token, Web Push endpoint). A partial unique index allows ONE
+  valid row per physical token, across all users: when another user (or
+  another device id) registers the same token, the older row is invalidated
+  first, so a shared phone never receives the previous account's pushes.
+- `apns_environment` (IOS): "sandbox" or "production", which APNs host the
+  token belongs to. NULL → `APNS_USE_SANDBOX` decides.
+- `last_seen_at` is set on every registration; `last_used_at` on every
+  successful push.
 """
 
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum, String, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Enum, Index, String, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -36,7 +47,17 @@ class DeviceToken(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     credential: Mapped[dict] = mapped_column(JSONB, nullable=False)
     is_valid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    apns_environment: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    app_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("user_id", "device_id", name="uq_device_tokens_user_device"),
+        Index(
+            "ux_device_tokens_valid_token_hash",
+            "platform", "token_hash",
+            unique=True,
+            postgresql_where=text("is_valid AND token_hash IS NOT NULL"),
+        ),
     )
