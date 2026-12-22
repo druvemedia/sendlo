@@ -254,10 +254,13 @@ notification_key → N channel providers`) is a better structural analog for
 channel-independent dispatch than automation-service's step types, but it
 was under-integrated until Unified Notifications Phase 1 (2026-12-22, not yet
 deployed): it consumed 17 event types but only `workflow_step.failed` plus 3
-scheduled "-soon" checks produced a notification. Phase 1 seeds rules for GMB,
-Instagram connection, account security, payment and subscription events (22
-bound types); see `docs/notifications/PHASE1_EVENTS.md` for what notifies and
-what is deliberately left out.
+scheduled "-soon" checks produced a notification. Phase 1 seeds 17 rules for
+GMB, Instagram connection, account security, payment and subscription events (22
+bound types), **all disabled**: migrations and deploys send nothing new, and each
+rule is enabled one at a time by an administrator after product (and, for the
+mandatory ones, legal) approval. See `docs/notifications/PHASE1_EVENTS.md` for
+what each rule does once enabled, how to activate one, and what is deliberately
+left out.
 
 ## 8. Authentication, authorization, tenancy
 

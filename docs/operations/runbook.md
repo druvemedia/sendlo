@@ -206,6 +206,7 @@ Events published with **no bound queue**, which the broker drops as unroutable: 
 | Docker `HEALTHCHECK` (APIs) | `curl -fsS http://localhost:8000/health` | Fails only on non-2xx, so a **degraded** dependency never marks the container unhealthy. Alert on the body's `data.status`, not on the status code or container health. |
 | Worker heartbeat | `/tmp/worker_healthy`, touched every 15 s (`sendlo_shared.health.run_heartbeat`); Compose healthcheck fails if older than 60 s | Liveness only. review-service's retention worker ties it to real Postgres reachability (RC-8). |
 | review-service `dependencies.outbox_publishing` | `/review/health` | Threshold on FAILED outbox rows and the age of the oldest PENDING row (RC-9) |
+| gmb-service `dependencies.outbox_publishing` | `/gmb/health` | Unified Notifications Phase 1.1: `gmb.gmb_event_outbox` backlog, recent FAILED rows, and whether `gmb-event-publisher` is alive and publishing (its status in Redis). Cached 30 s. Detail on the internal `GET /api/v1/internal/gmb/event-outbox/health`; recovery steps in [PHASE1_EVENTS.md](../notifications/PHASE1_EVENTS.md#recovery-runbook-gmb-outbox) |
 | `/nginx-health` | Nginx | Nginx itself only |
 | Metrics / tracing | — | **Not implemented.** `ENABLE_METRICS`/`ENABLE_TRACING` are no-ops (see [configuration reference §4](configuration-reference.md#inert-or-no-op-base-flags)) |
 

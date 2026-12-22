@@ -1,11 +1,20 @@
 # Unified Notifications Phase 1: event integration
 
-> 2026-12-22, branch `feature/unified-notifications-phase1` (from `origin/main` `1c158ae`).
-> Not deployed. Migrations not applied to any shared database. No flag is needed: the new rules
-> only fire once the migrations below have run and the new code is deployed.
+> 2026-12-22. Merged to `main` as PR #4 (`e522d2e`). Not deployed. Migrations not applied to any
+> shared database. Phase 1.1 (monitoring and these corrections): branch
+> `feature/unified-notifications-phase1-1`, not deployed.
+>
+> **The 17 Phase 1 rules are seeded disabled.** Running the migrations and deploying the code
+> sends nothing new. Each rule notifies only after an authorized administrator enables it, one at
+> a time, once it is approved (see [Activation](#activation)). Phase 0's 4 rules are unaffected.
 
 Phase 1 connects existing domain events to notification-service's rules engine. It adds no
 client UI, no push provider work, no Web Push and no preference UI or schema. Retention stays off.
+
+The table below says what each rule does **once enabled**. Until then its events are still
+produced and consumed, but they create no delivery and no notification. (The Instagram connection
+condition below is still recorded, so enabling that rule later does not announce a condition that
+was already open.)
 
 ## What notifies, and from where
 
@@ -85,7 +94,9 @@ its own transaction commits. So:
 - the new `gmb-event-publisher` worker (`app/workers/gmb_event_publisher.py`) drains PENDING rows onto
   `sendlo.events`, keeping the stored `event_id`; publish errors retry with capped backoff, then FAILED;
 - PUBLISHED rows are deleted after `GMB_EVENT_OUTBOX_RETENTION_DAYS`; the account-deletion purge deletes
-  a user's rows.
+  a user's rows;
+- Phase 1.1: its health is reported on `/gmb/health` and an internal endpoint (see
+  [Monitoring](#monitoring-gmb-outbox-and-publisher)).
 
 Rows hold identifiers only. A schedule outcome is announced only to the user who scheduled it, and only
 while they still own the location's Google account (the XS-01 rule); a CANCELLED outcome is never
@@ -109,12 +120,251 @@ announced.
 ## Rollout
 
 1. Apply migrations before deploying code: gmb `e3f7a9c1b5d2` (outbox table; reply and schedule
-   transactions fail without it) and notification `d3e8b1f5a7c4` (condition-state table, 17 rules,
-   31 templates).
+   transactions fail without it) and notification `d3e8b1f5a7c4` (condition-state table, 17 rules
+   **seeded disabled**, 31 templates).
 2. Deploy shared-lib consumers (notification-service) before or with the producers. New event fields
    are optional, so old consumers ignore them.
-3. Start `gmb-event-publisher`.
+3. Start `gmb-event-publisher`, then check [Monitoring](#monitoring-gmb-outbox-and-publisher)
+   (`outbox_publishing` healthy; the internal report shows the publisher `running`).
+4. Nothing new is sent yet. Activation is a separate, later step per rule (next section).
+
+Phase 1.1 adds no migration. Its settings all have defaults (`gmb-service/.env.example`).
 
 Downgrade of `d3e8b1f5a7c4` removes the rules, then any template or version no delivery used, then the
 table. Production queue `gmb_review_discovered_events` has no consumer today (pre-existing); the new
 notification consumer binding is a separate queue.
+
+## Activation
+
+Migrations and deploys never enable a Phase 1 rule, and nothing in Phase 1 enables one
+automatically. Each rule is enabled on purpose by an administrator with the `notifications.write`
+permission, after the approvals below, **one rule at a time**. Never enable them all at once, and
+never by a database update.
+
+### Rule ids
+
+Fixed ids (uuid5), the same in every environment:
+
+| Rule (`notification_key`) | Rule id |
+|---|---|
+| `gmb_review_received` | `dc363417-3445-59bb-8972-3704c799cc24` |
+| `gmb_reply_published` | `d799f75d-3f7a-51a3-9276-1cb82112279e` |
+| `gmb_post_published` | `33d3e01b-93f5-5d30-a169-7147d746445c` |
+| `gmb_post_failed` | `8ead5be8-c644-54a0-a7c7-59d8d4b51608` |
+| `gmb_connection_lost` | `4f944bf5-4160-546f-8157-cb2a74a52563` |
+| `instagram_connected` | `1b187b9c-b979-5434-b6dc-bfd20a7aa238` |
+| `instagram_connection_lost` | `da2f950a-8f88-5320-8424-b4e62dafe864` |
+| `instagram_disconnected` | `56ebd0d1-2cc8-5074-a052-050cc77e5f46` |
+| `account_security_alert` | `9f44c711-79f8-51e3-b6ca-3f4cbbda31d8` |
+| `payment_succeeded` | `1be59f62-f6b7-587e-85ef-416f69fc493c` |
+| `payment_failed` | `0949ef7c-9446-5c05-8c91-c792d47e9e38` |
+| `payment_refunded` | `4826961c-5b39-5124-a66d-c3db7879603f` |
+| `subscription_activated` | `61c5a17c-a742-59fd-bffc-0e2de725c750` |
+| `subscription_renewed` | `1ab19441-17dc-552c-bf82-40e0c5922e78` |
+| `subscription_cancelled` | `af2d3869-16f0-58ec-acac-0917c5573130` |
+| `subscription_expired` | `dabe004a-2d55-5bb7-9d50-6ad14f39ca5f` |
+| `trial_started` | `936ba43d-75f2-56aa-9fc9-f382f30a083c` |
+
+### Inspect before enabling
+
+Through admin-service (permission `notifications.read`; read-only):
+
+- `GET /api/v1/admin/notifications/rules?enabled=false` lists the disabled rules;
+  `?enabled=true` lists what is live (expect only Phase 0's 4 rules until the first activation).
+- `GET /api/v1/admin/notifications/rules/{rule_id}` shows one rule: `enabled`, `channels`,
+  `condition`, `updated_by`.
+
+Or, with approved read-only access to the `notification` schema:
+
+```sql
+SELECT id, notification_key, enabled, channels, updated_by, updated_at
+FROM notification.notification_rules
+ORDER BY enabled DESC, notification_key;
+```
+
+Right after the migration: 17 Phase 1 rows with `enabled = false`, plus Phase 0's 4 unchanged.
+
+### Approvals needed first
+
+| What | Needs | Why |
+|---|---|---|
+| Every rule | Product approval of the rule and of its template wording (`d3e8b1f5a7c4` seeds 31 templates) | The wording is seeded, not reviewed. `gmb_post_failed` shows a generic fallback text for the outcomes `POST_PUBLISH_UNKNOWN`, `SCHEDULE_INTEGRITY`, `POST_TYPE_UNSUPPORTED` and `CLAIM_ABANDONED` |
+| `account_security_alert` (IN_APP and PUSH **mandatory**) | Product **and legal** approval | Mandatory channels ignore the user's preferences |
+| `payment_refunded` (EMAIL **mandatory**) | Product **and legal** approval | Same |
+| `subscription_expired` (IN_APP and EMAIL **mandatory**; PUSH optional) | Product **and legal** approval | Same |
+| Any rule with an EMAIL channel (`gmb_post_failed`, `gmb_connection_lost`, `instagram_connection_lost`, `payment_refunded`, `subscription_cancelled`, `subscription_expired`) | SMTP configured for notification-service (`SMTP_*`, sender address), a separate operations requirement | Without it each email send fails (the default host is `localhost`) |
+| Any rule with a PUSH channel (all 5 gmb rules, `instagram_connection_lost`, `account_security_alert`, `subscription_expired`) | APNs / FCM credentials configured (`APNS_*`, `FCM_*`) and the mobile app registering device tokens, a separate requirement | Without them push fails as "not configured" (retryable); in-app still works |
+
+Enabling a rule turns on **all** of its channels. To start with fewer, change `channels` in the
+same approved request; leave it out otherwise (a `channels` value replaces the whole list).
+
+### Enable one rule
+
+1. Check the gmb outbox is healthy if the rule is a gmb one (next section).
+2. `PATCH /api/v1/admin/notifications/rules/{rule_id}` with body `{"enabled": true}`, by an
+   administrator with `notifications.write`. admin-service writes an audit entry
+   (`notification_rule.updated`) and the rule records the acting administrator as `updated_by`.
+3. Confirm with `GET .../rules/{rule_id}`, then watch delivery counts, provider failures and the
+   consumer DLQ for 24 h before the next rule.
+
+To stop a rule: the same `PATCH` with `{"enabled": false}`. Events already handled keep their
+deliveries; new events create nothing.
+
+## Monitoring: gmb outbox and publisher
+
+Phase 1.1, read-only (`gmb-service/app/services/gmb_event_outbox_monitor.py`). It works whether or
+not any rule is enabled: the outbox carries the events either way.
+
+### Signals
+
+| Signal | Source | Meaning |
+|---|---|---|
+| `pending_count`, `oldest_pending_age_seconds` | outbox, partial index `ix_gmb_event_outbox_pending` | Rows not yet published (including ones waiting for a retry) |
+| `failed_count`, `failed_recent_count` | outbox (table scan; small table, cached) | Rows that will never publish automatically; recent = within `GMB_EVENT_OUTBOX_FAILED_ALERT_WINDOW_SECONDS` |
+| `published_last_hour_count`, `last_published_at` | outbox, partial index `ix_gmb_event_outbox_published_at` | Throughput |
+| publisher `state`, `last_successful_pass_at`, `last_failed_pass_at` (+ error type), `last_publish_ok_at`, `last_publish_error_at` (+ error type), `last_reported_at` | Redis key `gmb:event_publisher:status`, written by the publisher every `GMB_EVENT_PUBLISHER_STATUS_INTERVAL_SECONDS` | Whether the publisher is alive and passing, and whether RabbitMQ accepts its publishes |
+
+Error types are exception class names only. No payload, user id, event id, message text, token or
+connection detail is stored or returned.
+
+Publisher states: `running` (a pass completed within `GMB_EVENT_PUBLISHER_STALE_SECONDS`),
+`stalled` (still reporting but no pass completes, e.g. the database is unreachable),
+`not_reporting` (no status, or the last one is older than that: the process is down or never
+started), `unknown` (Redis could not be read).
+
+Outbox states: `empty`, `draining` (PENDING rows, all younger than
+`GMB_EVENT_OUTBOX_STALE_PENDING_SECONDS`), `backlog` (the oldest is older).
+
+Problems, each of which makes the status `degraded`:
+
+| Problem | Means |
+|---|---|
+| `publisher_not_reporting` | publisher down (an empty outbox is **not** taken as healthy on its own) |
+| `publisher_stalled` | publisher up, passes failing or hanging |
+| `publisher_status_unavailable` | Redis unreadable; the outbox half of the report still answers |
+| `publish_errors` | PENDING rows exist and the newest publish attempt failed (broker refusing) |
+| `pending_backlog` | oldest PENDING row past the threshold |
+| `failed_rows` | at least `GMB_EVENT_OUTBOX_FAILED_ALERT_THRESHOLD` rows turned FAILED within the window |
+| `outbox_query_failed` | the outbox could not be read |
+
+### Where to read them
+
+- **`GET /gmb/health`** (public): `data.dependencies.outbox_publishing` is `healthy` or
+  `unhealthy`, nothing more. Cached for `GMB_EVENT_OUTBOX_HEALTH_CACHE_SECONDS`. Always HTTP 200;
+  alert on the value, not the status code.
+- **`GET /api/v1/internal/gmb/event-outbox/health`** on gmb-service (internal service credential
+  `ADMIN_SERVICE_CREDENTIAL` as a bearer token; no nginx location, so only from inside the Docker
+  network): the full report, `status` healthy / degraded / unknown, `problems`, `outbox`,
+  `publisher`, `thresholds`. Always 200; a monitoring failure shows in the body. Read the
+  credential from the container's environment; never type, paste or print it.
+
+### Settings (gmb-service; defaults in brackets)
+
+`GMB_EVENT_OUTBOX_STALE_PENDING_SECONDS` [1800], `GMB_EVENT_OUTBOX_FAILED_ALERT_THRESHOLD` [1],
+`GMB_EVENT_OUTBOX_FAILED_ALERT_WINDOW_SECONDS` [86400], `GMB_EVENT_PUBLISHER_STALE_SECONDS` [120],
+`GMB_EVENT_PUBLISHER_STATUS_INTERVAL_SECONDS` [15], `GMB_EVENT_OUTBOX_HEALTH_CACHE_SECONDS` [30].
+
+Monitoring never changes delivery: the publisher records outcomes in memory after each batch
+commits and a side task writes them to Redis; any error there is logged
+(`gmb_event_publisher.status_write_failed`, error type only) and ignored.
+
+## Recovery runbook: gmb outbox
+
+**Nothing here replays, purges, deletes or edits outbox rows automatically.** Every replay, purge
+or manual database change needs separate written approval from the operator responsible for
+production, naming the rows (by id) and the reason. Read-only queries need approved read access to
+the `gmb` schema, and must never select `payload`, `user_id` or `last_error` (they hold user ids
+and broker text).
+
+Delivery facts the steps rely on: the publisher locks rows (`FOR UPDATE SKIP LOCKED`), keeps each
+row's stored `event_id` on every attempt, and notification-service deduplicates on it. A publish
+error retries after 60 s, doubling to a 1 h cap; the 10th failed attempt (about 4 h after the
+first) marks the row FAILED. FAILED rows are never retried or pruned.
+
+### Publisher unavailable (`publisher_not_reporting`, `publisher_stalled`)
+
+1. `docker compose ps gmb-event-publisher`, and its logs: `gmb_event_publisher.started`,
+   `gmb_event_publisher.pass_failed` (with `error_type`). The worker heartbeat fails when RabbitMQ is
+   disconnected.
+2. `stalled` with a database error type: fix database connectivity first; the publisher recovers on
+   its own.
+3. Down or crash-looping: restart `gmb-event-publisher` under the normal production change rules. A
+   restart is safe: PENDING rows wait, nothing is lost, and no row is sent twice by two publishers.
+4. Rows written meanwhile publish once it runs again. If the outage made rows FAILED, see below.
+
+### RabbitMQ unavailable (`publish_errors`, `last_publish_error_type` such as `AMQPConnectionError`)
+
+1. Restore the broker. The publisher's connection reconnects by itself; restart it only if the
+   heartbeat stays unhealthy after the broker is back.
+2. Rows retry on their own schedule, so the backlog clears within up to 1 h of recovery.
+3. An outage longer than about 4 h turns the affected rows FAILED. Escalate before that point if
+   recovery is not in sight.
+
+### Growing PENDING backlog (`pending_backlog`) with the publisher running
+
+Read-only check of what is waiting:
+
+```sql
+SELECT event_name, publish_attempts, count(*) AS rows,
+       min(created_at) AS oldest, min(next_retry_at) AS next_retry
+FROM gmb.gmb_event_outbox
+WHERE status = 'PENDING'
+GROUP BY event_name, publish_attempts
+ORDER BY oldest;
+```
+
+- `publish_attempts` above 0: publishes are failing; treat it as the RabbitMQ case.
+- `publish_attempts` 0 and the publisher `running`: throughput or a stuck pass; check the
+  publisher logs and `consecutive_failed_passes`. Do not add a second publisher or change batch
+  settings without approval.
+
+### FAILED rows (`failed_rows`)
+
+Read-only check:
+
+```sql
+SELECT id, event_name, publish_attempts, created_at, updated_at
+FROM gmb.gmb_event_outbox
+WHERE status = 'FAILED'
+ORDER BY updated_at DESC
+LIMIT 100;
+```
+
+- `publish_attempts` 0 with the publisher's `gmb_event_outbox.unknown_event` or
+  `gmb_event_outbox.deserialize_failed` log: the row can never publish (an image mismatch or a bug).
+  Do not replay it; escalate.
+- `publish_attempts` at the limit: the broker refused for about 4 h. Such a row can be replayed
+  only with approval: set it back to `PENDING` with `publish_attempts = 0` and
+  `next_retry_at = NULL`, by id. It goes out with its original `event_id`, so a consumer that
+  already has it ignores it. Weigh whether a late notice still helps the user: a new-review notice
+  is dropped anyway once Google's create time is more than 7 days old. Removing FAILED rows
+  instead is a purge and needs the same approval. The account-deletion purge removes a deleted
+  user's rows on its own.
+
+### Duplicate delivery investigation
+
+A duplicate here is two notifications for one outcome. The outbox cannot cause one by
+re-publishing: a re-sent row keeps its `event_id`, and the consumer dedupes on it (and on the
+burst key). So:
+
+1. Find the two deliveries in `notification.notification_deliveries` (approved read access): if
+   their `triggering_event_id` differs, two different events were produced.
+2. Look for two outbox rows for the same outcome, comparing identifiers only:
+
+   ```sql
+   SELECT payload->>'event_id' AS event_id, event_name, status, created_at
+   FROM gmb.gmb_event_outbox
+   WHERE payload->>'gmb_location_id' = :location_id
+   ORDER BY created_at;
+   ```
+
+   (Run it for one location id from the delivery. It returns ids and times only.)
+3. Two rows mean the producing transaction ran twice. That is a code defect; escalate it with the
+   outbox ids and delivery ids. Do not delete either row.
+
+### Escalation
+
+Escalate to the backend owner when: any row is FAILED; a backlog persists more than 1 h with the
+publisher `running`; a RabbitMQ outage may exceed 4 h; a duplicate is confirmed; or any replay,
+purge or database change seems needed. Include the internal report's JSON (it holds no personal
+data) and the row ids, never payloads.

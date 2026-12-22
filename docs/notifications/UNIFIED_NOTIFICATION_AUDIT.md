@@ -625,7 +625,8 @@ a prerequisite for Phase 5)**
    - Verify health, the 401 behaviour, `/internal` 404 and an unchanged consumer queue depth.
 3. Enable Phase 0 behaviour (dispatch isolation is not flagged; retention is flagged, enabled after a
    dry-run count).
-4. Enable Phase 1 rules one at a time through the internal rules API (`enabled=true`). Watch delivery
+4. Enable Phase 1 rules one at a time through admin-service `PATCH /api/v1/admin/notifications/rules/{rule_id}`
+   (`{"enabled": true}`; procedure and approvals in `PHASE1_EVENTS.md`, "Activation"). Watch delivery
    counts and the DLQ for 24 h each.
 5. Website deploy (manual pm2 on the production host; no auto-deploy from main).
 6. Mobile builds through EAS → internal testing / TestFlight → store review → production.

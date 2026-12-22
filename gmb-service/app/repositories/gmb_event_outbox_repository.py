@@ -5,14 +5,27 @@ with the outcome it announces. Only `gmb-event-publisher` reads it back.
 """
 
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.gmb_event_outbox import OUTBOX_FAILED, OUTBOX_PENDING, OUTBOX_PUBLISHED, GmbEventOutbox
 from sendlo_shared.event_bus import BaseEvent
 from sendlo_shared.logging import get_current_request_id
+
+
+@dataclass(frozen=True)
+class OutboxMetrics:
+    """Counts and timestamps only: no payload, user, event name or error text leaves the table."""
+
+    pending_count: int
+    oldest_pending_created_at: datetime | None
+    failed_count: int
+    failed_recent_count: int
+    published_recent_count: int
+    last_published_at: datetime | None
 
 
 class GmbEventOutboxRepository:
@@ -82,6 +95,40 @@ class GmbEventOutboxRepository:
             return 0
         await self._session.execute(delete(GmbEventOutbox).where(GmbEventOutbox.id.in_(ids)))
         return len(ids)
+
+    async def metrics(self, *, failed_since: datetime, published_since: datetime) -> OutboxMetrics:
+        """Phase 1.1 monitoring, read-only, no locks. PENDING and PUBLISHED are read through their
+        partial indexes (`ix_gmb_event_outbox_pending`, `ix_gmb_event_outbox_published_at`). FAILED
+        has no index of its own, so that count scans the table, which holds PENDING and FAILED rows
+        plus at most `GMB_EVENT_OUTBOX_RETENTION_DAYS` of PUBLISHED ones. Callers cache the result."""
+        pending_count, oldest_pending = (
+            await self._session.execute(
+                select(func.count(), func.min(GmbEventOutbox.created_at)).where(GmbEventOutbox.status == OUTBOX_PENDING)
+            )
+        ).one()
+        failed_count, failed_recent = (
+            await self._session.execute(
+                select(func.count(), func.count().filter(GmbEventOutbox.updated_at >= failed_since)).where(
+                    GmbEventOutbox.status == OUTBOX_FAILED
+                )
+            )
+        ).one()
+        published_recent = await self._session.scalar(
+            select(func.count()).where(
+                GmbEventOutbox.status == OUTBOX_PUBLISHED, GmbEventOutbox.published_at >= published_since
+            )
+        )
+        last_published = await self._session.scalar(
+            select(func.max(GmbEventOutbox.published_at)).where(GmbEventOutbox.status == OUTBOX_PUBLISHED)
+        )
+        return OutboxMetrics(
+            pending_count=int(pending_count),
+            oldest_pending_created_at=oldest_pending,
+            failed_count=int(failed_count),
+            failed_recent_count=int(failed_recent),
+            published_recent_count=int(published_recent or 0),
+            last_published_at=last_published,
+        )
 
     async def delete_for_user(self, user_id: uuid.UUID) -> int:
         """Account deletion: every row of this user, whatever its status."""

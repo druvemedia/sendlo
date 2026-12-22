@@ -9,7 +9,7 @@ from app.core.account_restriction import require_unrestricted
 from app.core.config import get_settings
 from app.core.google_client import google_client
 from app.services.admin_purge_service import AdminPurgeService
-from sendlo_shared.security import build_admin_service_auth_dependency
+from sendlo_shared.security import build_admin_service_auth_dependency, build_service_auth_dependency
 from app.core.redis import redis_client
 from app.db.session import get_db
 from app.repositories.automation_settings_repository import AutomationSettingsRepository
@@ -407,3 +407,25 @@ def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeSer
         post_image_store=_get_post_image_store(),
         photo_store=_get_location_photo_store(),
     )
+
+
+# ---------------------------------------------------------------------------
+# Unified Notifications Phase 1.1: gmb event outbox health. Read-only; one monitor per process so
+# the public `/health` answer can be cached.
+# ---------------------------------------------------------------------------
+# A plain internal read (no acting administrator), same credential as the restriction status probe.
+get_internal_service_caller = build_service_auth_dependency(expected_credential=settings.admin_service_credential)
+
+_outbox_health_monitor = None
+
+
+def get_outbox_health_monitor():
+    from app.db.session import database
+    from app.services.gmb_event_outbox_monitor import OutboxHealthMonitor
+
+    global _outbox_health_monitor
+    if _outbox_health_monitor is None:
+        _outbox_health_monitor = OutboxHealthMonitor(
+            settings=settings, session_scope=database.session_scope, redis=redis_client
+        )
+    return _outbox_health_monitor
