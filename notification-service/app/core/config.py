@@ -11,6 +11,7 @@ available in this dev environment yet (plan §17 item 5).
 """
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field
 from sendlo_shared.config import BaseServiceSettings
@@ -138,6 +139,45 @@ class Settings(BaseServiceSettings):
         default=15, alias="NOTIFICATION_CAMPAIGN_POLL_INTERVAL_SECONDS"
     )
     notification_campaign_batch_size: int = Field(default=500, alias="NOTIFICATION_CAMPAIGN_BATCH_SIZE")
+
+    # Unified Notifications Phase 0 -------------------------------------------------------------
+    # APNs provider-token reuse window. Apple accepts a token for up to 60 minutes and rejects
+    # refreshing it more often than every 20 (`TooManyProviderTokenUpdates`); 50 minutes stays
+    # safely inside both limits.
+    apns_provider_token_ttl_seconds: int = Field(default=3000, ge=1200, le=3500, alias="APNS_PROVIDER_TOKEN_TTL_SECONDS")
+    # Android: the notification channel the app creates (Phase 4 must create the same id) and
+    # the FCM delivery priority. Android falls back to its default channel if the id is unknown.
+    fcm_android_channel_id: str = Field(default="sendlo_default", alias="FCM_ANDROID_CHANNEL_ID")
+    fcm_android_priority: Literal["high", "normal"] = Field(default="high", alias="FCM_ANDROID_PRIORITY")
+    # Device registry limits.
+    notification_max_devices_per_user: int = Field(default=10, ge=1, le=100, alias="NOTIFICATION_MAX_DEVICES_PER_USER")
+    notification_device_register_rate_limit_per_minute: int = Field(
+        default=10, ge=1, alias="NOTIFICATION_DEVICE_REGISTER_RATE_LIMIT_PER_MINUTE"
+    )
+    # Extra origins (besides FRONTEND_BASE_URL) an EMAIL button may link to, comma-separated,
+    # e.g. "https://sendlo.app". In-app links and push deep links never leave the app.
+    notification_email_link_extra_origins: str = Field(default="", alias="NOTIFICATION_EMAIL_LINK_EXTRA_ORIGINS")
+
+    # Retention (notification-retention-worker). OFF by default; when on, DRY RUN by default
+    # (counts only). Ages are measured from `created_at`.
+    notification_retention_enabled: bool = Field(default=False, alias="NOTIFICATION_RETENTION_ENABLED")
+    notification_retention_dry_run: bool = Field(default=True, alias="NOTIFICATION_RETENTION_DRY_RUN")
+    notification_retention_read_in_app_days: int = Field(default=180, ge=1, alias="NOTIFICATION_RETENTION_READ_IN_APP_DAYS")
+    notification_retention_unread_in_app_days: int = Field(
+        default=365, ge=1, alias="NOTIFICATION_RETENTION_UNREAD_IN_APP_DAYS"
+    )
+    notification_retention_delivery_days: int = Field(default=90, ge=1, alias="NOTIFICATION_RETENTION_DELIVERY_DAYS")
+    notification_retention_batch_size: int = Field(default=500, ge=1, le=5000, alias="NOTIFICATION_RETENTION_BATCH_SIZE")
+    notification_retention_max_batches_per_tick: int = Field(
+        default=20, ge=1, alias="NOTIFICATION_RETENTION_MAX_BATCHES_PER_TICK"
+    )
+    notification_retention_poll_interval_seconds: int = Field(
+        default=3600, ge=60, alias="NOTIFICATION_RETENTION_POLL_INTERVAL_SECONDS"
+    )
+
+    @property
+    def email_link_extra_origins(self) -> tuple[str, ...]:
+        return tuple(o.strip() for o in self.notification_email_link_extra_origins.split(",") if o.strip())
 
 
 @lru_cache

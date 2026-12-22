@@ -7,6 +7,7 @@ text assembled from a template — no substitution, matching `in_app_
 renderer.render_in_app`'s treatment of `icon`.
 """
 
+from app.core.notification_links import safe_deep_link
 from sendlo_shared.templates import TemplateRenderer
 
 _renderer = TemplateRenderer()
@@ -16,6 +17,8 @@ def render_push(*, content: dict, variables: dict) -> tuple[str, str, str | None
     """Returns `(title, body, deep_link, image_url)`."""
     title = _renderer.render(content["title"], variables)
     body = _renderer.render(content["body"], variables)
-    deep_link = _renderer.render(content["deep_link"], variables) if content.get("deep_link") else None
+    raw_deep_link = _renderer.render(content["deep_link"], variables) if content.get("deep_link") else None
+    # Unified Notifications Phase 0: only `sendlo://<safe path>` is sent; anything else is dropped.
+    deep_link = safe_deep_link(raw_deep_link)
     image_url = content.get("image_url")
     return title, body, deep_link, image_url

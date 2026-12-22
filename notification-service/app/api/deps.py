@@ -54,10 +54,14 @@ from app.services.notification_template_service import NotificationTemplateServi
 from app.services.rules_engine_service import RulesEngineService
 from app.services.scheduled_checks import ScheduledCheckService
 import app.core.account_restriction as account_restriction
+from app.core.redis import get_redis_client
+from sendlo_shared.exceptions import RateLimitException
+from sendlo_shared.logging import get_logger
 from sendlo_shared.account_restrictions import require_unrestricted
 from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
 
 settings = get_settings()
+_logger = get_logger("notification-service.deps")
 
 get_admin_service_caller = build_admin_service_auth_dependency(expected_credential=settings.admin_service_credential)
 
@@ -150,7 +154,26 @@ def get_delivery_dispatch_service(db: AsyncSession = Depends(get_db)) -> Deliver
 
 
 def get_device_token_service(db: AsyncSession = Depends(get_db)) -> DeviceTokenService:
-    return DeviceTokenService(device_token_repo=DeviceTokenRepository(db))
+    return DeviceTokenService(device_token_repo=DeviceTokenRepository(db), settings=settings)
+
+
+async def limit_device_registration(user_id: uuid.UUID = Depends(get_unrestricted_user_id)) -> None:
+    """Unified Notifications Phase 0: per-user limit on `POST /notifications/device-tokens`
+    (`NOTIFICATION_DEVICE_REGISTER_RATE_LIMIT_PER_MINUTE`, fixed 60 s window). Runs after the
+    account-restriction check. Fails OPEN when Redis is unreachable: registration is how a phone
+    keeps receiving pushes, and the per-user device cap still bounds what one account can store."""
+    if not settings.enable_rate_limit:
+        return
+    limit = settings.notification_device_register_rate_limit_per_minute
+    try:
+        limited = await get_redis_client().is_rate_limited(
+            f"notification-device-register:user:{user_id}", limit=limit, window_seconds=60
+        )
+    except Exception as exc:  # noqa: BLE001 - see docstring: fail open, log the type only
+        _logger.warning("device_registration_rate_limit.unavailable", extra={"error_type": type(exc).__name__})
+        return
+    if limited:
+        raise RateLimitException(f"Too many device registrations. Limit is {limit} per 60s.")
 
 
 def get_in_app_notification_service(db: AsyncSession = Depends(get_db)) -> InAppNotificationService:

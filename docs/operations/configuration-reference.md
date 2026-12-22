@@ -2,7 +2,7 @@
 
 **Scope:** every environment variable the backend reads, per service, plus the Compose-level variables.
 **Audience:** backend developers, DevOps/deployment engineers, QA.
-**Last verified:** 2026-10-12 against `main` @ `ee0f90d` (SENDLO-BACKEND-DOC-AUDIT-1).
+**Last verified:** 2026-10-12 against `main` @ `ee0f90d` (SENDLO-BACKEND-DOC-AUDIT-1). notification-service section updated 2026-12-22 (Unified Notifications Phase 0).
 **How it was verified:** source only. Each service's `Settings` class was introspected at class level
 (`Settings.model_fields`: alias, type, code default). `Settings` was never instantiated and no `.env`
 file was read, so nothing below reflects any real environment. "In `.env.example`" compares the variable
@@ -70,7 +70,7 @@ Defaults are the **code** defaults. A deployment's `.env` may differ.
 | `REVIEW_QUESTIONNAIRE_AI_PROVIDER` | review | `template` | `none` disables questionnaire draft generation. Config-time only; never used in the public customer flow. |
 | `REVIEW_AI_PROVIDER_ZERO_RETENTION` | review | `false` | Assertion only. The app cannot enforce provider-side retention. |
 | `APPLE_SIGN_IN_ENABLED` | auth | `false` | Off: every `/api/v1/auth/apple/*` route returns `404` and no `APPLE_*` setting is required. On: `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_CLIENT_IDS` and a P-256 `APPLE_PRIVATE_KEY` must be valid or the service refuses to start (added 2026-10-14). |
-| `APNS_USE_SANDBOX` | notification | `true` | Uses the APNs sandbox host. Must be `false` for App Store / TestFlight builds' production tokens. |
+| `APNS_USE_SANDBOX` | notification | `true` | Fallback APNs host for an iOS device registered without `apns_environment` (Unified Notifications Phase 0). A device registered with `apns_environment` uses its own host. |
 
 ### Inert or no-op base flags
 
@@ -135,7 +135,7 @@ Verified behaviour that deployers need to know:
 | `automation-service` | 6 | 0 |
 | `gmb-service` | 165 | 81 |
 | `instagram-service` | 41 | 17 |
-| `notification-service` | 36 | 1 |
+| `notification-service` | 50 | 1 |
 | `payment-service` | 19 | 2 |
 | `review-service` | 70 | 0 |
 | `usage-service` | 5 | 1 |
@@ -610,7 +610,7 @@ Source: [`instagram-service/app/core/config.py`](../../instagram-service/app/cor
 | `FOLLOW_GATE_DEFAULT_MAX_RETRIES` | int | `5` |  | **no** |
 | `FOLLOW_GATE_DEFAULT_TIMEOUT_HOURS` | int | `24` |  | **no** |
 
-### `notification-service` — 36 service-specific settings (1 absent from `.env.example`)
+### `notification-service` — 50 service-specific settings (1 absent from `.env.example`)
 
 Source: [`notification-service/app/core/config.py`](../../notification-service/app/core/config.py) (each field's comment there explains what it controls).
 
@@ -652,6 +652,20 @@ Source: [`notification-service/app/core/config.py`](../../notification-service/a
 | `USAGE_THRESHOLD_PERCENT` | float | `80.0` |  | yes |
 | `NOTIFICATION_CAMPAIGN_POLL_INTERVAL_SECONDS` | int | `15` |  | yes |
 | `NOTIFICATION_CAMPAIGN_BATCH_SIZE` | int | `500` |  | yes |
+| `APNS_PROVIDER_TOKEN_TTL_SECONDS` | int | `3000` |  | yes |
+| `FCM_ANDROID_CHANNEL_ID` | str | `"sendlo_default"` |  | yes |
+| `FCM_ANDROID_PRIORITY` | `high`/`normal` | `"high"` |  | yes |
+| `NOTIFICATION_MAX_DEVICES_PER_USER` | int | `10` |  | yes |
+| `NOTIFICATION_DEVICE_REGISTER_RATE_LIMIT_PER_MINUTE` | int | `10` |  | yes |
+| `NOTIFICATION_EMAIL_LINK_EXTRA_ORIGINS` | str (comma-separated) | `""` |  | yes |
+| `NOTIFICATION_RETENTION_ENABLED` | bool | `false` |  | yes |
+| `NOTIFICATION_RETENTION_DRY_RUN` | bool | `true` |  | yes |
+| `NOTIFICATION_RETENTION_READ_IN_APP_DAYS` | int | `180` |  | yes |
+| `NOTIFICATION_RETENTION_UNREAD_IN_APP_DAYS` | int | `365` |  | yes |
+| `NOTIFICATION_RETENTION_DELIVERY_DAYS` | int | `90` |  | yes |
+| `NOTIFICATION_RETENTION_BATCH_SIZE` | int | `500` |  | yes |
+| `NOTIFICATION_RETENTION_MAX_BATCHES_PER_TICK` | int | `20` |  | yes |
+| `NOTIFICATION_RETENTION_POLL_INTERVAL_SECONDS` | int | `3600` |  | yes |
 
 ### `payment-service` — 19 service-specific settings (2 absent from `.env.example`)
 

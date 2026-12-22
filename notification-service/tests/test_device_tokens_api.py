@@ -42,7 +42,7 @@ def client():
 def test_register_device_token_requires_authentication(client):
     response = client.post(
         "/api/v1/notifications/device-tokens",
-        json={"platform": "IOS", "device_id": "d1", "credential": {"device_token": "abc"}},
+        json={"platform": "IOS", "device_id": "d1", "credential": {"device_token": "cc" * 32}},
     )
     assert response.status_code == 401
 
@@ -57,7 +57,7 @@ async def test_register_device_token_succeeds_and_never_echoes_credential():
     with TestClient(app) as c:
         response = c.post(
             "/api/v1/notifications/device-tokens", headers=_auth_header(user_id),
-            json={"platform": "IOS", "device_id": "device-1", "credential": {"device_token": "super-secret"}},
+            json={"platform": "IOS", "device_id": "device-1", "credential": {"device_token": "dd" * 32}},
         )
     assert response.status_code == 200
     data = response.json()["data"]
@@ -88,11 +88,11 @@ async def test_registering_same_device_twice_upserts_not_duplicates():
     with TestClient(app) as c:
         first = c.post(
             "/api/v1/notifications/device-tokens", headers=_auth_header(user_id),
-            json={"platform": "IOS", "device_id": "device-1", "credential": {"device_token": "old"}},
+            json={"platform": "IOS", "device_id": "device-1", "credential": {"device_token": "aa" * 32}},
         )
         second = c.post(
             "/api/v1/notifications/device-tokens", headers=_auth_header(user_id),
-            json={"platform": "IOS", "device_id": "device-1", "credential": {"device_token": "new"}},
+            json={"platform": "IOS", "device_id": "device-1", "credential": {"device_token": "bb" * 32}},
         )
     assert first.json()["data"]["id"] == second.json()["data"]["id"]
 
@@ -105,7 +105,7 @@ async def test_unregister_removes_the_token():
     with TestClient(app) as c:
         register_resp = c.post(
             "/api/v1/notifications/device-tokens", headers=_auth_header(user_id),
-            json={"platform": "ANDROID", "device_id": "device-1", "credential": {"registration_token": "x"}},
+            json={"platform": "ANDROID", "device_id": "device-1", "credential": {"registration_token": "fcm:" + "x" * 40}},
         )
         token_id = register_resp.json()["data"]["id"]
 
@@ -121,7 +121,7 @@ async def test_user_a_cannot_unregister_user_bs_device_token():
     with TestClient(app) as c:
         register_resp = c.post(
             "/api/v1/notifications/device-tokens", headers=_auth_header(user_b),
-            json={"platform": "IOS", "device_id": "device-1", "credential": {"device_token": "x"}},
+            json={"platform": "IOS", "device_id": "device-1", "credential": {"device_token": "ee" * 32}},
         )
         token_id = register_resp.json()["data"]["id"]
 

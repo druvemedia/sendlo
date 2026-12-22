@@ -15,6 +15,11 @@ ES256/APNs-key).
 `credential` shape for `Platform.ANDROID`: `{"registration_token": "<fcm
 token>"}`.
 
+Unified Notifications Phase 0: messages carry `android.priority`
+(`FCM_ANDROID_PRIORITY`, default high) and `android.notification.channel_id`
+(`FCM_ANDROID_CHANNEL_ID`, default `sendlo_default`; the app must create that
+channel). Errors carry exception type names, never `str(exc)`.
+
 Credential availability: per plan §17 item 5, no real Firebase project/
 service account exists in this environment yet — `fcm_project_id`/
 `fcm_service_account_json` are empty by default, and `send()` reports that
@@ -98,15 +103,21 @@ class AndroidPushProvider:
 
         try:
             access_token = await self._get_access_token()
-        except (httpx.HTTPError, KeyError, ValueError) as exc:
-            logger.warning("fcm_android_provider.token_fetch_failed", extra={"error": str(exc)})
-            return ProviderResult(success=False, error=f"could not obtain FCM access token: {exc}", retryable=True)
+        except Exception as exc:  # noqa: BLE001 - bad service account / token endpoint: config, not the device
+            logger.warning("fcm_android_provider.token_fetch_failed", extra={"error_type": type(exc).__name__})
+            return ProviderResult(
+                success=False, error=f"could not obtain FCM access token: {type(exc).__name__}", retryable=True
+            )
 
         message = {
             "message": {
                 "token": registration_token,
                 "notification": {"title": title, "body": body},
                 "data": {k: str(v) for k, v in data.items() if v is not None},
+                "android": {
+                    "priority": self._settings.fcm_android_priority,
+                    "notification": {"channel_id": self._settings.fcm_android_channel_id},
+                },
             }
         }
         try:
@@ -117,8 +128,8 @@ class AndroidPushProvider:
                     headers={"Authorization": f"Bearer {access_token}"},
                 )
         except httpx.HTTPError as exc:
-            logger.warning("fcm_android_provider.transient_failure", extra={"error": str(exc)})
-            return ProviderResult(success=False, error=str(exc), retryable=True)
+            logger.warning("fcm_android_provider.transient_failure", extra={"error_type": type(exc).__name__})
+            return ProviderResult(success=False, error=f"FCM request failed: {type(exc).__name__}", retryable=True)
 
         if response.status_code == 200:
             return ProviderResult(success=True, provider_message_id=response.json().get("name"))

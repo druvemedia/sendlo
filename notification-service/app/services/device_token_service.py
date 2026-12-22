@@ -4,26 +4,57 @@ repository's own `user_id`-scoped upsert key or query — the same
 ownership discipline as `InAppNotificationService`/`NotificationPreference
 Service`: there is no path/parameter through which one user could ever
 register, list, or delete another user's device token.
+
+Unified Notifications Phase 0:
+- registering a token another row already holds invalidates that row first
+  (one valid row per physical token, see `DeviceToken`);
+- at most `NOTIFICATION_MAX_DEVICES_PER_USER` rows per user, the least
+  recently seen removed first;
+- `invalidate_all_for_user` runs when auth-service reports that every
+  session of the user was revoked (`auth.security_event`).
+Logs carry ids and counts only, never a token, its hash or the credential.
 """
 
 import uuid
 
+from app.core.config import Settings
+from app.core.device_token_hash import token_hash
 from app.models.device_token import DeviceToken
 from app.models.enums import Platform
 from app.repositories.device_token_repository import DeviceTokenRepository
 from sendlo_shared.exceptions import NotFoundException
+from sendlo_shared.logging import get_logger
+
+logger = get_logger("notification-service.device_token_service")
 
 
 class DeviceTokenService:
-    def __init__(self, *, device_token_repo: DeviceTokenRepository) -> None:
+    def __init__(self, *, device_token_repo: DeviceTokenRepository, settings: Settings | None = None) -> None:
         self._device_tokens = device_token_repo
+        self._settings = settings
 
     async def register(
-        self, *, user_id: uuid.UUID, platform: Platform, device_id: str, credential: dict
+        self, *, user_id: uuid.UUID, platform: Platform, device_id: str, credential: dict,
+        apns_environment: str | None = None, app_version: str | None = None,
     ) -> DeviceToken:
-        return await self._device_tokens.upsert(
-            user_id=user_id, platform=platform, device_id=device_id, credential=credential
+        token, invalidated_elsewhere = await self._device_tokens.register(
+            user_id=user_id, platform=platform, device_id=device_id, credential=credential,
+            token_hash=token_hash(platform, credential), apns_environment=apns_environment, app_version=app_version,
         )
+        removed_over_cap = 0
+        if self._settings is not None:
+            removed_over_cap = await self._device_tokens.enforce_device_cap(
+                user_id=user_id, max_devices=self._settings.notification_max_devices_per_user, keep_id=token.id
+            )
+        if invalidated_elsewhere or removed_over_cap:
+            logger.info(
+                "device_token_service.registered",
+                extra={
+                    "device_token_id": str(token.id), "platform": platform.value,
+                    "invalidated_elsewhere": invalidated_elsewhere, "removed_over_cap": removed_over_cap,
+                },
+            )
+        return token
 
     async def unregister(self, *, user_id: uuid.UUID, device_token_id: uuid.UUID) -> None:
         deleted = await self._device_tokens.delete_for_user(device_token_id=device_token_id, user_id=user_id)
@@ -31,7 +62,12 @@ class DeviceTokenService:
             raise NotFoundException("Device token not found")
 
     async def list_for_user(self, user_id: uuid.UUID) -> list[DeviceToken]:
-        """Gate 8 admin support view — every token (valid or not), unlike
-        the dispatch pipeline's own `list_valid_for_user` fan-out query.
-        See `DeviceTokenRepository.list_all_for_user`'s docstring."""
+        """Every token (valid or not) of this user: the creator's own
+        `GET /notifications/device-tokens` and the Gate 8 admin support view.
+        Responses never include `credential` (`DeviceTokenResponse`)."""
         return await self._device_tokens.list_all_for_user(user_id)
+
+    async def invalidate_all_for_user(self, user_id: uuid.UUID) -> int:
+        invalidated = await self._device_tokens.invalidate_all_for_user(user_id)
+        logger.info("device_token_service.sessions_revoked", extra={"invalidated": invalidated})
+        return invalidated

@@ -189,6 +189,7 @@ doc's original "21 workers" count; worker names verified against
 | `notification-event-consumer` | notification | Consumes 17 event types (see §7) |
 | `notification-scheduled-poller` | notification | Polls 3 peer services for "-soon" conditions |
 | `notification-dispatch-worker` | notification | Renders + sends via email/in-app/push providers |
+| `notification-retention-worker` | notification | Unified Notifications Phase 0: deletes aged in-app notifications (read 180 d, unread 365 d) and delivery records (90 d). Idle unless `NOTIFICATION_RETENTION_ENABLED=true`; counts only unless `NOTIFICATION_RETENTION_DRY_RUN=false` |
 | `whatsapp-inbound-consumer` | whatsapp | Persists `whatsapp_message.received` as Conversation/ConversationMessage |
 | `whatsapp-outbound-worker` | whatsapp | Claims `QUEUED` `whatsapp_outbound_sends` rows, calls Meta with no DB transaction held open, records `SENT`/`FAILED`/`UNKNOWN`, requeues retryable failures (bounded by `WHATSAPP_OUTBOUND_MAX_ATTEMPTS`), recovers stale `SENDING` claims to `UNKNOWN`, and reconstructs a `ConversationMessage` + realtime `message.created` for each `SENT` row |
 | `gmb-profile-retention-worker` | gmb | GMB-2 Business Profile content-retention sweep |

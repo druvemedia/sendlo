@@ -22,6 +22,8 @@ of any template using it.
 from collections.abc import Callable
 from html import escape
 
+from app.core.config import get_settings
+from app.core.notification_links import safe_email_url
 from sendlo_shared.exceptions import ValidationException
 from sendlo_shared.templates import TemplateRenderer
 
@@ -40,9 +42,22 @@ def _html_text(block: dict, variables: dict) -> str:
     return f"<p>{escape(_render_text(block['text'], variables))}</p>"
 
 
+def _button_url(block: dict, variables: dict) -> str | None:
+    """Unified Notifications Phase 0: a button only links to the app origin (or an approved extra
+    origin); anything else renders the label as plain text."""
+    settings = get_settings()
+    return safe_email_url(
+        _render_text(block["url"], variables),
+        app_origin=settings.frontend_base_url, extra_origins=settings.email_link_extra_origins,
+    )
+
+
 def _html_button(block: dict, variables: dict) -> str:
-    url = escape(_render_text(block["url"], variables))
+    safe_url = _button_url(block, variables)
     label = escape(_render_text(block["label"], variables))
+    if safe_url is None:
+        return f"<p>{label}</p>"
+    url = escape(safe_url)
     return (
         f'<p><a href="{url}" '
         f'style="display:inline-block;padding:10px 20px;background:#111;color:#fff;'
@@ -77,8 +92,8 @@ def _text_text(block: dict, variables: dict) -> str:
 
 def _text_button(block: dict, variables: dict) -> str:
     label = _render_text(block["label"], variables)
-    url = _render_text(block["url"], variables)
-    return f"{label}: {url}"
+    url = _button_url(block, variables)
+    return label if url is None else f"{label}: {url}"
 
 
 def _text_divider(block: dict, variables: dict) -> str:

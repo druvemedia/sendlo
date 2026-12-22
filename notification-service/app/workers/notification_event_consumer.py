@@ -13,12 +13,15 @@ receipt.
 
 import asyncio
 import contextlib
+import uuid
 
 from app.api.deps import get_rules_engine_service
 from app.core.config import get_settings
 from app.core.rabbitmq import event_consumer, rabbitmq_client
 from app.db.session import database
-from sendlo_shared.event_bus import BaseEvent
+from app.repositories.device_token_repository import DeviceTokenRepository
+from app.services.device_token_service import DeviceTokenService
+from sendlo_shared.event_bus import AuthSecurityEvent, BaseEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.rabbitmq import (
@@ -58,8 +61,19 @@ ROUTING_KEYS = [
 ]
 
 
+# Unified Notifications Phase 0: auth-service actions after which other signed-in devices are
+# signed out. Every push registration of the user is invalidated; a device that is still signed
+# in registers again on its next launch/foreground (docs/frontend-handbook/15-mobile-integration.md
+# §15.9). Plain logout publishes no event: the client unregisters its own device before logging out.
+SESSION_ENDING_SECURITY_ACTIONS = frozenset({"SESSIONS_REVOKED", "PHONE_CHANGED"})
+
+
 async def handle_event(event: BaseEvent) -> None:
     async with database.session_scope() as session:
+        if isinstance(event, AuthSecurityEvent) and event.action in SESSION_ENDING_SECURITY_ACTIONS:
+            await DeviceTokenService(device_token_repo=DeviceTokenRepository(session)).invalidate_all_for_user(
+                uuid.UUID(event.user_id)
+            )
         rules_engine = get_rules_engine_service(session)
         await rules_engine.handle_event(event)
 

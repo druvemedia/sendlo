@@ -73,7 +73,12 @@ class NotificationDelivery(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # non-PUSH row.
     device_token_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),
-        ForeignKey(f"{Base.metadata.schema}.device_tokens.id", name="fk_notification_deliveries_device_token_id"),
+        # Unified Notifications Phase 0: SET NULL, so removing a device (user unregister, device cap)
+        # keeps its delivery history; a still-PENDING push row then fails permanently, unsent.
+        ForeignKey(
+            f"{Base.metadata.schema}.device_tokens.id", name="fk_notification_deliveries_device_token_id",
+            ondelete="SET NULL",
+        ),
         nullable=True,
     )
     # Gate 2: recipient-relevant fields snapshotted off the triggering
@@ -158,4 +163,6 @@ class NotificationDelivery(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Index("ix_notification_deliveries_status_retry", "status", "next_retry_at"),
         # Admin "user's notification history" + creator's in-app list.
         Index("ix_notification_deliveries_recipient_created", "recipient_user_id", "created_at"),
+        # Unified Notifications Phase 0: the retention sweep's range scan.
+        Index("ix_notification_deliveries_created_at", "created_at"),
     )

@@ -28,3 +28,24 @@ def test_render_push_missing_deep_link_is_none():
 def test_render_push_missing_variable_leaves_token_untouched():
     title, *_ = render_push(content={"title": "Hi {{missing}}", "body": "b"}, variables={})
     assert title == "Hi {{missing}}"
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("/usage", "sendlo://usage"),
+        ("sendlo://instagram/automations", "sendlo://instagram/automations"),
+        ("https://evil.example/x", None),
+        ("otherapp://steal", None),
+        ("sendlo://../x", None),
+        ("sendlo:///evil", None),
+        ("javascript:alert(1)", None),
+    ],
+)
+def test_render_push_only_sends_safe_app_deep_links(raw, expected):
+    """Unified Notifications Phase 0: the push payload only ever carries `sendlo://<safe path>`."""
+    *_, deep_link, _image = render_push(content={"title": "t", "body": "b", "deep_link": raw}, variables={})
+    assert deep_link == expected

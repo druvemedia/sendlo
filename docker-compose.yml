@@ -936,3 +936,18 @@ services:
     env_file:
       - ./notification-service/.env
     healthcheck: *worker-healthcheck
+
+  # Unified Notifications Phase 0: notification retention. Idles unless
+  # NOTIFICATION_RETENTION_ENABLED=true, and only counts (dry run) unless
+  # NOTIFICATION_RETENTION_DRY_RUN=false as well. See
+  # app/workers/notification_retention_worker.py.
+  notification-retention-worker:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: notification-service/Dockerfile
+    container_name: sendlo-notification-retention-worker
+    command: ["python", "-m", "app.workers.notification_retention_worker"]
+    env_file:
+      - ./notification-service/.env
+    healthcheck: *worker-healthcheck
