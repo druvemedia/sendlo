@@ -1,7 +1,7 @@
 """Task 16: `GET /analytics/automation-summary` — comparison, UTC days, late data and what isn't known."""
 
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -142,6 +142,9 @@ async def test_over_http(db_session):
     user = str(uuid.uuid4())
     token = create_access_token(subject=user, secret_key=s.jwt_secret_key, algorithm=s.jwt_algorithm,
                                 session_id=str(uuid.uuid4()), issuer=s.jwt_issuer, audience=s.jwt_audience)
+    # The endpoint uses the real date, and the last aggregated day is platform-wide: without this, days committed by
+    # other tests (test_aggregation_worker) decide whether the period is shown. Rolled back with `db_session`.
+    await Seed(db_session).aggregated(datetime.now(timezone.utc).date() - timedelta(days=1))
     app.dependency_overrides[get_db] = lambda: db_session
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
