@@ -186,7 +186,7 @@ doc's original "21 workers" count; worker names verified against
 | `usage-event-consumer` | usage | Ledgers `automation.matched`/`dm.sent`/`public_reply.sent` |
 | `analytics-event-consumer` | analytics | Ingests 28 event types into `raw_events` |
 | `analytics-aggregation-worker` | analytics | Hourly rollup into daily metric tables |
-| `notification-event-consumer` | notification | Consumes 17 event types (see §7) |
+| `notification-event-consumer` | notification | Consumes 22 event types (see §7; Phase 1 added the 5 `gmb.*` outcome events) |
 | `notification-scheduled-poller` | notification | Polls 3 peer services for "-soon" conditions |
 | `notification-dispatch-worker` | notification | Renders + sends via email/in-app/push providers |
 | `notification-retention-worker` | notification | Unified Notifications Phase 0: deletes aged in-app notifications (read 180 d, unread 365 d) and delivery records (90 d). Idle unless `NOTIFICATION_RETENTION_ENABLED=true`; counts only unless `NOTIFICATION_RETENTION_DRY_RUN=false` |
@@ -197,6 +197,7 @@ doc's original "21 workers" count; worker names verified against
 | `gmb-post-retention-worker` | gmb | GMB-7 Local Post content-retention sweep (GMB-12H-1: also clears expired Google resource ids in the `gmb_post_google_actions` audit trail) |
 | `gmb-post-schedule-worker` | gmb | GMB-10F one-time scheduled post publishing |
 | `gmb-post-series-worker` | gmb | GMB-10G recurring post-series materialization/generation |
+| `gmb-event-publisher` | gmb | Unified Notifications Phase 1: drains `gmb.gmb_event_outbox` and publishes `gmb.reply.published`, `gmb.post.published`, `gmb.post.failed` (written by the reply and schedule transactions); prunes PUBLISHED rows after `GMB_EVENT_OUTBOX_RETENTION_DAYS` |
 | `gmb-audit-worker` | gmb | GMB-AUDIT-1/2 Google Business Profile deep audit: claims queued audits, read-only Google collection (Business Information, v4 reviews/posts/media, Performance, Verifications, Place Actions), deterministic checks + AI analysis (template fallback), audit retention sweeps; GMB-AUDIT-5: queues runs for due recurring audit schedules (only when `GMB_AUDIT_SCHEDULES_ENABLED`) and a once-per-audit follow-up (Action Center sync + schedule bookkeeping) — see `docs/GMB_AUDIT_ARCHITECTURE.md` §12 |
 | `gmb-fix-worker` | gmb | GMB-AUTOFIX-P2 owner-approved business-description fixes: the only process that writes a description to Google (after recorded owner consent; one per location; precondition hash, `validateOnly`, marked write, read-back reconciliation; UNKNOWN resolved by reading only). Off by default (`GMB_FIX_ENABLED`); when off it only runs the fix retention sweeps and makes no Google call — see `docs/GMB_AUDIT_ARCHITECTURE.md` §14 |
 | `gmb-location-photo-worker` | gmb | GMB-PHOTOS-1 owner business photos: uploads QUEUED photos from the private `gmb-location-photos` bucket to the location's Google media (`media:startUpload` -> bytes -> `media.create`), re-queues transient failures with backoff, marks an ambiguous create UNKNOWN (never re-sent automatically), takes over stale claims, and sweeps expired Google media names (30-day Content window) and old private copies. Uploads only when `GMB_LOCATION_PHOTOS_ENABLED` |
@@ -251,12 +252,12 @@ reusing for a channel-independent flow engine — see
 **notification-service's rules engine** (`event/scheduled-check →
 notification_key → N channel providers`) is a better structural analog for
 channel-independent dispatch than automation-service's step types, but it
-is currently under-integrated: it's wired to consume 17 event types, but
-only **one** (`workflow_step.failed`) plus 3 scheduled "-soon" checks
-actually produce a notification today — the rest are received and silently
-discarded for lack of a matching rule. This is a real product gap, not a
-bug, and a natural place to extend rather than an area of architectural
-risk.
+was under-integrated until Unified Notifications Phase 1 (2026-12-22, not yet
+deployed): it consumed 17 event types but only `workflow_step.failed` plus 3
+scheduled "-soon" checks produced a notification. Phase 1 seeds rules for GMB,
+Instagram connection, account security, payment and subscription events (22
+bound types); see `docs/notifications/PHASE1_EVENTS.md` for what notifies and
+what is deliberately left out.
 
 ## 8. Authentication, authorization, tenancy
 

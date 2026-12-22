@@ -154,15 +154,17 @@ async def test_the_deletions_own_subscription_cancelled_and_a_late_payment_creat
     """`payment-service:subscription-cancel` runs AFTER the notification step and publishes `subscription.cancelled`;
     a checkout already open in the browser can still publish `payment.succeeded` later."""
     purged, active = uuid.uuid4(), uuid.uuid4()
-    await _seed_rule(db_session, trigger_source="subscription.cancelled")
-    await _seed_rule(db_session, trigger_source="payment.succeeded")
+    cancelled_key = await _seed_rule(db_session, trigger_source="subscription.cancelled")
+    paid_key = await _seed_rule(db_session, trigger_source="payment.succeeded")
     await _purge_service(db_session).purge_user(purged)
 
     for event in (_cancelled(purged), _paid(purged), _cancelled(active), _paid(active)):
         await _rules(db_session).handle_event(event)
 
-    assert await _deliveries(db_session, purged) == 0
-    assert await _deliveries(db_session, active) == 2  # the same rules still fire for an active user
+    assert await _deliveries(db_session, purged) == 0  # every rule, the Phase 1 seeded ones included
+    # The same rules still fire for an active user (counted per rule: Phase 1 also seeds rules for these events).
+    assert await _deliveries(db_session, active, cancelled_key) == 1
+    assert await _deliveries(db_session, active, paid_key) == 1
 
 
 async def test_a_retried_or_dead_letter_replayed_event_does_not_bring_a_delivery_back(db_session):

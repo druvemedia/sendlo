@@ -257,6 +257,12 @@ class GmbPostScheduleRepository:
 
     async def mark_overdue(self, *, grace: timedelta, message: str) -> int:
         """SCHEDULED rows more than `grace` past their due time -> MISSED."""
+        return len(await self.mark_overdue_returning(grace=grace, message=message))
+
+    async def mark_overdue_returning(self, *, grace: timedelta, message: str) -> list:
+        """`mark_overdue`, returning `(id, post_id, gmb_location_id, created_by_user_id)` rows for the
+        schedules it marked (Unified Notifications Phase 1: each MISSED schedule is announced in the
+        same transaction)."""
         stmt = (
             update(GmbPostSchedule)
             .where(GmbPostSchedule.status == SCHEDULED, GmbPostSchedule.scheduled_for < func.now() - grace)
@@ -267,10 +273,11 @@ class GmbPostScheduleRepository:
                 version=GmbPostSchedule.version + 1,
                 updated_at=func.now(),
             )
-            .returning(GmbPostSchedule.id)
+            .returning(GmbPostSchedule.id, GmbPostSchedule.post_id, GmbPostSchedule.gmb_location_id,
+                       GmbPostSchedule.created_by_user_id)
             .execution_options(synchronize_session=False)
         )
-        return len((await self._session.execute(stmt)).all())
+        return list((await self._session.execute(stmt)).all())
 
     # ----------------------------------------------------- worker scans
     async def list_due(

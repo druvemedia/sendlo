@@ -508,6 +508,20 @@ class InstagramStatusChangedEvent(BaseEvent):
     user_id: str
     connected: bool
     token_expired: bool
+    # Unified Notifications Phase 1 (additive, optional): which account and why this was published.
+    # `reason` is one of INSTAGRAM_STATUS_REASONS below. It is a plain string, not a Literal, so a
+    # consumer built with an older shared-lib never rejects a reason added later. None = published
+    # by an image from before Phase 1; consumers must treat it as "cause unknown".
+    instagram_account_id: str | None = None
+    username: str | None = None
+    reason: str | None = None
+
+
+# `InstagramStatusChangedEvent.reason` values. `rebuild` is the operational replay
+# (`rebuild_instagram_status`): current state, not a change, so it must never notify anyone.
+INSTAGRAM_STATUS_REASONS = frozenset(
+    {"oauth_connected", "user_disconnected", "token_refresh_failed", "token_refreshed", "rebuild"}
+)
 
 
 class GmbReviewDiscoveredEvent(BaseEvent):
@@ -535,6 +549,12 @@ class GmbReviewDiscoveredEvent(BaseEvent):
     google_review_id: str
     google_review_resource: str
     is_new: bool
+    # Unified Notifications Phase 1 (additive, optional; still no review text, reviewer or rating):
+    # `initial_sync` is True while the location has never completed a sync, i.e. this review is part
+    # of the first backfill, not something that just arrived. `google_create_time` is when Google
+    # says the review was written. None = published by an image from before Phase 1.
+    initial_sync: bool | None = None
+    google_create_time: datetime | None = None
 
 
 class GmbStatusChangedEvent(BaseEvent):
@@ -550,6 +570,56 @@ class GmbStatusChangedEvent(BaseEvent):
     gmb_account_id: str
     connected: bool
     token_expired: bool
+
+
+class GmbReplyPublishedEvent(BaseEvent):
+    """Unified Notifications Phase 1. Published (through gmb-service's transactional outbox,
+    `gmb.gmb_event_outbox`) when a reply to a Google review is confirmed published on Google:
+    the same transaction that marks the reply attempt PUBLISHED. `origin` is the attempt's own
+    origin (`OWNER` = the owner pressed publish, `AUTOMATION` = Sendlo's auto-reply). `user_id`
+    is the owner of the location's Google account at publish time. Carries identifiers only:
+    never the reply or review text."""
+
+    event_name: Literal["gmb.reply.published"] = "gmb.reply.published"
+
+    user_id: str
+    gmb_account_id: str
+    gmb_location_id: str
+    gmb_review_id: str
+    reply_attempt_id: str
+    origin: str
+
+
+class GmbPostPublishedEvent(BaseEvent):
+    """Unified Notifications Phase 1. Published through gmb-service's outbox when a SCHEDULED
+    Google post reaches its terminal PUBLISHED state (same transaction as the schedule row).
+    Publish-now is answered synchronously in the app and publishes no event. `user_id` is the
+    user who scheduled the post, and only while they still own the location's Google account."""
+
+    event_name: Literal["gmb.post.published"] = "gmb.post.published"
+
+    user_id: str
+    gmb_location_id: str
+    post_id: str
+    schedule_id: str
+    trigger: str = "SCHEDULED"
+
+
+class GmbPostFailedEvent(BaseEvent):
+    """Unified Notifications Phase 1. The FAILED / UNKNOWN / MISSED counterpart of
+    `GmbPostPublishedEvent`, same transaction and owner rules. `reason` is the schedule's stable
+    failure code (e.g. `PUBLISH_FAILED`, `ACCOUNT_DISCONNECTED`, `OVERDUE`); never Google's error
+    text."""
+
+    event_name: Literal["gmb.post.failed"] = "gmb.post.failed"
+
+    user_id: str
+    gmb_location_id: str
+    post_id: str
+    schedule_id: str
+    outcome: str
+    reason: str | None = None
+    trigger: str = "SCHEDULED"
 
 
 class PaymentSucceededEvent(BaseEvent):
@@ -1221,6 +1291,9 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     InstagramStatusChangedEvent.model_fields["event_name"].default: InstagramStatusChangedEvent,
     GmbReviewDiscoveredEvent.model_fields["event_name"].default: GmbReviewDiscoveredEvent,
     GmbStatusChangedEvent.model_fields["event_name"].default: GmbStatusChangedEvent,
+    GmbReplyPublishedEvent.model_fields["event_name"].default: GmbReplyPublishedEvent,
+    GmbPostPublishedEvent.model_fields["event_name"].default: GmbPostPublishedEvent,
+    GmbPostFailedEvent.model_fields["event_name"].default: GmbPostFailedEvent,
     PaymentSucceededEvent.model_fields["event_name"].default: PaymentSucceededEvent,
     PaymentFailedEvent.model_fields["event_name"].default: PaymentFailedEvent,
     PaymentRefundedEvent.model_fields["event_name"].default: PaymentRefundedEvent,

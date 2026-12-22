@@ -240,6 +240,14 @@ class Settings(BaseServiceSettings):
         default="gmb_review_discovered_events", alias="GMB_REVIEW_DISCOVERED_QUEUE"
     )
 
+    # --- Unified Notifications Phase 1: `gmb-event-publisher` drains `gmb.gmb_event_outbox` ---
+    gmb_event_outbox_batch_size: int = Field(default=100, alias="GMB_EVENT_OUTBOX_BATCH_SIZE")
+    gmb_event_outbox_poll_interval_seconds: float = Field(default=2.0, alias="GMB_EVENT_OUTBOX_POLL_INTERVAL_SECONDS")
+    # After this many failed publish attempts a row is FAILED and never retried automatically.
+    gmb_event_outbox_max_publish_attempts: int = Field(default=10, alias="GMB_EVENT_OUTBOX_MAX_PUBLISH_ATTEMPTS")
+    # PUBLISHED rows older than this are deleted by the publisher (identifiers only; nothing reads them).
+    gmb_event_outbox_retention_days: int = Field(default=7, alias="GMB_EVENT_OUTBOX_RETENTION_DAYS")
+
     # --- AI-COMMON-3/5: review-reply generation ---
     # Provider-neutral execution (adapters, fallback router, error
     # taxonomy) lives in `sendlo_ai` (see

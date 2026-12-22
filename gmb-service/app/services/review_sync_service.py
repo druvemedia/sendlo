@@ -241,6 +241,10 @@ class ReviewSyncService:
         status = ReviewSyncStatus.OK
         error: str | None = None
         page_token: str | None = None
+        # Unified Notifications Phase 1: a location that has never completed a sync is being
+        # backfilled — every review found now already existed, so none of them is news to the owner.
+        # Read before this pass sets `last_review_sync_at`.
+        initial_sync = location.last_review_sync_at is None
 
         try:
             while True:
@@ -266,6 +270,8 @@ class ReviewSyncService:
                                 google_review_id=review.google_review_id,
                                 google_review_resource=review.google_review_resource,
                                 is_new=is_new,
+                                initial_sync=initial_sync,
+                                google_create_time=review.google_create_time,
                             )
                         )
 

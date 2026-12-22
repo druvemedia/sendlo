@@ -42,6 +42,10 @@ async def rebuild() -> int:
                     user_id=str(account.user_id),
                     connected=account.connected,
                     token_expired=token_expired,
+                    # Unified Notifications Phase 1: a replay of current state, never a change to notify about.
+                    instagram_account_id=str(account.id),
+                    username=account.username,
+                    reason="rebuild",
                 )
             )
 

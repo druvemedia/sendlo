@@ -75,6 +75,7 @@ from app.models.gmb_post_generation_attempt import GmbPostGenerationAttempt
 from app.models.gmb_post_schedule import GmbPostSchedule
 from app.repositories.business_context_repository import BusinessContextRepository
 from app.repositories.gmb_account_repository import GmbAccountRepository
+from app.repositories.gmb_event_outbox_repository import GmbEventOutboxRepository
 from app.repositories.gmb_location_repository import GmbLocationRepository
 from app.repositories.gmb_post_generation_attempt_repository import GmbPostGenerationAttemptRepository
 from app.repositories.gmb_post_schedule_repository import ActiveScheduleExists, GmbPostScheduleRepository
@@ -89,6 +90,7 @@ from sendlo_shared.exceptions import (
     NotFoundException,
     ValidationException,
 )
+from sendlo_shared.event_bus import GmbPostFailedEvent, GmbPostPublishedEvent
 from sendlo_shared.logging import get_logger
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.utils import utcnow
@@ -436,6 +438,8 @@ class GmbPostScheduleService:
         published_at: datetime | None = None,
     ) -> str:
         ok = await self._schedules.finalize(row, status=status.value, reason=reason, message=message, published_at=published_at)
+        if ok:
+            await self._enqueue_outcome(row, status, reason=reason)
         await self._db.commit()
         if not ok:
             logger.warning("gmb_post_schedule.finalize_lost_claim", extra={"schedule_id": str(row.id)})
@@ -445,6 +449,42 @@ class GmbPostScheduleService:
             extra={"schedule_id": str(row.id), "status": status.value, "reason": reason},
         )
         return status.value.lower()
+
+    async def _schedule_owner(self, row: GmbPostSchedule, cache: dict | None = None) -> uuid.UUID | None:
+        """Unified Notifications Phase 1: who is told about this schedule's outcome. The user who
+        scheduled it, and only while they still own the location's Google account (the same rule
+        as the XS-01 fire-time check); otherwise nobody."""
+        cache = {} if cache is None else cache
+        if row.gmb_location_id not in cache:
+            location = await self._locations.get_by_id(row.gmb_location_id)
+            account = await self._accounts.get_by_id(location.gmb_account_id) if location is not None else None
+            cache[row.gmb_location_id] = account.user_id if account is not None else None
+        owner = cache[row.gmb_location_id]
+        return owner if owner is not None and owner == row.created_by_user_id else None
+
+    async def _enqueue_outcome(
+        self, row: GmbPostSchedule, status: S, *, reason: str | None, cache: dict | None = None
+    ) -> None:
+        """Unified Notifications Phase 1: a terminal schedule outcome, announced through the outbox
+        in the transaction that records it. CANCELLED is the owner's own action: not announced."""
+        if status not in (S.PUBLISHED, S.FAILED, S.UNKNOWN, S.MISSED):
+            return
+        owner = await self._schedule_owner(row, cache)
+        if owner is None:
+            logger.info("gmb_post_schedule.event_skipped_no_owner", extra={"schedule_id": str(row.id)})
+            return
+        common = {
+            "user_id": str(owner),
+            "gmb_location_id": str(row.gmb_location_id),
+            "post_id": str(row.post_id),
+            "schedule_id": str(row.id),
+        }
+        event = (
+            GmbPostPublishedEvent(**common)
+            if status == S.PUBLISHED
+            else GmbPostFailedEvent(**common, outcome=status.value, reason=reason)
+        )
+        GmbEventOutboxRepository(self._db).enqueue(event)
 
     async def _still_ours(self, row: GmbPostSchedule) -> bool:
         cur = await self._schedules.get_by_id(row.id)
@@ -567,10 +607,14 @@ class GmbPostScheduleService:
 
     # ============================================= worker: sweeps / recovery
     async def mark_overdue(self) -> int:
-        count = await self._schedules.mark_overdue(
+        missed = await self._schedules.mark_overdue_returning(
             grace=timedelta(seconds=self._settings.gmb_post_schedule_overdue_grace_seconds), message=_msg("OVERDUE")
         )
+        owners: dict = {}
+        for row in missed:
+            await self._enqueue_outcome(row, S.MISSED, reason="OVERDUE", cache=owners)
         await self._db.commit()
+        count = len(missed)
         if count:
             logger.warning("gmb_post_schedule.missed", extra={"count": count})
         return count

@@ -449,7 +449,7 @@ async def test_account_deletion_removes_the_temporary_copy(db_session):
         await _sync(db_session, google, item.location_id)
     result = await AdminPurgeService(session=db_session, google_client=FakeGoogle()).purge_user(seeded.owner_id)
     assert result["deleted"] == {"oauth_states": 0, "gmb_performance_daily": 5, "gmb_performance_keywords": 1,
-                                 "gmb_performance_sync": 1}
+                                 "gmb_performance_sync": 1, "gmb_event_outbox": 0}
     assert "gmb_performance_daily" not in result["retained"]["counts"]
     assert await _count(db_session, GmbPerformanceDaily, seeded.location_id) == 0
     assert await _count(db_session, GmbPerformanceDaily, other.location_id) == 5

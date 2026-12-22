@@ -39,7 +39,8 @@ saga retries; idempotent):
    append-only event each. In-flight PUBLISHING/UPLOADING/GENERATING work, and
    EXECUTING / ACCEPTED_PENDING_GOOGLE fixes, are left to their worker, which
    can no longer reach Google (no credentials) and fails them safely.
-5. Delete only transient OAuth `state` rows and (Task 16) the temporary copy of Google performance data.
+5. Delete only transient OAuth `state` rows, (Task 16) the temporary copy of Google performance data and
+   (Unified Notifications Phase 1) the user's rows in the event outbox.
 6. Report retained row counts and the content left on Google (posts,
    review replies, and — H1, 2026-11-24 — business descriptions and, counted
    separately (audit AD-08), services written by Sendlo fixes) without
@@ -119,6 +120,8 @@ TABLE_DELETION_POLICY: dict[str, str | ChildOf | Exempt] = {
     "gmb_performance_daily": DELETED,
     "gmb_performance_keywords": DELETED,
     "gmb_performance_sync": DELETED,
+    # Unified Notifications Phase 1: transient copies of outcome events (identifiers only) waiting to be published.
+    "gmb_event_outbox": DELETED,
     "account_restriction_snapshot": Exempt(
         "service-wide cache of auth-service's restricted-user set, rewritten on every sync; holds no GMB history "
         "and is not keyed by this user's data"
@@ -293,6 +296,12 @@ class AdminPurgeService:
             ).rowcount or 0
             for table in (_t("gmb_performance_daily"), _t("gmb_performance_keywords"), _t("gmb_performance_sync"))
         }
+        # Unified Notifications Phase 1: this user's outcome events not yet published (and published ones not yet
+        # pruned). Keyed by the event's owner, not by location: a retained location's history stays untouched.
+        outbox = _t("gmb_event_outbox")
+        outbox_deleted = (
+            await self._session.execute(delete(outbox).where(outbox.c.user_id == str(user_id)))
+        ).rowcount or 0
         await self._session.flush()
 
         # 6. Retention record + what stays on Google.
@@ -322,7 +331,7 @@ class AdminPurgeService:
             "credentials_destroyed": credentials_destroyed,
             "google_identity_detached": {"now": detached_now, "total": len(accounts)},
             "future_actions_stopped": stopped,
-            "deleted": {"oauth_states": oauth_deleted, **performance_deleted},
+            "deleted": {"oauth_states": oauth_deleted, **performance_deleted, "gmb_event_outbox": outbox_deleted},
             "retained": {"counts": retained, "objects": _object_retention(),
                          "reason": D6_DECISION, "retention_period": D1_RETENTION_PERIOD},
             "left_on_google": {

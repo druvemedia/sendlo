@@ -319,6 +319,21 @@ services:
       - ./gmb-service/.env
     healthcheck: *worker-healthcheck
 
+  # Unified Notifications Phase 1: publishes `gmb.gmb_event_outbox` rows (reply confirmed on Google,
+  # scheduled post published / failed) onto sendlo.events for notification-service. Postgres +
+  # RabbitMQ only; does no Google or gated work itself.
+  gmb-event-publisher:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: gmb-service/Dockerfile
+    container_name: sendlo-gmb-event-publisher
+    logging: *gmb-logging
+    command: ["python", "-m", "app.workers.gmb_event_publisher"]
+    env_file:
+      - ./gmb-service/.env
+    healthcheck: *worker-healthcheck
+
   # GMB-10G: recurring Local Post series. A DB-scan worker (no RabbitMQ) that
   # materializes occurrence slots inside a rolling horizon, generates a NEW draft
   # per occurrence through the existing generation path, converts APPROVED drafts

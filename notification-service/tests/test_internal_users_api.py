@@ -118,6 +118,7 @@ async def test_purge_deletes_preferences_and_device_tokens_and_is_idempotent():
             "in_app_notifications_deleted": 0, "notification_deliveries_deleted": 0,
             "device_tokens_deleted": 0, "notification_preferences_deleted": 0,
             "campaigns_recipient_reference_removed": 0, "purged_subject_tombstone_new": 0,
+            "notification_condition_states_deleted": 0,
         }
 
     async with database.session_scope() as session:

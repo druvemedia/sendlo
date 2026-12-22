@@ -183,7 +183,10 @@ async def _require_reauthentication(account: InstagramAccount, exc: TokenRefresh
         # the next pass does all of this again, so the event can't get lost.
         await cache_account_mapping(redis_client, current)
         await event_publisher.publish(
-            InstagramStatusChangedEvent(user_id=str(current.user_id), connected=False, token_expired=True)
+            InstagramStatusChangedEvent(
+                user_id=str(current.user_id), connected=False, token_expired=True,
+                instagram_account_id=str(current.id), username=current.username, reason="token_refresh_failed",
+            )
         )
     logger.error("token_refresh.failed", extra=_failure_fields(account, exc))
 
@@ -203,7 +206,10 @@ async def _store_refreshed_token(account: InstagramAccount, new_token: str, expi
         # undo anything: the renewed token is worth more than the event.
         try:
             await event_publisher.publish(
-                InstagramStatusChangedEvent(user_id=str(current.user_id), connected=True, token_expired=False)
+                InstagramStatusChangedEvent(
+                    user_id=str(current.user_id), connected=True, token_expired=False,
+                    instagram_account_id=str(current.id), username=current.username, reason="token_refreshed",
+                )
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
