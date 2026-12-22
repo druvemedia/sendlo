@@ -9,6 +9,9 @@ plain-text-only but real templated notifications need both.
 This is notification-service's OWN SMTP credential set (`app/core/
 config.py`'s `smtp_*` fields) — a separate copy from auth-service's,
 never a shared/imported client instance across the service boundary.
+
+Unified Notifications Phase 2 (E2): a failed send's `error` is `safe_smtp_error(exc)`, never the
+exception's own text, which carries addresses, the server's reply and the host.
 """
 
 from email.message import EmailMessage
@@ -40,8 +43,50 @@ def _smtp_status_code(exc: Exception) -> int | None:
     some of them also carry as attributes (`SMTPRecipientRefused.recipient`,
     `SMTPSenderRefused.sender`), which is exactly why this reads `.code`
     specifically rather than `str(exc)` (whose default repr includes those
-    raw addresses for several of these classes)."""
-    return getattr(exc, "code", None)
+    raw addresses for several of these classes). Only a real SMTP reply code
+    (an int from 100 to 599) is returned."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool) and 100 <= code <= 599:
+        return code
+    return None
+
+
+# Unified Notifications Phase 2 (E2): what a failed send records in `ProviderResult.error`, and so in the delivery's
+# `last_error` and the dispatch logs. Never `str(exc)`: aiosmtplib's messages carry the recipient and sender addresses,
+# the server's raw reply text and the SMTP host. The category comes from the exception class alone, checked in this
+# order (a connect timeout is a timeout); anything not listed is "unknown".
+_ERROR_CATEGORIES: tuple[tuple[str, tuple[type[Exception], ...]], ...] = (
+    ("timeout", (aiosmtplib.SMTPTimeoutError,)),
+    ("authentication", (aiosmtplib.SMTPAuthenticationError,)),
+    ("connection", (aiosmtplib.SMTPConnectError, aiosmtplib.SMTPServerDisconnected)),
+    (
+        "rejected",
+        (
+            aiosmtplib.SMTPRecipientsRefused,
+            aiosmtplib.SMTPRecipientRefused,
+            aiosmtplib.SMTPSenderRefused,
+            aiosmtplib.SMTPDataError,
+        ),
+    ),
+)
+_MAX_TYPE_NAME_LENGTH = 64
+
+
+def _error_category(exc: Exception) -> str:
+    for category, classes in _ERROR_CATEGORIES:
+        if isinstance(exc, classes):
+            return category
+    return "unknown"
+
+
+def safe_smtp_error(exc: Exception) -> str:
+    """A bounded diagnostic built only from the exception's class and its SMTP reply code, e.g.
+    `smtp rejected: SMTPRecipientRefused (SMTP 550)`. No address, message text, server reply or host."""
+    type_name = "".join(ch for ch in type(exc).__name__ if ch.isascii() and (ch.isalnum() or ch == "_"))
+    type_name = type_name[:_MAX_TYPE_NAME_LENGTH] or "Exception"
+    error = f"smtp {_error_category(exc)}: {type_name}"
+    code = _smtp_status_code(exc)
+    return f"{error} (SMTP {code})" if code is not None else error
 
 # aiosmtplib exception classes confirmed permanent (bad recipient/sender/
 # credentials — retrying the same send will fail identically every time).
@@ -89,20 +134,22 @@ class SmtpEmailProvider:
                 extra={
                     "to": _mask_email(to),
                     "error_type": type(exc).__name__,
+                    "error_category": _error_category(exc),
                     "smtp_status": _smtp_status_code(exc),
                 },
             )
-            return ProviderResult(success=False, error=str(exc), retryable=False)
+            return ProviderResult(success=False, error=safe_smtp_error(exc), retryable=False)
         except aiosmtplib.SMTPException as exc:
             logger.warning(
                 "email_smtp_provider.transient_failure",
                 extra={
                     "to": _mask_email(to),
                     "error_type": type(exc).__name__,
+                    "error_category": _error_category(exc),
                     "smtp_status": _smtp_status_code(exc),
                 },
             )
-            return ProviderResult(success=False, error=str(exc), retryable=True)
+            return ProviderResult(success=False, error=safe_smtp_error(exc), retryable=True)
 
         # SMTP has no provider-assigned message id to report back (unlike
         # an API-based provider) — `provider_message_id` stays `None` here,

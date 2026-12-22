@@ -42,8 +42,11 @@ accepted a message and before that row's transaction commits, the row is still P
 again. In-app writes are idempotent; an email or push can arrive twice. Closing it would need a
 committed SENDING marker plus a reaper for rows stuck in SENDING; not done.
 
-SMTP errors still store `str(exc)` in `last_error` (it can include the recipient address). Out of
-Phase 0 scope; noted for later.
+SMTP errors stored `str(exc)` in `last_error` (it can include the recipient address). Fixed in Phase 2
+(E2): a failed SMTP send now records only a category and the exception class, plus the SMTP reply code
+when there is one, e.g. `smtp rejected: SMTPRecipientRefused (SMTP 550)`. The categories are
+`timeout`, `authentication`, `connection`, `rejected` and `unknown`. Rows written before the fix keep
+their old text.
 
 ## 2. APNs and FCM
 
