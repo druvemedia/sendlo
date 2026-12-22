@@ -9,14 +9,16 @@ Apple's HTTP endpoints are `respx`-mocked, with locally generated keys (see
 """
 
 import asyncio
+import contextvars
 import uuid
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
 import pytest_asyncio
 import respx
-from sqlalchemy import delete, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import get_settings
@@ -386,44 +388,287 @@ async def test_disabled_flag_blocks_every_apple_path(db_session, redis_client):
 # ------------------------------------------------------------------
 # Concurrency: two first sign-ins for the same Apple ID
 # ------------------------------------------------------------------
-@respx.mock
-async def test_concurrent_first_sign_in_creates_exactly_one_account(redis_client):
-    """Real concurrency on two separate connections/transactions: the loser's
-    insert blocks on the winner's uncommitted row, then hits the unique
-    constraint inside its savepoint and resolves to the winner — no 500, no
-    duplicate account. The loser's own (orphan) Apple refresh token is
-    revoked. Rows are committed for real, so the test cleans up after itself."""
-    sub = unique_sub()
-    email = _unique_email()
-    routes = mock_apple(respx.mock, sub=sub)
+# Real concurrency on two separate connections/transactions, committed for
+# real (each test cleans up). Whatever the interleaving, the outcome must be:
+# one account, both requests signed in to it, and every Apple refresh token
+# obtained by a code exchange revoked except the one the account stores.
+
+_race_role: contextvars.ContextVar[str | None] = contextvars.ContextVar("apple_race_role", default=None)
+
+
+def _distinct_refresh_tokens(routes, *, sub: str) -> list[str]:
+    """Each code exchange returns its own refresh token (rt-1, rt-2, ...), so
+    the test can tell the stored token from the revoked ones."""
+    issued: list[str] = []
+
+    def respond(request):  # noqa: ARG001
+        token = f"rt-{len(issued) + 1}"
+        issued.append(token)
+        return httpx.Response(200, json={
+            "access_token": "apple-access-token", "token_type": "Bearer", "expires_in": 3600,
+            "refresh_token": token, "id_token": sign_identity_token(sub=sub, email=None),
+        })
+
+    routes["token"].mock(side_effect=respond)
+    return issued
+
+
+def _revoked_tokens(routes) -> list[str]:
+    return [parse_qs(call.request.content.decode())["token"][0] for call in routes["revoke"].calls]
+
+
+async def _race_attempt(factory, redis_client, *, role: str, sub: str, email: str, before_commit=None) -> str:
+    """One first sign-in on its own session; returns the signed-in user id."""
+    _race_role.set(role)  # this task's own context: the repository hooks read it
+    async with factory() as session:
+        service, _, _ = _make(session, redis_client)
+        nonce = new_nonce()  # distinct tokens: replay protection is not what's under test
+        tokens = await service.login_with_apple(
+            identity_token=sign_identity_token(sub=sub, raw_nonce=nonce, email=email),
+            authorization_code="code", raw_nonce=nonce,
+        )
+        if before_commit is not None:
+            await before_commit()
+        await session.commit()
+    return _decode(tokens.access_token).sub
+
+
+async def _assert_one_account_and_no_orphan_token(factory, *, sub, email, user_ids, routes, issued) -> None:
+    assert len(user_ids) == 2 and user_ids[0] == user_ids[1]
+    async with factory() as session:
+        accounts = await session.scalar(select(func.count()).select_from(User).where(User.email == email))
+        user = await UserRepository(session).get_by_email(email)
+        identity = await UserIdentityRepository(session).get_by_subject(
+            provider=IdentityProvider.APPLE, provider_subject=sub)
+    assert accounts == 1
+    assert identity is not None and str(identity.user_id) == str(user.id) == user_ids[0]
+    revoked = _revoked_tokens(routes)
+    assert routes["token"].call_count == len(issued)
+    # Every exchanged token except the winner's (the one stored) is revoked,
+    # and the stored one is not.
+    assert len(revoked) == len(issued) - 1
+    assert identity.provider_refresh_token in issued
+    assert identity.provider_refresh_token not in revoked
+    assert sorted(revoked + [identity.provider_refresh_token]) == sorted(issued)
+
+
+@pytest_asyncio.fixture
+async def race_db():
     engine = create_async_engine(get_settings().database_url)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-
-    async def attempt():
-        async with factory() as session:
-            service, _, _ = _make(session, redis_client)
-            nonce = new_nonce()  # distinct tokens: replay protection is not what's under test
-            tokens = await service.login_with_apple(
-                identity_token=sign_identity_token(sub=sub, raw_nonce=nonce, email=email),
-                authorization_code="code", raw_nonce=nonce,
-            )
-            await session.commit()
-            return _decode(tokens.access_token).sub
-
-    try:
-        first, second = await asyncio.gather(attempt(), attempt())
-        assert first == second
-        async with factory() as session:
-            identities = await UserIdentityRepository(session).get_by_subject(
-                provider=IdentityProvider.APPLE, provider_subject=sub)
-            assert identities is not None
-            assert await UserRepository(session).get_by_email(email) is not None
-        assert routes["revoke"].call_count == 1
-    finally:
-        async with factory() as session:
+    emails: list[str] = []
+    yield async_sessionmaker(engine, expire_on_commit=False), emails
+    async with async_sessionmaker(engine)() as session:
+        for email in emails:
             await session.execute(delete(User).where(User.email == email))
-            await session.commit()
-        await engine.dispose()
+        await session.commit()
+    await engine.dispose()
+
+
+@respx.mock
+async def test_concurrent_first_sign_in_creates_exactly_one_account(redis_client, race_db):
+    """Unsynchronized: whichever interleaving the scheduler produces must give
+    the same outcome (the two forced interleavings are pinned below)."""
+    factory, emails = race_db
+    sub, email = unique_sub(), _unique_email()
+    emails.append(email)
+    routes = mock_apple(respx.mock, sub=sub)
+    issued = _distinct_refresh_tokens(routes, sub=sub)
+
+    user_ids = await asyncio.gather(
+        _race_attempt(factory, redis_client, role="a", sub=sub, email=email),
+        _race_attempt(factory, redis_client, role="b", sub=sub, email=email),
+    )
+    await _assert_one_account_and_no_orphan_token(
+        factory, sub=sub, email=email, user_ids=list(user_ids), routes=routes, issued=issued)
+
+
+@respx.mock
+async def test_concurrent_first_sign_in_winner_commits_between_identity_and_email_lookups(
+    redis_client, race_db, monkeypatch
+):
+    """S1: both requests find no Apple identity; A creates the account and
+    commits; only then does B look up the email. B finds A's account, sees
+    it is already linked to this same Apple ID, and signs in to it (it used
+    to answer 409 ACCOUNT_LINK_REQUIRED). B never exchanged its code, so
+    there is no token of its own to revoke."""
+    factory, emails = race_db
+    sub, email = unique_sub(), _unique_email()
+    emails.append(email)
+    routes = mock_apple(respx.mock, sub=sub)
+    issued = _distinct_refresh_tokens(routes, sub=sub)
+    b_checked_identity, a_committed = asyncio.Event(), asyncio.Event()
+    b_identity_results: list[object] = []
+
+    original_get_by_subject = UserIdentityRepository.get_by_subject
+    original_get_by_email = UserRepository.get_by_email
+
+    async def get_by_subject(self, **kwargs):
+        result = await original_get_by_subject(self, **kwargs)
+        if _race_role.get() == "b":
+            b_identity_results.append(result)
+            b_checked_identity.set()
+        return result
+
+    async def get_by_email(self, *args, **kwargs):
+        if _race_role.get() == "b":
+            await a_committed.wait()
+        return await original_get_by_email(self, *args, **kwargs)
+
+    monkeypatch.setattr(UserIdentityRepository, "get_by_subject", get_by_subject)
+    monkeypatch.setattr(UserRepository, "get_by_email", get_by_email)
+
+    async def a_commit_after_b_looked_up_the_identity():
+        await b_checked_identity.wait()
+
+    async def run_a():
+        try:
+            return await _race_attempt(factory, redis_client, role="a", sub=sub, email=email,
+                                       before_commit=a_commit_after_b_looked_up_the_identity)
+        finally:
+            a_committed.set()
+
+    user_ids = await asyncio.wait_for(
+        asyncio.gather(run_a(), _race_attempt(factory, redis_client, role="b", sub=sub, email=email)), timeout=30
+    )
+
+    # B's first lookup found nothing; its re-check found A's identity.
+    assert b_identity_results[0] is None
+    assert len(b_identity_results) == 2 and b_identity_results[1] is not None
+    assert routes["token"].call_count == 1 and routes["revoke"].call_count == 0  # only A exchanged a code
+    await _assert_one_account_and_no_orphan_token(
+        factory, sub=sub, email=email, user_ids=list(user_ids), routes=routes, issued=issued)
+
+
+@respx.mock
+async def test_concurrent_first_sign_in_both_reach_the_insert(redis_client, race_db, monkeypatch):
+    """S2: A inserts its account and identity but holds them uncommitted
+    until B has passed its email check (seeing nothing), so B exchanges its
+    code and inserts too. B's insert loses on the unique email inside its
+    savepoint, B resolves to A's account and revokes its own now-orphaned
+    refresh token; A's stored token stays."""
+    factory, emails = race_db
+    sub, email = unique_sub(), _unique_email()
+    emails.append(email)
+    routes = mock_apple(respx.mock, sub=sub)
+    issued = _distinct_refresh_tokens(routes, sub=sub)
+    a_inserted, b_checked_email = asyncio.Event(), asyncio.Event()
+    b_email_results: list[object] = []
+
+    original_create_identity = UserIdentityRepository.create
+    original_get_by_email = UserRepository.get_by_email
+
+    async def create_identity(self, **kwargs):
+        result = await original_create_identity(self, **kwargs)
+        if _race_role.get() == "a":
+            a_inserted.set()
+        return result
+
+    async def get_by_email(self, *args, **kwargs):
+        if _race_role.get() == "b":
+            await a_inserted.wait()  # A's rows exist, uncommitted: invisible to B's read
+        result = await original_get_by_email(self, *args, **kwargs)
+        if _race_role.get() == "b":
+            b_email_results.append(result)
+            b_checked_email.set()
+        return result
+
+    monkeypatch.setattr(UserIdentityRepository, "create", create_identity)
+    monkeypatch.setattr(UserRepository, "get_by_email", get_by_email)
+
+    async def a_commit_after_b_checked_the_email():
+        await b_checked_email.wait()
+
+    user_ids = await asyncio.wait_for(
+        asyncio.gather(
+            _race_attempt(factory, redis_client, role="a", sub=sub, email=email,
+                          before_commit=a_commit_after_b_checked_the_email),
+            _race_attempt(factory, redis_client, role="b", sub=sub, email=email),
+        ),
+        timeout=30,
+    )
+
+    assert b_email_results == [None]  # B saw no account, so it went on to insert
+    assert routes["token"].call_count == 2 and routes["revoke"].call_count == 1
+    assert issued == ["rt-1", "rt-2"] and _revoked_tokens(routes) == ["rt-2"]  # A's rt-1 is the one stored
+    await _assert_one_account_and_no_orphan_token(
+        factory, sub=sub, email=email, user_ids=list(user_ids), routes=routes, issued=issued)
+
+
+def _hide_first_apple_identity_lookup(monkeypatch) -> list[object]:
+    """`login_with_apple`'s first lookup by subject answers "not linked", as
+    if it ran just before a concurrent request committed; later lookups read
+    the database. Returns what the later lookups found."""
+    original = UserIdentityRepository.get_by_subject
+    later: list[object] = []
+    calls = {"n": 0}
+
+    async def get_by_subject(self, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        result = await original(self, **kwargs)
+        later.append(result)
+        return result
+
+    monkeypatch.setattr(UserIdentityRepository, "get_by_subject", get_by_subject)
+    return later
+
+
+async def _link_apple_identity(db_session, user, *, sub: str) -> None:
+    await UserIdentityRepository(db_session).create(
+        user_id=user.id, provider=IdentityProvider.APPLE, provider_subject=sub,
+        provider_client_id="com.sendlo.app", email_at_link=user.email, is_private_email=False,
+        provider_refresh_token="rt-stored",
+    )
+
+
+@respx.mock
+async def test_recheck_never_signs_in_to_a_different_account_that_shares_the_email(
+    db_session, redis_client, monkeypatch
+):
+    """The re-check only accepts the account that owns the email when the
+    Apple ID is linked to that same account. Linked to someone else: the
+    email's owner still needs explicit linking (409), nothing is exchanged."""
+    users = UserRepository(db_session)
+    email_owner = await users.create_verified_user(name="Owner", email=_unique_email())
+    other = await users.create_verified_user(name="Other", email=_unique_email())
+    sub = unique_sub()
+    await _link_apple_identity(db_session, other, sub=sub)
+    routes = mock_apple(respx.mock, sub=sub)
+    later = _hide_first_apple_identity_lookup(monkeypatch)
+    service, notices, _ = _make(db_session, redis_client)
+
+    with pytest.raises(ConflictException) as exc_info:
+        await _apple_login(service, sub=sub, email=email_owner.email)
+
+    assert exc_info.value.errors[0]["code"] == "ACCOUNT_LINK_REQUIRED"
+    assert len(later) == 1 and later[0].user_id == other.id  # the re-check ran and saw the other account
+    assert routes["token"].call_count == 0 and routes["revoke"].call_count == 0
+    assert await UserIdentityRepository(db_session).list_for_user(email_owner.id) == []
+    assert notices.security_notices == []
+
+
+@respx.mock
+@pytest.mark.parametrize("state", ["suspended", "deleted"])
+async def test_recheck_rejects_an_inactive_account_like_a_returning_sign_in(
+    db_session, redis_client, monkeypatch, state
+):
+    users = UserRepository(db_session)
+    user = await users.create_verified_user(name="X", email=_unique_email())
+    sub = unique_sub()
+    await _link_apple_identity(db_session, user, sub=sub)
+    if state == "suspended":
+        await users.set_active(user, is_active=False)
+    else:
+        await users.soft_delete(user)
+    routes = mock_apple(respx.mock, sub=sub)
+    _hide_first_apple_identity_lookup(monkeypatch)
+    service, _, _ = _make(db_session, redis_client)
+
+    with pytest.raises(UnauthorizedException) as exc_info:
+        await _apple_login(service, sub=sub, email=user.email)
+    assert exc_info.value.message == "Invalid credentials"
+    assert routes["token"].call_count == 0
 
 
 # ------------------------------------------------------------------
