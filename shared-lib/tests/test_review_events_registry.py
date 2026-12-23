@@ -80,6 +80,7 @@ _NICHE_QUESTIONNAIRE_PUBLISHED = ReviewNicheQuestionnairePublishedEvent(
     question_count=1,
 )
 _PRIVATE_FEEDBACK_SUBMITTED = ReviewPrivateFeedbackSubmittedEvent(
+    user_id="u1",
     business_id="b1",
     location_id="l1",
     campaign_id="c1",
@@ -89,6 +90,7 @@ _PRIVATE_FEEDBACK_SUBMITTED = ReviewPrivateFeedbackSubmittedEvent(
     text_length=42,
 )
 _REVIEW_COLLECTED = ReviewCollectedEvent(
+    user_id="u1",
     business_id="b1",
     location_id="l1",
     campaign_id="c1",
@@ -302,6 +304,7 @@ def test_rc3_completion_events_carry_no_customer_text():
         "event_version",
         "correlation_id",
         "occurred_at",
+        "user_id",
         "business_id",
         "location_id",
         "campaign_id",
@@ -318,6 +321,7 @@ def test_rc3_completion_events_carry_no_customer_text():
         "event_version",
         "correlation_id",
         "occurred_at",
+        "user_id",
         "business_id",
         "location_id",
         "campaign_id",
@@ -330,6 +334,29 @@ def test_rc3_completion_events_carry_no_customer_text():
         "answered_count",
         "words_length",
     }
+
+
+def test_rc3_completion_events_are_version_2_with_the_owner():
+    """Phase 1B: both terminal events name the business owner
+    (`user_id`) so notification-service can address the owner."""
+    for event in (_PRIVATE_FEEDBACK_SUBMITTED, _REVIEW_COLLECTED):
+        payload = event.model_dump(mode="json")
+        assert payload["event_version"] == 2
+        assert payload["user_id"] == "u1"
+
+
+def test_rc3_completion_events_still_accept_version_1_payloads():
+    """A version-1 row already in the review outbox (no `user_id`) must
+    still rebuild on retry — the publisher rehydrates rows through the
+    registry, so a required field would strand them as FAILED."""
+    for event in (_PRIVATE_FEEDBACK_SUBMITTED, _REVIEW_COLLECTED):
+        payload = event.model_dump(mode="json")
+        del payload["user_id"]
+        payload["event_version"] = 1
+        rebuilt = EVENT_REGISTRY[payload["event_name"]].model_validate(payload)
+        assert rebuilt.user_id is None
+        assert rebuilt.event_version == 1
+        assert rebuilt.event_id == event.event_id
 
 
 def test_events_round_trip_through_model_dump_and_registry_lookup():

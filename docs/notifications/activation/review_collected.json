@@ -1,0 +1,41 @@
+{
+  "notification_key": "review_collected",
+  "category": "PRODUCT",
+  "rule": {
+    "notification_key": "review_collected",
+    "trigger_type": "EVENT",
+    "trigger_source": "review.review_collected",
+    "channels": ["IN_APP", "EMAIL"],
+    "condition": null,
+    "enabled": false
+  },
+  "templates": [
+    {
+      "channel": "IN_APP",
+      "preference_tier": "OPTIONAL",
+      "name": "Review collected (in-app)",
+      "content": {
+        "title": "New review collected",
+        "body": "A customer rated your business {{rating}} out of 5 and wrote a review with Sendlo. Open your inbox to see it.",
+        "icon": "review",
+        "action_url": "/reviews?business={{business_id}}&section=inbox&inboxTab=reviews"
+      }
+    },
+    {
+      "channel": "EMAIL",
+      "preference_tier": "OPTIONAL",
+      "name": "Review collected (email)",
+      "content": {
+        "subject": "A customer wrote a review for your business",
+        "preheader": "A customer rated your business {{rating}} out of 5",
+        "blocks": [
+          {"type": "heading", "text": "You have a new review"},
+          {"type": "text", "text": "A customer rated your business {{rating}} out of 5 and wrote a review with Sendlo. Sign in to Sendlo to see it in your inbox."},
+          {"type": "button", "label": "See review", "url": "/reviews?business={{business_id}}&section=inbox&inboxTab=reviews"},
+          {"type": "divider"},
+          {"type": "footer"}
+        ]
+      }
+    }
+  ]
+}

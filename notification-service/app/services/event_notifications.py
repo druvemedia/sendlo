@@ -27,6 +27,7 @@ per-event notification for them (see `NEVER_BOUND_HIGH_VOLUME_EVENTS`).
 """
 
 import hashlib
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -86,6 +87,9 @@ GMB_POST_FAILURE_MESSAGES: dict[str, str] = {
     "AUTOMATION_DISABLED": "Post automation was turned off, so the automatic post was not published.",
 }
 GMB_POST_FAILURE_FALLBACK = "Open the post in Sendlo to see what happened."
+
+# Phase 1B: review-service ratings are 1-5 (1-3 private route, 4-5 Google route).
+REVIEW_RATINGS = range(1, 6)
 
 # High-volume events with no per-event notification. The consumer must never bind them (a test checks).
 NEVER_BOUND_HIGH_VOLUME_EVENTS = frozenset(
@@ -154,6 +158,10 @@ EVENT_EXTRACTORS: dict[str, _Extractor] = {
         "failure_message": GMB_POST_FAILURE_MESSAGES.get(e.reason or "", GMB_POST_FAILURE_FALLBACK),
     },
     "gmb.status.changed": lambda e, s: {},
+    # Phase 1B: the business id (for the inbox link) and the star rating only. Never the feedback text, the
+    # customer's words or anything about the customer: the event carries none of them, and nothing here adds any.
+    "review.private_feedback_submitted": lambda e, s: {"business_id": e.business_id, "rating": str(e.rating)},
+    "review.review_collected": lambda e, s: {"business_id": e.business_id, "rating": str(e.rating)},
     "instagram_account.connected": lambda e, s: {"account_label": _instagram_label(e.username)},
     "instagram_status.changed": lambda e, s: {"account_label": _instagram_label(e.username)},
     "auth.security_event": lambda e, s: {
@@ -186,12 +194,28 @@ def _review_is_news(e, now: datetime) -> bool:
     return now - _utc(e.google_create_time) <= GMB_REVIEW_MAX_AGE
 
 
+def _is_uuid(value: str | None) -> bool:
+    try:
+        uuid.UUID(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return True
+
+
+def _owner_review_outcome(e, now: datetime) -> bool:
+    """Phase 1B. `business_id` goes into the notification's link, so it must be a real id; the rating goes
+    into the text. The owner (`user_id`) is checked by the rules engine itself."""
+    return _is_uuid(e.business_id) and e.rating in REVIEW_RATINGS
+
+
 EVENT_GATES: dict[str, _Gate] = {
     "gmb.review.discovered": _review_is_news,
     "gmb.status.changed": lambda e, now: not e.connected,
     # Publish-now is answered in the app; only scheduled outcomes happen while the owner is away.
     "gmb.post.published": lambda e, now: e.trigger == "SCHEDULED",
     "gmb.post.failed": lambda e, now: e.trigger == "SCHEDULED",
+    "review.private_feedback_submitted": _owner_review_outcome,
+    "review.review_collected": _owner_review_outcome,
     "instagram_status.changed": lambda e, now: e.reason in INSTAGRAM_CHANGE_REASONS and bool(e.instagram_account_id),
     "auth.security_event": lambda e, now: e.action in SECURITY_ALERTS,
     # A subscription charge is announced by its subscription event; only a payment outside one is a receipt.
@@ -258,6 +282,13 @@ COLLAPSE_KEYS: dict[str, Callable[[BaseEvent], str]] = {
     "gmb_post_published": lambda e: collapse_key("gmb_post_published", e.gmb_location_id, hour_bucket(e.occurred_at)),
     "gmb_post_failed": lambda e: collapse_key("gmb_post_failed", e.gmb_location_id, hour_bucket(e.occurred_at)),
     "gmb_connection_lost": lambda e: collapse_key("gmb_connection_lost", e.gmb_account_id, day_bucket(e.occurred_at)),
+    # Phase 1B: one per business per UTC hour of the submission. `occurred_at` is set when review-service
+    # enqueues the event and kept on every outbox retry, so a retried or redelivered event maps to the same key;
+    # a burst of submissions is one notification, and the inbox the link opens lists every one of them.
+    "review_private_feedback_received": lambda e: collapse_key(
+        "review_private_feedback", e.business_id, hour_bucket(e.occurred_at)
+    ),
+    "review_collected": lambda e: collapse_key("review_collected", e.business_id, hour_bucket(e.occurred_at)),
     "account_security_alert": lambda e: collapse_key("security", e.action, ten_minute_bucket(e.occurred_at)),
     # Retries of one checkout order: one notification per payment row.
     "payment_failed": lambda e: collapse_key("payment_failed", e.payment_id or e.provider_order_id or e.event_id),

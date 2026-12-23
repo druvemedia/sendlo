@@ -66,6 +66,10 @@ ROUTING_KEYS = [
     "gmb.reply.published",
     "gmb.post.published",
     "gmb.post.failed",
+    # Phase 1B (review-service, via its outbox): the two review outcomes the business owner acts on. The other
+    # review.* events (funnel steps, AI generation, copy/redirect beacons, config-time) are deliberately not bound.
+    "review.private_feedback_submitted",
+    "review.review_collected",
 ]
 
 

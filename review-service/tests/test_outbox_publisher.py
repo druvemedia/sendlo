@@ -23,7 +23,11 @@ from app.models.enums import OutboxStatus
 from app.models.review_outbox import ReviewOutbox
 from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from app.workers import review_event_publisher as worker
-from sendlo_shared.event_bus import ReviewRatingSelectedEvent
+from sendlo_shared.event_bus import (
+    ReviewCollectedEvent,
+    ReviewPrivateFeedbackSubmittedEvent,
+    ReviewRatingSelectedEvent,
+)
 from sendlo_shared.utils import utcnow
 
 
@@ -122,6 +126,124 @@ def test_unknown_event_name_is_marked_failed_not_retried_forever(monkeypatch):
         await database.dispose()
 
     asyncio.run(impl())
+
+
+# ----------------------------------------------------------------------
+# Phase 1B: the owner survives the outbox retry path
+# ----------------------------------------------------------------------
+def _owner_events(owner: str):
+    common = dict(
+        user_id=owner,
+        business_id=str(uuid.uuid4()),
+        location_id=str(uuid.uuid4()),
+        campaign_id=str(uuid.uuid4()),
+        session_id=str(uuid.uuid4()),
+    )
+    return [
+        ReviewPrivateFeedbackSubmittedEvent(
+            **common, rating=2, private_feedback_id=str(uuid.uuid4()), text_length=12
+        ),
+        ReviewCollectedEvent(
+            **common,
+            rating=5,
+            review_collection_id=str(uuid.uuid4()),
+            service_ids=[str(uuid.uuid4())],
+            question_set_version_ids=[str(uuid.uuid4())],
+            question_count=3,
+            answered_count=3,
+            words_length=40,
+        ),
+    ]
+
+
+def test_owner_events_keep_event_id_and_owner_across_a_failed_publish(monkeypatch):
+    """First attempt fails (broker down) -> row stays PENDING; the retry
+    republishes the SAME event — same `event_id` (the consumer's dedup
+    anchor) and same owner `user_id`."""
+    owner = str(uuid.uuid4())
+    events = _owner_events(owner)
+    published: list = []
+    fail = {"on": True}
+
+    async def flaky(event):
+        if fail["on"]:
+            raise RuntimeError("broker down")
+        published.append(event)
+
+    monkeypatch.setattr(worker.event_publisher, "publish", flaky)
+
+    async def impl():
+        await _wipe()
+        async with database.session_scope() as session:
+            repo = ReviewOutboxRepository(session)
+            row_ids = [(await repo.enqueue(e)).id for e in events]
+
+        await worker.run_once()
+        async with database.session_scope() as session:
+            for row_id in row_ids:
+                row = await session.get(ReviewOutbox, row_id)
+                assert row.processing_status == OutboxStatus.PENDING
+                assert row.publish_attempts == 1
+            # make the retry due now instead of waiting out the backoff
+            await session.execute(
+                update(ReviewOutbox)
+                .where(ReviewOutbox.id.in_(row_ids))
+                .values(next_retry_at=utcnow() - timedelta(seconds=1))
+            )
+
+        fail["on"] = False
+        await worker.run_once()
+        async with database.session_scope() as session:
+            for row_id in row_ids:
+                row = await session.get(ReviewOutbox, row_id)
+                assert row.processing_status == OutboxStatus.PUBLISHED
+        await _wipe()
+        await database.dispose()
+
+    asyncio.run(impl())
+    assert sorted(e.event_name for e in published) == sorted(e.event_name for e in events)
+    by_name = {e.event_name: e for e in published}
+    for original in events:
+        sent = by_name[original.event_name]
+        assert sent.event_id == original.event_id
+        assert sent.user_id == owner
+        assert sent.event_version == 2
+
+
+def test_version_1_owner_event_rows_still_publish(monkeypatch):
+    """A row enqueued before this change (v1, no `user_id`) is still
+    published, not stranded as FAILED; it simply names no owner, which
+    notification-service skips."""
+    published: list = []
+
+    async def capture(event):
+        published.append(event)
+
+    monkeypatch.setattr(worker.event_publisher, "publish", capture)
+
+    async def impl():
+        await _wipe()
+        row_ids = []
+        async with database.session_scope() as session:
+            for e in _owner_events(str(uuid.uuid4())):
+                payload = e.model_dump(mode="json")
+                del payload["user_id"]
+                payload["event_version"] = 1
+                row = ReviewOutbox(event_name=e.event_name, payload=payload)
+                session.add(row)
+                await session.flush()
+                row_ids.append(row.id)
+        await worker.run_once()
+        async with database.session_scope() as session:
+            for row_id in row_ids:
+                row = await session.get(ReviewOutbox, row_id)
+                assert row.processing_status == OutboxStatus.PUBLISHED
+        await _wipe()
+        await database.dispose()
+
+    asyncio.run(impl())
+    assert len(published) == 2
+    assert all(e.user_id is None and e.event_version == 1 for e in published)
 
 
 # ----------------------------------------------------------------------

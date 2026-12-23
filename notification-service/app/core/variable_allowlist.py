@@ -47,6 +47,9 @@ NOTIFICATION_VARIABLE_ALLOWLIST: dict[str, frozenset[str]] = {
     "gmb_post_published": frozenset({"post_id"}),
     "gmb_post_failed": frozenset({"post_id", "failure_message"}),
     "gmb_connection_lost": frozenset(),
+    # Phase 1B: never feedback text, the customer's words or customer details (the events carry none).
+    "review_private_feedback_received": frozenset({"business_id", "rating"}),
+    "review_collected": frozenset({"business_id", "rating"}),
     "instagram_connected": frozenset({"account_label"}),
     "instagram_connection_lost": frozenset({"account_label"}),
     "instagram_disconnected": frozenset({"account_label"}),

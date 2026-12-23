@@ -1,0 +1,41 @@
+{
+  "notification_key": "review_private_feedback_received",
+  "category": "PRODUCT",
+  "rule": {
+    "notification_key": "review_private_feedback_received",
+    "trigger_type": "EVENT",
+    "trigger_source": "review.private_feedback_submitted",
+    "channels": ["IN_APP", "EMAIL"],
+    "condition": null,
+    "enabled": false
+  },
+  "templates": [
+    {
+      "channel": "IN_APP",
+      "preference_tier": "OPTIONAL",
+      "name": "Private feedback received (in-app)",
+      "content": {
+        "title": "New private feedback",
+        "body": "A customer rated your business {{rating}} out of 5 and left private feedback. Open your inbox to read it.",
+        "icon": "review",
+        "action_url": "/reviews?business={{business_id}}&section=inbox&inboxTab=feedback"
+      }
+    },
+    {
+      "channel": "EMAIL",
+      "preference_tier": "OPTIONAL",
+      "name": "Private feedback received (email)",
+      "content": {
+        "subject": "New private feedback from a customer",
+        "preheader": "A customer rated your business {{rating}} out of 5",
+        "blocks": [
+          {"type": "heading", "text": "You have new private feedback"},
+          {"type": "text", "text": "A customer rated your business {{rating}} out of 5 and left private feedback. Sign in to Sendlo to read it in your inbox."},
+          {"type": "button", "label": "Read feedback", "url": "/reviews?business={{business_id}}&section=inbox&inboxTab=feedback"},
+          {"type": "divider"},
+          {"type": "footer"}
+        ]
+      }
+    }
+  ]
+}

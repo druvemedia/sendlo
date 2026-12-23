@@ -1151,10 +1151,19 @@ class ReviewPrivateFeedbackSubmittedEvent(BaseEvent):
     Deliberately carries NO feedback text — only the rating, the new
     `private_feedback` row id, and the text length. Emitted exactly once,
     on first submission; an idempotent replay emits nothing.
+
+    `event_version=2` (Phase 1B, owner notifications): adds `user_id`, the
+    business owner (`review.businesses.user_id`), resolved server-side from
+    the campaign -> location -> business chain at event creation. It is the
+    notification recipient; it is never the (anonymous) customer. Optional
+    only so that version-1 rows already sitting in the review outbox still
+    validate on retry — every new event carries it.
     """
 
     event_name: Literal["review.private_feedback_submitted"] = "review.private_feedback_submitted"
+    event_version: int = 2
 
+    user_id: str | None = None
     business_id: str
     location_id: str
     campaign_id: str
@@ -1176,10 +1185,16 @@ class ReviewCollectedEvent(BaseEvent):
     pinned record, never from the client), and the length of the words.
     Emitted exactly once, on first submission; an idempotent replay emits
     nothing.
+
+    `event_version=2` (Phase 1B, owner notifications): adds `user_id`, the
+    business owner — same meaning and source as on
+    `ReviewPrivateFeedbackSubmittedEvent`.
     """
 
     event_name: Literal["review.review_collected"] = "review.review_collected"
+    event_version: int = 2
 
+    user_id: str | None = None
     business_id: str
     location_id: str
     campaign_id: str

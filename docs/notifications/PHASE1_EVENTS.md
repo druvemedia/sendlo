@@ -30,6 +30,8 @@ was already open.)
 | `gmb_post_published` | `gmb.post.published` (gmb-service `gmb-post-schedule-worker`, **new**, via outbox) | user who scheduled it, while still the owner | IN_APP O, PUSH O | 1 per location per hour |
 | `gmb_post_failed` | `gmb.post.failed` (same; outcomes FAILED, UNKNOWN, MISSED) | same | IN_APP O, PUSH O, EMAIL O | 1 per location per hour |
 | `gmb_connection_lost` | `gmb.status.changed` with `connected = false` (gmb-service) | account owner | IN_APP O, PUSH O, EMAIL O | 1 per Google account per UTC day |
+| `review_private_feedback_received` (Phase 1B, not seeded) | `review.private_feedback_submitted` v2 (review-service outbox) | the business owner (`user_id` on the event) | IN_APP O, EMAIL O (proposed) | 1 per business per UTC hour |
+| `review_collected` (Phase 1B, not seeded) | `review.review_collected` v2 (review-service outbox) | the business owner | IN_APP O, EMAIL O (proposed) | 1 per business per UTC hour |
 | `instagram_connected` | `instagram_account.connected` (instagram-service OAuth) | creator | IN_APP O | event id |
 | `instagram_connection_lost` | `instagram_status.changed`, `reason = token_refresh_failed` (instagram-service `token-refresh-worker`) | creator | IN_APP O, PUSH O, EMAIL O | once per unresolved condition (below) |
 | `instagram_disconnected` | `instagram_status.changed`, `reason = user_disconnected` | creator | IN_APP O | event id |
@@ -123,10 +125,71 @@ announced.
 | `subscription.created` (PENDING) | a checkout that has not completed is not news to the user |
 | `workflow.completed` | duplicates `workflow_step.failed` for failures and is noise for successes |
 | Comments, DMs, automation matches | high volume; a digest needs its own design and approval |
-| `review.private_feedback_submitted` | needs a business to owner lookup that notification-service does not have |
 | Owner-published replies, publish-now posts | the owner did it themselves |
 | GMB reply publish failures | the owner sees the failure in the request that caused it |
 | Welcome (`user.registered`) | onboarding content is a product decision |
+
+(`review.private_feedback_submitted` was listed here until Phase 1B added the owner to the event: see the next
+section.)
+
+## Phase 1B: review owner notifications
+
+> 2026-12-23, branch `feature/notifications-review-owner`. Not deployed. No migration.
+
+Two Review Collector outcomes notify the business owner. The other 13 `review.*` events (funnel steps, AI
+generation, copy and redirect beacons, questionnaire publishing) stay unbound.
+
+| Notification key | Event | Link (website) |
+|---|---|---|
+| `review_private_feedback_received` | `review.private_feedback_submitted` (1 to 3 stars, private route) | `/reviews?business={{business_id}}&section=inbox&inboxTab=feedback` |
+| `review_collected` | `review.review_collected` (4 to 5 stars, customer wrote their review) | `/reviews?business={{business_id}}&section=inbox&inboxTab=reviews` |
+
+**Owner.** Both events are now version 2 and carry `user_id`: the owner of the business
+(`review.businesses.user_id`, the same column every owner endpoint checks with `get_owned`). review-service
+resolves it from the business the campaign belongs to (campaign, then location, then business), in the
+transaction that stores the feedback or review, never from the request. The customer is anonymous and is never
+the recipient. `user_id` is optional in the contract only so that version 1 rows already in the review outbox
+still publish; such an event names no owner and notifies nobody.
+
+**Privacy.** The events carry no feedback text, no customer words and nothing about the customer (ids, the
+rating, lengths and counts only). Template variables are the business id and the star rating, nothing else; the
+allowlist refuses any other variable. The notification says that something arrived and links to the inbox; the
+feedback itself is only shown there, after the website and review-service's API check that the signed-in user
+owns that business (the inbox API answers 404 otherwise). A wrong `business_id` in a link therefore shows
+nothing that belongs to someone else.
+
+**Rules the code enforces** (`EVENT_GATES`): `business_id` must be a UUID (it goes into the link) and the rating
+must be 1 to 5. The rules engine already skips an event with no owner or a malformed one (logged as
+`rules_engine_service.malformed_user_id`).
+
+**Burst control.** One notification per business per UTC hour of the submission (`occurred_at`, set when
+review-service enqueues the event and kept on every outbox retry). A redelivery, an outbox retry and a busy hour
+are one notification; the inbox lists every submission. An owner with two businesses gets one per business.
+
+**Channels.** In-app and email, both optional (they follow the owner's channel preferences). No push: the
+mobile app has no review inbox to open. The mobile Activity feed ignores the website link.
+
+### Activation (not seeded)
+
+Added without a migration, so there are no fixed ids. Create each through admin-service (permission
+`notifications.write`) with the payloads in
+[`activation/review_private_feedback_received.json`](activation/review_private_feedback_received.json) and
+[`activation/review_collected.json`](activation/review_collected.json). The tests load these files.
+
+1. For each entry in `templates`: `POST /api/v1/admin/notifications/templates` with `notification_key`,
+   `channel`, `name`, `category` (`PRODUCT`) and `preference_tier`; then
+   `POST .../templates/{template_id}/versions` with `{"content": <content>}`; then
+   `POST .../templates/{template_id}/versions/{version_id}/publish`.
+2. `POST /api/v1/admin/notifications/rules` with the `rule` object **as written**. It says
+   `"enabled": false`; the endpoint's own default is enabled, so never leave that field out.
+3. Enable only after: product approval of the wording; a privacy review of notifying on private feedback;
+   SMTP configured for notification-service (EMAIL channel); and the producer (review-service) and consumer
+   (notification-service) both deployed with this change. Then `PATCH .../rules/{rule_id}` with
+   `{"enabled": true}`, one rule at a time.
+
+Rollout order: shared-lib consumers (notification-service) before or with review-service. An older
+notification-service ignores the new field; an older review-service keeps publishing version 1 events, which
+notify nobody.
 
 ## Rollout
 
