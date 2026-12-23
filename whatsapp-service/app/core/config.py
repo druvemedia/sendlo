@@ -65,6 +65,12 @@ class Settings(BaseServiceSettings):
     whatsapp_inbound_queue: str = Field(
         default="whatsapp_inbound_events", alias="WHATSAPP_INBOUND_QUEUE"
     )
+    # Waits (JSON list, seconds) between attempts when an inbound message fails because the database or Redis is
+    # unavailable. One attempt more than there are entries, then the dead-letter queue: the default covers an
+    # outage of about 1 h 40 min. Changing a value creates a new `<queue>.retry.<ms>` queue; the old one drains.
+    whatsapp_inbound_retry_delays_seconds: tuple[float, ...] = Field(
+        default=(5, 30, 120, 600, 1800, 3600), alias="WHATSAPP_INBOUND_RETRY_DELAYS_SECONDS"
+    )
 
     # --- Outbound send worker (H3-3) ---
     # Same names/defaults as webhook-service's OUTBOX_POLL_INTERVAL_SECONDS/

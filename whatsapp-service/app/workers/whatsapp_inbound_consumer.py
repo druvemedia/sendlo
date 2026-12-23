@@ -14,6 +14,11 @@ Runs as its own process (see `__main__` below / the
 `whatsapp-inbound-consumer` service in docker-compose), separate from the
 API process — same reasoning as every other consumer in this codebase: a
 slow/misbehaving DB write here must never affect anything else.
+
+A message that fails because the database or Redis is unavailable is retried
+with growing delays; any other failure, and the last retry, goes to the
+dead-letter queue, which `/internal/whatsapp-inbound-dlq` can inspect and
+replay (WA-2, audit I-2).
 """
 
 import asyncio
@@ -27,10 +32,12 @@ from app.repositories.conversation_message_repository import ConversationMessage
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
 from app.services.conversation_service import ConversationService
+from app.services.transient_errors import is_transient_error
 from sendlo_shared.event_bus import BaseEvent, WhatsAppMessageReceivedEvent, WhatsAppMessageStatusEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.rabbitmq import (
+    RetryPolicy,
     dead_letter_queue_arguments,
     declare_dead_letter_queue,
     get_dead_letter_queue_depth,
@@ -107,6 +114,9 @@ async def run_forever() -> None:
             routing_keys=["whatsapp_message.received", "whatsapp_message.status_updated"],
             handler=_dispatch,
             queue_arguments=dead_letter_queue_arguments(dead_letter_routing_key=DEAD_LETTER_ROUTING_KEY),
+            retry_policy=RetryPolicy(
+                delays_seconds=settings.whatsapp_inbound_retry_delays_seconds, is_transient=is_transient_error
+            ),
         )
         # `consume()` registers the callback and returns immediately (aio-pika
         # delivers messages via the connection's own I/O loop) — keep the
