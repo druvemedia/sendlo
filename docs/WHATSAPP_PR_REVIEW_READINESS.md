@@ -1,6 +1,11 @@
 # WhatsApp PR review readiness: PR #14 (WA-2) and PR #16 (WA-3)
 
-Updated 2026-12-23 for commit `38e1f3e`, which fixes both retention defects found in the first version of this report.
+Written 2026-12-23 for commits `36974cf` (PR #14) and `38e1f3e` (PR #16). The CI and test numbers below are for those.
+
+**Update, later on 2026-12-23** (solo maintainer review, not an independent approval). PR #14 is now at `afa6ac8`: `pamqp`
+is declared, and a test covers a crash between the retry copy and the acknowledgement. PR #16 is now at `5217331`: it
+contains PR #14's new commits, the migration no longer blocks webhooks during the index build (§5), and the time limit
+for account deletion is fixed.
 PR state checked against live GitHub the same day. Nothing has been merged or deployed.
 
 ## 1. Recommendation
@@ -26,7 +31,7 @@ The checks and this report come from the same author as the code (Claude). They 
 | Base | `main`, last tested at `9400fe1` | `feature/whatsapp-wa2-hardening` at `36974cf` |
 | Size | 13 commits, 64 files, +3492 / −136 | 9 commits, 62 files, +3977 / −201 |
 | Conflicts | None | None |
-| Migrations | None | 3 |
+| Migrations | None | 4 |
 
 - **PR #16 targets the exact head of the WA-2 branch**: both are `36974cf`.
 - **`main` has moved** to `1c2ca11` (PRs #12, #13 and #17). It still merges cleanly with both branches. One file was
@@ -138,7 +143,9 @@ No secrets were found in either diff.
 
 | Severity | Risk | Basis |
 |---|---|---|
-| Medium | `c3d8a6f1e2b7` builds an index in the normal way, which blocks new webhooks while it runs. The time depends on the size of `webhook.events`, which was not checked | Code |
+| **Fixed** in `da4387b` | `c3d8a6f1e2b7` added a column and built an index in one transaction. That held an `ACCESS EXCLUSIVE` lock on `webhook.events` for the whole build, so it blocked reads **and** writes, Instagram's included. An earlier version of this report wrongly said that only new webhooks were blocked. The index is now a separate revision, `e6a1c9d4f3b7`, built `CONCURRENTLY` | Measured |
+| Low | `c3d8a6f1e2b7` still needs that lock for a moment. If another transaction keeps the table busy, reads and writes can wait up to 5 s; then the migration gives up without changing anything and must be run again | Measured |
+| Low | An interrupted build of `e6a1c9d4f3b7` leaves an unused `INVALID` index. Running the upgrade again replaces it | Reproduced |
 | Low | Downgrading turns held messages into `FAILED` ones. They can still be requeued, but are not delivered automatically | Reproduced; no rows lost |
 
 ### Reliability
@@ -146,7 +153,7 @@ No secrets were found in either diff.
 | Severity | Risk | Basis |
 |---|---|---|
 | Medium | **Open: clean-up health is not monitored.** The clean-up runs only in the outbox worker. If it keeps failing, only a log line says so (`outbox.held_expiry_failed`); the health check stays green and no alert exists. Expired messages are still not delivered, but their content is not deleted | Code |
-| Medium | Deleting a user now calls Meta for each WABA, but admin-service waits only 10 seconds (120 for several other services). A slow Meta can make the step time out; it is retried | Code |
+| **Fixed** in `15ba564` | Deleting a user calls Meta for each WABA, but admin-service waited only 10 seconds. All calls to Meta now share 30 seconds, and admin-service waits 120 | Tested |
 | Medium | A held message that cannot be published makes later messages of that number wait, for up to 1 hour between attempts | Code |
 | Low | Message order relies on running exactly one inbound consumer. Retried messages can still arrive out of order | Code |
 | Low | The outbox worker counts all held messages about every 2 seconds, which gets slower as they pile up | Code |
@@ -233,8 +240,8 @@ Six parts of the old behaviour were also put back one at a time; at least one te
 
 Fixing the retention defects was the first step here. It is done (`38e1f3e`).
 
-Recommended for both: turn on branch protection for `main` (one review and passing CI). The admin-service timeout and
-the clean-up alert can follow in separate PRs, but should be done before production.
+Recommended for both: turn on branch protection for `main` (one review and passing CI). The clean-up
+alert can follow in a separate PR, but should be done before production.
 
 **Order: #14, then #16.** Merging #16 first would only put WA-3 into the WA-2 branch, and so into PR #14. Other open
 PRs (#11, #15, #18) have no conflicts with this work. #11 changes `docs/operations/runbook.md` too, so check that file
@@ -265,7 +272,7 @@ again if #11 merges first.
 ### Deployment order, once approved
 
 1. Back up the database.
-2. Run the migrations of webhook-service and whatsapp-service.
+2. Run the migrations of webhook-service and whatsapp-service. If one reports a lock timeout, run it again.
 3. Start whatsapp-service, its inbound consumer before its outbox worker.
 4. Start webhook-service and its outbox worker.
 5. Check that `/health/ready` returns 200 and that Instagram webhooks still arrive.
