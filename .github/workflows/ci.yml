@@ -64,7 +64,8 @@ env:
 jobs:
   # The repository's own infra/nginx config, run by a real Nginx (the image
   # docker-compose uses): `nginx -t`, WebSocket routing (both realtime
-  # streams), REST routing, and that no secret in a URL reaches a log. The
+  # streams, and each whole realtime namespace with mistyped stream URLs),
+  # REST routing, and that no secret in a URL reaches a log. The
   # same Docker-based tests skip inside the auth-service job, which never
   # pulls these images; here a skip is a failure (NGINX_TESTS_REQUIRED). No
   # service, database or secret is involved: every upstream is a stand-in.
@@ -98,6 +99,7 @@ jobs:
         run: >-
           pytest --noconftest -p no:cacheprovider -rA
           tests/test_nginx_log_privacy.py tests/test_nginx_websocket_routing.py
+          tests/test_nginx_whatsapp_realtime.py
 
   shared-lib-tests:
     name: shared-lib tests

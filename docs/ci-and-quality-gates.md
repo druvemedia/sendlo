@@ -69,7 +69,8 @@ infrastructure as hand-written GitHub Actions `services:` blocks.
    stand-in container): `nginx -t`, WebSocket routing of both realtime
    streams, REST routing, and that no secret in a URL reaches the access or
    error log (`auth-service/tests/test_nginx_log_privacy.py`,
-   `auth-service/tests/test_nginx_websocket_routing.py`). Those Docker-based
+   `auth-service/tests/test_nginx_websocket_routing.py`,
+   `auth-service/tests/test_nginx_whatsapp_realtime.py`). Those Docker-based
    tests skip in the auth-service job, which never pulls the images; here
    `NGINX_TESTS_REQUIRED=1` turns a skip into a failure.
 2. **`shared-lib-tests`** — brings up real Redis + RabbitMQ (the only two
