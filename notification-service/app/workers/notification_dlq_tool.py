@@ -52,6 +52,7 @@ from sendlo_shared.logging import configure_logging
 CONNECT_TIMEOUT_SECONDS = 10
 GET_TIMEOUT_SECONDS = 5
 PUBLISH_TIMEOUT_SECONDS = 15
+SETTLE_TIMEOUT_SECONDS = 10
 LEDGER_KEY_PREFIX = "notification:dlq_replay"
 LEDGER_RECORD_TTL_SECONDS = 90 * 24 * 3600
 
@@ -70,9 +71,39 @@ return 0
 
 
 class _AioPikaSession:
-    def __init__(self, channel: aio_pika.abc.AbstractChannel) -> None:
+    def __init__(
+        self, channel: aio_pika.abc.AbstractChannel, connection: aio_pika.abc.AbstractConnection | None = None
+    ) -> None:
         self._channel = channel
+        self._connection = connection
         self._queues: dict[str, aio_pika.abc.AbstractQueue] = {}
+        self.closed_cleanly: bool | None = None
+
+    async def settle(self) -> bool:
+        """The session's last synchronous round-trip, made just before the connection is closed.
+
+        aio-pika and aiormq swallow errors while closing, so a returning `close()`
+        proves nothing. Instead, a passive declare of every queue this session
+        used is sent on the same channel. RabbitMQ handles a channel's frames in
+        order, so an answer means it has processed everything sent before it
+        (including an acknowledgement) and the connection was alive. If the
+        broker had closed the channel itself (a channel error such as a missing
+        queue), it already returned that channel's messages; opening a second
+        channel then proves the connection is still alive.
+        """
+        try:
+            if self._channel.is_closed:
+                if self._connection is None:
+                    return False
+                probe = await asyncio.wait_for(self._connection.channel(), SETTLE_TIMEOUT_SECONDS)
+                with contextlib.suppress(Exception):
+                    await probe.close()
+                return True
+            for name in list(self._queues):
+                await asyncio.wait_for(self._channel.declare_queue(name, passive=True), SETTLE_TIMEOUT_SECONDS)
+            return True
+        except Exception:  # noqa: BLE001 - anything but an answer means "not clean"
+            return False
 
     async def ready_count(self, queue: str) -> int:
         # passive=True: fails if the queue does not exist, never creates it.
@@ -136,13 +167,19 @@ class AioPikaDlqBroker:
     @contextlib.asynccontextmanager
     async def session(self) -> AsyncIterator[_AioPikaSession]:
         connection = await aio_pika.connect(self._amqp_url, timeout=CONNECT_TIMEOUT_SECONDS)
+        session = None
         try:
             channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
-            yield _AioPikaSession(channel)
+            session = _AioPikaSession(channel, connection)
+            yield session
         finally:
-            # Closing returns every message this session still holds to the DLQ.
-            with contextlib.suppress(Exception):
-                await connection.close()
+            try:
+                if session is not None:
+                    session.closed_cleanly = await session.settle()
+            finally:
+                # Closing returns every message this session still holds to the DLQ.
+                with contextlib.suppress(Exception):
+                    await connection.close()
 
 
 # ---------------------------------------------------------------- Redis ledger
@@ -167,7 +204,10 @@ class RedisReplayLedger:
         if raw is None:
             return None
         record = json.loads(raw)
-        return record if isinstance(record, dict) else None
+        if not isinstance(record, dict):
+            # Never read a damaged record as "no record": that would allow a second replay.
+            raise ValueError("ledger record is not a JSON object")
+        return record
 
     async def put(self, event_id: str, record: dict) -> None:
         await self._redis.set(self._record_prefix + event_id, json.dumps(record), ex=LEDGER_RECORD_TTL_SECONDS)

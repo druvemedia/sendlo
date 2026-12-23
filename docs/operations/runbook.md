@@ -832,9 +832,18 @@ docker compose exec notification-service python -m app.workers.notification_dlq_
 docker compose exec notification-service python -m app.workers.notification_dlq_tool replay --event-id <event id> --operator <handle>
 ```
 
-Save the output of every command, and attach it to the incident record: add `-T` and pipe it through `tee`, for example
-`docker compose exec -T notification-service python -m app.workers.notification_dlq_tool replay --event-id <event id> --operator <handle> 2>&1 | tee <incident-file>`
-(see "Audit and ledger" for why).
+Save the output of every command, and attach it to the incident record (see "Audit and ledger" for why). Add `-T`,
+pipe it through `tee`, and set `pipefail` first:
+
+```bash
+set -o pipefail
+docker compose exec -T notification-service python -m app.workers.notification_dlq_tool replay --event-id <event id> --operator <handle> 2>&1 | tee -a <incident-file>
+echo "exit code: $?"
+```
+
+Without `pipefail`, `$?` after a pipe is the exit code of `tee` (0), whatever the tool returned. In bash,
+`${PIPESTATUS[0]}`, read straight after the command, also gives the tool's code. The JSON result on the last line
+carries the same `exit_code`.
 
 **Purging the DLQ, replaying in bulk, and moving messages with the management UI ("Move messages", "Purge") or a
 shovel are prohibited for this queue without a separate approval.** The tool has no purge, bulk or "replay all" command.
@@ -848,12 +857,12 @@ in that object:
 |---|---|---|---|
 | 0 | `ok` / `replayed` | Inspection done, or the copy was published and the original removed | For a replay: watch the consumer (below) |
 | 2 | `missing_event_id`, `malformed_event_id`, `invalid_operator`, argument errors | Nothing was touched | Fix the command |
-| 3 | `unknown_event_id` | No DLQ message carries this id; nothing changed | Check the id with `inspect`; after a completed replay this is expected |
+| 3 | `unknown_event_id` | A complete scan found no DLQ message with this id; nothing changed | Check the id with `inspect`; after a completed replay this is expected |
 | 4 | `ambiguous_event_id` | More than one DLQ message carries this id; nothing changed | Investigate; the tool will not choose |
-| 5 | `dlq_larger_than_max_scan`, `scan_incomplete`, `schema_invalid`, `schema_unknown_event`, `schema_malformed_body`, `schema_unparseable`, `event_not_bound_to_target_queue`, `side_effect_confirmation_required`, `already_replayed`, `previous_replay_unresolved`, `another_dlq_operation_in_progress` | Refused; nothing changed. `inspect` and `status` also return `another_dlq_operation_in_progress` while another DLQ command runs | See below; for the lock, wait and run the command again |
+| 5 | `dlq_larger_than_max_scan`, `scan_incomplete`, `schema_invalid`, `schema_unknown_event`, `schema_malformed_body`, `schema_unparseable`, `event_not_bound_to_target_queue`, `side_effect_confirmation_required`, `already_replayed`, `previous_replay_unresolved`, `another_dlq_operation_in_progress` | Refused; nothing changed. `inspect` and `status` also return `another_dlq_operation_in_progress` while another DLQ command runs. `status` returns `scan_incomplete` when it did not find the id and the queue held more than `--max-scan` messages: the id may be in the part it did not read | See below; for the lock, wait and run the command again; for `status`, raise `--max-scan` |
 | 6 | `publish_failed` | The broker returned the copy as unroutable (no such queue); nothing was published; the original is still in the DLQ | Fix the cause; a new replay is allowed |
-| 7 | `published_ack_unconfirmed`, `published_ack_unverified` | The copy was published, but the original may still be in the DLQ | **Do not run replay again.** See "Duplicates" |
-| 8 | `broker_unavailable`, `ledger_unavailable` | RabbitMQ or Redis unreachable (or a queue missing) before anything was published. `inspect` without Redis still lists, with a `warning`; `status` and `replay` need Redis | Retry later by hand |
+| 7 | `published_ack_unconfirmed`, `published_ack_unverified` | The copy was published, but the original may still be in the DLQ. `published_ack_unverified` with `connection_closed_cleanly: false`: the acknowledgement was sent, but the connection to RabbitMQ failed before the broker confirmed it had processed it | **Do not run replay again.** See "Duplicates" and "Unresolved replay records" |
+| 8 | `broker_unavailable`, `ledger_unavailable` | RabbitMQ or Redis unreachable (or a queue missing) before anything was published, or a ledger record that cannot be read. `inspect` without Redis still lists, with a `warning`; `status` and `replay` need Redis | Retry later by hand; a damaged record is an "Unresolved replay records" case |
 | 9 | `publish_outcome_unknown` | While publishing, the connection failed, the confirm timed out, or the broker answered with a negative confirm (`basic.nack`, an internal broker error): the copy may or may not exist; the original is still in the DLQ | **Do not run replay again.** See "Unresolved replay records" |
 | 10 | `rejected_after_replay` | The copy was published, the original removed, and the consumer has already dead-lettered the copy again | Fix the cause, then see "Replaying a copy again" |
 | 11 | `internal_error` | An error in the tool itself (not RabbitMQ or Redis) before anything was published; nothing changed | Keep the output and report it; do not retry until it is understood |
@@ -877,6 +886,12 @@ a second copy of its event, or miss the original when it checks its own result).
 refuses (`another_dlq_operation_in_progress`) without touching the queue, and none of them ever removes a lock it does not
 own (release compares the owner's token in one Redis step). A lock left by a killed command expires after 10 minutes. If
 Redis is down, `inspect` still lists the queue but adds a `warning` that a running replay could make the list incomplete.
+
+Before closing its connection, every command checks that RabbitMQ still answers on it. If it does not
+(`connection_closed_cleanly: false` in the result), the messages that connection held are only handed back once the
+broker notices the connection is gone, and a scan before then would find them missing. The command then **keeps the lock**
+instead of releasing it (`lock_kept_until_expiry: true`): every DLQ command is refused with
+`another_dlq_operation_in_progress` for up to 10 minutes. Wait for it to expire; do not delete the lock by hand.
 
 **Replay procedure**
 
@@ -914,11 +929,27 @@ second time. Before any replay, check `status` and the consumer logs for that ev
 The Redis history is therefore temporary too. A durable audit table in the database would need its own design, a
 migration and approval; it does not exist.
 
+If a replay is interrupted (Ctrl-C), it still logs its `notification_dlq.replay` line, with `outcome: interrupted`,
+`interrupted_during` (`scanning`, `publishing`, `published` or `verifying`) and `ledger_state`. Where it can, it adds
+`interrupted` to the ledger history, then stops **without** a JSON result. When a copy may exist, the record stays
+`publishing` or `published`, so a second replay is refused until the record has been investigated (see "Unresolved
+replay records"). A process that is killed outright (SIGKILL, a closed terminal) logs nothing, but its ledger state
+blocks a second replay in the same way.
+
+**`ledger_write_failed: true`** in a result means a Redis write failed during the replay. The `result` and exit code still
+describe what happened on the broker, but the ledger keeps an older state. It is often `publishing` or `published` even
+though the replay completed. A later replay of that id is then refused as `previous_replay_unresolved` (exit 5), which is
+the safe direction. Handle it as an unresolved record (below), using the saved output of the replay. A ledger record that
+cannot be read (not JSON, or not an object) gives `ledger_unavailable` (exit 8). A record without a state the tool knows
+is treated as unresolved. Neither is ever read as "no earlier replay".
+
 **Duplicates.** This is at-least-once, not exactly-once.
 
 - After a confirmed publish, an acknowledgement can still be lost (connection drop). The original then returns to the
-  DLQ while the copy is processed: exit 7, ledger `ack_unconfirmed`. A second replay of that id is refused
-  (`previous_replay_unresolved`). Removing the leftover original needs a separate approval; there is no command for it.
+  DLQ while the copy is processed: exit 7, ledger `ack_unconfirmed`. This includes the case where the connection fails
+  right after the acknowledgement was sent: the tool cannot know whether it arrived, so it reports
+  `published_ack_unverified` and never `replayed`. A second replay of that id is refused (`previous_replay_unresolved`).
+  Removing the leftover original needs a separate approval; there is no command for it.
 - A connection failure during publish (exit 9, `publish_unknown`) is refused the same way.
 - If the tool is killed between publish and acknowledgement, the ledger stays `publishing` or `published` and blocks
   further replays of that id.

@@ -48,11 +48,21 @@ This is at-least-once, not exactly-once: see `docs/operations/runbook.md`
 hold messages: a scan holds every message it reads, so a concurrent scan
 would hide messages from the other operation (a replay could miss a second
 copy, or its verification could miss the original).
+
+Every broker session reports whether it closed cleanly: the adapter's last
+synchronous round-trip on the channel was answered, so the broker processed
+everything the session sent (including an acknowledgement) and will hand
+back every message the session still held. When a session did not close
+cleanly, its messages can stay invisible until the broker notices the dead
+connection. A replay is then reported as unverified, never as completed,
+and the lock is kept until it expires instead of being released, so no
+other scan runs while messages may still be held.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import uuid
@@ -83,11 +93,14 @@ MAX_PAGE_LIMIT = 100
 LOCK_TTL_SECONDS = 600
 MAX_HISTORY_ENTRIES = 20
 MAX_SCHEMA_ERRORS = 3
+# How long an interrupted replay may spend adding "interrupted" to its ledger history.
+INTERRUPTION_LEDGER_TIMEOUT_SECONDS = 5
 
-_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+# Always used with `fullmatch`: `match` with `$` would also accept a trailing newline.
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 # Operator handle: a short name, never an email address or free text.
-_OPERATOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_ERROR_TYPE_RE = re.compile(r"^[a-z_]{1,64}$")
+_OPERATOR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_ERROR_TYPE_RE = re.compile(r"[a-z_]{1,64}")
 _DEATH_REASONS = frozenset({"rejected", "expired", "maxlen", "delivery_limit"})
 
 SIDE_EFFECT_DEVICE_TOKENS = "invalidates_all_device_tokens"
@@ -126,6 +139,9 @@ UNRESOLVED_STATES = frozenset(
 )
 # A previous attempt delivered a copy. Repeat only for the dead-lettered copy itself.
 REPLAYED_STATES = frozenset({LedgerState.COMPLETED, LedgerState.REJECTED_AFTER_REPLAY})
+# A record in any other state (or without one) was not written by this version
+# of the tool: it is treated as unresolved, never as "no previous replay".
+_KNOWN_STATES = UNRESOLVED_STATES | REPLAYED_STATES | {LedgerState.PUBLISH_FAILED}
 
 
 class PublishRejected(Exception):
@@ -163,6 +179,12 @@ class DlqMessage:
 
 
 class DlqBrokerSession(Protocol):
+    # None while the session is open. Set when it is left: True only when the
+    # broker answered a last synchronous round-trip on the session's channel,
+    # so it processed every acknowledgement sent before it and returns every
+    # message still held. Anything but True is treated as "not clean".
+    closed_cleanly: bool | None
+
     async def ready_count(self, queue: str) -> int:
         """Passive declare: the number of ready messages. Never creates a queue."""
 
@@ -184,9 +206,10 @@ class DlqBrokerSession(Protocol):
 class DlqBroker(Protocol):
     def session(self) -> AbstractAsyncContextManager[DlqBrokerSession]:
         """A fresh channel. Leaving the context closes it, which returns every
-        message still held by it to the queue. Leaving it never raises: a
-        failed close is not an error here, the broker returns held messages
-        when the connection drops anyway."""
+        message still held by it to the queue. Leaving it never raises; it
+        sets the session's `closed_cleanly` instead. A failed close is not an
+        error by itself (the broker returns held messages when it notices the
+        dropped connection), but until then those messages are invisible."""
 
 
 class ReplayLedger(Protocol):
@@ -204,13 +227,13 @@ class ReplayLedger(Protocol):
 
 def normalize_event_id(raw: str | None) -> str | None:
     """The canonical lower-case UUID, or None when `raw` is not a hyphenated UUID."""
-    if not isinstance(raw, str) or not _UUID_RE.match(raw):
+    if not isinstance(raw, str) or not _UUID_RE.fullmatch(raw):
         return None
     return str(uuid.UUID(raw))
 
 
 def is_valid_operator(raw: str | None) -> bool:
-    return isinstance(raw, str) and bool(_OPERATOR_RE.match(raw))
+    return isinstance(raw, str) and bool(_OPERATOR_RE.fullmatch(raw))
 
 
 def _error_class(exc: BaseException) -> str:
@@ -351,7 +374,7 @@ def _safe_schema_errors(event_cls: type, exc: ValidationError) -> tuple[dict, ..
             else:
                 # Deeper keys can come from the payload itself (dict fields): never echo them.
                 loc.append("*")
-        errors.append({"type": err_type if isinstance(err_type, str) and _ERROR_TYPE_RE.match(err_type) else "other",
+        errors.append({"type": err_type if isinstance(err_type, str) and _ERROR_TYPE_RE.fullmatch(err_type) else "other",
                        "loc": loc})
     return tuple(errors)
 
@@ -507,6 +530,45 @@ async def _release_lock(ledger: ReplayLedger, token: str) -> None:
         logger.warning("notification_dlq.lock_release_failed", extra={"error_class": _error_class(exc)})
 
 
+def _closed_cleanly(session: Any) -> bool:
+    return getattr(session, "closed_cleanly", None) is True
+
+
+class _Sessions:
+    """Opens the broker sessions of one operation and remembers whether each one closed cleanly."""
+
+    def __init__(self, broker: DlqBroker) -> None:
+        self._broker = broker
+        self.unclean = False
+
+    @contextlib.asynccontextmanager
+    async def open(self):
+        session = None
+        try:
+            async with self._broker.session() as session:
+                yield session
+        finally:
+            # A session that never opened held nothing.
+            if session is not None and not _closed_cleanly(session):
+                self.unclean = True
+
+
+async def _end_lock(ledger: ReplayLedger, token: str, sessions: _Sessions) -> bool:
+    """Releases this operation's lock, unless one of its broker sessions did not close cleanly.
+
+    Messages that session held may still be held by the dead connection until
+    the broker notices it; another scan before then would see an incomplete
+    queue. The lock is then left to expire (`LOCK_TTL_SECONDS`). Returns True
+    when the lock was kept.
+    """
+    if sessions.unclean:
+        logger.warning("notification_dlq.lock_kept",
+                       extra={"reason": "broker_session_not_closed_cleanly", "lock_ttl_seconds": LOCK_TTL_SECONDS})
+        return True
+    await _release_lock(ledger, token)
+    return False
+
+
 async def inspect_dlq(
     broker: DlqBroker,
     ledger: ReplayLedger,
@@ -541,8 +603,10 @@ async def inspect_dlq(
             "the DLQ lock could not be checked (Redis unavailable): if a replay is running, this listing "
             "may be incomplete and may disturb it"
         )
+    sessions = _Sessions(broker)
+    failure: tuple[ExitCode, str, str] | None = None
     try:
-        async with broker.session() as session:
+        async with sessions.open() as session:
             scanned = await scan(session, dlq, max_scan=max_scan, allow_partial=True)
             summaries = [
                 summarize(m, source_queue=source_queue, session_ending_actions=session_ending_actions)
@@ -550,12 +614,17 @@ async def inspect_dlq(
             ]
     except Exception as exc:  # noqa: BLE001 - reported by class name only
         code, outcome = _failure(exc)
+        failure = (code, outcome, _error_class(exc))
         logger.warning("notification_dlq.inspect_failed",
                        extra={"queue": dlq, "outcome": outcome, "error_class": _error_class(exc)})
-        return code, {**result, "result": outcome, "error_class": _error_class(exc), "exit_code": int(code)}
     finally:
-        if locked:
-            await _release_lock(ledger, token)
+        if sessions.unclean:
+            result["connection_closed_cleanly"] = False
+        if locked and await _end_lock(ledger, token, sessions):
+            result["lock_kept_until_expiry"] = True
+    if failure is not None:
+        code, outcome, error_class = failure
+        return code, {**result, "result": outcome, "error_class": error_class, "exit_code": int(code)}
 
     id_counts = Counter(s.event_id for s in summaries if s.event_id)
     page = summaries[offset : offset + limit]
@@ -629,25 +698,33 @@ async def replay_status(
     if not locked:
         return ExitCode.REFUSED, {**result, "result": "another_dlq_operation_in_progress",
                                    "exit_code": int(ExitCode.REFUSED)}
+    sessions = _Sessions(broker)
+    early: tuple[ExitCode, dict] | None = None
+    record: dict | None = None
     try:
         try:
             record = await ledger.get(canonical)
         except Exception as exc:  # noqa: BLE001
-            return ExitCode.UNAVAILABLE, {**result, "result": "ledger_unavailable",
-                                           "error_class": _error_class(exc), "exit_code": int(ExitCode.UNAVAILABLE)}
-        try:
-            async with broker.session() as session:
-                scanned = await scan(session, dlq, max_scan=max_scan, allow_partial=True)
-                matches = [
-                    s for s in (summarize(m, source_queue=source_queue) for m in scanned.messages)
-                    if s.event_id == canonical
-                ]
-        except Exception as exc:  # noqa: BLE001
-            code, outcome = _failure(exc)
-            return code, {**result, "result": outcome, "error_class": _error_class(exc),
-                          "ledger": _public_record(record), "exit_code": int(code)}
+            early = (ExitCode.UNAVAILABLE, {"result": "ledger_unavailable", "error_class": _error_class(exc)})
+        if early is None:
+            try:
+                async with sessions.open() as session:
+                    scanned = await scan(session, dlq, max_scan=max_scan, allow_partial=True)
+                    matches = [
+                        s for s in (summarize(m, source_queue=source_queue) for m in scanned.messages)
+                        if s.event_id == canonical
+                    ]
+            except Exception as exc:  # noqa: BLE001
+                code, outcome = _failure(exc)
+                early = (code, {"result": outcome, "error_class": _error_class(exc), "ledger": _public_record(record)})
     finally:
-        await _release_lock(ledger, token)
+        if sessions.unclean:
+            result["connection_closed_cleanly"] = False
+        if await _end_lock(ledger, token, sessions):
+            result["lock_kept_until_expiry"] = True
+    if early is not None:
+        code, extra = early
+        return code, {**result, **extra, "exit_code": int(code)}
     ledger_replay_id = (record or {}).get("replay_id")
     copies = [
         {
@@ -659,11 +736,19 @@ async def replay_status(
         }
         for s in matches
     ]
-    code = ExitCode.OK if (record or copies) else ExitCode.UNKNOWN_ID
+    if record or copies:
+        code, outcome = ExitCode.OK, "ok"
+    elif scanned.complete:
+        code, outcome = ExitCode.UNKNOWN_ID, "unknown_event_id"
+    else:
+        # The queue held more than `max_scan` messages: the id may be in the part
+        # that was not read, so "unknown" would be a guess.
+        code, outcome = ExitCode.REFUSED, "scan_incomplete"
     result.update(
         {
-            "result": "ok" if code == ExitCode.OK else "unknown_event_id",
+            "result": outcome,
             "exit_code": int(code),
+            "ready_count": scanned.ready_count,
             "scan_complete": scanned.complete,
             "ledger": _public_record(record),
             "dlq_copies": copies,
@@ -686,6 +771,15 @@ class _Attempt:
     replay_count: int = 0
     previous: dict | None = None
     ledger_write_failed: bool = False
+    last_state: str | None = None  # the last state this attempt wrote to the ledger successfully
+
+
+@dataclass
+class _Progress:
+    """How far a replay got: what an interruption has to report."""
+
+    phase: str = "starting"  # starting | scanning | publishing | published | verifying
+    attempt: _Attempt | None = None
 
 
 def _utcnow() -> datetime:
@@ -712,11 +806,15 @@ async def replay_one(
 
     Never retries by itself, never touches any other message, and never
     acknowledges the original before the broker confirmed the copy.
+
+    If the replay is interrupted (Ctrl-C, task cancellation), it still logs its
+    audit line with outcome `interrupted`, adds `interrupted` to the ledger
+    history when it can (the state itself stays unresolved, so a second replay
+    is refused), and then re-raises the interruption.
     """
     base: dict[str, Any] = {"action": "replay", "queue": dlq, "target_queue": target_queue}
 
-    def finish(code: ExitCode, outcome: str, **extra) -> tuple[ExitCode, dict]:
-        out = {**base, **extra, "result": outcome, "exit_code": int(code)}
+    def audit(outcome: str, code: ExitCode | None, **extra) -> None:
         logger.info(
             "notification_dlq.replay",
             extra={
@@ -728,10 +826,14 @@ async def replay_one(
                 "replay_id": base.get("replay_id"),
                 "operator": base.get("operator"),
                 "outcome": outcome,
-                "exit_code": int(code),
-                "error_class": extra.get("error_class"),
+                "exit_code": int(code) if code is not None else None,
+                **extra,
             },
         )
+
+    def finish(code: ExitCode, outcome: str, **extra) -> tuple[ExitCode, dict]:
+        out = {**base, **extra, "result": outcome, "exit_code": int(code)}
+        audit(outcome, code, error_class=extra.get("error_class"))
         return code, out
 
     canonical = normalize_event_id(event_id)
@@ -750,17 +852,46 @@ async def replay_one(
     if not locked:
         return finish(ExitCode.REFUSED, "another_dlq_operation_in_progress")
 
+    sessions = _Sessions(broker)
+    progress = _Progress()
     try:
-        return await _replay_locked(
-            broker, ledger, base, finish,
+        code, result = await _replay_locked(
+            sessions, ledger, base, finish, progress,
             dlq=dlq, target_queue=target_queue, event_id=canonical, operator=operator,
             replayable_event_names=frozenset(replayable_event_names),
             session_ending_actions=frozenset(session_ending_actions),
             allow_repeat=allow_repeat, confirm_device_token_invalidation=confirm_device_token_invalidation,
             max_scan=max_scan, now=now, new_replay_id=new_replay_id,
         )
-    finally:
-        await _release_lock(ledger, lock_token)
+    except BaseException as exc:
+        # CancelledError / KeyboardInterrupt (or a bug): record what is known, keep
+        # the ledger state as it is (unresolved if anything may have been
+        # published), then let the interruption continue.
+        await _record_interruption(ledger, progress, now, audit, exc)
+        await _end_lock(ledger, lock_token, sessions)
+        raise
+    if await _end_lock(ledger, lock_token, sessions):
+        result = {**result, "lock_kept_until_expiry": True}
+    return code, result
+
+
+async def _record_interruption(ledger: ReplayLedger, progress: _Progress, now: Callable[[], datetime],
+                               audit: Callable[..., None], exc: BaseException) -> None:
+    attempt = progress.attempt
+    state = attempt.last_state if attempt is not None else None
+    history_written = False
+    if attempt is not None and state in UNRESOLVED_STATES:
+        # Same state, one more history entry: the record must stay unresolved.
+        try:
+            history_written = await asyncio.wait_for(
+                _put(ledger, attempt, state, now, outcome="interrupted"), INTERRUPTION_LEDGER_TIMEOUT_SECONDS
+            )
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001 - best effort; the state already blocks
+            history_written = False
+    outcome = "interrupted" if isinstance(exc, asyncio.CancelledError | KeyboardInterrupt | SystemExit) \
+        else "internal_error"
+    audit(outcome, None, error_class=_error_class(exc), interrupted_during=progress.phase,
+          ledger_state=state, ledger_history_written=history_written)
 
 
 async def _put(ledger: ReplayLedger, attempt: _Attempt, state: str, now: Callable[[], datetime],
@@ -782,6 +913,7 @@ async def _put(ledger: ReplayLedger, attempt: _Attempt, state: str, now: Callabl
     }
     try:
         await ledger.put(attempt.event_id, record)
+        attempt.last_state = state
         return True
     except Exception as exc:  # noqa: BLE001
         attempt.ledger_write_failed = True
@@ -791,8 +923,9 @@ async def _put(ledger: ReplayLedger, attempt: _Attempt, state: str, now: Callabl
 
 
 async def _replay_locked(
-    broker, ledger, base, finish, *, dlq, target_queue, event_id, operator, replayable_event_names,
-    session_ending_actions, allow_repeat, confirm_device_token_invalidation, max_scan, now, new_replay_id,
+    sessions: _Sessions, ledger, base, finish, progress: _Progress, *, dlq, target_queue, event_id, operator,
+    replayable_event_names, session_ending_actions, allow_repeat, confirm_device_token_invalidation, max_scan, now,
+    new_replay_id,
 ) -> tuple[ExitCode, dict]:
     try:
         previous = await ledger.get(event_id)
@@ -806,8 +939,10 @@ async def _replay_locked(
     original_summary: MessageSummary | None = None
     published = False
     ack_error: str | None = None
+    session = None
+    progress.phase = "scanning"
     try:
-        async with broker.session() as session:
+        async with sessions.open() as session:
             # Both queues must already exist: passive declares, nothing is created.
             await session.ready_count(target_queue)
             scanned = await scan(session, dlq, max_scan=max_scan, allow_partial=False)
@@ -837,7 +972,7 @@ async def _replay_locked(
                 return finish(ExitCode.REFUSED, "side_effect_confirmation_required",
                               side_effects=list(original_summary.side_effects))
 
-            if previous_state in UNRESOLVED_STATES:
+            if previous_state in UNRESOLVED_STATES or (previous is not None and previous_state not in _KNOWN_STATES):
                 return finish(ExitCode.REFUSED, "previous_replay_unresolved")
             if previous_state in REPLAYED_STATES:
                 is_rejected_copy = (
@@ -860,6 +995,7 @@ async def _replay_locked(
             )
             base["replay_id"] = attempt.replay_id
             base["replay_count"] = attempt.replay_count
+            progress.attempt = attempt
             if not await _put(ledger, attempt, LedgerState.PUBLISHING, now):
                 return finish(ExitCode.UNAVAILABLE, "ledger_unavailable", published=False)
 
@@ -872,6 +1008,7 @@ async def _replay_locked(
                 REPLAY_COUNT_HEADER: attempt.replay_count,
                 REPLAYED_AT_HEADER: _iso(replayed_at),
             })
+            progress.phase = "publishing"
             try:
                 await session.publish_to_queue(
                     target_queue,
@@ -890,6 +1027,7 @@ async def _replay_locked(
                               error_class=_error_class(exc))
 
             published = True
+            progress.phase = "published"
             await _put(ledger, attempt, LedgerState.PUBLISHED, now)
             try:
                 await session.ack(original)
@@ -908,9 +1046,19 @@ async def _replay_locked(
         return finish(ExitCode.ACK_UNCONFIRMED, "published_ack_unconfirmed", published=True,
                       error_class=ack_error, ledger_write_failed=attempt.ledger_write_failed)
 
+    if not _closed_cleanly(session):
+        # The acknowledgement was sent, but the broker never answered the session's
+        # last round-trip: it may not have applied it, and the original may come
+        # back once the broker notices the dead connection. A rescan now could miss
+        # it, so this is reported as unverified, never as completed.
+        await _put(ledger, attempt, LedgerState.ACK_UNCONFIRMED, now, outcome="ack_unverified")
+        return finish(ExitCode.ACK_UNCONFIRMED, "published_ack_unverified", published=True,
+                      connection_closed_cleanly=False, ledger_write_failed=attempt.ledger_write_failed)
+
     # Verify with a fresh channel: is the original gone, has the copy already come back?
+    progress.phase = "verifying"
     try:
-        async with broker.session() as session:
+        async with sessions.open() as session:
             rescanned = await scan(session, dlq, max_scan=max_scan, allow_partial=True)
             still = [summarize(m, source_queue=target_queue) for m in rescanned.messages]
     except Exception as exc:  # noqa: BLE001
