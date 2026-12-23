@@ -13,8 +13,13 @@ class ProcessingStatus(StrEnum):
     the classic failure mode of "DB commit succeeded, message broker publish
     didn't" (or vice versa) that a direct publish-in-the-request-handler
     would risk.
+
+    HELD (WA-3, WhatsApp only): the number's owner has it disconnected. The
+    event is kept, without retries or expiry, and released in order once the
+    same account is connected again.
     """
 
     PENDING = "PENDING"
     PUBLISHED = "PUBLISHED"
     FAILED = "FAILED"
+    HELD = "HELD"

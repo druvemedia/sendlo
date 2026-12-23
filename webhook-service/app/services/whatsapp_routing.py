@@ -15,18 +15,25 @@ REASON_MISSING = "(no routing entry)"
 REASON_DISCONNECTED = "(account disconnected)"
 
 
+async def read_routing_entry(
+    redis_client: RedisClient, phone_number_id: str | None
+) -> WhatsAppAccountCacheEntry | None:
+    """The number's entry, connected or not. A Redis failure raises."""
+    if phone_number_id is None:
+        return None
+    try:
+        cached = await redis_client.get_json(whatsapp_account_cache_key(phone_number_id))
+        return WhatsAppAccountCacheEntry.model_validate(cached) if cached is not None else None
+    except ValueError:  # not JSON, or not this shape: whatsapp-service overwrites it at its next reconciliation
+        logger.warning("whatsapp_routing.unreadable_entry")
+        return None
+
+
 async def resolve_whatsapp_account(
     redis_client: RedisClient, phone_number_id: str | None
 ) -> tuple[WhatsAppAccountCacheEntry | None, str]:
     """`(entry, "")` when routable, otherwise `(None, reason)`. A Redis failure raises."""
-    if phone_number_id is None:
-        return None, REASON_MISSING
-    try:
-        cached = await redis_client.get_json(whatsapp_account_cache_key(phone_number_id))
-        entry = WhatsAppAccountCacheEntry.model_validate(cached) if cached is not None else None
-    except ValueError:  # not JSON, or not this shape: whatsapp-service overwrites it at its next reconciliation
-        logger.warning("whatsapp_routing.unreadable_entry")
-        entry = None
+    entry = await read_routing_entry(redis_client, phone_number_id)
     if entry is None:
         return None, REASON_MISSING
     return (entry, "") if entry.connected else (None, REASON_DISCONNECTED)

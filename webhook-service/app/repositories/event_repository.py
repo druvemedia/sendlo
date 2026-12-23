@@ -147,11 +147,13 @@ class EventRepository:
     async def mark_published(self, event: Event) -> None:
         event.processing_status = ProcessingStatus.PUBLISHED
         event.processed_at = datetime.now(timezone.utc)
+        event.held_for_account_id = None
         await self._session.flush()
 
     async def mark_failed(self, event: Event, *, error: str | None = None) -> None:
         """Permanently gives up on `event` (max retry attempts exhausted)."""
         event.processing_status = ProcessingStatus.FAILED
+        event.held_for_account_id = None
         event.publish_attempts += 1
         event.last_error = error
         await self._session.flush()
@@ -162,6 +164,48 @@ class EventRepository:
         event.last_error = error
         event.next_retry_at = next_retry_at
         await self._session.flush()
+
+    # --- Held WhatsApp events (WA-3, see `ProcessingStatus.HELD`) ---
+
+    async def hold(self, event: Event, *, account_id: uuid.UUID, reason: str) -> None:
+        event.processing_status = ProcessingStatus.HELD
+        event.held_for_account_id = account_id
+        event.publish_attempts = 0
+        event.next_retry_at = None
+        event.last_error = reason
+        await self._session.flush()
+
+    async def has_held(self, account_id: uuid.UUID) -> bool:
+        stmt = select(Event.id).where(
+            Event.held_for_account_id == account_id, Event.processing_status == ProcessingStatus.HELD
+        )
+        return await self._session.scalar(stmt.limit(1)) is not None
+
+    async def summarize_held(self) -> list[tuple[str, uuid.UUID, int, datetime]]:
+        """Per number: `(phone_number_id, account_id, count, oldest arrival)`."""
+        stmt = (
+            select(Event.whatsapp_phone_number_id, Event.held_for_account_id, func.count(), func.min(Event.created_at))
+            .where(Event.held_for_account_id.is_not(None), Event.processing_status == ProcessingStatus.HELD)
+            .group_by(Event.whatsapp_phone_number_id, Event.held_for_account_id)
+            .order_by(func.min(Event.created_at))
+        )
+        return [tuple(row) for row in (await self._session.execute(stmt)).all()]
+
+    async def lock_held(self, account_id: uuid.UUID, *, limit: int) -> list[Event]:
+        """The account's oldest held events, in the order things happened (Meta's own times; arrival breaks ties).
+        Waits for another worker holding them instead of skipping ahead, which would break the order."""
+        stmt = (
+            select(Event)
+            .where(Event.held_for_account_id == account_id, Event.processing_status == ProcessingStatus.HELD)
+            .order_by(
+                func.coalesce(Event.whatsapp_message_timestamp, Event.whatsapp_status_timestamp, Event.created_at),
+                Event.created_at,
+                Event.id,
+            )
+            .limit(limit)
+            .with_for_update()
+        )
+        return list(await self._session.scalars(stmt))
 
     @staticmethod
     def _failed_whatsapp_conditions(

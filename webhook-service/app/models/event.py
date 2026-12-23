@@ -23,10 +23,12 @@ was renamed to match what it actually holds (see the migration that
 renamed it).
 """
 
+import uuid
 from datetime import datetime
 
 from sqlalchemy import DateTime, Enum, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -141,6 +143,9 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Set only while HELD: the Sendlo account that had this number when the event arrived. Released to that account
+    # only, so a number that later belongs to someone else never delivers its old messages to them.
+    held_for_account_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("payload_fingerprint", name="uq_events_payload_fingerprint"),
@@ -200,6 +205,11 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         ),
         # The outbox worker's polling query (Milestone 6): "give me PENDING rows".
         Index("ix_events_processing_status", "processing_status"),
+        Index(
+            "ix_events_held_for_account_id",
+            "held_for_account_id",
+            postgresql_where=held_for_account_id.is_not(None),
+        ),
     )
 
     @hybrid_property

@@ -42,6 +42,8 @@ class Settings(BaseServiceSettings):
     outbox_poll_interval_seconds: float = Field(default=2.0, alias="OUTBOX_POLL_INTERVAL_SECONDS")
     outbox_batch_size: int = Field(default=50, alias="OUTBOX_BATCH_SIZE")
     outbox_max_publish_attempts: int = Field(default=8, alias="OUTBOX_MAX_PUBLISH_ATTEMPTS")
+    # After a WhatsApp number is reconnected: how many held messages are delivered per number in one pass (WA-3).
+    outbox_held_release_batch_size: int = Field(default=50, ge=1, alias="OUTBOX_HELD_RELEASE_BATCH_SIZE")
 
     @model_validator(mode="after")
     def _require_production_meta_secrets(self) -> "Settings":

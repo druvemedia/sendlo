@@ -13,11 +13,17 @@ Flow per due row:
   3. If unresolved or publish fails, apply exponential backoff
      (`next_retry_at`) and record `last_error`; after
      `outbox_max_publish_attempts` give up and mark FAILED.
+
+WhatsApp only (WA-3): an event for a number its owner disconnected is HELD
+instead, and `release_held` delivers it in order after the reconnection.
 """
 
 import asyncio
 import contextlib
+import uuid
 from datetime import timedelta
+
+from pydantic import ValidationError
 
 from app.core.config import Settings, get_settings
 from app.core.rabbitmq import event_publisher, rabbitmq_client
@@ -25,7 +31,7 @@ from app.core.redis import redis_client
 from app.db.session import database
 from app.models.event import Event
 from app.repositories.event_repository import EventRepository
-from app.services.whatsapp_routing import resolve_whatsapp_account
+from app.services.whatsapp_routing import REASON_DISCONNECTED, REASON_MISSING, read_routing_entry
 from sendlo_shared.cache import (
     InstagramAccountCacheEntry,
     instagram_account_cache_key,
@@ -148,18 +154,45 @@ async def _handle_failure(
     )
 
 
-async def _process_whatsapp_message_event(
-    event: Event, *, event_repo: EventRepository, settings: Settings
-) -> None:
+def _whatsapp_domain_event(event: Event, account_id: str) -> WhatsAppMessageReceivedEvent | WhatsAppMessageStatusEvent:
+    if event.meta_field == "whatsapp_messages":
+        return WhatsAppMessageReceivedEvent(
+            correlation_id=str(event.id),
+            whatsapp_account_id=account_id,
+            contact_wa_id=event.whatsapp_contact_wa_id or "",
+            contact_name=event.whatsapp_contact_name,
+            wa_message_id=event.whatsapp_message_id or "",
+            message_type=event.whatsapp_message_type or "",
+            text_body=event.whatsapp_message_text,
+            message_timestamp=event.whatsapp_message_timestamp or event.created_at,
+        )
+    return WhatsAppMessageStatusEvent(
+        correlation_id=str(event.id),
+        whatsapp_account_id=account_id,
+        wa_message_id=event.whatsapp_message_id or "",
+        status=event.whatsapp_status or "",
+        status_timestamp=event.whatsapp_status_timestamp or event.created_at,
+        failed_reason=event.whatsapp_failed_reason,
+    )
+
+
+async def _publish_whatsapp(event: Event, account_id: str) -> None:
+    # Without a bound queue (whatsapp-inbound-consumer never started) RabbitMQ would confirm and
+    # discard the event, and this row would be marked PUBLISHED.
+    await event_publisher.publish(_whatsapp_domain_event(event, account_id), require_route=True)
+
+
+async def _process_whatsapp_event(event: Event, *, event_repo: EventRepository, settings: Settings) -> None:
     """Kept as its own function rather than folded into the Instagram
     if/elif/else chain below — WhatsApp resolves accounts via a completely
     different cache/key (`phone_number_id`, not `instagram_user_id`), so
     sharing that chain's single `_resolve_account` call at the top would
     resolve nothing for a WhatsApp row and misreport it as an Instagram
-    account-resolution failure.
+    account-resolution failure. Messages and delivery statuses resolve the
+    identical way.
     """
-    whatsapp_account, reason = await resolve_whatsapp_account(redis_client, event.whatsapp_phone_number_id)
-    if whatsapp_account is None:
+    entry = await read_routing_entry(redis_client, event.whatsapp_phone_number_id)
+    if entry is None:
         # Same posture as the Instagram cache-miss branch below: not an
         # exception, a clean "no connected account" outcome. A missing
         # entry is repaired by whatsapp-service within about a minute, so
@@ -170,27 +203,24 @@ async def _process_whatsapp_message_event(
             event_repo=event_repo,
             settings=settings,
             error=(
-                f"No connected WhatsApp account found for phone_number_id={event.whatsapp_phone_number_id!r} {reason}"
+                f"No connected WhatsApp account found for phone_number_id={event.whatsapp_phone_number_id!r} "
+                f"{REASON_MISSING}"
             ),
         )
         return
 
+    account_id = uuid.UUID(entry.whatsapp_account_id)
+    if not entry.connected:
+        await event_repo.hold(event, account_id=account_id, reason=REASON_DISCONNECTED)
+        logger.info("outbox.held", extra=_event_log_context(event))
+        return
+    if await event_repo.has_held(account_id):
+        # Reconnected, but older messages are still waiting: go behind them.
+        await event_repo.hold(event, account_id=account_id, reason="(waiting for older held messages)")
+        return
+
     try:
-        await event_publisher.publish(
-            WhatsAppMessageReceivedEvent(
-                correlation_id=str(event.id),
-                whatsapp_account_id=whatsapp_account.whatsapp_account_id,
-                contact_wa_id=event.whatsapp_contact_wa_id or "",
-                contact_name=event.whatsapp_contact_name,
-                wa_message_id=event.whatsapp_message_id or "",
-                message_type=event.whatsapp_message_type or "",
-                text_body=event.whatsapp_message_text,
-                message_timestamp=event.whatsapp_message_timestamp or event.created_at,
-            ),
-            # Without a bound queue (whatsapp-inbound-consumer never started) RabbitMQ would confirm and
-            # discard the event, and this row would be marked PUBLISHED.
-            require_route=True,
-        )
+        await _publish_whatsapp(event, entry.whatsapp_account_id)
     except Exception as exc:  # noqa: BLE001 - genuinely want to catch/record any publish failure
         logger.exception(
             "outbox.publish_failed",
@@ -203,58 +233,59 @@ async def _process_whatsapp_message_event(
     logger.info("outbox.published", extra=_event_log_context(event))
 
 
-async def _process_whatsapp_status_event(
-    event: Event, *, event_repo: EventRepository, settings: Settings
-) -> None:
-    """Same resolution shape as `_process_whatsapp_message_event` — a
-    status update still needs to know *which Sendlo account* it belongs to
-    (for `WhatsAppMessageStatusEvent.whatsapp_account_id`), resolved the
-    identical way via `phone_number_id`.
-    """
-    whatsapp_account, reason = await resolve_whatsapp_account(redis_client, event.whatsapp_phone_number_id)
-    if whatsapp_account is None:
-        await _handle_failure(
-            event,
-            event_repo=event_repo,
-            settings=settings,
-            error=(
-                f"No connected WhatsApp account found for phone_number_id={event.whatsapp_phone_number_id!r} {reason}"
-            ),
-        )
-        return
+async def _release_held_for(account_id: uuid.UUID, *, limit: int) -> int:
+    """Publish the account's oldest held events in order. Stops at the first one that can't be published, so nothing
+    overtakes it; that one is tried again later, for as long as it takes. A repeat is harmless: whatsapp-service
+    stores a message id once."""
+    released = 0
+    async with database.session_scope() as session:
+        event_repo = EventRepository(session)
+        for event in await event_repo.lock_held(account_id, limit=limit):
+            if event.next_retry_at is not None and event.next_retry_at > utcnow():
+                break
+            try:
+                await _publish_whatsapp(event, str(account_id))
+            except ValidationError as exc:  # the stored event itself is unusable: waiting can't fix it
+                logger.exception("outbox.held_event_invalid", extra=_event_log_context(event))
+                await event_repo.mark_failed(event, error=f"invalid held event: {type(exc).__name__}")
+            except Exception as exc:  # noqa: BLE001 - broker trouble or no consumer queue yet
+                delay = capped_exponential_backoff_seconds(event.publish_attempts + 1)
+                await event_repo.schedule_retry(
+                    event, error=str(exc), next_retry_at=utcnow() + timedelta(seconds=delay)
+                )
+                logger.warning(
+                    "outbox.held_release_paused",
+                    extra={**_event_log_context(event), "retry_in_seconds": delay, "exception_type": type(exc).__name__},
+                )
+                break
+            else:
+                await event_repo.mark_published(event)
+                released += 1
+    return released
 
-    try:
-        await event_publisher.publish(
-            WhatsAppMessageStatusEvent(
-                correlation_id=str(event.id),
-                whatsapp_account_id=whatsapp_account.whatsapp_account_id,
-                wa_message_id=event.whatsapp_message_id or "",
-                status=event.whatsapp_status or "",
-                status_timestamp=event.whatsapp_status_timestamp or event.created_at,
-                failed_reason=event.whatsapp_failed_reason,
-            ),
-            # Without a bound queue (whatsapp-inbound-consumer never started) RabbitMQ would confirm and
-            # discard the event, and this row would be marked PUBLISHED.
-            require_route=True,
-        )
-    except Exception as exc:  # noqa: BLE001 - genuinely want to catch/record any publish failure
-        logger.exception(
-            "outbox.publish_failed",
-            extra={**_event_log_context(event), "attempt": event.publish_attempts + 1, "exception_type": type(exc).__name__},
-        )
-        await _handle_failure(event, event_repo=event_repo, settings=settings, error=str(exc))
-        return
 
-    await event_repo.mark_published(event)
-    logger.info("outbox.published", extra=_event_log_context(event))
+async def release_held(*, settings: Settings) -> int:
+    """Deliver what was held for numbers that are connected again (WA-3), a bounded batch per number and pass.
+    "Connected" is only ever written by whatsapp-service after it checked the credentials with Meta."""
+    async with database.session_scope() as session:
+        held = await EventRepository(session).summarize_held()
+    released = 0
+    for phone_number_id, account_id, waiting, _ in held:
+        entry = await read_routing_entry(redis_client, phone_number_id)
+        if entry is None or not entry.connected or entry.whatsapp_account_id != str(account_id):
+            continue
+        count = await _release_held_for(account_id, limit=settings.outbox_held_release_batch_size)
+        released += count
+        logger.info(
+            "outbox.held_released",
+            extra={"whatsapp_account_id": str(account_id), "released": count, "waiting_before": waiting},
+        )
+    return released
 
 
 async def _process_event(event: Event, *, event_repo: EventRepository, settings: Settings) -> None:
-    if event.meta_field == "whatsapp_messages":
-        await _process_whatsapp_message_event(event, event_repo=event_repo, settings=settings)
-        return
-    if event.meta_field == "whatsapp_statuses":
-        await _process_whatsapp_status_event(event, event_repo=event_repo, settings=settings)
+    if event.meta_field in ("whatsapp_messages", "whatsapp_statuses"):
+        await _process_whatsapp_event(event, event_repo=event_repo, settings=settings)
         return
 
     account = await _resolve_account(event.instagram_user_id)
@@ -334,6 +365,7 @@ async def run_once(*, settings: Settings | None = None) -> int:
     """
     settings = settings or get_settings()
 
+    await release_held(settings=settings)
     async with database.session_scope() as session:
         event_repo = EventRepository(session)
         due_events = await event_repo.list_due(limit=settings.outbox_batch_size)
