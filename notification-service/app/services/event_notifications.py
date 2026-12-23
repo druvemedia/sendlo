@@ -140,20 +140,6 @@ def _instagram_label(username: str | None) -> str:
     return f"@{username}" if username else "Your Instagram account"
 
 
-def _is_uuid(value: str | None) -> bool:
-    try:
-        uuid.UUID(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError, AttributeError):
-        return False
-    return True
-
-
-def _owner_review_outcome(e, now: datetime) -> bool:
-    """Phase 1B. `business_id` goes into the notification's link, so it must be a real id; the rating goes
-    into the text. The owner (`user_id`) is checked by the rules engine itself."""
-    return _is_uuid(e.business_id) and e.rating in REVIEW_RATINGS
-
-
 # ------------------------------------------------------------------------------------------------ extractors
 _Extractor = Callable[[BaseEvent, Settings], dict]
 
@@ -196,6 +182,20 @@ def _review_is_news(e, now: datetime) -> bool:
     if not e.is_new or e.initial_sync is not False or e.google_create_time is None:
         return False  # an update, the first backfill, or an image from before Phase 1 (cause unknown)
     return now - _utc(e.google_create_time) <= GMB_REVIEW_MAX_AGE
+
+
+def _is_uuid(value: str | None) -> bool:
+    try:
+        uuid.UUID(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return True
+
+
+def _owner_review_outcome(e, now: datetime) -> bool:
+    """Phase 1B. `business_id` goes into the notification's link, so it must be a real id; the rating goes
+    into the text. The owner (`user_id`) is checked by the rules engine itself."""
+    return _is_uuid(e.business_id) and e.rating in REVIEW_RATINGS
 
 
 EVENT_GATES: dict[str, _Gate] = {
