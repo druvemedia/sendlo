@@ -6,12 +6,12 @@ outbox row and lets the (Milestone 6) outbox worker query/update it.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import ProcessingStatus
-from app.models.event import Event
+from app.models.event import WHATSAPP_META_FIELDS, WHATSAPP_OWN_PAYLOAD_VERSION, Event
 from app.services.whatsapp_routing import REASON_DISCONNECTED
 
 
@@ -130,8 +130,9 @@ class EventRepository:
         )
         return list(await self._session.scalars(stmt))
 
-    async def list_due(self, *, limit: int = 100) -> list[Event]:
-        """The outbox worker's polling query: PENDING rows whose retry backoff has elapsed."""
+    async def list_due(self, *, limit: int = 100, whatsapp_received_after: datetime | None = None) -> list[Event]:
+        """The outbox worker's polling query: PENDING rows whose retry backoff has elapsed. WhatsApp rows received
+        up to `whatsapp_received_after` are left to the retention clean-up."""
         now = datetime.now(timezone.utc)
         stmt = (
             select(Event)
@@ -142,16 +143,22 @@ class EventRepository:
             .order_by(Event.created_at)
             .limit(limit)
         )
+        if whatsapp_received_after is not None:
+            stmt = stmt.where(
+                or_(Event.meta_field.not_in(WHATSAPP_META_FIELDS), Event.created_at > whatsapp_received_after)
+            )
         return list(await self._session.scalars(stmt))
 
     async def mark_published(self, event: Event) -> None:
         event.processing_status = ProcessingStatus.PUBLISHED
         event.processed_at = datetime.now(timezone.utc)
+        event.held_for_account_id = None
         await self._session.flush()
 
     async def mark_failed(self, event: Event, *, error: str | None = None) -> None:
         """Permanently gives up on `event` (max retry attempts exhausted)."""
         event.processing_status = ProcessingStatus.FAILED
+        event.held_for_account_id = None
         event.publish_attempts += 1
         event.last_error = error
         await self._session.flush()
@@ -163,6 +170,119 @@ class EventRepository:
         event.next_retry_at = next_retry_at
         await self._session.flush()
 
+    async def claim_whatsapp(self, event: Event, *, received_after: datetime) -> bool:
+        """Lock a WhatsApp event read by `list_due` until the transaction ends. False if it may no longer be delivered:
+        its time is over, or the clean-up, a purge or another worker got to it since it was read."""
+        stmt = (
+            select(Event.id)
+            .where(
+                Event.id == event.id,
+                Event.processing_status == ProcessingStatus.PENDING,
+                Event.created_at > received_after,
+            )
+            .with_for_update(skip_locked=True)
+        )
+        return await self._session.scalar(stmt) is not None
+
+    # --- Held WhatsApp events (WA-3, see `ProcessingStatus.HELD`) ---
+
+    async def hold(self, event: Event, *, account_id: uuid.UUID, reason: str) -> None:
+        event.processing_status = ProcessingStatus.HELD
+        event.held_for_account_id = account_id
+        event.publish_attempts = 0
+        event.next_retry_at = None
+        event.last_error = reason
+        await self._session.flush()
+
+    async def has_held(self, account_id: uuid.UUID) -> bool:
+        stmt = select(Event.id).where(
+            Event.held_for_account_id == account_id, Event.processing_status == ProcessingStatus.HELD
+        )
+        return await self._session.scalar(stmt.limit(1)) is not None
+
+    async def summarize_held(self) -> list[tuple[str, uuid.UUID, int, datetime]]:
+        """Per number: `(phone_number_id, account_id, count, oldest arrival)`."""
+        stmt = (
+            select(Event.whatsapp_phone_number_id, Event.held_for_account_id, func.count(), func.min(Event.created_at))
+            .where(Event.held_for_account_id.is_not(None), Event.processing_status == ProcessingStatus.HELD)
+            .group_by(Event.whatsapp_phone_number_id, Event.held_for_account_id)
+            .order_by(func.min(Event.created_at))
+        )
+        return [tuple(row) for row in (await self._session.execute(stmt)).all()]
+
+    async def lock_held(self, account_id: uuid.UUID, *, received_after: datetime, limit: int) -> list[Event]:
+        """The account's oldest held events that are still within the retention period, in the order things
+        happened (Meta's own times; arrival breaks ties).
+        Waits for another worker holding them instead of skipping ahead, which would break the order."""
+        stmt = (
+            select(Event)
+            .where(
+                Event.held_for_account_id == account_id,
+                Event.processing_status == ProcessingStatus.HELD,
+                Event.created_at > received_after,
+            )
+            .order_by(
+                func.coalesce(Event.whatsapp_message_timestamp, Event.whatsapp_status_timestamp, Event.created_at),
+                Event.created_at,
+                Event.id,
+            )
+            .limit(limit)
+            .with_for_update()
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def expire_held(self, *, received_until: datetime, limit: int) -> int:
+        """Delete the content of WhatsApp events received up to then and never delivered; returns how many.
+
+        Whatever kept them from being delivered: number disconnected, unknown or deleted, broker away, worker stopped.
+        What stays: the event's own id, Sendlo's account id, the business's phone number id, type and times. Meta's
+        message id goes too, because it encodes the customer's phone number. The fingerprint, a hash, still stops a
+        late duplicate from Meta. Rows that are being delivered right now are skipped.
+        """
+        due = (
+            select(Event.id)
+            .where(
+                Event.processing_status.in_((ProcessingStatus.HELD, ProcessingStatus.FAILED, ProcessingStatus.PENDING)),
+                Event.meta_field.in_(WHATSAPP_META_FIELDS),
+                Event.created_at <= received_until,
+            )
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        # Not a subquery of the UPDATE: PostgreSQL may run that several times, each time locking another `limit` rows.
+        due_ids = list(await self._session.scalars(due))
+        if not due_ids:
+            return 0
+        result = await self._session.execute(
+            update(Event)
+            .where(Event.id.in_(due_ids))
+            .values(
+                processing_status=ProcessingStatus.EXPIRED,
+                payload={},
+                event_version=WHATSAPP_OWN_PAYLOAD_VERSION,
+                whatsapp_contact_wa_id=None,
+                whatsapp_contact_name=None,
+                whatsapp_message_id=None,
+                whatsapp_message_text=None,
+                whatsapp_failed_reason=None,
+                last_error="(expired undelivered, content deleted)",
+                next_retry_at=None,
+                processed_at=func.now(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        return result.rowcount
+
+    async def lock_whole_webhook_payloads(self, *, limit: int) -> list[Event]:
+        """WhatsApp rows, whatever their status, that still hold the whole POST they arrived in."""
+        stmt = (
+            select(Event)
+            .where(Event.meta_field.in_(WHATSAPP_META_FIELDS), Event.event_version < WHATSAPP_OWN_PAYLOAD_VERSION)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return list(await self._session.scalars(stmt))
+
     @staticmethod
     def _failed_whatsapp_conditions(
         *,
@@ -170,11 +290,13 @@ class EventRepository:
         created_from: datetime | None,
         created_to: datetime | None,
         include_disconnected: bool,
+        received_after: datetime,
     ) -> list:
         conditions = [
             Event.processing_status == ProcessingStatus.FAILED,
-            Event.meta_field.in_(("whatsapp_messages", "whatsapp_statuses")),
+            Event.meta_field.in_(WHATSAPP_META_FIELDS),
             Event.whatsapp_phone_number_id.is_not(None),
+            Event.created_at > received_after,
         ]
         if phone_number_ids is not None:
             conditions.append(Event.whatsapp_phone_number_id.in_(phone_number_ids))

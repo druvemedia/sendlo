@@ -45,6 +45,8 @@ The WebSocket can't carry a header, so it uses a short-lived ticket instead (see
 | POST | `/whatsapp/accounts/connect` | Connect a WhatsApp Business number | `200` |
 | GET | `/whatsapp/accounts` | List your accounts (connected **and** disconnected) | `200` |
 | POST | `/whatsapp/accounts/{account_id}/disconnect` | Stop using an account | `200` |
+| GET | `/whatsapp/accounts/{account_id}/health` | Can this number receive messages? (WA-3) | `200` |
+| POST | `/whatsapp/accounts/{account_id}/health/recheck` | Check it with Meta now (WA-3) | `200` |
 | GET | `/whatsapp/conversations` | Inbox list, paginated | `200` |
 | GET | `/whatsapp/conversations/{conversation_id}/messages` | Message history, paginated | `200` |
 | POST | `/whatsapp/conversations/{conversation_id}/read` | Mark conversation read | `200` |
@@ -53,8 +55,8 @@ The WebSocket can't carry a header, so it uses a short-lived ticket instead (see
 | POST | `/whatsapp/realtime/ticket` | Mint a WebSocket ticket | `200` |
 | WS | `/whatsapp/realtime/stream?ticket=…` | Realtime notifications | — |
 
-There are also four `/api/v1/internal/*` routes (user purge, an operator view of a single outbound
-send, and listing and replaying undelivered inbound events). They need the admin service credential, Nginx does not route them, and they must never be
+There are also six `/api/v1/internal/*` routes (user purge, an operator view of a single outbound
+send, listing and replaying undelivered inbound events, and reading and changing the send limits). They need the admin service credential, Nginx does not route them, and they must never be
 called from a client.
 
 ---
@@ -93,14 +95,17 @@ with that token. So a `200` means the token really can use that number.
   "display_phone_number": "+91 98765 43210",
   "verified_name": "Acme Salon",
   "connected": true,
-  "created_at": "2026-10-01T09:12:44.120Z"
+  "created_at": "2026-10-01T09:12:44.120Z",
+  "health": "HEALTHY",
+  "subscription_status": "SUBSCRIBED"
 }
 ```
 The access token is **never** returned by any endpoint.
 
-> **`connected: true` does not prove that messages can be received.** Meta delivers a customer's messages only
-> if their WhatsApp Business Account is subscribed to Sendlo's Meta app. This endpoint does not check that yet
-> (planned for WA-3). After connecting, ask the user to send a test message to the number.
+> **`connected: true` does not prove that messages can be received; `health` does (WA-3).** Meta delivers a customer's
+> messages only if their WhatsApp Business Account is subscribed to Sendlo's Meta app. Connecting makes that
+> subscription. If Meta can't do it right now, the answer is still `200`, with `health: "PENDING"`, and Sendlo keeps
+> trying. See [Account health](#get-whatsappaccountsaccount_idhealth).
 
 Reconnecting the same `phone_number_id` as the same user updates the stored credentials and sets
 `connected: true` again.
@@ -108,6 +113,9 @@ Reconnecting the same `phone_number_id` as the same user updates the stored cred
 | Status | `errors[0].code` | When | UI |
 |---|---|---|---|
 | `502` | `EXTERNAL_SERVICE_ERROR` | Meta rejected the token/phone number id (401/403 from Meta), or Meta was unreachable | "Check your access token and phone number ID" + retry |
+| `422` | `WRONG_APP` | The token was made with another Meta app, not Sendlo's (WA-3) | "This token does not belong to Sendlo. Connect again and authorise Sendlo." |
+| `422` | `MISSING_PERMISSION` | The token lacks a WhatsApp permission, or access to this WABA (WA-3) | Ask the user to authorise again and select this WhatsApp Business Account |
+| `422` | `WRONG_NUMBER` | The phone number does not belong to that WABA (WA-3) | "Check the WABA ID and the phone number ID" |
 | `409` | `CONFLICT` | This phone number is, or **ever was**, connected to a different Sendlo user | Explain it belongs to another account; no retry |
 | `403` | `ACCOUNT_RESTRICTED` | The Sendlo account is being deleted (deletion requested, or an admin deletion in progress). Checked before the token is sent to Meta or stored (H1, 2026-11-24) | Explain; no retry |
 | `503` | `TEMPORARILY_UNAVAILABLE` | The account's restriction state couldn't be confirmed; nothing was validated or stored | Retry shortly |
@@ -132,8 +140,48 @@ Marks the account disconnected locally (`data: null`, message "WhatsApp account 
 `404` if not found or not yours. Existing conversations stay readable. Replies into a conversation
 whose account is disconnected return `404 "Conversation not found"`.
 
-Messages that customers send while the number is disconnected do not appear in the inbox, also not after
-reconnecting. Say so before the user confirms.
+Messages that customers send while the number is disconnected are **kept for up to 90 days** and appear in the inbox after the same
+Sendlo user reconnects the number (WA-3). Until then nothing is shown, and nobody is told about them. They arrive in the
+order the customers sent them, with their original time in `occurred_at`, and count as unread. After a long
+disconnection this can take several minutes. Messages older than 90 days are deleted and never appear; say so before
+the user confirms the disconnection.
+
+### `GET /whatsapp/accounts/{account_id}/health`
+
+The result of the last check. Never calls Meta, so it is safe to call when a screen opens. `404` if not yours.
+
+```json
+{
+  "whatsapp_account_id": "8f6c…",
+  "health": "ACTION_REQUIRED",
+  "connected": true,
+  "auth_status": "INVALID_TOKEN",
+  "subscription_status": "SUBSCRIBED",
+  "meta_error_code": 190,
+  "checked_at": "2026-12-23T09:12:44Z",
+  "next_check_at": "2026-12-23T15:10:02Z",
+  "last_inbound_at": "2026-12-23T08:55:10Z"
+}
+```
+
+| `health` | Meaning | UI |
+|---|---|---|
+| `HEALTHY` | Token valid, WABA subscribed | Nothing |
+| `PENDING` | Meta has not confirmed the subscription yet; Sendlo tries again by itself | "Finishing setup" |
+| `ACTION_REQUIRED` | The owner has to act; `auth_status` or `subscription_status` says why | "Reconnect WhatsApp" |
+| `UNKNOWN` | **Not checked yet**. Not an error | Nothing |
+| `DISCONNECTED` | Disconnected in Sendlo | "Connect" |
+
+`auth_status`: `UNKNOWN`, `OK`, `INVALID_TOKEN`, `WRONG_APP`, `MISSING_PERMISSION`, `WRONG_NUMBER`.
+`subscription_status`: `UNKNOWN`, `PENDING`, `SUBSCRIBED`, `FAILED`. Treat a value you don't know as `UNKNOWN`.
+
+### `POST /whatsapp/accounts/{account_id}/health/recheck`
+
+Checks with Meta now, and restores a lost subscription. No body; same response as above. Offer it as "Check again"
+after the user fixed something at Meta.
+
+`404` not yours · `409 CONFLICT` account is disconnected · `429 RATE_LIMITED` more than 6 an hour for one account ·
+`403 ACCOUNT_RESTRICTED` / `503 TEMPORARILY_UNAVAILABLE` as for connect.
 
 ---
 
@@ -158,8 +206,8 @@ Each item (`ConversationResponse`):
   "created_at": "2026-09-30T08:00:00Z"
 }
 ```
-- `unread_count` = number of **inbound** messages newer than `last_read_at` (all inbound messages if it
-  was never read). Your own outbound messages never count.
+- `unread_count` = number of **inbound** messages sent, or received by Sendlo, after `last_read_at` (all inbound
+  messages if it was never read). So a message delivered late still counts (WA-3). Your own outbound messages never count.
 - Conversations from disconnected accounts are still listed.
 - A conversation is created only when a customer messages the number. There is no "new conversation"
   endpoint.
@@ -242,7 +290,7 @@ Request (`extra: "forbid"`):
 | `403` | `ACCOUNT_RESTRICTED` | The Sendlo account is being deleted; nothing was queued (H1, 2026-11-24) |
 | `503` | `TEMPORARILY_UNAVAILABLE` | The account's restriction state couldn't be confirmed; nothing was queued — retry shortly |
 | `422` | — (schema) | Empty/too long `text`, missing key, extra fields |
-| `429` | `RATE_LIMITED` | Too many new messages (WA-2); nothing was queued. Defaults: 20 a minute per conversation, 60 a minute per user, 5000 a day per WhatsApp number. Tell the user to wait, then retry with the **same** `idempotency_key`. Repeating a key that is already queued is never limited |
+| `429` | `RATE_LIMITED` | Too many new messages (WA-2); nothing was queued. Defaults: 20 a minute per conversation, 60 a minute per user, 5000 a day per WhatsApp number. An admin can change them, so don't write the numbers into the client. Tell the user to wait, then retry with the **same** `idempotency_key`. Repeating a key that is already queued is never limited |
 
 #### Idempotency
 
@@ -313,10 +361,9 @@ exist, isn't yours, or belongs to a different conversation.
 }
 ```
 
-There is **no realtime event for send-status changes**. Either poll this endpoint (back off: 2 s, 4 s,
-8 s… capped ~30 s; stop at `SENT`, terminal `FAILED` or `UNKNOWN`), or watch for the matching
-`message.created` on the WebSocket, which only fires once the send is `SENT`. Poll as well when the
-socket is closed.
+Since WA-3 the WebSocket sends `outbound_send.updated` on every change of `status`. The event is a hint and can be
+lost, so keep polling as the fallback (back off: 2 s, 4 s, 8 s… capped ~30 s; stop at `SENT`, terminal `FAILED` or
+`UNKNOWN`), and always poll when the socket is closed. `message.created` still fires once the send is `SENT`.
 
 #### How to handle `UNKNOWN`
 
@@ -375,6 +422,9 @@ inside that window.
 |---|---|
 | Missing, expired, already-used or unknown ticket | Socket closed with code **4401** before accept. Mint a new ticket; if the second attempt also gets 4401, refresh your access token first |
 | Connected | Server relays your events; sends `{"event":"heartbeat"}` after ~15 s idle |
+| Your access token expires while connected (WA-3) | Closed with **4401**. Refresh the token, mint a ticket, reconnect |
+| The account is restricted (WA-3) | Closed with **4403**. Do **not** reconnect |
+| The server can't tell whether the account is restricted (WA-3) | Closed with **1013**. Reconnect with backoff |
 | Server or network drops | Ordinary close/error. Reconnect (below) |
 
 ### 3. Events
@@ -384,12 +434,13 @@ Every frame is JSON: `{"event": "<type>", "data": {…}}`.
 | `event` | `data` | Client action |
 |---|---|---|
 | `message.created` | `conversation_id`, `message_id`, `direction`, `wa_message_id`, `message_type`, `text_body`, `occurred_at`; plus `status` when it's your own delivered reply | Append/refetch the thread; move the conversation to the top |
-| `message.status_updated` | `conversation_id`, `message_id`, `wa_message_id`, `status`, `sent_at`, `delivered_at`, `read_at`, `failed_reason` | Update that message's ticks |
+| `message.status_updated` | `conversation_id`, `message_id`, `wa_message_id`, `status`, `sent_at`, `delivered_at`, `read_at`, `failed_reason`, `updated_at` | Update that message's ticks. Ignore an event whose `updated_at` is older than the one you have |
+| `outbound_send.updated` | `conversation_id`, `outbound_send_id`, `status`, `next_retry_at`, `updated_at` | Update that reply's state. Same rule for `updated_at`. For `last_error`, call the status endpoint |
 | `conversation.unread_updated` | `conversation_id`, `unread_count` | Update the badge |
 | `heartbeat` | none | Ignore (optionally use as liveness) |
 
-No event is sent for `QUEUED`/`SENDING`/`FAILED`/`UNKNOWN` send states. There is no event replay and no
-`last_event_id`.
+`outbound_send.updated` reports `SENDING`, `SENT`, `FAILED`, `UNKNOWN`, and `QUEUED` when a failed send is tried again.
+There is no event for the first `QUEUED`; that is the `201` answer. There is no event replay and no `last_event_id`.
 
 ### 4. Reconnection and REST resync
 
@@ -440,4 +491,5 @@ async function waitForSend(conversationId: string, sendId: string) {
 - [ ] One `idempotency_key` per user send, reused across retries
 - [ ] `201` queued and `200` legacy responses both handled until the deploy is confirmed
 - [ ] `UNKNOWN` shown as "couldn't confirm", never auto-resent
-- [ ] Fresh ticket per connection; 4401 handled; REST resync after every reconnect
+- [ ] `health` shown for each account; `UNKNOWN` not shown as an error
+- [ ] Fresh ticket per connection; 4401, 4403 and 1013 handled; REST resync after every reconnect

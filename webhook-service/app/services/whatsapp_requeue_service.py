@@ -1,20 +1,24 @@
 """Puts WhatsApp events the outbox worker gave up on (`FAILED`) back to `PENDING` once they can be delivered.
 
 Safe to repeat: only rows that are still FAILED change, whatsapp-service ignores a message it already stored, and
-events whose number still can't be routed are left alone. Instagram events are never touched.
+events whose number still can't be routed are left alone. Events past the retention period are neither counted nor
+requeued, even before the clean-up has reached them. Instagram events are never touched.
 """
 
 from datetime import datetime
 
+from app.core.config import Settings
 from app.repositories.event_repository import EventRepository
+from app.services.whatsapp_retention import retention_cutoff
 from app.services.whatsapp_routing import resolve_whatsapp_account
 from sendlo_shared.redis import RedisClient
 
 
 class WhatsAppRequeueService:
-    def __init__(self, *, event_repo: EventRepository, redis_client: RedisClient) -> None:
+    def __init__(self, *, event_repo: EventRepository, redis_client: RedisClient, settings: Settings) -> None:
         self._events = event_repo
         self._redis = redis_client
+        self._settings = settings
 
     async def requeue(
         self,
@@ -31,6 +35,7 @@ class WhatsAppRequeueService:
             "created_from": created_from,
             "created_to": created_to,
             "include_disconnected": include_disconnected,
+            "received_after": retention_cutoff(self._settings),
         }
         failed_by_number = await self._events.count_failed_whatsapp_by_number(**filters)
         routable = []

@@ -45,6 +45,7 @@ Related: [workers, queues and operations runbook](runbook.md) ·
 | `JWT_*` on `admin-service` | admin-service only — deliberately a **different** secret/issuer/audience (`sendlo-admin` / `sendlo-admin-api`) | Admin and creator tokens must never be interchangeable. |
 | `ADMIN_SERVICE_CREDENTIAL` | `admin-service` and every service it calls; also used as the peer-service credential (`build_service_auth_dependency`) | Proxied admin calls and internal peer lookups return `401`. The tracked `.env.example` files use different placeholder strings for this (see `docs/ci-and-quality-gates.md`). |
 | `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` | `auth-service`, `gmb-service`, `review-service` and the root `MINIO_ROOT_*` | Avatar, business-image, GMB logo and GMB post-image uploads fail. `gmb-service/.env.example` has **no** `MINIO_*` entries at all (see §6). |
+| WhatsApp `META_APP_ID` / `META_APP_SECRET` | `whatsapp-service` (both) and `webhook-service` (`META_APP_SECRET`): the app that owns the WhatsApp product | Every connect is refused or fails, or every webhook fails its signature check. `whatsapp-service` refuses to start with only one of the two; with none, it does not check tokens or subscribe WABAs (WA-3). |
 | `*_SERVICE_URL` (peer base URLs) | `admin-service`, `notification-service`, `gmb-service` (`REVIEW_SERVICE_URL`) and others | The calling feature returns `502`/fails closed. |
 | `TOKEN_ENCRYPTION_KEY` | **Per service** (`instagram-service`, `gmb-service`, `whatsapp-service` each encrypt their own tokens) | Changing it without re-encrypting makes every stored OAuth/system-user token undecryptable. Not shared; do not "sync" it. |
 
@@ -819,7 +820,7 @@ Source: [`usage-service/app/core/config.py`](../../usage-service/app/core/config
 | `MAX_PAGE_SIZE` | int | `100` |  | yes |
 | `USAGE_EVENTS_QUEUE` | str | `"usage_events"` |  | **no** |
 
-### `webhook-service` — 8 service-specific settings (0 absent from `.env.example`)
+### `webhook-service` — 10 service-specific settings (0 absent from `.env.example`)
 
 Source: [`webhook-service/app/core/config.py`](../../webhook-service/app/core/config.py) (each field's comment there explains what it controls).
 
@@ -833,8 +834,10 @@ Source: [`webhook-service/app/core/config.py`](../../webhook-service/app/core/co
 | `OUTBOX_POLL_INTERVAL_SECONDS` | float | `2.0` |  | yes |
 | `OUTBOX_BATCH_SIZE` | int | `50` |  | yes |
 | `OUTBOX_MAX_PUBLISH_ATTEMPTS` | int | `8` |  | yes |
+| `OUTBOX_HELD_RELEASE_BATCH_SIZE` | int | `50` |  | yes |
+| `WHATSAPP_HELD_RETENTION_DAYS` | int (1–90) | `90` |  | yes |
 
-### `whatsapp-service` — 15 service-specific settings (1 absent from `.env.example`)
+### `whatsapp-service` — 18 service-specific settings (1 absent from `.env.example`)
 
 Source: [`whatsapp-service/app/core/config.py`](../../whatsapp-service/app/core/config.py) (each field's comment there explains what it controls).
 
@@ -844,6 +847,9 @@ Source: [`whatsapp-service/app/core/config.py`](../../whatsapp-service/app/core/
 | `POSTGRES_SCHEMA` | str | `"whatsapp"` |  | yes |
 | `WHATSAPP_GRAPH_API_BASE_URL` | str | `"https://graph.facebook.com/v21.0"` |  | yes |
 | `TOKEN_ENCRYPTION_KEY` | str | *(placeholder — must be set)* | yes | yes |
+| `META_APP_ID` | str | `""` |  | yes |
+| `META_APP_SECRET` | str | *(empty)* | yes | yes |
+| `WHATSAPP_ACCOUNT_CHECK_INTERVAL_SECONDS` | int | `21600` |  | yes |
 | `WHATSAPP_INBOUND_QUEUE` | str | `"whatsapp_inbound_events"` |  | **no** |
 | `WHATSAPP_INBOUND_RETRY_DELAYS_SECONDS` | JSON list | `[5,30,120,600,1800,3600]` |  | yes |
 | `WHATSAPP_ACCOUNT_CACHE_RECONCILE_INTERVAL_SECONDS` | float | `60.0` |  | yes |

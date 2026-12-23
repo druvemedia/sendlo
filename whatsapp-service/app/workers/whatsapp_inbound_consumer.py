@@ -23,6 +23,7 @@ replay (WA-2, audit I-2).
 
 import asyncio
 import contextlib
+import weakref
 
 from app.core.config import get_settings
 from app.core.rabbitmq import event_consumer, rabbitmq_client
@@ -50,6 +51,9 @@ logger = get_logger("whatsapp-service.whatsapp_inbound_consumer")
 
 DEAD_LETTER_ROUTING_KEY = "whatsapp_message.received.dead"
 
+# An entry disappears by itself once no message of that conversation is being handled.
+_conversation_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
 
 def _make_service(session) -> ConversationService:
     return ConversationService(
@@ -64,7 +68,13 @@ def _make_service(session) -> ConversationService:
 async def handle_whatsapp_message_received(event: BaseEvent) -> None:
     assert isinstance(event, WhatsAppMessageReceivedEvent)
 
-    async with database.session_scope() as session:
+    # RabbitMQ hands over up to 10 messages at a time. One conversation's are stored one after the other, in the order
+    # they were published, so a backlog delivered after a reconnection does not show up shuffled (WA-3).
+    key = f"{event.whatsapp_account_id}:{event.contact_wa_id}"
+    lock = _conversation_locks.get(key)
+    if lock is None:
+        lock = _conversation_locks[key] = asyncio.Lock()
+    async with lock, database.session_scope() as session:
         await _make_service(session).record_inbound_message(event)
 
 
@@ -109,7 +119,7 @@ async def _reconcile_account_cache_forever(interval_seconds: float) -> None:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.whatsapp-inbound-consumer", settings.log_level)
+    configure_logging(f"{settings.service_name}.whatsapp-inbound-consumer", settings.log_level, protect_credentials=True)
 
     await rabbitmq_client.connect()
     await declare_dead_letter_queue(

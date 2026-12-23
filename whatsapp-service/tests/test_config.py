@@ -76,3 +76,18 @@ def test_non_production_environments_accept_the_existing_dev_defaults(environmen
         ADMIN_SERVICE_CREDENTIAL="admin-service-dev-credential-change-me-2026",
     )
     assert settings.environment == environment
+
+
+@pytest.mark.parametrize(
+    "values",
+    [{"META_APP_ID": "123"}, {"META_APP_SECRET": "s3cret-value"}, {"META_APP_ID": "abc", "META_APP_SECRET": "s3cret-value"}],
+)
+def test_the_meta_app_must_be_complete_and_numeric(values):
+    with pytest.raises(ValidationError, match="META_APP_ID") as caught:
+        Settings(**values)
+    assert "s3cret-value" not in str(caught.value)
+
+
+def test_the_meta_app_is_optional():
+    assert Settings(META_APP_ID="", META_APP_SECRET="").meta_app_id == ""
+    assert Settings(META_APP_ID="123", META_APP_SECRET="x").meta_app_id == "123"

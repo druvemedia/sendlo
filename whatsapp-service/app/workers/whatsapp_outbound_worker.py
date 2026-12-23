@@ -109,8 +109,10 @@ from app.repositories.whatsapp_outbound_send_repository import (
     WhatsAppOutboundSendRepository,
     parse_failure_category,
 )
+from app.services.account_health import check_due_accounts
 from app.services.conversation_service import ConversationService
 from app.services.readiness import OUTBOUND_WORKER, reporting_health
+from app.services.realtime_publisher import publish_event
 from app.services.whatsapp_client import (
     PERMANENT_ERROR_CODES,
     RATE_LIMIT_ERROR_CODES,
@@ -151,6 +153,12 @@ _TRANSIENT_DB_EXCEPTIONS: tuple[type[Exception], ...] = (OperationalError, Inter
 # implementation-detail delay, not a tunable policy the way
 # `whatsapp_outbound_outcome_persist_max_attempts` is.
 _OUTCOME_PERSIST_RETRY_DELAY_SECONDS = 0.1
+
+# Meta's codes for a token or permission problem, whatever the HTTP status.
+_CREDENTIAL_ERROR_CODES = frozenset({0, 3, 10, 190})
+
+# How often to look for accounts whose connection check is due (WA-3).
+_ACCOUNT_CHECK_POLL_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -387,6 +395,33 @@ def _extract_wa_message_id(response: dict) -> str | None:
     return wa_message_id or None
 
 
+async def _publish_state(send: WhatsAppOutboundSend) -> None:
+    """Tell the owner's open inbox that this reply changed state (WA-3). Call it only after the commit. Never carries
+    the message text or the error text; clients read those from REST."""
+    await publish_event(
+        redis_client,
+        user_id=send.user_id,
+        event_type="outbound_send.updated",
+        data={
+            "conversation_id": str(send.conversation_id),
+            "outbound_send_id": str(send.id),
+            "status": send.status.value,
+            "next_retry_at": send.next_retry_at.isoformat() if send.next_retry_at else None,
+            "updated_at": send.updated_at.isoformat(),
+        },
+    )
+
+
+async def _request_account_check(phone_number_id: str, exc: Exception) -> None:
+    """After Meta rejected the account's credentials, have them checked soon, so the owner sees why sending stopped."""
+    cause = exc.__cause__
+    code = meta_error_code(cause.response) if isinstance(cause, httpx.HTTPStatusError) else None
+    if not isinstance(exc, WhatsAppCredentialsInvalidError) and code not in _CREDENTIAL_ERROR_CODES:
+        return
+    async with database.session_scope() as session:
+        await WhatsAppAccountRepository(session).request_check(phone_number_id)
+
+
 async def _claim(outbound_send_id: uuid.UUID) -> WhatsAppOutboundSend | None:
     """The claim, in its own short, immediately-committed transaction —
     never held open across the Meta call that follows (see module
@@ -502,6 +537,17 @@ def _log_persistence_race(
     )
 
 
+async def _persist_and_publish(
+    persist: Callable[[WhatsAppOutboundSendRepository], Coroutine[Any, Any, WhatsAppOutboundSend | None]],
+    *,
+    max_attempts: int,
+) -> _PersistAttemptResult:
+    result = await _persist_outcome_with_retry(persist, max_attempts=max_attempts)
+    if result.row is not None:
+        await _publish_state(result.row)
+    return result
+
+
 async def _record_outcome(
     outbound_send_id: uuid.UUID,
     *,
@@ -551,7 +597,7 @@ async def _record_outcome(
     max_persist_attempts = get_settings().whatsapp_outbound_outcome_persist_max_attempts
 
     if wa_message_id is not None:
-        result = await _persist_outcome_with_retry(
+        result = await _persist_and_publish(
             lambda repo: repo.mark_sent(outbound_send_id, wa_message_id=wa_message_id),
             max_attempts=max_persist_attempts,
         )
@@ -598,6 +644,7 @@ async def _record_outcome(
             and existing.status == OutboundSendStatus.SENT
             and existing.wa_message_id == wa_message_id
         ):
+            await _publish_state(existing)
             logger.info(
                 "whatsapp_outbound_worker.outbound_sent",
                 extra={
@@ -613,7 +660,7 @@ async def _record_outcome(
 
     assert failure is not None
     if failure.category is None:
-        result = await _persist_outcome_with_retry(
+        result = await _persist_and_publish(
             lambda repo: repo.mark_unknown(outbound_send_id, reason=failure.message),
             max_attempts=max_persist_attempts,
         )
@@ -648,7 +695,7 @@ async def _record_outcome(
         delay = capped_exponential_backoff_seconds(attempt_count)
         next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
 
-    result = await _persist_outcome_with_retry(
+    result = await _persist_and_publish(
         lambda repo: repo.mark_failed(
             outbound_send_id, category=failure.category, error=failure.message, next_retry_at=next_retry_at
         ),
@@ -701,6 +748,7 @@ async def _process_one(outbound_send_id: uuid.UUID) -> bool:
         # Another worker/process already claimed it, or it's no longer
         # QUEUED for some other reason — expected, not an error.
         return False
+    await _publish_state(claimed)
 
     target = await _load_send_target(claimed.conversation_id)
     if target is None:
@@ -757,6 +805,7 @@ async def _process_one(outbound_send_id: uuid.UUID) -> bool:
         await _record_outcome(
             claimed.id, wa_message_id=None, failure=failure, attempt_count=claimed.attempt_count
         )
+        await _request_account_check(phone_number_id, exc)
         return True
 
     wa_message_id = _extract_wa_message_id(response)
@@ -805,6 +854,7 @@ async def _recover_one(outbound_send_id: uuid.UUID, *, stale_before: datetime) -
         )
     if recovered is None:
         return False
+    await _publish_state(recovered)
     logger.info(
         "whatsapp_outbound_worker.outbound_stale_sending_recovered",
         extra={
@@ -836,6 +886,7 @@ async def _requeue_one(outbound_send_id: uuid.UUID, *, max_attempts: int) -> boo
         )
     if requeued is None:
         return False
+    await _publish_state(requeued)
     logger.info(
         "whatsapp_outbound_worker.outbound_retry_requeued",
         extra={
@@ -985,16 +1036,33 @@ async def run_once(*, settings: Settings | None = None) -> int:
     return total
 
 
+async def _check_accounts_forever(settings: Settings) -> None:
+    """Runs beside the sending loop because this process already is the one that calls Meta and is covered by the
+    account-restriction checks. Only waits on the network, so it never holds up a reply."""
+    while True:
+        try:
+            await check_due_accounts(database, whatsapp_client, settings, restriction_gate)
+        except Exception as exc:  # noqa: BLE001 - database away: try again next time
+            logger.warning(
+                "whatsapp_outbound_worker.account_checks_failed", extra={"exception_type": type(exc).__name__}
+            )
+        await asyncio.sleep(_ACCOUNT_CHECK_POLL_SECONDS)
+
+
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.whatsapp-outbound-worker", settings.log_level)
+    configure_logging(f"{settings.service_name}.whatsapp-outbound-worker", settings.log_level, protect_credentials=True)
 
     heartbeat_task = asyncio.create_task(
         run_heartbeat(is_healthy=reporting_health(OUTBOUND_WORKER, _is_healthy, redis_client))
     )
+    account_check_task = asyncio.create_task(_check_accounts_forever(settings))
     logger.info(
         "whatsapp_outbound_worker.started",
-        extra={"poll_interval": settings.whatsapp_outbound_poll_interval_seconds},
+        extra={
+            "poll_interval": settings.whatsapp_outbound_poll_interval_seconds,
+            "account_checks": whatsapp_client.meta_app_id is not None,
+        },
     )
 
     try:
@@ -1004,9 +1072,10 @@ async def run_forever() -> None:
             if processed == 0:
                 await shutdown_sleep(settings.whatsapp_outbound_poll_interval_seconds)
     finally:
-        heartbeat_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await heartbeat_task
+        for task in (heartbeat_task, account_check_task):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         await whatsapp_client.close()
         await redis_client.close()
         await database.dispose()

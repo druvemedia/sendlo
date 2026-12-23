@@ -9,11 +9,15 @@ System User access token, WABA id, and phone_number_id directly.
 import uuid
 
 from fastapi import APIRouter, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_account_service, get_current_user_id
+from app.api.deps import get_account_service, get_current_user_id, get_unrestricted_user_id
 from app.core.config import get_settings
 from app.core.redis import redis_client
-from app.schemas.whatsapp_account import ConnectRequest, WhatsAppAccountResponse
+from app.db.session import get_db
+from app.models.whatsapp_account import WhatsAppAccount
+from app.repositories.conversation_message_repository import ConversationMessageRepository
+from app.schemas.whatsapp_account import ConnectRequest, WhatsAppAccountHealthResponse, WhatsAppAccountResponse
 from app.services.account_service import WhatsAppAccountService
 from sendlo_shared.redis import build_rate_limit_dependency
 from sendlo_shared.responses import success_response
@@ -77,3 +81,32 @@ async def disconnect(
     """Disconnect one of the authenticated user's WhatsApp accounts."""
     await account_service.disconnect(user_id=user_id, account_id=account_id)
     return success_response(message="WhatsApp account disconnected")
+
+
+@router.get("/whatsapp/accounts/{account_id}/health")
+async def get_account_health(
+    account_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    account_service: WhatsAppAccountService = Depends(get_account_service),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """The stored result of the last check: token, WABA subscription and last inbound message. Never calls Meta."""
+    account = await account_service.get_account(user_id=user_id, account_id=account_id)
+    return success_response(data=await _health_body(account, db))
+
+
+@router.post("/whatsapp/accounts/{account_id}/health/recheck")
+async def recheck_account_health(
+    account_id: uuid.UUID,
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),  # calls Meta with the owner's token
+    account_service: WhatsAppAccountService = Depends(get_account_service),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Ask Meta now, and subscribe Sendlo's app again if the subscription was lost."""
+    account = await account_service.recheck(user_id=user_id, account_id=account_id)
+    return success_response(data=await _health_body(account, db), message="WhatsApp account checked")
+
+
+async def _health_body(account: WhatsAppAccount, db: AsyncSession) -> dict:
+    last_inbound_at = await ConversationMessageRepository(db).last_inbound_at(account.id)
+    return WhatsAppAccountHealthResponse.of(account, last_inbound_at=last_inbound_at).model_dump(mode="json")

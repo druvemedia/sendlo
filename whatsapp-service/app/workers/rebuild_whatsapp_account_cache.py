@@ -20,7 +20,7 @@ logger = get_logger("whatsapp-service.rebuild_whatsapp_account_cache")
 
 async def rebuild() -> dict[str, int]:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.rebuild-whatsapp-account-cache", settings.log_level)
+    configure_logging(f"{settings.service_name}.rebuild-whatsapp-account-cache", settings.log_level, protect_credentials=True)
     try:
         result = await reconcile_account_cache(database, redis_client)
         logger.info("rebuild_whatsapp_account_cache.completed", extra=result)

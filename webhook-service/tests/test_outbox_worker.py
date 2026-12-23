@@ -403,10 +403,10 @@ async def test_unresolvable_whatsapp_phone_number_id_is_retried_with_backoff():
 
 
 @pytest.mark.asyncio
-async def test_disconnected_whatsapp_account_is_treated_as_unresolved():
+async def test_event_of_a_disconnected_whatsapp_account_is_held():
     """A cache entry that exists but is `connected=False` (the account was
-    disconnected) must be treated exactly like a cache miss — never publish
-    on behalf of a disconnected account."""
+    disconnected): never publish on behalf of a disconnected account, but
+    keep the event for its reconnection (WA-3, `test_whatsapp_held_events.py`)."""
     phone_number_id = f"phone-disconnected-{uuid.uuid4().hex[:8]}"
     await _seed_whatsapp_cache(
         phone_number_id, user_id=str(uuid.uuid4()), whatsapp_account_id=str(uuid.uuid4()), connected=False
@@ -429,8 +429,8 @@ async def test_disconnected_whatsapp_account_is_treated_as_unresolved():
 
     async with database.session_scope() as session:
         stored = await EventRepository(session).get_by_payload_fingerprint(fingerprint)
-    assert stored.processing_status == ProcessingStatus.PENDING
-    assert stored.publish_attempts == 1
+    assert stored.processing_status == ProcessingStatus.HELD
+    assert stored.publish_attempts == 0
 
 
 @pytest.mark.asyncio

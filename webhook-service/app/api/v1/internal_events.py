@@ -10,14 +10,20 @@ the worker resolved for that user.
 `POST /api/v1/internal/events/whatsapp/requeue` (WA-2): puts WhatsApp events that
 ended FAILED back in the outbox, same credential. See
 `app/services/whatsapp_requeue_service.py`.
+
+`GET /api/v1/internal/events/whatsapp/held` (WA-3): how many events wait for a
+disconnected number, never their content.
 """
 
 from datetime import datetime
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_admin_purge_service, get_admin_service_caller, get_whatsapp_requeue_service
+from app.db.session import get_db
+from app.repositories.event_repository import EventRepository
 from app.services.admin_purge_service import AdminPurgeService
 from app.services.whatsapp_requeue_service import WhatsAppRequeueService
 from sendlo_shared.logging import get_logger
@@ -78,3 +84,21 @@ async def requeue_whatsapp_events(
         },
     )
     return success_response(data=result, message="Dry run" if payload.dry_run else "Events requeued")
+
+
+@router.get("/events/whatsapp/held")
+async def list_held_whatsapp_events(
+    caller: AdminServiceCaller = Depends(get_admin_service_caller), db: AsyncSession = Depends(get_db)
+) -> dict:
+    held = await EventRepository(db).summarize_held()
+    return success_response(
+        data=[
+            {
+                "phone_number_id": phone_number_id,
+                "whatsapp_account_id": str(account_id),
+                "held": count,
+                "oldest_received_at": oldest.isoformat(),
+            }
+            for phone_number_id, account_id, count, oldest in held
+        ]
+    )

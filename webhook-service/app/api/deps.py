@@ -34,4 +34,4 @@ def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeSer
 
 
 def get_whatsapp_requeue_service(db: AsyncSession = Depends(get_db)) -> WhatsAppRequeueService:
-    return WhatsAppRequeueService(event_repo=EventRepository(db), redis_client=redis_client)
+    return WhatsAppRequeueService(event_repo=EventRepository(db), redis_client=redis_client, settings=settings)

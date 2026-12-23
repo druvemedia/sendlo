@@ -40,6 +40,36 @@ MESSAGE_STATUS_RANK: dict[MessageStatus, int] = {
 }
 
 
+class AccountAuthStatus(StrEnum):
+    """What Meta last said about an account's stored access token (WA-3)."""
+
+    UNKNOWN = "UNKNOWN"  # never checked
+    OK = "OK"
+    INVALID_TOKEN = "INVALID_TOKEN"  # expired, revoked or malformed
+    WRONG_APP = "WRONG_APP"  # issued for a Meta app other than Sendlo's
+    MISSING_PERMISSION = "MISSING_PERMISSION"  # a required permission, or access to this WABA, is not granted
+    WRONG_NUMBER = "WRONG_NUMBER"  # the phone number does not belong to the WABA
+
+
+class SubscriptionStatus(StrEnum):
+    """Whether Sendlo's Meta app is subscribed to the account's WABA. Without it Meta sends no inbound messages."""
+
+    UNKNOWN = "UNKNOWN"  # never checked
+    PENDING = "PENDING"  # not confirmed yet; retried automatically
+    SUBSCRIBED = "SUBSCRIBED"  # Meta lists Sendlo's app
+    FAILED = "FAILED"  # Meta refused; needs the customer
+
+
+class AccountHealth(StrEnum):
+    """One answer for clients, derived from the two statuses above and `connected`."""
+
+    DISCONNECTED = "DISCONNECTED"
+    ACTION_REQUIRED = "ACTION_REQUIRED"
+    PENDING = "PENDING"
+    HEALTHY = "HEALTHY"
+    UNKNOWN = "UNKNOWN"
+
+
 class OutboundSendStatus(StrEnum):
     """H3-1 — the durable state of one logical outbound-send attempt
     (`WhatsAppOutboundSend`), NOT to be confused with `MessageStatus` (Meta's

@@ -160,9 +160,21 @@ Sendlo is an approved Meta Tech Provider and runs **one Meta app**.
 Customers let that app manage their WhatsApp Business Accounts (WABAs); they
 never bring an app of their own. Meta therefore signs every webhook with
 Sendlo's `META_APP_SECRET`, and only sends webhooks for a WABA that is
-**subscribed to Sendlo's app**. Connecting an account does not check or
-create that subscription yet (planned for WA-3), so an account can send but
-receive nothing.
+**subscribed to Sendlo's app**.
+
+Since WA-3, `whatsapp-service` owns that subscription. Connecting checks the
+token with Meta (Sendlo's app, permissions, WABA, number), subscribes the
+app and reads the subscription back. `whatsapp-outbound-worker` repeats the
+check about every six hours and restores a lost subscription. The result is
+the account's `health`. All of it is off until `META_APP_ID` and
+`META_APP_SECRET` are set for `whatsapp-service`.
+
+Disconnecting in Sendlo does not unsubscribe the WABA. Events for a
+disconnected number stay in `webhook-service`'s outbox as `HELD` and are
+delivered in the order they were sent once the same Sendlo user reconnects.
+After 90 days without delivery their content is deleted (`EXPIRED`).
+Only the account purge unsubscribes, and only if no other Sendlo user has a
+number in that WABA.
 
 Inbound events survive outages at each step (WA-2): the raw webhook is
 stored first; the outbox worker retries for about two hours, then marks the

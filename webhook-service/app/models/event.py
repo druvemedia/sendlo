@@ -3,7 +3,8 @@ inbound DMs — `meta_field` distinguishes them), doubling as the
 transactional outbox that hands them off to RabbitMQ (see `ProcessingStatus`).
 
 `payload` keeps the full raw Meta payload (JSONB) exactly as received, never
-normalized — the handful of extracted columns (`comment_id`,
+normalized (WhatsApp: only the event's own part of it, see
+`WHATSAPP_OWN_PAYLOAD_VERSION`) — the handful of extracted columns (`comment_id`,
 `instagram_user_id`, ...) exist so common queries (idempotency check, outbox
 polling, "which account is this for") don't need to unpack JSON on every
 read, but `payload` stays the source of truth for replay/debugging.
@@ -23,16 +24,23 @@ was renamed to match what it actually holds (see the migration that
 renamed it).
 """
 
+import uuid
 from datetime import datetime
 
 from sqlalchemy import DateTime, Enum, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
 from app.models.enums import ProcessingStatus
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
+
+WHATSAPP_META_FIELDS = ("whatsapp_messages", "whatsapp_statuses")
+# `event_version` of a WhatsApp row whose `payload` holds nothing but that row's own message or status. Version 1 rows
+# hold the whole webhook POST, other customers' messages included; the retention clean-up reduces them.
+WHATSAPP_OWN_PAYLOAD_VERSION = 2
 
 
 class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -141,6 +149,9 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Set while HELD (and kept as a record once EXPIRED): the Sendlo account that had this number when the event arrived. Released to that account
+    # only, so a number that later belongs to someone else never delivers its old messages to them.
+    held_for_account_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("payload_fingerprint", name="uq_events_payload_fingerprint"),
@@ -200,6 +211,11 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         ),
         # The outbox worker's polling query (Milestone 6): "give me PENDING rows".
         Index("ix_events_processing_status", "processing_status"),
+        Index(
+            "ix_events_held_for_account_id",
+            "held_for_account_id",
+            postgresql_where=held_for_account_id.is_not(None),
+        ),
     )
 
     @hybrid_property
