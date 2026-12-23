@@ -38,8 +38,8 @@ flowchart LR
     subgraph Consumers
         C1["instagram-service workers"]
         C2["usage-service"]
-        C3["analytics-service\n(27 event types today)"]
-        C4["notification-service\n(17 bound, 1 acted on today)"]
+        C3["analytics-service\n(28 event types today)"]
+        C4["notification-service\n(25 bound, 20 can notify)"]
         C5["Flow Runtime (future)"]
         C6["Core Platform Service (future)"]
     end
@@ -55,7 +55,7 @@ producer or a new consumer never requires touching any other producer or
 consumer, since the exchange is topic-routed and the registry is purely
 additive.
 
-## 2. Current event catalog (52 events, verified from `EVENT_REGISTRY`)
+## 2. Current event catalog (56 events, verified from `EVENT_REGISTRY`)
 
 > **Re-verified 2026-10-12 at `ee0f90d`** (SENDLO-BACKEND-DOC-AUDIT-1): `EVENT_REGISTRY` has 52 entries.
 > The rows down to "Entitlement" list 35 events (the earlier "32" heading undercounted them) and are
@@ -64,7 +64,8 @@ additive.
 >
 > **2026-12-23 (Unified Notifications):** `EVENT_REGISTRY` has 56 entries: the 52 above, the three gmb-service
 > outbox events added by Unified Notifications Phase 1 (`gmb.reply.published`, `gmb.post.published`,
-> `gmb.post.failed`) and `subscription.past_due`.
+> `gmb.post.failed`) and `subscription.past_due`. Re-verified at `bd09d79` (after PR #12 and PR #13): still 56;
+> PR #13 changed two existing review events (version 2, `user_id` added) but registered none.
 
 | Domain | Events |
 |---|---|
@@ -100,19 +101,23 @@ change or be deleted later.
 | `automation-service` (2 workers) | `comment.received`; `capability.changed`, `instagram_status.changed`, `entitlement.changed`, `plan.free_changed` |
 | `usage-service` | `automation.matched`, `dm.sent`, `public_reply.sent` |
 | `analytics-service` | 28 events (`SUBSCRIBED_EVENT_NAMES` in `analytics-service/app/services/event_mapper.py`) — no `review.*`, `gmb.*`, `whatsapp_*`, `capability.changed`, `entitlement.changed`, `plan.free_changed`, `public_reply.sent` or `link.clicked` |
-| `notification-service` | 23 events (`ROUTING_KEYS` in `notification-service/app/workers/notification_event_consumer.py`); 18 can produce a notification once an administrator enables its rule (`docs/notifications/PHASE1_EVENTS.md`), the other 5 (`user.registered`, `workflow.completed`, `payment.dispute_created`, `subscription.created`, `trial.ended`) are received and discarded. 2026-12-23 |
+| `notification-service` | 25 events (`ROUTING_KEYS` in `notification-service/app/workers/notification_event_consumer.py`). 20 can produce a notification when a rule for them is enabled; the other 5 (`user.registered`, `workflow.completed`, `payment.dispute_created`, `subscription.created`, `trial.ended`) are received and deliberately discarded (no template variables are defined for them, so no rule can use them). Of the 20: `workflow_step.failed` has Phase 0's `workflow_failed` rule, seeded **enabled**; 16 are covered by the 17 Phase 1 rules, seeded **disabled**; 3 (`subscription.past_due`, `review.private_feedback_submitted`, `review.review_collected`) have **no seeded rule**, only disabled activation payloads in `docs/notifications/activation/` (`docs/notifications/PHASE1_EVENTS.md`). High-volume events are never bound (`NEVER_BOUND_HIGH_VOLUME_EVENTS`). Re-verified 2026-12-23 at `bd09d79` |
 | `whatsapp-service` | `whatsapp_message.received`, `whatsapp_message.status_updated` |
-| *(none)* | `gmb.review.discovered` — a durable queue is pre-declared by `gmb-review-sync-worker` but **nothing consumes it**, so it grows without bound (runbook §4). `gmb.status.changed`, `review.*` (except the two below) and `link.clicked` have no bound queue at all and are dropped by the broker. Since Phase 1B (2026-12-23) notification-service binds `review.private_feedback_submitted` and `review.review_collected` (owner notifications, rules disabled until an administrator enables them; `docs/notifications/PHASE1_EVENTS.md`). |
+| *(none)* | `gmb.review.discovered` — the durable queue `gmb_review_discovered_events`, pre-declared by `gmb-review-sync-worker`, still has **no consumer**, so it grows without bound (runbook §4); notification-service receives the same event through its own queue. 14 registered events have no bound queue at all and are dropped by the broker: `link.clicked` and the 13 `review.*` events other than `review.private_feedback_submitted` and `review.review_collected` (bound by notification-service since Phase 1B, 2026-12-23; owner notifications, no rule until an administrator creates one). `gmb.status.changed` is no longer unbound: notification-service binds it since Unified Notifications Phase 1. |
 
 *(Consumer map re-verified 2026-10-12 at `ee0f90d`; it previously omitted `whatsapp-service`, the watermark
-consumer's `plan.free_changed` binding, and said analytics consumed 27 events.)*
+consumer's `plan.free_changed` binding, and said analytics consumed 27 events. Re-verified 2026-12-23 at `bd09d79`
+for the `notification-service`, `analytics-service` and no-consumer rows: `ROUTING_KEYS` 25, `SUBSCRIBED_EVENT_NAMES` 28,
+`EVENT_REGISTRY` 56, of which 14 have no consumer.)*
 
 ## 4. Design gap this exposes, and how the target design closes it
 
 `notification-service` proves that **binding to an event is cheap, but
-acting on it requires an explicit rule** — 16 of its 17 bound event types
-are received and discarded today for lack of a matching
-`NotificationRule`. This is not an architecture flaw; it's evidence the
+acting on it requires an explicit rule** — of its 25 bound event types, 5
+are received and discarded because no notification is defined for them,
+and of the other 20 only `workflow_step.failed` has a rule that ships
+enabled: the rest notify nobody until an administrator enables (or, for
+3 of them, first creates) a `NotificationRule`. This is not an architecture flaw; it's evidence the
 event-bus/registry pattern already generalizes correctly — the missing
 piece is product configuration (rules/templates), not new plumbing. The
 same will be true for every future consumer: adding a new event to
