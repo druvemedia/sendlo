@@ -45,7 +45,11 @@ mark-read and device-token deletion keep working (H1, 2026-11-24;
 |---|---|
 | **Purpose** | Paginated in-app notification list, newest first |
 | **Auth** | Required |
-| **Params (query)** | `page` (default 1), `page_size` (default 25, max 100) |
+| **Params (query)** | `page` (default 1), `page_size` (default 25, max 100); optional `category` (repeatable: `activity`, `billing`, `security`, `account`; any listed group matches) and `unread_only` (default `false`). Any other `category` value is a 422. |
+
+`metadata.total` counts what matches all the filters given. Order: `created_at` newest first, then `id`, so
+notifications created in the same instant keep one fixed order and never move between pages. Example:
+`GET /notifications?category=activity&category=billing&unread_only=true&page=1&page_size=25`.
 
 **Success (200)**:
 ```json
@@ -61,7 +65,8 @@ mark-read and device-token deletion keep working (H1, 2026-11-24;
       "action_url": null,
       "is_read": false,
       "read_at": null,
-      "created_at": "2026-08-19T10:47:28.559169Z"
+      "created_at": "2026-08-19T10:47:28.559169Z",
+      "category": "activity"
     }
   ],
   "errors": [], "metadata": { "page": 1, "page_size": 25, "total": 12 }
@@ -69,6 +74,19 @@ mark-read and device-token deletion keep working (H1, 2026-11-24;
 ```
 An account with zero notifications returns an empty array, never a 404 — same "always-populated,
 never-missing" convention as usage-service's `GET /usage`.
+
+**Categories (2026-12-23).** `category` is the website group of the notification's in-app template category,
+set on every item of the list, the detail and the mark-read response:
+
+| `category` | Template categories | Today, for example |
+|---|---|---|
+| `activity` | PRODUCT, AUTOMATION | reviews, Google Business posts and replies, automation failures; also the Instagram token and usage-limit reminders and manual campaign sends (their templates are PRODUCT) |
+| `billing` | BILLING | payments, subscriptions, trial |
+| `security` | SECURITY, AUTHENTICATION | account security alerts |
+| `account` | SYSTEM, ONBOARDING | Instagram and Google connections |
+| `null` | (no in-app template any more) | listed without a filter only; matches no `category` filter |
+
+Render an unknown or `null` value as a plain notification: the list without filters is always complete.
 
 ### `GET /notifications/{notification_id}` — single-notification detail
 
@@ -82,7 +100,10 @@ found`, not a 403 and not the victim's data.
 
 | | |
 |---|---|
-| **Success (200) `data`** | `{ "unread_count": 3 }` |
+| **Success (200) `data`** | `{ "unread_count": 3, "by_category": { "activity": 2, "billing": 1, "security": 0, "account": 0 } }` |
+
+`by_category` (added 2026-12-23) always has all four groups. Notifications without a category count in
+`unread_count` only, so the four can add up to less than it.
 
 Cheap, dedicated count query — don't derive this by paginating the full list and counting client-side.
 Good candidate for a badge you poll on app focus/interval; there is no WebSocket/SSE push for this today
@@ -246,6 +267,7 @@ interface InAppNotification {
   is_read: boolean;
   read_at: string | null;     // ISO 8601
   created_at: string;         // ISO 8601
+  category: "activity" | "billing" | "security" | "account" | null;  // 2026-12-23, see "Categories"
 }
 
 interface NotificationPreferences {
