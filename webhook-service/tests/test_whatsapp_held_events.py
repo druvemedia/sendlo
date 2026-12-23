@@ -14,7 +14,6 @@ from app.db.session import database
 from app.models.enums import ProcessingStatus
 from app.workers import outbox_worker
 from sendlo_shared.cache import WhatsAppAccountCacheEntry, whatsapp_account_cache_key
-from sendlo_shared.redis import RedisClient
 from tests.test_whatsapp_recovery import (  # noqa: F401 - fixtures
     HEADERS,
     _add,

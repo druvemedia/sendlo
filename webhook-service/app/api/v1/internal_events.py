@@ -19,6 +19,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_admin_purge_service, get_admin_service_caller, get_whatsapp_requeue_service
 from app.db.session import get_db

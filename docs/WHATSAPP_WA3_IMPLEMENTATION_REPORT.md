@@ -207,7 +207,10 @@ calls Sendlo makes. v27.0 already appears in Meta's guides; I have not read its 
 ## 10. Tests
 
 Local run on Windows, Python 3.14, PostgreSQL 16.2, RabbitMQ 3.13.7, a simulated Redis (`fakeredis`) and a simulated
-Meta API. **Not run in CI and not run against Meta.**
+Meta API. **Not run against Meta.**
+
+CI also runs every service's suite on Linux with Python 3.13 and a real Redis: see the checks of PR #16. Its first run
+found a missing import that stopped webhook-service from starting; Python 3.14 on this PC had hidden it. It is fixed.
 
 | Suite | Result | Compared with WA-2 |
 |---|---|---|
