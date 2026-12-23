@@ -255,13 +255,15 @@ analytics events.
 | POST | `/api/v1/gmb/reviews/{review_id}/reply/publish` | Bearer JWT | Publish Reply | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 | POST | `/api/v1/gmb/reviews/{review_id}/reply/regenerate` | Bearer JWT | Regenerate Reply | [I-14](../frontend-integration/14-gmb.md) · [GMB contract](../GMB_FRONTEND_INTEGRATION.md) |
 
-### whatsapp-service (10)
+### whatsapp-service (12)
 
 | Method | Path | Auth | Purpose | Docs |
 |---|---|---|---|---|
 | GET | `/api/v1/whatsapp/accounts` | Bearer JWT | List Accounts | [I-12](../frontend-integration/12-whatsapp-service.md) |
 | POST | `/api/v1/whatsapp/accounts/connect` | Bearer JWT | Connect | [I-12](../frontend-integration/12-whatsapp-service.md) |
 | POST | `/api/v1/whatsapp/accounts/{account_id}/disconnect` | Bearer JWT | Disconnect | [I-12](../frontend-integration/12-whatsapp-service.md) |
+| GET | `/api/v1/whatsapp/accounts/{account_id}/health` | Bearer JWT | Get Account Health | [I-12](../frontend-integration/12-whatsapp-service.md) |
+| POST | `/api/v1/whatsapp/accounts/{account_id}/health/recheck` | Bearer JWT | Recheck Account Health | [I-12](../frontend-integration/12-whatsapp-service.md) |
 | GET | `/api/v1/whatsapp/conversations` | Bearer JWT | List Conversations | [I-12](../frontend-integration/12-whatsapp-service.md) |
 | GET | `/api/v1/whatsapp/conversations/{conversation_id}/messages` | Bearer JWT | List Conversation Messages | [I-12](../frontend-integration/12-whatsapp-service.md) |
 | POST | `/api/v1/whatsapp/conversations/{conversation_id}/messages` | Bearer JWT | Send Conversation Message | [I-12](../frontend-integration/12-whatsapp-service.md) |
@@ -569,6 +571,9 @@ they're only reachable inside the Docker network (mainly by `admin-service`).
 | GET | `/api/v1/internal/whatsapp-outbound-sends/{outbound_send_id}` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Get Unknown Outbound Send | [I-12](../frontend-integration/12-whatsapp-service.md) | **no** |
 | GET | `/api/v1/internal/whatsapp-inbound-dlq` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Inspect Inbound Dlq | [Runbook §5.9](../operations/runbook.md#59-whatsapp-recover-inbound-messages-wa-2) | **no** |
 | POST | `/api/v1/internal/whatsapp-inbound-dlq/replay` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Replay Inbound Dlq | [Runbook §5.9](../operations/runbook.md#59-whatsapp-recover-inbound-messages-wa-2) | **no** |
+| GET | `/api/v1/internal/whatsapp/send-limits` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Get Send Limits | [Runbook §5.10](../operations/runbook.md#510-whatsapp-connection-health-held-messages-send-limits-wa-3) | **no** |
+| PUT | `/api/v1/internal/whatsapp/send-limits` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Put Send Limits | [Runbook §5.10](../operations/runbook.md#510-whatsapp-connection-health-held-messages-send-limits-wa-3) | **no** |
+| GET | `/api/v1/internal/events/whatsapp/held` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | List Held Whatsapp Events (webhook-service) | [Runbook §5.10](../operations/runbook.md#510-whatsapp-connection-health-held-messages-send-limits-wa-3) | **no** |
 | POST | `/api/v1/internal/events/whatsapp/requeue` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Requeue Whatsapp Events (webhook-service) | [Runbook §5.9](../operations/runbook.md#59-whatsapp-recover-inbound-messages-wa-2) | **no** |
 | GET | `/api/v1/internal/review/ai/image-providers` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | List Ai Image Providers | [I-13](../frontend-integration/13-review-collector.md) | **no** |
 | PUT | `/api/v1/internal/review/ai/image-providers` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Replace Ai Image Providers | [I-13](../frontend-integration/13-review-collector.md) | **no** |
