@@ -131,6 +131,7 @@ SENSITIVE = [
     f"/api/v1/gmb/oauth/callback?state={SECRET}&code={SECRET}&scope=x",
     f"/api/v1/webhook?hub.mode=subscribe&hub.verify_token={SECRET}&hub.challenge=1",
     f"/api/v1/whatsapp/realtime/stream?ticket={SECRET}",
+    f"/api/v1/notifications/realtime/stream?ticket={SECRET}",
     f"/api/v1/r/campaign-1/review?session_token={SECRET}",
     f"/api/v1/admin/users?search=%2B91{PHONE}",
     f"/api/v1/auth/login/otp/verify?phone={PHONE}&code={OTP}",

@@ -37,6 +37,7 @@ concern (a provider only tells you a token is dead when you actually try
 to send to it), not a rules-engine concern.
 """
 
+import contextlib
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -89,6 +90,10 @@ class DeliveryDispatchService:
         self._in_app_provider = in_app_provider
         self._device_tokens = device_token_repo
         self._push_providers = push_providers
+        # R2: (user id, in-app notification id) for each in-app row this service CREATED (not a duplicate of an
+        # earlier attempt). Not published here: the caller publishes them once the transaction has committed
+        # (`take_created_in_app`), so a rolled-back write is never announced.
+        self._created_in_app: list[tuple[uuid.UUID, uuid.UUID]] = []
 
     async def claim_next(
         self, *, channel: Channel, restricted_user_ids: set[str] | None, exclude_ids: set[uuid.UUID] | None = None
@@ -99,6 +104,12 @@ class DeliveryDispatchService:
 
     async def dispatch_claimed(self, delivery: NotificationDelivery) -> None:
         await self._dispatch_one(delivery)
+
+    def take_created_in_app(self) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        """R2: the in-app notifications created since the last call, as (user id, notification id), and forget
+        them. Call only after the transaction that wrote them has committed."""
+        created, self._created_in_app = self._created_in_app, []
+        return created
 
     async def quarantine(self, *, delivery_id: uuid.UUID, error_type: str) -> bool:
         """Marks a PENDING row FAILED after an unexpected dispatch exception.
@@ -209,10 +220,16 @@ class DeliveryDispatchService:
 
         title, body, icon_url, action_url = render_in_app(content=content, variables=delivery.variables)
         delivery.provider = "database"
-        return await self._in_app_provider.send(
+        result = await self._in_app_provider.send(
             user_id=delivery.recipient_user_id, notification_key=delivery.notification_key, delivery_id=delivery.id,
             title=title, body=body, icon_url=icon_url, action_url=action_url,
         )
+        # `provider_message_id` is the new row's id; `None` means the row already existed (a re-run of this
+        # delivery), which was announced, if at all, when it was first written.
+        if result.success and result.provider_message_id:
+            with contextlib.suppress(ValueError):
+                self._created_in_app.append((delivery.recipient_user_id, uuid.UUID(result.provider_message_id)))
+        return result
 
     async def _dispatch_push(self, *, delivery: NotificationDelivery, content: dict) -> ProviderResult:
         if delivery.device_token_id is None:
