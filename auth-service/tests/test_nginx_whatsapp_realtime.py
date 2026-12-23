@@ -5,7 +5,7 @@ own. whatsapp-service is played by a small stand-in (stdlib Python): it answers 
 101 and then echoes bytes, an invalid one with 400, anything else with 200 (or the status the test asks for), and
 reports in response headers what it received. Every other service is the plain echo of
 test_nginx_log_privacy.py. Skipped where Docker or the images aren't available, a failure instead with
-NGINX_TESTS_REQUIRED=1 (the `nginx-whatsapp-realtime` CI job).
+NGINX_TESTS_REQUIRED=1 (the `nginx-config` CI job).
 
 Checked, for the exact stream URL and mistyped ones (trailing slash, extra segments, other case, %-encoded,
 `//` and dot segments): accepted, refused, failed and invalid upgrades and an unavailable service; the ticket

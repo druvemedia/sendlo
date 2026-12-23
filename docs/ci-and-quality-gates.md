@@ -69,7 +69,8 @@ infrastructure as hand-written GitHub Actions `services:` blocks.
    stand-in container): `nginx -t`, WebSocket routing of both realtime
    streams, REST routing, and that no secret in a URL reaches the access or
    error log (`auth-service/tests/test_nginx_log_privacy.py`,
-   `auth-service/tests/test_nginx_websocket_routing.py`). Those Docker-based
+   `auth-service/tests/test_nginx_websocket_routing.py`,
+   `auth-service/tests/test_nginx_whatsapp_realtime.py`). Those Docker-based
    tests skip in the auth-service job, which never pulls the images; here
    `NGINX_TESTS_REQUIRED=1` turns a skip into a failure.
 2. **`shared-lib-tests`** — brings up real Redis + RabbitMQ (the only two
@@ -187,18 +188,6 @@ env vars at all**; the defaults already line up.
 not inside the compose network, CI overrides
 `MINIO_ENDPOINT`/`MINIO_ACCESS_KEY`/`MINIO_SECRET_KEY` for those two jobs
 only.
-
-## Nginx config tests (a real Nginx, no Compose)
-
-In addition to the jobs above, **`nginx-whatsapp-realtime`** runs the
-repository's own `infra/nginx` config in a real `nginx:1.27-alpine` with
-stand-in upstream containers (no service, database or secret):
-`auth-service/tests/test_nginx_log_privacy.py` and
-`auth-service/tests/test_nginx_whatsapp_realtime.py` (`nginx -t`, the
-WhatsApp realtime namespace keeping tickets out of every log, WhatsApp REST
-and notification routing and error logging unchanged). The same
-Docker-based tests skip inside the auth-service job, which never pulls the
-images; in this job `NGINX_TESTS_REQUIRED=1` turns a skip into a failure.
 
 ## MinIO image (CI uses a different image from dev/prod)
 

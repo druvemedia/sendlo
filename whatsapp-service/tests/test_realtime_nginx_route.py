@@ -3,7 +3,7 @@
 Static, no Docker: the exact stream location proxies the path unchanged to this service with the ticket kept out
 of the error log, and so does every other URL in the realtime namespace (a mistyped stream URL included). The
 same config is run by a real Nginx in auth-service/tests/test_nginx_whatsapp_realtime.py (the
-`nginx-whatsapp-realtime` CI job).
+`nginx-config` CI job).
 """
 
 import re
