@@ -44,6 +44,15 @@ def test_the_stream_location_is_an_exact_match_proxied_unchanged_to_notification
     assert "server notification-service:8000 resolve;" in upstream
 
 
+def test_the_rest_of_the_realtime_namespace_keeps_its_tickets_out_of_the_error_log():
+    # A mistyped stream URL (`/stream/`, `/stream/x`, `/Realtime/...`) carries its ticket here instead.
+    block = _block(_main_server(), "location ~ ^/api/v1/notifications/(?i)realtime")
+    assert sorted(line.strip() for line in block.strip().splitlines()) == [
+        "error_log /var/log/nginx/error.log emerg;",
+        "proxy_pass http://notification_service;",
+    ]
+
+
 def test_the_service_serves_that_path_as_a_websocket():
     # Switched off (the default), the route refuses with its own code; a path no route serves would close with 1000.
     assert get_settings().notifications_realtime_enabled is False
