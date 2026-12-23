@@ -298,3 +298,56 @@ async def test_status_update_for_unknown_message_does_not_raise():
     # reconciliation tests for the full flow), not lost, but the consumer
     # itself still just acks normally either way; nothing here should raise.
     await whatsapp_inbound_consumer.handle_whatsapp_message_status_updated(event)
+
+
+@pytest.mark.asyncio
+async def test_messages_of_one_conversation_are_stored_in_order_and_others_do_not_wait(monkeypatch):
+    """A backlog after a reconnection arrives up to 10 at a time; without a lock the slow first one ends last (WA-3)."""
+    finished: list[str] = []
+
+    class Service:
+        async def record_inbound_message(self, event):
+            await asyncio.sleep(0.2 if event.wa_message_id == "first" else 0)
+            finished.append(event.wa_message_id)
+
+    monkeypatch.setattr(whatsapp_inbound_consumer, "_make_service", lambda session: Service())
+    account = str(uuid.uuid4())
+    events = [_event(whatsapp_account_id=account, wa_message_id=name) for name in ("first", "second", "third")]
+    other = _event(whatsapp_account_id=str(uuid.uuid4()), wa_message_id="other")
+    await asyncio.gather(*map(whatsapp_inbound_consumer.handle_whatsapp_message_received, [*events, other]))
+    assert finished == ["other", "first", "second", "third"]
+    assert not whatsapp_inbound_consumer._conversation_locks
+
+
+@pytest.mark.asyncio
+async def test_a_backlog_delivered_twice_is_stored_once_and_sends_nothing():
+    """Held messages are inbound only: replaying them, even twice, creates no reply and uses no send limit (WA-3)."""
+    from sqlalchemy import func, select
+
+    from app.models.conversation import Conversation
+    from app.models.conversation_message import ConversationMessage
+    from app.models.whatsapp_outbound_send import WhatsAppOutboundSend
+
+    account_id = await _make_account()
+    ids = [f"wamid-{uuid.uuid4().hex}" for _ in range(8)]
+    for _ in range(2):
+        await asyncio.gather(*(
+            whatsapp_inbound_consumer.handle_whatsapp_message_received(
+                _event(whatsapp_account_id=str(account_id), wa_message_id=wa_id)
+            )
+            for wa_id in ids
+        ))
+    async with database.session_scope() as session:
+        (conversation_id,) = await session.scalars(
+            select(Conversation.id).where(Conversation.whatsapp_account_id == account_id)
+        )
+        stored = await session.scalars(
+            select(ConversationMessage.wa_message_id)
+            .where(ConversationMessage.conversation_id == conversation_id)
+            .order_by(ConversationMessage.created_at)
+        )
+        assert list(stored) == ids
+        sends = select(func.count()).select_from(WhatsAppOutboundSend)
+        assert await session.scalar(sends.where(WhatsAppOutboundSend.conversation_id == conversation_id)) == 0
+    keys = [key async for key in whatsapp_inbound_consumer.redis_client.client.scan_iter(f"*{conversation_id}*")]
+    assert keys == []

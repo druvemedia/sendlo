@@ -3,7 +3,7 @@
 """
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -570,7 +570,7 @@ async def test_count_unread_excludes_messages_at_or_before_since(db_session):
     msg_repo = ConversationMessageRepository(db_session)
     conversation = await _make_conversation(db_session)
     since = datetime(2026, 1, 2, tzinfo=timezone.utc)
-    await msg_repo.create_if_not_duplicate(
+    before = await msg_repo.create_if_not_duplicate(
         conversation_id=conversation.id,
         direction=MessageDirection.INBOUND,
         wa_message_id="wamid.before-read",
@@ -579,6 +579,7 @@ async def test_count_unread_excludes_messages_at_or_before_since(db_session):
         payload={},
         occurred_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
+    before.created_at = before.occurred_at  # arrived when it was written
     await msg_repo.create_if_not_duplicate(
         conversation_id=conversation.id,
         direction=MessageDirection.INBOUND,
@@ -590,6 +591,23 @@ async def test_count_unread_excludes_messages_at_or_before_since(db_session):
     )
 
     assert await msg_repo.count_unread(conversation.id, since=since) == 1
+
+
+async def test_count_unread_includes_an_old_message_that_arrived_after_the_conversation_was_read(db_session):
+    """WA-3: held while the number was disconnected, delivered later. Nobody has seen it."""
+    msg_repo = ConversationMessageRepository(db_session)
+    conversation = await _make_conversation(db_session)
+    late = await msg_repo.create_if_not_duplicate(
+        conversation_id=conversation.id,
+        direction=MessageDirection.INBOUND,
+        wa_message_id="wamid.late",
+        message_type="text",
+        text_body="written before, delivered after",
+        payload={},
+        occurred_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    read_at = late.created_at - timedelta(minutes=1)
+    assert await msg_repo.count_unread(conversation.id, since=read_at) == 1
 
 
 async def test_count_unread_ignores_outbound_messages(db_session):

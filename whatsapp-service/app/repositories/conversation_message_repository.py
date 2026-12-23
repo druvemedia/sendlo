@@ -6,7 +6,7 @@ conversation find-or-create logic — those are service-layer/
 import uuid
 from datetime import datetime
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -179,6 +179,7 @@ class ConversationMessageRepository:
             message.failed_reason = failed_reason
 
         await self._session.flush()
+        await self._session.refresh(message, ["updated_at"])  # set by the database
         return message
 
     async def _park_unmatched_status(
@@ -248,12 +249,16 @@ class ConversationMessageRepository:
         await self._session.flush()
 
     async def count_unread(self, conversation_id: uuid.UUID, *, since: datetime | None) -> int:
-        """Count of INBOUND messages that occurred after `since` (the
+        """Count of INBOUND messages that occurred, or reached Sendlo, after `since` (the
         conversation's `last_read_at`, or `None` if it has never been
         marked read, in which case every inbound message counts). Only
         `direction=INBOUND` counts — an outbound message being
         SENT/DELIVERED/READ by the customer has nothing to do with the
         agent's own unread count.
+
+        Arrival counts too because a message can be delivered long after it
+        was written (retries, or held while the number was disconnected). By
+        its own time alone it would look read although nobody saw it.
         """
         stmt = (
             select(func.count())
@@ -264,8 +269,20 @@ class ConversationMessageRepository:
             )
         )
         if since is not None:
-            stmt = stmt.where(ConversationMessage.occurred_at > since)
+            stmt = stmt.where(or_(ConversationMessage.occurred_at > since, ConversationMessage.created_at > since))
         return await self._session.scalar(stmt) or 0
+
+    async def last_inbound_at(self, whatsapp_account_id: uuid.UUID) -> datetime | None:
+        """When the account's newest inbound message was written: the best proof that receiving works."""
+        stmt = (
+            select(func.max(ConversationMessage.occurred_at))
+            .join(Conversation, Conversation.id == ConversationMessage.conversation_id)
+            .where(
+                Conversation.whatsapp_account_id == whatsapp_account_id,
+                ConversationMessage.direction == MessageDirection.INBOUND,
+            )
+        )
+        return await self._session.scalar(stmt)
 
     async def list_for_conversation(
         self, conversation_id: uuid.UUID, *, offset: int = 0, limit: int = 50
