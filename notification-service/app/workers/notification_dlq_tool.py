@@ -8,7 +8,9 @@ notification-service container (docs/operations/runbook.md §5.8):
     python -m app.workers.notification_dlq_tool replay --event-id <uuid> --operator <name>
         [--allow-repeat] [--confirm-device-token-invalidation] [--max-scan N]
 
-`inspect` and `status` acknowledge, reject, publish and delete nothing.
+`inspect` and `status` acknowledge, reject, publish and delete nothing. All
+three take the same lock in Redis while they hold messages, so they never run
+at the same time.
 `replay` moves exactly one message. There is deliberately no purge, no
 bulk replay and no "replay all" command.
 
@@ -27,7 +29,7 @@ import sys
 from collections.abc import AsyncIterator, Sequence
 
 import aio_pika
-from aio_pika.exceptions import DeliveryError, PublishError
+from aio_pika.exceptions import PublishError
 
 from app.core.config import get_settings
 from app.services.notification_dlq_replay import (
@@ -52,6 +54,16 @@ GET_TIMEOUT_SECONDS = 5
 PUBLISH_TIMEOUT_SECONDS = 15
 LEDGER_KEY_PREFIX = "notification:dlq_replay"
 LEDGER_RECORD_TTL_SECONDS = 90 * 24 * 3600
+
+# Compare-and-delete in one step on the Redis server: the lock is removed only
+# if it still holds this operation's token. A read-then-delete could remove a
+# newer operator's lock taken after ours expired.
+_RELEASE_LOCK_LUA = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
+"""
 
 
 # ---------------------------------------------------------------- RabbitMQ
@@ -102,8 +114,12 @@ class _AioPikaSession:
             await self._channel.default_exchange.publish(
                 message, routing_key=queue, mandatory=True, timeout=PUBLISH_TIMEOUT_SECONDS
             )
-        except (DeliveryError, PublishError) as exc:
-            raise PublishRejected(type(exc).__name__) from None
+        except PublishError:
+            # basic.return: no queue matched the routing key, so nothing was enqueued.
+            raise PublishRejected("PublishError") from None
+        # Everything else propagates and is reported as an unknown outcome. That
+        # includes DeliveryError (basic.nack): RabbitMQ nacks after an internal
+        # queue error, when whether the copy was stored is uncertain.
 
     async def ack(self, message: DlqMessage) -> None:
         await message.handle.ack()
@@ -144,11 +160,7 @@ class RedisReplayLedger:
         return bool(await self._redis.set(self._lock_key, token, nx=True, ex=ttl_seconds))
 
     async def release_lock(self, token: str) -> None:
-        current = await self._redis.get(self._lock_key)
-        if isinstance(current, bytes):
-            current = current.decode()
-        if current == token:
-            await self._redis.delete(self._lock_key)
+        await self._redis.eval(_RELEASE_LOCK_LUA, 1, self._lock_key, token)
 
     async def get(self, event_id: str) -> dict | None:
         raw = await self._redis.get(self._record_prefix + event_id)
@@ -222,12 +234,6 @@ async def run_command(
     dlq = f"{source_queue}.dlq"
     broker = broker or AioPikaDlqBroker(settings.rabbitmq_url)
 
-    if args.command == "inspect":
-        return await inspect_dlq(
-            broker, dlq=dlq, source_queue=source_queue, limit=args.limit, offset=args.offset,
-            max_scan=args.max_scan, session_ending_actions=SESSION_ENDING_SECURITY_ACTIONS,
-        )
-
     redis_client = None
     if ledger is None:
         from app.core.redis import get_redis_client
@@ -235,6 +241,11 @@ async def run_command(
         redis_client = get_redis_client()
         ledger = RedisReplayLedger(redis_client.client, dlq=dlq)
     try:
+        if args.command == "inspect":
+            return await inspect_dlq(
+                broker, ledger, dlq=dlq, source_queue=source_queue, limit=args.limit, offset=args.offset,
+                max_scan=args.max_scan, session_ending_actions=SESSION_ENDING_SECURITY_ACTIONS,
+            )
         if args.command == "status":
             return await replay_status(
                 broker, ledger, dlq=dlq, source_queue=source_queue, event_id=args.event_id, max_scan=args.max_scan

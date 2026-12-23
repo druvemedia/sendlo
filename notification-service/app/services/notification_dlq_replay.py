@@ -43,10 +43,16 @@ exactly as before and its database idempotency (partial unique indexes on
 
 This is at-least-once, not exactly-once: see `docs/operations/runbook.md`
 §5.8 for the residual duplicate risk.
+
+`inspect` and `status` take the same lock as `replay` for as long as they
+hold messages: a scan holds every message it reads, so a concurrent scan
+would hide messages from the other operation (a replay could miss a second
+copy, or its verification could miss the original).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -100,6 +106,7 @@ class ExitCode(IntEnum):
     UNAVAILABLE = 8
     PUBLISH_UNKNOWN = 9
     REJECTED_AFTER_REPLAY = 10
+    INTERNAL_ERROR = 11
 
 
 class LedgerState:
@@ -122,7 +129,26 @@ REPLAYED_STATES = frozenset({LedgerState.COMPLETED, LedgerState.REJECTED_AFTER_R
 
 
 class PublishRejected(Exception):
-    """The broker definitely did NOT enqueue the copy (negative confirm or unroutable return)."""
+    """The broker definitely did NOT enqueue the copy: it was returned as unroutable.
+
+    A negative confirm (`basic.nack`) is NOT this: RabbitMQ sends one after an
+    internal queue error, when the copy's fate is uncertain. Adapters let that
+    propagate, and it is reported as `publish_outcome_unknown`.
+    """
+
+
+class BrokerError(Exception):
+    """Raised by a broker adapter for a broker-side failure it has already classified."""
+
+
+_BROKER_ERROR_MODULES = frozenset({"aio_pika", "aiormq", "pamqp"})
+
+
+def _is_broker_error(exc: BaseException) -> bool:
+    """Connection, timeout and AMQP errors; anything else is an internal error of this tool."""
+    if isinstance(exc, BrokerError | ConnectionError | OSError | TimeoutError | asyncio.TimeoutError):
+        return True
+    return type(exc).__module__.split(".", 1)[0] in _BROKER_ERROR_MODULES
 
 
 @dataclass(frozen=True)
@@ -242,41 +268,73 @@ class MessageSummary:
         }
 
 
+class _MalformedHeader(Exception):
+    """A header RabbitMQ or this tool would never write in this shape."""
+
+
+def _text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            raise _MalformedHeader from None
+    if isinstance(value, str):
+        return value
+    raise _MalformedHeader
+
+
 def _header_int(headers: dict, name: str) -> int:
     value = headers.get(name)
-    if isinstance(value, bool):
+    if value is None:
         return 0
-    if isinstance(value, int) and 0 <= value < 1_000_000:
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 1_000_000:
         return value
-    return 0
+    raise _MalformedHeader
 
 
 def _death_info(headers: dict, source_queue: str) -> tuple[str | None, int | None, str | None, str | None]:
     deaths = headers.get("x-death")
-    if not isinstance(deaths, list | tuple) or not deaths:
+    if deaths is None:
+        return None, None, None, None
+    if not isinstance(deaths, list | tuple):
+        raise _MalformedHeader
+    if not deaths:
         return None, None, None, None
     times: list[datetime] = []
     total = 0
     for entry in deaths:
         if not isinstance(entry, dict):
-            continue
+            raise _MalformedHeader
         when = entry.get("time")
-        if isinstance(when, datetime):
+        if when is not None:
+            if not isinstance(when, datetime):
+                raise _MalformedHeader
             times.append(when if when.tzinfo else when.replace(tzinfo=UTC))
         count = entry.get("count")
-        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+        if count is not None:
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                raise _MalformedHeader
             total += count
-    first = deaths[0] if isinstance(deaths[0], dict) else {}
-    reason = first.get("reason")
-    reason = reason.decode() if isinstance(reason, bytes) else reason
-    queue = first.get("queue")
-    queue = queue.decode() if isinstance(queue, bytes) else queue
+    reason = _text(deaths[0].get("reason"))
+    queue = _text(deaths[0].get("queue"))
     return (
         _iso(min(times)) if times else None,
         total or None,
         (reason if reason in _DEATH_REASONS else "other") if reason is not None else None,
         (source_queue if queue == source_queue else "other") if queue is not None else None,
     )
+
+
+def _replay_id(headers: dict) -> str | None:
+    raw = _text(headers.get(REPLAY_ID_HEADER))
+    if raw is None:
+        return None
+    replay_id = normalize_event_id(raw)
+    if replay_id is None:
+        raise _MalformedHeader
+    return replay_id
 
 
 def _safe_schema_errors(event_cls: type, exc: ValidationError) -> tuple[dict, ...]:
@@ -298,28 +356,78 @@ def _safe_schema_errors(event_cls: type, exc: ValidationError) -> tuple[dict, ..
     return tuple(errors)
 
 
+_FAILURE_CATEGORIES = {
+    "malformed_body": "malformed_body",
+    "unknown_event": "unknown_event",
+    "invalid": "validation_error",
+    # The consumer accepted the schema, so the handler itself failed. The
+    # exception class is not stored in a dead-lettered message: see the
+    # consumer's `rabbitmq.consume.handler_failed` log line.
+    "valid": "handler_error",
+    # Headers in a shape neither RabbitMQ nor this tool writes, or an error
+    # while reading the message: shown, never replayed.
+    "unparseable": "unparseable",
+}
+
+
+def _unparseable(event_id: str | None = None, id_status: str = "missing", event_name: str | None = None,
+                 occurred_at: str | None = None) -> MessageSummary:
+    return MessageSummary(
+        event_id=event_id, event_id_status=id_status, event_name=event_name, occurred_at=occurred_at,
+        first_dead_lettered_at=None, death_count=None, death_reason=None, dead_lettered_from=None,
+        replay_count=0, last_replay_id=None, schema_status="unparseable", schema_errors=(),
+        failure_category="unparseable", side_effects=(),
+    )
+
+
 def summarize(
     message: DlqMessage, *, source_queue: str, session_ending_actions: Iterable[str] = ()
 ) -> MessageSummary:
-    headers = message.headers or {}
-    first_dead, death_count, death_reason, dead_from = _death_info(headers, source_queue)
-    replay_count = _header_int(headers, REPLAY_COUNT_HEADER)
-    raw_replay_id = headers.get(REPLAY_ID_HEADER)
-    last_replay_id = normalize_event_id(raw_replay_id.decode() if isinstance(raw_replay_id, bytes) else raw_replay_id)
+    """Never raises: a message that cannot be read is summarized as `unparseable`,
+    so one odd message cannot abort a scan of all the others."""
+    try:
+        return _summarize(message, source_queue=source_queue, session_ending_actions=session_ending_actions)
+    except Exception:  # noqa: BLE001 - deliberately total; the message's content is never logged
+        return _unparseable()
 
-    def _result(event_id, id_status, event_name, occurred_at, schema_status, schema_errors=(), side_effects=()):
-        category = {
-            "malformed_body": "malformed_body",
-            "unknown_event": "unknown_event",
-            "invalid": "validation_error",
-            # The consumer accepted the schema, so the handler itself failed. The
-            # exception class is not stored in a dead-lettered message: see the
-            # consumer's `rabbitmq.consume.handler_failed` log line.
-            "valid": "handler_error",
-        }[schema_status]
+
+def _summarize(message: DlqMessage, *, source_queue: str, session_ending_actions: Iterable[str]) -> MessageSummary:
+    try:
+        payload = json.loads(message.body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, AttributeError):
+        payload = None
+
+    event_id = id_status = event_name = occurred_at = event_cls = None
+    if isinstance(payload, dict):
+        raw_id = payload.get("event_id")
+        event_id = normalize_event_id(raw_id)
+        id_status = "ok" if event_id else ("missing" if raw_id is None else "malformed")
+
+        raw_name = payload.get("event_name")
+        event_cls = EVENT_REGISTRY.get(raw_name) if isinstance(raw_name, str) else None
+        event_name = raw_name if event_cls is not None else ("<unrecognised>" if raw_name is not None else None)
+
+        raw_occurred = payload.get("occurred_at")
+        if isinstance(raw_occurred, str) and len(raw_occurred) <= 64:
+            try:
+                occurred_at = _iso(datetime.fromisoformat(raw_occurred.replace("Z", "+00:00")))
+            except ValueError:
+                occurred_at = None
+
+    headers = message.headers if message.headers is not None else {}
+    try:
+        if not isinstance(headers, dict):
+            raise _MalformedHeader
+        first_dead, death_count, death_reason, dead_from = _death_info(headers, source_queue)
+        replay_count = _header_int(headers, REPLAY_COUNT_HEADER)
+        last_replay_id = _replay_id(headers)
+    except _MalformedHeader:
+        return _unparseable(event_id, id_status or "missing", event_name, occurred_at)
+
+    def _result(schema_status, schema_errors=(), side_effects=()):
         return MessageSummary(
             event_id=event_id,
-            event_id_status=id_status,
+            event_id_status=id_status or "missing",
             event_name=event_name,
             occurred_at=occurred_at,
             first_dead_lettered_at=first_dead,
@@ -330,44 +438,23 @@ def summarize(
             last_replay_id=last_replay_id,
             schema_status=schema_status,
             schema_errors=tuple(schema_errors),
-            failure_category=category,
+            failure_category=_FAILURE_CATEGORIES[schema_status],
             side_effects=tuple(side_effects),
         )
 
-    try:
-        payload = json.loads(message.body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        payload = None
     if not isinstance(payload, dict):
-        return _result(None, "missing", None, None, "malformed_body")
-
-    raw_id = payload.get("event_id")
-    event_id = normalize_event_id(raw_id)
-    id_status = "ok" if event_id else ("missing" if raw_id is None else "malformed")
-
-    raw_name = payload.get("event_name")
-    event_cls = EVENT_REGISTRY.get(raw_name) if isinstance(raw_name, str) else None
-    event_name = raw_name if event_cls is not None else ("<unrecognised>" if raw_name is not None else None)
-
-    occurred_at = None
-    raw_occurred = payload.get("occurred_at")
-    if isinstance(raw_occurred, str) and len(raw_occurred) <= 64:
-        try:
-            occurred_at = _iso(datetime.fromisoformat(raw_occurred.replace("Z", "+00:00")))
-        except ValueError:
-            occurred_at = None
-
+        return _result("malformed_body")
     if event_cls is None:
-        return _result(event_id, id_status, event_name, occurred_at, "unknown_event")
+        return _result("unknown_event")
     try:
         event = event_cls.model_validate(payload)
     except ValidationError as exc:
-        return _result(event_id, id_status, event_name, occurred_at, "invalid", _safe_schema_errors(event_cls, exc))
+        return _result("invalid", _safe_schema_errors(event_cls, exc))
 
     side_effects = ()
     if isinstance(event, AuthSecurityEvent) and event.action in set(session_ending_actions):
         side_effects = (SIDE_EFFECT_DEVICE_TOKENS,)
-    return _result(event_id, id_status, event_name, occurred_at, "valid", side_effects=side_effects)
+    return _result("valid", side_effects=side_effects)
 
 
 # ---------------------------------------------------------------- scanning
@@ -405,8 +492,24 @@ async def scan(session: DlqBrokerSession, queue: str, *, max_scan: int, allow_pa
 # ---------------------------------------------------------------- inspection
 
 
+def _failure(exc: BaseException) -> tuple[ExitCode, str]:
+    """Broker trouble is `broker_unavailable`; anything else is this tool's own `internal_error`."""
+    if _is_broker_error(exc):
+        return ExitCode.UNAVAILABLE, "broker_unavailable"
+    return ExitCode.INTERNAL_ERROR, "internal_error"
+
+
+async def _release_lock(ledger: ReplayLedger, token: str) -> None:
+    """Releases only this operation's own lock (the ledger compares the token)."""
+    try:
+        await ledger.release_lock(token)
+    except Exception as exc:  # noqa: BLE001 - the lock expires on its own
+        logger.warning("notification_dlq.lock_release_failed", extra={"error_class": _error_class(exc)})
+
+
 async def inspect_dlq(
     broker: DlqBroker,
+    ledger: ReplayLedger,
     *,
     dlq: str,
     source_queue: str,
@@ -415,8 +518,29 @@ async def inspect_dlq(
     max_scan: int = DEFAULT_MAX_SCAN,
     session_ending_actions: Iterable[str] = (),
 ) -> tuple[ExitCode, dict]:
-    """Read-only listing. Acknowledges, rejects, publishes and deletes nothing."""
+    """Read-only listing. Acknowledges, rejects, publishes and deletes nothing.
+
+    Takes the DLQ lock for the duration of the scan, so it never runs while a
+    replay holds messages (and no replay starts while it does). Without Redis
+    it still lists, with a warning: replay itself refuses to run without Redis.
+    """
     result: dict[str, Any] = {"action": "inspect", "queue": dlq}
+    token = str(uuid.uuid4())
+    try:
+        locked: bool | None = await ledger.acquire_lock(token, LOCK_TTL_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        locked = None
+        result["lock_error_class"] = _error_class(exc)
+    if locked is False:
+        logger.info("notification_dlq.inspect_refused", extra={"queue": dlq, "reason": "lock_held"})
+        return ExitCode.REFUSED, {**result, "result": "another_dlq_operation_in_progress",
+                                   "exit_code": int(ExitCode.REFUSED)}
+    result["lock"] = "held" if locked else "unavailable"
+    if not locked:
+        result["warning"] = (
+            "the DLQ lock could not be checked (Redis unavailable): if a replay is running, this listing "
+            "may be incomplete and may disturb it"
+        )
     try:
         async with broker.session() as session:
             scanned = await scan(session, dlq, max_scan=max_scan, allow_partial=True)
@@ -425,9 +549,13 @@ async def inspect_dlq(
                 for m in scanned.messages
             ]
     except Exception as exc:  # noqa: BLE001 - reported by class name only
-        logger.warning("notification_dlq.inspect_unavailable", extra={"queue": dlq, "error_class": _error_class(exc)})
-        return ExitCode.UNAVAILABLE, {**result, "result": "broker_unavailable", "error_class": _error_class(exc),
-                                       "exit_code": int(ExitCode.UNAVAILABLE)}
+        code, outcome = _failure(exc)
+        logger.warning("notification_dlq.inspect_failed",
+                       extra={"queue": dlq, "outcome": outcome, "error_class": _error_class(exc)})
+        return code, {**result, "result": outcome, "error_class": _error_class(exc), "exit_code": int(code)}
+    finally:
+        if locked:
+            await _release_lock(ledger, token)
 
     id_counts = Counter(s.event_id for s in summaries if s.event_id)
     page = summaries[offset : offset + limit]
@@ -450,6 +578,7 @@ async def inspect_dlq(
             "next_offset": offset + limit if offset + limit < len(summaries) else None,
             "by_event_name": dict(sorted(Counter(s.event_name or "<missing>" for s in summaries).items())),
             "duplicate_event_ids": sum(1 for c in id_counts.values() if c > 1),
+            "unparseable": sum(1 for s in summaries if s.schema_status == "unparseable"),
             "messages": messages,
             "note": "exception classes are not stored in dead-lettered messages; see the consumer's "
             "rabbitmq.consume.handler_failed log line for the original failure",
@@ -458,7 +587,7 @@ async def inspect_dlq(
     logger.info(
         "notification_dlq.inspect",
         extra={"queue": dlq, "ready_count": scanned.ready_count, "scanned": len(summaries),
-               "scan_complete": scanned.complete},
+               "scan_complete": scanned.complete, "lock": result["lock"]},
     )
     return ExitCode.OK, result
 
@@ -482,27 +611,43 @@ async def replay_status(
     event_id: str,
     max_scan: int = DEFAULT_MAX_SCAN,
 ) -> tuple[ExitCode, dict]:
-    """Read-only: the ledger record for `event_id` and the DLQ messages that carry it."""
+    """Read-only: the ledger record for `event_id` and the DLQ messages that carry it.
+
+    Needs Redis (the record lives there) and takes the DLQ lock while it scans.
+    """
     result: dict[str, Any] = {"action": "status", "queue": dlq}
     canonical = normalize_event_id(event_id)
     if canonical is None:
         return ExitCode.USAGE, {**result, "result": "malformed_event_id", "exit_code": int(ExitCode.USAGE)}
     result["event_id"] = canonical
+    token = str(uuid.uuid4())
     try:
-        record = await ledger.get(canonical)
+        locked = await ledger.acquire_lock(token, LOCK_TTL_SECONDS)
     except Exception as exc:  # noqa: BLE001
         return ExitCode.UNAVAILABLE, {**result, "result": "ledger_unavailable", "error_class": _error_class(exc),
                                        "exit_code": int(ExitCode.UNAVAILABLE)}
+    if not locked:
+        return ExitCode.REFUSED, {**result, "result": "another_dlq_operation_in_progress",
+                                   "exit_code": int(ExitCode.REFUSED)}
     try:
-        async with broker.session() as session:
-            scanned = await scan(session, dlq, max_scan=max_scan, allow_partial=True)
-            matches = [
-                s for s in (summarize(m, source_queue=source_queue) for m in scanned.messages)
-                if s.event_id == canonical
-            ]
-    except Exception as exc:  # noqa: BLE001
-        return ExitCode.UNAVAILABLE, {**result, "result": "broker_unavailable", "error_class": _error_class(exc),
-                                       "ledger": _public_record(record), "exit_code": int(ExitCode.UNAVAILABLE)}
+        try:
+            record = await ledger.get(canonical)
+        except Exception as exc:  # noqa: BLE001
+            return ExitCode.UNAVAILABLE, {**result, "result": "ledger_unavailable",
+                                           "error_class": _error_class(exc), "exit_code": int(ExitCode.UNAVAILABLE)}
+        try:
+            async with broker.session() as session:
+                scanned = await scan(session, dlq, max_scan=max_scan, allow_partial=True)
+                matches = [
+                    s for s in (summarize(m, source_queue=source_queue) for m in scanned.messages)
+                    if s.event_id == canonical
+                ]
+        except Exception as exc:  # noqa: BLE001
+            code, outcome = _failure(exc)
+            return code, {**result, "result": outcome, "error_class": _error_class(exc),
+                          "ledger": _public_record(record), "exit_code": int(code)}
+    finally:
+        await _release_lock(ledger, token)
     ledger_replay_id = (record or {}).get("replay_id")
     copies = [
         {
@@ -615,10 +760,7 @@ async def replay_one(
             max_scan=max_scan, now=now, new_replay_id=new_replay_id,
         )
     finally:
-        try:
-            await ledger.release_lock(lock_token)
-        except Exception as exc:  # noqa: BLE001 - the lock expires on its own
-            logger.warning("notification_dlq.lock_release_failed", extra={"error_class": _error_class(exc)})
+        await _release_lock(ledger, lock_token)
 
 
 async def _put(ledger: ReplayLedger, attempt: _Attempt, state: str, now: Callable[[], datetime],
@@ -757,7 +899,8 @@ async def _replay_locked(
         if not published:
             # Nothing was published. A ledger record left in `publishing` blocks a
             # later replay until an operator has checked: the safe direction.
-            return finish(ExitCode.UNAVAILABLE, "broker_unavailable", published=False, error_class=_error_class(exc))
+            code, outcome = _failure(exc)
+            return finish(code, outcome, published=False, error_class=_error_class(exc))
         ack_error = ack_error or _error_class(exc)
 
     if ack_error is not None:

@@ -832,6 +832,10 @@ docker compose exec notification-service python -m app.workers.notification_dlq_
 docker compose exec notification-service python -m app.workers.notification_dlq_tool replay --event-id <event id> --operator <handle>
 ```
 
+Save the output of every command, and attach it to the incident record: add `-T` and pipe it through `tee`, for example
+`docker compose exec -T notification-service python -m app.workers.notification_dlq_tool replay --event-id <event id> --operator <handle> 2>&1 | tee <incident-file>`
+(see "Audit and ledger" for why).
+
 **Purging the DLQ, replaying in bulk, and moving messages with the management UI ("Move messages", "Purge") or a
 shovel are prohibited for this queue without a separate approval.** The tool has no purge, bulk or "replay all" command.
 Each replay needs its own approval, naming the event id.
@@ -846,12 +850,13 @@ in that object:
 | 2 | `missing_event_id`, `malformed_event_id`, `invalid_operator`, argument errors | Nothing was touched | Fix the command |
 | 3 | `unknown_event_id` | No DLQ message carries this id; nothing changed | Check the id with `inspect`; after a completed replay this is expected |
 | 4 | `ambiguous_event_id` | More than one DLQ message carries this id; nothing changed | Investigate; the tool will not choose |
-| 5 | `dlq_larger_than_max_scan`, `scan_incomplete`, `schema_invalid`, `schema_unknown_event`, `schema_malformed_body`, `event_not_bound_to_target_queue`, `side_effect_confirmation_required`, `already_replayed`, `previous_replay_unresolved`, `another_dlq_operation_in_progress` | Refused; nothing changed | See below |
-| 6 | `publish_failed` | The broker refused the copy; nothing was published; the original is still in the DLQ | Fix the cause; a new replay is allowed |
+| 5 | `dlq_larger_than_max_scan`, `scan_incomplete`, `schema_invalid`, `schema_unknown_event`, `schema_malformed_body`, `schema_unparseable`, `event_not_bound_to_target_queue`, `side_effect_confirmation_required`, `already_replayed`, `previous_replay_unresolved`, `another_dlq_operation_in_progress` | Refused; nothing changed. `inspect` and `status` also return `another_dlq_operation_in_progress` while another DLQ command runs | See below; for the lock, wait and run the command again |
+| 6 | `publish_failed` | The broker returned the copy as unroutable (no such queue); nothing was published; the original is still in the DLQ | Fix the cause; a new replay is allowed |
 | 7 | `published_ack_unconfirmed`, `published_ack_unverified` | The copy was published, but the original may still be in the DLQ | **Do not run replay again.** See "Duplicates" |
-| 8 | `broker_unavailable`, `ledger_unavailable` | RabbitMQ or Redis unreachable before anything was published | Retry later by hand |
-| 9 | `publish_outcome_unknown` | The connection failed while publishing: the copy may or may not exist; the original is still in the DLQ | **Do not run replay again.** Check the consumer logs and deliveries for the event id |
+| 8 | `broker_unavailable`, `ledger_unavailable` | RabbitMQ or Redis unreachable (or a queue missing) before anything was published. `inspect` without Redis still lists, with a `warning`; `status` and `replay` need Redis | Retry later by hand |
+| 9 | `publish_outcome_unknown` | While publishing, the connection failed, the confirm timed out, or the broker answered with a negative confirm (`basic.nack`, an internal broker error): the copy may or may not exist; the original is still in the DLQ | **Do not run replay again.** See "Unresolved replay records" |
 | 10 | `rejected_after_replay` | The copy was published, the original removed, and the consumer has already dead-lettered the copy again | Fix the cause, then see "Replaying a copy again" |
+| 11 | `internal_error` | An error in the tool itself (not RabbitMQ or Redis) before anything was published; nothing changed | Keep the output and report it; do not retry until it is understood |
 
 **Inspection** (`inspect`, `status`) is read-only: nothing is acknowledged, rejected, published or deleted. It opens its
 own connection, takes the queue's messages with `basic.get` without acknowledging them, and closes the connection,
@@ -862,6 +867,16 @@ count, whether the body still matches the current event schema (error type and f
 and side effects. The exception class is **not** stored in a dead-lettered message: find it in the consumer's
 `rabbitmq.consume.handler_failed` log line. `--limit` (at most 100) and `--offset` page the output; at most
 `--max-scan` messages (default 1000, at most 5000) are read, and `scan_complete: false` says the queue held more.
+A message whose headers are in a shape neither RabbitMQ nor this tool writes is listed as `unparseable` (its `event_id`
+is still shown when the body is readable); the other messages are listed normally, and `replay` refuses an unparseable
+message (`schema_unparseable`).
+
+`inspect`, `status` and `replay` take the same lock in Redis while they hold messages, so only one runs at a time: a scan
+holds every message it reads, and a second scan at the same time would see an incomplete queue (a replay could then miss
+a second copy of its event, or miss the original when it checks its own result). A command that finds the lock taken
+refuses (`another_dlq_operation_in_progress`) without touching the queue, and none of them ever removes a lock it does not
+own (release compares the owner's token in one Redis step). A lock left by a killed command expires after 10 minutes. If
+Redis is down, `inspect` still lists the queue but adds a `warning` that a running replay could make the list incomplete.
 
 **Replay procedure**
 
@@ -885,7 +900,10 @@ The copy carries `sendlo-dlq-replay-id`, `sendlo-dlq-replay-count` and `sendlo-d
 ignores them. Nothing is retried automatically: every failure stops and reports.
 
 **Audit and ledger.** Every replay command logs one `notification_dlq.replay` line (`audit_action`, `event_id`,
-`event_name`, `replay_id`, `operator`, `outcome`, `exit_code`, and the error class if any) with its timestamp. The
+`event_name`, `replay_id`, `operator`, `outcome`, `exit_code`, and the error class if any) with its timestamp. Run
+through `docker compose exec`, that line and the JSON result appear **only in the operator's terminal**: they are not in
+`docker logs` or any central log, so they are not a durable audit record by themselves. Save them with `2>&1 | tee
+<incident-file>` (above) and keep the file with the incident. Refused attempts (exit 2 to 5) leave no other trace. The
 ledger in Redis (`notification:dlq_replay:notification_events.dlq:<event id>`, kept 90 days) records the state and a
 history of attempts (time, replay id, operator, outcome). Without Redis the tool refuses to replay (`ledger_unavailable`).
 The ledger is not durable like the database. Once the record for an event id is gone (a Redis flush, a restart without
@@ -893,6 +911,8 @@ persistence, or the 90-day expiry), the tool can no longer tell that the id was 
 unresolved: that protection against replaying the same id twice is lost. A replay whose original was removed stays safe,
 because the id is no longer in the DLQ. But an original left in the DLQ after exit 7 or 9 could then be replayed a
 second time. Before any replay, check `status` and the consumer logs for that event id.
+The Redis history is therefore temporary too. A durable audit table in the database would need its own design, a
+migration and approval; it does not exist.
 
 **Duplicates.** This is at-least-once, not exactly-once.
 
@@ -902,14 +922,33 @@ second time. Before any replay, check `status` and the consumer logs for that ev
 - A connection failure during publish (exit 9, `publish_unknown`) is refused the same way.
 - If the tool is killed between publish and acknowledgement, the ledger stays `publishing` or `published` and blocks
   further replays of that id.
-- The consumer's own protection still applies: notification-service has no Redis idempotency key; the unique indexes on
-  `notification_deliveries` (`triggering_event_id`) stop a second delivery row for the same event, and condition state
-  ignores older events. The device-token invalidation of a session-ending `auth.security_event` is not idempotent in
-  effect (it also removes newer tokens).
-- A second operator running `inspect` at the same moment as a replay holds messages the replay cannot see; the replay
-  then refuses (`unknown_event_id`) or may miss a second copy of the same id. Run one DLQ command at a time.
+- The consumer's own protection still applies: notification-service has no Redis idempotency key. For email and in-app,
+  `ux_notification_deliveries_event_dedup` allows one delivery row per (event, `notification_key`, channel, recipient);
+  for push, `ux_notification_deliveries_push_device_dedup` allows one per (event, `notification_key`, device token).
+  A duplicate insert is skipped, not an error, so the copy is not dead-lettered again for it. Push is per device: a
+  device registered after the event was first processed has no row yet, so processing the same event again sends that
+  new device a push. Condition state ignores events older than the last one applied. The device-token invalidation of a
+  session-ending `auth.security_event` is not idempotent in effect (it also removes newer tokens).
+- If Redis is down while a replay runs, `inspect` cannot see the lock: it warns, and its listing may be incomplete.
 - The tool assumes `notification_events.dlq` is a classic queue (as `declare_dead_letter_queue` declares it). On a
   quorum queue, returning held messages changes their order and delivery count.
+
+**Unresolved replay records.** `replay` refuses an id whose record is `publishing`, `publish_unknown`, `published` or
+`ack_unconfirmed` (`previous_replay_unresolved`, also with `--allow-repeat`), because a copy may already be on the queue.
+The record stays for 90 days. To find out what happened:
+
+1. `status --event-id <id>`: the record's state, replay id, history and the DLQ copies of the event (the original still
+   there, or the tool's copy back again).
+2. Delivery rows for the event: `SELECT channel, status, created_at FROM notification.notification_deliveries WHERE
+   triggering_event_id = '<event id>';` (rows only exist for events that match an enabled rule).
+3. The consumer's logs around the record's `started_at`: `rabbitmq.consume.handler_failed` or rule-engine log lines for
+   the event id.
+4. From these, decide whether the copy was published, whether the consumer processed it, and whether the original is
+   still in the DLQ.
+
+Changing or deleting the Redis record, or removing a leftover original, is a manual action: it needs explicit operator
+approval and a recorded incident decision (what was checked, what was found, who approved). The tool has no command for
+it and never deletes a record itself.
 
 **Replaying a copy again.** After a completed replay (`completed` or `rejected_after_replay`), `replay` refuses that id
 (`already_replayed`). The one exception: the DLQ message is the tool's own copy that came back (its

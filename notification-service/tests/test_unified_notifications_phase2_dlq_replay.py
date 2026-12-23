@@ -28,6 +28,7 @@ from app.services.notification_dlq_replay import (
     REPLAY_COUNT_HEADER,
     REPLAY_ID_HEADER,
     REPLAYED_AT_HEADER,
+    BrokerError,
     DlqMessage,
     ExitCode,
     LedgerState,
@@ -78,6 +79,7 @@ class FakeBroker:
     open_fails: bool = False
     fail_open_after: int | None = None  # sessions allowed before opening fails
     on_publish: Any = None  # hook(broker, stored) e.g. consumer rejects the copy again
+    on_get: Any = None  # async hook(broker), run before each basic.get
     sessions_opened: int = 0
     _seq: itertools.count = field(default_factory=lambda: itertools.count(1))
 
@@ -111,11 +113,13 @@ class FakeSession:
     async def ready_count(self, queue: str) -> int:
         self.b.ops.append(("declare_passive", queue))
         if queue not in self.b.queues:
-            raise RuntimeError("NOT_FOUND")
+            raise BrokerError("NOT_FOUND")
         return len(self.b.queues[queue])
 
     async def get(self, queue: str) -> DlqMessage | None:
         self.b.ops.append(("get", queue))
+        if self.b.on_get is not None:
+            await self.b.on_get(self.b)
         if not self.b.queues[queue]:
             return None
         stored = self.b.queues[queue].pop(0)
@@ -157,6 +161,8 @@ class FakeLedger:
     lock: str | None = None
     down: bool = False
     put_fails_from_state: str | None = None
+    fail_puts_after: int | None = None  # puts allowed before every later put fails
+    puts: int = 0
     lock_attempts: int = 0
 
     async def acquire_lock(self, token: str, ttl_seconds: int) -> bool:
@@ -178,7 +184,10 @@ class FakeLedger:
         return json.loads(json.dumps(self.records[event_id])) if event_id in self.records else None
 
     async def put(self, event_id: str, record: dict) -> None:
+        self.puts += 1
         if self.down or (self.put_fails_from_state and record["state"] == self.put_fails_from_state):
+            raise ConnectionError("down")
+        if self.fail_puts_after is not None and self.puts > self.fail_puts_after:
             raise ConnectionError("down")
         self.records[event_id] = json.loads(json.dumps(record))
 
@@ -240,7 +249,7 @@ async def test_inspection_does_not_mutate_the_dlq():
     broker.add(SOURCE, b'{"other": true}')
     before_dlq, before_src = broker.snapshot(DLQ), broker.snapshot(SOURCE)
 
-    code, result = await inspect_dlq(broker, dlq=DLQ, source_queue=SOURCE)
+    code, result = await inspect_dlq(broker, FakeLedger(), dlq=DLQ, source_queue=SOURCE)
 
     assert code == ExitCode.OK and result["scanned"] == 3 and result["scan_complete"] is True
     assert broker.snapshot(DLQ) == before_dlq  # same messages, bodies, headers and order
@@ -259,7 +268,7 @@ async def test_inspection_never_outputs_payload_or_personal_data(caplog):
     broker.add(DLQ, b"not json " + SECRET_EMAIL.encode(), death())
 
     with caplog.at_level(logging.DEBUG):
-        code, result = await inspect_dlq(broker, dlq=DLQ, source_queue=SOURCE)
+        code, result = await inspect_dlq(broker, FakeLedger(), dlq=DLQ, source_queue=SOURCE)
 
     assert code == ExitCode.OK
     out = json.dumps(result)
@@ -279,7 +288,7 @@ async def test_inspection_fields_for_the_known_incident_shape():
     event_id, raw = body("user.registered", user_id=SECRET_USER, email=12345)
     broker.add(DLQ, raw, death())
 
-    _, result = await inspect_dlq(broker, dlq=DLQ, source_queue=SOURCE)
+    _, result = await inspect_dlq(broker, FakeLedger(), dlq=DLQ, source_queue=SOURCE)
     msg = result["messages"][0]
 
     assert msg["event_id"] == event_id and msg["event_id_status"] == "ok"
@@ -300,7 +309,7 @@ async def test_inspection_reports_unusable_messages_without_echoing_them():
     broker.add(DLQ, b"\xff\xfe not json", death())
     broker.add(DLQ, json.dumps({"event_name": "nope.secret_name", "event_id": "not-a-uuid"}).encode(), {})
 
-    _, result = await inspect_dlq(broker, dlq=DLQ, source_queue=SOURCE)
+    _, result = await inspect_dlq(broker, FakeLedger(), dlq=DLQ, source_queue=SOURCE)
     first, second = result["messages"]
 
     assert (first["schema_status"], first["failure_category"], first["event_id"]) == (
@@ -327,11 +336,11 @@ async def test_inspection_is_paginated_and_bounded():
     for _ in range(7):
         broker.add(DLQ, valid_registered()[1], death())
 
-    _, page = await inspect_dlq(broker, dlq=DLQ, source_queue=SOURCE, limit=3, offset=3)
+    _, page = await inspect_dlq(broker, FakeLedger(), dlq=DLQ, source_queue=SOURCE, limit=3, offset=3)
     assert [m["position"] for m in page["messages"]] == [4, 5, 6]
     assert page["next_offset"] == 6 and page["returned"] == 3
 
-    _, partial = await inspect_dlq(broker, dlq=DLQ, source_queue=SOURCE, max_scan=5)
+    _, partial = await inspect_dlq(broker, FakeLedger(), dlq=DLQ, source_queue=SOURCE, max_scan=5)
     assert partial["scanned"] == 5 and partial["scan_complete"] is False and partial["ready_count"] == 7
     assert len(broker.queues[DLQ]) == 7
 
@@ -343,7 +352,7 @@ async def test_inspection_flags_side_effects_and_duplicates():
     broker.add(DLQ, raw, death())
     broker.add(DLQ, raw, death())
 
-    _, result = await inspect_dlq(broker, dlq=DLQ, source_queue=SOURCE,
+    _, result = await inspect_dlq(broker, FakeLedger(), dlq=DLQ, source_queue=SOURCE,
                                   session_ending_actions=SESSION_ENDING_SECURITY_ACTIONS)
     assert result["duplicate_event_ids"] == 1
     assert result["messages"][0]["copies_in_dlq"] == 2
@@ -353,7 +362,7 @@ async def test_inspection_flags_side_effects_and_duplicates():
 
 @pytest.mark.asyncio
 async def test_inspection_reports_broker_unavailable_by_class_only():
-    code, result = await inspect_dlq(FakeBroker(open_fails=True), dlq=DLQ, source_queue=SOURCE)
+    code, result = await inspect_dlq(FakeBroker(open_fails=True), FakeLedger(), dlq=DLQ, source_queue=SOURCE)
     assert code == ExitCode.UNAVAILABLE and result["error_class"] == "ConnectionError"
     assert_no_secrets(json.dumps(result))
 
@@ -681,7 +690,8 @@ async def test_status_is_read_only():
     ledger = FakeLedger()
     code, result = await replay_status(broker, ledger, dlq=DLQ, source_queue=SOURCE, event_id=ids[2])
     assert code == ExitCode.OK and result["ledger"] is None and len(result["dlq_copies"]) == 1
-    assert broker.snapshot(DLQ) == before and ledger.records == {} and ledger.lock_attempts == 0
+    assert broker.snapshot(DLQ) == before and ledger.records == {}
+    assert (ledger.lock_attempts, ledger.lock) == (1, None)  # its own lock, released again
     code, _ = await replay_status(broker, ledger, dlq=DLQ, source_queue=SOURCE, event_id=str(uuid.uuid4()))
     assert code == ExitCode.UNKNOWN_ID
 
@@ -766,7 +776,7 @@ async def test_cli_run_command_uses_the_configured_queues():
     assert code == ExitCode.OK and (result["queue"], result["target_queue"]) == (DLQ, SOURCE)
 
     args = tool.build_parser().parse_args(["inspect", "--limit", "1"])
-    code, result = await tool.run_command(args, broker=broker)
+    code, result = await tool.run_command(args, broker=broker, ledger=ledger)
     assert code == ExitCode.OK and result["returned"] == 1
 
 
@@ -807,16 +817,22 @@ async def test_aio_pika_session_uses_passive_declare_get_without_ack_and_confirm
     incoming.ack.assert_awaited_once()
 
 
-@pytest.mark.parametrize("error", ["DeliveryError", "PublishError"])
 @pytest.mark.asyncio
-async def test_aio_pika_definitive_publish_failures_map_to_publish_rejected(error):
+async def test_aio_pika_only_an_unroutable_return_is_a_definite_publish_failure():
     from aio_pika import exceptions
 
-    error_cls = getattr(exceptions, error)
     channel = MagicMock()
-    # Built without __init__: PublishError's constructor needs a real Basic.Return frame.
-    channel.default_exchange.publish = AsyncMock(side_effect=error_cls.__new__(error_cls))
+    # Built without __init__: these constructors need real Basic.Return / Basic.Nack frames.
+    returned = exceptions.PublishError.__new__(exceptions.PublishError)
+    channel.default_exchange.publish = AsyncMock(side_effect=returned)
     with pytest.raises(PublishRejected):
+        await tool._AioPikaSession(channel).publish_to_queue(
+            SOURCE, body=b"{}", content_type=None, correlation_id=None, headers={})
+
+    # basic.nack: RabbitMQ could not say whether the copy was stored. Not a definite failure.
+    nacked = exceptions.DeliveryError.__new__(exceptions.DeliveryError)
+    channel.default_exchange.publish = AsyncMock(side_effect=nacked)
+    with pytest.raises(exceptions.DeliveryError):
         await tool._AioPikaSession(channel).publish_to_queue(
             SOURCE, body=b"{}", content_type=None, correlation_id=None, headers={})
 
@@ -863,6 +879,15 @@ class _FakeRedis:
     async def delete(self, key):
         self.data.pop(key, None)
 
+    async def eval(self, script, numkeys, *args):
+        # Emulates the compare-and-delete script; the real Redis runs it atomically.
+        assert script == tool._RELEASE_LOCK_LUA and numkeys == 1
+        key, token = args
+        if self.data.get(key) == token:
+            del self.data[key]
+            return 1
+        return 0
+
 
 @pytest.mark.asyncio
 async def test_redis_ledger_lock_and_records():
@@ -880,3 +905,299 @@ async def test_redis_ledger_lock_and_records():
     await ledger.put(event_id, {"state": "completed"})
     assert await ledger.get(event_id) == {"state": "completed"}
     assert redis.ttl[f"notification:dlq_replay:{DLQ}:{event_id}"] == tool.LEDGER_RECORD_TTL_SECONDS
+
+
+# ---------------------------------------------------------------- review follow-up: concurrency (L1)
+
+
+@pytest.mark.parametrize("command", ["inspect", "status"])
+@pytest.mark.asyncio
+async def test_inspect_and_status_refuse_while_another_operation_holds_the_lock(command):
+    broker, ids = three_message_dlq()
+    ledger = FakeLedger(lock="token-of-a-running-replay")
+
+    if command == "inspect":
+        code, result = await inspect_dlq(broker, ledger, dlq=DLQ, source_queue=SOURCE)
+    else:
+        code, result = await replay_status(broker, ledger, dlq=DLQ, source_queue=SOURCE, event_id=ids[0])
+
+    assert (code, result["result"]) == (ExitCode.REFUSED, "another_dlq_operation_in_progress")
+    assert broker.sessions_opened == 0  # never touches the DLQ the replay is working on
+    assert ledger.lock == "token-of-a-running-replay"  # never takes or releases another operation's lock
+
+
+@pytest.mark.asyncio
+async def test_a_replay_cannot_start_while_inspect_holds_messages():
+    broker, ids = three_message_dlq()
+    before = broker.snapshot(DLQ)
+    ledger = FakeLedger()
+    attempts = []
+
+    async def replay_during_scan(b):
+        if not attempts:
+            attempts.append(await do_replay(b, ledger, ids[0]))
+
+    broker.on_get = replay_during_scan
+    code, result = await inspect_dlq(broker, ledger, dlq=DLQ, source_queue=SOURCE)
+
+    assert code == ExitCode.OK and result["lock"] == "held" and result["scanned"] == 3
+    assert [(c, r["result"]) for c, r in attempts] == [(ExitCode.REFUSED, "another_dlq_operation_in_progress")]
+    assert broker.snapshot(DLQ) == before and not broker.queues[SOURCE]
+    assert ledger.lock is None  # inspect released its own lock
+
+
+@pytest.mark.asyncio
+async def test_inspect_does_not_release_a_lock_it_no_longer_owns():
+    broker, _ = three_message_dlq()
+    ledger = FakeLedger()
+
+    async def lock_expires_and_is_retaken(b):
+        ledger.lock = "newer-operator"  # ours expired; another operator now owns the lock
+
+    broker.on_get = lock_expires_and_is_retaken
+    code, _ = await inspect_dlq(broker, ledger, dlq=DLQ, source_queue=SOURCE)
+    assert code == ExitCode.OK
+    assert ledger.lock == "newer-operator"
+
+
+@pytest.mark.asyncio
+async def test_inspect_without_redis_still_lists_but_warns():
+    broker, _ = three_message_dlq()
+    code, result = await inspect_dlq(broker, FakeLedger(down=True), dlq=DLQ, source_queue=SOURCE)
+    assert code == ExitCode.OK and result["lock"] == "unavailable" and result["scanned"] == 3
+    assert "may be incomplete" in result["warning"]
+    assert_no_secrets(json.dumps(result))
+
+
+@pytest.mark.asyncio
+async def test_status_needs_redis():
+    broker, ids = three_message_dlq()
+    code, result = await replay_status(broker, FakeLedger(down=True), dlq=DLQ, source_queue=SOURCE,
+                                       event_id=ids[0])
+    assert (code, result["result"]) == (ExitCode.UNAVAILABLE, "ledger_unavailable")
+    assert broker.sessions_opened == 0
+
+
+# ---------------------------------------------------------------- review follow-up: crash recovery
+
+
+@pytest.mark.parametrize("state", [LedgerState.PUBLISHING, LedgerState.PUBLISHED, LedgerState.PUBLISH_UNKNOWN,
+                                   LedgerState.ACK_UNCONFIRMED])
+@pytest.mark.parametrize("allow_repeat", [False, True])
+@pytest.mark.asyncio
+async def test_an_unresolved_record_left_by_a_crash_blocks_replay(state, allow_repeat):
+    broker, ids = three_message_dlq()
+    before = broker.snapshot(DLQ)
+    ledger = FakeLedger(records={ids[0]: {"state": state, "replay_id": str(uuid.uuid4()), "history": []}})
+
+    code, result = await do_replay(broker, ledger, ids[0], allow_repeat=allow_repeat)
+
+    assert (code, result["result"], result["previous_state"]) == (
+        ExitCode.REFUSED, "previous_replay_unresolved", state)
+    assert not [op for op in broker.ops if op[0] in {"publish", "ack"}]
+    assert broker.snapshot(DLQ) == before and ledger.records[ids[0]]["state"] == state
+
+
+@pytest.mark.asyncio
+async def test_redis_write_failure_after_publication_leaves_a_blocking_record():
+    broker, ids = three_message_dlq()
+    ledger = FakeLedger(fail_puts_after=1)  # `publishing` is stored; every later write fails
+
+    code, result = await do_replay(broker, ledger, ids[0])
+
+    assert code == ExitCode.OK and result["ledger_write_failed"] is True
+    assert len(broker.queues[SOURCE]) == 1 and len(broker.queues[DLQ]) == 2
+    assert ledger.records[ids[0]]["state"] == LedgerState.PUBLISHING  # stale, but blocks the safe way
+
+
+@pytest.mark.asyncio
+async def test_redis_write_failure_with_ack_failure_still_blocks_a_second_replay():
+    broker, ids = three_message_dlq()
+    broker.ack_mode = "raise"
+    ledger = FakeLedger(fail_puts_after=1)
+
+    code, result = await do_replay(broker, ledger, ids[0])
+    assert code == ExitCode.ACK_UNCONFIRMED and result["ledger_write_failed"] is True
+    assert len(broker.queues[DLQ]) == 3  # original kept
+
+    broker.ack_mode = "ok"
+    code, result = await do_replay(broker, ledger, ids[0])
+    assert (code, result["result"]) == (ExitCode.REFUSED, "previous_replay_unresolved")
+    assert len(broker.queues[SOURCE]) == 1
+
+
+# ---------------------------------------------------------------- review follow-up: queue growth
+
+
+@pytest.mark.asyncio
+async def test_queue_growing_during_the_scan_makes_it_incomplete_and_replay_refuses():
+    broker, ids = three_message_dlq()  # 3 ready: within max_scan=4, so the up-front check passes
+
+    async def new_dead_letter_arrives(b):
+        b.add(DLQ, valid_registered()[1], death())
+
+    broker.on_get = new_dead_letter_arrives
+    code, result = await do_replay(broker, FakeLedger(), ids[0], max_scan=4)
+
+    assert (code, result["result"]) == (ExitCode.REFUSED, "scan_incomplete")
+    assert not [op for op in broker.ops if op[0] in {"publish", "ack"}]
+    assert [json.loads(m.body)["event_id"] for m in broker.queues[DLQ][:3]] == ids  # untouched, same order
+
+    broker.ops.clear()
+    code, listing = await inspect_dlq(broker, FakeLedger(), dlq=DLQ, source_queue=SOURCE, max_scan=4)
+    assert code == ExitCode.OK and listing["scan_complete"] is False and listing["scanned"] == 4
+
+
+# ---------------------------------------------------------------- review follow-up: malformed headers (L3)
+
+
+MALFORMED_HEADERS = {
+    "replay_id_not_utf8": {**death(), REPLAY_ID_HEADER: b"\xff\xfe\xfd"},
+    "replay_id_not_a_uuid": {**death(), REPLAY_ID_HEADER: "not-a-uuid"},
+    "replay_count_not_int": {**death(), REPLAY_COUNT_HEADER: "3"},
+    "x_death_not_a_list": {"x-death": "rejected"},
+    "x_death_entry_not_a_dict": {"x-death": ["rejected"]},
+    "reason_not_a_string": {"x-death": [{"count": 1, "reason": ["rejected"], "queue": SOURCE, "time": DEAD_AT}]},
+    "reason_not_utf8": {"x-death": [{"count": 1, "reason": b"\xff", "queue": SOURCE, "time": DEAD_AT}]},
+    "time_not_a_timestamp": {"x-death": [{"count": 1, "reason": "rejected", "queue": SOURCE, "time": "noon"}]},
+    "count_not_int": {"x-death": [{"count": "1", "reason": "rejected", "queue": SOURCE, "time": DEAD_AT}]},
+}
+
+
+@pytest.mark.parametrize("case", sorted(MALFORMED_HEADERS))
+@pytest.mark.asyncio
+async def test_a_malformed_header_marks_only_that_message_unparseable(case):
+    broker = FakeBroker()
+    good_before, raw_before = valid_registered()
+    bad_id, raw_bad = valid_registered(token=SECRET_TOKEN)
+    good_after, raw_after = valid_registered()
+    broker.add(DLQ, raw_before, death())
+    broker.add(DLQ, raw_bad, MALFORMED_HEADERS[case])
+    broker.add(DLQ, raw_after, death())
+
+    code, result = await inspect_dlq(broker, FakeLedger(), dlq=DLQ, source_queue=SOURCE)
+
+    assert code == ExitCode.OK and result["scanned"] == 3 and result["unparseable"] == 1
+    first, bad, last = result["messages"]
+    assert (first["event_id"], first["schema_status"]) == (good_before, "valid")
+    assert (last["event_id"], last["schema_status"]) == (good_after, "valid")
+    assert (bad["event_id"], bad["schema_status"], bad["failure_category"]) == (bad_id, "unparseable", "unparseable")
+    assert bad["last_replay_id"] is None and bad["death_reason"] is None
+    assert_no_secrets(json.dumps(result))
+
+    code, refused = await do_replay(broker, FakeLedger(), bad_id)
+    assert (code, refused["result"]) == (ExitCode.REFUSED, "schema_unparseable")
+    assert not broker.queues[SOURCE]
+
+
+@pytest.mark.parametrize("headers", [["not", "a", "dict"], "text"])
+def test_headers_that_are_not_a_mapping_are_unparseable(headers):
+    event_id, raw = valid_registered()
+    summary = summarize(DlqMessage(raw, headers, "application/json", None), source_queue=SOURCE)
+    assert (summary.event_id, summary.schema_status) == (event_id, "unparseable")
+
+
+def test_summarize_never_raises_even_for_unexpected_metadata():
+    summary = summarize(DlqMessage(None, None, None, None), source_queue=SOURCE)  # type: ignore[arg-type]
+    assert summary.schema_status in {"malformed_body", "unparseable"} and summary.event_id is None
+
+
+class _ToolBug(Exception):
+    """An error raised by this tool's own code, not by the broker."""
+
+
+@pytest.mark.asyncio
+async def test_internal_errors_are_not_reported_as_broker_unavailable():
+    broker, ids = three_message_dlq()
+    before = broker.snapshot(DLQ)
+
+    async def tool_bug(b):
+        raise _ToolBug("boom")
+
+    broker.on_get = tool_bug
+    code, result = await inspect_dlq(broker, FakeLedger(), dlq=DLQ, source_queue=SOURCE)
+    assert (code, result["result"], result["error_class"]) == (ExitCode.INTERNAL_ERROR, "internal_error", "_ToolBug")
+
+    ledger = FakeLedger()
+    code, result = await do_replay(broker, ledger, ids[0])
+    assert (code, result["result"], result["published"]) == (ExitCode.INTERNAL_ERROR, "internal_error", False)
+    assert broker.snapshot(DLQ) == before and not broker.queues[SOURCE] and ledger.lock is None
+    assert "boom" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_broker_errors_are_still_reported_as_unavailable():
+    from aiormq.exceptions import ChannelNotFoundEntity
+
+    assert dlq_mod._is_broker_error(ChannelNotFoundEntity())
+    assert dlq_mod._is_broker_error(ConnectionError()) and dlq_mod._is_broker_error(TimeoutError())
+    assert not dlq_mod._is_broker_error(ValueError())
+
+    broker, ids = three_message_dlq()
+
+    async def broker_drops(b):
+        raise ConnectionError("amqp://u:SYNTHETIC_PASSWORD@host reset")
+
+    broker.on_get = broker_drops
+    code, result = await do_replay(broker, FakeLedger(), ids[0])
+    assert (code, result["result"]) == (ExitCode.UNAVAILABLE, "broker_unavailable")
+    assert_no_secrets(json.dumps(result))
+
+
+# ---------------------------------------------------------------- review follow-up: broker rejection (L5)
+
+
+@pytest.mark.asyncio
+async def test_a_broker_nack_is_an_unknown_outcome_and_blocks_further_replay():
+    from aio_pika.exceptions import DeliveryError
+
+    broker, ids = three_message_dlq()
+    before = broker.snapshot(DLQ)
+    ledger = FakeLedger()
+
+    async def nack(queue, **kwargs):
+        broker.ops.append(("publish", queue))
+        raise DeliveryError.__new__(DeliveryError)
+
+    @contextlib.asynccontextmanager
+    async def session():
+        async with FakeBroker.session(broker) as s:
+            s.publish_to_queue = nack
+            yield s
+
+    broker.session = session  # type: ignore[method-assign]
+    code, result = await do_replay(broker, ledger, ids[0])
+
+    assert (code, result["result"], result["error_class"]) == (
+        ExitCode.PUBLISH_UNKNOWN, "publish_outcome_unknown", "DeliveryError")
+    assert broker.snapshot(DLQ) == before  # original kept
+    assert ledger.records[ids[0]]["state"] == LedgerState.PUBLISH_UNKNOWN
+
+    code, result = await do_replay(broker, ledger, ids[0], allow_repeat=True)
+    assert (code, result["result"]) == (ExitCode.REFUSED, "previous_replay_unresolved")
+
+
+# ---------------------------------------------------------------- review follow-up: atomic lock release (L4)
+
+
+@pytest.mark.asyncio
+async def test_lock_release_never_deletes_a_newer_operators_lock():
+    redis = _FakeRedis()
+    ledger = tool.RedisReplayLedger(redis, dlq=DLQ)
+    key = f"notification:dlq_replay:lock:{DLQ}"
+
+    assert await ledger.acquire_lock("first", 600) is True
+    assert redis.ttl[key] == 600
+    redis.data.pop(key)  # the first operation's lock expires
+    assert await ledger.acquire_lock("second", 600) is True
+
+    await ledger.release_lock("first")  # the late release of the expired operation
+    assert redis.data[key] == "second"
+    await ledger.release_lock("second")
+    assert key not in redis.data
+
+
+def test_lock_release_is_a_single_compare_and_delete_script():
+    script = " ".join(tool._RELEASE_LOCK_LUA.split())
+    assert script == ("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end "
+                      "return 0")
