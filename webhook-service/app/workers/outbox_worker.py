@@ -252,7 +252,9 @@ async def _release_held_for(account_id: uuid.UUID, *, received_after: datetime, 
     released = 0
     async with database.session_scope() as session:
         event_repo = EventRepository(session)
-        for event in await event_repo.lock_held(account_id, received_after=received_after, limit=limit):
+        for event in until_shutdown(
+            await event_repo.lock_held(account_id, received_after=received_after, limit=limit)
+        ):
             if event.next_retry_at is not None and event.next_retry_at > utcnow():
                 break
             try:
@@ -331,7 +333,7 @@ async def release_held(*, settings: Settings) -> int:
     async with database.session_scope() as session:
         held = await EventRepository(session).summarize_held()
     released = 0
-    for phone_number_id, account_id, waiting, _ in held:
+    for phone_number_id, account_id, waiting, _ in until_shutdown(held):
         entry = await read_routing_entry(redis_client, phone_number_id)
         if entry is None or not entry.connected or entry.whatsapp_account_id != str(account_id):
             continue

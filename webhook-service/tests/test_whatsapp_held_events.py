@@ -3,6 +3,8 @@ connected again. Real PostgreSQL, Redis and RabbitMQ."""
 
 import asyncio
 import json
+import signal
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -14,6 +16,7 @@ from app.db.session import database
 from app.models.enums import ProcessingStatus
 from app.workers import outbox_worker
 from sendlo_shared.cache import WhatsAppAccountCacheEntry, whatsapp_account_cache_key
+from sendlo_shared.worker_shutdown import _supervise, shutdown_requested
 from tests.test_whatsapp_recovery import (  # noqa: F401 - fixtures
     HEADERS,
     _add,
@@ -137,6 +140,53 @@ async def test_nothing_is_lost_or_reordered_while_the_consumer_queue_does_not_ex
         await session.execute(text("UPDATE webhook.events SET next_retry_at = NULL"))
     await outbox_worker.run_once()
     assert [d["correlation_id"] for d in await _drain(queue)] == [str(i) for i in ids]
+
+
+@pytest.mark.parametrize(("hangs", "grace_seconds"), [(False, 10), (True, 0.3)])
+async def test_a_stop_during_the_release_loses_nothing_and_keeps_the_order(monkeypatch, hangs, grace_seconds):
+    """The stop arrives while the second message is published. That one is finished and no other is started, for no
+    number. `hangs`: RabbitMQ doesn't answer, so the grace period cuts it off and the batch is released again."""
+    queue = await _consumer_queue()
+    numbers = [await _held_number() for _ in range(2)]
+    ids = [
+        [await _add(number, whatsapp_message_timestamp=T0 + timedelta(minutes=i)) for i in range(3)]
+        for number, _ in numbers
+    ]
+    await outbox_worker.run_once()
+    for number, account_id in numbers:
+        await _set_route(number, account_id, connected=True)
+    publish, calls = outbox_worker.event_publisher.publish, []
+
+    async def stop_at_the_second(event, **kwargs):
+        calls.append(event.correlation_id)
+        if len(calls) == 2:
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.sleep(3600 if hangs else 0.2)
+        await publish(event, **kwargs)
+
+    async def main():  # as in `run_forever`
+        while not shutdown_requested():
+            await outbox_worker.run_once()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(outbox_worker.event_publisher, "publish", stop_at_the_second)
+        async with asyncio.timeout(20):
+            cut_off = await _supervise(main, grace_seconds=grace_seconds, signalled=threading.Event())
+
+    assert cut_off is hangs
+    assert len(calls) == 2
+    first = next(group for group in ids if str(group[0]) == calls[0])
+    done = 0 if hangs else 2
+    statuses = [(await _get(event_id)).processing_status for event_id in first]
+    assert statuses == [ProcessingStatus.PUBLISHED] * done + [ProcessingStatus.HELD] * (3 - done)
+
+    await outbox_worker.run_once()  # the restarted worker
+    delivered = [d["correlation_id"] for d in await _drain(queue)]
+    for group in ids:
+        own = [i for i in delivered if i in {str(event_id) for event_id in group}]
+        assert list(dict.fromkeys(own)) == [str(event_id) for event_id in group]
+        assert own[-3:] == [str(event_id) for event_id in group]
+    assert len(delivered) == (7 if hangs else 6)  # whatsapp-service stores a repeated message once
 
 
 async def test_another_account_with_the_same_number_never_gets_the_held_messages():
