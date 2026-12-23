@@ -62,14 +62,23 @@ infrastructure as hand-written GitHub Actions `services:` blocks.
 ## What the workflow does
 
 `.github/workflows/ci.yml` runs on every pull request, every push to
-`main`, and on manual dispatch. Two jobs:
+`main`, and on manual dispatch. Three jobs:
 
-1. **`shared-lib-tests`** — brings up real Redis + RabbitMQ (the only two
+1. **`nginx-config`** — runs the repository's own `infra/nginx` config in a
+   real `nginx:1.27-alpine` (no Compose, no services: every upstream is a
+   stand-in container): `nginx -t`, WebSocket routing of both realtime
+   streams, REST routing, and that no secret in a URL reaches the access or
+   error log (`auth-service/tests/test_nginx_log_privacy.py`,
+   `auth-service/tests/test_nginx_websocket_routing.py`,
+   `auth-service/tests/test_nginx_whatsapp_realtime.py`). Those Docker-based
+   tests skip in the auth-service job, which never pulls the images; here
+   `NGINX_TESTS_REQUIRED=1` turns a skip into a failure.
+2. **`shared-lib-tests`** — brings up real Redis + RabbitMQ (the only two
    infra dependencies any `shared-lib` test needs — verified, no
    `shared-lib` test touches Postgres or MinIO), installs `shared-lib`
    editable plus the project's own pinned pytest versions, runs its test
    suite.
-2. **`service-tests`** — a 10-way matrix, one job per service
+3. **`service-tests`** — a 10-way matrix, one job per service
    (`fail-fast: false`, so one service's failure doesn't cancel the
    other nine). Each job: brings up real Postgres + Redis + RabbitMQ +
    MinIO, installs that service's `requirements.txt` **from inside the
@@ -100,7 +109,7 @@ interpolations (verify with `docker compose <files> config --variables`):
 | Variable | Where | Required? | CI value source |
 | --- | --- | --- | --- |
 | `MINIO_ROOT_PASSWORD` | `docker-compose.yml` → `minio` | **Required** (`${VAR:?}`) | workflow-level `env:` in `ci.yml` (throwaway CI-only value) |
-| `NGINX_HTTP_PORT` | `docker-compose.yml` → `nginx` | Optional (`:-8010`) | default; nginx never starts in CI |
+| `NGINX_HTTP_PORT` | `docker-compose.yml` → `nginx` | Optional (`:-8010`) | default; the Compose nginx never starts in CI (the `nginx-config` job runs its own) |
 
 `MINIO_ROOT_PASSWORD` normally comes from the gitignored root `.env`
 (see `.env.example`), which a clean runner never has. Two Compose

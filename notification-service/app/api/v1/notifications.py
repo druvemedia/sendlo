@@ -21,6 +21,7 @@ from app.api.deps import (
     get_unrestricted_user_id,
     limit_device_registration,
 )
+from app.core.notification_categories import NotificationGroup
 from app.schemas.device_token import DeviceTokenResponse, RegisterDeviceTokenRequest
 from app.schemas.in_app_notification import InAppNotificationResponse, MarkAllReadResponse, UnreadCountResponse
 from app.schemas.notification_preference import NotificationPreferenceResponse, NotificationPreferenceUpdateRequest
@@ -36,11 +37,17 @@ router = APIRouter()
 async def list_notifications(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
+    # R1: repeatable (`?category=activity&category=billing`); any of them matches. Omitted: every notification.
+    category: list[NotificationGroup] | None = Query(default=None),
+    unread_only: bool = Query(default=False),
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: InAppNotificationService = Depends(get_in_app_notification_service),
 ) -> dict:
-    items, total = await service.list_notifications(user_id=user_id, offset=(page - 1) * page_size, limit=page_size)
-    data = [InAppNotificationResponse.model_validate(item).model_dump(mode="json") for item in items]
+    items, total = await service.list_notifications(
+        user_id=user_id, offset=(page - 1) * page_size, limit=page_size, groups=category, unread_only=unread_only
+    )
+    groups = await service.groups_of(items)
+    data = [InAppNotificationResponse.of(item, groups[item.id]).model_dump(mode="json") for item in items]
     return success_response(data=data, metadata=ResponseMetadata(page=page, page_size=page_size, total=total))
 
 
@@ -49,8 +56,10 @@ async def get_unread_count(
     user_id: uuid.UUID = Depends(get_current_user_id),
     service: InAppNotificationService = Depends(get_in_app_notification_service),
 ) -> dict:
-    count = await service.unread_count(user_id)
-    return success_response(data=UnreadCountResponse(unread_count=count).model_dump(mode="json"))
+    count, by_category = await service.unread_summary(user_id)
+    return success_response(
+        data=UnreadCountResponse(unread_count=count, by_category=by_category).model_dump(mode="json")
+    )
 
 
 @router.post("/read-all")
@@ -134,7 +143,10 @@ async def get_notification(
     service: InAppNotificationService = Depends(get_in_app_notification_service),
 ) -> dict:
     notification = await service.get_notification(user_id=user_id, notification_id=notification_id)
-    return success_response(data=InAppNotificationResponse.model_validate(notification).model_dump(mode="json"))
+    groups = await service.groups_of([notification])
+    return success_response(
+        data=InAppNotificationResponse.of(notification, groups[notification.id]).model_dump(mode="json")
+    )
 
 
 @router.post("/{notification_id}/read")
@@ -144,6 +156,8 @@ async def mark_read(
     service: InAppNotificationService = Depends(get_in_app_notification_service),
 ) -> dict:
     notification = await service.mark_read(user_id=user_id, notification_id=notification_id)
+    groups = await service.groups_of([notification])
     return success_response(
-        data=InAppNotificationResponse.model_validate(notification).model_dump(mode="json"), message="Marked read"
+        data=InAppNotificationResponse.of(notification, groups[notification.id]).model_dump(mode="json"),
+        message="Marked read",
     )

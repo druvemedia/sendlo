@@ -62,6 +62,45 @@ env:
   MINIO_ROOT_PASSWORD: ci-only-throwaway-minio-password
 
 jobs:
+  # The repository's own infra/nginx config, run by a real Nginx (the image
+  # docker-compose uses): `nginx -t`, WebSocket routing (both realtime
+  # streams, and each whole realtime namespace with mistyped stream URLs),
+  # REST routing, and that no secret in a URL reaches a log. The
+  # same Docker-based tests skip inside the auth-service job, which never
+  # pulls these images; here a skip is a failure (NGINX_TESTS_REQUIRED). No
+  # service, database or secret is involved: every upstream is a stand-in.
+  nginx-config:
+    name: nginx config tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Pull Nginx and the stand-in image
+        run: |
+          docker pull nginx:1.27-alpine
+          docker pull python:3.13-slim
+          docker image inspect --format '{{index .RepoDigests 0}}' nginx:1.27-alpine python:3.13-slim
+          docker run --rm nginx:1.27-alpine nginx -v
+
+      - name: Install test dependencies
+        run: pip install "pytest>=8.3.3" "httpx>=0.27.2"
+
+      # --noconftest: auth-service's conftest needs the service's own
+      # dependencies and database, which none of these tests use.
+      - name: Run Nginx tests
+        working-directory: auth-service
+        env:
+          NGINX_TESTS_REQUIRED: "1"
+        run: >-
+          pytest --noconftest -p no:cacheprovider -rA
+          tests/test_nginx_log_privacy.py tests/test_nginx_websocket_routing.py
+          tests/test_nginx_whatsapp_realtime.py
+
   shared-lib-tests:
     name: shared-lib tests
     runs-on: ubuntu-latest

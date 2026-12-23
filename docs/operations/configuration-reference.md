@@ -670,6 +670,15 @@ Source: [`notification-service/app/core/config.py`](../../notification-service/a
 | `NOTIFICATION_RETENTION_BATCH_SIZE` | int | `500` |  | yes |
 | `NOTIFICATION_RETENTION_MAX_BATCHES_PER_TICK` | int | `20` |  | yes |
 | `NOTIFICATION_RETENTION_POLL_INTERVAL_SECONDS` | int | `3600` |  | yes |
+| `NOTIFICATIONS_REALTIME_ENABLED` | bool | `false` |  | yes |
+| `NOTIFICATIONS_REALTIME_TICKET_TTL_SECONDS` | int (5–120) | `30` |  | yes |
+| `NOTIFICATIONS_REALTIME_TICKET_RATE_LIMIT_PER_MINUTE` | int (1–600) | `20` |  | yes |
+| `NOTIFICATIONS_REALTIME_HEARTBEAT_SECONDS` | int (5–120) | `25` |  | yes |
+| `NOTIFICATIONS_REALTIME_MAX_CONNECTION_SECONDS` | int (60–3500) | `3300` |  | yes |
+| `NOTIFICATIONS_REALTIME_MAX_CONNECTIONS_PER_USER` | int (1–50) | `5` |  | yes |
+| `NOTIFICATIONS_REALTIME_SEND_TIMEOUT_SECONDS` | float | `10.0` |  | yes |
+| `NOTIFICATIONS_REALTIME_PUBLISH_TIMEOUT_SECONDS` | float | `1.0` |  | yes |
+| `NOTIFICATIONS_REALTIME_PUBLISH_COOLDOWN_SECONDS` | float | `30.0` |  | yes |
 
 ### `payment-service` — 19 service-specific settings (2 absent from `.env.example`)
 

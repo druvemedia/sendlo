@@ -29,6 +29,8 @@ from app.core.account_restriction import restriction_gate
 from app.core.config import get_settings
 from app.db.session import database
 from app.models.enums import Channel
+from app.services.delivery_dispatch_service import DeliveryDispatchService
+from app.services.notification_realtime import get_realtime_publisher
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 
@@ -38,6 +40,18 @@ logger = get_logger("notification-service.notification_dispatch_worker")
 # Extend this tuple, not the dispatch logic itself, when a new channel's
 # provider lands.
 _DISPATCHABLE_CHANNELS = (Channel.EMAIL, Channel.IN_APP, Channel.PUSH)
+
+
+async def _announce_created(service: DeliveryDispatchService) -> None:
+    """R2: tells the recipients' open sockets about the in-app rows the transaction just committed. Best effort and
+    never raises (the publisher logs and pauses on Redis trouble); with `NOTIFICATIONS_REALTIME_ENABLED` off it does
+    nothing at all."""
+    publisher = get_realtime_publisher()
+    for user_id, notification_id in service.take_created_in_app():
+        try:
+            await publisher.notification_created(user_id=user_id, notification_id=notification_id)
+        except Exception as exc:  # noqa: BLE001 - defence in depth; the row is committed and polling will show it
+            logger.warning("notification_dispatch_worker.announce_failed", extra={"error_type": type(exc).__name__})
 
 
 async def _dispatch_channel(channel: Channel, *, batch_size: int, restricted: set[str] | None) -> int:
@@ -56,6 +70,8 @@ async def _dispatch_channel(channel: Channel, *, batch_size: int, restricted: se
                 claimed_id = delivery.id
                 seen.add(claimed_id)
                 await service.dispatch_claimed(delivery)
+            # The session has committed (leaving `session_scope` without an error): announce what it wrote.
+            await _announce_created(service)
         except Exception as exc:  # noqa: BLE001 - isolate one row; it is quarantined below
             if claimed_id is None:
                 # Claiming itself failed (database trouble): stop this channel for this tick.
