@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 import uuid
 from unittest.mock import AsyncMock
 
@@ -143,6 +144,75 @@ async def test_message_is_kept_when_the_retry_copy_cannot_be_published(broker, m
     await _until(lambda: len(calls) == 2)  # handed back to the broker and redelivered, not lost
     await asyncio.sleep(0.2)
     assert await _dead_letter(broker, name) is None
+
+
+# A consumer that dies (no cleanup, no connection close) once the broker has confirmed the retry copy, before the ack.
+_CRASHING_CONSUMER = """
+import asyncio, os, sys
+import aio_pika
+from sendlo_shared.rabbitmq import RabbitMQClient, RetryPolicy, dead_letter_queue_arguments
+
+url, exchange, name = sys.argv[1:]
+publish = aio_pika.Exchange.publish
+
+async def publish_then_die(self, message, routing_key, **kwargs):
+    await publish(self, message, routing_key, **kwargs)
+    if routing_key.startswith(name + ".retry."):
+        os._exit(9)
+
+aio_pika.Exchange.publish = publish_then_die
+
+async def handler(payload, correlation_id):
+    raise ConnectionError("database is away")
+
+async def main():
+    client = RabbitMQClient(url)
+    await client.connect()
+    await client.consume(
+        queue_name=name, handler=handler, exchange_name=exchange, routing_keys=[name],
+        queue_arguments=dead_letter_queue_arguments(dead_letter_routing_key=name + ".dead"),
+        retry_policy=RetryPolicy(delays_seconds=(0.1, 0.2), is_transient=lambda exc: True),
+    )
+    await asyncio.sleep(30)
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.asyncio
+async def test_crash_between_the_confirmed_retry_copy_and_the_ack_duplicates_but_never_loses(broker):
+    """At-least-once: the original comes back beside its copy, so handlers must be idempotent. Nothing is lost."""
+    name = f"test-retry-{uuid.uuid4().hex[:8]}"
+    arguments = dead_letter_queue_arguments(dead_letter_routing_key=f"{name}.dead")
+    leftovers = (name, f"{name}.dlq", *(retry_queue_name(name, d) for d in POLICY.delays_seconds))
+    crashing = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", _CRASHING_CONSUMER, get_base_settings().rabbitmq_url, EXCHANGE, name
+    )
+    try:
+        await declare_dead_letter_queue(broker, queue_name=name, routing_key=f"{name}.dead")
+        queue = await broker.declare_queue(name, arguments=arguments)
+        await queue.bind(await broker.declare_exchange(EXCHANGE), routing_key=name)
+        await broker.publish(exchange_name=EXCHANGE, routing_key=name, payload={"n": 8}, correlation_id="c-8")
+        assert await asyncio.wait_for(crashing.wait(), 25) == 9  # it died exactly where intended
+
+        calls = []
+
+        async def handler(payload, correlation_id):
+            calls.append((payload, correlation_id))
+
+        await broker.consume(queue_name=name, handler=handler, exchange_name=EXCHANGE, routing_keys=[name],
+                             queue_arguments=arguments, retry_policy=POLICY)
+        await _until(lambda: len(calls) >= 2)
+        await asyncio.sleep(0.5)
+
+        assert calls == [({"n": 8}, "c-8")] * 2  # the original and one copy: no loss, no multiplication
+        assert await _dead_letter(broker, name) is None
+    finally:
+        if crashing.returncode is None:
+            crashing.kill()
+            await crashing.wait()
+        for leftover in leftovers:
+            await broker.channel.queue_delete(leftover)
 
 
 @pytest.mark.asyncio
