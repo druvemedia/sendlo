@@ -49,6 +49,7 @@ from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import utcnow
+from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep, until_shutdown
 
 logger = get_logger("instagram-service.media_url_refresh_worker")
 
@@ -118,7 +119,7 @@ async def run_once(*, settings: Settings | None = None) -> int:
         # Cache account lookups within this pass — a batch commonly
         # contains many items from the same account.
         accounts_by_id: dict[uuid.UUID, InstagramAccount | None] = {}
-        for media in due_media:
+        for media in until_shutdown(due_media):
             account = accounts_by_id.get(media.instagram_account_id)
             if account is None:
                 account = await account_repo.get_by_id(media.instagram_account_id)
@@ -160,10 +161,10 @@ async def run_forever() -> None:
     )
 
     try:
-        while True:
+        while not shutdown_requested():
             processed = await run_once(settings=settings)
             if processed == 0:
-                await asyncio.sleep(settings.media_url_refresh_poll_interval_seconds)
+                await shutdown_sleep(settings.media_url_refresh_poll_interval_seconds)
     finally:
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -173,4 +174,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

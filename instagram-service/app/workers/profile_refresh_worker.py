@@ -40,6 +40,7 @@ from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import utcnow
+from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep, until_shutdown
 
 logger = get_logger("instagram-service.profile_refresh_worker")
 
@@ -109,7 +110,7 @@ async def run_once(*, settings: Settings | None = None) -> int:
         due_accounts = await account_repo.get_by_profile_refresh_due(cutoff)
 
         attempted = 0
-        for account in due_accounts:
+        for account in until_shutdown(due_accounts):
             if str(account.user_id) in restricted:
                 logger.info("profile_refresh.skipped_account_restricted", extra={"instagram_account_id": str(account.id)})
                 continue
@@ -131,10 +132,10 @@ async def run_forever() -> None:
     )
 
     try:
-        while True:
+        while not shutdown_requested():
             processed = await run_once(settings=settings)
             if processed == 0:
-                await asyncio.sleep(settings.profile_refresh_poll_interval_seconds)
+                await shutdown_sleep(settings.profile_refresh_poll_interval_seconds)
     finally:
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -145,4 +146,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

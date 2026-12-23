@@ -33,6 +33,7 @@ from app.services.delivery_dispatch_service import DeliveryDispatchService
 from app.services.notification_realtime import get_realtime_publisher
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep
 
 logger = get_logger("notification-service.notification_dispatch_worker")
 
@@ -59,7 +60,7 @@ async def _dispatch_channel(channel: Channel, *, batch_size: int, restricted: se
     Returns how many rows were handled (sent, retried, failed or quarantined)."""
     handled = 0
     seen: set = set()  # rows handled this tick; a row left PENDING is not claimed again until the next tick
-    while handled < batch_size:
+    while handled < batch_size and not shutdown_requested():
         claimed_id = None
         try:
             async with database.session_scope() as session:
@@ -135,7 +136,7 @@ async def run_forever() -> None:
     )
     heartbeat_task = asyncio.create_task(run_heartbeat())
     try:
-        while True:
+        while not shutdown_requested():
             try:
                 dispatched = await _dispatch_tick(batch_size=settings.notification_dispatch_batch_size)
             except Exception as exc:  # noqa: BLE001 - a failed tick (e.g. restriction lookup) must not kill the worker
@@ -143,7 +144,7 @@ async def run_forever() -> None:
                 dispatched = 0
             if dispatched:
                 logger.info("notification_dispatch_worker.tick", extra={"dispatched": dispatched})
-            await asyncio.sleep(settings.notification_dispatch_poll_interval_seconds)
+            await shutdown_sleep(settings.notification_dispatch_poll_interval_seconds)
     finally:
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -152,4 +153,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

@@ -33,6 +33,7 @@ from sendlo_shared.rabbitmq import (
     get_dead_letter_queue_depth,
 )
 from sendlo_shared.templates import TemplateRenderer
+from sendlo_shared.worker_shutdown import run_worker, serve_until_shutdown
 
 logger = get_logger("automation-service.comment_consumer")
 
@@ -104,11 +105,14 @@ async def run_forever() -> None:
             routing_keys=["comment.received"],
             handler=handle_comment_received,
             queue_arguments=dead_letter_queue_arguments(dead_letter_routing_key=DEAD_LETTER_ROUTING_KEY),
+            # A match reserves plan quota and publishes `automation.matched`, which leads to a DM. Handling a cut-off
+            # one again could do both twice, so it goes to the dead-letter queue.
+            requeue_interrupted=False,
         )
         # `consume()` registers the callback and returns immediately (aio-pika
         # delivers messages via the connection's own I/O loop) — keep the
         # process alive for as long as the connection is.
-        await asyncio.Event().wait()
+        await serve_until_shutdown(rabbitmq_client)
     finally:
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -119,4 +123,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

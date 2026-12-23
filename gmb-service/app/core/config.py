@@ -7,8 +7,8 @@ and API credentials. All values are sourced from environment variables /
 
 from functools import lru_cache
 
-from pydantic import Field, SecretStr, field_validator
-from sendlo_shared.config import BaseServiceSettings
+from pydantic import Field, SecretStr, field_validator, model_validator
+from sendlo_shared.config import BaseServiceSettings, reject_example_secrets
 
 
 class Settings(BaseServiceSettings):
@@ -914,6 +914,14 @@ class Settings(BaseServiceSettings):
     review_service_config_refresh_failure_cooldown_seconds: float = Field(
         default=5.0, alias="REVIEW_SERVICE_CONFIG_REFRESH_FAILURE_COOLDOWN_SECONDS", gt=0
     )
+
+    @model_validator(mode="after")
+    def _reject_example_secrets_in_production(self) -> "Settings":
+        """API, workers and migrations all load these settings, so none of them starts with a published secret."""
+        reject_example_secrets(
+            self, "jwt_secret_key", "admin_service_credential", "token_encryption_key", "minio_secret_key"
+        )
+        return self
 
 
 @lru_cache

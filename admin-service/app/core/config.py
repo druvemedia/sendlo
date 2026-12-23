@@ -18,8 +18,8 @@ Phase 0 audit's Section M.
 
 from functools import lru_cache
 
-from pydantic import Field
-from sendlo_shared.config import BaseServiceSettings
+from pydantic import Field, model_validator
+from sendlo_shared.config import BaseServiceSettings, reject_example_secrets
 
 
 class Settings(BaseServiceSettings):
@@ -124,6 +124,12 @@ class Settings(BaseServiceSettings):
     account_deletion_heartbeat_stale_seconds: int = Field(
         default=300, alias="ACCOUNT_DELETION_HEARTBEAT_STALE_SECONDS"
     )
+
+    @model_validator(mode="after")
+    def _reject_example_secrets_in_production(self) -> "Settings":
+        """API, workers and migrations all load these settings, so none of them starts with a published secret."""
+        reject_example_secrets(self, "jwt_secret_key", "admin_service_credential", "admin_bootstrap_secret")
+        return self
 
 
 @lru_cache

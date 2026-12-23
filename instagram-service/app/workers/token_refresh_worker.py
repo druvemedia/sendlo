@@ -54,6 +54,7 @@ from sendlo_shared.event_bus import InstagramStatusChangedEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
+from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep, until_shutdown
 
 logger = get_logger("instagram-service.token_refresh_worker")
 
@@ -290,7 +291,7 @@ async def run_once(*, settings: Settings | None = None) -> int:
         due = await InstagramAccountRepository(session).list_token_refresh_due(cutoff)
 
     attempted = consecutive_failures = 0
-    for account_id, user_id in due:
+    for account_id, user_id in until_shutdown(due):
         if str(user_id) in restricted:
             logger.info("token_refresh.skipped_account_restricted", extra={"instagram_account_id": str(account_id)})
             continue
@@ -333,11 +334,11 @@ async def run_forever() -> None:
     )
 
     try:
-        while True:
+        while not shutdown_requested():
             # Always sleeps: a pass covers every due account, and what failed
             # or was left out must not be tried again right away.
             await run_once(settings=settings)
-            await asyncio.sleep(settings.token_refresh_poll_interval_seconds)
+            await shutdown_sleep(settings.token_refresh_poll_interval_seconds)
     finally:
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -349,4 +350,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)
