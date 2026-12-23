@@ -33,6 +33,7 @@ from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
 from app.services.account_cache import reconcile_account_cache
 from app.services.conversation_service import ConversationService
+from app.services.readiness import INBOUND_CONSUMER, reporting_health
 from app.services.transient_errors import is_transient_error
 from sendlo_shared.event_bus import BaseEvent, WhatsAppMessageReceivedEvent, WhatsAppMessageStatusEvent
 from sendlo_shared.health import run_heartbeat
@@ -117,7 +118,7 @@ async def run_forever() -> None:
     logger.info("whatsapp_inbound_consumer.started", extra={"queue": settings.whatsapp_inbound_queue})
     heartbeat_task = asyncio.create_task(
         run_heartbeat(
-            is_healthy=rabbitmq_client.check_connection,
+            is_healthy=reporting_health(INBOUND_CONSUMER, rabbitmq_client.check_connection, redis_client),
             dlq_check=lambda: _log_whatsapp_inbound_dlq_depth(settings),
         )
     )

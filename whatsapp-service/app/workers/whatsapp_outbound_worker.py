@@ -84,6 +84,7 @@ happens next: nothing, in this phase).
 
 import asyncio
 import contextlib
+import time
 import uuid
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
@@ -109,6 +110,7 @@ from app.repositories.whatsapp_outbound_send_repository import (
     parse_failure_category,
 )
 from app.services.conversation_service import ConversationService
+from app.services.readiness import OUTBOUND_WORKER, reporting_health
 from app.services.whatsapp_client import (
     PERMANENT_ERROR_CODES,
     RATE_LIMIT_ERROR_CODES,
@@ -317,6 +319,23 @@ async def _persist_outcome_with_retry(
     return _PersistAttemptResult(row=None, exhausted=True)
 
 
+# Longer than one item can take: the Meta call has a 15 s limit for each of its phases.
+_STALL_THRESHOLD_SECONDS = 180.0
+_last_progress = time.monotonic()
+
+
+def _mark_progress() -> None:
+    global _last_progress
+    _last_progress = time.monotonic()
+
+
+async def _is_healthy() -> bool:
+    """The database answers and the loop is moving. Without the second part a hung pass would look healthy."""
+    if time.monotonic() - _last_progress > _STALL_THRESHOLD_SECONDS:
+        return False
+    return await database.check_connection()
+
+
 async def _safe_item(
     coro: Coroutine[Any, Any, bool], *, operation: str, outbound_send_id: uuid.UUID
 ) -> bool:
@@ -339,6 +358,7 @@ async def _safe_item(
     Never logs `text_body`, access tokens, or any credential — only
     identifiers and the exception's class name.
     """
+    _mark_progress()
     try:
         return await coro
     except Exception as exc:  # noqa: BLE001 - must never abort the batch or crash the worker
@@ -968,7 +988,9 @@ async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.whatsapp-outbound-worker", settings.log_level)
 
-    heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=database.check_connection))
+    heartbeat_task = asyncio.create_task(
+        run_heartbeat(is_healthy=reporting_health(OUTBOUND_WORKER, _is_healthy, redis_client))
+    )
     logger.info(
         "whatsapp_outbound_worker.started",
         extra={"poll_interval": settings.whatsapp_outbound_poll_interval_seconds},
@@ -976,6 +998,7 @@ async def run_forever() -> None:
 
     try:
         while True:
+            _mark_progress()
             processed = await run_once(settings=settings)
             if processed == 0:
                 await asyncio.sleep(settings.whatsapp_outbound_poll_interval_seconds)
