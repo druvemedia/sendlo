@@ -136,6 +136,12 @@ def _instagram_label(username: str | None) -> str:
     return f"@{username}" if username else "Your Instagram account"
 
 
+def payment_deadline(grace_until: datetime | None) -> str:
+    """Completes "Pay ... to keep your paid features". No deadline means the subscription had no period end,
+    and its entitlement already failed closed (payment-service `_entitlement_event`)."""
+    return f"by {format_date(grace_until)}" if grace_until is not None else "now"
+
+
 # ------------------------------------------------------------------------------------------------ extractors
 _Extractor = Callable[[BaseEvent, Settings], dict]
 
@@ -162,6 +168,10 @@ EVENT_EXTRACTORS: dict[str, _Extractor] = {
     "subscription.renewed": lambda e, s: {"plan_name": e.plan_name, "amount": format_amount(e.amount, e.currency)},
     "subscription.cancelled": lambda e, s: {"plan_name": e.plan_name},
     "subscription.expired": lambda e, s: {"plan_name": e.plan_name},
+    "subscription.past_due": lambda e, s: {
+        "plan_name": e.plan_name, "amount": format_amount(e.amount, e.currency),
+        "payment_deadline": payment_deadline(e.grace_until),
+    },
     "trial.started": lambda e, s: {"trial_end": format_date(e.trial_end)},
 }
 
@@ -188,6 +198,9 @@ EVENT_GATES: dict[str, _Gate] = {
     "payment.succeeded": lambda e, now: e.subscription_id is None,
     "subscription.cancelled": lambda e, now: e.previous_status in SUBSCRIPTION_HELD_STATES,
     "subscription.expired": lambda e, now: e.previous_status in SUBSCRIPTION_HELD_STATES,
+    # payment-service publishes it only on entering PAST_DUE from a plan the user held; anything else is not a
+    # renewal the user owes.
+    "subscription.past_due": lambda e, now: e.previous_status in {"ACTIVE", "TRIAL"},
 }
 
 
@@ -248,4 +261,10 @@ COLLAPSE_KEYS: dict[str, Callable[[BaseEvent], str]] = {
     "account_security_alert": lambda e: collapse_key("security", e.action, ten_minute_bucket(e.occurred_at)),
     # Retries of one checkout order: one notification per payment row.
     "payment_failed": lambda e: collapse_key("payment_failed", e.payment_id or e.provider_order_id or e.event_id),
+    # One per subscription per billing period: a redelivery, or the same transition published again after a
+    # subscription_worker pass was retried, carries a new event id but the same period.
+    "subscription_past_due": lambda e: collapse_key(
+        "subscription_past_due", e.subscription_id,
+        _utc(e.current_period_end).isoformat() if e.current_period_end is not None else e.event_id,
+    ),
 }

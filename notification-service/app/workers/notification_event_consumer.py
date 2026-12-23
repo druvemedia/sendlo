@@ -56,6 +56,7 @@ ROUTING_KEYS = [
     "subscription.renewed",
     "subscription.cancelled",
     "subscription.expired",
+    "subscription.past_due",
     "trial.started",
     "trial.ended",
     # Unified Notifications Phase 1 (gmb-service). High-volume events (comments, DMs, automation matches) are

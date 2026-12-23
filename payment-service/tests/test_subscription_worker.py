@@ -290,7 +290,7 @@ async def test_manual_active_period_ended_enters_grace():
         current_period_end=datetime.now(timezone.utc) - timedelta(hours=1),
     )
 
-    observer, received = await _bind_observer(["entitlement.changed"])
+    observer, received = await _bind_observer(["entitlement.changed", "subscription.past_due"])
     touched = await subscription_worker.run_once(settings=get_settings())
     await asyncio.sleep(0.5)
 
@@ -300,6 +300,11 @@ async def test_manual_active_period_ended_enters_grace():
         assert refreshed.status == SubscriptionStatus.PAST_DUE
         assert refreshed.grace_until is not None
     assert any(e.event_name == "entitlement.changed" and e.subscription_active is True for e in received)
+    # Unified Notifications: the owner can be told the MANUAL renewal is due.
+    ours = [e for e in received if e.subscription_id == str(subscription.id)]
+    assert [e.event_name for e in ours] == ["entitlement.changed", "subscription.past_due"]
+    assert ours[1].renewal_mode == "MANUAL" and ours[1].previous_status == "ACTIVE"
+    assert ours[1].grace_until == refreshed.grace_until
     await observer.close()
 
 
