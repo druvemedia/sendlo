@@ -89,7 +89,8 @@ A repeated message is stored once. Held messages are inbound only: they never cr
 - `WHATSAPP_HELD_RETENTION_DAYS` changes the period, from 1 to 90. The service refuses a higher value.
 
 Deleting a user's data also deletes held messages and unsubscribes the WABA, unless another Sendlo user has a number in
-it. A failing unsubscribe does not block the deletion.
+it. A failing unsubscribe does not block the deletion. All calls to Meta in one deletion share 30 seconds;
+admin-service allows 120 seconds for the whole step.
 
 ### 3.3 Send limits
 
@@ -168,13 +169,31 @@ that *arrived* after the last read, because late deliveries would otherwise be m
 
 ## 5. Database
 
-All three migrations only add things.
+All four migrations only add things.
 
 | Service | Revision | Change |
 |---|---|---|
 | whatsapp-service | `a9b4d7e2c6f1` (after `f6a2c4d8b7e3`) | 7 columns on `whatsapp_accounts`; table `send_limit_settings` |
-| webhook-service | `c3d8a6f1e2b7` (after `b7f2a5c8e913`) | Status `HELD`; column `events.held_for_account_id` with a partial index |
+| webhook-service | `c3d8a6f1e2b7` (after `b7f2a5c8e913`) | Status `HELD`; column `events.held_for_account_id` |
 | webhook-service | `d4e9b7f2a6c8` (after `c3d8a6f1e2b7`) | Status `EXPIRED` |
+| webhook-service | `e6a1c9d4f3b7` (after `d4e9b7f2a6c8`) | Partial index on `events.held_for_account_id`, built `CONCURRENTLY` |
+
+**Locks on `webhook.events`.** Every webhook is stored in this table, Instagram's included.
+
+- `c3d8a6f1e2b7` adds a column, which takes an `ACCESS EXCLUSIVE` lock: it blocks reads **and** writes. The change itself
+  is brief, but the migration must first wait for every open transaction on the table, and new queries queue behind it.
+  It therefore gives up after 5 s. Nothing has been applied then; find the open transaction and run the upgrade again.
+- `e6a1c9d4f3b7` builds the index while events are read and stored. It waits for older transactions, without blocking
+  anyone. If it is interrupted, PostgreSQL keeps an unused `INVALID` index; running the upgrade again replaces it.
+- An earlier version of `c3d8a6f1e2b7` built the index in the same transaction, so both locks lasted for the whole
+  build. It was never released. A database that already ran it upgrades normally.
+
+| Longest wait of a read or write, measured locally | Earlier version | Now |
+|---|---|---|
+| 1.2 million events, 1.3 GB, all in memory | 369 ms, growing with the table | 23 ms |
+| Another transaction kept open for about 12 s | 10.3 s, without a limit | 5.0 s, then the migration gives up |
+
+These are times from a development PC. The size of the production table has not been checked.
 
 Existing accounts start as `UNKNOWN` and are checked in the worker's first passes once the app id and secret are set.
 
@@ -264,13 +283,14 @@ found a missing import that stopped webhook-service from starting; Python 3.14 o
 
 | Suite | Result | Compared with WA-2 |
 |---|---|---|
-| whatsapp-service | **609 passed** | 535 before |
-| webhook-service, including Instagram webhooks | **175 passed** | 142 before; 163 before the fixes in §3.5 |
+| whatsapp-service | **610 passed** | 535 before |
+| webhook-service, including Instagram webhooks | **179 passed** | 142 before; includes 4 migration tests on temporary databases |
 | instagram-service | **623 passed** | Same |
 | gmb-service, full | 5,697 passed, 10 failed, 73 skipped | Same 10 failures, also on unmodified `main` ¹ |
-| shared-lib | 650 passed, 2 failed | Same 2 failures ¹ |
+| shared-lib | 651 passed, 2 failed | Same 2 failures ¹ |
 | Migrations of both services | Upgrade passes, `alembic check` finds no difference | whatsapp also downgraded and upgraded again |
-| analytics, admin, automation, notification, payment, usage, review, auth | Not run | None of their code, and no shared code, changed |
+| admin-service, account deletion | 265 passed | Only the four test files of this feature that run without other services |
+| analytics, automation, notification, payment, usage, review, auth | Not run locally; see CI | None of their code changed |
 
 1. They need Linux signals, the `minio` host, time-zone support or an unreachable Redis, none of which this PC offers.
 
@@ -345,7 +365,7 @@ The table above shows the results of this repeated run.
 - [ ] A test WABA with a test number, and a phone that can write to it
 - [ ] A system user token of the test app with both permissions, and a second token from a different app
 - [ ] `META_APP_ID`, `META_APP_SECRET`, `META_VERIFY_TOKEN` of the test app; the `messages` field switched on
-- [ ] All three migrations applied; `GET /health/ready` answers `200`
+- [ ] All four migrations applied; `GET /health/ready` answers `200`
 
 | # | Step | Pass if |
 |---|---|---|
@@ -370,7 +390,7 @@ Record Meta's real answers, without personal content, and compare them with `wha
 
 Every step needs separate approval, and the WA-2 steps come first.
 
-1. Back up the database. Run the three migrations.
+1. Back up the database. Run the four migrations. If webhook-service's upgrade reports a lock timeout, run it again (§5).
 2. Deploy whatsapp-service (API and both workers), then webhook-service (API and `outbox-worker`).
 3. Check `/health/ready`. Without the new settings, connecting works as before.
 4. Set `META_APP_ID` and `META_APP_SECRET` for whatsapp-service and restart it. Existing accounts are then checked and

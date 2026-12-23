@@ -85,7 +85,7 @@ Migration heads at `ee0f90d` (parsed from `alembic/versions/*.py`; every service
 | payment-service | 12 | `a4c8e1f9d372` |
 | review-service | 16 | `b5d8f2a91c47` |
 | usage-service | 1 | `a1f4c8e2b6d3` |
-| webhook-service | 9 | `d4e9b7f2a6c8` (WA-3, 2026-12-23) |
+| webhook-service | 10 | `e6a1c9d4f3b7` (WA-3, 2026-12-23; builds an index `CONCURRENTLY`, so run it again if it is interrupted) |
 | whatsapp-service | 9 | `a9b4d7e2c6f1` (WA-3, 2026-12-23) |
 
 `whatsapp-service` creates its own schema before Alembic starts (WA-2), so `alembic upgrade head` also works on a
