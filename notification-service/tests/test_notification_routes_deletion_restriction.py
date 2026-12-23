@@ -48,6 +48,10 @@ OPEN_WRITES: dict[tuple[str, str], str] = {
     ("DELETE", "/api/v1/notifications/device-tokens/{device_token_id}"): "cleanup: unregisters a push device",
     ("POST", "/api/v1/notifications/read-all"): "marks existing in-app rows read; creates nothing, sends nothing",
     ("POST", "/api/v1/notifications/{notification_id}/read"): "marks one existing row read; creates nothing",
+    ("POST", "/api/v1/notifications/realtime/ticket"): (
+        "R2: a 30 s single-use Redis ticket for a read-only signal stream; no user-owned record, nothing sent "
+        "(reading notifications stays open to a restricted account)"
+    ),
 }
 
 #: Paths outside this contract (not user-JWT routes): none

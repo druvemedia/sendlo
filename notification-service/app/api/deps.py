@@ -49,6 +49,7 @@ from app.services.in_app_notification_service import InAppNotificationService
 from app.services.notification_campaign_service import NotificationCampaignService
 from app.services.notification_delivery_service import NotificationDeliveryService
 from app.services.notification_preference_service import NotificationPreferenceService
+from app.services.notification_realtime import get_realtime_publisher
 from app.services.notification_rule_service import NotificationRuleService
 from app.services.notification_template_service import NotificationTemplateService
 from app.services.rules_engine_service import RulesEngineService
@@ -179,7 +180,11 @@ async def limit_device_registration(user_id: uuid.UUID = Depends(get_unrestricte
 
 
 def get_in_app_notification_service(db: AsyncSession = Depends(get_db)) -> InAppNotificationService:
-    return InAppNotificationService(in_app_repo=InAppNotificationRepository(db))
+    # R2: the publisher is a no-op while NOTIFICATIONS_REALTIME_ENABLED is off; when on, a read change is committed
+    # with `db.commit` and then announced (see `InAppNotificationService.__init__`).
+    return InAppNotificationService(
+        in_app_repo=InAppNotificationRepository(db), realtime=get_realtime_publisher(), commit=db.commit
+    )
 
 
 def get_notification_preference_service(db: AsyncSession = Depends(get_db)) -> NotificationPreferenceService:
