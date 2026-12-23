@@ -331,7 +331,9 @@ def test_the_exact_stream_location_still_wins(nginx, log):
         mistyped.sock.close()
     access, errors = log(2)
     assert sorted(LINE.match(line)["uri"] for line in access) == sorted([f"{STREAM}?<redacted>", f"{STREAM}/?<redacted>"])
-    assert errors == []
+    # Over 35 s the resolver re-resolves every upstream and reports the ones this network lacks (`minio could not
+    # be resolved`): lines about no request. None may be about a request.
+    assert [error for error in errors if "request:" in error] == [], errors
     assert_clean(access, errors)
 
 
