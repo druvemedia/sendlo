@@ -78,6 +78,18 @@ class Settings(BaseServiceSettings):
         default=60.0, gt=0, alias="WHATSAPP_ACCOUNT_CACHE_RECONCILE_INTERVAL_SECONDS"
     )
 
+    # --- Send limits (WA-2, `app/services/send_limits.py`) ---
+    # Abuse ceilings for new replies; 0 turns a limit off.
+    whatsapp_send_limit_per_conversation_per_minute: int = Field(
+        default=20, ge=0, alias="WHATSAPP_SEND_LIMIT_PER_CONVERSATION_PER_MINUTE"
+    )
+    whatsapp_send_limit_per_user_per_minute: int = Field(
+        default=60, ge=0, alias="WHATSAPP_SEND_LIMIT_PER_USER_PER_MINUTE"
+    )
+    whatsapp_send_limit_per_number_per_day: int = Field(
+        default=5000, ge=0, alias="WHATSAPP_SEND_LIMIT_PER_NUMBER_PER_DAY"
+    )
+
     # --- Outbound send worker (H3-3) ---
     # Same names/defaults as webhook-service's OUTBOX_POLL_INTERVAL_SECONDS/
     # OUTBOX_BATCH_SIZE and instagram-service's DELIVERY_POLL_INTERVAL_SECONDS/
