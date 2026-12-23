@@ -1,0 +1,52 @@
+{
+  "notification_key": "subscription_past_due",
+  "category": "BILLING",
+  "rule": {
+    "notification_key": "subscription_past_due",
+    "trigger_type": "EVENT",
+    "trigger_source": "subscription.past_due",
+    "channels": ["IN_APP", "EMAIL", "PUSH"],
+    "condition": null,
+    "enabled": false
+  },
+  "templates": [
+    {
+      "channel": "IN_APP",
+      "preference_tier": "MANDATORY",
+      "name": "Subscription past due (in-app)",
+      "content": {
+        "title": "Payment due",
+        "body": "We haven't received the {{amount}} payment for your {{plan_name}} plan. Pay {{payment_deadline}} in Billing to keep your paid features.",
+        "icon": "billing",
+        "action_url": "/billing"
+      }
+    },
+    {
+      "channel": "EMAIL",
+      "preference_tier": "MANDATORY",
+      "name": "Subscription past due (email)",
+      "content": {
+        "subject": "Your Sendlo payment is due",
+        "preheader": "Pay {{payment_deadline}} to keep your paid features",
+        "blocks": [
+          {"type": "heading", "text": "Your payment is due"},
+          {"type": "text", "text": "We haven't received the {{amount}} payment for your {{plan_name}} plan. Pay {{payment_deadline}} in Billing to keep your paid features."},
+          {"type": "button", "label": "Open Billing", "url": "/billing"},
+          {"type": "divider"},
+          {"type": "footer"}
+        ]
+      }
+    },
+    {
+      "channel": "PUSH",
+      "preference_tier": "OPTIONAL",
+      "name": "Subscription past due (push)",
+      "content": {
+        "title": "Payment due",
+        "body": "Pay {{payment_deadline}} to keep your {{plan_name}} plan's paid features.",
+        "deep_link": "sendlo://billing",
+        "image_url": null
+      }
+    }
+  ]
+}

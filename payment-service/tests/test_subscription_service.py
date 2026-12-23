@@ -35,6 +35,7 @@ from sendlo_shared.event_bus import (
     SubscriptionCancelledEvent,
     SubscriptionCreatedEvent,
     SubscriptionExpiredEvent,
+    SubscriptionPastDueEvent,
     SubscriptionRenewedEvent,
     TrialEndedEvent,
     TrialStartedEvent,
@@ -280,8 +281,9 @@ async def test_mark_past_due_without_a_period_end_fails_entitlement_closed(db_se
 
     assert subscription.status == SubscriptionStatus.PAST_DUE
     assert subscription.grace_until is None
-    assert len(events) == 1
+    assert [e.event_name for e in events] == ["entitlement.changed", "subscription.past_due"]
     assert events[0].subscription_active is False
+    assert events[1].grace_until is None  # no deadline to announce: the notification says "now"
 
 
 @respx.mock
@@ -732,6 +734,122 @@ async def test_mark_past_due_sets_grace_until(db_session):
     assert events[0].subscription_active is True
 
 
+# ----------------------------------------------------------------------
+# Unified Notifications: `subscription.past_due`
+# ----------------------------------------------------------------------
+
+
+async def test_mark_past_due_publishes_past_due_after_the_entitlement_snapshot(db_session):
+    plan = await _make_plan(db_session)
+    period_end = utcnow() - timedelta(hours=2)
+    user_id = uuid.uuid4()
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(
+            user_id=user_id, plan_id=plan.id, status=SubscriptionStatus.ACTIVE, renewal_mode=RenewalMode.AUTO,
+            provider_subscription_id=f"sub_{uuid.uuid4().hex[:8]}", current_period_end=period_end,
+        )
+    )
+    service = _make_service(db_session)
+
+    events = await service.mark_past_due(provider_subscription_id=subscription.provider_subscription_id)
+
+    # Entitlement first, exactly as before this event existed.
+    assert [e.event_name for e in events] == ["entitlement.changed", "subscription.past_due"]
+    past_due = events[1]
+    assert isinstance(past_due, SubscriptionPastDueEvent)
+    assert past_due.user_id == str(user_id)
+    assert past_due.subscription_id == str(subscription.id)
+    assert past_due.plan_id == str(plan.id)
+    assert past_due.previous_status == "ACTIVE"
+    assert past_due.current_period_end == period_end
+    assert past_due.grace_until == subscription.grace_until == events[0].effective_until
+    assert (past_due.plan_name, past_due.billing_interval, past_due.amount, past_due.currency) == (
+        "Pro", "MONTHLY", 199900, "INR",
+    )
+    assert past_due.renewal_mode == "AUTO"
+
+
+async def test_a_trial_whose_first_charge_fails_reports_trial_as_previous_status(db_session):
+    plan = await _make_plan(db_session, trial_days=7)
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.TRIAL,
+            provider_subscription_id=f"sub_{uuid.uuid4().hex[:8]}", current_period_end=utcnow(),
+        )
+    )
+
+    events = await _make_service(db_session).mark_past_due(provider_subscription_id=subscription.provider_subscription_id)
+
+    past_due = next(e for e in events if isinstance(e, SubscriptionPastDueEvent))
+    assert past_due.previous_status == "TRIAL"
+
+
+async def test_a_repeated_pending_webhook_publishes_no_second_past_due(db_session):
+    plan = await _make_plan(db_session)
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE,
+            provider_subscription_id=f"sub_{uuid.uuid4().hex[:8]}", current_period_end=utcnow(),
+        )
+    )
+    service = _make_service(db_session)
+
+    first = await service.mark_past_due(provider_subscription_id=subscription.provider_subscription_id)
+    again = await service.mark_past_due(provider_subscription_id=subscription.provider_subscription_id)
+
+    assert sum(isinstance(e, SubscriptionPastDueEvent) for e in first) == 1
+    assert again == []
+
+
+@pytest.mark.parametrize("renewal_mode", [RenewalMode.AUTO, RenewalMode.MANUAL])
+async def test_a_subscription_set_to_end_at_period_end_is_never_told_payment_is_due(db_session, renewal_mode):
+    """The owner chose not to renew. If the row still reaches PAST_DUE (a charge attempted before the
+    period-end cancellation sweep ran, or that sweep failing for the row), entitlement behaves exactly as
+    before, but no `subscription.past_due` is published."""
+    plan = await _make_plan(db_session)
+    subscription = await SubscriptionRepository(db_session).create(
+        Subscription(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.ACTIVE, renewal_mode=renewal_mode,
+            provider_subscription_id=f"sub_{uuid.uuid4().hex[:8]}" if renewal_mode == RenewalMode.AUTO else None,
+            current_period_end=utcnow() - timedelta(hours=1), cancel_at_period_end=True,
+        )
+    )
+    service = _make_service(db_session)
+
+    if renewal_mode == RenewalMode.AUTO:
+        events = await service.mark_past_due(provider_subscription_id=subscription.provider_subscription_id)
+    else:
+        events = await service.enter_manual_grace(subscription)
+
+    assert subscription.status == SubscriptionStatus.PAST_DUE
+    assert [e.event_name for e in events] == ["entitlement.changed"]
+    assert events[0].subscription_active is True
+
+
+async def test_other_transitions_do_not_publish_past_due(db_session):
+    plan = await _make_plan(db_session)
+    past_due = await SubscriptionRepository(db_session).create(
+        Subscription(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.PAST_DUE, renewal_mode=RenewalMode.MANUAL,
+            grace_until=utcnow() - timedelta(minutes=1),
+        )
+    )
+    halted = await SubscriptionRepository(db_session).create(
+        Subscription(
+            user_id=uuid.uuid4(), plan_id=plan.id, status=SubscriptionStatus.PAST_DUE,
+            provider_subscription_id=f"sub_{uuid.uuid4().hex[:8]}",
+        )
+    )
+    service = _make_service(db_session)
+
+    events = [
+        *await service.mark_manual_expired_after_grace(past_due),
+        *await service.mark_expired(provider_subscription_id=halted.provider_subscription_id, expired_at=utcnow()),
+    ]
+
+    assert events and not any(isinstance(e, SubscriptionPastDueEvent) for e in events)
+
+
 async def test_mark_activated_clears_grace_until_on_reactivation(db_session):
     plan = await _make_plan(db_session)
     subscription = await SubscriptionRepository(db_session).create(
@@ -845,6 +963,14 @@ async def test_enter_manual_grace_transitions_active_to_past_due(db_session):
     assert subscription.grace_until > period_end
     entitlement = next(e for e in events if e.event_name == "entitlement.changed")
     assert entitlement.subscription_active is True  # still within grace the instant it starts
+    # Unified Notifications: the owner is told the renewal is due, after the entitlement snapshot.
+    assert [e.event_name for e in events] == ["entitlement.changed", "subscription.past_due"]
+    past_due = events[1]
+    assert past_due.previous_status == "ACTIVE"
+    assert past_due.renewal_mode == "MANUAL"
+    assert past_due.user_id == str(subscription.user_id)
+    assert past_due.current_period_end == period_end
+    assert past_due.grace_until == subscription.grace_until
 
 
 async def test_mark_manual_expired_after_grace_transitions_to_expired(db_session):
