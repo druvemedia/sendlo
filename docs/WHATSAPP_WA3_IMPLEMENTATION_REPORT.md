@@ -31,8 +31,8 @@ Nothing was pushed, merged or deployed.
 | Item | State |
 |---|---|
 | PR #14 | Open, draft, not merged; no reviews; CI green |
-| `origin/main` | `cd2b92d`. It moved after PR #14 was opened (PR #12, payment and notification) |
-| Conflicts between that `main` and WA-2 | None; no WhatsApp file was changed on `main` |
+| `origin/main` | `bd09d79`. It moved after PR #14 was opened (PR #12 and #13: payment, notification, review) |
+| Conflicts between that `main` and this branch | None. The combination has not been tested; CI will do that |
 | Merge order | WA-2 first, then this branch |
 
 PR #14, its branch and its worktree were not changed.
