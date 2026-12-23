@@ -72,6 +72,12 @@ class Settings(BaseServiceSettings):
         default=(5, 30, 120, 600, 1800, 3600), alias="WHATSAPP_INBOUND_RETRY_DELAYS_SECONDS"
     )
 
+    # How often the inbound consumer repairs missing or wrong phone-number routing entries in Redis from the
+    # database (`app/services/account_cache.py`). Must stay well below webhook-service's retry window (~2 hours).
+    whatsapp_account_cache_reconcile_interval_seconds: float = Field(
+        default=60.0, gt=0, alias="WHATSAPP_ACCOUNT_CACHE_RECONCILE_INTERVAL_SECONDS"
+    )
+
     # --- Outbound send worker (H3-3) ---
     # Same names/defaults as webhook-service's OUTBOX_POLL_INTERVAL_SECONDS/
     # OUTBOX_BATCH_SIZE and instagram-service's DELIVERY_POLL_INTERVAL_SECONDS/

@@ -25,11 +25,10 @@ from app.core.redis import redis_client
 from app.db.session import database
 from app.models.event import Event
 from app.repositories.event_repository import EventRepository
+from app.services.whatsapp_routing import resolve_whatsapp_account
 from sendlo_shared.cache import (
     InstagramAccountCacheEntry,
-    WhatsAppAccountCacheEntry,
     instagram_account_cache_key,
-    whatsapp_account_cache_key,
 )
 from sendlo_shared.constants import DEFAULT_EVENTS_EXCHANGE
 from sendlo_shared.event_bus import (
@@ -77,21 +76,6 @@ async def _resolve_account(instagram_user_id: str | None) -> InstagramAccountCac
     if cached is None:
         return None
     entry = InstagramAccountCacheEntry.model_validate(cached)
-    return entry if entry.connected else None
-
-
-async def _resolve_whatsapp_account(phone_number_id: str | None) -> WhatsAppAccountCacheEntry | None:
-    """Same shape/reasoning as `_resolve_account`, keyed by `phone_number_id`
-    instead of `instagram_user_id` — see
-    `sendlo_shared.cache.whatsapp_account`'s module docstring for why this
-    is a Redis lookup, not a synchronous call to whatsapp-service.
-    """
-    if phone_number_id is None:
-        return None
-    cached = await redis_client.get_json(whatsapp_account_cache_key(phone_number_id))
-    if cached is None:
-        return None
-    entry = WhatsAppAccountCacheEntry.model_validate(cached)
     return entry if entry.connected else None
 
 
@@ -174,17 +158,20 @@ async def _process_whatsapp_message_event(
     resolve nothing for a WhatsApp row and misreport it as an Instagram
     account-resolution failure.
     """
-    whatsapp_account = await _resolve_whatsapp_account(event.whatsapp_phone_number_id)
+    whatsapp_account, reason = await resolve_whatsapp_account(redis_client, event.whatsapp_phone_number_id)
     if whatsapp_account is None:
         # Same posture as the Instagram cache-miss branch below: not an
-        # exception, a clean "no connected account" outcome, logged with
-        # enough context to tell whether the account's cache mapping needs
-        # rebuilding rather than assuming it's transient.
+        # exception, a clean "no connected account" outcome. A missing
+        # entry is repaired by whatsapp-service within about a minute, so
+        # the next retry normally succeeds; one that still ends FAILED can
+        # be put back with `/internal/events/whatsapp/requeue`.
         await _handle_failure(
             event,
             event_repo=event_repo,
             settings=settings,
-            error=f"No connected WhatsApp account found for phone_number_id={event.whatsapp_phone_number_id!r}",
+            error=(
+                f"No connected WhatsApp account found for phone_number_id={event.whatsapp_phone_number_id!r} {reason}"
+            ),
         )
         return
 
@@ -199,7 +186,10 @@ async def _process_whatsapp_message_event(
                 message_type=event.whatsapp_message_type or "",
                 text_body=event.whatsapp_message_text,
                 message_timestamp=event.whatsapp_message_timestamp or event.created_at,
-            )
+            ),
+            # Without a bound queue (whatsapp-inbound-consumer never started) RabbitMQ would confirm and
+            # discard the event, and this row would be marked PUBLISHED.
+            require_route=True,
         )
     except Exception as exc:  # noqa: BLE001 - genuinely want to catch/record any publish failure
         logger.exception(
@@ -221,13 +211,15 @@ async def _process_whatsapp_status_event(
     (for `WhatsAppMessageStatusEvent.whatsapp_account_id`), resolved the
     identical way via `phone_number_id`.
     """
-    whatsapp_account = await _resolve_whatsapp_account(event.whatsapp_phone_number_id)
+    whatsapp_account, reason = await resolve_whatsapp_account(redis_client, event.whatsapp_phone_number_id)
     if whatsapp_account is None:
         await _handle_failure(
             event,
             event_repo=event_repo,
             settings=settings,
-            error=f"No connected WhatsApp account found for phone_number_id={event.whatsapp_phone_number_id!r}",
+            error=(
+                f"No connected WhatsApp account found for phone_number_id={event.whatsapp_phone_number_id!r} {reason}"
+            ),
         )
         return
 
@@ -240,7 +232,10 @@ async def _process_whatsapp_status_event(
                 status=event.whatsapp_status or "",
                 status_timestamp=event.whatsapp_status_timestamp or event.created_at,
                 failed_reason=event.whatsapp_failed_reason,
-            )
+            ),
+            # Without a bound queue (whatsapp-inbound-consumer never started) RabbitMQ would confirm and
+            # discard the event, and this row would be marked PUBLISHED.
+            require_route=True,
         )
     except Exception as exc:  # noqa: BLE001 - genuinely want to catch/record any publish failure
         logger.exception(

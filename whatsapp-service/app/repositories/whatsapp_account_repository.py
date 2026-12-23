@@ -9,7 +9,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.whatsapp_account import WhatsAppAccount
+from app.services.account_cache import sync_account_mapping
 from sendlo_shared.exceptions import ConflictException
+from sendlo_shared.redis import RedisClient
 
 # Covers both an actively connected number AND a previously-connected-but-
 # now-disconnected one (WA-1, C2) — the wording deliberately doesn't say
@@ -24,6 +26,14 @@ class WhatsAppAccountRepository:
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def commit(self) -> None:
+        await self._session.commit()
+
+    async def sync_routing_cache(self, account_id: uuid.UUID, redis_client: RedisClient) -> None:
+        """Copy the committed account to Redis — see `sync_account_mapping`. Commits to release its row lock."""
+        await sync_account_mapping(self._session, redis_client, account_id)
+        await self._session.commit()
 
     async def upsert_by_phone_number_id(
         self,
@@ -96,6 +106,12 @@ class WhatsAppAccountRepository:
 
     async def list_for_user(self, user_id: uuid.UUID) -> list[WhatsAppAccount]:
         stmt = select(WhatsAppAccount).where(WhatsAppAccount.user_id == user_id)
+        return list(await self._session.scalars(stmt))
+
+    async def list_locked_for_user(self, user_id: uuid.UUID) -> list[WhatsAppAccount]:
+        """For the purge: holds the rows until its commit, so a cache repair running at the same time can't write
+        back the routing entry the purge just removed."""
+        stmt = select(WhatsAppAccount).where(WhatsAppAccount.user_id == user_id).with_for_update()
         return list(await self._session.scalars(stmt))
 
     async def disconnect(self, account: WhatsAppAccount) -> None:

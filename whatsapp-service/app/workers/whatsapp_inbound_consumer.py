@@ -31,6 +31,7 @@ from app.db.session import database
 from app.repositories.conversation_message_repository import ConversationMessageRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
+from app.services.account_cache import reconcile_account_cache
 from app.services.conversation_service import ConversationService
 from app.services.transient_errors import is_transient_error
 from sendlo_shared.event_bus import BaseEvent, WhatsAppMessageReceivedEvent, WhatsAppMessageStatusEvent
@@ -92,6 +93,18 @@ async def _log_whatsapp_inbound_dlq_depth(settings) -> None:
         logger.info("dlq.depth", extra={"queue": queue, "message_count": depth})
 
 
+async def _reconcile_account_cache_forever(interval_seconds: float) -> None:
+    """Keeps webhook-service able to route messages after Redis lost data — see `app/services/account_cache.py`."""
+    while True:
+        try:
+            await reconcile_account_cache(database, redis_client)
+        except Exception as exc:  # noqa: BLE001 - database or Redis away: try again next time
+            logger.warning(
+                "whatsapp_inbound_consumer.cache_reconcile_failed", extra={"exception_type": type(exc).__name__}
+            )
+        await asyncio.sleep(interval_seconds)
+
+
 async def run_forever() -> None:
     settings = get_settings()
     configure_logging(f"{settings.service_name}.whatsapp-inbound-consumer", settings.log_level)
@@ -108,6 +121,9 @@ async def run_forever() -> None:
             dlq_check=lambda: _log_whatsapp_inbound_dlq_depth(settings),
         )
     )
+    reconcile_task = asyncio.create_task(
+        _reconcile_account_cache_forever(settings.whatsapp_account_cache_reconcile_interval_seconds)
+    )
     try:
         await event_consumer.consume(
             queue_name=settings.whatsapp_inbound_queue,
@@ -123,9 +139,10 @@ async def run_forever() -> None:
         # process alive for as long as the connection is.
         await asyncio.Event().wait()
     finally:
-        heartbeat_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await heartbeat_task
+        for task in (heartbeat_task, reconcile_task):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         await rabbitmq_client.close()
         await redis_client.close()
         await database.dispose()

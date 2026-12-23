@@ -9,10 +9,11 @@ module docstring on `app/core/config.py`.
 
 import uuid
 
+from redis.exceptions import RedisError
+
 import app.core.account_restriction as account_restriction
 from app.models.whatsapp_account import WhatsAppAccount
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
-from app.services.account_cache import cache_account_mapping
 from app.services.whatsapp_client import WhatsAppClient
 from sendlo_shared.account_restrictions import require_unrestricted
 from sendlo_shared.exceptions import NotFoundException
@@ -43,9 +44,19 @@ class WhatsAppAccountService:
         so tests that don't care about cache side-effects don't need to
         wire one up.
         """
+        # Commit first: an entry pointing at an account that isn't committed yet (or never will be) would make the
+        # consumer drop messages for it as "account not found". If Redis then fails, the change itself is done and
+        # must not be reported as failed; the inbound consumer's reconciliation writes the entry within a minute.
+        await self._accounts.commit()
         if self._redis is None:
             return
-        await cache_account_mapping(self._redis, account)
+        try:
+            await self._accounts.sync_routing_cache(account.id, self._redis)
+        except RedisError as exc:
+            logger.warning(
+                "whatsapp_account.cache_sync_failed",
+                extra={"whatsapp_account_id": str(account.id), "exception_type": type(exc).__name__},
+            )
 
     async def connect(
         self,

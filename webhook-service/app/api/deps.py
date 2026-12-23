@@ -9,6 +9,7 @@ from app.db.session import get_db
 from app.repositories.event_repository import EventRepository
 from app.services.admin_purge_service import AdminPurgeService
 from app.services.webhook_service import MetaWebhookService
+from app.services.whatsapp_requeue_service import WhatsAppRequeueService
 from sendlo_shared.security import build_admin_service_auth_dependency
 
 settings = get_settings()
@@ -30,3 +31,7 @@ get_admin_service_caller = build_admin_service_auth_dependency(expected_credenti
 
 def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeService:
     return AdminPurgeService(session=db)
+
+
+def get_whatsapp_requeue_service(db: AsyncSession = Depends(get_db)) -> WhatsAppRequeueService:
+    return WhatsAppRequeueService(event_repo=EventRepository(db), redis_client=redis_client)

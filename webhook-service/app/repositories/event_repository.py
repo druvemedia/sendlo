@@ -6,12 +6,13 @@ outbox row and lets the (Milestone 6) outbox worker query/update it.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import ProcessingStatus
 from app.models.event import Event
+from app.services.whatsapp_routing import REASON_DISCONNECTED
 
 
 class EventRepository:
@@ -160,4 +161,54 @@ class EventRepository:
         event.publish_attempts += 1
         event.last_error = error
         event.next_retry_at = next_retry_at
+        await self._session.flush()
+
+    @staticmethod
+    def _failed_whatsapp_conditions(
+        *,
+        phone_number_ids: list[str] | None,
+        created_from: datetime | None,
+        created_to: datetime | None,
+        include_disconnected: bool,
+    ) -> list:
+        conditions = [
+            Event.processing_status == ProcessingStatus.FAILED,
+            Event.meta_field.in_(("whatsapp_messages", "whatsapp_statuses")),
+            Event.whatsapp_phone_number_id.is_not(None),
+        ]
+        if phone_number_ids is not None:
+            conditions.append(Event.whatsapp_phone_number_id.in_(phone_number_ids))
+        if created_from is not None:
+            conditions.append(Event.created_at >= created_from)
+        if created_to is not None:
+            conditions.append(Event.created_at <= created_to)
+        if not include_disconnected:
+            conditions.append(or_(Event.last_error.is_(None), ~Event.last_error.endswith(REASON_DISCONNECTED)))
+        return conditions
+
+    async def count_failed_whatsapp_by_number(self, **filters) -> dict[str, int]:
+        stmt = (
+            select(Event.whatsapp_phone_number_id, func.count())
+            .where(*self._failed_whatsapp_conditions(**filters))
+            .group_by(Event.whatsapp_phone_number_id)
+        )
+        return {number: count for number, count in (await self._session.execute(stmt)).all()}
+
+    async def lock_failed_whatsapp(self, *, limit: int, **filters) -> list[Event]:
+        """The oldest matching FAILED WhatsApp events. Rows another requeue holds are skipped, not waited for."""
+        stmt = (
+            select(Event)
+            .where(*self._failed_whatsapp_conditions(**filters))
+            .order_by(Event.created_at, Event.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def requeue(self, events: list[Event]) -> None:
+        """Back to PENDING with a full set of attempts. `last_error` stays, as the record of why it had failed."""
+        for event in events:
+            event.processing_status = ProcessingStatus.PENDING
+            event.publish_attempts = 0
+            event.next_retry_at = None
         await self._session.flush()
