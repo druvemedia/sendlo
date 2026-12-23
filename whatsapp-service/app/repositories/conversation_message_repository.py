@@ -51,6 +51,9 @@ class ConversationMessageRepository:
         `ConversationService.send_reply`); inbound messages leave both
         `None`, since an inbound message has no delivery status of its own.
         """
+        if direction == MessageDirection.OUTBOUND:
+            await self._lock_wa_message_id(wa_message_id)
+
         try:
             async with self._session.begin_nested():
                 message = ConversationMessage(
@@ -85,6 +88,17 @@ class ConversationMessageRepository:
         stmt = select(ConversationMessage).where(ConversationMessage.wa_message_id == wa_message_id)
         return await self._session.scalar(stmt)
 
+    async def _lock_wa_message_id(self, wa_message_id: str) -> None:
+        """One transaction at a time per Meta message id, until it ends.
+
+        A row lock is not enough: a status can arrive before its message row
+        exists. Without this, a status being parked and a message being
+        created at the same moment miss each other, and the status stays
+        parked for ever (WA-2, audit I-6). Must be taken before any SAVEPOINT:
+        rolling one back would release it.
+        """
+        await self._session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(wa_message_id, 0))))
+
     async def apply_status_update(
         self,
         *,
@@ -116,12 +130,22 @@ class ConversationMessageRepository:
           e.g. a redelivered "sent" webhook arriving after "read" was
           already recorded).
 
-        `FAILED` itself is always accepted regardless of current rank
-        (Meta reporting a failure is authoritative — a message already
-        marked SENT/DELIVERED can still fail e.g. on eventual expiry), but
-        once *applied*, no later status can change it.
+        `FAILED` is accepted regardless of rank (Meta reporting a failure is
+        authoritative), with one exception: it never overwrites proof that
+        the message arrived, i.e. a message already READ, or one DELIVERED
+        later than the failure being reported. Once *applied*, no later
+        status can change it.
+
+        Concurrent updates of one message are serialised and always compared
+        with the committed row, never a cached one (WA-2, audit I-5).
         """
-        message = await self.get_by_wa_message_id(wa_message_id)
+        await self._lock_wa_message_id(wa_message_id)
+        message = await self._session.scalar(
+            select(ConversationMessage)
+            .where(ConversationMessage.wa_message_id == wa_message_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         if message is None:
             await self._park_unmatched_status(
                 wa_message_id=wa_message_id,
@@ -133,7 +157,12 @@ class ConversationMessageRepository:
         if message.status == MessageStatus.FAILED:
             return None
 
-        if status != MessageStatus.FAILED:
+        if status == MessageStatus.FAILED:
+            if message.status == MessageStatus.READ:
+                return None
+            if message.delivered_at is not None and status_timestamp < message.delivered_at:
+                return None
+        else:
             new_rank = MESSAGE_STATUS_RANK[status]
             current_rank = MESSAGE_STATUS_RANK.get(message.status, 0) if message.status else 0
             if new_rank <= current_rank:
