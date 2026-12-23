@@ -35,6 +35,7 @@ from sendlo_shared.event_bus import BaseEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
+from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep, until_shutdown
 
 logger = get_logger("payment-service.payment_outbox_worker")
 
@@ -302,10 +303,12 @@ async def run_once(*, settings: Settings | None = None, razorpay: RazorpayProvid
             event_repo = WebhookEventRepository(session)
             due_events = await event_repo.list_due(limit=settings.outbox_batch_size)
 
-            for event in due_events:
+            for event in until_shutdown(due_events):
                 await _process_event(
                     event, session=session, event_repo=event_repo, settings=settings, razorpay=razorpay
                 )
+                # One commit per event: a shutdown that cuts off a later one must not undo this one.
+                await session.commit()
 
             return len(due_events)
     finally:
@@ -323,7 +326,7 @@ async def run_forever() -> None:
     logger.info("payment_outbox_worker.started", extra={"poll_interval": settings.outbox_poll_interval_seconds})
 
     try:
-        while True:
+        while not shutdown_requested():
             try:
                 processed = await run_once(settings=settings, razorpay=razorpay)
             except Exception:
@@ -331,10 +334,10 @@ async def run_forever() -> None:
                     "payment_outbox_worker.run_once_failed",
                     extra={"poll_interval": settings.outbox_poll_interval_seconds},
                 )
-                await asyncio.sleep(settings.outbox_poll_interval_seconds)
+                await shutdown_sleep(settings.outbox_poll_interval_seconds)
                 continue
             if processed == 0:
-                await asyncio.sleep(settings.outbox_poll_interval_seconds)
+                await shutdown_sleep(settings.outbox_poll_interval_seconds)
     finally:
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -346,4 +349,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

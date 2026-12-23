@@ -24,6 +24,7 @@ from app.services.eligibility_checker import EligibilityChecker
 from app.services.rate_limiter import MetaRateLimiter
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep, until_shutdown
 
 logger = get_logger("instagram-service.dm_delivery_worker")
 
@@ -54,8 +55,13 @@ async def run_once(*, settings: Settings | None = None) -> int:
         manager = _make_delivery_manager(session, settings)
         due_deliveries = await delivery_repo.list_due(limit=settings.delivery_batch_size)
 
-        for delivery in due_deliveries:
-            await manager.attempt_delivery(delivery)
+        for delivery in until_shutdown(due_deliveries):
+            try:
+                await manager.attempt_delivery(delivery)
+            finally:
+                # One commit per DM, also when a shutdown cuts the last one off: a DM Meta accepted must not be rolled
+                # back to PENDING together with it, or it would be sent again after the restart.
+                await session.commit()
 
         return len(due_deliveries)
 
@@ -71,10 +77,10 @@ async def run_forever() -> None:
     )
 
     try:
-        while True:
+        while not shutdown_requested():
             processed = await run_once(settings=settings)
             if processed == 0:
-                await asyncio.sleep(settings.delivery_poll_interval_seconds)
+                await shutdown_sleep(settings.delivery_poll_interval_seconds)
     finally:
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -86,4 +92,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

@@ -31,6 +31,10 @@ x-service-defaults: &service-defaults
     rabbitmq:
       condition: service_healthy
 
+# How long Docker waits after SIGTERM before it kills a worker. Has to be longer than the time the worker itself takes at
+# most (GRACE_SECONDS + CLEANUP_SECONDS = 35 s in sendlo_shared/worker_shutdown.py), or work is cut off without clean-up.
+x-worker-stop-grace-period: &worker-stop-grace-period 40s
+
 # Every worker below reuses its API sibling's Dockerfile (same image,
 # different `command:`), which bakes in an HTTP `curl localhost:8000/health`
 # HEALTHCHECK meant for that sibling's uvicorn process. `command:` replaces
@@ -460,6 +464,7 @@ services:
     env_file:
       - ./whatsapp-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # H3-3: polls `whatsapp.whatsapp_outbound_sends` (QUEUED rows only — see
   # whatsapp-service/app/workers/whatsapp_outbound_worker.py), atomically
@@ -485,6 +490,7 @@ services:
     env_file:
       - ./whatsapp-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # --- Review Collector (RC-1) ---
   # Owns the `review` schema: businesses, versioned business context
@@ -633,6 +639,7 @@ services:
     env_file:
       - ./usage-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # Notification Platform project, Gate 1 (scaffold — no traffic yet): owns
   # the `notification` schema (templates/versions, rules, deliveries,
@@ -706,6 +713,7 @@ services:
     env_file:
       - ./webhook-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   comment-consumer:
     <<: *service-defaults
@@ -717,6 +725,7 @@ services:
     env_file:
       - ./automation-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # --- Milestone 8 background workers ---
   automation-matched-consumer:
@@ -729,6 +738,7 @@ services:
     env_file:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # --- Workflow Engine Phase A, Milestone 3 ---
   workflow-definition-consumer:
@@ -741,6 +751,7 @@ services:
     env_file:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   dm-delivery-worker:
     <<: *service-defaults
@@ -752,6 +763,7 @@ services:
     env_file:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # --- Payment Service 2.0.2: materializes payment-service's
   # EntitlementChangedEvent.watermark into Redis for DeliveryManager to
@@ -767,6 +779,7 @@ services:
     env_file:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # --- Workflow Engine Phase A, Milestone 4 ---
   workflow-worker:
@@ -779,6 +792,7 @@ services:
     env_file:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # --- Conversational automations (WAIT_FOR_MESSAGE) ---
   workflow-interaction-consumer:
@@ -791,6 +805,7 @@ services:
     env_file:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # --- Instagram Login migration ---
   # Instagram Login long-lived tokens expire in ~60 days and must be
@@ -806,6 +821,7 @@ services:
     env_file:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # --- Foundation Sprint, Feature 1 ---
   # Keeps profile_picture_url/followers_count/media_count/bio/website
@@ -821,6 +837,7 @@ services:
     env_file:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # Keeps creator_media.media_url/thumbnail_url current — both are
   # temporary, expiring Meta CDN URLs the normal incremental media sync
@@ -837,6 +854,7 @@ services:
     env_file:
       - ./instagram-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # --- Milestone 10 background worker ---
   # Materializes CapabilityChangedEvent/InstagramStatusChangedEvent into
@@ -853,6 +871,7 @@ services:
     env_file:
       - ./automation-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # --- Milestone 11 background workers ---
   # payment-outbox-worker: the transactional outbox for Razorpay webhooks,
@@ -869,6 +888,7 @@ services:
     env_file:
       - ./payment-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   subscription-worker:
     <<: *service-defaults
@@ -880,6 +900,7 @@ services:
     env_file:
       - ./payment-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # --- Analytics Platform background workers ---
   # analytics-event-consumer: ingests every subscribed domain event into
@@ -897,6 +918,7 @@ services:
     env_file:
       - ./analytics-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   analytics-aggregation-worker:
     <<: *service-defaults
@@ -908,6 +930,7 @@ services:
     env_file:
       - ./analytics-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # Notification Platform project, Gate 1 (scaffold): binds `sendlo.events`
   # on the fixed routing-key allowlist (plan §7) — logs receipt only until
@@ -923,6 +946,7 @@ services:
     env_file:
       - ./notification-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # Notification Platform project, Gate 1 (scaffold): DB-polling worker for
   # the three "-soon" warning checks with no real domain event to consume
@@ -939,6 +963,7 @@ services:
     env_file:
       - ./notification-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # Notification Platform project, Gate 1 (scaffold): DB-polling outbox
   # drain — will render + call the channel provider for every
@@ -954,6 +979,7 @@ services:
     env_file:
       - ./notification-service/.env
     healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
 
   # Unified Notifications Phase 0: notification retention. Idles unless
   # NOTIFICATION_RETENTION_ENABLED=true, and only counts (dry run) unless
