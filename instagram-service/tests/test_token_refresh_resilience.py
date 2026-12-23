@@ -563,8 +563,7 @@ async def test_the_loop_always_sleeps_between_passes(monkeypatch, meta):
     monkeypatch.setattr(worker, "run_heartbeat", idle)
     monkeypatch.setattr(worker, "rabbitmq_client",
                         SimpleNamespace(connect=nothing, close=nothing, check_connection=nothing))
-    monkeypatch.setattr(worker, "asyncio", SimpleNamespace(
-        sleep=sleep, create_task=asyncio.create_task, CancelledError=asyncio.CancelledError))
+    monkeypatch.setattr(worker, "shutdown_sleep", sleep)
     with pytest.raises(Stop):
         await worker.run_forever()
     assert naps == [get_settings().token_refresh_poll_interval_seconds] * 2
