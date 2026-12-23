@@ -109,6 +109,8 @@ A logout is not visible to whatsapp-service, so that socket ends with its access
 
 ### 3.5 Two retention defects, found in review and fixed
 
+Status: **both fixed** in commit `38e1f3e`, with 12 regression tests (§10). CI passes.
+
 **A. One webhook, several numbers.** Meta can put messages for several numbers into one webhook.
 
 - *Cause:* each message became its own row in `webhook.events`, but every row stored the **whole** webhook in `payload`.
@@ -242,9 +244,12 @@ calls Sendlo makes. v27.0 already appears in Meta's guides; I have not read its 
 - **Nobody is notified** that messages are waiting, or that they expired.
 - **The retention period is an environment setting**, not yet an admin one. Content is deleted within about an hour after
   the 90 days, or later if the worker was stopped. Database backups keep their own copy until they are rotated.
-- **The 90 days cover undelivered messages only.** Copies of *delivered* messages in webhook-service's `events` table,
-  and messages in whatsapp-service's dead-letter queue, still have no retention period, as before WA-3.
-- **Failures of the clean-up are only logged** (`outbox.held_expiry_failed`). The health check does not show them.
+- **The 90 days cover undelivered messages only**: events that are `HELD`, `FAILED` or `PENDING` in webhook-service.
+  *Delivered* messages have no retention period, as before WA-3. That means `PUBLISHED` rows in webhook-service's
+  `events` table, the inbox, and whatsapp-service's dead-letter queue. Whether they need one is not decided.
+- **Open operational gap: the clean-up's health is not monitored.** Failures are only logged
+  (`outbox.held_expiry_failed`); the health check does not show them and no alert exists. While it fails, expired messages
+  are still not delivered, but their content is not deleted.
 - **Older rows are reduced by the new outbox worker's first pass**, not by the migration. Until it has run, they still
   hold the whole webhook. If webhook-service is rolled back, the old version stores whole webhooks again and the next
   WA-3 worker reduces them.
@@ -259,7 +264,8 @@ calls Sendlo makes. v27.0 already appears in Meta's guides; I have not read its 
 Local run on Windows, Python 3.14, PostgreSQL 16.2, RabbitMQ 3.13.7, a simulated Redis (`fakeredis`) and a simulated
 Meta API. **Not run against Meta.**
 
-CI also runs every service's suite on Linux with Python 3.13 and a real Redis: see the checks of PR #16. Its first run
+CI also runs every service's suite on Linux with Python 3.13 and a real Redis. At `38e1f3e` all 14 jobs pass: **11,354
+tests passed, 0 failed, 179 skipped**. The first run of PR #16
 found a missing import that stopped webhook-service from starting; Python 3.14 on this PC had hidden it. It is fixed.
 
 | Suite | Result | Compared with WA-2 |
