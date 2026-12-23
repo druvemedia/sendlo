@@ -208,13 +208,19 @@ def _owner_review_outcome(e, now: datetime) -> bool:
     return _is_uuid(e.business_id) and e.rating in REVIEW_RATINGS
 
 
+def _private_feedback_outcome(e, now: datetime) -> bool:
+    """As `_owner_review_outcome`, and the feedback record's id must be real too: the in-app notification is
+    keyed on it (one per record), so a missing or made-up id must not create or suppress one."""
+    return _owner_review_outcome(e, now) and _is_uuid(e.private_feedback_id)
+
+
 EVENT_GATES: dict[str, _Gate] = {
     "gmb.review.discovered": _review_is_news,
     "gmb.status.changed": lambda e, now: not e.connected,
     # Publish-now is answered in the app; only scheduled outcomes happen while the owner is away.
     "gmb.post.published": lambda e, now: e.trigger == "SCHEDULED",
     "gmb.post.failed": lambda e, now: e.trigger == "SCHEDULED",
-    "review.private_feedback_submitted": _owner_review_outcome,
+    "review.private_feedback_submitted": _private_feedback_outcome,
     "review.review_collected": _owner_review_outcome,
     "instagram_status.changed": lambda e, now: e.reason in INSTAGRAM_CHANGE_REASONS and bool(e.instagram_account_id),
     "auth.security_event": lambda e, now: e.action in SECURITY_ALERTS,
@@ -282,12 +288,16 @@ COLLAPSE_KEYS: dict[str, Callable[[BaseEvent], str]] = {
     "gmb_post_published": lambda e: collapse_key("gmb_post_published", e.gmb_location_id, hour_bucket(e.occurred_at)),
     "gmb_post_failed": lambda e: collapse_key("gmb_post_failed", e.gmb_location_id, hour_bucket(e.occurred_at)),
     "gmb_connection_lost": lambda e: collapse_key("gmb_connection_lost", e.gmb_account_id, day_bucket(e.occurred_at)),
-    # Phase 1B: one per business per UTC hour of the submission. `occurred_at` is set when review-service
-    # enqueues the event and kept on every outbox retry, so a retried or redelivered event maps to the same key;
-    # a burst of submissions is one notification, and the inbox the link opens lists every one of them.
-    "review_private_feedback_received": lambda e: collapse_key(
-        "review_private_feedback", e.business_id, hour_bucket(e.occurred_at)
+    # Phase 1B private feedback: two rules on the same event, so each channel has its own key.
+    # In-app: one per feedback record, whatever event carries it (a redelivery, an outbox retry, or the same record
+    # published again under a new event id), so every submission shows with its own rating and none twice.
+    "review_private_feedback_received": lambda e: collapse_key("review_private_feedback", e.private_feedback_id),
+    # Email: at most one per business per UTC hour of the submission (`occurred_at`, set when review-service
+    # enqueues the event and kept on every outbox retry). The email names no rating; the inbox lists every one.
+    "review_private_feedback_email": lambda e: collapse_key(
+        "review_private_feedback_email", e.business_id, hour_bucket(e.occurred_at)
     ),
+    # Phase 1B collected reviews: one per business per UTC hour of the submission, as above.
     "review_collected": lambda e: collapse_key("review_collected", e.business_id, hour_bucket(e.occurred_at)),
     "account_security_alert": lambda e: collapse_key("security", e.action, ten_minute_bucket(e.occurred_at)),
     # Retries of one checkout order: one notification per payment row.

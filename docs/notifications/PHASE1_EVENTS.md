@@ -30,7 +30,8 @@ was already open.)
 | `gmb_post_published` | `gmb.post.published` (gmb-service `gmb-post-schedule-worker`, **new**, via outbox) | user who scheduled it, while still the owner | IN_APP O, PUSH O | 1 per location per hour |
 | `gmb_post_failed` | `gmb.post.failed` (same; outcomes FAILED, UNKNOWN, MISSED) | same | IN_APP O, PUSH O, EMAIL O | 1 per location per hour |
 | `gmb_connection_lost` | `gmb.status.changed` with `connected = false` (gmb-service) | account owner | IN_APP O, PUSH O, EMAIL O | 1 per Google account per UTC day |
-| `review_private_feedback_received` (Phase 1B, not seeded) | `review.private_feedback_submitted` v2 (review-service outbox) | the business owner (`user_id` on the event) | IN_APP O, EMAIL O (proposed) | 1 per business per UTC hour |
+| `review_private_feedback_received` (Phase 1B, not seeded) | `review.private_feedback_submitted` v2 (review-service outbox) | the business owner (`user_id` on the event) | IN_APP O (proposed) | 1 per feedback record |
+| `review_private_feedback_email` (Phase 1B, not seeded) | `review.private_feedback_submitted` v2 (same event, second rule) | the business owner | EMAIL O (proposed) | 1 per business per UTC hour |
 | `review_collected` (Phase 1B, not seeded) | `review.review_collected` v2 (review-service outbox) | the business owner | IN_APP O, EMAIL O (proposed) | 1 per business per UTC hour |
 | `instagram_connected` | `instagram_account.connected` (instagram-service OAuth) | creator | IN_APP O | event id |
 | `instagram_connection_lost` | `instagram_status.changed`, `reason = token_refresh_failed` (instagram-service `token-refresh-worker`) | creator | IN_APP O, PUSH O, EMAIL O | once per unresolved condition (below) |
@@ -134,15 +135,17 @@ section.)
 
 ## Phase 1B: review owner notifications
 
-> 2026-12-23, branch `feature/notifications-review-owner`. Not deployed. No migration.
+> 2026-12-23, branch `feature/notifications-review-owner`; private feedback split into two rules on
+> `feature/notifications-private-feedback-split`. Not deployed. No migration.
 
 Two Review Collector outcomes notify the business owner. The other 13 `review.*` events (funnel steps, AI
 generation, copy and redirect beacons, questionnaire publishing) stay unbound.
 
-| Notification key | Event | Link (website) |
-|---|---|---|
-| `review_private_feedback_received` | `review.private_feedback_submitted` (1 to 3 stars, private route) | `/reviews?business={{business_id}}&section=inbox&inboxTab=feedback` |
-| `review_collected` | `review.review_collected` (4 to 5 stars, customer wrote their review) | `/reviews?business={{business_id}}&section=inbox&inboxTab=reviews` |
+| Notification key | Event | Channel | Link (website) |
+|---|---|---|---|
+| `review_private_feedback_received` | `review.private_feedback_submitted` (1 to 3 stars, private route) | IN_APP | `/reviews?business={{business_id}}&section=inbox&inboxTab=feedback` |
+| `review_private_feedback_email` | the same event (a second, independent rule) | EMAIL | the same link |
+| `review_collected` | `review.review_collected` (4 to 5 stars, customer wrote their review) | IN_APP, EMAIL | `/reviews?business={{business_id}}&section=inbox&inboxTab=reviews` |
 
 **Owner.** Both events are now version 2 and carry `user_id`: the owner of the business
 (`review.businesses.user_id`, the same column every owner endpoint checks with `get_owned`). review-service
@@ -153,28 +156,47 @@ still publish; such an event names no owner and notifies nobody.
 
 **Privacy.** The events carry no feedback text, no customer words and nothing about the customer (ids, the
 rating, lengths and counts only). Template variables are the business id and the star rating, nothing else; the
-allowlist refuses any other variable. The notification says that something arrived and links to the inbox; the
-feedback itself is only shown there, after the website and review-service's API check that the signed-in user
-owns that business (the inbox API answers 404 otherwise). A wrong `business_id` in a link therefore shows
-nothing that belongs to someone else.
+hourly private-feedback email may use the business id only, so it can never show a rating. The allowlist refuses
+any other variable. (The delivery row of every channel stores what the event supplied, the business id and the
+rating, as it does for every rule on one event; only the template decides what is shown.) The notification says
+that something arrived and links to the inbox; the feedback itself is only shown there, after the website and
+review-service's API check that the signed-in user owns that business (the inbox API answers 404 otherwise). A
+wrong `business_id` in a link therefore shows nothing that belongs to someone else.
 
 **Rules the code enforces** (`EVENT_GATES`): `business_id` must be a UUID (it goes into the link) and the rating
-must be 1 to 5. The rules engine already skips an event with no owner or a malformed one (logged as
+must be 1 to 5; for private feedback, `private_feedback_id` must be a UUID too (the in-app key is built from
+it). The rules engine already skips an event with no owner or a malformed one (logged as
 `rules_engine_service.malformed_user_id`).
 
-**Burst control.** One notification per business per UTC hour of the submission (`occurred_at`, set when
-review-service enqueues the event and kept on every outbox retry). A redelivery, an outbox retry and a busy hour
-are one notification; the inbox lists every submission. An owner with two businesses gets one per business.
+**Burst control, private feedback.** Two rules on `review.private_feedback_submitted`, each with its own key
+(`COLLAPSE_KEYS`), so neither channel limits the other:
 
-**Channels.** In-app and email, both optional (they follow the owner's channel preferences). No push: the
-mobile app has no review inbox to open. The mobile Activity feed ignores the website link.
+- In-app (`review_private_feedback_received`): one per feedback record, keyed on `private_feedback_id`. Three
+  submissions in one hour are three notifications, each with its own rating. A redelivery, an outbox retry, or
+  the same record published again under a new event id is still one.
+- Email (`review_private_feedback_email`): at most one per business per UTC hour of the submission (`occurred_at`,
+  set when review-service enqueues the event and kept on every outbox retry). It names no rating and says that
+  the inbox lists every submission. An owner with two businesses can get one per business per hour. Concurrent
+  consumers cannot both send it: the delivery table's unique index on (key, channel, recipient, collapse key)
+  lets one insert win.
+
+**Burst control, collected reviews** (unchanged). One notification per business per UTC hour of the submission,
+in-app and email alike. A redelivery, an outbox retry and a busy hour are one notification; the inbox lists
+every review.
+
+**Channels.** In-app and email, both optional (they follow the owner's channel preferences; switching email off
+leaves in-app on, and the other way round). No push: the mobile app has no review inbox to open. The mobile
+Activity feed ignores the website link.
 
 ### Activation (not seeded)
 
 Added without a migration, so there are no fixed ids. Create each through admin-service (permission
 `notifications.write`) with the payloads in
-[`activation/review_private_feedback_received.json`](activation/review_private_feedback_received.json) and
-[`activation/review_collected.json`](activation/review_collected.json). The tests load these files.
+[`activation/review_private_feedback_received.json`](activation/review_private_feedback_received.json) (in-app),
+[`activation/review_private_feedback_email.json`](activation/review_private_feedback_email.json) (hourly email)
+and [`activation/review_collected.json`](activation/review_collected.json). Each file is one rule and its
+templates; the two private-feedback rules are independent and can be enabled, or left off, separately. The
+tests load these files.
 
 1. For each entry in `templates`: `POST /api/v1/admin/notifications/templates` with `notification_key`,
    `channel`, `name`, `category` (`PRODUCT`) and `preference_tier`; then
@@ -186,6 +208,11 @@ Added without a migration, so there are no fixed ids. Create each through admin-
    SMTP configured for notification-service (EMAIL channel); and the producer (review-service) and consumer
    (notification-service) both deployed with this change. Then `PATCH .../rules/{rule_id}` with
    `{"enabled": true}`, one rule at a time.
+
+If the earlier combined `review_private_feedback_received` payload (in-app and email in one rule) was ever
+created anywhere, change that rule's channels to `["IN_APP"]` (or delete it and its email template) before
+creating `review_private_feedback_email`; otherwise the owner gets two emails. No migration seeds these keys and
+Phase 1B is not deployed, so this matters only where someone created the earlier payload by hand.
 
 Rollout order: shared-lib consumers (notification-service) before or with review-service. An older
 notification-service ignores the new field; an older review-service keeps publishing version 1 events, which
