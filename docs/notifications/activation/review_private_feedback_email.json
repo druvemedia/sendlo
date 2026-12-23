@@ -1,0 +1,31 @@
+{
+  "notification_key": "review_private_feedback_email",
+  "category": "PRODUCT",
+  "rule": {
+    "notification_key": "review_private_feedback_email",
+    "trigger_type": "EVENT",
+    "trigger_source": "review.private_feedback_submitted",
+    "channels": ["EMAIL"],
+    "condition": null,
+    "enabled": false
+  },
+  "templates": [
+    {
+      "channel": "EMAIL",
+      "preference_tier": "OPTIONAL",
+      "name": "Private feedback received (hourly email)",
+      "content": {
+        "subject": "New private feedback for your business",
+        "preheader": "Your inbox lists every piece of private feedback",
+        "blocks": [
+          {"type": "heading", "text": "You have new private feedback"},
+          {"type": "text", "text": "A customer left private feedback for your business. We send at most one of these emails an hour, so more customers may have left feedback since."},
+          {"type": "text", "text": "Your inbox lists every piece of private feedback with its rating. Sign in to Sendlo to read it."},
+          {"type": "button", "label": "Open your inbox", "url": "/reviews?business={{business_id}}&section=inbox&inboxTab=feedback"},
+          {"type": "divider"},
+          {"type": "footer"}
+        ]
+      }
+    }
+  ]
+}
