@@ -53,8 +53,8 @@ The WebSocket can't carry a header, so it uses a short-lived ticket instead (see
 | POST | `/whatsapp/realtime/ticket` | Mint a WebSocket ticket | `200` |
 | WS | `/whatsapp/realtime/stream?ticket=…` | Realtime notifications | — |
 
-There are also two `/api/v1/internal/*` routes (user purge, and an operator view of a single outbound
-send). They need the admin service credential, Nginx does not route them, and they must never be
+There are also four `/api/v1/internal/*` routes (user purge, an operator view of a single outbound
+send, and listing and replaying undelivered inbound events). They need the admin service credential, Nginx does not route them, and they must never be
 called from a client.
 
 ---
@@ -98,6 +98,10 @@ with that token. So a `200` means the token really can use that number.
 ```
 The access token is **never** returned by any endpoint.
 
+> **`connected: true` does not prove that messages can be received.** Meta delivers a customer's messages only
+> if their WhatsApp Business Account is subscribed to Sendlo's Meta app. This endpoint does not check that yet
+> (planned for WA-3). After connecting, ask the user to send a test message to the number.
+
 Reconnecting the same `phone_number_id` as the same user updates the stored credentials and sets
 `connected: true` again.
 
@@ -127,6 +131,9 @@ Returns **all** of the caller's accounts as an unpaginated array, including disc
 Marks the account disconnected locally (`data: null`, message "WhatsApp account disconnected").
 `404` if not found or not yours. Existing conversations stay readable. Replies into a conversation
 whose account is disconnected return `404 "Conversation not found"`.
+
+Messages that customers send while the number is disconnected do not appear in the inbox, also not after
+reconnecting. Say so before the user confirms.
 
 ---
 
@@ -185,7 +192,8 @@ Each item (`ConversationMessageResponse`):
 ```
 - `direction`: `INBOUND` | `OUTBOUND`.
 - `status` (outbound only; `null` on inbound): `SENT` → `DELIVERED` → `READ`, or terminal `FAILED`
-  (with `failed_reason`). Status only moves forward.
+  (with `failed_reason`). Status only moves forward, also when events arrive late or at the same time. A
+  late failure report never replaces `READ`, or a delivery that happened after it.
 - `text_body` can be `null` for non-text inbound messages. Render a placeholder by `message_type`.
 - A reply you queued does **not** appear here until the worker has delivered it to Meta (see
   [§Message lifecycle](#message-lifecycle)).
@@ -234,6 +242,7 @@ Request (`extra: "forbid"`):
 | `403` | `ACCOUNT_RESTRICTED` | The Sendlo account is being deleted; nothing was queued (H1, 2026-11-24) |
 | `503` | `TEMPORARILY_UNAVAILABLE` | The account's restriction state couldn't be confirmed; nothing was queued — retry shortly |
 | `422` | — (schema) | Empty/too long `text`, missing key, extra fields |
+| `429` | `RATE_LIMITED` | Too many new messages (WA-2); nothing was queued. Defaults: 20 a minute per conversation, 60 a minute per user, 5000 a day per WhatsApp number. Tell the user to wait, then retry with the **same** `idempotency_key`. Repeating a key that is already queued is never limited |
 
 #### Idempotency
 
@@ -268,7 +277,7 @@ stateDiagram-v2
 | `QUEUED` | Saved, waiting for the worker (polls about every 2 s by default) | No |
 | `SENDING` | The worker is calling Meta now | No |
 | `SENT` | Meta accepted it. `wa_message_id` and, shortly after, `conversation_message_id` are set. Delivery/read receipts then show on the **message** (`status` on the messages list / `message.status_updated`) | Yes, for the send |
-| `FAILED` with `next_retry_at` set | Failed, but Sendlo knows Meta never took it (rate-limited by Meta, couldn't connect, or account disconnected before sending). It will be re-queued automatically at `next_retry_at` | No |
+| `FAILED` with `next_retry_at` set | Failed, but Sendlo knows Meta never took it (rate-limited by Meta under any HTTP status, couldn't connect, or account disconnected before sending). It will be re-queued automatically at `next_retry_at` | No |
 | `FAILED` with `next_retry_at = null` | Definitely rejected (bad credentials, a 4xx from Meta) or out of retries | Yes |
 | `UNKNOWN` | Sendlo can't tell whether Meta got it (timeout, Meta 5xx, a success response with no message id, or the worker died mid-send for over 15 min). **Never retried automatically** | Yes |
 
@@ -391,10 +400,6 @@ No event is sent for `QUEUED`/`SENDING`/`FAILED`/`UNKNOWN` send states. There is
    gone.
 3. On mobile, close the socket when the app goes to the background and reconnect on resume (handbook
    [Chapter 15](../frontend-handbook/15-mobile-integration.md#whatsapp-realtime-on-mobile)).
-
-> Note: the module docstring in `whatsapp-service/app/api/v1/realtime.py` still says unread counts are
-> only available over the socket. That is outdated — `GET /whatsapp/conversations` returns
-> `unread_count` and `last_read_at`.
 
 ---
 

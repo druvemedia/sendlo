@@ -47,6 +47,7 @@ Each runs once, by hand: `docker compose exec <service> python -m <module>`. Non
 | `auth-service` `app.workers.rebuild_capability_cache` | Republish `capability.changed` for every user (rebuilds `capability:*` in Redis) |
 | `instagram-service` `app.workers.rebuild_instagram_status` | Republish `instagram_status.changed` for every account |
 | `instagram-service` `app.workers.rebuild_instagram_account_cache` | Rewrite `instagram_account:by_instagram_user_id:*` Redis keys |
+| `whatsapp-service` `app.workers.rebuild_whatsapp_account_cache` | Repair `whatsapp_account:by_phone_number_id:*` Redis keys now instead of within a minute (§5.9) |
 | `payment-service` `app.scripts.seed_plans` | Seed or update `plans` (idempotent; no plan-authoring API exists) |
 | `review-service` `app.scripts.seed_questionnaire` | Seed a starter questionnaire niche |
 | `analytics-service` `app.scripts.backfill_mrr_arr_currency_fix` | One-off MRR/ARR backfill (`docs/MRR_ARR_CALCULATION_AUDIT.md`) |
@@ -85,7 +86,11 @@ Migration heads at `ee0f90d` (parsed from `alembic/versions/*.py`; every service
 | review-service | 16 | `b5d8f2a91c47` |
 | usage-service | 1 | `a1f4c8e2b6d3` |
 | webhook-service | 7 | `b7f2a5c8e913` |
-| whatsapp-service | 6 | `b7c4a1e8f2d9` |
+| whatsapp-service | 8 | `f6a2c4d8b7e3` (checked 2026-12-23) |
+
+`whatsapp-service` creates its own schema before Alembic starts (WA-2), so `alembic upgrade head` also works on a
+volume that is older than the `whatsapp` line in `infra/postgres/init-schemas.sql`. If the schema is missing, the
+database user needs the `CREATE` privilege on the database.
 
 **Rollback.** Migrations in this repo are additive by policy (`AGENTS.md` §3). Rolling back code normally
 leaves the newer schema in place. Run `alembic downgrade -1` only when the migration itself is the
@@ -158,6 +163,9 @@ in `admin.admin_sessions` in the same transaction. Not exercised against a real 
   **nacked without requeue** and goes to `<queue>.dlq`. There is no automatic retry loop at the broker
   level. Retry happens by replaying from the DLQ (manually) or through a service's own DB-backed retries.
   For `notification_events.dlq`, use the single-message tool in §5.8.
+- **Exception, `whatsapp_inbound_events`:** when the database or Redis is unavailable, the message waits in
+  `whatsapp_inbound_events.retry.<milliseconds>` and returns to the main queue by itself, up to 6 times over
+  about 1 h 40 min. Only then, or on any other error, does it go to the DLQ (§5.9). Other consumers are unchanged.
 - **Duplicate delivery:** consumers built with Redis take `event_processed:{queue}:{event_id}` (7-day TTL)
   before handling and release it on failure, so a replay after a failure is not blocked.
   notification-service relies on DB unique constraints instead.
@@ -205,6 +213,8 @@ Events published with **no bound queue**, which the broker drops as unroutable: 
 | Signal | Where | Semantics |
 |---|---|---|
 | `GET /health` (each API, unversioned) | Publicly via Nginx as `/auth/health`, `/instagram/health`, `/automation/health`, `/webhook/health`, `/payment/health`, `/analytics/health`, `/admin-service/health`, `/usage/health`, `/notification-service/health`, `/gmb/health`, `/whatsapp/health`, `/review/health` | Envelope with `data.status` `healthy`/`degraded`, `service`, `version`, `environment`, and per-dependency `healthy`/`unhealthy`. **Always HTTP 200, even when degraded.** |
+| whatsapp-service `schema`, `whatsapp_inbound_consumer`, `whatsapp_outbound_worker` | `/whatsapp/health` | WA-2. `schema`: the database has the migrations this code needs. Workers: reported to Redis in the last 60 s. The outbound worker stops reporting if it makes no progress for 3 minutes |
+| `GET /health/ready`, `GET /health/live` (whatsapp-service only) | Inside the Docker network only | `ready`: `200` if database, Redis, schema and both workers are healthy, else **`503`**. `live`: `200` while the process answers, whatever its dependencies do. Use `ready` as the deployment gate, not to restart containers |
 | Docker `HEALTHCHECK` (APIs) | `curl -fsS http://localhost:8000/health` | Fails only on non-2xx, so a **degraded** dependency never marks the container unhealthy. Alert on the body's `data.status`, not on the status code or container health. |
 | Worker heartbeat | `/tmp/worker_healthy`, touched every 15 s (`sendlo_shared.health.run_heartbeat`); Compose healthcheck fails if older than 60 s | Liveness only. review-service's retention worker ties it to real Postgres reachability (RC-8). |
 | review-service `dependencies.outbox_publishing` | `/review/health` | Threshold on FAILED outbox rows and the age of the oldest PENDING row (RC-9) |
@@ -955,6 +965,53 @@ it and never deletes a record itself.
 `sendlo-dlq-replay-id` equals the ledger's latest replay id; `status` shows `is_latest_replayed_copy: true`). After
 fixing the cause, `--allow-repeat` replays it once more. Any other message with the same id is refused.
 
+### 5.9 WhatsApp: recover inbound messages (WA-2)
+
+An inbound message passes three stores. Find out where it stopped, then use that step's recovery.
+
+| Where it stopped | How to see it | Recovery |
+|---|---|---|
+| `webhook.events` with status `FAILED` (webhook-service could not find the number, or nothing consumed the event) | `SELECT count(*), left(last_error, 120) FROM webhook.events WHERE processing_status = 'FAILED' AND whatsapp_phone_number_id IS NOT NULL GROUP BY 2` | A, then B |
+| `whatsapp_inbound_events.retry.*` | Queue depth in RabbitMQ | None needed; it retries by itself |
+| `whatsapp_inbound_events.dlq` | `dlq.depth` in the consumer's log, or C with `dry_run` | Fix the cause, then C |
+
+The HTTP calls below need `Authorization: Bearer <ADMIN_SERVICE_CREDENTIAL>`,
+`X-Admin-Service-Identity: admin-service` and `X-Admin-User-Id: <your admin user id>`. They are only reachable inside
+the Docker network, and each one is logged with that user id. **Both replays only report what they would do until you
+send `"dry_run": false`.** They can be repeated safely: a message that is already stored is not stored twice.
+
+**A. Repair number routing in Redis.** The inbound consumer does this every minute. To do it now:
+`docker compose exec whatsapp-service python -m app.workers.rebuild_whatsapp_account_cache`
+
+**B. Put `FAILED` events back in the outbox.** `POST http://webhook-service:8000/api/v1/internal/events/whatsapp/requeue`
+
+```json
+{ "phone_number_ids": ["106540352242922"], "created_from": "2026-12-23T00:00:00Z", "limit": 100, "dry_run": true }
+```
+
+All fields are optional. Events for a number that is not connected are left alone; `"include_disconnected": true`
+includes them, but the business owner had disconnected that number, so ask first. Repeat until nothing is left;
+one call takes at most 500 events.
+
+**C. Replay the dead-letter queue.** `GET http://whatsapp-service:8000/api/v1/internal/whatsapp-inbound-dlq?limit=50`
+lists the events: ids, attempts and last error, never message text or phone numbers. Then
+`POST …/whatsapp-inbound-dlq/replay`:
+
+```json
+{ "event_ids": ["<event_id>"], "dry_run": true }
+```
+
+Without `event_ids` it takes the oldest `limit` events (at most 100). An event that fails again returns to the DLQ.
+
+**Never** resend an outbound message that ended `UNKNOWN`: the customer may already have it.
+
+**Deploying or stopping workers.** Start `whatsapp-inbound-consumer` before webhook-service's `outbox-worker`. While
+no consumer queue exists, WhatsApp events are retried for about two hours and then become `FAILED` (recovery B).
+Instagram events are not affected.
+
+**Changing `WHATSAPP_INBOUND_RETRY_DELAYS_SECONDS`** creates new retry queues. The old ones still return their
+messages; delete them once empty.
+
 ## 6. Cross-cutting behaviour on-call should know
 
 ### 6.1 Request IDs and logs
@@ -1022,6 +1079,7 @@ fixing the cause, `--allow-repeat` replays it once more. Any other message with 
 |---|---|
 | Messages piling up in a `*.dlq` | The consumer's logs for `rabbitmq.consume.handler_failed` with the same correlation id. Fix the cause, then move messages back to the main queue (RabbitMQ management UI "Move messages" or shovel). The idempotency lock was released on failure, so a replay will be processed. **Not for `notification_events.dlq`:** use `notification_dlq_tool` (§5.8), one approved message at a time; no "Move messages", purge or shovel without separate approval. |
 | Creator gets `403 EMAIL_NOT_VERIFIED`/`PHONE_NOT_VERIFIED`/… on `/automation/*` right after verifying | `capability-cache-consumer` lag or DLQ. Recovery: `rebuild_capability_cache` (§1). |
+| WhatsApp customers write but nothing appears in the inbox | `/whatsapp/health` components, then §5.9. If `webhook.events` has no new WhatsApp rows at all, Meta is not calling us: check that the customer's WhatsApp Business Account is subscribed to Sendlo's app. |
 | WhatsApp send stuck `QUEUED`/`SENDING` | `whatsapp-outbound-worker` heartbeat and logs. Stale `SENDING` claims become `UNKNOWN` by design (see [integration ch12](../frontend-integration/12-whatsapp-service.md)). |
 | An Instagram account disconnected by itself | `token_refresh.failed` with `failure: reauth_required` and Meta's `error_code` in the `token-refresh-worker` logs (§5.3). The creator has to reconnect. |
 | GMB scheduled post/series did not fire | `gmb-post-schedule-worker` / `gmb-post-series-worker` logs. Check `GMB_POST_AUTO_APPROVAL_ENABLED` and the location's Content-expiry margin (configuration reference). |

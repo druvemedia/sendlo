@@ -77,9 +77,9 @@ happens next: nothing, in this phase).
   pass), and via `list_sent_pending_reconstruction` every subsequent pass
   (the crash-recovery path, for a `SENT` row a prior process died before
   reconstructing).
-- `send_reply` and the existing manual-reply API are completely unaware
-  this worker exists; nothing creates a `whatsapp_outbound_sends` row yet
-  except tests (H3-5 is what will wire an API path to `create()`).
+- Rows are created by `ConversationService.queue_outbound_send`, behind
+  `POST /whatsapp/conversations/{id}/messages`. The older `send_reply` path
+  does not use them and is not reachable from any route.
 """
 
 import asyncio
@@ -168,7 +168,7 @@ def _classify_send_failure(exc: Exception) -> _ClassifiedFailure:
     the approved H3 taxonomy.
 
     `WhatsAppClient`'s own public exception types are coarse on purpose —
-    `WhatsAppCredentialsInvalidError` (401/403) and `ExternalServiceException`
+    `WhatsAppCredentialsInvalidError` (401/403 without a rate-limit code) and `ExternalServiceException`
     (everything else, both HTTP-status and transport failures) — but every
     `raise ... from exc` in that client (both branches, both exception
     types) preserves the ORIGINAL httpx exception as Python's standard

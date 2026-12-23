@@ -34,12 +34,13 @@
 | [1. Creator endpoints](#1-creator-endpoints-mobile-and-web) | Signed-in creator apps (**mobile and web**), Bearer JWT unless noted | 217 |
 | [2. Public web-only endpoints](#2-public-web-only-endpoints) | Browsers only: the anonymous customer collector, and OAuth redirect targets | 20 |
 | [3. Admin-only endpoints](#3-admin-only-endpoints) | Super Admin console (admin JWT + RBAC) — **never** the creator app | 118 |
-| [4. Internal endpoints](#4-internal-endpoints) | Service-to-service only; **not routed by Nginx** | 107 |
+| [4. Internal endpoints](#4-internal-endpoints) | Service-to-service only; **not routed by Nginx** | 110 |
 | [5. Webhooks](#5-webhooks) | Meta / Razorpay only | 4 |
 | [6. Ops](#6-ops) | Monitoring | 1 |
-| **Total** | | **465** |
+| **Total** | | **468** |
 
 Each service also exposes an unversioned `GET /health`, routed publicly as `/{service}/health` (not listed below).
+whatsapp-service also has `GET /health/live` and `GET /health/ready`, which Nginx does not route.
 
 **Mobile vs web inside §1.** The backend doesn't distinguish platforms. Every §1 route works from a mobile
 client. One product-level note applies: the **Review Collector console** (`/review/*`) is specified for the
@@ -566,6 +567,9 @@ they're only reachable inside the Docker network (mainly by `admin-service`).
 | DELETE | `/api/v1/internal/users/{user_id}/purge` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Purge User Notification Data | [I-11](../frontend-integration/11-notification-service.md) | **no** |
 | DELETE | `/api/v1/internal/users/{user_id}/purge` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Purge User Whatsapp Data | [I-12](../frontend-integration/12-whatsapp-service.md) | **no** |
 | GET | `/api/v1/internal/whatsapp-outbound-sends/{outbound_send_id}` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Get Unknown Outbound Send | [I-12](../frontend-integration/12-whatsapp-service.md) | **no** |
+| GET | `/api/v1/internal/whatsapp-inbound-dlq` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Inspect Inbound Dlq | [Runbook §5.9](../operations/runbook.md#59-whatsapp-recover-inbound-messages-wa-2) | **no** |
+| POST | `/api/v1/internal/whatsapp-inbound-dlq/replay` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Replay Inbound Dlq | [Runbook §5.9](../operations/runbook.md#59-whatsapp-recover-inbound-messages-wa-2) | **no** |
+| POST | `/api/v1/internal/events/whatsapp/requeue` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Requeue Whatsapp Events (webhook-service) | [Runbook §5.9](../operations/runbook.md#59-whatsapp-recover-inbound-messages-wa-2) | **no** |
 | GET | `/api/v1/internal/review/ai/image-providers` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | List Ai Image Providers | [I-13](../frontend-integration/13-review-collector.md) | **no** |
 | PUT | `/api/v1/internal/review/ai/image-providers` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Replace Ai Image Providers | [I-13](../frontend-integration/13-review-collector.md) | **no** |
 | GET | `/api/v1/internal/review/ai/image-providers/effective` | Service credential (`ADMIN_SERVICE_CREDENTIAL`) | Get Effective Ai Image Providers | [I-13](../frontend-integration/13-review-collector.md) | **no** |

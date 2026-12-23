@@ -131,8 +131,9 @@ request:
    `409`), commits, and returns `201`.
 2. `whatsapp-outbound-worker` claims the row (`SENDING`), calls the Cloud
    API with no DB transaction open, and classifies the outcome: `SENT`
-   (wamid known) · `FAILED` retryable (`NOT_SENT`, HTTP 429) · `FAILED`
-   terminal (credentials rejected, other 4xx) · `UNKNOWN` (timeouts, 5xx,
+   (wamid known) · `FAILED` retryable (`NOT_SENT`; Meta rate-limit codes 4,
+   80007, 130429, 131056 on any 4xx; HTTP 429 without a permanent code) ·
+   `FAILED` terminal (credentials rejected, other 4xx) · `UNKNOWN` (timeouts, 5xx,
    2xx without a wamid — Meta *may* have received it, so it is **never**
    auto-resent). Retryable failures are requeued with capped exponential
    backoff (60s × 2ⁿ⁻¹, max 1h) while `attempt_count <
@@ -152,6 +153,23 @@ request:
 The previous synchronous path (`ConversationService.send_reply`) still
 exists in code and tests but is **not reachable from any route**. Client
 contract: `docs/frontend-integration/12-whatsapp-service.md`.
+
+### 3.2 Account model and inbound path
+
+Sendlo is an approved Meta Tech Provider and runs **one Meta app**.
+Customers let that app manage their WhatsApp Business Accounts (WABAs); they
+never bring an app of their own. Meta therefore signs every webhook with
+Sendlo's `META_APP_SECRET`, and only sends webhooks for a WABA that is
+**subscribed to Sendlo's app**. Connecting an account does not check or
+create that subscription yet (planned for WA-3), so an account can send but
+receive nothing.
+
+Inbound events survive outages at each step (WA-2): the raw webhook is
+stored first; the outbox worker retries for about two hours, then marks the
+event `FAILED`; the consumer retries database and Redis outages for about
+1 h 40 min, then dead-letters. `FAILED` and dead-lettered events are kept
+and can be replayed (`docs/operations/runbook.md` §5.9). Redis holds only a
+copy of the number routing, repaired from Postgres every minute.
 
 Expected shape for what's still ahead (from the product vision, not yet
 designed in detail):

@@ -201,9 +201,9 @@ class WhatsAppMessageStatusEvent(BaseEvent):
     than creating one.
 
     `wa_message_id` is the correlation key back to the `ConversationMessage`
-    row this status applies to (must already exist — a status for a
-    message we never sent, or haven't persisted yet, is logged and dropped,
-    not an error). `status` is one of Meta's own values (`sent`,
+    row this status applies to. A status that arrives before its message is
+    stored in `whatsapp_unmatched_statuses` and applied when the message row
+    is created. `status` is one of Meta's own values (`sent`,
     `delivered`, `read`, `failed`); the consumer applies its own
     monotonic-progression rule (never let an older status overwrite a
     newer one) — that rule lives at the persistence layer, not here.
