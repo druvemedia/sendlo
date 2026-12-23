@@ -1,6 +1,6 @@
 """hold WhatsApp events received while the number is disconnected (WA-3)
 
-Additive: one enum value, one nullable column, one index. Code from before this revision never selects HELD rows, so
+Additive: one enum value, one nullable column. Code from before this revision never selects HELD rows, so
 after a rollback of the code they simply wait.
 
 Revision ID: c3d8a6f1e2b7
@@ -21,15 +21,10 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    # Every reader and writer of webhook.events (Instagram too) queues behind this lock: give up rather than wait long.
+    op.execute("SET LOCAL lock_timeout = '5s'")
     op.execute("ALTER TYPE webhook.processing_status_enum ADD VALUE IF NOT EXISTS 'HELD'")
     op.add_column('events', sa.Column('held_for_account_id', postgresql.UUID(as_uuid=True), nullable=True), schema='webhook')
-    op.create_index(
-        'ix_events_held_for_account_id',
-        'events',
-        ['held_for_account_id'],
-        schema='webhook',
-        postgresql_where=sa.text('held_for_account_id IS NOT NULL'),
-    )
 
 
 def downgrade() -> None:
@@ -39,5 +34,4 @@ def downgrade() -> None:
         "UPDATE webhook.events SET processing_status = 'FAILED', last_error = '(account disconnected)' "
         "WHERE processing_status = 'HELD'"
     )
-    op.drop_index('ix_events_held_for_account_id', table_name='events', schema='webhook')
     op.drop_column('events', 'held_for_account_id', schema='webhook')
