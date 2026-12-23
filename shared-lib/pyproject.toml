@@ -16,6 +16,8 @@ dependencies = [
     "alembic>=1.13.2",
     "redis>=5.0.8",
     "aio-pika>=9.4.3",
+    # Imported directly by sendlo_shared.rabbitmq; aio-pika also needs it and decides the version.
+    "pamqp>=3.3.0",
     "pyjwt>=2.9.0",
     "httpx>=0.27.2",
     "python-json-logger>=2.0.7",
