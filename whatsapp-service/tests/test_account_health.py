@@ -18,6 +18,7 @@ from app.repositories.conversation_message_repository import ConversationMessage
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
 from app.repositories.whatsapp_outbound_send_repository import WhatsAppOutboundSendRepository
+from app.services import admin_purge_service
 from app.services.account_health import check_due_accounts
 from app.services.account_service import RECHECKS_PER_HOUR, WhatsAppAccountService
 from app.services.admin_purge_service import AdminPurgeService
@@ -443,6 +444,25 @@ async def test_a_failing_unsubscribe_never_blocks_a_purge(meta):
     meta.failures[("DELETE", "/subscribed_apps")] = httpx.ConnectError("down")
     result = await _purge(world)
     assert (result["webhook_unsubscribe_failed"], result["whatsapp_accounts_deleted"]) == (1, 1)
+
+
+async def test_a_slow_meta_cannot_hold_a_purge_longer_than_the_total_limit(meta, monkeypatch):
+    first = World(meta)
+    worlds = [first, World(meta), World(meta), World(meta)]
+    for world in worlds:
+        world.user_id = first.user_id
+        await world.connect()
+
+    async def never_answers(access_token):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(first.client, "inspect_token", never_answers)
+    monkeypatch.setattr(admin_purge_service, "_UNSUBSCRIBE_TIMEOUT_SECONDS", 0.4)
+    monkeypatch.setattr(admin_purge_service, "_UNSUBSCRIBE_TOTAL_SECONDS", 0.6)
+    started = asyncio.get_running_loop().time()
+    result = await _purge(first)
+    assert asyncio.get_running_loop().time() - started < 1.2  # four WABAs, one after another, would need 1.6
+    assert (result["webhook_unsubscribe_failed"], result["whatsapp_accounts_deleted"]) == (4, 4)
 
 
 # --- Secrets ----------------------------------------------------------------------------------------------------

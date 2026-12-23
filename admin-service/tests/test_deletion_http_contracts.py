@@ -16,6 +16,7 @@ import pytest
 
 import app.clients.service_client as service_client_module
 from app.clients.auth_service_client import AuthServiceClient
+from app.clients.whatsapp_service_client import WhatsAppServiceClient
 from app.core.config import get_settings
 from app.services.deletion_plan import (
     RESTRICTION_GATED_SERVICES,
@@ -72,6 +73,20 @@ async def test_the_lock_step_posts_to_auth_service_deletion_lock(transport):
     assert str(request.url).startswith(settings.auth_service_url.rstrip("/"))
     _assert_admin_headers(request, admin="super-admin", action="act-1")
     assert request.content == b""  # the lock carries no body: nothing about the user leaves admin-service
+
+
+async def test_the_whatsapp_purge_may_outlast_the_default_timeout(transport):
+    """whatsapp-service asks Meta to unsubscribe the user's WABAs (up to 30 s) before it deletes anything."""
+    recorded, replies = transport
+    user_id = str(uuid.uuid4())
+    path = f"/api/v1/internal/users/{user_id}/purge"
+    replies[("DELETE", path)] = httpx.Response(200, json={"success": True, "data": {}})
+
+    await WhatsAppServiceClient(get_settings()).purge_user(admin_user_id="super-admin", action_id="act-1", user_id=user_id)
+
+    (request,) = recorded
+    assert request.extensions["timeout"]["read"] == 120.0
+    assert get_settings().service_call_timeout_seconds < 30 < 120 < get_settings().account_deletion_worker_lease_seconds
 
 
 async def test_the_status_probe_calls_each_gated_service_with_the_user_as_a_query_parameter(transport):

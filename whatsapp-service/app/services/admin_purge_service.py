@@ -44,6 +44,9 @@ from sendlo_shared.redis import RedisClient
 logger = get_logger("whatsapp-service.admin_purge_service")
 
 _UNSUBSCRIBE_TIMEOUT_SECONDS = 10.0
+# For all of the user's WABAs together: admin-service gives the whole purge 120 s (`WhatsAppServiceClient`), and the
+# account rows stay locked meanwhile.
+_UNSUBSCRIBE_TOTAL_SECONDS = 30.0
 
 
 class AdminPurgeService:
@@ -76,12 +79,14 @@ class AdminPurgeService:
         counts = {"webhook_unsubscribed": 0, "webhook_unsubscribe_failed": 0}
         if self._whatsapp is None or self._whatsapp.meta_app_id is None:
             return counts
+        clock = asyncio.get_running_loop().time
+        give_up_at = clock() + _UNSUBSCRIBE_TOTAL_SECONDS
         for waba_id, account in {account.waba_id: account for account in accounts}.items():
             if await self._accounts.waba_has_other_owner(waba_id, user_id=account.user_id):
                 continue
             try:
                 # Meta unsubscribes the app that issued the token, so only do it for tokens known to be Sendlo's.
-                async with asyncio.timeout(_UNSUBSCRIBE_TIMEOUT_SECONDS):
+                async with asyncio.timeout_at(min(clock() + _UNSUBSCRIBE_TIMEOUT_SECONDS, give_up_at)):
                     token = await self._whatsapp.inspect_token(account.access_token)
                     if token is None or token.app_id != self._whatsapp.meta_app_id:
                         continue
