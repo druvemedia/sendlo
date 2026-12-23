@@ -17,20 +17,35 @@ then opens the socket with that ticket as a query parameter. The real JWT
 is never put in a URL (nginx access logs, browser history, `Referer`
 headers) — the ticket is opaque, expires in 30s, and is deleted on first
 use, so even a leaked ticket is worthless a moment later.
+
+An open socket must not outlive the right to have it (WA-3). Every 15 s, and at
+the moment the access token expires, the server checks again and closes with:
+
+- 4401: the access token has expired. Mint a new ticket and reconnect.
+- 4403: the account is restricted. Do not reconnect.
+- 1013: restriction state is unknown for the moment. Reconnect later.
+
+A logout does not reach this service, so a logged-out session's socket ends
+with its access token (15 minutes at most).
 """
 
 import asyncio
 import contextlib
+import json
 import secrets
+import time
 import uuid
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 
-from app.api.deps import get_current_user_id, get_redis_client
+import app.core.account_restriction as account_restriction
+from app.api.deps import get_current_token, get_redis_client
 from app.services.realtime_publisher import user_channel
+from sendlo_shared.account_restrictions import RestrictionState, require_unrestricted
 from sendlo_shared.logging import get_logger
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.responses import success_response
+from sendlo_shared.security import TokenPayload
 
 logger = get_logger("whatsapp-service.realtime")
 
@@ -39,7 +54,10 @@ router = APIRouter()
 TICKET_TTL_SECONDS = 30
 _HEARTBEAT_INTERVAL_SECONDS = 15.0
 _TICKET_KEY_PREFIX = "whatsapp:realtime:ticket:"
+_AUTHORIZATION_CHECK_INTERVAL_SECONDS = 15.0
 _UNAUTHORIZED_CLOSE_CODE = 4401
+_RESTRICTED_CLOSE_CODE = 4403
+_TRY_AGAIN_LATER_CLOSE_CODE = 1013
 
 
 def _ticket_key(ticket: str) -> str:
@@ -48,18 +66,54 @@ def _ticket_key(ticket: str) -> str:
 
 @router.post("/whatsapp/realtime/ticket")
 async def mint_realtime_ticket(
-    user_id: uuid.UUID = Depends(get_current_user_id),
+    token: TokenPayload = Depends(get_current_token),
     redis: RedisClient = Depends(get_redis_client),
 ) -> dict:
     """Mints a single-use, 30s-TTL ticket scoped to the caller's own user
     id — authenticated by the existing JWT dependency exactly like every
     other route. The ticket only bridges into a protocol that can't carry
     a bearer header; it is never a parallel auth system, and it grants
-    nothing beyond opening the realtime stream as this same user.
+    nothing beyond opening the realtime stream as this same user, for as
+    long as the access token used here is valid.
     """
+    user_id = uuid.UUID(token.sub)
+    await require_unrestricted(account_restriction.restriction_gate, user_id)
     ticket = secrets.token_urlsafe(32)
-    await redis.set_json(_ticket_key(ticket), {"user_id": str(user_id)}, ttl_seconds=TICKET_TTL_SECONDS)
+    await redis.set_json(
+        _ticket_key(ticket),
+        {"user_id": str(user_id), "expires_at": token.exp.timestamp()},
+        ttl_seconds=TICKET_TTL_SECONDS,
+    )
     return success_response(data={"ticket": ticket, "expires_in": TICKET_TTL_SECONDS})
+
+
+async def _redeem_ticket(redis: RedisClient, ticket: str) -> tuple[uuid.UUID, float] | None:
+    """`(user id, when the access token expires)`, once. GETDEL reads and deletes in one step, so of several
+    connections using the same ticket at the same moment only one gets in."""
+    raw = await redis.client.getdel(_ticket_key(ticket))
+    try:
+        data = json.loads(raw) if raw is not None else None
+        return (uuid.UUID(data["user_id"]), float(data["expires_at"])) if data else None
+    except (ValueError, KeyError, TypeError):  # written by a version that stored no expiry
+        return None
+
+
+async def _close_code(user_id: uuid.UUID, expires_at: float) -> int | None:
+    """Why this user may not have the stream now, or `None` if they may."""
+    if expires_at <= time.time():
+        return _UNAUTHORIZED_CLOSE_CODE
+    state = await account_restriction.restriction_gate.state(user_id)
+    if state is RestrictionState.RESTRICTED:
+        return _RESTRICTED_CLOSE_CODE
+    return None if state is RestrictionState.ALLOW else _TRY_AGAIN_LATER_CLOSE_CODE
+
+
+async def _wait_until_unauthorized(user_id: uuid.UUID, expires_at: float) -> int:
+    while True:
+        await asyncio.sleep(max(0.0, min(_AUTHORIZATION_CHECK_INTERVAL_SECONDS, expires_at - time.time())))
+        code = await _close_code(user_id, expires_at)
+        if code is not None:
+            return code
 
 
 async def _relay_events(websocket: WebSocket, redis: RedisClient, user_id: uuid.UUID) -> None:
@@ -115,7 +169,8 @@ async def realtime_stream(
 ) -> None:
     """Accepts the connection only for a valid, single-use ticket (see
     `mint_realtime_ticket`), then relays every event published to that
-    user's Redis Pub/Sub channel until the client disconnects.
+    user's Redis Pub/Sub channel until the client disconnects or loses the
+    right to it (see the module docstring for the close codes).
 
     User isolation is structural: the channel subscribed is resolved
     entirely from the ticket, once, before `accept()` — never from
@@ -126,24 +181,32 @@ async def realtime_stream(
         await websocket.close(code=_UNAUTHORIZED_CLOSE_CODE)
         return
 
-    ticket_data = await redis.get_json(_ticket_key(ticket))
-    if ticket_data is None:
+    redeemed = await _redeem_ticket(redis, ticket)
+    if redeemed is None:
         await websocket.close(code=_UNAUTHORIZED_CLOSE_CODE)
         return
-    # Single-use: delete immediately so this exact ticket can never be
-    # replayed, even if the same value somehow leaked afterwards.
-    await redis.delete(_ticket_key(ticket))
-
-    user_id = uuid.UUID(ticket_data["user_id"])
+    user_id, expires_at = redeemed
+    close_code = await _close_code(user_id, expires_at)
+    if close_code is not None:
+        await websocket.close(code=close_code)
+        return
     await websocket.accept()
 
     relay_task = asyncio.create_task(_relay_events(websocket, redis, user_id))
     disconnect_task = asyncio.create_task(_watch_for_disconnect(websocket))
+    authorization_task = asyncio.create_task(_wait_until_unauthorized(user_id, expires_at))
+    tasks = (relay_task, disconnect_task, authorization_task)
     try:
-        await asyncio.wait({relay_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if authorization_task.done() and not disconnect_task.done():
+            close_code = authorization_task.result()
     finally:
-        relay_task.cancel()
-        disconnect_task.cancel()
-        for task in (relay_task, disconnect_task):
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
             with contextlib.suppress(asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
                 await task
+    if close_code is not None:
+        logger.info("whatsapp_realtime.closed", extra={"user_id": str(user_id), "close_code": close_code})
+        with contextlib.suppress(RuntimeError):  # the client left at the same moment
+            await websocket.close(code=close_code)
