@@ -7,6 +7,28 @@
 
 ---
 
+## 2026-12-23 — In-app notification real-time signals (R2)
+
+On `feature/notifications-realtime`; not released or deployed; switched off by default
+(`NOTIFICATIONS_REALTIME_ENABLED=false`). Not breaking: every existing endpoint and response stays as it is, and
+polling remains the baseline.
+
+- **notification-service:** `POST /api/v1/notifications/realtime/ticket` (JWT; single-use 30 s ticket, stored hashed,
+  consumed atomically with `GETDEL`) and the WebSocket `/api/v1/notifications/realtime/stream`. Per-user Redis Pub/Sub
+  channel `notification:events:user:{id}`; events `ready`, `notification.created` (`{id}`), `notification.read`
+  (`{ids}`), `notification.read_all` (`{marked_read}`), `heartbeat` — ids and counts only, never titles or bodies.
+  `notification.created` is published by `notification-dispatch-worker` after the in-app row commits; mark-read and
+  mark-all-read commit, then publish. Publishing is best effort (1 s deadline, 30 s pause after a failure), so Redis
+  trouble never fails delivery or a REST call. Connections close after 3300 s (4408); at most 5 per user per replica.
+  No migration.
+- **Nginx:** exact-match `location = /api/v1/notifications/realtime/stream` (3600 s read timeout, error log silenced
+  for the ticket in the query); covered by `auth-service/tests/test_nginx_log_privacy.py`.
+- **Docs:** `frontend-integration/11-notification-service.md` §Real-time signals, `05-errors-realtime-pagination-uploads.md`
+  §9.0b, `frontend-handbook/23-endpoint-index.md`, `operations/configuration-reference.md`,
+  `architecture/00-current-state.md`, `infra/nginx/README.md`.
+
+---
+
 ## 2026-12-22 — Business analytics (Task 16)
 
 On `feature/business-analytics`; not released or deployed. Not breaking: every existing endpoint stays as it is.

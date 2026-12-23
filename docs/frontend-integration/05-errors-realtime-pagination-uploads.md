@@ -134,8 +134,9 @@ the four endpoints above.
 
 ## 9. Real-Time Features
 
-> **Updated 2026-10-03.** One WebSocket channel exists: the **WhatsApp inbox** stream. Everything
-> else is still request/response, so the polling guidance below still applies outside WhatsApp.
+> **Updated 2026-12-23.** Two WebSocket channels exist: the **WhatsApp inbox** stream, and the
+> **in-app notification** signal stream (§9.0b), which is switched off by default. Everything else is
+> still request/response, so the polling guidance below still applies, and stays the fallback for both.
 
 ### 9.0 WhatsApp realtime WebSocket (implemented)
 
@@ -146,6 +147,16 @@ the four endpoints above.
   plus `{"event":"heartbeat"}` roughly every 15 s when idle.
 - It is a **notification channel only**. After any reconnect, re-fetch via REST; missed events are not
   replayed. Full contract: [Chapter 12 §Realtime](12-whatsapp-service.md#realtime).
+
+### 9.0b In-app notification signals (implemented, off by default)
+
+- Off unless the backend sets `NOTIFICATIONS_REALTIME_ENABLED=true`; while off,
+  `POST /api/v1/notifications/realtime/ticket` answers **404** — keep polling the unread count.
+- Same ticket flow as WhatsApp: ticket (30 s, single-use) → `wss://<host>/api/v1/notifications/realtime/stream?ticket=<ticket>`.
+- Frames: `ready`, `notification.created` (`{id}`), `notification.read` (`{ids}`),
+  `notification.read_all` (`{marked_read}`), `heartbeat` (every 25 s when idle). Ids and counts only:
+  refetch via REST on every event. Connections end after 3300 s (code **4408**): reconnect with a new ticket.
+  Full contract: [Chapter 11 §Real-time signals](11-notification-service.md#real-time-signals-r2-off-by-default).
 
 ### 9.1 Polling (everything else)
 
