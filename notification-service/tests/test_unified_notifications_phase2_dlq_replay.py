@@ -10,6 +10,7 @@ message is synthetic.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import itertools
 import json
@@ -80,6 +81,10 @@ class FakeBroker:
     fail_open_after: int | None = None  # sessions allowed before opening fails
     on_publish: Any = None  # hook(broker, stored) e.g. consumer rejects the copy again
     on_get: Any = None  # async hook(broker), run before each basic.get
+    # Session numbers (1-based) whose connection dies before the closing round-trip:
+    # their held messages stay invisible ("limbo") until `broker_notices_dead_connections`.
+    unclean_sessions: set[int] = field(default_factory=set)
+    limbo: list[tuple[str, Stored]] = field(default_factory=list)
     sessions_opened: int = 0
     _seq: itertools.count = field(default_factory=lambda: itertools.count(1))
 
@@ -98,17 +103,32 @@ class FakeBroker:
         if self.open_fails or (self.fail_open_after is not None and self.sessions_opened >= self.fail_open_after):
             raise ConnectionError("amqp://user:SYNTHETIC_PASSWORD@broker/ refused")
         self.sessions_opened += 1
+        number = self.sessions_opened
         s = FakeSession(self)
         try:
             yield s
         finally:
-            s.close()
+            if number in self.unclean_sessions:
+                s.closed_cleanly = False
+                self.limbo.extend(s.held.values())
+                s.held.clear()
+            else:
+                s.closed_cleanly = True
+                s.close()
+
+    def broker_notices_dead_connections(self) -> None:
+        for queue, stored in self.limbo:
+            stored.redelivered = True
+            self.queues[queue].append(stored)
+            self.queues[queue].sort(key=lambda m: m.seq)
+        self.limbo.clear()
 
 
 class FakeSession:
     def __init__(self, broker: FakeBroker) -> None:
         self.b = broker
         self.held: dict[int, tuple[str, Stored]] = {}
+        self.closed_cleanly: bool | None = None
 
     async def ready_count(self, queue: str) -> int:
         self.b.ops.append(("declare_passive", queue))
@@ -138,11 +158,15 @@ class FakeSession:
             self.b.on_publish(self.b, queue, stored)
         if self.b.publish_mode == "enqueue_then_unknown":
             raise ConnectionError("connection reset")
+        if self.b.publish_mode == "enqueue_then_hang":
+            await asyncio.Event().wait()  # the confirm never comes: only a cancellation ends this
 
     async def ack(self, message: DlqMessage) -> None:
         self.b.ops.append(("ack", message.handle))
         if self.b.ack_mode == "raise":
             raise RuntimeError("ChannelInvalidStateError")
+        if self.b.ack_mode == "interrupt":
+            raise asyncio.CancelledError
         if self.b.ack_mode == "lost":
             return  # the broker never applies it: the message comes back on close
         self.held.pop(message.handle)
@@ -844,17 +868,20 @@ async def test_aio_pika_only_an_unroutable_return_is_a_definite_publish_failure(
 
 @pytest.mark.asyncio
 async def test_aio_pika_broker_session_uses_confirms_and_always_closes(monkeypatch):
+    channel = MagicMock()
+    channel.is_closed = False
     connection = MagicMock()
-    connection.channel = AsyncMock(return_value=MagicMock())
+    connection.channel = AsyncMock(return_value=channel)
     connection.close = AsyncMock(side_effect=RuntimeError("close failed"))
     connect = AsyncMock(return_value=connection)
     monkeypatch.setattr(tool.aio_pika, "connect", connect)
 
     with pytest.raises(ValueError):
-        async with tool.AioPikaDlqBroker("amqp://synthetic").session():
+        async with tool.AioPikaDlqBroker("amqp://synthetic").session() as session:
             raise ValueError
     connection.channel.assert_awaited_once_with(publisher_confirms=True, on_return_raises=True)
     connection.close.assert_awaited_once()
+    assert session.closed_cleanly is True  # nothing declared, nothing held: the round-trip has nothing to ask
 
     async with tool.AioPikaDlqBroker("amqp://synthetic").session():
         pass  # a failed close does not raise
@@ -1201,3 +1228,437 @@ def test_lock_release_is_a_single_compare_and_delete_script():
     script = " ".join(tool._RELEASE_LOCK_LUA.split())
     assert script == ("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end "
                       "return 0")
+
+
+# ---------------------------------------------------------------- pre-production hardening: unclean close (M1)
+
+
+@pytest.mark.parametrize("ack_mode", ["ok", "lost"])
+@pytest.mark.asyncio
+async def test_an_unclean_close_after_the_ack_is_unverified_and_never_completed(ack_mode):
+    broker, ids = three_message_dlq()
+    broker.ack_mode = ack_mode  # "lost": the broker never applied the acknowledgement
+    broker.unclean_sessions = {1}  # the replay's connection dies before its closing round-trip
+    ledger = FakeLedger()
+
+    code, result = await do_replay(broker, ledger, ids[0])
+
+    assert (code, result["result"]) == (ExitCode.ACK_UNCONFIRMED, "published_ack_unverified")
+    assert result["published"] is True and result["connection_closed_cleanly"] is False
+    assert "acknowledged" not in result
+    record = ledger.records[ids[0]]
+    assert record["state"] == LedgerState.ACK_UNCONFIRMED
+    assert record["history"][-1]["outcome"] == "ack_unverified"
+    assert broker.sessions_opened == 1  # no rescan that could miss a message still held by the dead connection
+    assert result["lock_kept_until_expiry"] is True and ledger.lock is not None
+    assert len(broker.queues[SOURCE]) == 1  # the confirmed copy
+
+    broker.broker_notices_dead_connections()
+    if ack_mode == "lost":
+        assert [m.seq for m in broker.queues[DLQ]] == [1, 2, 3]  # the original came back
+    ledger.lock = None  # the kept lock expires
+    broker.unclean_sessions = set()
+    code, result = await do_replay(broker, ledger, ids[0])
+    if ack_mode == "lost":
+        # The original is back next to a copy that was already published: the record blocks a second copy.
+        assert (code, result["result"]) == (ExitCode.REFUSED, "previous_replay_unresolved")
+    else:
+        assert (code, result["result"]) == (ExitCode.UNKNOWN_ID, "unknown_event_id")  # the ack had applied
+    assert len(broker.queues[SOURCE]) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unclean_verification_scan_keeps_the_lock_but_the_result_stands():
+    broker, ids = three_message_dlq()
+    broker.unclean_sessions = {2}  # the replay itself closed cleanly; the rescan's connection dies at the end
+    ledger = FakeLedger()
+
+    code, result = await do_replay(broker, ledger, ids[0])
+
+    assert (code, result["result"]) == (ExitCode.OK, "replayed")
+    assert result["lock_kept_until_expiry"] is True and ledger.lock is not None
+
+
+@pytest.mark.parametrize("command", ["inspect", "status"])
+@pytest.mark.asyncio
+async def test_inspect_and_status_keep_the_lock_after_an_unclean_close(command):
+    broker, ids = three_message_dlq()
+    broker.unclean_sessions = {1}
+    ledger = FakeLedger()
+
+    if command == "inspect":
+        code, result = await inspect_dlq(broker, ledger, dlq=DLQ, source_queue=SOURCE)
+    else:
+        code, result = await replay_status(broker, ledger, dlq=DLQ, source_queue=SOURCE, event_id=ids[0])
+
+    assert code == ExitCode.OK
+    assert result["connection_closed_cleanly"] is False and result["lock_kept_until_expiry"] is True
+    assert ledger.lock is not None
+    assert not broker.queues[DLQ]  # the three messages are still held by the dead connection
+
+    code, result = await do_replay(broker, ledger, ids[0])  # a replay now would scan an empty-looking queue
+    assert (code, result["result"]) == (ExitCode.REFUSED, "another_dlq_operation_in_progress")
+    assert not [op for op in broker.ops if op[0] in {"publish", "ack"}]
+
+
+@pytest.mark.asyncio
+async def test_an_unclean_close_after_a_broker_error_keeps_the_lock():
+    broker, ids = three_message_dlq()
+    broker.unclean_sessions = {1}
+
+    async def connection_drops(b):
+        raise ConnectionResetError("reset")
+
+    broker.on_get = connection_drops
+    ledger = FakeLedger()
+    code, result = await inspect_dlq(broker, ledger, dlq=DLQ, source_queue=SOURCE)
+    assert (code, result["result"]) == (ExitCode.UNAVAILABLE, "broker_unavailable")
+    assert result["lock_kept_until_expiry"] is True and ledger.lock is not None
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_reports_nothing_counts_as_unclean():
+    broker, ids = three_message_dlq()
+    ledger = FakeLedger()
+
+    @contextlib.asynccontextmanager
+    async def silent_session():
+        async with FakeBroker.session(broker) as s:
+            yield s
+        del s.closed_cleanly  # an adapter that never says whether it closed cleanly
+
+    broker.session = silent_session
+    code, result = await do_replay(broker, ledger, ids[0])
+    assert (code, result["result"]) == (ExitCode.ACK_UNCONFIRMED, "published_ack_unverified")
+    assert ledger.lock is not None
+
+
+def _settle_channel(*, closed=False, declare=None):
+    channel = MagicMock()
+    channel.is_closed = closed
+    channel.declare_queue = declare or AsyncMock(return_value=MagicMock())
+    return channel
+
+
+@pytest.mark.asyncio
+async def test_aio_pika_settle_is_a_passive_round_trip_on_every_queue_the_session_used():
+    channel = _settle_channel()
+    session = tool._AioPikaSession(channel, MagicMock())
+    session._queues = {SOURCE: MagicMock(), DLQ: MagicMock()}
+    assert await session.settle() is True
+    assert [c.args for c in channel.declare_queue.await_args_list] == [(SOURCE,), (DLQ,)]
+    assert all(c.kwargs == {"passive": True} for c in channel.declare_queue.await_args_list)
+
+
+@pytest.mark.parametrize("failure", [ConnectionResetError("reset"), RuntimeError("ChannelInvalidStateError")])
+@pytest.mark.asyncio
+async def test_aio_pika_settle_without_an_answer_is_not_clean(failure):
+    channel = _settle_channel(declare=AsyncMock(side_effect=failure))
+    session = tool._AioPikaSession(channel, MagicMock())
+    session._queues = {DLQ: MagicMock()}
+    assert await session.settle() is False
+
+
+@pytest.mark.asyncio
+async def test_aio_pika_settle_times_out(monkeypatch):
+    async def never_answers(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(tool, "SETTLE_TIMEOUT_SECONDS", 0.05)
+    session = tool._AioPikaSession(_settle_channel(declare=never_answers), MagicMock())
+    session._queues = {DLQ: MagicMock()}
+    assert await session.settle() is False
+
+
+@pytest.mark.asyncio
+async def test_aio_pika_settle_after_the_broker_closed_the_channel_probes_the_connection():
+    connection = MagicMock()
+    probe = MagicMock()
+    probe.close = AsyncMock()
+    connection.channel = AsyncMock(return_value=probe)
+    session = tool._AioPikaSession(_settle_channel(closed=True), connection)
+    session._queues = {DLQ: MagicMock()}
+    assert await session.settle() is True  # connection alive: the broker closed the channel and returned its messages
+    probe.close.assert_awaited_once()
+
+    connection.channel = AsyncMock(side_effect=ConnectionResetError("reset"))
+    assert await session.settle() is False  # the connection itself is gone
+    assert await tool._AioPikaSession(_settle_channel(closed=True)).settle() is False
+
+
+@pytest.mark.asyncio
+async def test_aio_pika_broker_session_reports_an_unclean_close_and_still_closes(monkeypatch):
+    channel = _settle_channel(declare=AsyncMock(side_effect=[MagicMock(), ConnectionResetError("reset")]))
+    connection = MagicMock()
+    connection.channel = AsyncMock(return_value=channel)
+    connection.close = AsyncMock()
+    monkeypatch.setattr(tool.aio_pika, "connect", AsyncMock(return_value=connection))
+
+    async with tool.AioPikaDlqBroker("amqp://synthetic").session() as session:
+        await session.ready_count(DLQ)  # declared: the closing round-trip will ask about it
+    assert session.closed_cleanly is False
+    connection.close.assert_awaited_once()
+
+
+# ---------------------------------------------------------------- pre-production hardening: strict ids (L1)
+
+_SLOPPY_IDS = ["{id}\n", "{id}\r\n", " {id}", "{id} ", "\t{id}", "{id}\x00"]
+
+
+@pytest.mark.parametrize("template", _SLOPPY_IDS)
+def test_an_event_id_with_surrounding_characters_is_not_a_uuid(template):
+    event_id = str(uuid.uuid4())
+    assert dlq_mod.normalize_event_id(template.format(id=event_id)) is None
+    assert dlq_mod.normalize_event_id(event_id.upper()) == event_id  # case still normalised
+
+
+@pytest.mark.parametrize("template", _SLOPPY_IDS)
+@pytest.mark.asyncio
+async def test_replay_and_status_refuse_a_sloppy_event_id_without_touching_anything(template):
+    broker, ids = three_message_dlq()
+    ledger = FakeLedger()
+    sloppy = template.format(id=ids[0])
+
+    code, result = await do_replay(broker, ledger, sloppy)
+    assert (code, result["result"]) == (ExitCode.USAGE, "malformed_event_id")
+    code, result = await replay_status(broker, ledger, dlq=DLQ, source_queue=SOURCE, event_id=sloppy)
+    assert (code, result["result"]) == (ExitCode.USAGE, "malformed_event_id")
+    assert (broker.sessions_opened, ledger.lock_attempts, ledger.records) == (0, 0, {})
+
+
+@pytest.mark.parametrize("template", _SLOPPY_IDS)
+def test_a_body_with_a_sloppy_event_id_is_listed_with_its_event_name(template):
+    _, raw = valid_registered(event_id=template.format(id=str(uuid.uuid4())))
+    summary = summarize(DlqMessage(raw, death(), "application/json", "c"), source_queue=SOURCE)
+    assert (summary.event_id, summary.event_id_status) == (None, "malformed")
+    assert summary.event_name == "user.registered" and summary.death_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_sloppy_replay_id_header_makes_only_that_message_unparseable():
+    broker, ids = three_message_dlq()
+    broker.queues[DLQ][1].headers[REPLAY_ID_HEADER] = f"{uuid.uuid4()}\n"
+    code, result = await inspect_dlq(broker, FakeLedger(), dlq=DLQ, source_queue=SOURCE)
+    assert code == ExitCode.OK and result["unparseable"] == 1
+    assert [m["schema_status"] for m in result["messages"]] == ["valid", "unparseable", "valid"]
+
+
+@pytest.mark.parametrize("operator", ["ops.alex\n", "ops.alex\r\n", " ops.alex", "ops.alex "])
+@pytest.mark.asyncio
+async def test_an_operator_handle_with_surrounding_characters_is_refused(operator):
+    broker, ids = three_message_dlq()
+    code, result = await do_replay(broker, FakeLedger(), ids[0], operator=operator)
+    assert (code, result["result"]) == (ExitCode.USAGE, "invalid_operator")
+    assert broker.sessions_opened == 0
+
+
+# ---------------------------------------------------------------- pre-production hardening: status (L3)
+
+
+def _dlq_of(count: int) -> tuple[FakeBroker, list[str]]:
+    broker = FakeBroker()
+    ids = []
+    for _ in range(count):
+        event_id, raw = valid_registered()
+        broker.add(DLQ, raw, death())
+        ids.append(event_id)
+    return broker, ids
+
+
+@pytest.mark.asyncio
+async def test_status_never_calls_an_id_unknown_after_an_incomplete_scan():
+    broker, ids = _dlq_of(5)
+    before = broker.snapshot(DLQ)
+    ledger = FakeLedger()
+
+    code, result = await replay_status(broker, ledger, dlq=DLQ, source_queue=SOURCE, event_id=ids[4], max_scan=3)
+
+    assert (code, result["result"]) == (ExitCode.REFUSED, "scan_incomplete")
+    assert (result["scan_complete"], result["ready_count"], result["dlq_copies"]) == (False, 5, [])
+    assert broker.snapshot(DLQ) == before and ledger.lock is None
+
+
+@pytest.mark.asyncio
+async def test_status_with_an_incomplete_scan_still_reports_what_it_found():
+    broker, ids = _dlq_of(5)
+    code, result = await replay_status(broker, FakeLedger(), dlq=DLQ, source_queue=SOURCE, event_id=ids[1],
+                                       max_scan=3)
+    assert (code, result["result"], result["scan_complete"], len(result["dlq_copies"])) == (
+        ExitCode.OK, "ok", False, 1)
+
+    ledger = FakeLedger(records={ids[4]: {"state": LedgerState.COMPLETED, "replay_id": str(uuid.uuid4())}})
+    code, result = await replay_status(broker, ledger, dlq=DLQ, source_queue=SOURCE, event_id=ids[4], max_scan=3)
+    assert (code, result["result"], result["ledger"]["state"]) == (ExitCode.OK, "ok", LedgerState.COMPLETED)
+
+
+@pytest.mark.asyncio
+async def test_status_calls_an_id_unknown_only_after_a_complete_scan():
+    broker, _ = _dlq_of(5)
+    code, result = await replay_status(broker, FakeLedger(), dlq=DLQ, source_queue=SOURCE,
+                                       event_id=str(uuid.uuid4()), max_scan=5)
+    assert (code, result["result"], result["scan_complete"]) == (ExitCode.UNKNOWN_ID, "unknown_event_id", True)
+
+
+# ---------------------------------------------------------------- pre-production hardening: interruption (L4)
+
+
+def _audit_lines(caplog) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage() == "notification_dlq.replay"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_replay_records_the_interruption_and_keeps_the_record_unresolved(caplog):
+    broker, ids = three_message_dlq()
+    broker.publish_mode = "enqueue_then_hang"  # the copy reached the queue; the confirm never arrives
+    ledger = FakeLedger()
+
+    with caplog.at_level(logging.INFO, logger="notification-service.notification_dlq_replay"):
+        task = asyncio.create_task(do_replay(broker, ledger, ids[0]))
+        while not broker.queues[SOURCE]:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    record = ledger.records[ids[0]]
+    assert record["state"] == LedgerState.PUBLISHING  # unresolved: the copy may exist
+    assert record["history"][-1]["outcome"] == "interrupted"
+    assert ledger.lock is None  # the session closed cleanly: the lock is released
+    assert [m.seq for m in broker.queues[DLQ]] == [1, 2, 3]  # the original was never acknowledged
+    [line] = _audit_lines(caplog)
+    assert (line.outcome, line.exit_code, line.interrupted_during, line.ledger_state) == (
+        "interrupted", None, "publishing", LedgerState.PUBLISHING)
+    assert line.ledger_history_written is True and line.error_class == "CancelledError"
+    assert line.event_id == ids[0] and line.operator == "ops.alex" and line.replay_id == record["replay_id"]
+
+    code, result = await do_replay(broker, ledger, ids[0])
+    assert (code, result["result"]) == (ExitCode.REFUSED, "previous_replay_unresolved")
+
+
+@pytest.mark.asyncio
+async def test_ctrl_c_while_acknowledging_keeps_the_published_state(caplog):
+    broker, ids = three_message_dlq()
+    broker.ack_mode = "interrupt"
+    ledger = FakeLedger()
+
+    with caplog.at_level(logging.INFO, logger="notification-service.notification_dlq_replay"):
+        with pytest.raises(asyncio.CancelledError):
+            await do_replay(broker, ledger, ids[0])
+
+    assert ledger.records[ids[0]]["state"] == LedgerState.PUBLISHED
+    [line] = _audit_lines(caplog)
+    assert (line.outcome, line.interrupted_during, line.ledger_state) == (
+        "interrupted", "published", LedgerState.PUBLISHED)
+
+
+@pytest.mark.asyncio
+async def test_keyboard_interrupt_is_audited_and_re_raised(caplog):
+    broker, ids = three_message_dlq()
+
+    def interrupt(b, queue, stored):
+        raise KeyboardInterrupt
+
+    broker.on_publish = interrupt
+    ledger = FakeLedger()
+    with caplog.at_level(logging.INFO, logger="notification-service.notification_dlq_replay"):
+        with pytest.raises(KeyboardInterrupt):
+            await do_replay(broker, ledger, ids[0])
+
+    assert ledger.records[ids[0]]["state"] == LedgerState.PUBLISHING
+    assert ledger.records[ids[0]]["history"][-1]["outcome"] == "interrupted"
+    [line] = _audit_lines(caplog)
+    assert (line.outcome, line.error_class) == ("interrupted", "KeyboardInterrupt")
+
+
+@pytest.mark.asyncio
+async def test_an_interruption_before_publishing_writes_no_record(caplog):
+    broker, ids = three_message_dlq()
+
+    async def interrupt(b):
+        raise asyncio.CancelledError
+
+    broker.on_get = interrupt
+    ledger = FakeLedger()
+    with caplog.at_level(logging.INFO, logger="notification-service.notification_dlq_replay"):
+        with pytest.raises(asyncio.CancelledError):
+            await do_replay(broker, ledger, ids[0])
+
+    assert ledger.records == {} and ledger.lock is None
+    assert [m.seq for m in broker.queues[DLQ]] == [1, 2, 3] and not broker.queues[SOURCE]
+    [line] = _audit_lines(caplog)
+    assert (line.outcome, line.interrupted_during, line.ledger_state, line.ledger_history_written) == (
+        "interrupted", "scanning", None, False)
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_ledger_cannot_hold_up_an_interruption(caplog, monkeypatch):
+    monkeypatch.setattr(dlq_mod, "INTERRUPTION_LEDGER_TIMEOUT_SECONDS", 0.05)
+    broker, ids = three_message_dlq()
+    broker.ack_mode = "interrupt"
+
+    class HangsOnInterruption(FakeLedger):
+        async def put(self, event_id, record):
+            if record["history"] and record["history"][-1]["outcome"] == "interrupted":
+                await asyncio.Event().wait()
+            await super().put(event_id, record)
+
+    ledger = HangsOnInterruption()
+    with caplog.at_level(logging.INFO, logger="notification-service.notification_dlq_replay"):
+        with pytest.raises(asyncio.CancelledError):
+            await do_replay(broker, ledger, ids[0])
+
+    assert ledger.records[ids[0]]["state"] == LedgerState.PUBLISHED  # unchanged, still blocking
+    [line] = _audit_lines(caplog)
+    assert (line.outcome, line.ledger_history_written) == ("interrupted", False)
+
+
+# ---------------------------------------------------------------- pre-production hardening: ledger (L5 and fail-closed reads)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_final_ledger_write_reports_success_but_blocks_the_next_replay():
+    broker, ids = three_message_dlq()
+    ledger = FakeLedger(put_fails_from_state=LedgerState.COMPLETED)
+
+    code, result = await do_replay(broker, ledger, ids[0])
+    assert (code, result["result"], result["ledger_write_failed"]) == (ExitCode.OK, "replayed", True)
+    assert ledger.records[ids[0]]["state"] == LedgerState.PUBLISHED  # stale
+
+    code, result = await do_replay(broker, ledger, ids[0])  # the original is gone anyway
+    assert (code, result["result"]) == (ExitCode.UNKNOWN_ID, "unknown_event_id")
+    broker.add(DLQ, broker.queues[SOURCE][0].body, death())  # e.g. a producer duplicate of the same event
+    code, result = await do_replay(broker, ledger, ids[0])
+    assert (code, result["result"]) == (ExitCode.REFUSED, "previous_replay_unresolved")
+
+
+@pytest.mark.parametrize("raw", ["{not json", "[1, 2]", "\"completed\"", "null"])
+@pytest.mark.asyncio
+async def test_a_damaged_ledger_record_is_an_error_never_no_record(raw):
+    broker, ids = three_message_dlq()
+    redis = _FakeRedis()
+    redis.data[f"notification:dlq_replay:{DLQ}:{ids[0]}"] = raw
+    ledger = tool.RedisReplayLedger(redis, dlq=DLQ)
+
+    code, result = await do_replay(broker, ledger, ids[0])
+    assert (code, result["result"]) == (ExitCode.UNAVAILABLE, "ledger_unavailable")
+    code, result = await replay_status(broker, ledger, dlq=DLQ, source_queue=SOURCE, event_id=ids[0])
+    assert (code, result["result"]) == (ExitCode.UNAVAILABLE, "ledger_unavailable")
+    assert not [op for op in broker.ops if op[0] in {"publish", "ack"}]
+
+
+@pytest.mark.parametrize("record", [{}, {"state": None}, {"state": "someday"}, {"history": []}])
+@pytest.mark.asyncio
+async def test_a_record_without_a_known_state_blocks_replay(record):
+    broker, ids = three_message_dlq()
+    ledger = FakeLedger(records={ids[0]: record})
+    code, result = await do_replay(broker, ledger, ids[0])
+    assert (code, result["result"]) == (ExitCode.REFUSED, "previous_replay_unresolved")
+    assert not [op for op in broker.ops if op[0] in {"publish", "ack"}]
+
+
+@pytest.mark.asyncio
+async def test_a_publish_failed_record_still_allows_a_new_attempt():
+    broker, ids = three_message_dlq()
+    ledger = FakeLedger(records={ids[0]: {"state": LedgerState.PUBLISH_FAILED, "replay_id": str(uuid.uuid4())}})
+    code, result = await do_replay(broker, ledger, ids[0])
+    assert (code, result["result"]) == (ExitCode.OK, "replayed")
