@@ -92,9 +92,9 @@ Only F-01 has been changed in code since.
   `X-Forwarded-For` and uvicorn trusts private ranges only ([runbook §6.3](../operations/runbook.md)).
 - **Access tokens are stateless.** Logout, revoke-all, account recovery and admin suspension stop refresh,
   not access tokens already issued, which live until `exp` (F-02).
-- **payment-service's webhook HMAC secret is not fail-closed when empty** (F-07; webhook-service's is since WA-2). **instagram/gmb `TOKEN_ENCRYPTION_KEY`
-  default to a committed dev key with no production guard** (F-06). Only whatsapp-service, and
-  webhook-service for its Meta secrets, reject placeholder secrets at startup.
+- **payment-service's webhook HMAC secret is not fail-closed when empty** (F-07; webhook-service's is since WA-2). instagram/gmb `TOKEN_ENCRYPTION_KEY`
+  default to a committed dev key (F-06), which both services refuse in production. whatsapp-, instagram-, gmb- and
+  admin-service, and webhook-service for its Meta secrets, reject placeholder secrets at startup in production.
 - **`/platform-analytics/*` has no auth dependency** (network perimeter only, F-18). `/{svc}/openapi.json`
   is publicly routed and describes internal routes (F-14).
 - There is no creator self-service account deletion (F-03). Sign in with Apple (2026-10-14, off by

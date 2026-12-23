@@ -175,9 +175,13 @@ class World:
         self.service.mark_manual_expired_after_grace = grace_expiry
         self.service.apply_auto_plan_change = plan_change
 
+        class _Session:
+            async def commit(self) -> None:
+                """The worker commits after each plan change; these fakes store nothing."""
+
         @asynccontextmanager
         async def session_scope():
-            yield object()
+            yield _Session()
 
         class _Database:
             pass

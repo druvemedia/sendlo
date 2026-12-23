@@ -1,0 +1,25 @@
+{
+  "notification_key": "review_private_feedback_received",
+  "category": "PRODUCT",
+  "rule": {
+    "notification_key": "review_private_feedback_received",
+    "trigger_type": "EVENT",
+    "trigger_source": "review.private_feedback_submitted",
+    "channels": ["IN_APP"],
+    "condition": null,
+    "enabled": false
+  },
+  "templates": [
+    {
+      "channel": "IN_APP",
+      "preference_tier": "OPTIONAL",
+      "name": "Private feedback received (in-app)",
+      "content": {
+        "title": "New private feedback",
+        "body": "A customer rated your business {{rating}} out of 5 and left private feedback. Open your inbox to read it.",
+        "icon": "review",
+        "action_url": "/reviews?business={{business_id}}&section=inbox&inboxTab=feedback"
+      }
+    }
+  ]
+}

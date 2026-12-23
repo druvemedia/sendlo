@@ -15,6 +15,7 @@ from app.api.v1.internal_rules import router as internal_rules_router
 from app.api.v1.internal_templates import router as internal_templates_router
 from app.api.v1.internal_users import router as internal_users_router
 from app.api.v1.notifications import router as notifications_router
+from app.api.v1.notifications_realtime import router as notifications_realtime_router
 import app.core.account_restriction as account_restriction
 from app.core.config import get_settings
 from app.models.account_restriction_snapshot import account_restriction_worker_status
@@ -28,6 +29,8 @@ api_router.include_router(internal_deliveries_router, prefix="/internal", tags=[
 api_router.include_router(internal_campaigns_router, prefix="/internal", tags=["internal-admin"])
 api_router.include_router(internal_dashboard_router, prefix="/internal", tags=["internal-admin"])
 api_router.include_router(internal_users_router, prefix="/internal", tags=["internal-admin"])
+# R2: before `notifications_router`, so `/realtime/*` is never read as a notification id.
+api_router.include_router(notifications_realtime_router, prefix="/notifications", tags=["notifications"])
 api_router.include_router(notifications_router, prefix="/notifications", tags=["notifications"])
 
 # H1 / H-2 (2026-11-24): read-only probe admin-service's manual hard delete uses to refuse to run unless this

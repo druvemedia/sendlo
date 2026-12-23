@@ -7,6 +7,7 @@ emitted while processing one comment can be traced back to the request that
 originated it, across service boundaries.
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable
 
 from sendlo_shared.constants import DEFAULT_EVENTS_EXCHANGE
@@ -47,6 +48,7 @@ class EventConsumer:
         handler: EventHandler,
         queue_arguments: dict | None = None,
         retry_policy: RetryPolicy | None = None,
+        requeue_interrupted: bool = True,
     ) -> None:
         """Bind `queue_name` to the events exchange for `routing_keys` and dispatch to `handler`.
 
@@ -58,6 +60,10 @@ class EventConsumer:
         not naturally safe to run twice.
 
         `retry_policy` is opt-in — see `RabbitMQClient.consume`.
+
+        `requeue_interrupted=False` sends a message whose handler was cut off
+        by a shutdown to the dead-letter queue instead of handling it again —
+        for a handler that may already have called Meta or published events.
         """
 
         async def _dispatch(payload: dict, amqp_correlation_id: str | None) -> None:
@@ -95,13 +101,23 @@ class EventConsumer:
             set_request_context(request_id=correlation_id)
             try:
                 await handler(event)
-            except Exception:
+            except (Exception, asyncio.CancelledError) as exc:
                 # The lock is claimed *before* running the handler (so two
                 # concurrent redeliveries can't both process it at once),
                 # but a failed attempt didn't actually complete — release
                 # it so a legitimate retry (including a manual DLQ replay)
                 # isn't permanently blocked by its own failed predecessor.
-                if self._redis is not None:
+                # Same for a handler that was cut off: without this, the
+                # redelivered message would be skipped as a duplicate and lost.
+                # Except where repeating is unsafe and the message can't be
+                # dead-lettered because the connection is gone: then the marker
+                # stays, and the redelivery is skipped, as it always was.
+                keep_marker = (
+                    isinstance(exc, asyncio.CancelledError)
+                    and not requeue_interrupted
+                    and not self._client.can_reject_interrupted
+                )
+                if self._redis is not None and not keep_marker:
                     await self._redis.release_idempotency_lock(processed_key)
                 raise
             finally:
@@ -114,4 +130,5 @@ class EventConsumer:
             exchange_name=self._exchange_name,
             queue_arguments=queue_arguments,
             retry_policy=retry_policy,
+            requeue_interrupted=requeue_interrupted,
         )

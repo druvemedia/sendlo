@@ -165,7 +165,7 @@ analytics events.
 | GET | `/api/v1/usage` | Bearer JWT | Get Usage Summary | [I-10](../frontend-integration/10-usage-service.md) |
 | GET | `/api/v1/usage/{metric}` | Bearer JWT | Get Usage Metric | [I-10](../frontend-integration/10-usage-service.md) |
 
-### notification-service (9)
+### notification-service (11)
 
 | Method | Path | Auth | Purpose | Docs |
 |---|---|---|---|---|
@@ -175,6 +175,8 @@ analytics events.
 | GET | `/api/v1/notifications/preferences` | Bearer JWT | Get Preferences | [I-11](../frontend-integration/11-notification-service.md) |
 | PATCH | `/api/v1/notifications/preferences` | Bearer JWT | Update Preferences | [I-11](../frontend-integration/11-notification-service.md) |
 | POST | `/api/v1/notifications/read-all` | Bearer JWT | Mark All Read | [I-11](../frontend-integration/11-notification-service.md) |
+| POST | `/api/v1/notifications/realtime/ticket` | Bearer JWT | Mint Realtime Ticket (404 while `NOTIFICATIONS_REALTIME_ENABLED` is off) | [I-11](../frontend-integration/11-notification-service.md) |
+| WEBSOCKET | `/api/v1/notifications/realtime/stream` | Single-use ticket | In-app notification signal stream (single-use `?ticket=`; off by default) | [I-11](../frontend-integration/11-notification-service.md) |
 | GET | `/api/v1/notifications/unread-count` | Bearer JWT | Get Unread Count | [I-11](../frontend-integration/11-notification-service.md) |
 | GET | `/api/v1/notifications/{notification_id}` | Bearer JWT | Get Notification | [I-11](../frontend-integration/11-notification-service.md) |
 | POST | `/api/v1/notifications/{notification_id}/read` | Bearer JWT | Mark Read | [I-11](../frontend-integration/11-notification-service.md) |

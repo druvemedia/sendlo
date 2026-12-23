@@ -62,14 +62,23 @@ infrastructure as hand-written GitHub Actions `services:` blocks.
 ## What the workflow does
 
 `.github/workflows/ci.yml` runs on every pull request, every push to
-`main`, and on manual dispatch. Two jobs:
+`main`, and on manual dispatch. Three jobs:
 
-1. **`shared-lib-tests`** — brings up real Redis + RabbitMQ (the only two
+1. **`nginx-config`** — runs the repository's own `infra/nginx` config in a
+   real `nginx:1.27-alpine` (no Compose, no services: every upstream is a
+   stand-in container): `nginx -t`, WebSocket routing of both realtime
+   streams, REST routing, and that no secret in a URL reaches the access or
+   error log (`auth-service/tests/test_nginx_log_privacy.py`,
+   `auth-service/tests/test_nginx_websocket_routing.py`,
+   `auth-service/tests/test_nginx_whatsapp_realtime.py`). Those Docker-based
+   tests skip in the auth-service job, which never pulls the images; here
+   `NGINX_TESTS_REQUIRED=1` turns a skip into a failure.
+2. **`shared-lib-tests`** — brings up real Redis + RabbitMQ (the only two
    infra dependencies any `shared-lib` test needs — verified, no
    `shared-lib` test touches Postgres or MinIO), installs `shared-lib`
    editable plus the project's own pinned pytest versions, runs its test
    suite.
-2. **`service-tests`** — a 10-way matrix, one job per service
+3. **`service-tests`** — a 10-way matrix, one job per service
    (`fail-fast: false`, so one service's failure doesn't cancel the
    other nine). Each job: brings up real Postgres + Redis + RabbitMQ +
    MinIO, installs that service's `requirements.txt` **from inside the
@@ -100,7 +109,7 @@ interpolations (verify with `docker compose <files> config --variables`):
 | Variable | Where | Required? | CI value source |
 | --- | --- | --- | --- |
 | `MINIO_ROOT_PASSWORD` | `docker-compose.yml` → `minio` | **Required** (`${VAR:?}`) | workflow-level `env:` in `ci.yml` (throwaway CI-only value) |
-| `NGINX_HTTP_PORT` | `docker-compose.yml` → `nginx` | Optional (`:-8010`) | default; nginx never starts in CI |
+| `NGINX_HTTP_PORT` | `docker-compose.yml` → `nginx` | Optional (`:-8010`) | default; the Compose nginx never starts in CI (the `nginx-config` job runs its own) |
 
 `MINIO_ROOT_PASSWORD` normally comes from the gitignored root `.env`
 (see `.env.example`), which a clean runner never has. Two Compose
@@ -180,7 +189,7 @@ not inside the compose network, CI overrides
 `MINIO_ENDPOINT`/`MINIO_ACCESS_KEY`/`MINIO_SECRET_KEY` for those two jobs
 only.
 
-## MinIO image (CI uses a different image from dev/prod)
+## MinIO image
 
 `docker-compose.yml` pins `minio/minio:RELEASE.2024-08-17T01-24-54Z`, and
 **that image can no longer be pulled anonymously from anywhere**:
@@ -193,7 +202,7 @@ only.
   but without a license it starts with *"All S3 operations are denied"*.
   It needs a paid license, so it is not a drop-in.
 
-`docker-compose.ci.yml` therefore overrides the image **for CI only**:
+The replacement, used by CI (`docker-compose.ci.yml`) and by new environments:
 
 ```
 cgr.dev/chainguard/minio@sha256:4cf4831a2bbcf13ddca09c1cbcc9faff716dd3c4247e0babc32864b8ee8e0034
@@ -218,13 +227,39 @@ Caveats:
 - Chainguard is not MinIO Inc. It builds from MinIO's source; this is a
   third-party image chosen because no anonymous official image remains.
 
-**Not applied to local dev or production.** There the base pin keeps
-working only on hosts that already have the image cached. Any fresh host
-(new developer machine, new or rebuilt server) cannot pull it. Moving
-those environments is a storage decision, not a CI fix: a non-root image
-can't write an existing root-owned `minio-data` volume without a
-`chown`/`user:` change, and jumping ~2 years of MinIO releases on real
-data may not be reversible.
+### Which image an environment uses
+
+`docker-compose.yml` reads the image from `MINIO_IMAGE` in the root `.env`:
+
+| Environment | `MINIO_IMAGE` | Image |
+|---|---|---|
+| New: no `minio-data` volume yet (new developer machine, new staging) | the line in `.env.example` | the replacement above |
+| Existing: has a `minio-data` volume | **leave it unset** | the old pin, from the host's image cache |
+| CI | not used | the replacement, from `docker-compose.ci.yml` |
+
+An existing environment therefore behaves exactly as before. It also keeps its
+risk: the old image can't be downloaded again. If it is removed from the host
+(`docker image prune -a`, a rebuilt server), MinIO can't start there. Keep a copy
+with `docker save minio/minio:RELEASE.2024-08-17T01-24-54Z`.
+
+### Existing volumes
+
+**Don't set `MINIO_IMAGE` in an environment that has data without a migration
+plan.** Nothing in this repository migrates the data.
+
+- The old image runs as root, the replacement as uid 65532. It can't write to a
+  volume whose files belong to root: it stops with a permission error and leaves
+  the data as it is. Getting past that takes a `chown` or `user:` override.
+- After that, the server would be about two years newer than the data. MinIO
+  doesn't promise that an older release can read a volume a newer one has
+  written, so expect no way back except the backup.
+- That upgrade has **not** been tried: the old image can't be downloaded any more,
+  so no volume written by it could be made for a test.
+
+The safer migration is a copy: start the replacement on a new, empty volume, copy
+the buckets over S3 (`mc mirror`), compare the object counts, set the bucket
+policies again, then switch. It needs a backup, a maintenance window and the
+owner's approval.
 
 ## Known gotcha: install from inside the service directory
 

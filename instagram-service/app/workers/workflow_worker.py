@@ -33,6 +33,7 @@ from app.services.rate_limiter import MetaRateLimiter
 from app.services.workflow_engine import WorkflowEngine
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep, until_shutdown
 
 logger = get_logger("instagram-service.workflow_worker")
 
@@ -89,9 +90,13 @@ async def run_once(*, settings: Settings | None = None) -> int:
         engine = _make_engine(session, settings)
         due_executions = await execution_repo.list_due(limit=settings.workflow_batch_size)
 
-        for execution in due_executions:
+        for execution in until_shutdown(due_executions):
             await engine.advance(execution)
+            # One commit per step: a shutdown that cuts off a later step must not roll back a DM already sent.
+            await session.commit()
 
+        if shutdown_requested():
+            return len(due_executions)
         timed_out = await engine.sweep_expired_waits(limit=settings.workflow_batch_size)
 
         return len(due_executions) + timed_out
@@ -106,10 +111,10 @@ async def run_forever() -> None:
     logger.info("workflow_worker.started", extra={"poll_interval": settings.workflow_poll_interval_seconds})
 
     try:
-        while True:
+        while not shutdown_requested():
             processed = await run_once(settings=settings)
             if processed == 0:
-                await asyncio.sleep(settings.workflow_poll_interval_seconds)
+                await shutdown_sleep(settings.workflow_poll_interval_seconds)
     finally:
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -121,4 +126,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

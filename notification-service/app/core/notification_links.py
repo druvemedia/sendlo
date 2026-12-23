@@ -52,6 +52,11 @@ ROUTE_MAP: dict[str, NotificationDestination] = {
     # Unified Notifications Phase 1. `/gmb` exists on both clients; mobile also opens one review or post
     # (`sendlo://gmb/review/<gmb_review_id>`, `sendlo://gmb/post/<post_id>`, ids from the event).
     "gmb": NotificationDestination(in_app_path="/gmb", deep_link="sendlo://gmb"),
+    # Phase 1B, website only: the Review Collector inbox of one business,
+    # `/reviews?business={{business_id}}&section=inbox&inboxTab=feedback|reviews`. The website opens it only
+    # for a business the signed-in user owns, and its API checks ownership again. The mobile app has no review
+    # inbox, so these notifications have no push channel; mobile's Activity feed ignores the in-app link.
+    "reviews": NotificationDestination(in_app_path="/reviews", deep_link="sendlo://activity"),
     # No path exists on both clients: the website's account security lives in `/settings`, mobile's in
     # `/security`. The in-app link uses the website path (mobile ignores a route it doesn't know).
     "security": NotificationDestination(in_app_path="/settings", deep_link="sendlo://security"),

@@ -114,6 +114,44 @@ class Settings(BaseServiceSettings):
     # unaffected. On: push behaves exactly as before.
     notifications_push_enabled: bool = Field(default=False, alias="NOTIFICATIONS_PUSH_ENABLED")
 
+    # R2: real-time in-app notification signals (`app/services/notification_realtime.py`). OFF by default. While
+    # off: `POST /notifications/realtime/ticket` answers 404, the stream refuses every connection, and nothing is
+    # published (no Redis connection is opened for it). REST stays the source of truth and polling keeps working
+    # either way; the socket only says "something changed, refetch".
+    notifications_realtime_enabled: bool = Field(default=False, alias="NOTIFICATIONS_REALTIME_ENABLED")
+    # A ticket is single-use and lives this long (the socket must be opened within it).
+    notifications_realtime_ticket_ttl_seconds: int = Field(
+        default=30, ge=5, le=120, alias="NOTIFICATIONS_REALTIME_TICKET_TTL_SECONDS"
+    )
+    notifications_realtime_ticket_rate_limit_per_minute: int = Field(
+        default=20, ge=1, le=600, alias="NOTIFICATIONS_REALTIME_TICKET_RATE_LIMIT_PER_MINUTE"
+    )
+    # The server sends `{"event":"heartbeat"}` after this long without any other message.
+    notifications_realtime_heartbeat_seconds: int = Field(
+        default=25, ge=5, le=120, alias="NOTIFICATIONS_REALTIME_HEARTBEAT_SECONDS"
+    )
+    # Every connection is closed (code 4408) after this long, so the client fetches a new ticket with a current
+    # JWT. Below Nginx's 3600 s read timeout for the stream location.
+    notifications_realtime_max_connection_seconds: int = Field(
+        default=3300, ge=60, le=3500, alias="NOTIFICATIONS_REALTIME_MAX_CONNECTION_SECONDS"
+    )
+    # Open sockets per user on one API replica (several tabs and devices); more are refused (code 4429).
+    notifications_realtime_max_connections_per_user: int = Field(
+        default=5, ge=1, le=50, alias="NOTIFICATIONS_REALTIME_MAX_CONNECTIONS_PER_USER"
+    )
+    # A socket that cannot take a message within this long (a stalled client) is closed.
+    notifications_realtime_send_timeout_seconds: float = Field(
+        default=10.0, gt=0, le=60, alias="NOTIFICATIONS_REALTIME_SEND_TIMEOUT_SECONDS"
+    )
+    # Publishing is best effort: one attempt, at most this long. After a failure, publishing pauses for
+    # `..._PUBLISH_COOLDOWN_SECONDS` so an unreachable Redis never slows the dispatch worker or a REST call.
+    notifications_realtime_publish_timeout_seconds: float = Field(
+        default=1.0, gt=0, le=10, alias="NOTIFICATIONS_REALTIME_PUBLISH_TIMEOUT_SECONDS"
+    )
+    notifications_realtime_publish_cooldown_seconds: float = Field(
+        default=30.0, ge=0, le=600, alias="NOTIFICATIONS_REALTIME_PUBLISH_COOLDOWN_SECONDS"
+    )
+
     # Gate 6: peer-service URLs for the three real scheduled checks — same
     # plain `get_service_caller` peer-read pattern as `auth_service_url`
     # (Gate 2), presenting the shared `admin_service_credential` as a

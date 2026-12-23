@@ -45,7 +45,11 @@ mark-read and device-token deletion keep working (H1, 2026-11-24;
 |---|---|
 | **Purpose** | Paginated in-app notification list, newest first |
 | **Auth** | Required |
-| **Params (query)** | `page` (default 1), `page_size` (default 25, max 100) |
+| **Params (query)** | `page` (default 1), `page_size` (default 25, max 100); optional `category` (repeatable: `activity`, `billing`, `security`, `account`; any listed group matches) and `unread_only` (default `false`). Any other `category` value is a 422. |
+
+`metadata.total` counts what matches all the filters given. Order: `created_at` newest first, then `id`, so
+notifications created in the same instant keep one fixed order and never move between pages. Example:
+`GET /notifications?category=activity&category=billing&unread_only=true&page=1&page_size=25`.
 
 **Success (200)**:
 ```json
@@ -61,7 +65,8 @@ mark-read and device-token deletion keep working (H1, 2026-11-24;
       "action_url": null,
       "is_read": false,
       "read_at": null,
-      "created_at": "2026-08-19T10:47:28.559169Z"
+      "created_at": "2026-08-19T10:47:28.559169Z",
+      "category": "activity"
     }
   ],
   "errors": [], "metadata": { "page": 1, "page_size": 25, "total": 12 }
@@ -69,6 +74,19 @@ mark-read and device-token deletion keep working (H1, 2026-11-24;
 ```
 An account with zero notifications returns an empty array, never a 404 — same "always-populated,
 never-missing" convention as usage-service's `GET /usage`.
+
+**Categories (2026-12-23).** `category` is the website group of the notification's in-app template category,
+set on every item of the list, the detail and the mark-read response:
+
+| `category` | Template categories | Today, for example |
+|---|---|---|
+| `activity` | PRODUCT, AUTOMATION | reviews, Google Business posts and replies, automation failures; also the Instagram token and usage-limit reminders and manual campaign sends (their templates are PRODUCT) |
+| `billing` | BILLING | payments, subscriptions, trial |
+| `security` | SECURITY, AUTHENTICATION | account security alerts |
+| `account` | SYSTEM, ONBOARDING | Instagram and Google connections |
+| `null` | (no in-app template any more) | listed without a filter only; matches no `category` filter |
+
+Render an unknown or `null` value as a plain notification: the list without filters is always complete.
 
 ### `GET /notifications/{notification_id}` — single-notification detail
 
@@ -82,12 +100,15 @@ found`, not a 403 and not the victim's data.
 
 | | |
 |---|---|
-| **Success (200) `data`** | `{ "unread_count": 3 }` |
+| **Success (200) `data`** | `{ "unread_count": 3, "by_category": { "activity": 2, "billing": 1, "security": 0, "account": 0 } }` |
+
+`by_category` (added 2026-12-23) always has all four groups. Notifications without a category count in
+`unread_count` only, so the four can add up to less than it.
 
 Cheap, dedicated count query — don't derive this by paginating the full list and counting client-side.
-Good candidate for a badge you poll on app focus/interval; there is no WebSocket/SSE push for this today
-(see [Chapter 5](05-errors-realtime-pagination-uploads.md) — this service has the same "no real-time
-transport yet" limitation as the rest of the backend).
+Good candidate for a badge you poll on app focus/interval. Polling stays the baseline: the optional
+real-time signal below ([Real-time signals](#real-time-signals-r2-off-by-default)) only tells an open
+tab when to refetch, and is switched off by default.
 
 ### `POST /notifications/{notification_id}/read` — mark one read
 
@@ -101,6 +122,50 @@ Idempotent — marking an already-read notification read again just returns the 
 | **Success (200) `data`** | `{ "marked_read": 7 }` — the count actually changed, `0` if nothing was unread (a safe no-op, not an error) |
 
 A single bulk `UPDATE`, not a fetch-then-loop — cheap regardless of how many notifications exist.
+
+### Real-time signals (R2, off by default)
+
+Added 2026-12-23. **Switched off** unless the backend sets `NOTIFICATIONS_REALTIME_ENABLED=true`; while
+off, the ticket route answers `404` and the stream refuses every connection, so a client must treat
+"no real-time" as normal and keep polling. Even when on, the socket is a **"something changed, refetch"
+signal only**: events carry ids and counts, never a title, body or link, and nothing is replayed. The REST
+endpoints above stay the source of truth; a client that misses events loses nothing it cannot refetch.
+Same flow as the WhatsApp stream ([Chapter 12 §Realtime](12-whatsapp-service.md#realtime)).
+
+**1. Get a ticket** — `POST /api/v1/notifications/realtime/ticket` (Bearer JWT, no body).
+
+| | |
+|---|---|
+| **Success (200) `data`** | `{ "ticket": "<opaque>", "expires_in": 30, "stream_path": "/api/v1/notifications/realtime/stream", "heartbeat_seconds": 25 }` |
+| **404** | Real-time is switched off. Poll; try again much later (e.g. next page load). |
+| **401** | No/invalid JWT (refresh it as for any route). |
+| **429** | More than 20 tickets a minute for this user. Back off. |
+| **503** `REALTIME_UNAVAILABLE` | The backend cannot reach Redis. Poll; retry with backoff. |
+
+The ticket is single-use, valid for `expires_in` seconds, and only opens a socket for the same user. Never
+reuse one; get a new ticket for every connection attempt.
+
+**2. Connect** — `wss://<host>/api/v1/notifications/realtime/stream?ticket=<ticket>`. The client sends
+nothing (small keep-alive frames are ignored; anything over 256 characters closes the socket with `1009`).
+
+**3. Events** (JSON text frames `{ "event": ..., "data": {...} }`):
+
+| `event` | `data` | What to do |
+|---|---|---|
+| `ready` | `{ "heartbeat_seconds": 25, "max_connection_seconds": 3300 }` | Sent once on connect. Refetch the unread count and any open list (you may have missed changes while connecting). |
+| `notification.created` | `{ "id": "<uuid>" }` | A new notification exists. Refetch the unread count and open lists. |
+| `notification.read` | `{ "ids": ["<uuid>", ...] }` | Marked read elsewhere (another tab or device). Update or refetch. |
+| `notification.read_all` | `{ "marked_read": 7 }` | Mark-all-read elsewhere (also sent instead of a very long `ids` list). Refetch. |
+| `heartbeat` | `{}` | Nothing happened for `heartbeat_seconds`. If nothing at all arrives for about two heartbeats, treat the socket as dead and reconnect. |
+
+**4. Close codes** after the socket was accepted: `4408` — the connection reached
+`max_connection_seconds`; get a new ticket and reconnect at once. `1011` — the server lost Redis;
+reconnect with backoff and keep polling. A refused handshake (switched off, bad/used/expired ticket,
+more than 5 sockets for this user on one server, Redis down) shows in browsers as a failed connection
+(`1006`): poll, and retry later with a new ticket and exponential backoff.
+
+Events are published only after the change is committed, so a refetch triggered by one always sees it.
+The website does not use this channel yet (planned as W2, behind its own switch).
 
 ### `GET /notifications/preferences`
 
@@ -246,6 +311,7 @@ interface InAppNotification {
   is_read: boolean;
   read_at: string | null;     // ISO 8601
   created_at: string;         // ISO 8601
+  category: "activity" | "billing" | "security" | "account" | null;  // 2026-12-23, see "Categories"
 }
 
 interface NotificationPreferences {

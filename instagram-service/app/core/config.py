@@ -7,8 +7,8 @@ never hardcode secrets.
 
 from functools import lru_cache
 
-from pydantic import Field
-from sendlo_shared.config import BaseServiceSettings
+from pydantic import Field, model_validator
+from sendlo_shared.config import BaseServiceSettings, reject_example_secrets
 
 
 class Settings(BaseServiceSettings):
@@ -241,6 +241,12 @@ class Settings(BaseServiceSettings):
     # the authoring-time bounds (1-10) this must stay consistent with.
     follow_gate_default_max_retries: int = Field(default=5, alias="FOLLOW_GATE_DEFAULT_MAX_RETRIES")
     follow_gate_default_timeout_hours: int = Field(default=24, alias="FOLLOW_GATE_DEFAULT_TIMEOUT_HOURS")
+
+    @model_validator(mode="after")
+    def _reject_example_secrets_in_production(self) -> "Settings":
+        """API, workers and migrations all load these settings, so none of them starts with a published secret."""
+        reject_example_secrets(self, "jwt_secret_key", "admin_service_credential", "token_encryption_key")
+        return self
 
 
 @lru_cache

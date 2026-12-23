@@ -123,6 +123,7 @@ from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import capped_exponential_backoff_seconds
+from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep, until_shutdown
 
 logger = get_logger("whatsapp-service.whatsapp_outbound_worker")
 
@@ -1001,7 +1002,7 @@ async def run_once(*, settings: Settings | None = None) -> int:
     queued_processed = sum(
         [
             await _safe_item(_process_one(outbound_send_id), operation="process_queued", outbound_send_id=outbound_send_id)
-            for outbound_send_id in queued_ids
+            for outbound_send_id in until_shutdown(queued_ids)
         ]
     )
 
@@ -1065,11 +1066,11 @@ async def run_forever() -> None:
     )
 
     try:
-        while True:
+        while not shutdown_requested():
             _mark_progress()
             processed = await run_once(settings=settings)
             if processed == 0:
-                await asyncio.sleep(settings.whatsapp_outbound_poll_interval_seconds)
+                await shutdown_sleep(settings.whatsapp_outbound_poll_interval_seconds)
     finally:
         for task in (heartbeat_task, account_check_task):
             task.cancel()
@@ -1081,4 +1082,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

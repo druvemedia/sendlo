@@ -826,6 +826,40 @@ class SubscriptionExpiredEvent(BaseEvent):
     renewal_mode: str
 
 
+class SubscriptionPastDueEvent(BaseEvent):
+    """Published when a subscription's status becomes `PAST_DUE`: a renewal is
+    due and unpaid, and access continues only until `grace_until`.
+
+    - AUTO: Razorpay's `subscription.pending` webhook (a renewal charge
+      failed; Razorpay retries, then halts, which publishes
+      `subscription.expired`).
+    - MANUAL: `subscription_worker`'s sweep, once `current_period_end` has
+      passed with no renewal payment (the subscription expires when
+      `grace_until` passes unpaid).
+
+    Published once per transition into `PAST_DUE`, never for `PAST_DUE` ->
+    `PAST_DUE`, and not for a subscription its owner set to end at period end
+    (`cancel_at_period_end`): they chose not to renew, so nothing is "due".
+    `grace_until` is None only when the subscription had no
+    `current_period_end` (its entitlement then fails closed). Billing facts
+    are snapshotted for the same reason as `SubscriptionCreatedEvent`.
+    """
+
+    event_name: Literal["subscription.past_due"] = "subscription.past_due"
+
+    user_id: str
+    subscription_id: str
+    plan_id: str
+    previous_status: str
+    current_period_end: datetime | None = None
+    grace_until: datetime | None = None
+    plan_name: str
+    billing_interval: str
+    amount: int
+    currency: str = "INR"
+    renewal_mode: str
+
+
 class TrialStartedEvent(BaseEvent):
     """Published by payment-service when a subscription enters its trial
     period (the mandate was authorized and `plan.trial_days > 0`)."""
@@ -1117,10 +1151,19 @@ class ReviewPrivateFeedbackSubmittedEvent(BaseEvent):
     Deliberately carries NO feedback text — only the rating, the new
     `private_feedback` row id, and the text length. Emitted exactly once,
     on first submission; an idempotent replay emits nothing.
+
+    `event_version=2` (Phase 1B, owner notifications): adds `user_id`, the
+    business owner (`review.businesses.user_id`), resolved server-side from
+    the campaign -> location -> business chain at event creation. It is the
+    notification recipient; it is never the (anonymous) customer. Optional
+    only so that version-1 rows already sitting in the review outbox still
+    validate on retry — every new event carries it.
     """
 
     event_name: Literal["review.private_feedback_submitted"] = "review.private_feedback_submitted"
+    event_version: int = 2
 
+    user_id: str | None = None
     business_id: str
     location_id: str
     campaign_id: str
@@ -1142,10 +1185,16 @@ class ReviewCollectedEvent(BaseEvent):
     pinned record, never from the client), and the length of the words.
     Emitted exactly once, on first submission; an idempotent replay emits
     nothing.
+
+    `event_version=2` (Phase 1B, owner notifications): adds `user_id`, the
+    business owner — same meaning and source as on
+    `ReviewPrivateFeedbackSubmittedEvent`.
     """
 
     event_name: Literal["review.review_collected"] = "review.review_collected"
+    event_version: int = 2
 
+    user_id: str | None = None
     business_id: str
     location_id: str
     campaign_id: str
@@ -1303,6 +1352,7 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     SubscriptionRenewedEvent.model_fields["event_name"].default: SubscriptionRenewedEvent,
     SubscriptionCancelledEvent.model_fields["event_name"].default: SubscriptionCancelledEvent,
     SubscriptionExpiredEvent.model_fields["event_name"].default: SubscriptionExpiredEvent,
+    SubscriptionPastDueEvent.model_fields["event_name"].default: SubscriptionPastDueEvent,
     TrialStartedEvent.model_fields["event_name"].default: TrialStartedEvent,
     TrialEndedEvent.model_fields["event_name"].default: TrialEndedEvent,
     EntitlementChangedEvent.model_fields["event_name"].default: EntitlementChangedEvent,

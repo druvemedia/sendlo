@@ -3,10 +3,12 @@
 
 Starts two disposable containers (Nginx, and a second one that plays every
 service) on a network of their own, sends requests and reads the first one's
-output. Skipped where Docker or the image isn't available; the static check at
-the top always runs.
+output. Skipped where Docker or the image isn't available (a failure instead
+with NGINX_TESTS_REQUIRED=1, as in the `nginx-config` CI job); the static check
+at the top always runs.
 """
 
+import os
 import re
 import socket
 import subprocess
@@ -64,12 +66,18 @@ def test_no_log_format_uses_a_raw_url():
     assert set(logs) == {"/var/log/nginx/access.log main", "off"}
 
 
+def require_images(*images: str) -> None:
+    try:
+        docker("image", "inspect", *images)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        if os.environ.get("NGINX_TESTS_REQUIRED") == "1":
+            pytest.fail(f"needs Docker and {', '.join(images)}")
+        pytest.skip(f"needs Docker and {', '.join(images)}")
+
+
 @pytest.fixture(scope="module")
 def nginx(tmp_path_factory):
-    try:
-        docker("image", "inspect", IMAGE)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired):
-        pytest.skip(f"needs Docker and {IMAGE}")
+    require_images(IMAGE)
     name = f"sendlo-nginx-log-test-{uuid.uuid4().hex[:8]}"
     upstream = tmp_path_factory.mktemp("upstream") / "default.conf"
     upstream.write_text(UPSTREAM)
@@ -131,6 +139,7 @@ SENSITIVE = [
     f"/api/v1/gmb/oauth/callback?state={SECRET}&code={SECRET}&scope=x",
     f"/api/v1/webhook?hub.mode=subscribe&hub.verify_token={SECRET}&hub.challenge=1",
     f"/api/v1/whatsapp/realtime/stream?ticket={SECRET}",
+    f"/api/v1/notifications/realtime/stream?ticket={SECRET}",
     f"/api/v1/r/campaign-1/review?session_token={SECRET}",
     f"/api/v1/admin/users?search=%2B91{PHONE}",
     f"/api/v1/auth/login/otp/verify?phone={PHONE}&code={OTP}",

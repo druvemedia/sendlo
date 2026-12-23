@@ -29,8 +29,11 @@ from app.core.account_restriction import restriction_gate
 from app.core.config import get_settings
 from app.db.session import database
 from app.models.enums import Channel
+from app.services.delivery_dispatch_service import DeliveryDispatchService
+from app.services.notification_realtime import get_realtime_publisher
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep
 
 logger = get_logger("notification-service.notification_dispatch_worker")
 
@@ -40,12 +43,24 @@ logger = get_logger("notification-service.notification_dispatch_worker")
 _DISPATCHABLE_CHANNELS = (Channel.EMAIL, Channel.IN_APP, Channel.PUSH)
 
 
+async def _announce_created(service: DeliveryDispatchService) -> None:
+    """R2: tells the recipients' open sockets about the in-app rows the transaction just committed. Best effort and
+    never raises (the publisher logs and pauses on Redis trouble); with `NOTIFICATIONS_REALTIME_ENABLED` off it does
+    nothing at all."""
+    publisher = get_realtime_publisher()
+    for user_id, notification_id in service.take_created_in_app():
+        try:
+            await publisher.notification_created(user_id=user_id, notification_id=notification_id)
+        except Exception as exc:  # noqa: BLE001 - defence in depth; the row is committed and polling will show it
+            logger.warning("notification_dispatch_worker.announce_failed", extra={"error_type": type(exc).__name__})
+
+
 async def _dispatch_channel(channel: Channel, *, batch_size: int, restricted: set[str] | None) -> int:
     """Up to `batch_size` rows of one channel, ONE transaction per row.
     Returns how many rows were handled (sent, retried, failed or quarantined)."""
     handled = 0
     seen: set = set()  # rows handled this tick; a row left PENDING is not claimed again until the next tick
-    while handled < batch_size:
+    while handled < batch_size and not shutdown_requested():
         claimed_id = None
         try:
             async with database.session_scope() as session:
@@ -56,6 +71,8 @@ async def _dispatch_channel(channel: Channel, *, batch_size: int, restricted: se
                 claimed_id = delivery.id
                 seen.add(claimed_id)
                 await service.dispatch_claimed(delivery)
+            # The session has committed (leaving `session_scope` without an error): announce what it wrote.
+            await _announce_created(service)
         except Exception as exc:  # noqa: BLE001 - isolate one row; it is quarantined below
             if claimed_id is None:
                 # Claiming itself failed (database trouble): stop this channel for this tick.
@@ -119,7 +136,7 @@ async def run_forever() -> None:
     )
     heartbeat_task = asyncio.create_task(run_heartbeat())
     try:
-        while True:
+        while not shutdown_requested():
             try:
                 dispatched = await _dispatch_tick(batch_size=settings.notification_dispatch_batch_size)
             except Exception as exc:  # noqa: BLE001 - a failed tick (e.g. restriction lookup) must not kill the worker
@@ -127,7 +144,7 @@ async def run_forever() -> None:
                 dispatched = 0
             if dispatched:
                 logger.info("notification_dispatch_worker.tick", extra={"dispatched": dispatched})
-            await asyncio.sleep(settings.notification_dispatch_poll_interval_seconds)
+            await shutdown_sleep(settings.notification_dispatch_poll_interval_seconds)
     finally:
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -136,4 +153,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

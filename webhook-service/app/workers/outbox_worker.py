@@ -50,6 +50,7 @@ from sendlo_shared.event_bus import (
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
+from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep, until_shutdown
 
 # Every event this worker publishes goes out under one of these routing
 # keys, keyed by the stored row's `meta_field` — named explicitly so the
@@ -437,8 +438,10 @@ async def run_once(*, settings: Settings | None = None) -> int:
             limit=settings.outbox_batch_size, whatsapp_received_after=retention_cutoff(settings)
         )
 
-        for event in due_events:
+        for event in until_shutdown(due_events):
             await _process_event(event, event_repo=event_repo, settings=settings)
+            # One commit per event: a shutdown that cuts off a later one must not cause this one to be published again.
+            await session.commit()
 
         return len(due_events)
 
@@ -492,7 +495,7 @@ async def run_pass_safely(*, settings: Settings, consecutive_failures: int) -> t
                 "exception_type": type(exc).__name__,
             },
         )
-        await asyncio.sleep(delay)
+        await shutdown_sleep(delay)
         return 0, consecutive_failures
 
 
@@ -509,12 +512,12 @@ async def run_forever() -> None:
 
     consecutive_failures = 0
     try:
-        while True:
+        while not shutdown_requested():
             processed, consecutive_failures = await run_pass_safely(
                 settings=settings, consecutive_failures=consecutive_failures
             )
             if processed == 0 and consecutive_failures == 0:
-                await asyncio.sleep(settings.outbox_poll_interval_seconds)
+                await shutdown_sleep(settings.outbox_poll_interval_seconds)
     finally:
         for task in (heartbeat_task, expiry_task):
             task.cancel()
@@ -526,4 +529,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

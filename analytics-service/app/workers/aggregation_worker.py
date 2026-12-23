@@ -40,6 +40,7 @@ from app.repositories.raw_event_repository import RawEventRepository
 from app.services.event_mapper import QUALIFYING_ACTIVITY_EVENT_NAMES
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep, until_shutdown
 
 logger = get_logger("analytics-service.aggregation_worker")
 
@@ -248,7 +249,7 @@ async def run_once(*, settings: Settings | None = None, today: date | None = Non
     async with database.session_scope() as session:
         raw_repo = RawEventRepository(session)
         metrics_repo = DailyMetricsRepository(session)
-        for offset in range(1, settings.aggregation_lookback_days + 1):
+        for offset in until_shutdown(range(1, settings.aggregation_lookback_days + 1)):
             day = today - timedelta(days=offset)
             await aggregate_day(day, raw_repo=raw_repo, metrics_repo=metrics_repo)
 
@@ -266,7 +267,7 @@ async def run_forever() -> None:
     )
 
     try:
-        while True:
+        while not shutdown_requested():
             # Always recomputes the same fixed trailing window every pass —
             # there is no "due backlog" to drain (unlike
             # profile_refresh_worker/media_url_refresh_worker), so this
@@ -279,7 +280,7 @@ async def run_forever() -> None:
                     "aggregation_worker.run_once_failed",
                     extra={"poll_interval": settings.aggregation_poll_interval_seconds},
                 )
-            await asyncio.sleep(settings.aggregation_poll_interval_seconds)
+            await shutdown_sleep(settings.aggregation_poll_interval_seconds)
     finally:
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -288,4 +289,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)
