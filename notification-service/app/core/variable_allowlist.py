@@ -61,6 +61,7 @@ NOTIFICATION_VARIABLE_ALLOWLIST: dict[str, frozenset[str]] = {
     "subscription_renewed": frozenset({"plan_name", "amount"}),
     "subscription_cancelled": frozenset({"plan_name"}),
     "subscription_expired": frozenset({"plan_name"}),
+    "subscription_past_due": frozenset({"plan_name", "amount", "payment_deadline"}),
     "trial_started": frozenset({"trial_end"}),
 }
 

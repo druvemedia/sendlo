@@ -7,6 +7,11 @@
 > **The 17 Phase 1 rules are seeded disabled.** Running the migrations and deploying the code
 > sends nothing new. Each rule notifies only after an authorized administrator enables it, one at
 > a time, once it is approved (see [Activation](#activation)). Phase 0's 4 rules are unaffected.
+>
+> 2026-12-23: `subscription_past_due` (renewal due and unpaid) added on branch
+> `feature/notifications-subscription-past-due`. It has **no seeded rule or template**: nothing
+> sends until an administrator creates them, disabled, and then enables the rule
+> ([steps](#subscription_past_due-not-seeded)).
 
 Phase 1 connects existing domain events to notification-service's rules engine. It adds no
 client UI, no push provider work, no Web Push and no preference UI or schema. Retention stays off.
@@ -38,6 +43,7 @@ was already open.)
 | `subscription_renewed` | `subscription.renewed` | subscriber | IN_APP O | event id |
 | `subscription_cancelled` | `subscription.cancelled`, only from ACTIVE / TRIAL / PAST_DUE | subscriber | IN_APP O, EMAIL O | event id |
 | `subscription_expired` | `subscription.expired`, only from ACTIVE / TRIAL / PAST_DUE | subscriber | IN_APP M, EMAIL M, PUSH O | event id |
+| `subscription_past_due` (not seeded) | `subscription.past_due` (payment-service, **new**): AUTO `subscription.pending` webhook (a renewal charge failed) or MANUAL period ended unpaid; only from ACTIVE / TRIAL; never for a subscription set to end at period end | subscriber | IN_APP M, EMAIL M, PUSH O (proposed) | 1 per subscription per billing period |
 | `trial_started` | `trial.started` | subscriber | IN_APP O | event id |
 
 Optional channels follow each user's existing per-channel preferences (Phase 0). Mandatory ones
@@ -61,6 +67,9 @@ creates nothing, whatever rules exist.
 - **Payments:** a subscription's own payment is announced by `subscription.activated` / `renewed`, so
   `payment.succeeded` notifies only for one-time purchases. A checkout abandoned while PENDING also
   publishes `subscription.expired` / `cancelled`; those notify only when the plan was actually held.
+  `subscription.past_due` notifies only when the plan was ACTIVE or TRIAL. Its text says how much is due
+  and the date access ends (`grace_until`, the same deadline the entitlement uses), or "now" when there is
+  no deadline.
 
 ## One notification per unresolved condition
 
@@ -80,6 +89,9 @@ review under a new event id, and a burst of reviews in one hour all produce one 
 channel. Windows are fixed UTC buckets.
 
 `workflow_failed` (Phase 0 key) now uses the same mechanism: at most one per automation per hour.
+`subscription_past_due` is keyed on the subscription and its `current_period_end`: a redelivery, or the
+same transition published again after a payment-service worker pass was retried, is one notification;
+the next billing period notifies again.
 
 High-volume events (`comment.received`, `automation.matched`, `dm.sent`, `public_reply.sent`,
 `instagram_message.received`) are not bound by the consumer at all. There is no per-event notification
@@ -109,7 +121,6 @@ announced.
 | Item | Reason |
 |---|---|
 | Trial ended without conversion | `trial.ended` is never published with `converted = false` today |
-| AUTO renewal payment failure / past due | payment-service publishes only `entitlement.changed` on that path; no event type was invented |
 | `payment.dispute_created` | an admin and finance concern, not a user notification |
 | `subscription.created` (PENDING) | a checkout that has not completed is not news to the user |
 | `workflow.completed` | duplicates `workflow_step.failed` for failures and is noise for successes |
@@ -228,6 +239,22 @@ Fixed ids (uuid5), the same in every environment:
 | `subscription_expired` | `dabe004a-2d55-5bb7-9d50-6ad14f39ca5f` |
 | `trial_started` | `936ba43d-75f2-56aa-9fc9-f382f30a083c` |
 
+### `subscription_past_due` (not seeded)
+
+Added after Phase 1 without a migration, so it has no fixed id: create it through admin-service
+(permission `notifications.write`) with the payloads in
+[`activation/subscription_past_due.json`](activation/subscription_past_due.json). The tests load that file,
+so its templates are checked against the variables the event supplies and against the safe-link rules.
+
+1. For each entry in `templates`: `POST /api/v1/admin/notifications/templates` with `notification_key`,
+   `channel`, `name`, `category` (`BILLING`) and `preference_tier`; then
+   `POST .../templates/{template_id}/versions` with `{"content": <content>}`; then
+   `POST .../templates/{template_id}/versions/{version_id}/publish`.
+2. `POST /api/v1/admin/notifications/rules` with the `rule` object **as written**. It says
+   `"enabled": false`; the endpoint's own default is enabled, so never leave that field out.
+3. Get the approvals in the next section, then enable it like any other rule (`PATCH .../rules/{rule_id}`,
+   the id returned by step 2).
+
 ### Inspect before enabling
 
 Through admin-service (permission `notifications.read`; read-only):
@@ -255,6 +282,7 @@ Right after the migration: 17 Phase 1 rows with `enabled = false`, plus Phase 0'
 | `account_security_alert` (IN_APP and PUSH **mandatory**) | Product **and legal** approval | Mandatory channels ignore the user's preferences |
 | `payment_refunded` (EMAIL **mandatory**) | Product **and legal** approval | Same |
 | `subscription_expired` (IN_APP and EMAIL **mandatory**; PUSH optional) | Product **and legal** approval | Same |
+| `subscription_past_due` (IN_APP and EMAIL **mandatory**, as proposed in the activation file; PUSH optional) | Product **and legal** approval of the tiers and wording | Same. Making them optional is a change to `preference_tier` in the file before step 1 |
 | Any rule with an EMAIL channel (`gmb_post_failed`, `gmb_connection_lost`, `instagram_connection_lost`, `payment_refunded`, `subscription_cancelled`, `subscription_expired`) | SMTP configured for notification-service (`SMTP_*`, sender address), a separate operations requirement | Without it each email send fails (the default host is `localhost`) |
 | Any rule with a PUSH channel (all 5 gmb rules, `instagram_connection_lost`, `account_security_alert`, `subscription_expired`) | APNs / FCM credentials configured (`APNS_*`, `FCM_*`), the mobile app registering device tokens, and push delivery switched on (`NOTIFICATIONS_PUSH_ENABLED`, default off; Phase 2 E1), each a separate requirement | Without credentials push fails as "not configured" (retryable). With the switch off every push is recorded SUPPRESSED and never sent, whatever the credentials. In-app still works |
 

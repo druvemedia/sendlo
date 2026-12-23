@@ -412,6 +412,92 @@ async def test_unknown_event_type_is_marked_published_with_no_domain_events():
     assert stored.processing_status == ProcessingStatus.PUBLISHED
 
 
+async def _make_active_auto_subscription(*, plan_id, provider_subscription_id: str, period_end: datetime) -> Subscription:
+    async with database.session_scope() as session:
+        return await SubscriptionRepository(session).create(
+            Subscription(
+                user_id=uuid.uuid4(), plan_id=plan_id, status=SubscriptionStatus.ACTIVE, renewal_mode=RenewalMode.AUTO,
+                provider_subscription_id=provider_subscription_id, current_period_end=period_end,
+            )
+        )
+
+
+def _pending_webhook(provider_subscription_id: str) -> dict:
+    return {"event": "subscription.pending", "payload": {"subscription": {"entity": {"id": provider_subscription_id}}}}
+
+
+@pytest.mark.asyncio
+async def test_subscription_pending_publishes_entitlement_then_past_due():
+    """Unified Notifications: a failed AUTO renewal charge reaches the bus as `subscription.past_due`, carrying
+    what the notification needs, with the entitlement snapshot still published first."""
+    plan = await _make_plan()
+    provider_id = f"sub_{uuid.uuid4().hex[:8]}"
+    period_end = datetime.now(timezone.utc) - timedelta(hours=1)
+    subscription = await _make_active_auto_subscription(
+        plan_id=plan.id, provider_subscription_id=provider_id, period_end=period_end
+    )
+
+    observer, received = await _bind_observer(["entitlement.changed", "subscription.past_due"])
+    event_id = await _create_committed_webhook_event(event_type="subscription.pending", payload=_pending_webhook(provider_id))
+
+    await payment_outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    ours = [e for e in received if getattr(e, "subscription_id", None) == str(subscription.id)]
+    assert [e.event_name for e in ours] == ["entitlement.changed", "subscription.past_due"]
+    past_due = ours[1]
+    assert past_due.user_id == str(subscription.user_id)
+    assert past_due.previous_status == "ACTIVE"
+    assert past_due.renewal_mode == "AUTO"
+    assert past_due.amount == 199900 and past_due.plan_name == "Pro"
+    assert past_due.current_period_end == period_end
+    assert past_due.grace_until is not None and past_due.grace_until > period_end
+
+    assert (await _fetch_webhook_event(event_id)).processing_status == ProcessingStatus.PUBLISHED
+    async with database.session_scope() as session:
+        refreshed = await SubscriptionRepository(session).get_by_id(subscription.id)
+        assert refreshed.status == SubscriptionStatus.PAST_DUE
+        assert past_due.grace_until == refreshed.grace_until
+    await observer.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_past_due_publish_never_undoes_the_transition(monkeypatch):
+    """If the broker refuses `subscription.past_due`, the subscription still becomes PAST_DUE (access follows
+    the grace window), the entitlement snapshot already went out, and the webhook row is scheduled for retry like
+    any publish failure. Known limit, unchanged from before this event existed: the retry finds the row already
+    PAST_DUE and publishes nothing, so that notification is not sent."""
+    plan = await _make_plan()
+    provider_id = f"sub_{uuid.uuid4().hex[:8]}"
+    subscription = await _make_active_auto_subscription(
+        plan_id=plan.id, provider_subscription_id=provider_id, period_end=datetime.now(timezone.utc)
+    )
+    observer, received = await _bind_observer(["entitlement.changed", "subscription.past_due"])
+    event_id = await _create_committed_webhook_event(event_type="subscription.pending", payload=_pending_webhook(provider_id))
+
+    real_publish = payment_outbox_worker.event_publisher.publish
+
+    async def refuse_past_due(event):
+        if event.event_name == "subscription.past_due":
+            raise RuntimeError("broker refused the message")
+        await real_publish(event)
+
+    monkeypatch.setattr(payment_outbox_worker.event_publisher, "publish", refuse_past_due)
+    await payment_outbox_worker.run_once(settings=get_settings())
+    await asyncio.sleep(0.5)
+
+    stored = await _fetch_webhook_event(event_id)
+    assert stored.processing_status == ProcessingStatus.PENDING
+    assert stored.publish_attempts == 1 and stored.next_retry_at is not None
+    async with database.session_scope() as session:
+        refreshed = await SubscriptionRepository(session).get_by_id(subscription.id)
+        assert refreshed.status == SubscriptionStatus.PAST_DUE
+        assert refreshed.grace_until is not None
+    ours = [e.event_name for e in received if getattr(e, "subscription_id", None) == str(subscription.id)]
+    assert ours == ["entitlement.changed"]
+    await observer.close()
+
+
 @pytest.mark.asyncio
 async def test_handler_exception_schedules_retry_with_backoff():
     """`subscription.charged` referencing a provider_subscription_id we

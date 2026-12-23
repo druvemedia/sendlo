@@ -61,6 +61,10 @@ additive.
 > The rows down to "Entitlement" list 35 events (the earlier "32" heading undercounted them) and are
 > unchanged; the WhatsApp (2) and Review Collector (15) rows were added (35 + 2 + 15 = 52). Producer → queue → consumer topology,
 > queue names and DLQs are in [`docs/operations/runbook.md` §4](../operations/runbook.md#4-rabbitmq-topology).
+>
+> **2026-12-23 (Unified Notifications):** `EVENT_REGISTRY` has 56 entries: the 52 above, the three gmb-service
+> outbox events added by Unified Notifications Phase 1 (`gmb.reply.published`, `gmb.post.published`,
+> `gmb.post.failed`) and `subscription.past_due`.
 
 | Domain | Events |
 |---|---|
@@ -70,9 +74,9 @@ additive.
 | Workflow (execution) | `workflow.published`, `workflow_step.started`, `workflow_step.completed`, `workflow_step.failed`, `workflow.completed`, `follow_gate.checked` |
 | Instagram delivery | `dm.sent`, `public_reply.sent`, `link.clicked` (reserved, never published) |
 | Auth | `user.registered`, `user.logged_in`, `auth.security_event`, `capability.changed` |
-| GMB | `gmb.review.discovered`, `gmb.status.changed` |
+| GMB | `gmb.review.discovered`, `gmb.status.changed`, `gmb.reply.published`, `gmb.post.published`, `gmb.post.failed` (the last three via gmb-service's outbox) |
 | Payment | `payment.succeeded`, `payment.failed`, `payment.refunded`, `payment.dispute_created` |
-| Subscription (v2) | `subscription.created`, `subscription.activated`, `subscription.renewed`, `subscription.cancelled`, `subscription.expired` |
+| Subscription (v2) | `subscription.created`, `subscription.activated`, `subscription.renewed`, `subscription.cancelled`, `subscription.expired`, `subscription.past_due` (v1: a renewal is due and unpaid; AUTO `subscription.pending` webhook or MANUAL period end) |
 | Trial | `trial.started`, `trial.ended` |
 | Entitlement | `entitlement.changed`, `plan.free_changed` |
 | WhatsApp inbound | `whatsapp_message.received`, `whatsapp_message.status_updated` (published by webhook-service's outbox worker) |
@@ -96,7 +100,7 @@ change or be deleted later.
 | `automation-service` (2 workers) | `comment.received`; `capability.changed`, `instagram_status.changed`, `entitlement.changed`, `plan.free_changed` |
 | `usage-service` | `automation.matched`, `dm.sent`, `public_reply.sent` |
 | `analytics-service` | 28 events (`SUBSCRIBED_EVENT_NAMES` in `analytics-service/app/services/event_mapper.py`) — no `review.*`, `gmb.*`, `whatsapp_*`, `capability.changed`, `entitlement.changed`, `plan.free_changed`, `public_reply.sent` or `link.clicked` |
-| `notification-service` | 17 events, but only `workflow_step.failed` currently produces output (see §4) |
+| `notification-service` | 23 events (`ROUTING_KEYS` in `notification-service/app/workers/notification_event_consumer.py`); 18 can produce a notification once an administrator enables its rule (`docs/notifications/PHASE1_EVENTS.md`), the other 5 (`user.registered`, `workflow.completed`, `payment.dispute_created`, `subscription.created`, `trial.ended`) are received and discarded. 2026-12-23 |
 | `whatsapp-service` | `whatsapp_message.received`, `whatsapp_message.status_updated` |
 | *(none)* | `gmb.review.discovered` — a durable queue is pre-declared by `gmb-review-sync-worker` but **nothing consumes it**, so it grows without bound (runbook §4). `gmb.status.changed`, `review.*` (except the two below) and `link.clicked` have no bound queue at all and are dropped by the broker. Since Phase 1B (2026-12-23) notification-service binds `review.private_feedback_submitted` and `review.review_collected` (owner notifications, rules disabled until an administrator enables them; `docs/notifications/PHASE1_EVENTS.md`). |
 
