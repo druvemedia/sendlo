@@ -12,13 +12,24 @@ query level, not just in the service layer above it).
 """
 
 import uuid
+from collections.abc import Collection, Iterable
 from datetime import datetime, timezone
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.enums import Channel, TemplateCategory
 from app.models.in_app_notification import InAppNotification
+from app.models.notification_template import NotificationTemplate
+
+# R1: a notification's category is its key's IN_APP template's. (notification_key, channel) is unique on
+# templates, so joining on this never repeats a notification. A notification whose template is gone matches no
+# category filter (inner join) and is counted under `None` by the unread breakdown (outer join).
+_IN_APP_TEMPLATE = and_(
+    NotificationTemplate.notification_key == InAppNotification.notification_key,
+    NotificationTemplate.channel == Channel.IN_APP,
+)
 
 
 class InAppNotificationRepository:
@@ -47,23 +58,59 @@ class InAppNotificationRepository:
         return await self._session.scalar(stmt)
 
     async def list_page_for_user(
-        self, *, user_id: uuid.UUID, offset: int, limit: int
+        self, *, user_id: uuid.UUID, offset: int, limit: int,
+        template_categories: Collection[TemplateCategory] | None = None, unread_only: bool = False,
     ) -> tuple[list[InAppNotification], int]:
-        total = int(
-            await self._session.scalar(
-                select(func.count()).select_from(InAppNotification).where(InAppNotification.user_id == user_id)
-            )
-            or 0
-        )
+        """One page of the user's notifications, newest first, and the total matching the same filters.
+
+        R1: `template_categories` (when given) keeps only notifications whose IN_APP template has one of them (a
+        notification without a template matches no category); `unread_only` keeps unread ones. The order is
+        `created_at` then `id`, both descending: `id` is unique, so rows created in the same instant (one
+        transaction's `now()`) keep one fixed order and never move between pages."""
+
+        def filtered(stmt):
+            stmt = stmt.where(InAppNotification.user_id == user_id)
+            if unread_only:
+                stmt = stmt.where(InAppNotification.is_read.is_(False))
+            if template_categories is not None:
+                stmt = stmt.join(NotificationTemplate, _IN_APP_TEMPLATE).where(
+                    NotificationTemplate.category.in_(list(template_categories))
+                )
+            return stmt
+
+        total = int(await self._session.scalar(filtered(select(func.count()).select_from(InAppNotification))) or 0)
         stmt = (
-            select(InAppNotification)
-            .where(InAppNotification.user_id == user_id)
-            .order_by(InAppNotification.created_at.desc())
+            filtered(select(InAppNotification))
+            .order_by(InAppNotification.created_at.desc(), InAppNotification.id.desc())
             .offset(offset)
             .limit(limit)
         )
         items = list(await self._session.scalars(stmt))
         return items, total
+
+    async def template_categories_for_keys(self, notification_keys: Iterable[str]) -> dict[str, TemplateCategory]:
+        """R1: the IN_APP template category of each key that has one (keys without a template are left out)."""
+        keys = set(notification_keys)
+        if not keys:
+            return {}
+        rows = await self._session.execute(
+            select(NotificationTemplate.notification_key, NotificationTemplate.category).where(
+                NotificationTemplate.notification_key.in_(keys), NotificationTemplate.channel == Channel.IN_APP
+            )
+        )
+        return {key: category for key, category in rows}
+
+    async def unread_count_by_template_category(self, user_id: uuid.UUID) -> dict[TemplateCategory | None, int]:
+        """R1: the user's unread notifications counted per IN_APP template category, in one query. The `None`
+        entry counts notifications without a template, so the values always add up to the unread total."""
+        rows = await self._session.execute(
+            select(NotificationTemplate.category, func.count())
+            .select_from(InAppNotification)
+            .outerjoin(NotificationTemplate, _IN_APP_TEMPLATE)
+            .where(InAppNotification.user_id == user_id, InAppNotification.is_read.is_(False))
+            .group_by(NotificationTemplate.category)
+        )
+        return {category: int(count) for category, count in rows}
 
     async def unread_count_for_user(self, user_id: uuid.UUID) -> int:
         stmt = select(func.count()).select_from(InAppNotification).where(
