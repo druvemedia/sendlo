@@ -2,15 +2,21 @@
 
 Without them one stolen session or a client stuck in a loop could queue
 unlimited messages and damage the customer's WhatsApp quality rating. These
-are abuse ceilings, not plan quotas.
+are abuse ceilings, not plan quotas. The defaults come from the environment;
+an admin can replace each one (WA-3, `/internal/whatsapp/send-limits`).
 """
 
 import asyncio
 import uuid
+from typing import NamedTuple
 
 from redis.exceptions import RedisError
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.models.send_limit_settings import SEND_LIMIT_SETTINGS_ID, SendLimitSettings
 from sendlo_shared.exceptions import RateLimitException
 from sendlo_shared.logging import get_logger
 from sendlo_shared.redis import RedisClient
@@ -22,8 +28,47 @@ _DAY = 24 * 60 * 60
 _REDIS_TIMEOUT_SECONDS = 2.0
 
 
+class SendLimits(NamedTuple):
+    per_conversation_per_minute: int
+    per_user_per_minute: int
+    per_number_per_day: int
+
+
+def default_send_limits() -> SendLimits:
+    settings = get_settings()
+    return SendLimits(
+        settings.whatsapp_send_limit_per_conversation_per_minute,
+        settings.whatsapp_send_limit_per_user_per_minute,
+        settings.whatsapp_send_limit_per_number_per_day,
+    )
+
+
+async def load_send_limits(session: AsyncSession) -> SendLimits:
+    chosen = (
+        await session.execute(select(*(getattr(SendLimitSettings, name) for name in SendLimits._fields)))
+    ).first()
+    defaults = default_send_limits()
+    if chosen is None:
+        return defaults
+    return SendLimits(*(d if value is None else value for value, d in zip(chosen, defaults, strict=True)))
+
+
+async def save_send_limits(session: AsyncSession, *, updated_by: str, **limits: int | None) -> None:
+    values = {**limits, "updated_by": updated_by}
+    await session.execute(
+        insert(SendLimitSettings)
+        .values(id=SEND_LIMIT_SETTINGS_ID, **values)
+        .on_conflict_do_update(index_elements=[SendLimitSettings.id], set_={**values, "updated_at": func.now()})
+    )
+
+
 async def enforce_send_limits(
-    redis_client: RedisClient, *, user_id: uuid.UUID, conversation_id: uuid.UUID, phone_number_id: str
+    redis_client: RedisClient,
+    *,
+    limits: SendLimits,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    phone_number_id: str,
 ) -> None:
     """Count one new send and raise `RateLimitException` (HTTP 429) if any limit is passed.
 
@@ -32,13 +77,12 @@ async def enforce_send_limits(
     limit protects against abuse, and a Redis outage must not stop support
     teams from replying.
     """
-    settings = get_settings()
-    limits = (
-        ("conversation", str(conversation_id), settings.whatsapp_send_limit_per_conversation_per_minute, _MINUTE),
-        ("user", str(user_id), settings.whatsapp_send_limit_per_user_per_minute, _MINUTE),
-        ("number", phone_number_id, settings.whatsapp_send_limit_per_number_per_day, _DAY),
+    checks = (
+        ("conversation", str(conversation_id), limits.per_conversation_per_minute, _MINUTE),
+        ("user", str(user_id), limits.per_user_per_minute, _MINUTE),
+        ("number", phone_number_id, limits.per_number_per_day, _DAY),
     )
-    for scope, identifier, limit, window_seconds in limits:
+    for scope, identifier, limit, window_seconds in checks:
         if limit == 0:
             continue
         try:

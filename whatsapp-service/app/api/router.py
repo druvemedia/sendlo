@@ -15,6 +15,7 @@ from app.api.v1.conversations import router as conversations_router
 from app.api.v1.internal_whatsapp_account import router as internal_whatsapp_account_router
 from app.api.v1.internal_whatsapp_inbound_dlq import router as internal_whatsapp_inbound_dlq_router
 from app.api.v1.internal_whatsapp_outbound_send import router as internal_whatsapp_outbound_send_router
+from app.api.v1.internal_whatsapp_send_limits import router as internal_whatsapp_send_limits_router
 from app.api.v1.realtime import router as realtime_router
 import app.core.account_restriction as account_restriction
 from app.core.config import get_settings
@@ -38,6 +39,7 @@ api_router.include_router(internal_whatsapp_account_router, prefix="/internal", 
 # any kind lives here or is planned for it (see the router's own docstring).
 api_router.include_router(internal_whatsapp_outbound_send_router, prefix="/internal", tags=["internal-admin"])
 api_router.include_router(internal_whatsapp_inbound_dlq_router, prefix="/internal", tags=["internal-admin"])
+api_router.include_router(internal_whatsapp_send_limits_router, prefix="/internal", tags=["internal-admin"])
 
 # H1 / H-2 (2026-11-24): read-only probe admin-service's manual hard delete uses to refuse to run unless this
 # service's account-restriction gate is enabled and ready (fail closed). Admin-service credential only.

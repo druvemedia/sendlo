@@ -27,7 +27,7 @@ from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
 from app.repositories.whatsapp_outbound_send_repository import WhatsAppOutboundSendRepository
 from app.services.realtime_publisher import publish_event
-from app.services.send_limits import enforce_send_limits
+from app.services.send_limits import enforce_send_limits, load_send_limits
 from app.services.whatsapp_client import WhatsAppClient
 from sendlo_shared.event_bus import WhatsAppMessageReceivedEvent, WhatsAppMessageStatusEvent
 from sendlo_shared.exceptions import ConflictException, NotFoundException
@@ -228,6 +228,8 @@ class ConversationService:
                     "delivered_at": message.delivered_at.isoformat() if message.delivered_at else None,
                     "read_at": message.read_at.isoformat() if message.read_at else None,
                     "failed_reason": message.failed_reason,
+                    # Lets a client ignore an event older than what it already shows.
+                    "updated_at": message.updated_at.isoformat(),
                 },
             )
         return message
@@ -424,6 +426,7 @@ class ConversationService:
         if self._redis is not None:
             await enforce_send_limits(
                 self._redis,
+                limits=await load_send_limits(self._session),
                 user_id=user_id,
                 conversation_id=conversation_id,
                 phone_number_id=account.phone_number_id,

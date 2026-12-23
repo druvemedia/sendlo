@@ -19,6 +19,9 @@ Tests use `respx`-mocked HTTP, never a live Meta server — see
 `tests/test_whatsapp_client.py`.
 """
 
+from dataclasses import dataclass
+from urllib.parse import quote
+
 import httpx
 
 from app.core.config import Settings
@@ -111,11 +114,39 @@ class WhatsAppCredentialsInvalidError(ExternalServiceException):
     """
 
 
+class MetaRequestError(ExternalServiceException):
+    """A failed subscription or token check (WA-3). Carries Meta's numeric code only: its text can quote the token."""
+
+    def __init__(self, message: str, *, code: int | None = None, permanent: bool = False) -> None:
+        super().__init__(message)
+        self.code = code
+        # Meta refused the request itself; repeating it unchanged gives the same answer.
+        self.permanent = permanent
+
+
+# What `debug_token` answers when the token belongs to another Meta app.
+_FOREIGN_APP_TOKEN_CODE = 100
+
+
+@dataclass(frozen=True)
+class TokenInfo:
+    """`GET /debug_token`, reduced to what Sendlo decides on."""
+
+    app_id: str | None
+    is_valid: bool
+    scopes: frozenset[str]
+    # Permission -> the business assets it is limited to. A permission that applies to all assets has no entry.
+    limited_to: dict[str, frozenset[str]]
+    error_code: int | None
+
+
 class WhatsAppClient:
     """Thin wrapper over the WhatsApp Cloud API."""
 
     def __init__(self, settings: Settings, *, http_client: httpx.AsyncClient | None = None) -> None:
         self._settings = settings
+        # None: subscription management is off.
+        self.meta_app_id: str | None = settings.meta_app_id or None
         self._http = http_client or httpx.AsyncClient(
             base_url=settings.whatsapp_graph_api_base_url, timeout=15.0
         )
@@ -219,3 +250,97 @@ class WhatsAppClient:
             raise ExternalServiceException(f"WhatsApp Cloud API request to {url} failed: {exc}") from exc
 
         return response.json()
+
+    # --- WABA subscription (WA-3) ---
+
+    async def _meta_request(self, method: str, path: str, *, token: str, params: dict | None = None) -> dict:
+        try:
+            response = await self._http.request(
+                method, path, params=params, headers={"Authorization": f"Bearer {token}"}
+            )
+        except httpx.HTTPError as exc:
+            logger.error("whatsapp_api.transport_error", extra={"url": path, "error": type(exc).__name__})
+            # `from None`: an httpx exception carries the request, whose URL can hold the inspected token.
+            raise MetaRequestError(f"Meta could not be reached ({type(exc).__name__})") from None
+        if response.is_error:
+            code = meta_error_code(response)
+            logger.error(
+                "whatsapp_api.error",
+                extra={"whatsapp_error": {"status": response.status_code, "error_code": code, "url": path}},
+            )
+            raise MetaRequestError(
+                f"Meta refused the request (status={response.status_code}, code={code})",
+                code=code,
+                permanent=400 <= response.status_code < 500
+                and response.status_code != 429
+                and code not in RATE_LIMIT_ERROR_CODES,
+            )
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise MetaRequestError("Meta sent an unreadable answer")
+        return body
+
+    async def inspect_token(self, access_token: str) -> TokenInfo | None:
+        """What `access_token` is and may do, asked as Sendlo's own app. `None` if it belongs to another app: Meta
+        only lets an app inspect its own tokens."""
+        try:
+            body = await self._meta_request(
+                "GET",
+                "/debug_token",
+                token=f"{self._settings.meta_app_id}|{self._settings.meta_app_secret}",
+                params={"input_token": access_token},
+            )
+        except MetaRequestError as exc:
+            if exc.permanent and exc.code == _FOREIGN_APP_TOKEN_CODE:
+                return None
+            raise
+        data = body.get("data")
+        if not isinstance(data, dict) or "is_valid" not in data:
+            raise MetaRequestError("Meta sent an unreadable answer")
+        error = data.get("error") if isinstance(data.get("error"), dict) else {}
+        return TokenInfo(
+            app_id=str(data["app_id"]) if data.get("app_id") else None,
+            is_valid=data["is_valid"] is True,
+            scopes=frozenset(data.get("scopes") or ()),
+            limited_to={
+                entry["scope"]: frozenset(str(target) for target in entry["target_ids"])
+                for entry in data.get("granular_scopes") or ()
+                if entry.get("scope") and entry.get("target_ids")
+            },
+            error_code=error.get("code") if isinstance(error.get("code"), int) else None,
+        )
+
+    async def waba_has_phone_number(self, *, access_token: str, waba_id: str, phone_number_id: str) -> bool:
+        params = {"fields": "id", "limit": "100"}
+        while True:
+            body = await self._meta_request(
+                "GET", f"/{quote(waba_id, safe='')}/phone_numbers", token=access_token, params=params
+            )
+            if any(str(number.get("id")) == phone_number_id for number in body.get("data") or ()):
+                return True
+            paging = body.get("paging") or {}
+            after = (paging.get("cursors") or {}).get("after")
+            if not paging.get("next") or not after or after == params.get("after"):
+                return False
+            params = {**params, "after": after}
+
+    async def is_app_subscribed(self, *, access_token: str, waba_id: str) -> bool:
+        """`GET /{waba_id}/subscribed_apps`: does Meta list Sendlo's app?"""
+        body = await self._meta_request(
+            "GET", f"/{quote(waba_id, safe='')}/subscribed_apps", token=access_token
+        )
+        return any(
+            str((entry.get("whatsapp_business_api_data") or {}).get("id")) == self.meta_app_id
+            for entry in body.get("data") or ()
+        )
+
+    async def subscribe_app(self, *, access_token: str, waba_id: str) -> None:
+        """`POST /{waba_id}/subscribed_apps`: Meta subscribes the app that ISSUED `access_token`, so check that first
+        (`inspect_token`)."""
+        await self._meta_request("POST", f"/{quote(waba_id, safe='')}/subscribed_apps", token=access_token)
+
+    async def unsubscribe_app(self, *, access_token: str, waba_id: str) -> None:
+        await self._meta_request("DELETE", f"/{quote(waba_id, safe='')}/subscribed_apps", token=access_token)

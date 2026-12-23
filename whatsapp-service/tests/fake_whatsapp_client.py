@@ -20,6 +20,7 @@ class FakeWhatsAppClient:
         should_reject_credentials: bool = False,
         should_fail_send: bool = False,
     ) -> None:
+        self.meta_app_id: str | None = None  # subscription management off, as by default
         self.display_phone_number = display_phone_number
         self.verified_name = verified_name
         self.should_reject_credentials = should_reject_credentials

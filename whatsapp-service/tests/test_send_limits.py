@@ -195,3 +195,30 @@ def test_defaults_are_on_and_negative_values_are_refused():
     assert settings.whatsapp_send_limit_per_number_per_day == 5000
     with pytest.raises(ValueError):
         Settings(WHATSAPP_SEND_LIMIT_PER_USER_PER_MINUTE=-1)
+
+
+def test_a_limit_the_admin_saved_replaces_the_default_at_once(limits, user_id):
+    """WA-3: saved limits are read for every send, so no restart is needed."""
+    from sqlalchemy import delete
+
+    from app.models.send_limit_settings import SendLimitSettings
+    from app.services.send_limits import save_send_limits
+
+    def save(**values) -> None:
+        async def run():
+            async with database.session_scope() as session:
+                await session.execute(delete(SendLimitSettings))
+                if values:
+                    await save_send_limits(session, updated_by="admin-1", **values)
+            await database.dispose()
+
+        asyncio.run(run())
+
+    (conversation,) = _seed(user_id)
+    limits(conversation=1)
+    try:
+        with _client(RedisClient(isolated_redis_url())) as client:
+            save(per_conversation_per_minute=3, per_user_per_minute=0, per_number_per_day=0)
+            assert [_send(client, user_id, conversation).status_code for _ in range(4)] == [201, 201, 201, 429]
+    finally:
+        save()

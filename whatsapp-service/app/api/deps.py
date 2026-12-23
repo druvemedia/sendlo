@@ -20,7 +20,11 @@ from app.services.conversation_service import ConversationService
 from app.services.inbound_dlq_service import InboundDlqService
 from sendlo_shared.account_restrictions import require_unrestricted
 from sendlo_shared.redis import RedisClient
-from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
+from sendlo_shared.security import (
+    build_admin_service_auth_dependency,
+    build_current_token_dependency,
+    build_current_user_id_dependency,
+)
 
 settings = get_settings()
 
@@ -49,6 +53,15 @@ def get_conversation_service(db: AsyncSession = Depends(get_db)) -> Conversation
 
 
 _get_current_user_id_str = build_current_user_id_dependency(
+    secret_key=settings.jwt_secret_key,
+    algorithm=settings.jwt_algorithm,
+    issuer=settings.jwt_issuer,
+    audience=settings.jwt_audience,
+)
+
+
+# The whole token, for the realtime ticket, which has to remember when it expires.
+get_current_token = build_current_token_dependency(
     secret_key=settings.jwt_secret_key,
     algorithm=settings.jwt_algorithm,
     issuer=settings.jwt_issuer,
@@ -93,4 +106,5 @@ def get_admin_purge_service(db: AsyncSession = Depends(get_db)) -> AdminPurgeSer
         # H3-6-P0: must be purged before messages/conversations — see
         # AdminPurgeService's own module docstring for the FK ordering.
         outbound_sends_repo=WhatsAppOutboundSendRepository(db),
+        whatsapp_client=whatsapp_client,
     )

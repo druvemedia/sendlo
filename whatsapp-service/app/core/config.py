@@ -52,6 +52,15 @@ class Settings(BaseServiceSettings):
         default="https://graph.facebook.com/v21.0", alias="WHATSAPP_GRAPH_API_BASE_URL"
     )
 
+    # Sendlo's own Meta app (WA-3). With both set, connecting a number checks that the token belongs to this app and
+    # subscribes the app to the customer's WABA, and connected accounts are checked regularly. With both empty none of
+    # that happens and connecting works as before.
+    meta_app_id: str = Field(default="", alias="META_APP_ID")
+    meta_app_secret: str = Field(default="", alias="META_APP_SECRET")
+    whatsapp_account_check_interval_seconds: int = Field(
+        default=6 * 60 * 60, ge=60, alias="WHATSAPP_ACCOUNT_CHECK_INTERVAL_SECONDS"
+    )
+
     # Fernet key encrypting `whatsapp_accounts.access_token` at rest. The
     # default below is a valid but PUBLIC dev-only key — generate a real one
     # per environment with:
@@ -135,6 +144,14 @@ class Settings(BaseServiceSettings):
     whatsapp_outbound_outcome_persist_max_attempts: int = Field(
         default=3, alias="WHATSAPP_OUTBOUND_OUTCOME_PERSIST_MAX_ATTEMPTS"
     )
+
+    @model_validator(mode="after")
+    def _meta_app_is_complete(self) -> "Settings":
+        if bool(self.meta_app_id) != bool(self.meta_app_secret):
+            raise ValueError("Configuration error: META_APP_ID and META_APP_SECRET must be set together.")
+        if self.meta_app_id and not (self.meta_app_id.isascii() and self.meta_app_id.isdigit()):
+            raise ValueError("Configuration error: META_APP_ID must be the Meta app's numeric id.")
+        return self
 
     @model_validator(mode="after")
     def _reject_production_placeholder_secrets(self) -> "Settings":
