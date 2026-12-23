@@ -24,8 +24,12 @@ class EventPublisher:
         self._client = rabbitmq_client
         self._exchange_name = exchange_name
 
-    async def publish(self, event: BaseEvent) -> None:
-        """Publish `event`, routed by its `event_name`, tagged with a correlation id."""
+    async def publish(self, event: BaseEvent, *, require_route: bool = False) -> None:
+        """Publish `event`, routed by its `event_name`, tagged with a correlation id.
+
+        `require_route=True` raises `UnroutableMessageError` when nothing consumes it — see
+        `RabbitMQClient.publish`.
+        """
         correlation_id = event.correlation_id or get_current_request_id()
         payload = event.model_dump(mode="json")
         payload["correlation_id"] = correlation_id
@@ -35,6 +39,7 @@ class EventPublisher:
             routing_key=event.event_name,
             payload=payload,
             correlation_id=correlation_id,
+            require_route=require_route,
         )
         logger.info(
             "event_bus.published",

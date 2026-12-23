@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 from sendlo_shared.constants import DEFAULT_EVENTS_EXCHANGE
 from sendlo_shared.event_bus.events import EVENT_REGISTRY, BaseEvent
 from sendlo_shared.logging import clear_request_context, get_logger, set_request_context
-from sendlo_shared.rabbitmq import RabbitMQClient
+from sendlo_shared.rabbitmq import RabbitMQClient, RetryPolicy
 from sendlo_shared.redis import RedisClient
 
 logger = get_logger("sendlo.event_bus")
@@ -46,6 +46,7 @@ class EventConsumer:
         routing_keys: list[str],
         handler: EventHandler,
         queue_arguments: dict | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> None:
         """Bind `queue_name` to the events exchange for `routing_keys` and dispatch to `handler`.
 
@@ -55,6 +56,8 @@ class EventConsumer:
         can arrive twice (a redelivery after a slow ack, a requeue after a
         transient consumer crash), and most handlers (e.g. "send a DM") are
         not naturally safe to run twice.
+
+        `retry_policy` is opt-in — see `RabbitMQClient.consume`.
         """
 
         async def _dispatch(payload: dict, amqp_correlation_id: str | None) -> None:
@@ -110,4 +113,5 @@ class EventConsumer:
             handler=_dispatch,
             exchange_name=self._exchange_name,
             queue_arguments=queue_arguments,
+            retry_policy=retry_policy,
         )
