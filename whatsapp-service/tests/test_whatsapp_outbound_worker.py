@@ -72,9 +72,9 @@ def _external_service_exception(cause: Exception | None) -> ExternalServiceExcep
     return exc
 
 
-def _http_status_error(status: int) -> httpx.HTTPStatusError:
+def _http_status_error(status: int, code: object = 1) -> httpx.HTTPStatusError:
     request = httpx.Request("POST", f"{_BASE_URL}/123/messages")
-    response = httpx.Response(status, request=request, json={"error": {"code": 1, "message": "x"}})
+    response = httpx.Response(status, request=request, json={"error": {"code": code, "message": "x"}})
     return httpx.HTTPStatusError("status error", request=request, response=response)
 
 
@@ -83,6 +83,12 @@ def _http_status_error(status: int) -> httpx.HTTPStatusError:
 
 async def test_connect_timeout_is_not_sent():
     result = _classify_send_failure(_external_service_exception(httpx.ConnectTimeout("x")))
+    assert result.category == SendFailureCategory.NOT_SENT
+
+
+async def test_connection_that_was_never_established_is_not_sent():
+    """Refused, DNS or TLS setup failure: no request bytes left this process."""
+    result = _classify_send_failure(_external_service_exception(httpx.ConnectError("x")))
     assert result.category == SendFailureCategory.NOT_SENT
 
 
@@ -119,6 +125,43 @@ async def test_http_429_is_confirmed_rejected_retryable():
 async def test_other_4xx_is_confirmed_rejected_terminal(status):
     result = _classify_send_failure(_external_service_exception(_http_status_error(status)))
     assert result.category == SendFailureCategory.CONFIRMED_REJECTED_TERMINAL
+
+
+@pytest.mark.parametrize("status", [400, 403, 429])
+@pytest.mark.parametrize("code", [4, 80007, 130429, 131056, "130429"])
+async def test_meta_rate_limit_codes_are_retryable_whatever_the_4xx_status(status, code):
+    result = _classify_send_failure(_external_service_exception(_http_status_error(status, code)))
+    assert result.category == SendFailureCategory.CONFIRMED_REJECTED_RETRYABLE
+
+
+@pytest.mark.parametrize("status", [400, 429])
+@pytest.mark.parametrize("code", [0, 3, 10, 190, 368, 130497, 131031, 131048])
+async def test_permanent_codes_are_never_retried_even_on_429(status, code):
+    result = _classify_send_failure(_external_service_exception(_http_status_error(status, code)))
+    assert result.category == SendFailureCategory.CONFIRMED_REJECTED_TERMINAL
+
+
+@pytest.mark.parametrize("code", [100, 131026, 131047, None, "abc", True])
+async def test_validation_and_unusable_codes_on_400_stay_terminal(code):
+    result = _classify_send_failure(_external_service_exception(_http_status_error(400, code)))
+    assert result.category == SendFailureCategory.CONFIRMED_REJECTED_TERMINAL
+
+
+@pytest.mark.parametrize("status", [429, 400])
+async def test_non_json_4xx_falls_back_to_the_http_status(status):
+    request = httpx.Request("POST", f"{_BASE_URL}/123/messages")
+    error = httpx.HTTPStatusError("x", request=request, response=httpx.Response(status, request=request, text="<html>"))
+    expected = (
+        SendFailureCategory.CONFIRMED_REJECTED_RETRYABLE
+        if status == 429
+        else SendFailureCategory.CONFIRMED_REJECTED_TERMINAL
+    )
+    assert _classify_send_failure(_external_service_exception(error)).category == expected
+
+
+async def test_a_rate_limit_code_on_5xx_stays_ambiguous():
+    result = _classify_send_failure(_external_service_exception(_http_status_error(503, 130429)))
+    assert result.category is None
 
 
 @pytest.mark.parametrize("status", [500, 502, 503])
@@ -344,6 +387,35 @@ async def test_http_429_ends_failed_confirmed_rejected_retryable_with_retry_meta
     assert row.status == OutboundSendStatus.FAILED
     assert parse_failure_category(row.last_error) == SendFailureCategory.CONFIRMED_REJECTED_RETRYABLE
     assert row.next_retry_at is not None
+
+
+@respx.mock
+@pytest.mark.parametrize("status,code", [(400, 130429), (400, 131056), (403, 80007)])
+async def test_rate_limit_code_on_a_non_429_status_is_retried_and_then_sent(status, code):
+    """The full path: Meta's rate-limit answer is saved as retryable, and the next due pass sends the same row."""
+    user_id, conversation_id, phone_number_id = await _seed()
+    route = respx.post(_send_url(phone_number_id)).mock(
+        side_effect=[
+            httpx.Response(status, json={"error": {"code": code, "message": "limited"}}),
+            httpx.Response(200, json={"messages": [{"id": f"wamid.after-limit-{uuid.uuid4().hex}"}]}),
+        ]
+    )
+    send_id = await _create_queued(user_id, conversation_id)
+
+    await run_once()
+    row = await _get(send_id)
+    assert row.status == OutboundSendStatus.FAILED
+    assert parse_failure_category(row.last_error) == SendFailureCategory.CONFIRMED_REJECTED_RETRYABLE
+    assert row.next_retry_at > datetime.now(timezone.utc)
+
+    async with database.session_scope() as session:
+        stored = await session.get(WhatsAppOutboundSend, send_id)
+        stored.next_retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    await run_once()
+
+    row = await _get(send_id)
+    assert row.status == OutboundSendStatus.SENT
+    assert route.call_count == 2
 
 
 @respx.mock

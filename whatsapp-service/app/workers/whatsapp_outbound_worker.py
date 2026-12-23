@@ -109,7 +109,12 @@ from app.repositories.whatsapp_outbound_send_repository import (
     parse_failure_category,
 )
 from app.services.conversation_service import ConversationService
-from app.services.whatsapp_client import WhatsAppCredentialsInvalidError
+from app.services.whatsapp_client import (
+    PERMANENT_ERROR_CODES,
+    RATE_LIMIT_ERROR_CODES,
+    WhatsAppCredentialsInvalidError,
+    meta_error_code,
+)
 from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
@@ -188,11 +193,18 @@ def _classify_send_failure(exc: Exception) -> _ClassifiedFailure:
         cause = exc.__cause__
         if isinstance(cause, httpx.HTTPStatusError):
             status = cause.response.status_code
-            if status == 429:
+            code = meta_error_code(cause.response)
+            if 400 <= status < 500 and (
+                code in RATE_LIMIT_ERROR_CODES or (status == 429 and code not in PERMANENT_ERROR_CODES)
+            ):
                 # CONFIRMED_REJECTED_RETRYABLE — Meta rejected on rate
-                # limit, not on message content; retryable per rate-limit
-                # policy.
-                return _ClassifiedFailure(SendFailureCategory.CONFIRMED_REJECTED_RETRYABLE, f"HTTP 429: {exc}")
+                # limit, not on message content. Meta's error code decides:
+                # rate limits can arrive as HTTP 400, and a permanent code
+                # stays permanent even on a 429. Limited to 4xx: a 5xx is
+                # still no proof that the message was not accepted.
+                return _ClassifiedFailure(
+                    SendFailureCategory.CONFIRMED_REJECTED_RETRYABLE, f"HTTP {status}: {exc}"
+                )
             if 400 <= status < 500:
                 # CONFIRMED_REJECTED_TERMINAL — any other 4xx (validation,
                 # permissions, etc.) will fail identically on retry.
@@ -205,8 +217,9 @@ def _classify_send_failure(exc: Exception) -> _ClassifiedFailure:
             # the approved design's explicit correction — never FAILED.
             return _ClassifiedFailure(None, f"HTTP {status} (ambiguous — see H3 design doc): {exc}")
 
-        if isinstance(cause, (httpx.ConnectTimeout, httpx.PoolTimeout)):
-            # NOT_SENT — no connection was ever established (ConnectTimeout)
+        if isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+            # NOT_SENT — no connection was ever established (ConnectError:
+            # refused, DNS or TLS setup failure; ConnectTimeout)
             # or never even obtained from the pool (PoolTimeout). No bytes
             # of the request ever reached Meta.
             return _ClassifiedFailure(SendFailureCategory.NOT_SENT, f"{type(cause).__name__}: {exc}")

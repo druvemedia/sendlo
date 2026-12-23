@@ -57,8 +57,53 @@ def _safe_whatsapp_error_detail(response: httpx.Response) -> str:
     return detail[:_MAX_DIAGNOSTIC_LENGTH]
 
 
+# Meta says to handle errors by `code`, not by HTTP status:
+# https://developers.facebook.com/documentation/business-messaging/whatsapp/support/error-codes
+# These codes mean "too many requests, try later", whatever the status is.
+RATE_LIMIT_ERROR_CODES = frozenset(
+    {
+        4,  # app reached its API call rate limit
+        80007,  # WhatsApp Business Account reached its rate limit
+        130429,  # Cloud API message throughput reached
+        131056,  # too many messages to the same recipient in a short time
+    }
+)
+
+# Codes that waiting does not fix. They win over an HTTP 429.
+PERMANENT_ERROR_CODES = frozenset(
+    {
+        0,  # cannot authenticate the app user
+        3,  # missing capability or permission
+        10,  # permission not granted or removed
+        190,  # access token expired
+        368,  # account restricted for a policy violation
+        130497,  # account may not message this country
+        131031,  # account locked
+        131048,  # sending restricted because of spam reports; needs a person
+    }
+)
+
+
+def meta_error_code(response: httpx.Response) -> int | None:
+    """Meta's numeric `error.code`, or `None` if the body has no usable one."""
+    try:
+        code = response.json()["error"]["code"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if isinstance(code, bool) or not isinstance(code, (int, str)):
+        return None
+    try:
+        return int(code)
+    except ValueError:
+        return None
+
+
+def _is_credentials_rejection(response: httpx.Response) -> bool:
+    return response.status_code in (401, 403) and meta_error_code(response) not in RATE_LIMIT_ERROR_CODES
+
+
 class WhatsAppCredentialsInvalidError(ExternalServiceException):
-    """401/403 — the access token is invalid, expired, or lacks access to
+    """401/403 (without a rate-limit code) — the access token is invalid, expired, or lacks access to
     this phone number, or `phone_number_id` doesn't exist/belong to this
     token's Business. Raised specifically (not as a generic
     `ExternalServiceException`) so the manual-connect flow can return a
@@ -114,7 +159,7 @@ class WhatsAppClient:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             self._log_error(url=url, response=exc.response)
-            if exc.response.status_code in (401, 403):
+            if _is_credentials_rejection(exc.response):
                 raise WhatsAppCredentialsInvalidError(
                     f"WhatsApp credentials rejected (status={exc.response.status_code}): "
                     f"{_safe_whatsapp_error_detail(exc.response)}"
@@ -160,7 +205,7 @@ class WhatsAppClient:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             self._log_error(url=url, response=exc.response)
-            if exc.response.status_code in (401, 403):
+            if _is_credentials_rejection(exc.response):
                 raise WhatsAppCredentialsInvalidError(
                     f"WhatsApp credentials rejected (status={exc.response.status_code}): "
                     f"{_safe_whatsapp_error_detail(exc.response)}"

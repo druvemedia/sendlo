@@ -54,6 +54,19 @@ async def test_get_phone_number_details_builds_expected_request():
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_rate_limit_code_on_403_is_not_reported_as_bad_credentials():
+    respx.get(_URL).mock(return_value=httpx.Response(403, json={"error": {"code": 80007, "message": "limit"}}))
+    client = _make_client()
+
+    with pytest.raises(ExternalServiceException) as exc_info:
+        await client.get_phone_number_details(access_token="fake-token", phone_number_id=_PHONE_NUMBER_ID)
+
+    assert not isinstance(exc_info.value, WhatsAppCredentialsInvalidError)
+    await client.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_get_phone_number_details_401_raises_credentials_invalid():
     respx.get(_URL).mock(
         return_value=httpx.Response(401, json={"error": {"code": 190, "message": "Invalid OAuth access token"}})
