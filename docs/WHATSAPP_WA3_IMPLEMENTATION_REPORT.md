@@ -5,13 +5,14 @@ Date: 2026-12-23 · Branch: `feature/whatsapp-wa3-subscription` · Based on WA-2
 ## 1. Summary
 
 The code for WA-3 is finished and tested against a simulated Meta API. It has **not** been tested against the real one.
-Nothing was pushed, merged or deployed.
+Nothing was merged or deployed.
 
 - **Connecting a number now makes Meta send us its messages.** Sendlo checks the token, subscribes its Meta app to the
   customer's WhatsApp Business Account (WABA) and reads the subscription back.
 - **Each connection has a health status.** Failed or lost subscriptions are repaired automatically; the owner is told
   when only they can fix it.
-- **Messages sent while a number is disconnected are kept** and delivered in order after the same user reconnects.
+- **Messages sent while a number is disconnected are kept for up to 90 days** and delivered in order after the same user
+  reconnects. After 90 days their content is deleted.
 - **An admin can change the three send limits** without a restart. The defaults are 20, 60 and 5,000, as confirmed.
 - **Open inboxes see every state of a reply**, and sockets close when the user loses the right to them.
 
@@ -24,7 +25,6 @@ Nothing was pushed, merged or deployed.
 3. **The new checks are off until `META_APP_ID` and `META_APP_SECRET` are set for whatsapp-service.** Holding messages,
    the realtime changes and the limits work without them.
 4. **The Graph API version in use, v21.0, expires on 21 January 2027.** See §8.
-5. **Decide how long held messages are kept.** There is no limit today.
 
 ## 2. Dependency on WA-2 (checked 2026-12-23)
 
@@ -77,6 +77,16 @@ After the reconnection its outbox worker delivers them:
 The inbound consumer now stores one conversation's messages one after the other, so the order survives there as well.
 A repeated message is stored once. Held messages are inbound only: they never create a reply or use a send limit.
 
+**Retention (approved 2026-12-23): at most 90 days from receipt.**
+
+- An hourly pass in the outbox worker deletes the content of what is still undelivered: message text, the customer's
+  number and name, Meta's message id (it encodes the customer's number) and the raw webhook.
+- A minimal record stays with status `EXPIRED`: Sendlo's event and account ids, the business's phone number id, the
+  message type, the times, and a hash that recognises duplicates.
+- Delivery checks the age itself, so an older message is not delivered even if the clean-up is late.
+- Disconnecting again does not restart the 90 days, and an expired message cannot be requeued.
+- `WHATSAPP_HELD_RETENTION_DAYS` changes the period, from 1 to 90. The service refuses a higher value.
+
 Deleting a user's data also deletes held messages and unsubscribes the WABA, unless another Sendlo user has a number in
 it. A failing unsubscribe does not block the deletion.
 
@@ -112,12 +122,13 @@ that *arrived* after the last read, because late deliveries would otherwise be m
 
 ## 5. Database
 
-Both migrations only add things.
+All three migrations only add things.
 
 | Service | Revision | Change |
 |---|---|---|
 | whatsapp-service | `a9b4d7e2c6f1` (after `f6a2c4d8b7e3`) | 7 columns on `whatsapp_accounts`; table `send_limit_settings` |
 | webhook-service | `c3d8a6f1e2b7` (after `b7f2a5c8e913`) | Status `HELD`; column `events.held_for_account_id` with a partial index |
+| webhook-service | `d4e9b7f2a6c8` (after `c3d8a6f1e2b7`) | Status `EXPIRED` |
 
 Existing accounts start as `UNKNOWN` and are checked in the worker's first passes once the app id and secret are set.
 
@@ -135,7 +146,7 @@ Full list: `git diff --stat 36974cf`. The main ones:
 No file of GMB, Instagram, admin-service or the shared library was changed.
 
 New settings: `META_APP_ID`, `META_APP_SECRET`, `WHATSAPP_ACCOUNT_CHECK_INTERVAL_SECONDS` (whatsapp-service) and
-`OUTBOX_HELD_RELEASE_BATCH_SIZE` (webhook-service).
+`OUTBOX_HELD_RELEASE_BATCH_SIZE`, `WHATSAPP_HELD_RETENTION_DAYS` (webhook-service).
 
 ## 7. Meta requirements (documentation read 2026-12-23)
 
@@ -182,7 +193,11 @@ calls Sendlo makes. v27.0 already appears in Meta's guides; I have not read its 
   created for Sendlo's own app work, such as a test WABA's.
 - **Sendlo's app must have the `messages` webhook field switched on in Meta.** The code cannot see that setting, and
   `HEALTHY` does not cover it. `last_inbound_at` shows whether messages really arrive.
-- **Held messages have no expiry date and nobody is notified** that messages are waiting.
+- **Nobody is notified** that messages are waiting, or that they expired.
+- **The retention period is an environment setting**, not yet an admin one. Content is deleted within about an hour after
+  the 90 days, or later if the worker was stopped. Database backups keep their own copy until they are rotated.
+- **The 90 days cover undelivered messages of disconnected numbers only.** Copies of *delivered* messages in
+  webhook-service's `events` table still have no retention period, as before WA-3.
 - **Messages that were lost before WA-3 stay lost.** Events marked `FAILED` for a disconnected number can still be
   requeued by hand (runbook §5.9).
 - **Order is by Meta's timestamp, in whole seconds.** Within one second, the order of arrival counts.
@@ -197,7 +212,7 @@ Meta API. **Not run in CI and not run against Meta.**
 | Suite | Result | Compared with WA-2 |
 |---|---|---|
 | whatsapp-service | **609 passed** | 535 before |
-| webhook-service, including Instagram webhooks | **152 passed** | 142 before |
+| webhook-service, including Instagram webhooks | **163 passed** | 142 before |
 | instagram-service | **623 passed** | Same |
 | gmb-service, full | 5,697 passed, 10 failed, 73 skipped | Same 10 failures, also on unmodified `main` ¹ |
 | shared-lib | 650 passed, 2 failed | Same 2 failures ¹ |
@@ -213,6 +228,7 @@ Meta API. **Not run in CI and not run against Meta.**
 |---|---|
 | Mocked Meta integration, subscription and verification | `test_account_health.py`, `test_account_health_api.py`, with `fake_meta.py` behind the real client |
 | Inbound delivery, disconnect and reconnect, ordering, duplicates | `test_whatsapp_held_events.py`, `test_whatsapp_inbound_consumer.py`, end-to-end run |
+| 90-day retention | `test_whatsapp_held_retention.py` |
 | Rate limits | `test_send_limits.py`, `test_account_health_api.py` |
 | WebSocket authorization, ticket concurrency | `test_realtime_authorization.py` |
 | Outbound state events | `test_outbound_state_events.py` |
@@ -237,7 +253,7 @@ was sent, and no log contained the token. This was a one-off script and is not i
 - [ ] A test WABA with a test number, and a phone that can write to it
 - [ ] A system user token of the test app with both permissions, and a second token from a different app
 - [ ] `META_APP_ID`, `META_APP_SECRET`, `META_VERIFY_TOKEN` of the test app; the `messages` field switched on
-- [ ] Both migrations applied; `GET /health/ready` answers `200`
+- [ ] All three migrations applied; `GET /health/ready` answers `200`
 
 | # | Step | Pass if |
 |---|---|---|
@@ -248,12 +264,13 @@ was sent, and no log contained the token. This was a one-off script and is not i
 | 5 | Reply | Events `SENDING`, `SENT`; the message ends as `READ` |
 | 6 | Disconnect; send 10 messages from two phones; wait 10 minutes | Inbox unchanged; `held` shows 10 |
 | 7 | Reconnect, and send one more message at once | All 11 arrive once, in order, unread; no reply is sent |
-| 8 | Remove the subscription by hand, then "Check again" | Subscribed again, `HEALTHY` |
-| 9 | Revoke the token in Meta, then reply | Reply `FAILED`; health becomes `ACTION_REQUIRED`, `INVALID_TOKEN` |
-| 10 | Set the conversation limit to 2, send 3 replies | The third gets `429`; reset with `null` |
-| 11 | Keep a socket open for 16 minutes; open two with one ticket | Closes with `4401`; only one opens |
-| 12 | Search all logs for the token | Not found |
-| 13 | Repeat 3 to 9 with v25.0 | Same results |
+| 8 | Disconnect, send a message, set `WHATSAPP_HELD_RETENTION_DAYS=1`, restart the worker after a day | The row is `EXPIRED` and contains no content; reconnecting delivers nothing |
+| 9 | Remove the subscription by hand, then "Check again" | Subscribed again, `HEALTHY` |
+| 10 | Revoke the token in Meta, then reply | Reply `FAILED`; health becomes `ACTION_REQUIRED`, `INVALID_TOKEN` |
+| 11 | Set the conversation limit to 2, send 3 replies | The third gets `429`; reset with `null` |
+| 12 | Keep a socket open for 16 minutes; open two with one ticket | Closes with `4401`; only one opens |
+| 13 | Search all logs for the token | Not found |
+| 14 | Repeat 3 to 10 with v25.0 | Same results |
 
 Record Meta's real answers, without personal content, and compare them with `whatsapp-service/tests/fake_meta.py`.
 
@@ -261,7 +278,7 @@ Record Meta's real answers, without personal content, and compare them with `wha
 
 Every step needs separate approval, and the WA-2 steps come first.
 
-1. Back up the database. Run both migrations.
+1. Back up the database. Run the three migrations.
 2. Deploy whatsapp-service (API and both workers), then webhook-service (API and `outbox-worker`).
 3. Check `/health/ready`. Without the new settings, connecting works as before.
 4. Set `META_APP_ID` and `META_APP_SECRET` for whatsapp-service and restart it. Existing accounts are then checked and
@@ -270,7 +287,7 @@ Every step needs separate approval, and the WA-2 steps come first.
 
 **Rollback.** Remove the two settings to stop all new calls to Meta. The previous images work with the new columns, but
 the previous webhook-service does not know the status `HELD`: **reconnect or empty the held events before rolling it
-back**, or they stay undelivered until WA-3 is deployed again. Do not undo the migrations.
+back**, or they stay undelivered, and are not deleted after 90 days, until WA-3 is deployed again. Do not undo the migrations.
 
 ## 13. Statement
 

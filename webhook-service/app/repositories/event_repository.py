@@ -6,7 +6,7 @@ outbox row and lets the (Milestone 6) outbox worker query/update it.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -191,12 +191,17 @@ class EventRepository:
         )
         return [tuple(row) for row in (await self._session.execute(stmt)).all()]
 
-    async def lock_held(self, account_id: uuid.UUID, *, limit: int) -> list[Event]:
-        """The account's oldest held events, in the order things happened (Meta's own times; arrival breaks ties).
+    async def lock_held(self, account_id: uuid.UUID, *, received_after: datetime, limit: int) -> list[Event]:
+        """The account's oldest held events that are still within the retention period, in the order things
+        happened (Meta's own times; arrival breaks ties).
         Waits for another worker holding them instead of skipping ahead, which would break the order."""
         stmt = (
             select(Event)
-            .where(Event.held_for_account_id == account_id, Event.processing_status == ProcessingStatus.HELD)
+            .where(
+                Event.held_for_account_id == account_id,
+                Event.processing_status == ProcessingStatus.HELD,
+                Event.created_at > received_after,
+            )
             .order_by(
                 func.coalesce(Event.whatsapp_message_timestamp, Event.whatsapp_status_timestamp, Event.created_at),
                 Event.created_at,
@@ -206,6 +211,46 @@ class EventRepository:
             .with_for_update()
         )
         return list(await self._session.scalars(stmt))
+
+    async def expire_held(self, *, received_until: datetime, limit: int) -> int:
+        """Delete the content of undelivered events for disconnected numbers received up to then; returns how many.
+
+        What stays: the event's own id, Sendlo's account id, the business's phone number id, type and times. Meta's
+        message id goes too, because it encodes the customer's phone number. The fingerprint, a hash, still stops a
+        late duplicate from Meta. Rows that are being delivered right now are skipped.
+        """
+        undelivered = or_(
+            Event.processing_status == ProcessingStatus.HELD,
+            and_(
+                Event.processing_status == ProcessingStatus.FAILED,
+                Event.meta_field.in_(("whatsapp_messages", "whatsapp_statuses")),
+                Event.last_error.endswith(REASON_DISCONNECTED),
+            ),
+        )
+        due = (
+            select(Event.id)
+            .where(undelivered, Event.created_at <= received_until)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        result = await self._session.execute(
+            update(Event)
+            .where(Event.id.in_(due.scalar_subquery()))
+            .values(
+                processing_status=ProcessingStatus.EXPIRED,
+                payload={},
+                whatsapp_contact_wa_id=None,
+                whatsapp_contact_name=None,
+                whatsapp_message_id=None,
+                whatsapp_message_text=None,
+                whatsapp_failed_reason=None,
+                last_error="(expired undelivered, content deleted)",
+                next_retry_at=None,
+                processed_at=func.now(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        return result.rowcount
 
     @staticmethod
     def _failed_whatsapp_conditions(

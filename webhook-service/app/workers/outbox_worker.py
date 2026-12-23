@@ -16,12 +16,14 @@ Flow per due row:
 
 WhatsApp only (WA-3): an event for a number its owner disconnected is HELD
 instead, and `release_held` delivers it in order after the reconnection.
+If that does not happen within the retention period, `expire_held` deletes the
+content.
 """
 
 import asyncio
 import contextlib
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from pydantic import ValidationError
 
@@ -73,6 +75,10 @@ _EVENT_NAME_BY_FIELD = {
 }
 
 logger = get_logger("webhook-service.outbox_worker")
+
+_EXPIRY_INTERVAL_SECONDS = 60 * 60
+_EXPIRY_RETRY_SECONDS = 60
+_EXPIRY_BATCH_SIZE = 500
 
 
 async def _resolve_account(instagram_user_id: str | None) -> InstagramAccountCacheEntry | None:
@@ -233,21 +239,21 @@ async def _process_whatsapp_event(event: Event, *, event_repo: EventRepository, 
     logger.info("outbox.published", extra=_event_log_context(event))
 
 
-async def _release_held_for(account_id: uuid.UUID, *, limit: int) -> int:
+async def _release_held_for(account_id: uuid.UUID, *, received_after: datetime, limit: int) -> int:
     """Publish the account's oldest held events in order. Stops at the first one that can't be published, so nothing
     overtakes it; that one is tried again later, for as long as it takes. A repeat is harmless: whatsapp-service
     stores a message id once."""
     released = 0
     async with database.session_scope() as session:
         event_repo = EventRepository(session)
-        for event in await event_repo.lock_held(account_id, limit=limit):
+        for event in await event_repo.lock_held(account_id, received_after=received_after, limit=limit):
             if event.next_retry_at is not None and event.next_retry_at > utcnow():
                 break
             try:
                 await _publish_whatsapp(event, str(account_id))
             except ValidationError as exc:  # the stored event itself is unusable: waiting can't fix it
                 logger.exception("outbox.held_event_invalid", extra=_event_log_context(event))
-                await event_repo.mark_failed(event, error=f"invalid held event: {type(exc).__name__}")
+                await event_repo.mark_failed(event, error=f"invalid held event: {type(exc).__name__} {REASON_DISCONNECTED}")
             except Exception as exc:  # noqa: BLE001 - broker trouble or no consumer queue yet
                 delay = capped_exponential_backoff_seconds(event.publish_attempts + 1)
                 await event_repo.schedule_retry(
@@ -264,6 +270,40 @@ async def _release_held_for(account_id: uuid.UUID, *, limit: int) -> int:
     return released
 
 
+def _retention_cutoff(settings: Settings) -> datetime:
+    return utcnow() - timedelta(days=settings.whatsapp_held_retention_days)
+
+
+async def expire_held(*, settings: Settings) -> int:
+    """Delete the content of everything that stayed undelivered past the retention period, in small transactions."""
+    expired = 0
+    while True:
+        async with database.session_scope() as session:
+            count = await EventRepository(session).expire_held(
+                received_until=_retention_cutoff(settings), limit=_EXPIRY_BATCH_SIZE
+            )
+        expired += count
+        if count < _EXPIRY_BATCH_SIZE:
+            break
+    if expired:
+        logger.info(
+            "outbox.held_expired", extra={"expired": expired, "retention_days": settings.whatsapp_held_retention_days}
+        )
+    return expired
+
+
+async def _expire_held_forever(settings: Settings) -> None:
+    """Its own task: neither a slow clean-up nor its failure may delay the delivery of webhooks."""
+    while True:
+        try:
+            await expire_held(settings=settings)
+            delay = _EXPIRY_INTERVAL_SECONDS
+        except Exception as exc:  # noqa: BLE001 - database away: try again soon
+            logger.error("outbox.held_expiry_failed", extra={"exception_type": type(exc).__name__})
+            delay = _EXPIRY_RETRY_SECONDS
+        await asyncio.sleep(delay)
+
+
 async def release_held(*, settings: Settings) -> int:
     """Deliver what was held for numbers that are connected again (WA-3), a bounded batch per number and pass.
     "Connected" is only ever written by whatsapp-service after it checked the credentials with Meta."""
@@ -274,7 +314,12 @@ async def release_held(*, settings: Settings) -> int:
         entry = await read_routing_entry(redis_client, phone_number_id)
         if entry is None or not entry.connected or entry.whatsapp_account_id != str(account_id):
             continue
-        count = await _release_held_for(account_id, limit=settings.outbox_held_release_batch_size)
+        count = await _release_held_for(
+            account_id,
+            # Checked here as well, so an event past its time is not delivered even if `expire_held` is late.
+            received_after=_retention_cutoff(settings),
+            limit=settings.outbox_held_release_batch_size,
+        )
         released += count
         logger.info(
             "outbox.held_released",
@@ -435,6 +480,7 @@ async def run_forever() -> None:
 
     await _connect_with_retry()
     heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=rabbitmq_client.check_connection))
+    expiry_task = asyncio.create_task(_expire_held_forever(settings))
     logger.info(
         "outbox_worker.started", extra={"poll_interval": settings.outbox_poll_interval_seconds}
     )
@@ -448,9 +494,10 @@ async def run_forever() -> None:
             if processed == 0 and consecutive_failures == 0:
                 await asyncio.sleep(settings.outbox_poll_interval_seconds)
     finally:
-        heartbeat_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await heartbeat_task
+        for task in (heartbeat_task, expiry_task):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         await rabbitmq_client.close()
         await redis_client.close()
         await database.dispose()

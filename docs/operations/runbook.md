@@ -85,7 +85,7 @@ Migration heads at `ee0f90d` (parsed from `alembic/versions/*.py`; every service
 | payment-service | 12 | `a4c8e1f9d372` |
 | review-service | 16 | `b5d8f2a91c47` |
 | usage-service | 1 | `a1f4c8e2b6d3` |
-| webhook-service | 8 | `c3d8a6f1e2b7` (WA-3, 2026-12-23) |
+| webhook-service | 9 | `d4e9b7f2a6c8` (WA-3, 2026-12-23) |
 | whatsapp-service | 9 | `a9b4d7e2c6f1` (WA-3, 2026-12-23) |
 
 `whatsapp-service` creates its own schema before Alembic starts (WA-2), so `alembic upgrade head` also works on a
@@ -1036,7 +1036,12 @@ secret. Such errors never mark a customer's token as bad.
 `GET http://webhook-service:8000/api/v1/internal/events/whatsapp/held` shows the number, how many and since when, never
 content. After the same Sendlo user reconnects, the `outbox-worker` delivers them oldest first, at most
 `OUTBOX_HELD_RELEASE_BATCH_SIZE` per number and pass. If one cannot be delivered, the later ones wait behind it; see
-`outbox.held_release_paused`. Held messages have no expiry date. The account purge deletes them.
+`outbox.held_release_paused`. The account purge deletes them.
+
+**Retention: at most 90 days from receipt** (`WHATSAPP_HELD_RETENTION_DAYS`, 1 to 90). Once an hour the `outbox-worker`
+deletes the content of older undelivered events, held ones and `FAILED` ones that ended with `(account disconnected)`,
+and logs `outbox.held_expired`. The row stays with status `EXPIRED` as a record; it cannot be requeued or recovered.
+`outbox.held_expiry_failed` means the pass failed; it runs again after a minute.
 
 **Send limits.** `GET`/`PUT http://whatsapp-service:8000/api/v1/internal/whatsapp/send-limits`:
 
@@ -1114,7 +1119,7 @@ to the next reply and is logged with your admin user id as `whatsapp_send_limits
 |---|---|
 | Messages piling up in a `*.dlq` | The consumer's logs for `rabbitmq.consume.handler_failed` with the same correlation id. Fix the cause, then move messages back to the main queue (RabbitMQ management UI "Move messages" or shovel). The idempotency lock was released on failure, so a replay will be processed. **Not for `notification_events.dlq`:** use `notification_dlq_tool` (§5.8), one approved message at a time; no "Move messages", purge or shovel without separate approval. |
 | Creator gets `403 EMAIL_NOT_VERIFIED`/`PHONE_NOT_VERIFIED`/… on `/automation/*` right after verifying | `capability-cache-consumer` lag or DLQ. Recovery: `rebuild_capability_cache` (§1). |
-| WhatsApp customers write but nothing appears in the inbox | `/whatsapp/health` components, then §5.9. If `webhook.events` has no new WhatsApp rows at all, Meta is not calling us: check the account's `subscription_status` (§5.10). Rows with status `HELD` mean the number is disconnected in Sendlo. |
+| WhatsApp customers write but nothing appears in the inbox | `/whatsapp/health` components, then §5.9. If `webhook.events` has no new WhatsApp rows at all, Meta is not calling us: check the account's `subscription_status` (§5.10). Rows with status `HELD` mean the number is disconnected in Sendlo; `EXPIRED` means it stayed so for the whole retention period. |
 | WhatsApp send stuck `QUEUED`/`SENDING` | `whatsapp-outbound-worker` heartbeat and logs. Stale `SENDING` claims become `UNKNOWN` by design (see [integration ch12](../frontend-integration/12-whatsapp-service.md)). |
 | An Instagram account disconnected by itself | `token_refresh.failed` with `failure: reauth_required` and Meta's `error_code` in the `token-refresh-worker` logs (§5.3). The creator has to reconnect. |
 | GMB scheduled post/series did not fire | `gmb-post-schedule-worker` / `gmb-post-series-worker` logs. Check `GMB_POST_AUTO_APPROVAL_ENABLED` and the location's Content-expiry margin (configuration reference). |

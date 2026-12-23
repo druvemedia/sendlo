@@ -794,7 +794,7 @@ Source: [`usage-service/app/core/config.py`](../../usage-service/app/core/config
 | `MAX_PAGE_SIZE` | int | `100` |  | yes |
 | `USAGE_EVENTS_QUEUE` | str | `"usage_events"` |  | **no** |
 
-### `webhook-service` — 9 service-specific settings (0 absent from `.env.example`)
+### `webhook-service` — 10 service-specific settings (0 absent from `.env.example`)
 
 Source: [`webhook-service/app/core/config.py`](../../webhook-service/app/core/config.py) (each field's comment there explains what it controls).
 
@@ -809,6 +809,7 @@ Source: [`webhook-service/app/core/config.py`](../../webhook-service/app/core/co
 | `OUTBOX_BATCH_SIZE` | int | `50` |  | yes |
 | `OUTBOX_MAX_PUBLISH_ATTEMPTS` | int | `8` |  | yes |
 | `OUTBOX_HELD_RELEASE_BATCH_SIZE` | int | `50` |  | yes |
+| `WHATSAPP_HELD_RETENTION_DAYS` | int (1–90) | `90` |  | yes |
 
 ### `whatsapp-service` — 18 service-specific settings (1 absent from `.env.example`)
 

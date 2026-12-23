@@ -44,6 +44,9 @@ class Settings(BaseServiceSettings):
     outbox_max_publish_attempts: int = Field(default=8, alias="OUTBOX_MAX_PUBLISH_ATTEMPTS")
     # After a WhatsApp number is reconnected: how many held messages are delivered per number in one pass (WA-3).
     outbox_held_release_batch_size: int = Field(default=50, ge=1, alias="OUTBOX_HELD_RELEASE_BATCH_SIZE")
+    # Days, from receipt, that an undelivered message for a disconnected number is kept; then its content is deleted.
+    # 90 is the approved maximum (owner's decision, 2026-12-23), so a higher value is refused.
+    whatsapp_held_retention_days: int = Field(default=90, ge=1, le=90, alias="WHATSAPP_HELD_RETENTION_DAYS")
 
     @model_validator(mode="after")
     def _require_production_meta_secrets(self) -> "Settings":

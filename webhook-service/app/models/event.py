@@ -143,7 +143,7 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # Set only while HELD: the Sendlo account that had this number when the event arrived. Released to that account
+    # Set while HELD (and kept as a record once EXPIRED): the Sendlo account that had this number when the event arrived. Released to that account
     # only, so a number that later belongs to someone else never delivers its old messages to them.
     held_for_account_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
 

@@ -140,10 +140,11 @@ Marks the account disconnected locally (`data: null`, message "WhatsApp account 
 `404` if not found or not yours. Existing conversations stay readable. Replies into a conversation
 whose account is disconnected return `404 "Conversation not found"`.
 
-Messages that customers send while the number is disconnected are **kept** and appear in the inbox after the same
+Messages that customers send while the number is disconnected are **kept for up to 90 days** and appear in the inbox after the same
 Sendlo user reconnects the number (WA-3). Until then nothing is shown, and nobody is told about them. They arrive in the
 order the customers sent them, with their original time in `occurred_at`, and count as unread. After a long
-disconnection this can take several minutes.
+disconnection this can take several minutes. Messages older than 90 days are deleted and never appear; say so before
+the user confirms the disconnection.
 
 ### `GET /whatsapp/accounts/{account_id}/health`
 

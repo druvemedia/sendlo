@@ -172,6 +172,7 @@ the account's `health`. All of it is off until `META_APP_ID` and
 Disconnecting in Sendlo does not unsubscribe the WABA. Events for a
 disconnected number stay in `webhook-service`'s outbox as `HELD` and are
 delivered in the order they were sent once the same Sendlo user reconnects.
+After 90 days without delivery their content is deleted (`EXPIRED`).
 Only the account purge unsubscribes, and only if no other Sendlo user has a
 number in that WABA.
 
