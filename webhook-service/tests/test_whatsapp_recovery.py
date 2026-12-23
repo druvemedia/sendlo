@@ -223,7 +223,8 @@ async def test_requeue_filters_limit_and_explicit_disconnected(api):
 async def test_two_requeues_at_once_never_take_the_same_event():
     number = _number()
     await _add(number, status=ProcessingStatus.FAILED)
-    filters = dict(phone_number_ids=[number], created_from=None, created_to=None, include_disconnected=False, limit=10)
+    filters = dict(phone_number_ids=[number], created_from=None, created_to=None, include_disconnected=False, limit=10,
+                   received_after=datetime.now(timezone.utc) - timedelta(days=90))
     async with database.session_scope() as first, database.session_scope() as second:
         assert len(await EventRepository(first).lock_failed_whatsapp(**filters)) == 1
         assert await EventRepository(second).lock_failed_whatsapp(**filters) == []

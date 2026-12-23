@@ -3,7 +3,8 @@ inbound DMs — `meta_field` distinguishes them), doubling as the
 transactional outbox that hands them off to RabbitMQ (see `ProcessingStatus`).
 
 `payload` keeps the full raw Meta payload (JSONB) exactly as received, never
-normalized — the handful of extracted columns (`comment_id`,
+normalized (WhatsApp: only the event's own part of it, see
+`WHATSAPP_OWN_PAYLOAD_VERSION`) — the handful of extracted columns (`comment_id`,
 `instagram_user_id`, ...) exist so common queries (idempotency check, outbox
 polling, "which account is this for") don't need to unpack JSON on every
 read, but `payload` stays the source of truth for replay/debugging.
@@ -35,6 +36,11 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.models.base import Base
 from app.models.enums import ProcessingStatus
 from sendlo_shared.models import TimestampMixin, UUIDPrimaryKeyMixin
+
+WHATSAPP_META_FIELDS = ("whatsapp_messages", "whatsapp_statuses")
+# `event_version` of a WhatsApp row whose `payload` holds nothing but that row's own message or status. Version 1 rows
+# hold the whole webhook POST, other customers' messages included; the retention clean-up reduces them.
+WHATSAPP_OWN_PAYLOAD_VERSION = 2
 
 
 class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):

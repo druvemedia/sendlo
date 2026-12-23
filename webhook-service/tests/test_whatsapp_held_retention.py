@@ -1,4 +1,4 @@
-"""WA-3 retention: what stays undelivered for a disconnected number is deleted 90 days after it was received."""
+"""WA-3 retention: the content of what stays undelivered is deleted 90 days after it was received."""
 
 import asyncio
 import uuid
@@ -115,19 +115,25 @@ async def test_receipts_expire_too_several_at_once():
         assert "15550001111" not in await _raw_row(event_id)
 
 
-async def test_only_undelivered_events_of_disconnected_numbers_expire():
-    gone = await _add(_number(), status=ProcessingStatus.FAILED, last_error="no account (account disconnected)")
-    kept = [
+async def test_every_undelivered_whatsapp_event_expires_and_nothing_else():
+    gone = [
+        await _add(_number(), status=ProcessingStatus.FAILED, last_error="no account (account disconnected)"),
+        await _add(_number(), status=ProcessingStatus.FAILED, last_error="no account (no routing entry)"),
         await _add(_number(), status=ProcessingStatus.FAILED, last_error="broker away"),
         await _add(_number(), status=ProcessingStatus.FAILED),
-        await _add(_number(), status=ProcessingStatus.PUBLISHED),
+        await _add(None, status=ProcessingStatus.FAILED),
         await _add(_number()),
+    ]
+    kept = [
+        await _add(_number(), status=ProcessingStatus.PUBLISHED),
+        await _add(None, field="comments"),
         await _add(None, field="messages", status=ProcessingStatus.FAILED, last_error="x (account disconnected)"),
     ]
-    for event_id in (gone, *kept):
+    for event_id in (*gone, *kept):
         await _received(event_id, OVER)
-    assert await _expire() == 1
-    assert (await _get(gone)).processing_status == ProcessingStatus.EXPIRED
+    assert await _expire() == len(gone)
+    for event_id in gone:
+        assert (await _get(event_id)).processing_status == ProcessingStatus.EXPIRED
     for event_id in kept:
         assert (await _get(event_id)).whatsapp_message_text == "private text"
 

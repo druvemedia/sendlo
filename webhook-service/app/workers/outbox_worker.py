@@ -16,8 +16,8 @@ Flow per due row:
 
 WhatsApp only (WA-3): an event for a number its owner disconnected is HELD
 instead, and `release_held` delivers it in order after the reconnection.
-If that does not happen within the retention period, `expire_held` deletes the
-content.
+A WhatsApp event not delivered within the retention period, for whatever
+reason, is never delivered any more, and `expire_held` deletes its content.
 """
 
 import asyncio
@@ -31,8 +31,9 @@ from app.core.config import Settings, get_settings
 from app.core.rabbitmq import event_publisher, rabbitmq_client
 from app.core.redis import redis_client
 from app.db.session import database
-from app.models.event import Event
+from app.models.event import WHATSAPP_META_FIELDS, WHATSAPP_OWN_PAYLOAD_VERSION, Event
 from app.repositories.event_repository import EventRepository
+from app.services.whatsapp_retention import own_payload, retention_cutoff
 from app.services.whatsapp_routing import REASON_DISCONNECTED, REASON_MISSING, read_routing_entry
 from sendlo_shared.cache import (
     InstagramAccountCacheEntry,
@@ -79,6 +80,7 @@ logger = get_logger("webhook-service.outbox_worker")
 _EXPIRY_INTERVAL_SECONDS = 60 * 60
 _EXPIRY_RETRY_SECONDS = 60
 _EXPIRY_BATCH_SIZE = 500
+_REDUCE_BATCH_SIZE = 100  # these rows are loaded, with payloads of any size
 
 
 async def _resolve_account(instagram_user_id: str | None) -> InstagramAccountCacheEntry | None:
@@ -198,6 +200,9 @@ async def _process_whatsapp_event(event: Event, *, event_repo: EventRepository, 
     identical way.
     """
     entry = await read_routing_entry(redis_client, event.whatsapp_phone_number_id)
+    if not await event_repo.claim_whatsapp(event, received_after=retention_cutoff(settings)):
+        logger.info("outbox.skipped_no_longer_due", extra=_event_log_context(event))
+        return
     if entry is None:
         # Same posture as the Instagram cache-miss branch below: not an
         # exception, a clean "no connected account" outcome. A missing
@@ -270,17 +275,31 @@ async def _release_held_for(account_id: uuid.UUID, *, received_after: datetime, 
     return released
 
 
-def _retention_cutoff(settings: Settings) -> datetime:
-    return utcnow() - timedelta(days=settings.whatsapp_held_retention_days)
+async def _reduce_whole_payloads() -> int:
+    """Take other events' content out of WhatsApp rows stored before each kept only its own part of the webhook."""
+    reduced = 0
+    while True:
+        async with database.session_scope() as session:
+            events = await EventRepository(session).lock_whole_webhook_payloads(limit=_REDUCE_BATCH_SIZE)
+            for event in events:
+                event.payload = own_payload(event)
+                event.event_version = WHATSAPP_OWN_PAYLOAD_VERSION
+        reduced += len(events)
+        if len(events) < _REDUCE_BATCH_SIZE:
+            break
+    if reduced:
+        logger.info("outbox.whole_payloads_reduced", extra={"reduced": reduced})
+    return reduced
 
 
 async def expire_held(*, settings: Settings) -> int:
-    """Delete the content of everything that stayed undelivered past the retention period, in small transactions."""
+    """Delete the content of everything that stayed undelivered past the retention period, in small transactions.
+    Safe to repeat, to run twice at once and to resume after a failure: each batch is complete in itself."""
     expired = 0
     while True:
         async with database.session_scope() as session:
             count = await EventRepository(session).expire_held(
-                received_until=_retention_cutoff(settings), limit=_EXPIRY_BATCH_SIZE
+                received_until=retention_cutoff(settings), limit=_EXPIRY_BATCH_SIZE
             )
         expired += count
         if count < _EXPIRY_BATCH_SIZE:
@@ -289,6 +308,7 @@ async def expire_held(*, settings: Settings) -> int:
         logger.info(
             "outbox.held_expired", extra={"expired": expired, "retention_days": settings.whatsapp_held_retention_days}
         )
+    await _reduce_whole_payloads()
     return expired
 
 
@@ -317,7 +337,7 @@ async def release_held(*, settings: Settings) -> int:
         count = await _release_held_for(
             account_id,
             # Checked here as well, so an event past its time is not delivered even if `expire_held` is late.
-            received_after=_retention_cutoff(settings),
+            received_after=retention_cutoff(settings),
             limit=settings.outbox_held_release_batch_size,
         )
         released += count
@@ -329,7 +349,7 @@ async def release_held(*, settings: Settings) -> int:
 
 
 async def _process_event(event: Event, *, event_repo: EventRepository, settings: Settings) -> None:
-    if event.meta_field in ("whatsapp_messages", "whatsapp_statuses"):
+    if event.meta_field in WHATSAPP_META_FIELDS:
         await _process_whatsapp_event(event, event_repo=event_repo, settings=settings)
         return
 
@@ -413,7 +433,9 @@ async def run_once(*, settings: Settings | None = None) -> int:
     await release_held(settings=settings)
     async with database.session_scope() as session:
         event_repo = EventRepository(session)
-        due_events = await event_repo.list_due(limit=settings.outbox_batch_size)
+        due_events = await event_repo.list_due(
+            limit=settings.outbox_batch_size, whatsapp_received_after=retention_cutoff(settings)
+        )
 
         for event in due_events:
             await _process_event(event, event_repo=event_repo, settings=settings)

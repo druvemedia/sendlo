@@ -15,6 +15,8 @@ fixture built from Meta's docs (no live Meta traffic exercised it directly).
 a real connected Instagram Login account.
 """
 
+import hashlib
+import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -52,6 +54,7 @@ class ParsedWhatsAppMessage:
     message_text: str | None
     message_timestamp: datetime | None
     raw_message: dict[str, Any]
+    own_payload: dict[str, Any]
 
 
 @dataclass
@@ -63,6 +66,7 @@ class ParsedWhatsAppStatus:
     status_timestamp: datetime | None
     failed_reason: str | None
     raw_status: dict[str, Any]
+    own_payload: dict[str, Any]
 
 
 @dataclass
@@ -74,6 +78,15 @@ class ParsedPostback:
     postback_title: str | None
     postback_payload: str | None
     raw_messaging: dict[str, Any]
+
+
+def item_fingerprint(item: dict) -> str:
+    """SHA-256 over one comment `change` or message `messaging` item (not
+    the whole HTTP body — see `app/models/event.py` for why the granularity
+    has to be per-item).
+    """
+    canonical = json.dumps(item, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def parse_comment_events(payload: dict) -> list[ParsedComment]:
@@ -196,6 +209,23 @@ def parse_postback_events(payload: dict) -> list[ParsedPostback]:
     return parsed
 
 
+def _whatsapp_own_payload(
+    payload: dict, entry: dict, value: dict, *, key: str, item: dict, contact: dict | None
+) -> dict[str, Any]:
+    """The webhook as Meta would have sent it for this one message or status, in the same shape.
+
+    One POST can carry messages of several numbers and customers. Each is stored as its own event with its own
+    retention, so an event must not hold another one's content. Only known keys are copied for the same reason.
+    """
+    own_value = {name: value[name] for name in ("messaging_product", "metadata") if name in value}
+    if contact:
+        own_value["contacts"] = [contact]
+    own_value[key] = [item]
+    own_entry = {name: entry[name] for name in ("id", "time") if name in entry}
+    own_entry["changes"] = [{"field": "messages", "value": own_value}]
+    return {"object": payload.get("object"), "entry": [own_entry]}
+
+
 def parse_whatsapp_message_events(payload: dict) -> list[ParsedWhatsAppMessage]:
     """Flatten `payload["entry"][].changes[].value.messages[]` into one
     `ParsedWhatsAppMessage` per inbound message.
@@ -264,6 +294,9 @@ def parse_whatsapp_message_events(payload: dict) -> list[ParsedWhatsAppMessage]:
                         message_text=message_text,
                         message_timestamp=message_timestamp,
                         raw_message=message,
+                        own_payload=_whatsapp_own_payload(
+                            payload, entry, value, key="messages", item=message, contact=contact
+                        ),
                     )
                 )
 
@@ -301,6 +334,9 @@ def parse_whatsapp_status_events(payload: dict) -> list[ParsedWhatsAppStatus]:
                 continue
 
             phone_number_id = value.get("metadata", {}).get("phone_number_id")
+            contacts_by_wa_id = {
+                contact.get("wa_id"): contact for contact in value.get("contacts", []) if contact.get("wa_id")
+            }
 
             for status in value.get("statuses", []):
                 errors = status.get("errors") or []
@@ -318,6 +354,14 @@ def parse_whatsapp_status_events(payload: dict) -> list[ParsedWhatsAppStatus]:
                         status_timestamp=_parse_epoch_timestamp(status.get("timestamp")),
                         failed_reason=failed_reason,
                         raw_status=status,
+                        own_payload=_whatsapp_own_payload(
+                            payload,
+                            entry,
+                            value,
+                            key="statuses",
+                            item=status,
+                            contact=contacts_by_wa_id.get(status.get("recipient_id")),
+                        ),
                     )
                 )
 

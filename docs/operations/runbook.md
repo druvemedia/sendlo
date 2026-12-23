@@ -1039,8 +1039,9 @@ content. After the same Sendlo user reconnects, the `outbox-worker` delivers the
 `outbox.held_release_paused`. The account purge deletes them.
 
 **Retention: at most 90 days from receipt** (`WHATSAPP_HELD_RETENTION_DAYS`, 1 to 90). Once an hour the `outbox-worker`
-deletes the content of older undelivered events, held ones and `FAILED` ones that ended with `(account disconnected)`,
-and logs `outbox.held_expired`. The row stays with status `EXPIRED` as a record; it cannot be requeued or recovered.
+deletes the content of every older WhatsApp event that was never delivered, whatever the reason: `HELD`, `FAILED` (also
+for a deleted or unknown number) or `PENDING`. It logs `outbox.held_expired`. The row stays with status `EXPIRED` as a
+record; it cannot be requeued or recovered. An event past its time is not delivered or requeued even if the pass is late.
 `outbox.held_expiry_failed` means the pass failed; it runs again after a minute.
 
 **Send limits.** `GET`/`PUT http://whatsapp-service:8000/api/v1/internal/whatsapp/send-limits`:

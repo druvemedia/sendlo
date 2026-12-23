@@ -45,12 +45,11 @@ have run and before the response is built — see
 `app/api/v1/webhook.py::receive_webhook`.
 """
 
-import hashlib
 import hmac
 import json
 
 from app.core.config import Settings
-from app.models.event import Event
+from app.models.event import WHATSAPP_OWN_PAYLOAD_VERSION, Event
 from app.repositories.event_repository import EventRepository
 from app.services.payload_parser import (
     ParsedComment,
@@ -64,6 +63,7 @@ from app.services.payload_parser import (
     parse_whatsapp_message_events,
     parse_whatsapp_status_events,
 )
+from app.services.payload_parser import item_fingerprint as _fingerprint
 from app.services.signature import verify_meta_signature
 from sendlo_shared.exceptions import ForbiddenException
 from sendlo_shared.logging import get_logger
@@ -76,15 +76,6 @@ logger = get_logger("webhook-service.webhook")
 # by the fast path rather than falling through to the DB unique constraint
 # on every retry.
 IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
-
-
-def _fingerprint(item: dict) -> str:
-    """SHA-256 over one comment `change` or message `messaging` item (not
-    the whole HTTP body — see `app/models/event.py` for why the granularity
-    has to be per-item).
-    """
-    canonical = json.dumps(item, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class MetaWebhookService:
@@ -228,7 +219,7 @@ class MetaWebhookService:
 
         created: list[Event] = []
         for message in messages:
-            event = await self._store_whatsapp_message_if_new(payload=payload, message=message)
+            event = await self._store_whatsapp_message_if_new(message)
             if event is not None:
                 created.append(event)
         return created
@@ -248,7 +239,7 @@ class MetaWebhookService:
 
         created: list[Event] = []
         for status in statuses:
-            event = await self._store_whatsapp_status_if_new(payload=payload, status=status)
+            event = await self._store_whatsapp_status_if_new(status)
             if event is not None:
                 created.append(event)
         return created
@@ -308,9 +299,7 @@ class MetaWebhookService:
             logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})
         return event
 
-    async def _store_whatsapp_message_if_new(
-        self, *, payload: dict, message: ParsedWhatsAppMessage
-    ) -> Event | None:
+    async def _store_whatsapp_message_if_new(self, message: ParsedWhatsAppMessage) -> Event | None:
         fingerprint = _fingerprint(message.raw_message)
 
         if await self._is_marked_processed(fingerprint):
@@ -319,7 +308,8 @@ class MetaWebhookService:
 
         event = await self._events.create_if_not_duplicate(
             meta_field=message.meta_field,
-            payload=payload,
+            event_version=WHATSAPP_OWN_PAYLOAD_VERSION,
+            payload=message.own_payload,
             payload_fingerprint=fingerprint,
             whatsapp_phone_number_id=message.phone_number_id,
             whatsapp_contact_wa_id=message.contact_wa_id,
@@ -333,9 +323,7 @@ class MetaWebhookService:
             logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})
         return event
 
-    async def _store_whatsapp_status_if_new(
-        self, *, payload: dict, status: ParsedWhatsAppStatus
-    ) -> Event | None:
+    async def _store_whatsapp_status_if_new(self, status: ParsedWhatsAppStatus) -> Event | None:
         fingerprint = _fingerprint(status.raw_status)
 
         if await self._is_marked_processed(fingerprint):
@@ -344,7 +332,8 @@ class MetaWebhookService:
 
         event = await self._events.create_if_not_duplicate(
             meta_field=status.meta_field,
-            payload=payload,
+            event_version=WHATSAPP_OWN_PAYLOAD_VERSION,
+            payload=status.own_payload,
             payload_fingerprint=fingerprint,
             whatsapp_phone_number_id=status.phone_number_id,
             whatsapp_message_id=status.wa_message_id,

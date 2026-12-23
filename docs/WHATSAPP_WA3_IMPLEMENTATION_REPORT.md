@@ -12,7 +12,7 @@ Nothing was merged or deployed.
 - **Each connection has a health status.** Failed or lost subscriptions are repaired automatically; the owner is told
   when only they can fix it.
 - **Messages sent while a number is disconnected are kept for up to 90 days** and delivered in order after the same user
-  reconnects. After 90 days their content is deleted.
+  reconnects. After 90 days their content is deleted. A review found two cases where it was not; both are fixed (§3.5).
 - **An admin can change the three send limits** without a restart. The defaults are 20, 60 and 5,000, as confirmed.
 - **Open inboxes see every state of a reply**, and sockets close when the user loses the right to them.
 
@@ -79,8 +79,9 @@ A repeated message is stored once. Held messages are inbound only: they never cr
 
 **Retention (approved 2026-12-23): at most 90 days from receipt.**
 
-- An hourly pass in the outbox worker deletes the content of what is still undelivered: message text, the customer's
-  number and name, Meta's message id (it encodes the customer's number) and the raw webhook.
+- An hourly pass in the outbox worker deletes the content of every WhatsApp event that is still undelivered, whatever
+  the reason: message text, the customer's number and name, Meta's message id (it encodes the customer's number) and
+  the raw webhook. It needs no account or routing entry.
 - A minimal record stays with status `EXPIRED`: Sendlo's event and account ids, the business's phone number id, the
   message type, the times, and a hash that recognises duplicates.
 - Delivery checks the age itself, so an older message is not delivered even if the clean-up is late.
@@ -105,6 +106,51 @@ admin panel yet**, and admin-service does not pass these calls on; today they ne
   `4403` (restricted) or `1013` (restriction unknown, try later).
 
 A logout is not visible to whatsapp-service, so that socket ends with its access token, after 15 minutes at most.
+
+### 3.5 Two retention defects, found in review and fixed
+
+**A. One webhook, several numbers.** Meta can put messages for several numbers into one webhook.
+
+- *Cause:* each message became its own row in `webhook.events`, but every row stored the **whole** webhook in `payload`.
+  When one message expired, its text stayed in the rows of the others.
+- *Fix:* a WhatsApp row now stores only its own message or receipt, in Meta's format. Such rows have `event_version` 2.
+  The clean-up pass also reduces older rows, whatever their status, to their own part. It finds that part by the stored
+  fingerprint; if nothing matches, it empties `payload`, and the message itself stays in its columns.
+- This also closes a gap in account deletion, where the same copies survived in another number's rows.
+
+**B. Numbers Sendlo does not know.**
+
+- *Cause:* the clean-up looked for `HELD` rows and for `FAILED` rows whose error text ended with
+  `(account disconnected)`. Messages for a deleted or unknown number fail with a different text, so they never expired.
+- *Fix:* every WhatsApp row that is `HELD`, `FAILED` or `PENDING` expires, by its time of receipt alone. This includes
+  messages that failed for other reasons, such as a broker outage.
+
+**Where message content is stored**
+
+| Place | After the period |
+|---|---|
+| `webhook.events`: `whatsapp_message_text`, contact name and number, message id, `whatsapp_failed_reason`, `last_error` | Cleared or replaced |
+| `webhook.events.payload` of the row itself | Emptied |
+| `webhook.events.payload` of other rows from the same webhook | No longer holds a copy; older rows are reduced |
+| Redis duplicate marker | Holds only a hash, for 24 hours |
+| RabbitMQ and whatsapp-service's inbox | Receive a message only on delivery, so nothing undelivered is there |
+
+**Also corrected while checking the clean-up**
+
+- An event past its time could still be delivered if it was `PENDING`, for example after a long worker stop, or if an
+  admin requeued it before the clean-up. The worker and the requeue route now check the age themselves.
+- The clean-up and the delivery could take the same `PENDING` event. The worker now locks it just before delivery.
+- The batch size of the clean-up was not respected: PostgreSQL ran the inner query several times and expired 7 rows
+  with a limit of 2. The rows are now chosen first and updated afterwards.
+
+**The deadline** uses UTC. An event received exactly 90 days ago is expired; the delivery uses the opposite condition, so
+no event is both. Each batch is a transaction of its own, so a failed pass keeps what it finished and the next one goes
+on. Passes can repeat or run at the same time. A late pass delays only the deletion, never allows a delivery.
+
+**Deleted accounts.** Deleting a user removes that number's rows at once, as before. Messages that arrive afterwards, or
+rows whose account disappeared in another way, expire 90 days after receipt. The minimal record stays.
+
+Not changed: the setting, its limits, API fields, database schema, Instagram rows and delivered messages' own content.
 
 ## 4. API
 
@@ -196,8 +242,12 @@ calls Sendlo makes. v27.0 already appears in Meta's guides; I have not read its 
 - **Nobody is notified** that messages are waiting, or that they expired.
 - **The retention period is an environment setting**, not yet an admin one. Content is deleted within about an hour after
   the 90 days, or later if the worker was stopped. Database backups keep their own copy until they are rotated.
-- **The 90 days cover undelivered messages of disconnected numbers only.** Copies of *delivered* messages in
-  webhook-service's `events` table still have no retention period, as before WA-3.
+- **The 90 days cover undelivered messages only.** Copies of *delivered* messages in webhook-service's `events` table,
+  and messages in whatsapp-service's dead-letter queue, still have no retention period, as before WA-3.
+- **Failures of the clean-up are only logged** (`outbox.held_expiry_failed`). The health check does not show them.
+- **Older rows are reduced by the new outbox worker's first pass**, not by the migration. Until it has run, they still
+  hold the whole webhook. If webhook-service is rolled back, the old version stores whole webhooks again and the next
+  WA-3 worker reduces them.
 - **Messages that were lost before WA-3 stay lost.** Events marked `FAILED` for a disconnected number can still be
   requeued by hand (runbook §5.9).
 - **Order is by Meta's timestamp, in whole seconds.** Within one second, the order of arrival counts.
@@ -215,7 +265,7 @@ found a missing import that stopped webhook-service from starting; Python 3.14 o
 | Suite | Result | Compared with WA-2 |
 |---|---|---|
 | whatsapp-service | **609 passed** | 535 before |
-| webhook-service, including Instagram webhooks | **163 passed** | 142 before |
+| webhook-service, including Instagram webhooks | **175 passed** | 142 before; 163 before the fixes in §3.5 |
 | instagram-service | **623 passed** | Same |
 | gmb-service, full | 5,697 passed, 10 failed, 73 skipped | Same 10 failures, also on unmodified `main` ¹ |
 | shared-lib | 650 passed, 2 failed | Same 2 failures ¹ |
@@ -231,7 +281,7 @@ found a missing import that stopped webhook-service from starting; Python 3.14 o
 |---|---|
 | Mocked Meta integration, subscription and verification | `test_account_health.py`, `test_account_health_api.py`, with `fake_meta.py` behind the real client |
 | Inbound delivery, disconnect and reconnect, ordering, duplicates | `test_whatsapp_held_events.py`, `test_whatsapp_inbound_consumer.py`, end-to-end run |
-| 90-day retention | `test_whatsapp_held_retention.py` |
+| 90-day retention | `test_whatsapp_held_retention.py`, `test_whatsapp_retention_copies.py` |
 | Rate limits | `test_send_limits.py`, `test_account_health_api.py` |
 | WebSocket authorization, ticket concurrency | `test_realtime_authorization.py` |
 | Outbound state events | `test_outbound_state_events.py` |
@@ -244,6 +294,45 @@ ticket test fails.
 that fails first and is repaired by the worker, a disconnection, six messages sent out of order plus one repeat and one
 receipt, the reconnection, and a new message sent right after it. All eight messages arrived once and in order, no reply
 was sent, and no log contained the token. This was a one-off script and is not in the repository.
+
+### Tests of the retention fixes (§3.5)
+
+`test_whatsapp_retention_copies.py` is new, with 12 tests. They use the real webhook route, PostgreSQL and RabbitMQ.
+**Before the fix 8 failed**, both reported defects among them; the other 4 cover behaviour that already worked. After
+it all 12 pass.
+
+| Requirement | Tests |
+|---|---|
+| One webhook, two numbers: the expired text is gone from the whole table, the other message is intact and is delivered | 2 (the other number connected, or also disconnected) |
+| Several messages and a receipt for one number are stored apart | 1 |
+| Rows stored before the fix are reduced; Instagram rows are untouched | 1 |
+| Account deleted, or number unknown: expires, keeps a minimal record, can't be replayed, repeated passes change nothing | 2 |
+| Late clean-up: a `PENDING` event past its time is not delivered | 1 |
+| Within the period, an orphaned message is kept and can be requeued | 1 |
+| Exact deadline, clean-up during a delivery, two passes at once, failure halfway | 3 |
+| Delivered messages keep their own content | 1 |
+
+One existing test was changed on purpose: it had stated that undelivered events which failed for other reasons never
+expire. One other test only got a new required argument.
+
+**Do they detect the defects?** Six parts of the old behaviour were put back one at a time in a copy. Each time at least
+one test failed.
+
+**End-to-end:** with the real API and worker processes, one webhook for three numbers (disconnected, deleted, unknown)
+was received, aged and cleaned up by a restarted worker. All 8 checks passed. This one-off script is not in the
+repository. The larger end-to-end run above was repeated with
+these fixes: all 18 checks passed again.
+
+Commands, run in each service's folder with `DATABASE_URL`, `REDIS_URL` and `RABBITMQ_URL` pointing at local test servers:
+
+```
+python -m pytest -q -p no:cacheprovider -p inproc_redis          # inproc_redis: simulated Redis, local helper
+python -m pytest -q -p no:cacheprovider -p inproc_redis tests/test_whatsapp_retention_copies.py
+python -m alembic check                                          # webhook-service: no difference
+```
+
+whatsapp-service ran in 4 parts, instagram-service in 3 and gmb-service in 10 at the same time, each with its own database.
+The table above shows the results of this repeated run.
 
 ## 11. Staging validation plan
 
@@ -267,7 +356,7 @@ was sent, and no log contained the token. This was a one-off script and is not i
 | 5 | Reply | Events `SENDING`, `SENT`; the message ends as `READ` |
 | 6 | Disconnect; send 10 messages from two phones; wait 10 minutes | Inbox unchanged; `held` shows 10 |
 | 7 | Reconnect, and send one more message at once | All 11 arrive once, in order, unread; no reply is sent |
-| 8 | Disconnect, send a message, set `WHATSAPP_HELD_RETENTION_DAYS=1`, restart the worker after a day | The row is `EXPIRED` and contains no content; reconnecting delivers nothing |
+| 8 | Disconnect, send a message, set `WHATSAPP_HELD_RETENTION_DAYS=1`, restart the worker after a day | The row is `EXPIRED` and contains no content; reconnecting delivers nothing. Repeat with a number whose account was deleted |
 | 9 | Remove the subscription by hand, then "Check again" | Subscribed again, `HEALTHY` |
 | 10 | Revoke the token in Meta, then reply | Reply `FAILED`; health becomes `ACTION_REQUIRED`, `INVALID_TOKEN` |
 | 11 | Set the conversation limit to 2, send 3 replies | The third gets `429`; reset with `null` |
