@@ -300,3 +300,30 @@ def test_post_webhook_meta_legacy_alias_still_works(client):
 
     assert response.status_code == 200
     assert response.json()["data"]["events_recorded"] == 1
+
+
+def test_post_webhook_with_non_ascii_signature_is_rejected_not_a_500(client):
+    response = client.post(
+        "/api/v1/webhook",
+        content=b"{}",
+        headers={"X-Hub-Signature-256": "sha256=".encode() + b"\xe9" * 64, "Content-Type": "application/json"},
+    )
+    assert response.status_code == 403
+
+
+def test_post_webhook_is_rejected_when_the_app_secret_is_not_configured(client, monkeypatch):
+    from app import main as main_module
+
+    monkeypatch.setattr(main_module.settings, "meta_app_secret", "")
+    body = json.dumps(_payload(_unique_comment_id())).encode("utf-8")
+    forged = "sha256=" + hmac.new(b"", body, hashlib.sha256).hexdigest()
+    response = client.post("/api/v1/webhook", content=body, headers={"X-Hub-Signature-256": forged})
+    assert response.status_code == 403
+
+
+def test_get_webhook_rejects_non_ascii_and_missing_verify_token(client):
+    for params in (
+        {"hub.mode": "subscribe", "hub.verify_token": "é", "hub.challenge": "1"},
+        {"hub.mode": "subscribe", "hub.challenge": "1"},
+    ):
+        assert client.get("/api/v1/webhook", params=params).status_code == 403

@@ -17,6 +17,7 @@ from app.repositories.whatsapp_outbound_send_repository import WhatsAppOutboundS
 from app.services.account_service import WhatsAppAccountService
 from app.services.admin_purge_service import AdminPurgeService
 from app.services.conversation_service import ConversationService
+from app.services.inbound_dlq_service import InboundDlqService
 from sendlo_shared.account_restrictions import require_unrestricted
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
@@ -69,6 +70,10 @@ async def get_unrestricted_user_id(user_id: uuid.UUID = Depends(get_current_user
 get_admin_service_caller = build_admin_service_auth_dependency(
     expected_credential=settings.admin_service_credential
 )
+
+
+def get_inbound_dlq_service() -> InboundDlqService:
+    return InboundDlqService(rabbitmq_url=settings.rabbitmq_url, queue_name=settings.whatsapp_inbound_queue)
 
 
 def get_redis_client() -> RedisClient:

@@ -10,16 +10,25 @@ Meta signed.
 
 import hashlib
 import hmac
+import re
 
-_SIGNATURE_PREFIX = "sha256="
+_SIGNATURE_PATTERN = re.compile(r"sha256=([0-9a-fA-F]{64})")
 
 
 def verify_meta_signature(*, payload: bytes, signature_header: str | None, app_secret: str) -> bool:
-    """Return True iff `signature_header` is a valid HMAC-SHA256 of `payload` using `app_secret`."""
-    if not signature_header or not signature_header.startswith(_SIGNATURE_PREFIX):
+    """Return True iff `signature_header` is a valid HMAC-SHA256 of `payload` using `app_secret`.
+
+    Fails closed on an empty `app_secret` (an HMAC keyed with "" is computable by anyone) and on any header that
+    isn't exactly `sha256=<64 hex digits>` — `compare_digest` raises on non-ASCII text, which would otherwise turn
+    a malformed header into a 500.
+    """
+    if not app_secret or not app_secret.strip() or not signature_header:
+        return False
+    match = _SIGNATURE_PATTERN.fullmatch(signature_header)
+    if match is None:
         return False
 
-    provided_digest = signature_header[len(_SIGNATURE_PREFIX):]
+    provided_digest = match.group(1).lower()
     expected_digest = hmac.new(app_secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
     # Constant-time comparison — a naive `==` would let an attacker recover

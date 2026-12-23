@@ -104,6 +104,11 @@ Verified behaviour that deployers need to know:
   (the previous key `R4KK9RXS66` was exposed); `APPLE_KEY_ID` and `APPLE_PRIVATE_KEY` must both come from
   the replacement key. `APPLE_CLIENT_IDS` is `com.sendlo.mobile` (the iOS bundle ID). The PEM may be given
   on one line with literal `\n` separators.
+- **`webhook-service` refuses to start in production without real Meta secrets** (WA-2, 2026-12-23). With
+  `ENVIRONMENT=production` it needs a non-placeholder `META_APP_SECRET` and a non-placeholder
+  `META_VERIFY_TOKEN` of at least 16 characters. The service also receives Instagram webhooks, so **check both
+  values before deploying**. The guard depends on `ENVIRONMENT`; with any other value an empty
+  `META_APP_SECRET` still makes every webhook POST fail its signature check.
 - **`whatsapp-service` refuses to start with placeholder secrets** (unconditionally in production;
   auth-service's guard above applies only while Apple Sign-In is enabled). With `ENVIRONMENT=production` its
   `Settings` validator rejects the development `TOKEN_ENCRYPTION_KEY`, `JWT_SECRET_KEY` and known
@@ -124,14 +129,14 @@ Verified behaviour that deployers need to know:
   Refused are the encryption keys printed in this repository and anything containing `change-me`. **A variable that
   is missing counts as well**, because its code default is an example value; `MINIO_SECRET_KEY` is missing from
   `gmb-service/.env.example`, so check it in particular. `development`, `test` and `staging` are not affected.
-  The remaining services have no such check.
+  `webhook-service` checks its Meta secrets instead (above); the remaining services have no such check.
 - **Before deploying this to production**, follow the check in
   [runbook §3.3](runbook.md#33-check-before-deploying-the-example-secret-guard).
 - **Don't answer a refused `TOKEN_ENCRYPTION_KEY` by just setting a new one.** Stored OAuth tokens are encrypted with
   the current key and become unreadable with another; they have to be re-encrypted, or every account reconnected.
-- **Webhook signature secrets are not fail-closed.** `webhook-service` (`META_APP_SECRET`) and
-  `payment-service` (`RAZORPAY_WEBHOOK_SECRET`) default to empty, and neither the settings class nor the
-  verifier rejects an empty secret. Always set both in every internet-reachable environment. Recorded as
+- **`payment-service`'s webhook secret is not fail-closed.** `RAZORPAY_WEBHOOK_SECRET` defaults to empty, and
+  neither the settings class nor the verifier rejects an empty secret. Always set it in every
+  internet-reachable environment (`webhook-service` rejects an empty `META_APP_SECRET` since WA-2). Recorded as
   finding F-07 in the [coverage audit](../audits/backend-documentation-coverage.md#5-findings).
 - `auth-service`'s `OTP_HMAC_SECRET` and `REGISTRATION_SESSION_SECRET`, and `review-service`'s
   `REVIEW_IP_HASH_SALT`, default to placeholder strings. Rotating `REGISTRATION_SESSION_SECRET` invalidates
@@ -157,8 +162,8 @@ Verified behaviour that deployers need to know:
 | `review-service` | 70 | 0 |
 | `usage-service` | 5 | 1 |
 | `webhook-service` | 8 | 0 |
-| `whatsapp-service` | 10 | 1 |
-| **Total** | **418** | **104** |
+| `whatsapp-service` | 15 | 1 |
+| **Total** | **423** | **104** |
 The largest gap is `gmb-service`: its post-image, post-schedule, post-series, retention, reply-automation,
 owner-services, logo and MinIO settings were added in code without matching `.env.example` entries. That
 includes `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` and `MINIO_SECURE`, whose absence from a
@@ -829,7 +834,7 @@ Source: [`webhook-service/app/core/config.py`](../../webhook-service/app/core/co
 | `OUTBOX_BATCH_SIZE` | int | `50` |  | yes |
 | `OUTBOX_MAX_PUBLISH_ATTEMPTS` | int | `8` |  | yes |
 
-### `whatsapp-service` — 10 service-specific settings (1 absent from `.env.example`)
+### `whatsapp-service` — 15 service-specific settings (1 absent from `.env.example`)
 
 Source: [`whatsapp-service/app/core/config.py`](../../whatsapp-service/app/core/config.py) (each field's comment there explains what it controls).
 
@@ -840,6 +845,11 @@ Source: [`whatsapp-service/app/core/config.py`](../../whatsapp-service/app/core/
 | `WHATSAPP_GRAPH_API_BASE_URL` | str | `"https://graph.facebook.com/v21.0"` |  | yes |
 | `TOKEN_ENCRYPTION_KEY` | str | *(placeholder — must be set)* | yes | yes |
 | `WHATSAPP_INBOUND_QUEUE` | str | `"whatsapp_inbound_events"` |  | **no** |
+| `WHATSAPP_INBOUND_RETRY_DELAYS_SECONDS` | JSON list | `[5,30,120,600,1800,3600]` |  | yes |
+| `WHATSAPP_ACCOUNT_CACHE_RECONCILE_INTERVAL_SECONDS` | float | `60.0` |  | yes |
+| `WHATSAPP_SEND_LIMIT_PER_CONVERSATION_PER_MINUTE` | int (0 = off) | `20` |  | yes |
+| `WHATSAPP_SEND_LIMIT_PER_USER_PER_MINUTE` | int (0 = off) | `60` |  | yes |
+| `WHATSAPP_SEND_LIMIT_PER_NUMBER_PER_DAY` | int (0 = off) | `5000` |  | yes |
 | `WHATSAPP_OUTBOUND_POLL_INTERVAL_SECONDS` | float | `2.0` |  | yes |
 | `WHATSAPP_OUTBOUND_BATCH_SIZE` | int | `50` |  | yes |
 | `WHATSAPP_OUTBOUND_MAX_ATTEMPTS` | int | `3` |  | yes |

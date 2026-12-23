@@ -46,6 +46,7 @@ have run and before the response is built — see
 """
 
 import hashlib
+import hmac
 import json
 
 from app.core.config import Settings
@@ -98,7 +99,12 @@ class MetaWebhookService:
         self, *, mode: str | None, verify_token: str | None, challenge: str | None
     ) -> str:
         """Meta's `GET /webhook` handshake. Returns the challenge to echo back verbatim."""
-        if mode != "subscribe" or verify_token != self._settings.meta_verify_token or challenge is None:
+        expected = self._settings.meta_verify_token
+        # Constant-time, on bytes (`compare_digest` raises on non-ASCII `str`); an unset token never verifies.
+        token_ok = bool(expected) and hmac.compare_digest(
+            (verify_token or "").encode("utf-8"), expected.encode("utf-8")
+        )
+        if mode != "subscribe" or not token_ok or challenge is None:
             raise ForbiddenException("Webhook verification failed")
         return challenge
 

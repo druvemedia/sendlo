@@ -14,13 +14,15 @@ import pytest_asyncio
 from redis_test_utils import isolated_redis_url
 from sendlo_shared.config import get_base_settings
 from sendlo_shared.event_bus import CommentReceivedEvent, EventConsumer, EventPublisher
-from sendlo_shared.rabbitmq import RabbitMQClient, dead_letter_queue_arguments, declare_dead_letter_queue
+from sendlo_shared.rabbitmq import RabbitMQClient, RetryPolicy, dead_letter_queue_arguments, declare_dead_letter_queue
+from sendlo_shared.rabbitmq.retry import ATTEMPT_HEADER, retry_queue_name
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.worker_shutdown import _supervise, serve_until_shutdown
 
 pytestmark = pytest.mark.asyncio
 
 RABBITMQ_URL = get_base_settings().rabbitmq_url
+RETRY_POLICY = RetryPolicy(delays_seconds=(0.2,), is_transient=lambda exc: isinstance(exc, ConnectionError))
 
 
 @pytest_asyncio.fixture
@@ -34,8 +36,9 @@ async def redis_client():
 class _Bench:
     """One queue (with a dead-letter queue), a publisher, and consumers that come and go like worker processes."""
 
-    def __init__(self, redis_client: RedisClient) -> None:
+    def __init__(self, redis_client: RedisClient, retry_policy: RetryPolicy | None) -> None:
         self.redis = redis_client
+        self.retry_policy = retry_policy
         self.queue = f"test-shutdown-{uuid.uuid4().hex[:8]}"
         self.dead_key = f"{self.queue}.dead"
         self.admin = RabbitMQClient(RABBITMQ_URL)
@@ -48,6 +51,7 @@ class _Bench:
             routing_keys=[f"{self.queue}.key"],
             handler=handler,
             queue_arguments=dead_letter_queue_arguments(dead_letter_routing_key=self.dead_key),
+            retry_policy=self.retry_policy,
             **options,
         )
         return client
@@ -85,14 +89,17 @@ def _message(event):
     return aio_pika.Message(body=event.model_dump_json().encode(), delivery_mode=aio_pika.DeliveryMode.PERSISTENT)
 
 
-@pytest_asyncio.fixture
-async def bench(redis_client):
-    bench = _Bench(redis_client)
+@pytest_asyncio.fixture(params=[None, RETRY_POLICY], ids=["no-retry", "retry"])
+async def bench(redis_client, request):
+    """With and without a retry policy: the two settle messages in different code, and a stop must treat them alike."""
+    bench = _Bench(redis_client, request.param)
     await bench.admin.connect()
     await declare_dead_letter_queue(bench.admin, queue_name=bench.queue, routing_key=bench.dead_key)
     yield bench
     await bench.admin.channel.queue_delete(bench.queue)
     await bench.admin.channel.queue_delete(f"{bench.queue}.dlq")
+    for delay in RETRY_POLICY.delays_seconds:
+        await bench.admin.channel.queue_delete(retry_queue_name(bench.queue, delay))
     await bench.admin.close()
 
 
@@ -189,6 +196,66 @@ async def test_unfinished_message_is_dead_lettered_when_repeating_it_is_unsafe(b
     assert await bench.waiting() == 0
     # A replay by an operator must not be taken for a duplicate.
     assert not await bench.redis.client.exists(f"event_processed:{bench.queue}:{event_id}")
+
+
+@pytest.mark.parametrize("bench", [RETRY_POLICY], indirect=True, ids=["retry"])
+async def test_being_cut_off_is_not_counted_as_a_failed_attempt(bench):
+    """The first attempt fails, the second is cut off. The message keeps its one failed attempt, so the restarted
+    consumer still has the last one, and only its failure dead-letters the message."""
+    calls, second = [], asyncio.Event()
+
+    async def fails_then_hangs(event):
+        calls.append(event.event_id)
+        if len(calls) == 1:
+            raise ConnectionError("database is away")
+        second.set()
+        await asyncio.sleep(3600)
+
+    client = await bench.start(fails_then_hangs)
+    event_id = await bench.publish()
+    await asyncio.wait_for(second.wait(), 5)
+    assert not await client.stop_consuming(timeout=0.2)
+    await client.close()
+
+    await _until(lambda: _equals(bench.waiting, 1))
+    queue = await bench.admin.channel.get_queue(bench.queue)
+    message = await queue.get()
+    assert message.headers[ATTEMPT_HEADER] == 1
+    await message.nack(requeue=True)
+    assert await bench.dead() == 0
+
+    async def fails(event):
+        calls.append(event.event_id)
+        raise ConnectionError("still away")
+
+    other = await bench.start(fails)
+    await _until(lambda: _equals(bench.dead, 1))
+    await other.close()
+    assert calls == [event_id] * 3
+
+
+@pytest.mark.parametrize("bench", [RETRY_POLICY], indirect=True, ids=["retry"])
+async def test_message_waiting_for_its_retry_survives_a_stop(bench):
+    failed, handled = asyncio.Event(), []
+
+    async def fails(event):
+        failed.set()
+        raise ConnectionError("database is away")
+
+    client = await bench.start(fails)
+    event_id = await bench.publish()
+    await failed.wait()
+    assert await client.stop_consuming(timeout=5)  # waits until the copy is stored and the original acknowledged
+    await client.close()
+
+    async def handler(event):
+        handled.append(event.event_id)
+
+    other = await bench.start(handler)
+    await _until(lambda: handled)
+    await other.close()
+    assert handled == [event_id]
+    await bench.assert_nothing_left()
 
 
 class _Proxy:

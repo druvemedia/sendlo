@@ -14,6 +14,7 @@ forgotten.
 from functools import lru_cache
 
 from pydantic import Field, model_validator
+from pydantic_settings import SettingsConfigDict
 from sendlo_shared.config import BaseServiceSettings
 from sendlo_shared.enums import Environment
 
@@ -37,6 +38,9 @@ _DEV_ADMIN_SERVICE_CREDENTIALS = {
 
 
 class Settings(BaseServiceSettings):
+    # A failed start-up must not print the rejected values (Pydantic echoes its input by default).
+    model_config = SettingsConfigDict(hide_input_in_errors=True)
+
     service_name: str = Field(default="whatsapp-service", alias="SERVICE_NAME")
     postgres_schema: str = Field(default="whatsapp", alias="POSTGRES_SCHEMA")
 
@@ -64,6 +68,30 @@ class Settings(BaseServiceSettings):
     # starts is ever lost.
     whatsapp_inbound_queue: str = Field(
         default="whatsapp_inbound_events", alias="WHATSAPP_INBOUND_QUEUE"
+    )
+    # Waits (JSON list, seconds) between attempts when an inbound message fails because the database or Redis is
+    # unavailable. One attempt more than there are entries, then the dead-letter queue: the default covers an
+    # outage of about 1 h 40 min. Changing a value creates a new `<queue>.retry.<ms>` queue; the old one drains.
+    whatsapp_inbound_retry_delays_seconds: tuple[float, ...] = Field(
+        default=(5, 30, 120, 600, 1800, 3600), alias="WHATSAPP_INBOUND_RETRY_DELAYS_SECONDS"
+    )
+
+    # How often the inbound consumer repairs missing or wrong phone-number routing entries in Redis from the
+    # database (`app/services/account_cache.py`). Must stay well below webhook-service's retry window (~2 hours).
+    whatsapp_account_cache_reconcile_interval_seconds: float = Field(
+        default=60.0, gt=0, alias="WHATSAPP_ACCOUNT_CACHE_RECONCILE_INTERVAL_SECONDS"
+    )
+
+    # --- Send limits (WA-2, `app/services/send_limits.py`) ---
+    # Abuse ceilings for new replies; 0 turns a limit off.
+    whatsapp_send_limit_per_conversation_per_minute: int = Field(
+        default=20, ge=0, alias="WHATSAPP_SEND_LIMIT_PER_CONVERSATION_PER_MINUTE"
+    )
+    whatsapp_send_limit_per_user_per_minute: int = Field(
+        default=60, ge=0, alias="WHATSAPP_SEND_LIMIT_PER_USER_PER_MINUTE"
+    )
+    whatsapp_send_limit_per_number_per_day: int = Field(
+        default=5000, ge=0, alias="WHATSAPP_SEND_LIMIT_PER_NUMBER_PER_DAY"
     )
 
     # --- Outbound send worker (H3-3) ---

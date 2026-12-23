@@ -64,7 +64,7 @@ class AdminPurgeService:
         return sorted({a.phone_number_id for a in await self._accounts.list_for_user(user_id)})
 
     async def purge_user(self, user_id: uuid.UUID) -> dict:
-        accounts = await self._accounts.list_for_user(user_id)
+        accounts = await self._accounts.list_locked_for_user(user_id)
 
         # Sendlo V1.1.3: clear the shared routing cache FIRST and strictly.
         # Previously this ran after the account rows were deleted and was

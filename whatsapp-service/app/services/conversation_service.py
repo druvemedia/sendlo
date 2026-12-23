@@ -27,6 +27,7 @@ from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.whatsapp_account_repository import WhatsAppAccountRepository
 from app.repositories.whatsapp_outbound_send_repository import WhatsAppOutboundSendRepository
 from app.services.realtime_publisher import publish_event
+from app.services.send_limits import enforce_send_limits
 from app.services.whatsapp_client import WhatsAppClient
 from sendlo_shared.event_bus import WhatsAppMessageReceivedEvent, WhatsAppMessageStatusEvent
 from sendlo_shared.exceptions import ConflictException, NotFoundException
@@ -418,6 +419,15 @@ class ConversationService:
         )
         if existing is not None:
             return self._resolve_idempotent_outbound_send(existing, conversation_id=conversation_id, text=text)
+
+        # After the lookup above, so retrying a known key is never limited.
+        if self._redis is not None:
+            await enforce_send_limits(
+                self._redis,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                phone_number_id=account.phone_number_id,
+            )
 
         try:
             outbound_send = await self._outbound_sends.create(

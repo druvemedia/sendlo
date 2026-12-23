@@ -3,10 +3,10 @@ of one logical outbound-send attempt — the outbox row that makes it possible
 to know "did Sendlo already try to send this" independently of whether the
 Meta call, or the subsequent `ConversationMessage` insert, ever completed.
 
-This is schema/state foundation ONLY. No repository, no worker, no
-transition logic, and no call site exists yet — `send_reply` is unchanged
-and does not reference this table. See the H3 design doc (approved) for the
-full architecture this table is the first piece of.
+Rows are created by `ConversationService.queue_outbound_send` (the reply
+API), moved between states only by `WhatsAppOutboundSendRepository`, and
+delivered by `app/workers/whatsapp_outbound_worker.py`. The older
+`send_reply` path does not use this table and is not reachable from any route.
 
 Why this table exists, not an extension of `ConversationMessage`: that
 table's own docstring calls `wa_message_id NOT NULL UNIQUE` "the hard
