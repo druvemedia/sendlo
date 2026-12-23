@@ -12,13 +12,14 @@ this raw client.
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
 
 import aio_pika
 from aio_pika import ExchangeType, Message
-from aio_pika.abc import AbstractChannel, AbstractIncomingMessage, AbstractRobustConnection
+from aio_pika.abc import AbstractChannel, AbstractIncomingMessage, AbstractQueue, AbstractRobustConnection
 from pamqp.commands import Basic
 
 from sendlo_shared.rabbitmq.retry import (
@@ -38,6 +39,11 @@ MessageHandler = Callable[[dict, str | None], Awaitable[None]]
 # refuses publishes doesn't cause a hot redelivery loop.
 _REQUEUE_PAUSE_SECONDS = 1.0
 
+# Limits for closing down, so that a broker that no longer answers can't hold up a process that is stopping.
+_CONSUMER_CANCEL_TIMEOUT_SECONDS = 2.0
+_INTERRUPTED_HANDLER_TIMEOUT_SECONDS = 3.0
+_CLOSE_TIMEOUT_SECONDS = 3.0
+
 
 class UnroutableMessageError(Exception):
     """The broker accepted the publish but no queue is bound for its routing key, so the message was dropped."""
@@ -50,17 +56,63 @@ class RabbitMQClient:
         self._amqp_url = amqp_url
         self._connection: AbstractRobustConnection | None = None
         self._channel: AbstractChannel | None = None
+        self._consumers: list[tuple[AbstractQueue, str]] = []
+        self._in_flight: set[asyncio.Task] = set()
+        self._stopping = False
+        #: True once `stop_consuming` cuts handlers off over a working connection, so that their messages can still be
+        #: rejected. A handler cancelled while this is False lost its connection, and its message will be redelivered.
+        self.can_reject_interrupted = False
 
     async def connect(self) -> None:
+        self._stopping = False
         self._connection = await aio_pika.connect_robust(self._amqp_url)
         self._channel = await self._connection.channel()
         await self._channel.set_qos(prefetch_count=10)
 
     async def close(self) -> None:
-        if self._channel is not None:
-            await self._channel.close()
-        if self._connection is not None:
-            await self._connection.close()
+        if self._consumers:
+            await self.stop_consuming(timeout=_INTERRUPTED_HANDLER_TIMEOUT_SECONDS)
+        for resource in (self._channel, self._connection):
+            if resource is None:
+                continue
+            try:
+                await asyncio.wait_for(resource.close(), timeout=_CLOSE_TIMEOUT_SECONDS)
+            except TimeoutError:
+                logger.warning("rabbitmq.close_timed_out", extra={"resource": type(resource).__name__})
+
+    async def stop_consuming(self, *, timeout: float) -> bool:
+        """Take no more messages and wait up to `timeout` seconds for the handlers already running. Returns whether
+        they all finished.
+
+        A handler still running after that is cancelled, and its message is settled as `consume` describes: never
+        acknowledged. Messages delivered but not started stay unacknowledged, so RabbitMQ hands them to another
+        consumer when the connection closes.
+        """
+        self._stopping = True
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        consumers, self._consumers = self._consumers, []
+        for queue, consumer_tag in consumers:
+            try:
+                await asyncio.wait_for(
+                    queue.cancel(consumer_tag), timeout=min(timeout, _CONSUMER_CANCEL_TIMEOUT_SECONDS)
+                )
+            except Exception as exc:  # noqa: BLE001 - e.g. broker away: `_stopping` already keeps new messages out
+                logger.warning("rabbitmq.consumer_cancel_failed", extra={"exception_type": type(exc).__name__})
+
+        running = set(self._in_flight)
+        if running:
+            _, running = await asyncio.wait(running, timeout=max(0.0, deadline - loop.time()))
+        if not running:
+            return True
+        logger.warning("rabbitmq.handlers_interrupted", extra={"count": len(running)})
+        self.can_reject_interrupted = (
+            self._channel is not None and self._channel.is_initialized and not self._channel.is_closed
+        )
+        for task in running:
+            task.cancel()
+        await asyncio.wait(running, timeout=_INTERRUPTED_HANDLER_TIMEOUT_SECONDS)
+        return False
 
     async def check_connection(self) -> bool:
         """Used by /health endpoints to verify RabbitMQ connectivity."""
@@ -135,6 +187,7 @@ class RabbitMQClient:
         durable: bool = True,
         queue_arguments: dict | None = None,
         retry_policy: RetryPolicy | None = None,
+        requeue_interrupted: bool = True,
     ) -> None:
         """Bind `queue_name` to `exchange_name` for each of `routing_keys`, then consume.
 
@@ -147,6 +200,10 @@ class RabbitMQClient:
 
         `retry_policy` is opt-in: without it, behaviour is exactly the above. With it, a transient failure is
         retried after a delay before the message is finally rejected — see `sendlo_shared.rabbitmq.retry`.
+
+        `requeue_interrupted` decides what happens to a message whose handler is cut off by a shutdown
+        (`stop_consuming`). True: it goes back to the queue and is handled again from the start. False: it is
+        rejected like a failed one, for handlers whose effects can't safely be repeated without a person looking.
         """
         exchange = await self.declare_exchange(
             exchange_name, exchange_type=exchange_type, durable=durable
@@ -159,7 +216,15 @@ class RabbitMQClient:
             try:
                 async with message.process(ignore_processed=True):
                     payload = json.loads(message.body.decode("utf-8"))
-                    await handler(payload, message.correlation_id)
+                    try:
+                        await handler(payload, message.correlation_id)
+                    except asyncio.CancelledError:
+                        # Cut off by `stop_consuming`, or by losing the connection. In the second case this fails and
+                        # doesn't matter: RabbitMQ delivers an unacknowledged message again by itself.
+                        if requeue_interrupted:
+                            with contextlib.suppress(Exception):
+                                await message.nack(requeue=True)
+                        raise
             except Exception:
                 # Deliberately NOT re-raised: `message.process()` has
                 # already nacked this message on our behalf (dead-lettering
@@ -173,21 +238,22 @@ class RabbitMQClient:
                     "rabbitmq.consume.handler_failed", extra={"queue": queue_name}
                 )
 
-        if retry_policy is None:
-            await queue.consume(_on_message)
-            return
-
-        for delay in retry_policy.delays_seconds:
+        for delay in retry_policy.delays_seconds if retry_policy is not None else ():
             await self.declare_queue(
                 retry_queue_name(queue_name, delay), arguments=retry_queue_arguments(queue_name, delay)
             )
 
         async def _on_message_with_retry(message: AbstractIncomingMessage) -> None:
-            # Not `message.process()`: it rejects (dead-letters) on cancellation too, i.e. on a normal shutdown.
-            # Here an interrupted message stays unacked and RabbitMQ redelivers it when the connection closes.
+            # Not `message.process()`: it would settle the message before `_retry_or_reject` can decide about it.
             try:
                 try:
                     await handler(json.loads(message.body.decode("utf-8")), message.correlation_id)
+                except asyncio.CancelledError:
+                    # Cut off, as in `_on_message`. This is not a failed attempt: the message keeps its attempt count.
+                    # A cut-off later than this, while settling, leaves the message unacked, so it is delivered again.
+                    with contextlib.suppress(Exception):
+                        await message.nack(requeue=requeue_interrupted)
+                    raise
                 except Exception as exc:
                     await self._retry_or_reject(message, exc, queue_name=queue_name, policy=retry_policy)
                 else:
@@ -198,7 +264,20 @@ class RabbitMQClient:
                 logger.exception("rabbitmq.consume.settle_failed", extra={"queue": queue_name})
                 await self._requeue_quietly(message)
 
-        await queue.consume(_on_message_with_retry)
+        on_message = _on_message if retry_policy is None else _on_message_with_retry
+
+        async def _tracked(message: AbstractIncomingMessage) -> None:
+            if self._stopping:
+                return  # Left unacknowledged on purpose, see `stop_consuming`.
+            task = asyncio.current_task()
+            assert task is not None
+            self._in_flight.add(task)
+            try:
+                await on_message(message)
+            finally:
+                self._in_flight.discard(task)
+
+        self._consumers.append((queue, await queue.consume(_tracked)))
 
     async def _retry_or_reject(
         self, message: AbstractIncomingMessage, exc: Exception, *, queue_name: str, policy: RetryPolicy

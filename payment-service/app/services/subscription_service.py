@@ -45,6 +45,7 @@ from sendlo_shared.event_bus import (
     SubscriptionCancelledEvent,
     SubscriptionCreatedEvent,
     SubscriptionExpiredEvent,
+    SubscriptionPastDueEvent,
     SubscriptionRenewedEvent,
     TrialEndedEvent,
     TrialStartedEvent,
@@ -834,8 +835,10 @@ class SubscriptionService:
     async def mark_past_due(self, *, provider_subscription_id: str) -> list[BaseEvent]:
         """Razorpay's `subscription.pending` webhook: a renewal charge
         attempt failed; Razorpay will retry a few times before halting.
-        No granular event exists for this transition in the 9-event list —
-        only the entitlement snapshot changes.
+        Publishes the entitlement snapshot and (Unified Notifications)
+        `subscription.past_due`, so the user can be told the renewal is
+        unpaid. A repeat `subscription.pending` for a row already
+        `PAST_DUE` publishes nothing.
 
         Sets `grace_until` here too (Phase 4), even though AUTO's own
         `PAST_DUE` -> `EXPIRED` transition stays webhook-driven, not swept
@@ -848,6 +851,7 @@ class SubscriptionService:
         if sub.status == SubscriptionStatus.PAST_DUE:
             return []
 
+        previous_status = sub.status.value
         sub.status = SubscriptionStatus.PAST_DUE
         if sub.current_period_end is not None:
             sub.grace_until = sub.current_period_end + timedelta(days=self._settings.subscription_grace_period_days)
@@ -858,7 +862,9 @@ class SubscriptionService:
             payload={"status": sub.status.value},
         )
         await self._subscriptions.save(sub)
-        return [await self._entitlement_event(sub)]
+        # Entitlement first, as before `subscription.past_due` existed: the access snapshot is never held back
+        # by the notification event.
+        return [await self._entitlement_event(sub), *await self._past_due_events(sub, previous_status=previous_status)]
 
     async def mark_cancelled(self, *, provider_subscription_id: str, cancelled_at: datetime) -> list[BaseEvent]:
         """Razorpay's `subscription.cancelled` webhook."""
@@ -1218,6 +1224,7 @@ class SubscriptionService:
         """`subscription_worker`'s sweep for a MANUAL subscription whose
         `current_period_end` has passed while still `ACTIVE` — enters the
         grace window rather than expiring immediately."""
+        previous_status = subscription.status.value
         subscription.status = SubscriptionStatus.PAST_DUE
         subscription.grace_until = subscription.current_period_end + timedelta(
             days=self._settings.subscription_grace_period_days
@@ -1229,7 +1236,35 @@ class SubscriptionService:
             payload={"grace_until": subscription.grace_until.isoformat()},
         )
         await self._subscriptions.save(subscription)
-        return [await self._entitlement_event(subscription)]
+        return [
+            await self._entitlement_event(subscription),
+            *await self._past_due_events(subscription, previous_status=previous_status),
+        ]
+
+    async def _past_due_events(self, sub: Subscription, *, previous_status: str) -> list[SubscriptionPastDueEvent]:
+        """Unified Notifications: the user-facing "renewal unpaid" fact for one transition into `PAST_DUE`
+        (`mark_past_due` for AUTO, `enter_manual_grace` for MANUAL). Built after the row is saved, so
+        `grace_until` is the same deadline the entitlement snapshot uses.
+
+        None for a subscription the owner already set to end at period end: they chose not to renew, so
+        "payment due" would be wrong (it can still reach PAST_DUE, e.g. a charge attempted before the
+        period-end cancellation sweep ran, or that sweep failing for the row)."""
+        if sub.cancel_at_period_end:
+            return []
+        plan = await self._plans.get_by_id(sub.plan_id)  # NOT NULL, FK-enforced: see `_entitlement_event`
+        return [SubscriptionPastDueEvent(
+            user_id=str(sub.user_id),
+            subscription_id=str(sub.id),
+            plan_id=str(sub.plan_id),
+            previous_status=previous_status,
+            current_period_end=sub.current_period_end,
+            grace_until=sub.grace_until,
+            plan_name=plan.name,
+            billing_interval=plan.billing_interval.value,
+            amount=plan.amount,
+            currency=plan.currency,
+            renewal_mode=sub.renewal_mode.value,
+        )]
 
     async def mark_manual_expired_after_grace(self, subscription: Subscription) -> list[BaseEvent]:
         """`subscription_worker`'s sweep for a MANUAL subscription whose

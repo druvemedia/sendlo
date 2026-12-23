@@ -7,6 +7,11 @@
 > **The 17 Phase 1 rules are seeded disabled.** Running the migrations and deploying the code
 > sends nothing new. Each rule notifies only after an authorized administrator enables it, one at
 > a time, once it is approved (see [Activation](#activation)). Phase 0's 4 rules are unaffected.
+>
+> 2026-12-23: `subscription_past_due` (renewal due and unpaid) added on branch
+> `feature/notifications-subscription-past-due`. It has **no seeded rule or template**: nothing
+> sends until an administrator creates them, disabled, and then enables the rule
+> ([steps](#subscription_past_due-not-seeded)).
 
 Phase 1 connects existing domain events to notification-service's rules engine. It adds no
 client UI, no push provider work, no Web Push and no preference UI or schema. Retention stays off.
@@ -25,6 +30,9 @@ was already open.)
 | `gmb_post_published` | `gmb.post.published` (gmb-service `gmb-post-schedule-worker`, **new**, via outbox) | user who scheduled it, while still the owner | IN_APP O, PUSH O | 1 per location per hour |
 | `gmb_post_failed` | `gmb.post.failed` (same; outcomes FAILED, UNKNOWN, MISSED) | same | IN_APP O, PUSH O, EMAIL O | 1 per location per hour |
 | `gmb_connection_lost` | `gmb.status.changed` with `connected = false` (gmb-service) | account owner | IN_APP O, PUSH O, EMAIL O | 1 per Google account per UTC day |
+| `review_private_feedback_received` (Phase 1B, not seeded) | `review.private_feedback_submitted` v2 (review-service outbox) | the business owner (`user_id` on the event) | IN_APP O (proposed) | 1 per feedback record |
+| `review_private_feedback_email` (Phase 1B, not seeded) | `review.private_feedback_submitted` v2 (same event, second rule) | the business owner | EMAIL O (proposed) | 1 per business per UTC hour |
+| `review_collected` (Phase 1B, not seeded) | `review.review_collected` v2 (review-service outbox) | the business owner | IN_APP O, EMAIL O (proposed) | 1 per business per UTC hour |
 | `instagram_connected` | `instagram_account.connected` (instagram-service OAuth) | creator | IN_APP O | event id |
 | `instagram_connection_lost` | `instagram_status.changed`, `reason = token_refresh_failed` (instagram-service `token-refresh-worker`) | creator | IN_APP O, PUSH O, EMAIL O | once per unresolved condition (below) |
 | `instagram_disconnected` | `instagram_status.changed`, `reason = user_disconnected` | creator | IN_APP O | event id |
@@ -36,6 +44,7 @@ was already open.)
 | `subscription_renewed` | `subscription.renewed` | subscriber | IN_APP O | event id |
 | `subscription_cancelled` | `subscription.cancelled`, only from ACTIVE / TRIAL / PAST_DUE | subscriber | IN_APP O, EMAIL O | event id |
 | `subscription_expired` | `subscription.expired`, only from ACTIVE / TRIAL / PAST_DUE | subscriber | IN_APP M, EMAIL M, PUSH O | event id |
+| `subscription_past_due` (not seeded) | `subscription.past_due` (payment-service, **new**): AUTO `subscription.pending` webhook (a renewal charge failed) or MANUAL period ended unpaid; only from ACTIVE / TRIAL; never for a subscription set to end at period end | subscriber | IN_APP M, EMAIL M, PUSH O (proposed) | 1 per subscription per billing period |
 | `trial_started` | `trial.started` | subscriber | IN_APP O | event id |
 
 Optional channels follow each user's existing per-channel preferences (Phase 0). Mandatory ones
@@ -59,6 +68,9 @@ creates nothing, whatever rules exist.
 - **Payments:** a subscription's own payment is announced by `subscription.activated` / `renewed`, so
   `payment.succeeded` notifies only for one-time purchases. A checkout abandoned while PENDING also
   publishes `subscription.expired` / `cancelled`; those notify only when the plan was actually held.
+  `subscription.past_due` notifies only when the plan was ACTIVE or TRIAL. Its text says how much is due
+  and the date access ends (`grace_until`, the same deadline the entitlement uses), or "now" when there is
+  no deadline.
 
 ## One notification per unresolved condition
 
@@ -78,6 +90,9 @@ review under a new event id, and a burst of reviews in one hour all produce one 
 channel. Windows are fixed UTC buckets.
 
 `workflow_failed` (Phase 0 key) now uses the same mechanism: at most one per automation per hour.
+`subscription_past_due` is keyed on the subscription and its `current_period_end`: a redelivery, or the
+same transition published again after a payment-service worker pass was retried, is one notification;
+the next billing period notifies again.
 
 High-volume events (`comment.received`, `automation.matched`, `dm.sent`, `public_reply.sent`,
 `instagram_message.received`) are not bound by the consumer at all. There is no per-event notification
@@ -107,15 +122,101 @@ announced.
 | Item | Reason |
 |---|---|
 | Trial ended without conversion | `trial.ended` is never published with `converted = false` today |
-| AUTO renewal payment failure / past due | payment-service publishes only `entitlement.changed` on that path; no event type was invented |
 | `payment.dispute_created` | an admin and finance concern, not a user notification |
 | `subscription.created` (PENDING) | a checkout that has not completed is not news to the user |
 | `workflow.completed` | duplicates `workflow_step.failed` for failures and is noise for successes |
 | Comments, DMs, automation matches | high volume; a digest needs its own design and approval |
-| `review.private_feedback_submitted` | needs a business to owner lookup that notification-service does not have |
 | Owner-published replies, publish-now posts | the owner did it themselves |
 | GMB reply publish failures | the owner sees the failure in the request that caused it |
 | Welcome (`user.registered`) | onboarding content is a product decision |
+
+(`review.private_feedback_submitted` was listed here until Phase 1B added the owner to the event: see the next
+section.)
+
+## Phase 1B: review owner notifications
+
+> 2026-12-23, branch `feature/notifications-review-owner`; private feedback split into two rules on
+> `feature/notifications-private-feedback-split`. Not deployed. No migration.
+
+Two Review Collector outcomes notify the business owner. The other 13 `review.*` events (funnel steps, AI
+generation, copy and redirect beacons, questionnaire publishing) stay unbound.
+
+| Notification key | Event | Channel | Link (website) |
+|---|---|---|---|
+| `review_private_feedback_received` | `review.private_feedback_submitted` (1 to 3 stars, private route) | IN_APP | `/reviews?business={{business_id}}&section=inbox&inboxTab=feedback` |
+| `review_private_feedback_email` | the same event (a second, independent rule) | EMAIL | the same link |
+| `review_collected` | `review.review_collected` (4 to 5 stars, customer wrote their review) | IN_APP, EMAIL | `/reviews?business={{business_id}}&section=inbox&inboxTab=reviews` |
+
+**Owner.** Both events are now version 2 and carry `user_id`: the owner of the business
+(`review.businesses.user_id`, the same column every owner endpoint checks with `get_owned`). review-service
+resolves it from the business the campaign belongs to (campaign, then location, then business), in the
+transaction that stores the feedback or review, never from the request. The customer is anonymous and is never
+the recipient. `user_id` is optional in the contract only so that version 1 rows already in the review outbox
+still publish; such an event names no owner and notifies nobody.
+
+**Privacy.** The events carry no feedback text, no customer words and nothing about the customer (ids, the
+rating, lengths and counts only). Template variables are the business id and the star rating, nothing else; the
+hourly private-feedback email may use the business id only, so it can never show a rating. The allowlist refuses
+any other variable. (The delivery row of every channel stores what the event supplied, the business id and the
+rating, as it does for every rule on one event; only the template decides what is shown.) The notification says
+that something arrived and links to the inbox; the feedback itself is only shown there, after the website and
+review-service's API check that the signed-in user owns that business (the inbox API answers 404 otherwise). A
+wrong `business_id` in a link therefore shows nothing that belongs to someone else.
+
+**Rules the code enforces** (`EVENT_GATES`): `business_id` must be a UUID (it goes into the link) and the rating
+must be 1 to 5; for private feedback, `private_feedback_id` must be a UUID too (the in-app key is built from
+it). The rules engine already skips an event with no owner or a malformed one (logged as
+`rules_engine_service.malformed_user_id`).
+
+**Burst control, private feedback.** Two rules on `review.private_feedback_submitted`, each with its own key
+(`COLLAPSE_KEYS`), so neither channel limits the other:
+
+- In-app (`review_private_feedback_received`): one per feedback record, keyed on `private_feedback_id`. Three
+  submissions in one hour are three notifications, each with its own rating. A redelivery, an outbox retry, or
+  the same record published again under a new event id is still one.
+- Email (`review_private_feedback_email`): at most one per business per UTC hour of the submission (`occurred_at`,
+  set when review-service enqueues the event and kept on every outbox retry). It names no rating and says that
+  the inbox lists every submission. An owner with two businesses can get one per business per hour. Concurrent
+  consumers cannot both send it: the delivery table's unique index on (key, channel, recipient, collapse key)
+  lets one insert win.
+
+**Burst control, collected reviews** (unchanged). One notification per business per UTC hour of the submission,
+in-app and email alike. A redelivery, an outbox retry and a busy hour are one notification; the inbox lists
+every review.
+
+**Channels.** In-app and email, both optional (they follow the owner's channel preferences; switching email off
+leaves in-app on, and the other way round). No push: the mobile app has no review inbox to open. The mobile
+Activity feed ignores the website link.
+
+### Activation (not seeded)
+
+Added without a migration, so there are no fixed ids. Create each through admin-service (permission
+`notifications.write`) with the payloads in
+[`activation/review_private_feedback_received.json`](activation/review_private_feedback_received.json) (in-app),
+[`activation/review_private_feedback_email.json`](activation/review_private_feedback_email.json) (hourly email)
+and [`activation/review_collected.json`](activation/review_collected.json). Each file is one rule and its
+templates; the two private-feedback rules are independent and can be enabled, or left off, separately. The
+tests load these files.
+
+1. For each entry in `templates`: `POST /api/v1/admin/notifications/templates` with `notification_key`,
+   `channel`, `name`, `category` (`PRODUCT`) and `preference_tier`; then
+   `POST .../templates/{template_id}/versions` with `{"content": <content>}`; then
+   `POST .../templates/{template_id}/versions/{version_id}/publish`.
+2. `POST /api/v1/admin/notifications/rules` with the `rule` object **as written**. It says
+   `"enabled": false`; the endpoint's own default is enabled, so never leave that field out.
+3. Enable only after: product approval of the wording; a privacy review of notifying on private feedback;
+   SMTP configured for notification-service (EMAIL channel); and the producer (review-service) and consumer
+   (notification-service) both deployed with this change. Then `PATCH .../rules/{rule_id}` with
+   `{"enabled": true}`, one rule at a time.
+
+If the earlier combined `review_private_feedback_received` payload (in-app and email in one rule) was ever
+created anywhere, change that rule's channels to `["IN_APP"]` (or delete it and its email template) before
+creating `review_private_feedback_email`; otherwise the owner gets two emails. No migration seeds these keys and
+Phase 1B is not deployed, so this matters only where someone created the earlier payload by hand.
+
+Rollout order: shared-lib consumers (notification-service) before or with review-service. An older
+notification-service ignores the new field; an older review-service keeps publishing version 1 events, which
+notify nobody.
 
 ## Rollout
 
@@ -165,6 +266,22 @@ Fixed ids (uuid5), the same in every environment:
 | `subscription_expired` | `dabe004a-2d55-5bb7-9d50-6ad14f39ca5f` |
 | `trial_started` | `936ba43d-75f2-56aa-9fc9-f382f30a083c` |
 
+### `subscription_past_due` (not seeded)
+
+Added after Phase 1 without a migration, so it has no fixed id: create it through admin-service
+(permission `notifications.write`) with the payloads in
+[`activation/subscription_past_due.json`](activation/subscription_past_due.json). The tests load that file,
+so its templates are checked against the variables the event supplies and against the safe-link rules.
+
+1. For each entry in `templates`: `POST /api/v1/admin/notifications/templates` with `notification_key`,
+   `channel`, `name`, `category` (`BILLING`) and `preference_tier`; then
+   `POST .../templates/{template_id}/versions` with `{"content": <content>}`; then
+   `POST .../templates/{template_id}/versions/{version_id}/publish`.
+2. `POST /api/v1/admin/notifications/rules` with the `rule` object **as written**. It says
+   `"enabled": false`; the endpoint's own default is enabled, so never leave that field out.
+3. Get the approvals in the next section, then enable it like any other rule (`PATCH .../rules/{rule_id}`,
+   the id returned by step 2).
+
 ### Inspect before enabling
 
 Through admin-service (permission `notifications.read`; read-only):
@@ -192,6 +309,7 @@ Right after the migration: 17 Phase 1 rows with `enabled = false`, plus Phase 0'
 | `account_security_alert` (IN_APP and PUSH **mandatory**) | Product **and legal** approval | Mandatory channels ignore the user's preferences |
 | `payment_refunded` (EMAIL **mandatory**) | Product **and legal** approval | Same |
 | `subscription_expired` (IN_APP and EMAIL **mandatory**; PUSH optional) | Product **and legal** approval | Same |
+| `subscription_past_due` (IN_APP and EMAIL **mandatory**, as proposed in the activation file; PUSH optional) | Product **and legal** approval of the tiers and wording | Same. Making them optional is a change to `preference_tier` in the file before step 1 |
 | Any rule with an EMAIL channel (`gmb_post_failed`, `gmb_connection_lost`, `instagram_connection_lost`, `payment_refunded`, `subscription_cancelled`, `subscription_expired`) | SMTP configured for notification-service (`SMTP_*`, sender address), a separate operations requirement | Without it each email send fails (the default host is `localhost`) |
 | Any rule with a PUSH channel (all 5 gmb rules, `instagram_connection_lost`, `account_security_alert`, `subscription_expired`) | APNs / FCM credentials configured (`APNS_*`, `FCM_*`), the mobile app registering device tokens, and push delivery switched on (`NOTIFICATIONS_PUSH_ENABLED`, default off; Phase 2 E1), each a separate requirement | Without credentials push fails as "not configured" (retryable). With the switch off every push is recorded SUPPRESSED and never sent, whatever the credentials. In-app still works |
 

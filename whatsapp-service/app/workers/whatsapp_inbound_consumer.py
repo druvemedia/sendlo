@@ -44,6 +44,7 @@ from sendlo_shared.rabbitmq import (
     declare_dead_letter_queue,
     get_dead_letter_queue_depth,
 )
+from sendlo_shared.worker_shutdown import run_worker, serve_until_shutdown
 
 logger = get_logger("whatsapp-service.whatsapp_inbound_consumer")
 
@@ -138,7 +139,7 @@ async def run_forever() -> None:
         # `consume()` registers the callback and returns immediately (aio-pika
         # delivers messages via the connection's own I/O loop) — keep the
         # process alive for as long as the connection is.
-        await asyncio.Event().wait()
+        await serve_until_shutdown(rabbitmq_client)
     finally:
         for task in (heartbeat_task, reconcile_task):
             task.cancel()
@@ -150,4 +151,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

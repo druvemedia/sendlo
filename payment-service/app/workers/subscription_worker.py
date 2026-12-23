@@ -32,6 +32,7 @@ from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import utcnow
+from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep, until_shutdown
 
 logger = get_logger("payment-service.subscription_worker")
 
@@ -95,7 +96,9 @@ async def run_once(*, settings: Settings | None = None, razorpay: RazorpayProvid
             subscription_service = _build_subscription_service(session, razorpay=razorpay)
 
             grace_cutoff = utcnow() - timedelta(minutes=settings.subscription_reconcile_grace_minutes)
-            for subscription in await subscription_repo.list_stuck_for_reconciliation(older_than=grace_cutoff):
+            for subscription in until_shutdown(
+                await subscription_repo.list_stuck_for_reconciliation(older_than=grace_cutoff)
+            ):
                 # A single row's Razorpay call failing (e.g. the provider
                 # genuinely doesn't recognize this provider_subscription_id
                 # anymore — a real, observed case, not hypothetical) must
@@ -126,7 +129,9 @@ async def run_once(*, settings: Settings | None = None, razorpay: RazorpayProvid
                     continue
                 touched += 1
 
-            for subscription in await subscription_repo.list_pending_cancellation_due(now=utcnow()):
+            for subscription in until_shutdown(
+                await subscription_repo.list_pending_cancellation_due(now=utcnow())
+            ):
                 try:
                     events = await subscription_service.enforce_period_end_cancellation(subscription=subscription)
                 except ExternalServiceException as exc:
@@ -147,7 +152,9 @@ async def run_once(*, settings: Settings | None = None, razorpay: RazorpayProvid
             # never a Razorpay Subscription object), so it needs its own
             # sweep rather than the AUTO reconciliation above.
             abandon_cutoff = utcnow() - timedelta(minutes=settings.manual_checkout_abandon_minutes)
-            for subscription in await subscription_repo.list_manual_pending_abandoned(older_than=abandon_cutoff):
+            for subscription in until_shutdown(
+                await subscription_repo.list_manual_pending_abandoned(older_than=abandon_cutoff)
+            ):
                 # Same per-item isolation as the Razorpay-calling sweeps
                 # above: this sweep makes no external call, but a bad row
                 # (an unexpected state, a race with a concurrent webhook)
@@ -173,7 +180,9 @@ async def run_once(*, settings: Settings | None = None, razorpay: RazorpayProvid
             # `mark_manual_expired_after_grace`'s docstrings for why AUTO's
             # equivalent transitions stay webhook-driven instead).
             now = utcnow()
-            for subscription in await subscription_repo.list_manual_active_period_ended(now=now):
+            for subscription in until_shutdown(
+                await subscription_repo.list_manual_active_period_ended(now=now)
+            ):
                 try:
                     events = await subscription_service.enter_manual_grace(subscription)
                 except Exception as exc:
@@ -190,7 +199,9 @@ async def run_once(*, settings: Settings | None = None, razorpay: RazorpayProvid
                     extra={"subscription_id": str(subscription.id), "grace_until": subscription.grace_until.isoformat()},
                 )
 
-            for subscription in await subscription_repo.list_manual_grace_expired(now=now):
+            for subscription in until_shutdown(
+                await subscription_repo.list_manual_grace_expired(now=now)
+            ):
                 try:
                     events = await subscription_service.mark_manual_expired_after_grace(subscription)
                 except Exception as exc:
@@ -218,7 +229,9 @@ async def run_once(*, settings: Settings | None = None, razorpay: RazorpayProvid
             restricted = await account_restriction.restriction_gate.restricted_set()
             if restricted is None:
                 logger.warning("subscription_worker.plan_change_deferred_restriction_unknown")
-            for subscription in await subscription_repo.list_auto_plan_change_due(now=now):
+            for subscription in until_shutdown(
+                await subscription_repo.list_auto_plan_change_due(now=now)
+            ):
                 if restricted is None or str(subscription.user_id) in restricted:
                     if restricted is not None:
                         logger.info(
@@ -237,6 +250,8 @@ async def run_once(*, settings: Settings | None = None, razorpay: RazorpayProvid
                 for event in events:
                     await event_publisher.publish(event)
                 touched += 1
+                # Razorpay already has the new subscription: a shutdown that cuts off a later row must not undo this one.
+                await session.commit()
                 logger.info(
                     "subscription_worker.auto_plan_changed", extra={"subscription_id": str(subscription.id)}
                 )
@@ -259,7 +274,7 @@ async def run_forever() -> None:
     )
 
     try:
-        while True:
+        while not shutdown_requested():
             try:
                 await run_once(settings=settings, razorpay=razorpay)
             except Exception:
@@ -267,7 +282,7 @@ async def run_forever() -> None:
                     "subscription_worker.run_once_failed",
                     extra={"poll_interval": settings.subscription_worker_poll_interval_seconds},
                 )
-            await asyncio.sleep(settings.subscription_worker_poll_interval_seconds)
+            await shutdown_sleep(settings.subscription_worker_poll_interval_seconds)
     finally:
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -279,4 +294,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

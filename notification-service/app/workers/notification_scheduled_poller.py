@@ -36,6 +36,7 @@ from app.core.config import get_settings
 from app.db.session import database
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep
 
 logger = get_logger("notification-service.notification_scheduled_poller")
 
@@ -57,7 +58,7 @@ async def _run_campaign_tick_once(*, batch_size: int) -> dict:
 
 
 async def _scheduled_checks_loop(*, interval_seconds: int) -> None:
-    while True:
+    while not shutdown_requested():
         try:
             results = await _run_scheduled_checks_once()
             logger.info("notification_scheduled_poller.tick", extra={"hits_by_check": results})
@@ -66,18 +67,18 @@ async def _scheduled_checks_loop(*, interval_seconds: int) -> None:
             # must not crash the worker — the next tick tries again, same
             # resilience posture as the dispatch worker's own tick loop.
             logger.exception("notification_scheduled_poller.tick_failed")
-        await asyncio.sleep(interval_seconds)
+        await shutdown_sleep(interval_seconds)
 
 
 async def _campaign_loop(*, interval_seconds: int, batch_size: int) -> None:
-    while True:
+    while not shutdown_requested():
         try:
             results = await _run_campaign_tick_once(batch_size=batch_size)
             if results["transitioned_to_sending"] or results["batches_processed"]:
                 logger.info("notification_scheduled_poller.campaign_tick", extra=results)
         except Exception:
             logger.exception("notification_scheduled_poller.campaign_tick_failed")
-        await asyncio.sleep(interval_seconds)
+        await shutdown_sleep(interval_seconds)
 
 
 async def run_forever() -> None:
@@ -112,4 +113,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

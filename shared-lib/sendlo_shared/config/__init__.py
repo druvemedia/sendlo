@@ -14,7 +14,10 @@ from functools import lru_cache
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from sendlo_shared.config.example_secrets import is_example_secret, reject_example_secrets
 from sendlo_shared.enums import Environment
+
+__all__ = ["BaseServiceSettings", "get_base_settings", "is_example_secret", "reject_example_secrets"]
 
 
 class BaseServiceSettings(BaseSettings):
@@ -29,6 +32,8 @@ class BaseServiceSettings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        # A validation error otherwise prints the values it was given, and those are secrets.
+        hide_input_in_errors=True,
     )
 
     # --- Service identity ---

@@ -33,6 +33,7 @@ Related: [workers, queues and operations runbook](runbook.md) ·
 | Variable | Read by | Required | Default | Notes |
 |---|---|---|---|---|
 | `MINIO_ROOT_PASSWORD` | `docker-compose.yml` (`minio` service) | **Yes** — Compose refuses to start any service without it (`${MINIO_ROOT_PASSWORD:?…}`) | none | Secret. Services that use MinIO need a matching `MINIO_SECRET_KEY` (auth, gmb, review). |
+| `MINIO_IMAGE` | `docker-compose.yml` (`minio` service) | New environments only | the old pinned image, which can no longer be downloaded | **Leave it unset where a `minio-data` volume exists.** See [MinIO image](../ci-and-quality-gates.md#minio-image). |
 | `NGINX_HTTP_PORT` | `docker-compose.yml` (`nginx` ports) | No | `8010` | Host port published for Nginx's port 80. |
 | `DOMAIN`, `NGINX_HTTPS_PORT` | nothing | — | — | Present in the root `.env.example`, but no Compose file or Nginx config reads them, and port 443 is not published. Stale. |
 
@@ -112,11 +113,27 @@ Verified behaviour that deployers need to know:
   auth-service's guard above applies only while Apple Sign-In is enabled). With `ENVIRONMENT=production` its
   `Settings` validator rejects the development `TOKEN_ENCRYPTION_KEY`, `JWT_SECRET_KEY` and known
   `ADMIN_SERVICE_CREDENTIAL` placeholders
-  ([`whatsapp-service/app/core/config.py`](../../whatsapp-service/app/core/config.py)). No other service has
-  an equivalent guard for these three.
-- **`instagram-service` and `gmb-service` ship a literal development `TOKEN_ENCRYPTION_KEY` as their code
-  default.** If a deployment omits the variable, tokens are encrypted with a key that is in the repository.
-  Always set it explicitly.
+  ([`whatsapp-service/app/core/config.py`](../../whatsapp-service/app/core/config.py)).
+- **`instagram-service`, `gmb-service` and `admin-service` do the same** through the shared
+  `reject_example_secrets` ([`example_secrets.py`](../../shared-lib/sendlo_shared/config/example_secrets.py)).
+  With `ENVIRONMENT=production`, their API, workers and Alembic commands stop with
+  `Production configuration error: <VARIABLES> must not use the example/default value…`. The message names every
+  affected variable and never shows a value.
+
+  | Service | Variables checked |
+  |---|---|
+  | `instagram-service` | `JWT_SECRET_KEY`, `ADMIN_SERVICE_CREDENTIAL`, `TOKEN_ENCRYPTION_KEY` |
+  | `gmb-service` | `JWT_SECRET_KEY`, `ADMIN_SERVICE_CREDENTIAL`, `TOKEN_ENCRYPTION_KEY`, `MINIO_SECRET_KEY` |
+  | `admin-service` | `JWT_SECRET_KEY`, `ADMIN_SERVICE_CREDENTIAL`, `ADMIN_BOOTSTRAP_SECRET` (may stay unset) |
+
+  Refused are the encryption keys printed in this repository and anything containing `change-me`. **A variable that
+  is missing counts as well**, because its code default is an example value; `MINIO_SECRET_KEY` is missing from
+  `gmb-service/.env.example`, so check it in particular. `development`, `test` and `staging` are not affected.
+  `webhook-service` checks its Meta secrets instead (above); the remaining services have no such check.
+- **Before deploying this to production**, follow the check in
+  [runbook §3.3](runbook.md#33-check-before-deploying-the-example-secret-guard).
+- **Don't answer a refused `TOKEN_ENCRYPTION_KEY` by just setting a new one.** Stored OAuth tokens are encrypted with
+  the current key and become unreadable with another; they have to be re-encrypted, or every account reconnected.
 - **`payment-service`'s webhook secret is not fail-closed.** `RAZORPAY_WEBHOOK_SECRET` defaults to empty, and
   neither the settings class nor the verifier rejects an empty secret. Always set it in every
   internet-reachable environment (`webhook-service` rejects an empty `META_APP_SECRET` since WA-2). Recorded as
@@ -675,6 +692,15 @@ Source: [`notification-service/app/core/config.py`](../../notification-service/a
 | `NOTIFICATION_RETENTION_BATCH_SIZE` | int | `500` |  | yes |
 | `NOTIFICATION_RETENTION_MAX_BATCHES_PER_TICK` | int | `20` |  | yes |
 | `NOTIFICATION_RETENTION_POLL_INTERVAL_SECONDS` | int | `3600` |  | yes |
+| `NOTIFICATIONS_REALTIME_ENABLED` | bool | `false` |  | yes |
+| `NOTIFICATIONS_REALTIME_TICKET_TTL_SECONDS` | int (5–120) | `30` |  | yes |
+| `NOTIFICATIONS_REALTIME_TICKET_RATE_LIMIT_PER_MINUTE` | int (1–600) | `20` |  | yes |
+| `NOTIFICATIONS_REALTIME_HEARTBEAT_SECONDS` | int (5–120) | `25` |  | yes |
+| `NOTIFICATIONS_REALTIME_MAX_CONNECTION_SECONDS` | int (60–3500) | `3300` |  | yes |
+| `NOTIFICATIONS_REALTIME_MAX_CONNECTIONS_PER_USER` | int (1–50) | `5` |  | yes |
+| `NOTIFICATIONS_REALTIME_SEND_TIMEOUT_SECONDS` | float | `10.0` |  | yes |
+| `NOTIFICATIONS_REALTIME_PUBLISH_TIMEOUT_SECONDS` | float | `1.0` |  | yes |
+| `NOTIFICATIONS_REALTIME_PUBLISH_COOLDOWN_SECONDS` | float | `30.0` |  | yes |
 
 ### `payment-service` — 19 service-specific settings (2 absent from `.env.example`)
 

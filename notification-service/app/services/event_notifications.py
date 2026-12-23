@@ -27,6 +27,7 @@ per-event notification for them (see `NEVER_BOUND_HIGH_VOLUME_EVENTS`).
 """
 
 import hashlib
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -87,6 +88,9 @@ GMB_POST_FAILURE_MESSAGES: dict[str, str] = {
 }
 GMB_POST_FAILURE_FALLBACK = "Open the post in Sendlo to see what happened."
 
+# Phase 1B: review-service ratings are 1-5 (1-3 private route, 4-5 Google route).
+REVIEW_RATINGS = range(1, 6)
+
 # High-volume events with no per-event notification. The consumer must never bind them (a test checks).
 NEVER_BOUND_HIGH_VOLUME_EVENTS = frozenset(
     {"comment.received", "automation.matched", "dm.sent", "public_reply.sent", "instagram_message.received",
@@ -136,6 +140,12 @@ def _instagram_label(username: str | None) -> str:
     return f"@{username}" if username else "Your Instagram account"
 
 
+def payment_deadline(grace_until: datetime | None) -> str:
+    """Completes "Pay ... to keep your paid features". No deadline means the subscription had no period end,
+    and its entitlement already failed closed (payment-service `_entitlement_event`)."""
+    return f"by {format_date(grace_until)}" if grace_until is not None else "now"
+
+
 # ------------------------------------------------------------------------------------------------ extractors
 _Extractor = Callable[[BaseEvent, Settings], dict]
 
@@ -148,6 +158,10 @@ EVENT_EXTRACTORS: dict[str, _Extractor] = {
         "failure_message": GMB_POST_FAILURE_MESSAGES.get(e.reason or "", GMB_POST_FAILURE_FALLBACK),
     },
     "gmb.status.changed": lambda e, s: {},
+    # Phase 1B: the business id (for the inbox link) and the star rating only. Never the feedback text, the
+    # customer's words or anything about the customer: the event carries none of them, and nothing here adds any.
+    "review.private_feedback_submitted": lambda e, s: {"business_id": e.business_id, "rating": str(e.rating)},
+    "review.review_collected": lambda e, s: {"business_id": e.business_id, "rating": str(e.rating)},
     "instagram_account.connected": lambda e, s: {"account_label": _instagram_label(e.username)},
     "instagram_status.changed": lambda e, s: {"account_label": _instagram_label(e.username)},
     "auth.security_event": lambda e, s: {
@@ -162,6 +176,10 @@ EVENT_EXTRACTORS: dict[str, _Extractor] = {
     "subscription.renewed": lambda e, s: {"plan_name": e.plan_name, "amount": format_amount(e.amount, e.currency)},
     "subscription.cancelled": lambda e, s: {"plan_name": e.plan_name},
     "subscription.expired": lambda e, s: {"plan_name": e.plan_name},
+    "subscription.past_due": lambda e, s: {
+        "plan_name": e.plan_name, "amount": format_amount(e.amount, e.currency),
+        "payment_deadline": payment_deadline(e.grace_until),
+    },
     "trial.started": lambda e, s: {"trial_end": format_date(e.trial_end)},
 }
 
@@ -176,18 +194,43 @@ def _review_is_news(e, now: datetime) -> bool:
     return now - _utc(e.google_create_time) <= GMB_REVIEW_MAX_AGE
 
 
+def _is_uuid(value: str | None) -> bool:
+    try:
+        uuid.UUID(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return True
+
+
+def _owner_review_outcome(e, now: datetime) -> bool:
+    """Phase 1B. `business_id` goes into the notification's link, so it must be a real id; the rating goes
+    into the text. The owner (`user_id`) is checked by the rules engine itself."""
+    return _is_uuid(e.business_id) and e.rating in REVIEW_RATINGS
+
+
+def _private_feedback_outcome(e, now: datetime) -> bool:
+    """As `_owner_review_outcome`, and the feedback record's id must be real too: the in-app notification is
+    keyed on it (one per record), so a missing or made-up id must not create or suppress one."""
+    return _owner_review_outcome(e, now) and _is_uuid(e.private_feedback_id)
+
+
 EVENT_GATES: dict[str, _Gate] = {
     "gmb.review.discovered": _review_is_news,
     "gmb.status.changed": lambda e, now: not e.connected,
     # Publish-now is answered in the app; only scheduled outcomes happen while the owner is away.
     "gmb.post.published": lambda e, now: e.trigger == "SCHEDULED",
     "gmb.post.failed": lambda e, now: e.trigger == "SCHEDULED",
+    "review.private_feedback_submitted": _private_feedback_outcome,
+    "review.review_collected": _owner_review_outcome,
     "instagram_status.changed": lambda e, now: e.reason in INSTAGRAM_CHANGE_REASONS and bool(e.instagram_account_id),
     "auth.security_event": lambda e, now: e.action in SECURITY_ALERTS,
     # A subscription charge is announced by its subscription event; only a payment outside one is a receipt.
     "payment.succeeded": lambda e, now: e.subscription_id is None,
     "subscription.cancelled": lambda e, now: e.previous_status in SUBSCRIPTION_HELD_STATES,
     "subscription.expired": lambda e, now: e.previous_status in SUBSCRIPTION_HELD_STATES,
+    # payment-service publishes it only on entering PAST_DUE from a plan the user held; anything else is not a
+    # renewal the user owes.
+    "subscription.past_due": lambda e, now: e.previous_status in {"ACTIVE", "TRIAL"},
 }
 
 
@@ -245,7 +288,24 @@ COLLAPSE_KEYS: dict[str, Callable[[BaseEvent], str]] = {
     "gmb_post_published": lambda e: collapse_key("gmb_post_published", e.gmb_location_id, hour_bucket(e.occurred_at)),
     "gmb_post_failed": lambda e: collapse_key("gmb_post_failed", e.gmb_location_id, hour_bucket(e.occurred_at)),
     "gmb_connection_lost": lambda e: collapse_key("gmb_connection_lost", e.gmb_account_id, day_bucket(e.occurred_at)),
+    # Phase 1B private feedback: two rules on the same event, so each channel has its own key.
+    # In-app: one per feedback record, whatever event carries it (a redelivery, an outbox retry, or the same record
+    # published again under a new event id), so every submission shows with its own rating and none twice.
+    "review_private_feedback_received": lambda e: collapse_key("review_private_feedback", e.private_feedback_id),
+    # Email: at most one per business per UTC hour of the submission (`occurred_at`, set when review-service
+    # enqueues the event and kept on every outbox retry). The email names no rating; the inbox lists every one.
+    "review_private_feedback_email": lambda e: collapse_key(
+        "review_private_feedback_email", e.business_id, hour_bucket(e.occurred_at)
+    ),
+    # Phase 1B collected reviews: one per business per UTC hour of the submission, as above.
+    "review_collected": lambda e: collapse_key("review_collected", e.business_id, hour_bucket(e.occurred_at)),
     "account_security_alert": lambda e: collapse_key("security", e.action, ten_minute_bucket(e.occurred_at)),
     # Retries of one checkout order: one notification per payment row.
     "payment_failed": lambda e: collapse_key("payment_failed", e.payment_id or e.provider_order_id or e.event_id),
+    # One per subscription per billing period: a redelivery, or the same transition published again after a
+    # subscription_worker pass was retried, carries a new event id but the same period.
+    "subscription_past_due": lambda e: collapse_key(
+        "subscription_past_due", e.subscription_id,
+        _utc(e.current_period_end).isoformat() if e.current_period_end is not None else e.event_id,
+    ),
 }

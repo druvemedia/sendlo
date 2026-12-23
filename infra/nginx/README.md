@@ -41,9 +41,9 @@ alongside this change):
 | `/api/v1/analytics*` | `analytics-service:8000` |
 | `/api/v1/admin*` | `admin-service:8000` |
 | `/api/v1/usage*` | `usage-service:8000` |
-| `/api/v1/notifications*` | `notification-service:8000` |
+| `/api/v1/notifications*`; `= /api/v1/notifications/realtime/stream` (WebSocket, 3600 s read timeout; refused while `NOTIFICATIONS_REALTIME_ENABLED` is off); `~ ^/api/v1/notifications/(?i)realtime` (the rest of that namespace, error log silenced so a ticket in a mistyped stream URL is never quoted) | `notification-service:8000` |
 | `/api/v1/gmb*` | `gmb-service:8000` |
-| `/api/v1/whatsapp*`; `= /api/v1/whatsapp/realtime/stream` (WebSocket, 3600 s read timeout) | `whatsapp-service:8000` |
+| `/api/v1/whatsapp*`; `= /api/v1/whatsapp/realtime/stream` (WebSocket, 3600 s read timeout); `~ ^/api/v1/whatsapp/(?i)realtime` (the rest of that namespace, error log silenced so a ticket in a mistyped stream URL is never quoted) | `whatsapp-service:8000` |
 | `/api/v1/review*`; `/api/v1/r*` (90 s read timeout; also on the `sendlo.one` vhost) | `review-service:8000` |
 | `/avatars/`, `/business-images/`, `/gmb-post-images/thumbnails/<sha1>.jpg` (GET/HEAD only) | `minio:9000` (public object reads) |
 | `/{auth,instagram,automation,webhook,payment,analytics,admin-service,usage,notification-service,gmb,whatsapp,review}/health` | each service's own `/health` |

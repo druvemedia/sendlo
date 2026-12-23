@@ -47,6 +47,11 @@ NOTIFICATION_VARIABLE_ALLOWLIST: dict[str, frozenset[str]] = {
     "gmb_post_published": frozenset({"post_id"}),
     "gmb_post_failed": frozenset({"post_id", "failure_message"}),
     "gmb_connection_lost": frozenset(),
+    # Phase 1B: never feedback text, the customer's words or customer details (the events carry none).
+    "review_private_feedback_received": frozenset({"business_id", "rating"}),
+    # The hourly email covers several submissions, so it names no rating: the business id (its link) only.
+    "review_private_feedback_email": frozenset({"business_id"}),
+    "review_collected": frozenset({"business_id", "rating"}),
     "instagram_connected": frozenset({"account_label"}),
     "instagram_connection_lost": frozenset({"account_label"}),
     "instagram_disconnected": frozenset({"account_label"}),
@@ -58,6 +63,7 @@ NOTIFICATION_VARIABLE_ALLOWLIST: dict[str, frozenset[str]] = {
     "subscription_renewed": frozenset({"plan_name", "amount"}),
     "subscription_cancelled": frozenset({"plan_name"}),
     "subscription_expired": frozenset({"plan_name"}),
+    "subscription_past_due": frozenset({"plan_name", "amount", "payment_deadline"}),
     "trial_started": frozenset({"trial_end"}),
 }
 

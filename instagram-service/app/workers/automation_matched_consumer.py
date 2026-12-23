@@ -39,6 +39,7 @@ from sendlo_shared.rabbitmq import (
     declare_dead_letter_queue,
     get_dead_letter_queue_depth,
 )
+from sendlo_shared.worker_shutdown import run_worker, serve_until_shutdown
 
 logger = get_logger("instagram-service.automation_matched_consumer")
 
@@ -209,7 +210,7 @@ async def run_forever() -> None:
             handler=handle_automation_matched,
             queue_arguments=dead_letter_queue_arguments(dead_letter_routing_key=DEAD_LETTER_ROUTING_KEY),
         )
-        await asyncio.Event().wait()
+        await serve_until_shutdown(rabbitmq_client)
     finally:
         heartbeat_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -220,4 +221,4 @@ async def run_forever() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_forever())
+    run_worker(run_forever)

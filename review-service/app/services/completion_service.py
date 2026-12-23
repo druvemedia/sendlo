@@ -192,6 +192,10 @@ class CompletionService:
             )
         await self._outbox.enqueue(
             ReviewPrivateFeedbackSubmittedEvent(
+                # The business owner — the notification recipient. Taken from
+                # the business this campaign resolves to (campaign ->
+                # location -> business), never from client input.
+                user_id=str(ctx.business.user_id),
                 business_id=str(ctx.business.id),
                 location_id=str(ctx.location.id),
                 campaign_id=str(ctx.campaign.id),
@@ -271,6 +275,7 @@ class CompletionService:
             )
         await self._outbox.enqueue(
             ReviewCollectedEvent(
+                user_id=str(ctx.business.user_id),  # business owner, as above
                 business_id=str(ctx.business.id),
                 location_id=str(ctx.location.id),
                 campaign_id=str(ctx.campaign.id),
