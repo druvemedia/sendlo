@@ -14,6 +14,7 @@ forgotten.
 from functools import lru_cache
 
 from pydantic import Field, model_validator
+from pydantic_settings import SettingsConfigDict
 from sendlo_shared.config import BaseServiceSettings
 from sendlo_shared.enums import Environment
 
@@ -37,6 +38,9 @@ _DEV_ADMIN_SERVICE_CREDENTIALS = {
 
 
 class Settings(BaseServiceSettings):
+    # A failed start-up must not print the rejected values (Pydantic echoes its input by default).
+    model_config = SettingsConfigDict(hide_input_in_errors=True)
+
     service_name: str = Field(default="whatsapp-service", alias="SERVICE_NAME")
     postgres_schema: str = Field(default="whatsapp", alias="POSTGRES_SCHEMA")
 

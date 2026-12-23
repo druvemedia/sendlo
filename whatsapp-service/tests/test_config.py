@@ -32,6 +32,12 @@ def test_production_rejects_default_fernet_key():
         _settings(TOKEN_ENCRYPTION_KEY="zG7fngzMLBI65kNF5tXLVNHZtJBABdzeoGJc_SiLax0=")
 
 
+def test_start_up_error_never_contains_a_configured_value():
+    with pytest.raises(ValidationError) as caught:
+        _settings(JWT_SECRET_KEY="change-me-in-production")
+    assert "input_value" not in str(caught.value)  # Pydantic's echo of everything it was given
+
+
 def test_production_rejects_placeholder_jwt_secret():
     with pytest.raises(ValidationError, match="JWT_SECRET_KEY"):
         _settings(JWT_SECRET_KEY="change-me-in-production")
