@@ -138,6 +138,9 @@ not touched.
   bound routing key has an event schema.
 - The message is harmless to replay (notification-service has no rule for `user.registered`) or to
   discard; either needs separate approval, after notification-service runs the current shared-lib.
+  Phase 2 E3 adds the tool for this: `notification_dlq_tool inspect` shows its event id without the
+  payload, and `replay --event-id` moves only that message ([runbook §5.8](../operations/runbook.md)).
+  The tool has no discard command; discarding still needs its own approval.
 - Lesson: a shared-lib event-schema change must be followed by rebuilding **every consumer** of that
   event, not only the producer (see §8 step 1).
 

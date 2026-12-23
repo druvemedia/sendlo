@@ -52,6 +52,7 @@ Each runs once, by hand: `docker compose exec <service> python -m <module>`. Non
 | `analytics-service` `app.scripts.backfill_mrr_arr_currency_fix` | One-off MRR/ARR backfill (`docs/MRR_ARR_CALCULATION_AUDIT.md`) |
 | `automation-service` `app.scripts.{migrate_automations_to_workflows,cutover_workflows,validate_workflows}` | Workflow-engine migration and validation (historical) |
 | `instagram-service` `app.scripts.{resubscribe_webhook_fields,validate_workflow_replication}` | Webhook-field resubscription and replication audit |
+| `notification-service` `app.workers.notification_dlq_tool` | Inspect `notification_events.dlq` (read-only) or replay one message by event id (§5.8). No purge, no bulk replay |
 
 The other `app/scripts/*` modules are labelled "throwaway" or "experiment" in their own docstrings. Some
 call live Meta APIs. Do not run them in production.
@@ -156,6 +157,7 @@ in `admin.admin_sessions` in the same transaction. Not exercised against a real 
 - **Ack semantics:** a message is acked when its handler returns. If the handler raises, the message is
   **nacked without requeue** and goes to `<queue>.dlq`. There is no automatic retry loop at the broker
   level. Retry happens by replaying from the DLQ (manually) or through a service's own DB-backed retries.
+  For `notification_events.dlq`, use the single-message tool in §5.8.
 - **Duplicate delivery:** consumers built with Redis take `event_processed:{queue}:{event_id}` (7-day TTL)
   before handling and release it on failure, so a replay after a failure is not blocked.
   notification-service relies on DB unique constraints instead.
@@ -819,6 +821,101 @@ SELECT count(*) FROM notification.notification_deliveries
 WHERE channel = 'PUSH' AND status = 'SUPPRESSED' AND last_error = 'push delivery disabled (NOTIFICATIONS_PUSH_ENABLED is off)';
 ```
 
+### 5.8 Notification dead-letter queue: inspection and single-message replay (Unified Notifications Phase 2, E3)
+
+`notification-service` `app.workers.notification_dlq_tool` works on `notification_events.dlq` only. Run it inside the
+`notification-service` container, one command at a time:
+
+```bash
+docker compose exec notification-service python -m app.workers.notification_dlq_tool inspect [--limit 20] [--offset 0] [--max-scan 1000]
+docker compose exec notification-service python -m app.workers.notification_dlq_tool status --event-id <event id>
+docker compose exec notification-service python -m app.workers.notification_dlq_tool replay --event-id <event id> --operator <handle>
+```
+
+**Purging the DLQ, replaying in bulk, and moving messages with the management UI ("Move messages", "Purge") or a
+shovel are prohibited for this queue without a separate approval.** The tool has no purge, bulk or "replay all" command.
+Each replay needs its own approval, naming the event id.
+
+The result is one JSON object on the last line of output; earlier lines are ordinary logs. It never contains the
+payload, user ids, email addresses, phone numbers, tokens or raw error text. The process exits with the `exit_code`
+in that object:
+
+| Code | `result` | Meaning | What to do |
+|---|---|---|---|
+| 0 | `ok` / `replayed` | Inspection done, or the copy was published and the original removed | For a replay: watch the consumer (below) |
+| 2 | `missing_event_id`, `malformed_event_id`, `invalid_operator`, argument errors | Nothing was touched | Fix the command |
+| 3 | `unknown_event_id` | No DLQ message carries this id; nothing changed | Check the id with `inspect`; after a completed replay this is expected |
+| 4 | `ambiguous_event_id` | More than one DLQ message carries this id; nothing changed | Investigate; the tool will not choose |
+| 5 | `dlq_larger_than_max_scan`, `scan_incomplete`, `schema_invalid`, `schema_unknown_event`, `schema_malformed_body`, `event_not_bound_to_target_queue`, `side_effect_confirmation_required`, `already_replayed`, `previous_replay_unresolved`, `another_dlq_operation_in_progress` | Refused; nothing changed | See below |
+| 6 | `publish_failed` | The broker refused the copy; nothing was published; the original is still in the DLQ | Fix the cause; a new replay is allowed |
+| 7 | `published_ack_unconfirmed`, `published_ack_unverified` | The copy was published, but the original may still be in the DLQ | **Do not run replay again.** See "Duplicates" |
+| 8 | `broker_unavailable`, `ledger_unavailable` | RabbitMQ or Redis unreachable before anything was published | Retry later by hand |
+| 9 | `publish_outcome_unknown` | The connection failed while publishing: the copy may or may not exist; the original is still in the DLQ | **Do not run replay again.** Check the consumer logs and deliveries for the event id |
+| 10 | `rejected_after_replay` | The copy was published, the original removed, and the consumer has already dead-lettered the copy again | Fix the cause, then see "Replaying a copy again" |
+
+**Inspection** (`inspect`, `status`) is read-only: nothing is acknowledged, rejected, published or deleted. It opens its
+own connection, takes the queue's messages with `basic.get` without acknowledging them, and closes the connection,
+which returns every message to its original place. The one trace: RabbitMQ marks each message `redelivered`. Nothing
+consumes this queue, so that flag has no effect. Per message it shows the `event_id` (the stable id), `event_name`
+(only names in the event registry), `occurred_at`, the first dead-letter time, death count and reason, the replay
+count, whether the body still matches the current event schema (error type and field name only), a failure category,
+and side effects. The exception class is **not** stored in a dead-lettered message: find it in the consumer's
+`rabbitmq.consume.handler_failed` log line. `--limit` (at most 100) and `--offset` page the output; at most
+`--max-scan` messages (default 1000, at most 5000) are read, and `scan_complete: false` says the queue held more.
+
+**Replay procedure**
+
+1. Fix and deploy the cause first. If the body does not match the current schema the tool refuses (`schema_invalid`),
+   because the consumer would only dead-letter it again.
+2. `inspect`; note the `event_id`, `event_name`, `occurred_at` and `side_effects`. Replaying an old event creates its
+   notifications now, late. `auth.security_event` with `SESSIONS_REVOKED` or `PHONE_CHANGED` invalidates **every**
+   device token of the user, including ones registered after the event; it needs
+   `--confirm-device-token-invalidation`.
+3. Get approval for that one event id, then run `replay --event-id <id> --operator <handle>`. The handle is a short
+   name (letters, digits, `.`, `_`, `-`), never an email address.
+4. The tool takes a lock in Redis (one DLQ operation at a time), reads the whole DLQ, and refuses unless exactly one
+   message has that `event_id`. It publishes an exact copy of the body (same `event_id`, `occurred_at`, payload,
+   `correlation_id`) **directly to `notification_events`** through the default exchange, never to `sendlo.events`
+   (which would deliver it to every other service again), and waits for the broker's confirm. Only then does it
+   acknowledge the original. It then reads the DLQ again to check that the original is gone.
+5. Afterwards: `rabbitmq.consume.handler_failed` should not appear for the event; for events with rules, the deliveries
+   have `triggering_event_id` = the event id; `status --event-id <id>` shows the ledger and any DLQ copy.
+
+The copy carries `sendlo-dlq-replay-id`, `sendlo-dlq-replay-count` and `sendlo-dlq-replayed-at` headers; the consumer
+ignores them. Nothing is retried automatically: every failure stops and reports.
+
+**Audit and ledger.** Every replay command logs one `notification_dlq.replay` line (`audit_action`, `event_id`,
+`event_name`, `replay_id`, `operator`, `outcome`, `exit_code`, and the error class if any) with its timestamp. The
+ledger in Redis (`notification:dlq_replay:notification_events.dlq:<event id>`, kept 90 days) records the state and a
+history of attempts (time, replay id, operator, outcome). Without Redis the tool refuses to replay (`ledger_unavailable`).
+The ledger is not durable like the database. Once the record for an event id is gone (a Redis flush, a restart without
+persistence, or the 90-day expiry), the tool can no longer tell that the id was replayed or that an earlier attempt is
+unresolved: that protection against replaying the same id twice is lost. A replay whose original was removed stays safe,
+because the id is no longer in the DLQ. But an original left in the DLQ after exit 7 or 9 could then be replayed a
+second time. Before any replay, check `status` and the consumer logs for that event id.
+
+**Duplicates.** This is at-least-once, not exactly-once.
+
+- After a confirmed publish, an acknowledgement can still be lost (connection drop). The original then returns to the
+  DLQ while the copy is processed: exit 7, ledger `ack_unconfirmed`. A second replay of that id is refused
+  (`previous_replay_unresolved`). Removing the leftover original needs a separate approval; there is no command for it.
+- A connection failure during publish (exit 9, `publish_unknown`) is refused the same way.
+- If the tool is killed between publish and acknowledgement, the ledger stays `publishing` or `published` and blocks
+  further replays of that id.
+- The consumer's own protection still applies: notification-service has no Redis idempotency key; the unique indexes on
+  `notification_deliveries` (`triggering_event_id`) stop a second delivery row for the same event, and condition state
+  ignores older events. The device-token invalidation of a session-ending `auth.security_event` is not idempotent in
+  effect (it also removes newer tokens).
+- A second operator running `inspect` at the same moment as a replay holds messages the replay cannot see; the replay
+  then refuses (`unknown_event_id`) or may miss a second copy of the same id. Run one DLQ command at a time.
+- The tool assumes `notification_events.dlq` is a classic queue (as `declare_dead_letter_queue` declares it). On a
+  quorum queue, returning held messages changes their order and delivery count.
+
+**Replaying a copy again.** After a completed replay (`completed` or `rejected_after_replay`), `replay` refuses that id
+(`already_replayed`). The one exception: the DLQ message is the tool's own copy that came back (its
+`sendlo-dlq-replay-id` equals the ledger's latest replay id; `status` shows `is_latest_replayed_copy: true`). After
+fixing the cause, `--allow-repeat` replays it once more. Any other message with the same id is refused.
+
 ## 6. Cross-cutting behaviour on-call should know
 
 ### 6.1 Request IDs and logs
@@ -884,7 +981,7 @@ WHERE channel = 'PUSH' AND status = 'SUPPRESSED' AND last_error = 'push delivery
 
 | Symptom | Check |
 |---|---|
-| Messages piling up in a `*.dlq` | The consumer's logs for `rabbitmq.consume.handler_failed` with the same correlation id. Fix the cause, then move messages back to the main queue (RabbitMQ management UI "Move messages" or shovel). The idempotency lock was released on failure, so a replay will be processed. |
+| Messages piling up in a `*.dlq` | The consumer's logs for `rabbitmq.consume.handler_failed` with the same correlation id. Fix the cause, then move messages back to the main queue (RabbitMQ management UI "Move messages" or shovel). The idempotency lock was released on failure, so a replay will be processed. **Not for `notification_events.dlq`:** use `notification_dlq_tool` (§5.8), one approved message at a time; no "Move messages", purge or shovel without separate approval. |
 | Creator gets `403 EMAIL_NOT_VERIFIED`/`PHONE_NOT_VERIFIED`/… on `/automation/*` right after verifying | `capability-cache-consumer` lag or DLQ. Recovery: `rebuild_capability_cache` (§1). |
 | WhatsApp send stuck `QUEUED`/`SENDING` | `whatsapp-outbound-worker` heartbeat and logs. Stale `SENDING` claims become `UNKNOWN` by design (see [integration ch12](../frontend-integration/12-whatsapp-service.md)). |
 | An Instagram account disconnected by itself | `token_refresh.failed` with `failure: reauth_required` and Meta's `error_code` in the `token-refresh-worker` logs (§5.3). The creator has to reconnect. |
