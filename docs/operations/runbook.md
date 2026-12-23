@@ -20,7 +20,7 @@ Related: [configuration reference](configuration-reference.md) ·
 
 | Kind | Count | Names |
 |---|---|---|
-| Infrastructure | 4 | `postgres` (16-alpine), `redis` (7-alpine, AOF on), `rabbitmq` (3.13-management), `minio` (pinned release) |
+| Infrastructure | 4 | `postgres` (16-alpine), `redis` (7-alpine, AOF on), `rabbitmq` (3.13-management), `minio` (image from `MINIO_IMAGE`, see [MinIO image](../ci-and-quality-gates.md#minio-image)) |
 | Edge | 1 | `nginx` (1.27-alpine). The only port published in production mode: `${NGINX_HTTP_PORT:-8010}:80` |
 | HTTP APIs | 12 | `auth-service`, `instagram-service`, `automation-service`, `webhook-service`, `payment-service`, `analytics-service`, `admin-service`, `usage-service`, `notification-service`, `gmb-service`, `whatsapp-service`, `review-service` |
 | Workers | 36 | Listed with roles in [00-current-state §5](../architecture/00-current-state.md#5-background-workers) |
@@ -148,6 +148,60 @@ COMMIT;
 They then enrol a new number with their email. If the old phone may be in someone else's hands, revoke that admin's rows
 in `admin.admin_sessions` in the same transaction. Not exercised against a real deployment.
 
+### 3.3 Check before deploying the example-secret guard
+
+`instagram-service`, `gmb-service` and `admin-service` refuse to start in production while a secret still has a value
+from this repository. **Production must not be deployed until the owner has checked, by hand and on the host, that
+none of these is an example value or missing:**
+
+- [ ] `instagram-service/.env`: `JWT_SECRET_KEY`, `ADMIN_SERVICE_CREDENTIAL`, `TOKEN_ENCRYPTION_KEY`
+- [ ] `gmb-service/.env`: the same three, and `MINIO_SECRET_KEY`
+- [ ] `admin-service/.env`: `JWT_SECRET_KEY`, `ADMIN_SERVICE_CREDENTIAL`; `ADMIN_BOOTSTRAP_SECRET` if it is set
+
+If one is, don't deploy: the services would not come back up. `JWT_SECRET_KEY` and `ADMIN_SERVICE_CREDENTIAL` are
+shared between services and have to change everywhere at once (admin-service has a `JWT_SECRET_KEY` of its own), and a
+new `TOKEN_ENCRYPTION_KEY` makes stored tokens unreadable
+([configuration reference §5](configuration-reference.md#5-secrets-names-handling-and-fail-safe-behaviour)). Plan that
+as a change of its own.
+
+### 3.4 Setting up a new staging environment
+
+1. Copy the root `.env.example` to `.env`. Keep its `MINIO_IMAGE` line: the default image can't be downloaded any
+   more. Only an environment that already has a `minio-data` volume leaves it out.
+2. Copy each service's `.env.example` to `.env` and replace every example secret, although staging would start with
+   them. Set `MINIO_SECRET_KEY` to the value of `MINIO_ROOT_PASSWORD` in auth, review **and** gmb (where the example
+   file doesn't list it).
+3. Setting `ENVIRONMENT=production` for one start shows whether an example value was left in the three services of §3.3.
+4. Start with `docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d` in the order given above.
+5. Restart one worker and look for `worker.shutdown_complete` in its log (§3.5).
+
+### 3.5 Stopping and restarting workers
+
+`docker compose stop`, `restart` and `up -d` send SIGTERM. The 22 workers started through `run_worker`
+([`worker_shutdown.py`](../../shared-lib/sendlo_shared/worker_shutdown.py)) then:
+
+1. take no new work: consumers cancel their subscription, polling workers finish the current item only;
+2. get up to **25 s** to finish what they started;
+3. are cut off after that, and get up to 10 s to close their connections before the process ends itself.
+
+An idle worker stops within about a second. `docker-compose.yml` gives them `stop_grace_period: 40s`. **Keep that above 35 s**,
+and don't use a shorter `docker stop -t` or `docker kill`: Docker would then cut the work off without any of the
+clean-up below. The gmb, review and account-deletion workers and `notification-retention-worker` have their own signal
+handling and Docker's default of 10 s.
+
+What happens to work that is cut off after the 25 s:
+
+| Work | Result |
+|---|---|
+| Queue message | Never acknowledged. It returns to the queue and is handled again. |
+| Message of `comment-consumer` or `workflow-interaction-consumer` | Goes to the dead-letter queue, because repeating it could send a DM twice. Look at `<queue>.dlq` and replay by hand. If RabbitMQ is unreachable at that moment, the message is redelivered later and skipped as already seen. |
+| WhatsApp reply being sent | Stays `SENDING`, and becomes `UNKNOWN` after the stale timeout. Never `SENT`, never sent again. |
+| Instagram DM or workflow step being sent | Stays due and **is sent again** after the restart, even if Meta had already accepted it: these tables have no `UNKNOWN` state. DMs finished earlier in the batch stay sent. |
+| Other polled rows (webhook and payment outbox, refreshes, notifications) | Stay due and are repeated. |
+
+Log lines: `worker.shutdown_requested`, `worker.shutdown_complete`, `worker.shutdown_grace_expired` (work was cut off,
+exit status 1), `worker.shutdown_forced` (clean-up hung, exit status 1), `rabbitmq.handlers_interrupted`.
+
 ## 4. RabbitMQ topology
 
 - One durable **topic** exchange, `sendlo.events`. The routing key is the event's `event_name`.
@@ -159,7 +213,8 @@ in `admin.admin_sessions` in the same transaction. Not exercised against a real 
   level. Retry happens by replaying from the DLQ (manually) or through a service's own DB-backed retries.
   For `notification_events.dlq`, use the single-message tool in §5.8.
 - **Duplicate delivery:** consumers built with Redis take `event_processed:{queue}:{event_id}` (7-day TTL)
-  before handling and release it on failure, so a replay after a failure is not blocked.
+  before handling and release it on failure or when a shutdown cuts the handler off (§3.5), so a replay or
+  redelivery is not blocked.
   notification-service relies on DB unique constraints instead.
 - Unknown `event_name` values are logged (`event_bus.unknown_event`) and acked (dropped).
 - Each consumer logs its DLQ depth at startup (`dlq.depth`, level WARNING when non-zero).
