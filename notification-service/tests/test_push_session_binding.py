@@ -80,8 +80,10 @@ def test_the_migration_follows_phase_1():
     config.set_main_option("script_location", str(SERVICE_ROOT / "alembic"))
     scripts = ScriptDirectory.from_config(config)
     assert scripts.get_revision("e7b2c4d9a1f6").down_revision == "d3e8b1f5a7c4"
-    # Followed only by the processed-events table (tests/test_session_event_idempotency.py).
-    assert scripts.get_heads() == ["a4f1c8e2d9b7"]
+    # Followed by the processed-events table (tests/test_session_event_idempotency.py) and the workflow failure
+    # tier (tests/test_workflow_failed_in_app_mandatory.py).
+    assert scripts.get_heads() == ["b8d3f7a1c5e2"]
+    assert scripts.get_revision("b8d3f7a1c5e2").down_revision == "a4f1c8e2d9b7"
     assert scripts.get_revision("a4f1c8e2d9b7").down_revision == "e7b2c4d9a1f6"
 
 
