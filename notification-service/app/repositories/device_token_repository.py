@@ -9,6 +9,7 @@ idiom (see `NotificationPreferenceRepository.get_or_create_for_user` for
 the same shape).
 """
 
+import hashlib
 import uuid
 
 from datetime import datetime, timezone
@@ -22,9 +23,23 @@ from app.models.device_token import DeviceToken
 from app.models.enums import Platform
 
 
+def _user_lock_key(user_id: uuid.UUID) -> int:
+    digest = hashlib.sha256(f"notification.device_tokens:{user_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
 class DeviceTokenRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def lock_user(self, user_id: uuid.UUID) -> None:
+        """M-A Phase 1: this user's device-token lock, held until the caller's transaction ends. Taken by a
+        registration before it writes and by `invalidate_all_for_user` before it updates, so the two never
+        overlap. Without it, an "every session revoked" update running while a registration is in flight
+        skips the row being registered (under READ COMMITTED it sees the committed, still-invalid row, or
+        no row at all for a new device), and the registration then commits a valid token for an account
+        whose sessions were all ended."""
+        await self._session.execute(select(func.pg_advisory_xact_lock(_user_lock_key(user_id))))
 
     async def get_by_id(self, device_token_id: uuid.UUID) -> DeviceToken | None:
         return await self._session.get(DeviceToken, device_token_id)
@@ -148,7 +163,12 @@ class DeviceTokenRepository:
     async def invalidate_all_for_user(self, user_id: uuid.UUID) -> int:
         """Unified Notifications Phase 0: every session was revoked, so no
         device of this user should keep receiving pushes until it signs in and
-        registers again."""
+        registers again.
+
+        M-A Phase 1: under the user's lock (`lock_user`), so a registration in flight either commits first
+        (and its row is invalidated here) or waits for this transaction (and then runs its own session check,
+        which the ended session fails)."""
+        await self.lock_user(user_id)
         result = await self._session.execute(
             update(DeviceToken)
             .where(DeviceToken.user_id == user_id, DeviceToken.is_valid.is_(True))

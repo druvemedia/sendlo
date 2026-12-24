@@ -54,12 +54,18 @@ from app.services.notification_rule_service import NotificationRuleService
 from app.services.notification_template_service import NotificationTemplateService
 from app.services.rules_engine_service import RulesEngineService
 from app.services.scheduled_checks import ScheduledCheckService
+from app.services.session_validation import RegistrationSessionGuard
 import app.core.account_restriction as account_restriction
 from app.core.redis import get_redis_client
 from sendlo_shared.exceptions import RateLimitException
 from sendlo_shared.logging import get_logger
 from sendlo_shared.account_restrictions import require_unrestricted
-from sendlo_shared.security import build_admin_service_auth_dependency, build_current_user_id_dependency
+from sendlo_shared.security import (
+    TokenPayload,
+    build_admin_service_auth_dependency,
+    build_current_token_dependency,
+    build_current_user_id_dependency,
+)
 
 settings = get_settings()
 _logger = get_logger("notification-service.deps")
@@ -67,6 +73,12 @@ _logger = get_logger("notification-service.deps")
 get_admin_service_caller = build_admin_service_auth_dependency(expected_credential=settings.admin_service_credential)
 
 _get_current_user_id_str = build_current_user_id_dependency(
+    secret_key=settings.jwt_secret_key, algorithm=settings.jwt_algorithm, issuer=settings.jwt_issuer,
+    audience=settings.jwt_audience,
+)
+
+
+_get_current_token = build_current_token_dependency(
     secret_key=settings.jwt_secret_key, algorithm=settings.jwt_algorithm, issuer=settings.jwt_issuer,
     audience=settings.jwt_audience,
 )
@@ -124,7 +136,7 @@ def get_notification_rule_service(db: AsyncSession = Depends(get_db)) -> Notific
 
 def get_notification_delivery_service(db: AsyncSession = Depends(get_db)) -> NotificationDeliveryService:
     return NotificationDeliveryService(
-        delivery_repo=NotificationDeliveryRepository(db), push_enabled=settings.notifications_push_enabled
+        delivery_repo=NotificationDeliveryRepository(db), push_enabled=settings.push_delivery_enabled
     )
 
 
@@ -154,6 +166,25 @@ def get_delivery_dispatch_service(db: AsyncSession = Depends(get_db)) -> Deliver
         device_token_repo=DeviceTokenRepository(db),
         push_providers=push_providers,
     )
+
+
+async def get_registration_session_guard(
+    user_id: uuid.UUID = Depends(get_unrestricted_user_id),
+    token: TokenPayload = Depends(_get_current_token),
+) -> RegistrationSessionGuard:
+    """M-A Phase 1: the session check for `POST /notifications/device-tokens`. Runs the first check here,
+    before the route writes anything; the route runs the second just before commit. While
+    `DEVICE_REGISTRATION_SESSION_CHECK_ENABLED` is off the guard does nothing and auth-service is not called.
+    See `app/services/session_validation.py`."""
+    if not settings.device_registration_session_check_enabled:
+        return RegistrationSessionGuard(client=None, session_id=None, user_id=user_id)
+    try:
+        session_id = uuid.UUID(token.sid) if token.sid else None
+    except ValueError:
+        session_id = None
+    guard = RegistrationSessionGuard(client=auth_service_client, session_id=session_id, user_id=user_id)
+    await guard.require_active(stage="before_write")
+    return guard
 
 
 def get_device_token_service(db: AsyncSession = Depends(get_db)) -> DeviceTokenService:

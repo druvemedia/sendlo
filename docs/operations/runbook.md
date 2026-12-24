@@ -855,6 +855,13 @@ scheduled check and campaign, every tier. While it is off:
 
 Email and in-app are unaffected. Turning it on needs a separate approval.
 
+**Push also needs the session check (M-A Phase 1).** Push is delivered only while `DEVICE_REGISTRATION_SESSION_CHECK_ENABLED`
+is on as well. With `NOTIFICATIONS_PUSH_ENABLED=true` alone, all of the above still applies (same `last_error`, same
+`409`), and notification-service and the dispatch worker log `push_switch_misconfigured` at error level when they
+start. Turn the session check on first, after auth-service serves `/api/v1/internal/sessions/status`, and confirm
+registrations still succeed; see [PUSH_SESSION_VALIDATION.md](../notifications/PUSH_SESSION_VALIDATION.md#turning-it-on).
+Both switches are read at start-up by all four processes below, and both changes need the same restart.
+
 **The setting is read once, when a process starts.** All four notification processes read it from
 `notification-service/.env`, and each enforces part of it:
 

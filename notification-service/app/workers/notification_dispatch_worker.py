@@ -131,9 +131,15 @@ async def run_forever() -> None:
         extra={
             "interval_seconds": settings.notification_dispatch_poll_interval_seconds,
             "batch_size": settings.notification_dispatch_batch_size,
-            "push_enabled": settings.notifications_push_enabled,
+            "push_enabled": settings.push_delivery_enabled,
         },
     )
+    if settings.push_requested_without_session_check:
+        # M-A Phase 1: see `Settings.push_delivery_enabled`.
+        logger.error(
+            "push_switch_misconfigured",
+            extra={"reason": "NOTIFICATIONS_PUSH_ENABLED is on but DEVICE_REGISTRATION_SESSION_CHECK_ENABLED is off; push stays off"},
+        )
     heartbeat_task = asyncio.create_task(run_heartbeat())
     try:
         while not shutdown_requested():

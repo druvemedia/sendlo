@@ -12,6 +12,7 @@ from app.api.v1.auth import router as auth_router
 from app.api.v1.internal_account_restrictions import router as internal_account_restrictions_router
 from app.api.v1.internal_deletion_requests import router as internal_deletion_requests_router
 from app.api.v1.internal_otp import router as internal_otp_router
+from app.api.v1.internal_sessions import router as internal_sessions_router
 from app.api.v1.internal_users import router as internal_users_router
 from app.api.v1.public_deletion_page import router as public_deletion_page_router
 from app.api.v1.retired_password_auth import router as retired_password_auth_router
@@ -25,3 +26,4 @@ api_router.include_router(internal_users_router, prefix="/internal", tags=["inte
 api_router.include_router(internal_otp_router, prefix="/internal", tags=["internal-admin"])
 api_router.include_router(internal_deletion_requests_router, prefix="/internal", tags=["internal-admin"])
 api_router.include_router(internal_account_restrictions_router, prefix="/internal", tags=["internal-service"])
+api_router.include_router(internal_sessions_router, prefix="/internal", tags=["internal-service"])

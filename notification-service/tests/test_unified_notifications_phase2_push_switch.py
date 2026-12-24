@@ -98,17 +98,20 @@ class _Auth:
         return {"email": "recipient@example.invalid", "phone": None}
 
 
-def _settings(*, push: bool) -> Settings:
+def _settings(*, push: bool, session_check: bool | None = None) -> Settings:
+    # M-A Phase 1: push is delivered only with DEVICE_REGISTRATION_SESSION_CHECK_ENABLED on as well; "on" here
+    # means both, unless a test sets `session_check` itself.
     return Settings(
         FRONTEND_BASE_URL="https://app.example.com",
         NOTIFICATION_RETRY_BACKOFF_SECONDS=_BACKOFF,
         NOTIFICATIONS_PUSH_ENABLED=push,
+        DEVICE_REGISTRATION_SESSION_CHECK_ENABLED=push if session_check is None else session_check,
     )
 
 
-def _rules_engine(session, *, push: bool) -> RulesEngineService:
+def _rules_engine(session, *, push: bool, session_check: bool | None = None) -> RulesEngineService:
     return RulesEngineService(
-        settings=_settings(push=push),
+        settings=_settings(push=push, session_check=session_check),
         rule_repo=NotificationRuleRepository(session),
         template_repo=NotificationTemplateRepository(session),
         template_version_repo=NotificationTemplateVersionRepository(session),
@@ -118,9 +121,11 @@ def _rules_engine(session, *, push: bool) -> RulesEngineService:
     )
 
 
-def _dispatcher(session, *, push: bool, push_provider: _Push, email: _Email | None = None) -> DeliveryDispatchService:
+def _dispatcher(
+    session, *, push: bool, push_provider: _Push, email: _Email | None = None, session_check: bool | None = None
+) -> DeliveryDispatchService:
     return DeliveryDispatchService(
-        settings=_settings(push=push),
+        settings=_settings(push=push, session_check=session_check),
         delivery_repo=NotificationDeliveryRepository(session),
         version_repo=NotificationTemplateVersionRepository(session),
         auth_client=_Auth(),
@@ -647,6 +652,7 @@ async def test_off_retry_endpoint_answers_409_and_leaves_the_push_failed(monkeyp
 
 async def test_on_retry_endpoint_requeues_a_failed_push(monkeypatch, run_tag, retry_cleanup):
     monkeypatch.setattr(deps.settings, "notifications_push_enabled", True)
+    monkeypatch.setattr(deps.settings, "device_registration_session_check_enabled", True)
     delivery_id, _ = await _commit_failed_push(run_tag)
 
     with TestClient(fastapi_app) as client:
@@ -658,3 +664,46 @@ async def test_on_retry_endpoint_requeues_a_failed_push(monkeypatch, run_tag, re
     assert (after["status"], after["attempts"], after["last_error"], after["failed_at"]) == (
         DeliveryStatus.PENDING, 0, None, None
     )
+
+
+# --- M-A Phase 1: NOTIFICATIONS_PUSH_ENABLED alone does not start push ------------------------------------------
+
+
+async def test_push_switch_without_the_session_check_writes_push_rows_suppressed(db_session):
+    key = f"ma_off_{uuid.uuid4().hex[:8]}"
+    await _seed_event_rule(db_session, key)
+    user_id = uuid.uuid4()
+    await _device(db_session, user_id, Platform.ANDROID)
+
+    await _rules_engine(db_session, push=True, session_check=False).handle_event(_event(user_id))
+
+    rows = await _rows(db_session, user_id, key)
+    assert [(r.status, r.last_error) for r in rows[Channel.PUSH]] == [(DeliveryStatus.SUPPRESSED, PUSH_DISABLED_REASON)]
+    for channel in (Channel.EMAIL, Channel.IN_APP):
+        assert [r.status for r in rows[channel]] == [DeliveryStatus.PENDING]
+
+
+async def test_push_switch_without_the_session_check_never_calls_a_provider(db_session):
+    delivery, _ = await _pending_push(db_session)
+    provider = _Push()
+
+    await _dispatcher(db_session, push=True, session_check=False, push_provider=provider).dispatch_batch(
+        channel=Channel.PUSH, limit=1
+    )
+
+    await db_session.refresh(delivery)
+    assert provider.calls == 0
+    assert (delivery.status, delivery.last_error) == (DeliveryStatus.SUPPRESSED, PUSH_DISABLED_REASON)
+
+
+async def test_push_switch_without_the_session_check_refuses_an_admin_retry(monkeypatch, run_tag, retry_cleanup):
+    monkeypatch.setattr(deps.settings, "notifications_push_enabled", True)
+    monkeypatch.setattr(deps.settings, "device_registration_session_check_enabled", False)
+    delivery_id, _ = await _commit_failed_push(run_tag)
+    before = await _committed_snapshot(delivery_id)
+
+    with TestClient(fastapi_app) as client:
+        response = client.post(f"/api/v1/internal/deliveries/{delivery_id}/retry", headers=_admin_headers())
+
+    assert response.status_code == 409
+    assert await _committed_snapshot(delivery_id) == before

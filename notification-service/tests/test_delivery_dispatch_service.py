@@ -63,7 +63,7 @@ class _FakePushProvider:
 def _settings() -> Settings:
     # Push switched on: these tests cover push delivery itself. The switch (off by default) is tested in
     # test_unified_notifications_phase2_push_switch.py; email and in-app ignore it.
-    return Settings(NOTIFICATION_RETRY_BACKOFF_SECONDS=[0, 60, 300, 1800, 7200], NOTIFICATIONS_PUSH_ENABLED=True)
+    return Settings(NOTIFICATION_RETRY_BACKOFF_SECONDS=[0, 60, 300, 1800, 7200], NOTIFICATIONS_PUSH_ENABLED=True, DEVICE_REGISTRATION_SESSION_CHECK_ENABLED=True)
 
 
 async def _make_pending_delivery(db_session) -> NotificationDelivery:

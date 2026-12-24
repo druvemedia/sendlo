@@ -70,7 +70,7 @@ async def _seed_workflow_failed_rule(db_session, *, channels=None) -> None:
 def _service(db_session) -> RulesEngineService:
     return RulesEngineService(
         # Push switched on: the PUSH fan-out tests below cover queueing itself (the switch: phase2_push_switch).
-        settings=Settings(FRONTEND_BASE_URL="https://app.example.com", NOTIFICATIONS_PUSH_ENABLED=True),
+        settings=Settings(FRONTEND_BASE_URL="https://app.example.com", NOTIFICATIONS_PUSH_ENABLED=True, DEVICE_REGISTRATION_SESSION_CHECK_ENABLED=True),
         rule_repo=NotificationRuleRepository(db_session),
         template_repo=NotificationTemplateRepository(db_session),
         template_version_repo=NotificationTemplateVersionRepository(db_session),

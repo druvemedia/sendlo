@@ -6,10 +6,11 @@ import hashlib
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.session import Session
+from app.models.user import User
 
 
 def hash_refresh_token(raw_token: str) -> str:
@@ -68,6 +69,31 @@ class SessionRepository:
 
     async def get_by_id(self, session_id: uuid.UUID) -> Session | None:
         return await self._session.get(Session, session_id)
+
+    async def is_active_for_user(self, session_id: uuid.UUID, user_id: uuid.UUID) -> bool:
+        """True only if `session_id` belongs to `user_id`, is not revoked, has
+        not expired, and the account may still sign in (active, not deleted,
+        no deletion request) — the same account test as sign-in and refresh.
+
+        Used by `POST /internal/sessions/status` so a peer service can refuse
+        work for an access token whose session was ended (logout, "sign out
+        everywhere", phone change, recovery, refresh-token reuse) before the
+        token itself expires. One indexed lookup; reads, never writes.
+        """
+        stmt = (
+            select(Session.id)
+            .join(User, User.id == Session.user_id)
+            .where(
+                Session.id == session_id,
+                Session.user_id == user_id,
+                Session.revoked_at.is_(None),
+                Session.expires_at > func.now(),
+                User.is_active.is_(True),
+                User.deleted_at.is_(None),
+                User.deletion_requested_at.is_(None),
+            )
+        )
+        return (await self._session.scalar(stmt)) is not None
 
     async def get_active_by_refresh_token_hash(self, refresh_token_hash: str) -> Session | None:
         """Used by `/auth/refresh`: the presented token must match a live, unrevoked session."""

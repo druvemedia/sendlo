@@ -114,6 +114,16 @@ class Settings(BaseServiceSettings):
     # unaffected. On: push behaves exactly as before.
     notifications_push_enabled: bool = Field(default=False, alias="NOTIFICATIONS_PUSH_ENABLED")
 
+    # M-A Phase 1: `POST /notifications/device-tokens` asks auth-service whether the access token's session
+    # (`sid`) is still active, once before any write and again after the row is written but before it is
+    # committed; an ended session answers 401 `SESSION_INACTIVE` and nothing is stored, and auth-service
+    # unreachable answers 503 (fail closed). Off by default. Push delivery also needs this switch: see
+    # `push_delivery_enabled`. GET and DELETE `/device-tokens` never call auth-service, so sign-out clean-up
+    # keeps working while auth-service is down. docs/notifications/PUSH_SESSION_VALIDATION.md.
+    device_registration_session_check_enabled: bool = Field(
+        default=False, alias="DEVICE_REGISTRATION_SESSION_CHECK_ENABLED"
+    )
+
     # R2: real-time in-app notification signals (`app/services/notification_realtime.py`). OFF by default. While
     # off: `POST /notifications/realtime/ticket` answers 404, the stream refuses every connection, and nothing is
     # published (no Redis connection is opened for it). REST stays the source of truth and polling keeps working
@@ -221,6 +231,20 @@ class Settings(BaseServiceSettings):
     notification_retention_poll_interval_seconds: int = Field(
         default=3600, ge=60, alias="NOTIFICATION_RETENTION_POLL_INTERVAL_SECONDS"
     )
+
+    @property
+    def push_delivery_enabled(self) -> bool:
+        """M-A Phase 1: push is delivered only while BOTH `NOTIFICATIONS_PUSH_ENABLED` and
+        `DEVICE_REGISTRATION_SESSION_CHECK_ENABLED` are on. Without the session check a device whose session
+        was ended could register its token again within the access token's lifetime and keep receiving pushes,
+        so `NOTIFICATIONS_PUSH_ENABLED=true` on its own behaves exactly like off (and is logged as an error at
+        start-up, `push_switch_misconfigured`). Every place that decides whether to send push reads this, never
+        `notifications_push_enabled` directly."""
+        return self.notifications_push_enabled and self.device_registration_session_check_enabled
+
+    @property
+    def push_requested_without_session_check(self) -> bool:
+        return self.notifications_push_enabled and not self.device_registration_session_check_enabled
 
     @property
     def email_link_extra_origins(self) -> tuple[str, ...]:
