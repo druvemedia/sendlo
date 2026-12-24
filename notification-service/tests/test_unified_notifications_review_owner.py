@@ -82,7 +82,7 @@ from sendlo_shared.exceptions import ValidationException
 from sendlo_shared.rabbitmq import RabbitMQClient
 
 SETTINGS = Settings(FRONTEND_BASE_URL="https://app.example.com")
-PUSH_ON = Settings(FRONTEND_BASE_URL="https://app.example.com", NOTIFICATIONS_PUSH_ENABLED=True)
+PUSH_ON = Settings(FRONTEND_BASE_URL="https://app.example.com", NOTIFICATIONS_PUSH_ENABLED=True, DEVICE_REGISTRATION_SESSION_CHECK_ENABLED=True)
 
 PF_SOURCE, RC_SOURCE = "review.private_feedback_submitted", "review.review_collected"
 PF_KEY = "review_private_feedback_received"  # in-app, one per feedback record

@@ -226,7 +226,7 @@ async def test_push_dispatch_passes_the_device_environment_and_stamps_last_used(
     await db_session.flush()
     push = _RecordingPush()
     service = DeliveryDispatchService(
-        settings=Settings(NOTIFICATIONS_PUSH_ENABLED=True), delivery_repo=NotificationDeliveryRepository(db_session),
+        settings=Settings(NOTIFICATIONS_PUSH_ENABLED=True, DEVICE_REGISTRATION_SESSION_CHECK_ENABLED=True), delivery_repo=NotificationDeliveryRepository(db_session),
         version_repo=NotificationTemplateVersionRepository(db_session), auth_client=None, email_provider=None,
         in_app_provider=DatabaseInAppProvider(in_app_repo=InAppNotificationRepository(db_session)),
         device_token_repo=DeviceTokenRepository(db_session), push_providers={Platform.IOS: push},

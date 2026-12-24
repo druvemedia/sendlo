@@ -637,7 +637,7 @@ Source: [`instagram-service/app/core/config.py`](../../instagram-service/app/cor
 | `FOLLOW_GATE_DEFAULT_MAX_RETRIES` | int | `5` |  | **no** |
 | `FOLLOW_GATE_DEFAULT_TIMEOUT_HOURS` | int | `24` |  | **no** |
 
-### `notification-service` — 50 service-specific settings (1 absent from `.env.example`)
+### `notification-service` — 61 service-specific settings (1 absent from `.env.example`)
 
 Source: [`notification-service/app/core/config.py`](../../notification-service/app/core/config.py) (each field's comment there explains what it controls).
 
@@ -671,6 +671,8 @@ Source: [`notification-service/app/core/config.py`](../../notification-service/a
 | `VAPID_PUBLIC_KEY` | str | `""` |  | yes |
 | `VAPID_PRIVATE_KEY` | str | *(empty)* | yes | yes |
 | `VAPID_SUBJECT` | str | `""` |  | yes |
+| `NOTIFICATIONS_PUSH_ENABLED` | bool | `false` |  | yes |
+| `DEVICE_REGISTRATION_SESSION_CHECK_ENABLED` | bool | `false` |  | yes |
 | `PAYMENT_SERVICE_URL` | str | `"http://payment-service:8000"` |  | yes |
 | `USAGE_SERVICE_URL` | str | `"http://usage-service:8000"` |  | yes |
 | `INSTAGRAM_SERVICE_URL` | str | `"http://instagram-service:8000"` |  | yes |

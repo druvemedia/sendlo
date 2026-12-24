@@ -13,9 +13,15 @@ Unified Notifications Phase 0:
 - `invalidate_all_for_user` runs when auth-service reports that every
   session of the user was revoked (`auth.security_event`).
 Logs carry ids and counts only, never a token, its hash or the credential.
+
+M-A Phase 1: registration runs under the user's device-token lock
+(`DeviceTokenRepository.lock_user`, also taken by `invalidate_all_for_user`)
+and calls `before_commit` (the route's second session check) after the row
+is written and before the caller commits.
 """
 
 import uuid
+from collections.abc import Awaitable, Callable
 
 from app.core.config import Settings
 from app.core.device_token_hash import token_hash
@@ -36,7 +42,11 @@ class DeviceTokenService:
     async def register(
         self, *, user_id: uuid.UUID, platform: Platform, device_id: str, credential: dict,
         apns_environment: str | None = None, app_version: str | None = None,
+        before_commit: Callable[[], Awaitable[None]] | None = None,
     ) -> DeviceToken:
+        """Lock, write, then `before_commit`. If `before_commit` raises, the caller's transaction must roll
+        back (the route's `get_db` does), so nothing written here survives."""
+        await self._device_tokens.lock_user(user_id)
         token, invalidated_elsewhere = await self._device_tokens.register(
             user_id=user_id, platform=platform, device_id=device_id, credential=credential,
             token_hash=token_hash(platform, credential), apns_environment=apns_environment, app_version=app_version,
@@ -46,6 +56,8 @@ class DeviceTokenService:
             removed_over_cap = await self._device_tokens.enforce_device_cap(
                 user_id=user_id, max_devices=self._settings.notification_max_devices_per_user, keep_id=token.id
             )
+        if before_commit is not None:
+            await before_commit()
         if invalidated_elsewhere or removed_over_cap:
             logger.info(
                 "device_token_service.registered",

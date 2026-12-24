@@ -12,22 +12,26 @@ enforced again at the repository query level
 import uuid
 
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
     get_current_user_id,
     get_device_token_service,
     get_in_app_notification_service,
     get_notification_preference_service,
+    get_registration_session_guard,
     get_unrestricted_user_id,
     limit_device_registration,
 )
 from app.core.notification_categories import NotificationGroup
+from app.db.session import get_db
 from app.schemas.device_token import DeviceTokenResponse, RegisterDeviceTokenRequest
 from app.schemas.in_app_notification import InAppNotificationResponse, MarkAllReadResponse, UnreadCountResponse
 from app.schemas.notification_preference import NotificationPreferenceResponse, NotificationPreferenceUpdateRequest
 from app.services.device_token_service import DeviceTokenService
 from app.services.in_app_notification_service import InAppNotificationService
 from app.services.notification_preference_service import NotificationPreferenceService
+from app.services.session_validation import RegistrationSessionGuard
 from sendlo_shared.responses import ResponseMetadata, success_response
 
 router = APIRouter()
@@ -113,14 +117,22 @@ async def list_device_tokens(
 async def register_device_token(
     payload: RegisterDeviceTokenRequest,
     user_id: uuid.UUID = Depends(get_unrestricted_user_id),
+    session_guard: RegistrationSessionGuard = Depends(get_registration_session_guard),
     service: DeviceTokenService = Depends(get_device_token_service),
+    db: AsyncSession = Depends(get_db),
 ) -> dict:
     # Unified Notifications Phase 0: platform, device_id and the credential shape are validated by
     # `RegisterDeviceTokenRequest` (422 on anything else).
+    # M-A Phase 1: `session_guard` already checked the session once, before anything was written. The
+    # service writes under the user's device-token lock and then runs the second check; an ended session
+    # (401 SESSION_INACTIVE) or auth-service unavailable (503) raises there and `get_db` rolls the write
+    # back. Committed here, so a 200 means the row is stored.
     token = await service.register(
         user_id=user_id, platform=payload.platform, device_id=payload.device_id, credential=payload.credential,
         apns_environment=payload.apns_environment, app_version=payload.app_version,
+        before_commit=lambda: session_guard.require_active(stage="before_commit"),
     )
+    await db.commit()
     return success_response(
         data=DeviceTokenResponse.model_validate(token).model_dump(mode="json"), message="Device token registered"
     )

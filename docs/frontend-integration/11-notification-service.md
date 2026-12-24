@@ -244,6 +244,18 @@ type DeviceCredential =
 > recently seen is removed first. When every session of a user is revoked (`SESSIONS_REVOKED`, phone
 > change), all their devices are switched off; register again on the next launch.
 
+> **Session check (M-A Phase 1, 2026-12-24; off until `DEVICE_REGISTRATION_SESSION_CHECK_ENABLED` is
+> turned on).** Registration is then accepted only while the sign-in session behind the access token is
+> still active. Nothing is stored when it answers:
+> - **401** `SESSION_INACTIVE`: the session has ended (logout, sign out everywhere, a phone change made on
+>   another device, recovery, refresh-token reuse). Handle it like any `401`: refresh; the refresh of an
+>   ended session fails, so sign out. Don't retry the registration with the same access token.
+> - **503** `TEMPORARILY_UNAVAILABLE`: the server could not confirm the session. Retry at the next launch
+>   or foreground.
+>
+> `GET` and `DELETE /notifications/device-tokens` never depend on this check, so the sign-out clean-up
+> keeps working.
+
 Re-registering the same `(your JWT's user, device_id)` **upserts in place** — call this again whenever a
 token rotates (APNs/FCM tokens do rotate) rather than trying to delete-then-recreate; the server also
 auto-revalidates a previously-invalidated token on re-registration (see "why a token stops working"

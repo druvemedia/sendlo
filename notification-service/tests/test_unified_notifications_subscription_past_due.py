@@ -56,7 +56,7 @@ from app.workers.notification_event_consumer import ROUTING_KEYS
 from sendlo_shared.event_bus import EVENT_REGISTRY, SubscriptionPastDueEvent
 
 SETTINGS = Settings(FRONTEND_BASE_URL="https://app.example.com")
-PUSH_ON = Settings(FRONTEND_BASE_URL="https://app.example.com", NOTIFICATIONS_PUSH_ENABLED=True)
+PUSH_ON = Settings(FRONTEND_BASE_URL="https://app.example.com", NOTIFICATIONS_PUSH_ENABLED=True, DEVICE_REGISTRATION_SESSION_CHECK_ENABLED=True)
 KEY = "subscription_past_due"
 SOURCE = "subscription.past_due"
 SPEC_PATH = Path(__file__).resolve().parents[2] / "docs" / "notifications" / "activation" / "subscription_past_due.json"

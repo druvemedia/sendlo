@@ -139,7 +139,7 @@ async def _seed(run_tag: str, channel: Channel, n: int, *, with_device: bool = F
 def _patch_factory(monkeypatch, *, email: _Email, push: _Push | None = None) -> None:
     def factory(session):
         return DeliveryDispatchService(
-            settings=Settings(NOTIFICATION_RETRY_BACKOFF_SECONDS=[0, 60, 300, 1800, 7200], NOTIFICATIONS_PUSH_ENABLED=True),
+            settings=Settings(NOTIFICATION_RETRY_BACKOFF_SECONDS=[0, 60, 300, 1800, 7200], NOTIFICATIONS_PUSH_ENABLED=True, DEVICE_REGISTRATION_SESSION_CHECK_ENABLED=True),
             delivery_repo=NotificationDeliveryRepository(session),
             version_repo=NotificationTemplateVersionRepository(session),
             auth_client=_Auth(), email_provider=email,

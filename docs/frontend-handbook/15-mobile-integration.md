@@ -405,6 +405,11 @@ Other rules:
 - Android: create the notification channel `sendlo_default` (server `FCM_ANDROID_CHANNEL_ID`); pushes
   are sent to it with high priority.
 - Re-register on every launch/foreground: it's an upsert keyed on `(user, device_id)`.
+- Once the server's session check is on (`DEVICE_REGISTRATION_SESSION_CHECK_ENABLED`, M-A Phase 1, off by
+  default), registration answers `401 SESSION_INACTIVE` for a session that has ended (refresh, and sign out
+  when the refresh fails) and `503 TEMPORARILY_UNAVAILABLE` when it cannot confirm the session (retry at the
+  next launch or foreground). Nothing is stored in either case; `GET` and `DELETE` are never checked. See
+  [integration ch11](../frontend-integration/11-notification-service.md).
 - **On logout, call `DELETE /notifications/device-tokens/{id}` before `POST /auth/logout`** (find `{id}`
   with `GET /notifications/device-tokens` by your `device_id` if you did not keep it). The delete
   needs a valid access token, and auth-service's logout does not touch device tokens. Skipping this keeps
@@ -436,6 +441,8 @@ What to do in the app:
 - Don't treat a successful `revoke-all` on device A as an instant kick on device B. B is signed out at its
   next refresh, up to `expires_in` seconds later.
 - A `401` from `/auth/refresh` is terminal for any reason. Hard-logout (§4.9).
+- Exception: once notification-service's session check is on, push registration is refused at once for an
+  ended session (`401 SESSION_INACTIVE`, §15.9), even while its access token is still valid.
 
 ## 15.11 Rate limits and `429` on mobile networks
 

@@ -14,10 +14,17 @@ from app.api.router import api_router
 from app.core.config import get_settings
 from app.db.session import database
 from sendlo_shared.app_factory import create_app
-from sendlo_shared.logging import configure_logging
+from sendlo_shared.logging import configure_logging, get_logger
 
 settings = get_settings()
 configure_logging(settings.service_name, settings.log_level)
+
+if settings.push_requested_without_session_check:
+    # M-A Phase 1: push stays off until DEVICE_REGISTRATION_SESSION_CHECK_ENABLED is on too (`push_delivery_enabled`).
+    get_logger("notification-service.main").error(
+        "push_switch_misconfigured",
+        extra={"reason": "NOTIFICATIONS_PUSH_ENABLED is on but DEVICE_REGISTRATION_SESSION_CHECK_ENABLED is off; push stays off"},
+    )
 
 
 @asynccontextmanager

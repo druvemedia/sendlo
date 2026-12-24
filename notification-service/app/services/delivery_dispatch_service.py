@@ -146,7 +146,7 @@ class DeliveryDispatchService:
         # Unified Notifications Phase 2 (E1): with push switched off, a PUSH row that is still PENDING (written
         # before the switch went off, or reset by an admin retry) is suppressed here, before any token or provider
         # is touched. Not an attempt, and terminal: it is never sent later.
-        if delivery.channel == Channel.PUSH and not self._settings.notifications_push_enabled:
+        if delivery.channel == Channel.PUSH and not self._settings.push_delivery_enabled:
             delivery.status = DeliveryStatus.SUPPRESSED
             delivery.last_error = PUSH_DISABLED_REASON
             delivery.next_retry_at = None

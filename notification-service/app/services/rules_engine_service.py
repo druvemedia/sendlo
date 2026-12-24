@@ -335,7 +335,7 @@ class RulesEngineService:
             # Unified Notifications Phase 2 (E1): push switched off (`NOTIFICATIONS_PUSH_ENABLED`) -> every PUSH row
             # is written SUPPRESSED with the reason, whatever the tier (MANDATORY too), so nothing is queued. The
             # rows are still written: redelivery stays deduplicated, and switching push on later sends no backlog.
-            push_disabled = not self._settings.notifications_push_enabled
+            push_disabled = not self._settings.push_delivery_enabled
             for device_token in device_tokens:
                 delivery = NotificationDelivery(
                     notification_key=rule_notification_key,

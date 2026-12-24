@@ -241,7 +241,7 @@ async def _pending(session, channel: Channel, *, attempts: int = 0) -> Notificat
 
 def _dispatcher(session, push: _Push | None = None) -> DeliveryDispatchService:
     return DeliveryDispatchService(
-        settings=Settings(_env_file=None, NOTIFICATION_RETRY_BACKOFF_SECONDS=_BACKOFF, NOTIFICATIONS_PUSH_ENABLED=True),
+        settings=Settings(_env_file=None, NOTIFICATION_RETRY_BACKOFF_SECONDS=_BACKOFF, NOTIFICATIONS_PUSH_ENABLED=True, DEVICE_REGISTRATION_SESSION_CHECK_ENABLED=True),
         delivery_repo=NotificationDeliveryRepository(session),
         version_repo=NotificationTemplateVersionRepository(session),
         auth_client=_Auth(), email_provider=_provider(),
