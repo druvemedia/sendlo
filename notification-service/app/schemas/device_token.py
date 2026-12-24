@@ -107,8 +107,10 @@ class RegisterDeviceTokenRequest(BaseModel):
     platform: Platform
     device_id: str = Field(min_length=1, max_length=255)
     credential: dict
-    # IOS only: which APNs environment issued the token. "sandbox" for development / dev-client
-    # builds, "production" for TestFlight and App Store builds. Omitted → server default.
+    # IOS only: which APNs environment issued the token, from the aps-environment of the profile the
+    # app was signed with. "production" for EAS internal builds (development client and preview, ad
+    # hoc), TestFlight and App Store; "sandbox" only for a local debug build signed with a development
+    # profile. Omitted → server default (APNS_USE_SANDBOX).
     apns_environment: Literal["sandbox", "production"] | None = None
     app_version: str | None = Field(default=None, max_length=32)
 
