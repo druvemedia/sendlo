@@ -37,6 +37,7 @@ from collections import defaultdict
 from sqlalchemy import exists, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.log_privacy import install_log_privacy
 from app.models.automation_settings import GmbAutomationSettings
 from app.models.enums import (
     OPEN_OCCURRENCE_STATUSES,
@@ -169,6 +170,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--details", action="store_true", help="list the id of every item")
     args = parser.parse_args()
+    install_log_privacy()  # a crash prints its traceback without values
     print(json.dumps(asyncio.run(run(details=args.details)), indent=2))
 
 

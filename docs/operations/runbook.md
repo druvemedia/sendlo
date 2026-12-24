@@ -1115,6 +1115,101 @@ record; it cannot be requeued or recovered. An event past its time is not delive
 All three fields are required. `null` returns to the environment's default, `0` turns that limit off. A change applies
 to the next reply and is logged with your admin user id as `whatsapp_send_limits.changed`.
 
+### 5.11 WhatsApp: Graph API version
+
+The version is part of one setting of whatsapp-service, `WHATSAPP_GRAPH_API_BASE_URL`; every WhatsApp call uses it.
+Code default: `https://graph.facebook.com/v25.0`
+([valid until 29 July 2028](https://developers.facebook.com/docs/graph-api/changelog/versions/); v21.0 ends on
+21 January 2027).
+
+**A value in `.env` wins over the code default.** `.env` files made from the earlier `.env.example` name v21.0, so
+deploying new code does not change the version there: edit the value as part of the approved release. Always keep a
+version in the URL. Without one, Meta uses the version set in the app dashboard.
+
+**Check the value in use** (prints no secret):
+
+```bash
+docker compose exec whatsapp-service python -c "from app.core.config import get_settings as s; print(s().whatsapp_graph_api_base_url)"
+docker compose exec whatsapp-outbound-worker python -c "from app.core.config import get_settings as s; print(s().whatsapp_graph_api_base_url)"
+```
+
+This shows what the container is configured with.
+
+**Before the release:** Meta allows an older version only if the app
+[has already called it](https://developers.facebook.com/docs/graph-api/guides/versioning/). Make one approved read-only
+call with v24.0 using Sendlo's Meta app, otherwise the rollback below may be refused.
+
+**Roll back to v24.0** (needs approval, like any production change):
+
+1. Set `WHATSAPP_GRAPH_API_BASE_URL=https://graph.facebook.com/v24.0` in `whatsapp-service/.env`.
+2. Recreate the three containers that read this file, with the Compose files this host normally uses.
+   `docker compose restart` is not enough, because it does not read `.env` again:
+
+   ```bash
+   docker compose up -d --no-deps --no-build --force-recreate whatsapp-service whatsapp-inbound-consumer whatsapp-outbound-worker
+   ```
+
+3. Check the value as above, send one test message, and watch for new `whatsapp_api.error` lines.
+
+This changes configuration only: no migration to undo, no image to rebuild, and customers do not reconnect. Do not go
+back to v21.0: after 21 January 2027 Meta answers it with a later version. Instagram has its own setting
+(`META_GRAPH_API_BASE_URL` in instagram-service), so leave it alone.
+
+### 5.12 Instagram: Graph API version
+
+The version is part of one setting of instagram-service, `META_GRAPH_API_BASE_URL`; every versioned Instagram call uses
+it. Code default: `https://graph.instagram.com/v25.0`.
+
+- **Keep the host.** Sendlo uses Instagram Login, and Meta serves that
+  [only on `graph.instagram.com`](https://developers.facebook.com/docs/instagram-platform/overview/).
+  `graph.facebook.com` is for Facebook tokens, which Sendlo does not have.
+- **No version applies to login and tokens:** `www.instagram.com/oauth/authorize`, `api.instagram.com/oauth/access_token`
+  and `graph.instagram.com/access_token` and `/refresh_access_token` have none in Meta's documentation. Leave
+  `META_GRAPH_API_HOST`, `META_TOKEN_EXCHANGE_BASE_URL` and `META_OAUTH_DIALOG_BASE_URL` as they are.
+- **A value in `.env` wins over the code default.** `.env` files made from the earlier `.env.example` name v21.0, so
+  deploying new code does not change the version there: edit the value as part of the approved release.
+
+**Check the value in use** (prints no secret; repeat with the workers, for example `workflow-worker`):
+
+```bash
+docker compose exec instagram-service python -c "from app.core.config import get_settings as s; print(s().meta_graph_api_base_url)"
+```
+
+**What is verified (24 December 2026).** Meta's Graph API changelogs for v22.0 to v25.0 and its Instagram changelog name
+no change to a call Sendlo makes. The code is tested against simulated answers only, never against Meta. Not settled by
+Meta's documentation, so check these with a test account before the release, on v21.0 or v24.0 first and then v25.0:
+
+| Check | Why |
+|---|---|
+| Any call with v25.0 | [Meta's version table](https://developers.facebook.com/docs/graph-api/changelog/versions/) (v21.0 until 21 January 2027, v25.0 until 29 July 2028) does not say that it covers `graph.instagram.com`. |
+| Connect: username and account type are stored | Meta's example for `/me` wraps the fields in a `data` list. Sendlo reads them at the top level. |
+| Connect: the code is exchanged for a token | Meta's example wraps this answer in a `data` list too. It has no version, so v25.0 does not change it. |
+| Disconnect removes the webhook subscription | `DELETE /me/subscribed_apps` is not on Meta's Instagram webhook page. |
+| Media sync loads a second page, with captions and Reels | `after` and `limit` are not described for `/me/media`; `caption` and `media_product_type` are listed for Facebook Login only. |
+| Follow check, before and after the user writes | Meta gives no error code for missing consent; Sendlo recognises the message text. |
+
+`media_url` can be missing on every version since 30 July 2026 (for example, copyrighted audio); it is stored as empty.
+
+**Roll back to v24.0** (needs approval, like any production change). Meta allows an older version only if the app
+[has already called it](https://developers.facebook.com/docs/graph-api/guides/versioning/), so make one approved
+read-only call with v24.0 before the release.
+
+1. Set `META_GRAPH_API_BASE_URL=https://graph.instagram.com/v24.0` in `instagram-service/.env`.
+2. Recreate the ten containers that read this file, with the Compose files this host normally uses.
+   `docker compose restart` is not enough, because it does not read `.env` again:
+
+   ```bash
+   docker compose up -d --no-deps --no-build --force-recreate \
+     instagram-service automation-matched-consumer workflow-definition-consumer dm-delivery-worker \
+     watermark-cache-consumer workflow-worker workflow-interaction-consumer token-refresh-worker \
+     profile-refresh-worker media-url-refresh-worker
+   ```
+
+3. Check the value as above, comment on a test post to trigger one automation, and watch for new `graph_api.error` lines.
+
+This changes configuration only: no migration to undo, no image to rebuild, and customers do not reconnect. WhatsApp has
+its own setting (§5.11).
+
 ## 6. Cross-cutting behaviour on-call should know
 
 ### 6.1 Request IDs and logs
@@ -1189,4 +1284,6 @@ to the next reply and is logged with your admin user id as `whatsapp_send_limits
 | A GMB description fix stays `UNKNOWN` / `ACCEPTED_PENDING_GOOGLE` | Expected while Google decides (§5.2). Check `gmb-fix-worker` logs for the fix id; never re-send it by hand. |
 | All authenticated calls to one service return 401 | That service's `JWT_*` settings differ from auth-service's ([configuration reference §3](configuration-reference.md#3-settings-that-must-agree-across-services)). |
 | Every admin action against one service returns 401 | `ADMIN_SERVICE_CREDENTIAL` mismatch between admin-service and that service. |
+| A log line shows a database error without its values, or `wam_…` / `fp_…` instead of an id | Intended: bound values, rows and message ids are customer data. Start from the internal id on the line (`event_id`, `request_id`), the `sqlstate`, table and constraint. webhook-service and payment-service write `fp_…` in the log field `fingerprint_ref`, which replaces the earlier field `fingerprint` (the full value): change saved log searches and alerts, and search both names while older logs are kept. `fp_` is followed by the first 16 characters of `webhook.events.payload_fingerprint` or `payment.webhook_events.payload_fingerprint` (`LIKE '<16 characters>%'`). `wam_` is the same reference to a Meta message id (WhatsApp or Instagram) in every service; whatsapp-service writes it in `wa_message_ref`, which replaces `wa_message_id`, and webhook-service in `whatsapp_message_id`, `meta_message_id` and `postback_mid`. It is followed by the first 16 characters of the id's SHA-256, for WhatsApp: `left(encode(sha256(convert_to(wa_message_id, 'UTF8')), 'hex'), 16)`, limited to a time range because no index covers it. |
+| An exception in a log has a traceback but no text, or `last_error` / the error of a failed workflow step is only a type and a place (`KeyError at send_dm_executor.py:81`) | Intended: the text of an unexpected exception can quote a customer's message, so it is not logged, stored or published. Look at that line of the code; `[Errno …]`, `status_code=`, `sqlstate=` and similar codes are kept. A refused connection no longer names the host: take it from the failing line and the service's configuration. Errors that Sendlo words itself, such as a disconnected account or an answer from Meta, are kept as text. |
 | `/health` 200 but `data.status: degraded` | Look at `data.dependencies`. Container health will still say healthy (§5). |

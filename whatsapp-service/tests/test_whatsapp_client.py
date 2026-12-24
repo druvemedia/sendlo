@@ -17,7 +17,7 @@ from app.core.config import Settings
 from app.services.whatsapp_client import WhatsAppClient, WhatsAppCredentialsInvalidError
 from sendlo_shared.exceptions import ExternalServiceException
 
-_BASE_URL = "https://graph.facebook.com/v21.0"
+_BASE_URL = Settings.model_fields["whatsapp_graph_api_base_url"].default
 _PHONE_NUMBER_ID = "123456789"
 _URL = f"{_BASE_URL}/{_PHONE_NUMBER_ID}"
 

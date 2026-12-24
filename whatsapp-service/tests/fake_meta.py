@@ -1,6 +1,7 @@
 """A small stand-in for Meta's Graph API behind the REAL `WhatsAppClient`: it remembers tokens, WABAs, phone numbers and
 app subscriptions, and records every call. Shapes follow Meta's documentation; it was never compared with live answers."""
 
+import re
 from urllib.parse import parse_qs
 
 import httpx
@@ -38,10 +39,11 @@ class FakeMeta:
         self.tokens[token] = {"app_id": app_id, "is_valid": True, "scopes": list(scopes), **token_data}
 
     def client(self, **settings) -> WhatsAppClient:
+        configured = managed_settings(**settings)
         return WhatsAppClient(
-            managed_settings(**settings),
+            configured,
             http_client=httpx.AsyncClient(
-                base_url="https://graph.test/v21.0", transport=httpx.MockTransport(self._handle)
+                base_url=configured.whatsapp_graph_api_base_url, transport=httpx.MockTransport(self._handle)
             ),
         )
 
@@ -49,7 +51,7 @@ class FakeMeta:
         return sum(1 for m, path in self.calls if m == method and fragment in path)
 
     async def _handle(self, request: httpx.Request) -> httpx.Response:
-        path = request.url.path.removeprefix("/v21.0")
+        path = re.sub(r"^/v\d+\.\d+", "", request.url.path)
         self.calls.append((request.method, path))
         if self.on_call is not None:
             await self.on_call(request.method, path)

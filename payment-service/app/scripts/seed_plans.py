@@ -219,5 +219,5 @@ async def seed_plans() -> None:
 
 
 if __name__ == "__main__":
-    configure_logging("payment-service.seed_plans", "INFO")
+    configure_logging("payment-service.seed_plans", "INFO", protect_credentials=True)
     asyncio.run(seed_plans())

@@ -27,35 +27,43 @@ import httpx
 from app.core.config import Settings
 from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.logging import get_logger
+from sendlo_shared.logging.privacy import scrub
 
 logger = get_logger("whatsapp-service.whatsapp_client")
 
 # The bearer token is sent as an `Authorization` header (never a URL query
 # param, unlike some older Graph API examples) and `_log_error` never logs
 # headers at all — so, unlike instagram-service/gmb-service's clients, there
-# is nothing here that needs URL/header redaction.
+# is nothing here that needs URL/header redaction. Meta's answers do: see
+# `_meta_error`.
 _MAX_DIAGNOSTIC_LENGTH = 200
 
 
-def _safe_whatsapp_error_detail(response: httpx.Response) -> str:
+def _meta_error(response: httpx.Response, *, secrets: tuple[str, ...], texts: tuple[str, ...] = ()) -> dict | None:
+    """The `error` object of Meta's answer without what the request was made
+    with: Meta's free text can repeat the token, the customer's number and the
+    message. Scrubbed here, before anything is cut short: a part of a secret
+    would no longer be recognised. `None`: the answer isn't JSON."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    error = body.get("error", {}) if isinstance(body, dict) else {}
+    return scrub(error, secrets, texts) if isinstance(error, dict) else {}
+
+
+def _safe_whatsapp_error_detail(error: dict | None) -> str:
     """Meta's documented error shape is `{"error": {"code": ...,
     "message": ...}}` (same shape as every other Graph API product) —
     extracting just those two fields (and truncating) keeps a raised
     exception's message diagnostic without embedding the full raw response
-    body, which the shared exception handler would otherwise log verbatim
-    via `AppException.message`. Same extraction `_log_error` already does
-    for its own log line, reused here so a raised exception's message never
-    carries more than that log line does.
+    body. The message ends up in logs, in `last_error` and in API answers, so
+    `error` must come from `_meta_error`.
     """
-    try:
-        body = response.json()
-    except ValueError:
+    if error is None:
         return "non-JSON response"
-    meta_error = body.get("error", {}) if isinstance(body, dict) else {}
-    if not isinstance(meta_error, dict):
-        return "unexpected response shape"
-    code = meta_error.get("code", "unknown_error")
-    message = meta_error.get("message", "")
+    code = error.get("code", "unknown_error")
+    message = error.get("message", "")
     detail = f"{code}: {message}" if message else str(code)
     return detail[:_MAX_DIAGNOSTIC_LENGTH]
 
@@ -154,12 +162,8 @@ class WhatsAppClient:
     async def close(self) -> None:
         await self._http.aclose()
 
-    def _log_error(self, *, url: str, response: httpx.Response) -> None:
-        try:
-            body = response.json()
-        except ValueError:
-            body = {"raw_text": response.text}
-        meta_error = body.get("error", {}) if isinstance(body, dict) else {}
+    def _log_error(self, *, url: str, response: httpx.Response, error: dict | None) -> None:
+        meta_error = error or {}
         logger.error(
             "whatsapp_api.error",
             extra={
@@ -189,15 +193,16 @@ class WhatsAppClient:
             )
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            self._log_error(url=url, response=exc.response)
+            error = _meta_error(exc.response, secrets=(access_token,))
+            self._log_error(url=url, response=exc.response, error=error)
             if _is_credentials_rejection(exc.response):
                 raise WhatsAppCredentialsInvalidError(
                     f"WhatsApp credentials rejected (status={exc.response.status_code}): "
-                    f"{_safe_whatsapp_error_detail(exc.response)}"
+                    f"{_safe_whatsapp_error_detail(error)}"
                 ) from exc
             raise ExternalServiceException(
                 f"WhatsApp Cloud API request to {url} failed (status={exc.response.status_code}): "
-                f"{_safe_whatsapp_error_detail(exc.response)}"
+                f"{_safe_whatsapp_error_detail(error)}"
             ) from exc
         except httpx.HTTPError as exc:
             logger.error("whatsapp_api.transport_error", extra={"url": url, "error": str(exc)})
@@ -235,15 +240,16 @@ class WhatsAppClient:
             )
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            self._log_error(url=url, response=exc.response)
+            error = _meta_error(exc.response, secrets=(access_token, to), texts=(body,))
+            self._log_error(url=url, response=exc.response, error=error)
             if _is_credentials_rejection(exc.response):
                 raise WhatsAppCredentialsInvalidError(
                     f"WhatsApp credentials rejected (status={exc.response.status_code}): "
-                    f"{_safe_whatsapp_error_detail(exc.response)}"
+                    f"{_safe_whatsapp_error_detail(error)}"
                 ) from exc
             raise ExternalServiceException(
                 f"WhatsApp Cloud API request to {url} failed (status={exc.response.status_code}): "
-                f"{_safe_whatsapp_error_detail(exc.response)}"
+                f"{_safe_whatsapp_error_detail(error)}"
             ) from exc
         except httpx.HTTPError as exc:
             logger.error("whatsapp_api.transport_error", extra={"url": url, "error": str(exc)})

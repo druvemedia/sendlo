@@ -33,6 +33,7 @@ API-shape wrapper; this is where step authoring mistakes should surface).
 
 from app.core.free_tier import FREE_TIER_LIMITS
 from app.services.delivery_manager import DeliveryManager
+from app.services.exceptions import StepConfigError
 from app.services.variable_resolver import VariableResolver
 from app.services.workflow_context import WorkflowContext
 from sendlo_shared.exceptions import UsageLimitExceededException
@@ -46,11 +47,11 @@ ALLOWED_BUTTON_TYPES = {"web_url", "postback"}
 
 def _validate_buttons(buttons: list[dict]) -> None:
     if len(buttons) > MAX_BUTTONS:
-        raise ValueError(f"SEND_DM step config has {len(buttons)} buttons; Meta allows at most {MAX_BUTTONS}")
+        raise StepConfigError(f"SEND_DM step config has {len(buttons)} buttons; Meta allows at most {MAX_BUTTONS}")
     for button in buttons:
         button_type = button.get("type")
         if button_type not in ALLOWED_BUTTON_TYPES:
-            raise ValueError(f"SEND_DM step config has an unsupported button type: {button_type!r}")
+            raise StepConfigError(f"SEND_DM step config has an unsupported button type: {button_type!r}")
 
 
 class SendDMExecutor:
@@ -70,7 +71,7 @@ class SendDMExecutor:
     async def execute(self, context: WorkflowContext, step) -> None:
         template = step.config.get("message_template")
         if not template:
-            raise ValueError("SEND_DM step config is missing 'message_template'")
+            raise StepConfigError("SEND_DM step config is missing 'message_template'")
 
         buttons = step.config.get("buttons")
         if buttons:

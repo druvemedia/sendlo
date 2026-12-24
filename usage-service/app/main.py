@@ -20,7 +20,7 @@ from sendlo_shared.app_factory import create_app
 from sendlo_shared.logging import configure_logging
 
 settings = get_settings()
-configure_logging(settings.service_name, settings.log_level)
+configure_logging(settings.service_name, settings.log_level, protect_credentials=True)
 
 
 @asynccontextmanager

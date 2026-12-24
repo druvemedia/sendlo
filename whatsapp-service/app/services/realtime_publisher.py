@@ -18,6 +18,7 @@ import uuid
 from typing import Any
 
 from sendlo_shared.logging import get_logger
+from sendlo_shared.logging.privacy import stored_error_text
 from sendlo_shared.redis import RedisClient
 
 logger = get_logger("whatsapp-service.realtime")
@@ -47,5 +48,5 @@ async def publish_event(
     except Exception as exc:  # noqa: BLE001 - best-effort, must never fail an already-persisted write
         logger.warning(
             "whatsapp_realtime.publish_failed",
-            extra={"user_id": str(user_id), "event_type": event_type, "error": str(exc)},
+            extra={"user_id": str(user_id), "event_type": event_type, "error": stored_error_text(exc)},
         )

@@ -131,7 +131,7 @@ async def run_once(*, settings: Settings | None = None, dry_run: bool | None = N
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.notification_retention_worker", settings.log_level)
+    configure_logging(f"{settings.service_name}.notification_retention_worker", settings.log_level, protect_credentials=True)
     heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=database.check_connection))
     logger.info(
         "notification_retention_worker.started",
@@ -170,7 +170,7 @@ async def run_forever() -> None:
 
 async def _main_once(delete: bool) -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.notification_retention_worker", settings.log_level)
+    configure_logging(f"{settings.service_name}.notification_retention_worker", settings.log_level, protect_credentials=True)
     try:
         report = await run_once(settings=settings, dry_run=not delete)
     finally:

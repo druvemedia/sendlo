@@ -34,6 +34,7 @@ from app.services.subscription_service import SubscriptionService
 from sendlo_shared.event_bus import BaseEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.logging.privacy import stored_error_text
 from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
 from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep, until_shutdown
 
@@ -273,14 +274,14 @@ async def _process_event(
     try:
         domain_events = await handler(event.payload, session=session, razorpay=razorpay)
     except Exception as exc:  # noqa: BLE001 - genuinely want to catch/record any handler failure
-        await _handle_failure(event, event_repo=event_repo, settings=settings, error=str(exc))
+        await _handle_failure(event, event_repo=event_repo, settings=settings, error=stored_error_text(exc))
         return
 
     try:
         for domain_event in domain_events:
             await event_publisher.publish(domain_event)
     except Exception as exc:  # noqa: BLE001 - genuinely want to catch/record any publish failure
-        await _handle_failure(event, event_repo=event_repo, settings=settings, error=str(exc))
+        await _handle_failure(event, event_repo=event_repo, settings=settings, error=stored_error_text(exc))
         return
 
     await event_repo.mark_published(event)
@@ -318,7 +319,7 @@ async def run_once(*, settings: Settings | None = None, razorpay: RazorpayProvid
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.payment-outbox-worker", settings.log_level)
+    configure_logging(f"{settings.service_name}.payment-outbox-worker", settings.log_level, protect_credentials=True)
 
     razorpay = RazorpayProvider(settings)
     await rabbitmq_client.connect()

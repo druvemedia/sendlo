@@ -1,15 +1,16 @@
 """gmb-service log privacy: Google resource ids (incl. Places `places/…`), API keys and paging/OAuth tokens never
 reach a log line.
 
-`configure_gmb_logging` is the shared `configure_logging` plus, for gmb processes only:
+`configure_gmb_logging` is the shared `configure_logging` with its privacy filter (database errors, phone numbers,
+credentials; see `sendlo_shared.logging.privacy`) plus, for gmb processes only:
 
-  * every root handler's formatter is wrapped so the FINAL formatted line — message, `extra` fields and
-    any traceback — passes through `redact_google` before it is written;
+  * every handler's formatter is wrapped in one that applies the shared filter first and then passes the finished
+    line — message, `extra` fields and any traceback — through `redact_google`;
   * `httpx` / `httpcore` are capped at WARNING (httpx logs every request URL, incl. `pageToken`, at INFO;
     httpcore traces requests at DEBUG) and `openai` at INFO (the SDK logs request/response bodies at DEBUG,
     which would include audit prompts). These caps hold even when LOG_LEVEL=DEBUG.
 
-Nothing here touches shared-lib, so other services' logging is unchanged.
+Google redaction stays here: other services' logging is unchanged.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import logging
 import re
 
 from sendlo_shared.logging import configure_logging
+from sendlo_shared.logging import privacy as shared_privacy
 
 REDACTED = "<redacted>"
 
@@ -50,23 +52,22 @@ def redact_google(text: str) -> str:
     return _BEARER_RE.sub(rf"\1{REDACTED}", text)
 
 
-class RedactingFormatter(logging.Formatter):
-    """Delegates to the configured formatter, then redacts the finished line."""
-
-    def __init__(self, inner: logging.Formatter) -> None:
-        super().__init__()
-        self.inner = inner
+class RedactingFormatter(shared_privacy.RedactingFormatter):
+    """The shared formatter, then Google redaction of the finished line. A subclass, so that the shared
+    `install_log_privacy` sees a handler that already has it as protected."""
 
     def format(self, record: logging.LogRecord) -> str:
-        return redact_google(self.inner.format(record))
+        return redact_google(super().format(record))
 
 
 def install_log_privacy() -> None:
+    """Safe to call more than once, before or after the shared one."""
+    shared_privacy.install_log_privacy()
     for logger in (logging.getLogger(), *(logging.getLogger(n) for n in OWN_HANDLER_LOGGERS)):
         for handler in logger.handlers:
-            formatter = handler.formatter or logging.Formatter()
-            if not isinstance(formatter, RedactingFormatter):
-                handler.setFormatter(RedactingFormatter(formatter))
+            formatter = handler.formatter
+            if isinstance(formatter, shared_privacy.RedactingFormatter) and not isinstance(formatter, RedactingFormatter):
+                handler.setFormatter(RedactingFormatter(formatter.inner))
     for name, level in QUIET_LOGGERS.items():
         logging.getLogger(name).setLevel(level)
 

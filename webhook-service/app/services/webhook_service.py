@@ -67,6 +67,7 @@ from app.services.payload_parser import item_fingerprint as _fingerprint
 from app.services.signature import verify_meta_signature
 from sendlo_shared.exceptions import ForbiddenException
 from sendlo_shared.logging import get_logger
+from sendlo_shared.logging.privacy import fingerprint_ref
 from sendlo_shared.redis import RedisClient
 
 logger = get_logger("webhook-service.webhook")
@@ -123,7 +124,7 @@ class MetaWebhookService:
         except Exception as exc:  # noqa: BLE001 - Redis must never gate ingestion, see module docstring
             logger.warning(
                 "webhook.redis_precheck_failed",
-                extra={"fingerprint": fingerprint, "error_type": type(exc).__name__},
+                extra={"fingerprint_ref": fingerprint_ref(fingerprint), "error_type": type(exc).__name__},
             )
             return False
 
@@ -141,7 +142,7 @@ class MetaWebhookService:
         except Exception as exc:  # noqa: BLE001 - best-effort, see docstring
             logger.warning(
                 "webhook.redis_mark_processed_failed",
-                extra={"fingerprint": fingerprint, "error_type": type(exc).__name__},
+                extra={"fingerprint_ref": fingerprint_ref(fingerprint), "error_type": type(exc).__name__},
             )
 
     async def handle_comment_webhooks(
@@ -258,7 +259,7 @@ class MetaWebhookService:
 
         # Fast path only (WA-1, C1) — never a claim. See module docstring.
         if await self._is_marked_processed(fingerprint):
-            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
+            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint_ref": fingerprint_ref(fingerprint)})
             return None
 
         event = await self._events.create_if_not_duplicate(
@@ -276,14 +277,14 @@ class MetaWebhookService:
             # Redis was flushed/unavailable and let a genuine duplicate
             # through the fast path. The DB constraint is what actually
             # protected us here.
-            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})
+            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint_ref": fingerprint_ref(fingerprint)})
         return event
 
     async def _store_message_if_new(self, *, payload: dict, message: ParsedMessage) -> Event | None:
         fingerprint = _fingerprint(message.raw_messaging)
 
         if await self._is_marked_processed(fingerprint):
-            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
+            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint_ref": fingerprint_ref(fingerprint)})
             return None
 
         event = await self._events.create_if_not_duplicate(
@@ -296,14 +297,14 @@ class MetaWebhookService:
             meta_message_id=message.message_id,
         )
         if event is None:
-            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})
+            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint_ref": fingerprint_ref(fingerprint)})
         return event
 
     async def _store_whatsapp_message_if_new(self, message: ParsedWhatsAppMessage) -> Event | None:
         fingerprint = _fingerprint(message.raw_message)
 
         if await self._is_marked_processed(fingerprint):
-            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
+            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint_ref": fingerprint_ref(fingerprint)})
             return None
 
         event = await self._events.create_if_not_duplicate(
@@ -320,14 +321,14 @@ class MetaWebhookService:
             whatsapp_message_timestamp=message.message_timestamp,
         )
         if event is None:
-            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})
+            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint_ref": fingerprint_ref(fingerprint)})
         return event
 
     async def _store_whatsapp_status_if_new(self, status: ParsedWhatsAppStatus) -> Event | None:
         fingerprint = _fingerprint(status.raw_status)
 
         if await self._is_marked_processed(fingerprint):
-            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
+            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint_ref": fingerprint_ref(fingerprint)})
             return None
 
         event = await self._events.create_if_not_duplicate(
@@ -342,14 +343,14 @@ class MetaWebhookService:
             whatsapp_failed_reason=status.failed_reason,
         )
         if event is None:
-            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})
+            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint_ref": fingerprint_ref(fingerprint)})
         return event
 
     async def _store_postback_if_new(self, *, payload: dict, postback: ParsedPostback) -> Event | None:
         fingerprint = _fingerprint(postback.raw_messaging)
 
         if await self._is_marked_processed(fingerprint):
-            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
+            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint_ref": fingerprint_ref(fingerprint)})
             return None
 
         event = await self._events.create_if_not_duplicate(
@@ -363,5 +364,5 @@ class MetaWebhookService:
             postback_payload=postback.postback_payload,
         )
         if event is None:
-            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})
+            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint_ref": fingerprint_ref(fingerprint)})
         return event

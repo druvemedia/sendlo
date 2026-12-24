@@ -36,6 +36,7 @@ from app.repositories.review_outbox_repository import ReviewOutboxRepository
 from sendlo_shared.event_bus import EVENT_REGISTRY
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.logging.privacy import stored_error_text
 from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
 
 logger = get_logger("review-service.review_event_publisher")
@@ -54,7 +55,7 @@ async def _process_row(
     try:
         event = event_cls.model_validate(row.payload)
     except Exception as exc:  # noqa: BLE001 - a bad payload never becomes valid
-        await repo.mark_failed(row, error=f"deserialize failed: {exc}", now=utcnow())
+        await repo.mark_failed(row, error=f"deserialize failed: {stored_error_text(exc)}", now=utcnow())
         logger.exception("review_outbox.deserialize_failed", extra=log_ctx)
         return
 
@@ -63,11 +64,11 @@ async def _process_row(
     except Exception as exc:  # noqa: BLE001 - record any publish failure
         attempt = row.publish_attempts + 1
         if attempt >= settings.outbox_max_publish_attempts:
-            await repo.mark_failed(row, error=str(exc), now=utcnow())
+            await repo.mark_failed(row, error=stored_error_text(exc), now=utcnow())
             logger.error("review_outbox.failed_permanently", extra={**log_ctx, "attempts": attempt})
             return
         delay = capped_exponential_backoff_seconds(attempt)
-        await repo.schedule_retry(row, error=str(exc), next_retry_at=utcnow() + timedelta(seconds=delay))
+        await repo.schedule_retry(row, error=stored_error_text(exc), next_retry_at=utcnow() + timedelta(seconds=delay))
         logger.warning(
             "review_outbox.retry_scheduled",
             extra={**log_ctx, "attempt": attempt, "retry_in_seconds": delay},
@@ -94,7 +95,7 @@ async def run_once(*, settings: Settings | None = None) -> int:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.review-event-publisher", settings.log_level)
+    configure_logging(f"{settings.service_name}.review-event-publisher", settings.log_level, protect_credentials=True)
 
     await rabbitmq_client.connect()
     heartbeat_task = asyncio.create_task(run_heartbeat(is_healthy=rabbitmq_client.check_connection))

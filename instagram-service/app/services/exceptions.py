@@ -24,6 +24,12 @@ class MetaRateLimited(Exception):
     """
 
 
+class StepConfigError(ValueError):
+    """A workflow step is configured in a way that can't be executed. A class
+    of its own so that its text, written for the creator, is kept as the
+    step's error (`stored_error_text` drops the text of a plain `ValueError`)."""
+
+
 class WorkflowVersionNotReplicated(Exception):
     """`workflow_definition_consumer` hasn't (yet) materialized the
     `WorkflowVersion` an `AutomationMatchedEvent` refers to — raised by

@@ -11,7 +11,7 @@ import pytest
 
 from app.core.config import get_settings
 from app.core.log_privacy import QUIET_LOGGERS, configure_gmb_logging, redact_google
-from app.services.google_client import GoogleBusinessProfileClient
+from app.services.google_client import GoogleBusinessProfileClient, GoogleResourceNotFoundError
 from sendlo_shared.logging import configure_logging
 
 ACCOUNT, LOCATION, REVIEW, PAGE_TOKEN = "998877665544", "112233445566", "rev-SYNTH-0001", "SYNTHPAGETOKEN123"
@@ -190,9 +190,10 @@ def test_uvicorn_own_handlers_are_redacted_too(isolated_logging, capsys):
         try:
             raise RuntimeError(f"Exception in ASGI application for accounts/{ACCOUNT}/locations/{LOCATION}?pageToken={PAGE_TOKEN}")
         except RuntimeError:
-            err.exception("Exception in ASGI application")
+            err.exception("Exception in ASGI application for accounts/%s/locations/%s", ACCOUNT, LOCATION)
         out = capsys.readouterr().out
-        assert "Exception in ASGI application" in out and "accounts/<id>/locations/<id>" in out and _clean(out)
+        assert "Exception in ASGI application for accounts/<id>/locations/<id>" in out and _clean(out)
+        assert "Traceback" in out and out.rstrip().endswith("\nRuntimeError")
     finally:
         err.handlers[:], err.propagate = saved
 
@@ -282,3 +283,78 @@ async def test_oauth_token_failures_log_diagnostics_but_never_credentials(isolat
     assert retired[0]["retirement_outcome"] == "retired"
     assert retired[0]["oauth_error"] == "invalid_grant"
     assert retired[0]["oauth_error_description"] == "Token has been expired or revoked."
+
+
+# --- Together with the shared filter ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", [["gmb"], ["gmb", "gmb"], ["shared", "gmb"], ["gmb", "shared"]])
+async def test_google_and_database_redaction_apply_together(isolated_logging, capsys, db_session, order):
+    """A real PostgreSQL error that quotes a row, raised while talking to Google, in one traceback."""
+    from sqlalchemy import text
+
+    from app.core import log_privacy
+    from sendlo_shared.logging import privacy as shared
+
+    configure_gmb_logging("gmb-service.test", "INFO")
+    for step in order:
+        (log_privacy if step == "gmb" else shared).install_log_privacy()
+
+    url = f"https://mybusiness.googleapis.com/v4/accounts/{ACCOUNT}/locations/{LOCATION}/reviews/{REVIEW}?pageToken={PAGE_TOKEN}"
+    # Built here: a traceback shows the source of the line that raises.
+    review = {"body": f"Meera was rude, accounts/{ACCOUNT}"}
+    denied = GoogleResourceNotFoundError(f"Google denied {url} (Authorization: Bearer {TOKEN}, call +919876543210)")
+    with pytest.raises(GoogleResourceNotFoundError) as caught:
+        try:
+            async with db_session.begin_nested():
+                await db_session.execute(text("SELECT CAST(CAST(:body AS text) AS uuid)"), review)
+        except Exception as exc:
+            raise denied from exc
+    logging.getLogger("gmb-service.test").error(
+        "sync.failed", exc_info=caught.value, extra={"contact": "+919876543210", "api_key": "AIza" + "x" * 35}
+    )
+
+    [line] = capsys.readouterr().out.splitlines()  # written once
+    assert _clean(line) and not any(value in line for value in ("Meera", "9876543210", "AIza"))
+    logged = json.loads(line)
+    assert "sqlstate=22P02" in logged["exc_info"] and "accounts/<id>/locations/<id>/reviews/<id>" in logged["exc_info"] and "Traceback" in logged["exc_info"]
+    [handler] = logging.getLogger().handlers
+    assert type(handler.formatter) is log_privacy.RedactingFormatter
+    assert not isinstance(handler.formatter.inner, shared.RedactingFormatter)
+    assert logging.getLogger("openai").level == logging.INFO
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, stored", [
+    (GoogleResourceNotFoundError(f"no accounts/{ACCOUNT} pageToken={PAGE_TOKEN}"), r"no accounts/<id> pageToken=<redacted>"),
+    (RuntimeError(f"cannot publish 'Meera was rude' for accounts/{ACCOUNT}"), r"RuntimeError at gmb_event_publisher\.py:\d+"),
+    (ConnectionError(f"no route for accounts/{ACCOUNT} pageToken={PAGE_TOKEN}"), r"ConnectionError at gmb_event_publisher\.py:\d+"),
+])
+@pytest.mark.parametrize("last_attempt", [False, True])
+async def test_the_event_publisher_stores_a_safe_error(isolated_logging, capsys, db_session, monkeypatch, error, stored, last_attempt):
+    import re
+    import uuid
+
+    from app.repositories.gmb_event_outbox_repository import GmbEventOutboxRepository
+    from app.workers import gmb_event_publisher
+    from sendlo_shared.event_bus import GmbPostPublishedEvent
+
+    async def refuse(event):
+        raise error
+
+    configure_gmb_logging("gmb-service.test", "INFO")
+    monkeypatch.setattr(gmb_event_publisher.event_publisher, "publish", refuse)
+    repo = GmbEventOutboxRepository(db_session)
+    event = GmbPostPublishedEvent(user_id=str(uuid.uuid4()), gmb_location_id="l", post_id="p", schedule_id="s")
+    repo.enqueue(event)
+    await db_session.flush()
+    [row] = await repo.list_due(limit=1, now=gmb_event_publisher.utcnow())
+    settings = get_settings().model_copy(update={"gmb_event_outbox_max_publish_attempts": 1 if last_attempt else 5})
+
+    outcome = await gmb_event_publisher._process_row(row, repo=repo, settings=settings)
+
+    assert outcome == (gmb_event_publisher.OUTCOME_FAILED if last_attempt else gmb_event_publisher.OUTCOME_RETRY_SCHEDULED, type(error).__name__)
+    assert re.fullmatch(stored, row.last_error)
+    out = capsys.readouterr().out
+    assert _clean(out) and "Meera" not in out and "gmb_event_outbox." in out

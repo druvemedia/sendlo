@@ -61,7 +61,7 @@ async def _bootstrap_schema() -> None:
     if not re.fullmatch(r"[a-z_][a-z0-9_]*", schema or ""):
         raise ValueError(f"refusing to bootstrap unsafe schema name: {schema!r}")
 
-    engine = create_async_engine(settings.database_url)
+    engine = create_async_engine(settings.database_url, hide_parameters=True)
     try:
         async with engine.begin() as connection:
             await connection.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))

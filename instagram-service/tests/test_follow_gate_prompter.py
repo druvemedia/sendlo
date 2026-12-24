@@ -172,8 +172,9 @@ async def test_send_confirm_end_to_end_sends_a_real_interactive_button_template_
     could never actually prove."""
     account = await _make_account(db_session, username="a_creator")
     execution, step = await _make_execution_with_step(db_session, account=account, config=_CONFIG)
-    real_graph_client = InstagramGraphClient(Settings())
-    respx.post(f"https://graph.instagram.com/v21.0/{account.instagram_user_id}/messages").mock(
+    settings = Settings()
+    real_graph_client = InstagramGraphClient(settings)
+    respx.post(f"{settings.meta_graph_api_base_url}/{account.instagram_user_id}/messages").mock(
         return_value=httpx.Response(200, json={"message_id": "mid.real-confirm"})
     )
 

@@ -131,5 +131,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    configure_logging("automation-service.migrate_automations_to_workflows", "INFO")
+    configure_logging("automation-service.migrate_automations_to_workflows", "INFO", protect_credentials=True)
     asyncio.run(main())

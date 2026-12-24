@@ -47,8 +47,12 @@ class Settings(BaseServiceSettings):
     #   - meta_oauth_dialog_base_url: the browser-facing authorization page
     #   - meta_token_exchange_base_url: the ONE-TIME code -> short-lived
     #     token POST (this host only, never used again after this call)
-    #   - meta_graph_api_base_url: every other call (long-lived exchange,
-    #     refresh, account details, webhook subscribe, messaging)
+    #   - meta_graph_api_base_url: every versioned call (account details,
+    #     follow check, webhook subscribe, messaging, comments, media).
+    #     The only place that names the version. The host must stay
+    #     graph.instagram.com: graph.facebook.com does not serve Instagram
+    #     Login tokens. Changing or rolling back:
+    #     docs/operations/runbook.md §5.12.
     meta_oauth_dialog_base_url: str = Field(
         default="https://www.instagram.com/oauth/authorize", alias="META_OAUTH_DIALOG_BASE_URL"
     )
@@ -56,11 +60,11 @@ class Settings(BaseServiceSettings):
         default="https://api.instagram.com", alias="META_TOKEN_EXCHANGE_BASE_URL"
     )
     meta_graph_api_base_url: str = Field(
-        default="https://graph.instagram.com/v21.0", alias="META_GRAPH_API_BASE_URL"
+        default="https://graph.instagram.com/v25.0", alias="META_GRAPH_API_BASE_URL"
     )
     # Unversioned host — Meta's documented long-lived-token exchange and
     # refresh endpoints (`/access_token`, `/refresh_access_token`) live here
-    # without a `/v21.0` prefix, unlike every other graph.instagram.com call.
+    # without a version prefix, unlike every other graph.instagram.com call.
     meta_graph_api_host: str = Field(
         default="https://graph.instagram.com", alias="META_GRAPH_API_HOST"
     )

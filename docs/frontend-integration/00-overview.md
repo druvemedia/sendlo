@@ -243,7 +243,7 @@ rows get into the database — there is no plan-authoring API.
   `/api/v1/accounts/{id}/disconnect`, `/api/v1/instagram/status`.
 - **Dependencies**: PostgreSQL (`instagram` schema), Redis (account-mapping cache, connection-status
   cache, Meta rate-limit counters), RabbitMQ (publishes and consumes), Meta Graph API
-  (`graph.facebook.com/v21.0`).
+  (`graph.instagram.com/v25.0`).
 - **Events published**: `InstagramAccountConnectedEvent`, `InstagramStatusChangedEvent`, `DMSentEvent`.
 - **Events consumed**: `AutomationMatchedEvent` (via `automation_matched_consumer`).
 - **Database tables**: `instagram.instagram_accounts`, `instagram.oauth_states`,

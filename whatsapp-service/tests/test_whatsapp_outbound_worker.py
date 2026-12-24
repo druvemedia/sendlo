@@ -59,7 +59,7 @@ from sendlo_shared.exceptions import ExternalServiceException
 
 pytestmark = pytest.mark.asyncio
 
-_BASE_URL = "https://graph.facebook.com/v21.0"
+_BASE_URL = Settings.model_fields["whatsapp_graph_api_base_url"].default
 
 
 def _external_service_exception(cause: Exception | None) -> ExternalServiceException:

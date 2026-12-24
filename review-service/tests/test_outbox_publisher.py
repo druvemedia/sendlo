@@ -95,7 +95,7 @@ def test_publish_failure_schedules_a_retry_without_losing_the_row(monkeypatch):
             assert refreshed.processing_status == OutboxStatus.PENDING
             assert refreshed.publish_attempts == 1
             assert refreshed.next_retry_at is not None
-            assert "broker down" in (refreshed.last_error or "")
+            assert (refreshed.last_error or "").startswith("RuntimeError at ")
         await _wipe()
         await database.dispose()
 

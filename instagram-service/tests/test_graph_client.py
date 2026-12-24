@@ -1,7 +1,7 @@
 """Tests for `InstagramGraphClient` against a mocked HTTP transport (`respx`),
 not real Meta servers — there's no live Meta app/credentials available in
 this environment. Verifies the client builds the requests Meta's documented
-Instagram Login / Graph API v21.0 contract expects, and parses realistic
+Instagram Login / Graph API v25.0 contract expects, and parses realistic
 responses correctly.
 """
 
@@ -31,7 +31,7 @@ def _make_client() -> InstagramGraphClient:
         META_REDIRECT_URI="http://localhost:8002/api/v1/oauth/callback",
         META_OAUTH_DIALOG_BASE_URL="https://www.instagram.com/oauth/authorize",
         META_TOKEN_EXCHANGE_BASE_URL="https://api.instagram.com",
-        META_GRAPH_API_BASE_URL="https://graph.instagram.com/v21.0",
+        META_GRAPH_API_BASE_URL="https://graph.instagram.com/v25.0",
         META_GRAPH_API_HOST="https://graph.instagram.com",
     )
     return InstagramGraphClient(settings)
@@ -123,7 +123,7 @@ async def test_refresh_long_lived_token_returns_new_token():
 @pytest.mark.asyncio
 @respx.mock
 async def test_get_instagram_account_details_uses_own_token():
-    respx.get("https://graph.instagram.com/v21.0/me").mock(
+    respx.get("https://graph.instagram.com/v25.0/me").mock(
         return_value=httpx.Response(
             200,
             json={
@@ -158,7 +158,7 @@ async def test_get_instagram_account_details_uses_own_token():
 @pytest.mark.asyncio
 @respx.mock
 async def test_subscribe_account_webhooks_success():
-    respx.post("https://graph.instagram.com/v21.0/me/subscribed_apps").mock(
+    respx.post("https://graph.instagram.com/v25.0/me/subscribed_apps").mock(
         return_value=httpx.Response(200, json={"success": True})
     )
     client = _make_client()
@@ -172,7 +172,7 @@ async def test_subscribe_account_webhooks_success():
 @pytest.mark.asyncio
 @respx.mock
 async def test_unsubscribe_account_webhooks_success():
-    respx.delete("https://graph.instagram.com/v21.0/me/subscribed_apps").mock(
+    respx.delete("https://graph.instagram.com/v25.0/me/subscribed_apps").mock(
         return_value=httpx.Response(200, json={"success": True})
     )
     client = _make_client()
@@ -193,7 +193,7 @@ async def test_send_dm_uses_private_reply_shape():
     account and is what caused live 403s when this call used to be shaped
     that way.
     """
-    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+    respx.post("https://graph.instagram.com/v25.0/ig-user-1/messages").mock(
         return_value=httpx.Response(200, json={"message_id": "mid.123"})
     )
     client = _make_client()
@@ -217,7 +217,7 @@ async def test_send_dm_uses_private_reply_shape():
 @pytest.mark.asyncio
 @respx.mock
 async def test_send_dm_raises_external_service_exception_on_error():
-    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+    respx.post("https://graph.instagram.com/v25.0/ig-user-1/messages").mock(
         return_value=httpx.Response(400, json={"error": {"message": "Message not sent, recipient not available"}})
     )
     client = _make_client()
@@ -240,7 +240,7 @@ async def test_send_message_uses_send_api_shape():
     opened (confirmed live: Meta rejects a second Private Reply against the
     same comment_id).
     """
-    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+    respx.post("https://graph.instagram.com/v25.0/ig-user-1/messages").mock(
         return_value=httpx.Response(200, json={"message_id": "mid.456"})
     )
     client = _make_client()
@@ -264,7 +264,7 @@ async def test_send_message_uses_send_api_shape():
 @pytest.mark.asyncio
 @respx.mock
 async def test_send_message_raises_external_service_exception_on_error():
-    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+    respx.post("https://graph.instagram.com/v25.0/ig-user-1/messages").mock(
         return_value=httpx.Response(400, json={"error": {"message": "recipient not available"}})
     )
     client = _make_client()
@@ -284,7 +284,7 @@ async def test_send_dm_with_buttons_sends_button_template():
     endpoint rendered correctly, and a real tap delivered a real
     `messaging_postbacks` webhook.
     """
-    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+    respx.post("https://graph.instagram.com/v25.0/ig-user-1/messages").mock(
         return_value=httpx.Response(200, json={"message_id": "mid.789"})
     )
     client = _make_client()
@@ -319,7 +319,7 @@ async def test_send_dm_with_buttons_sends_button_template():
 @pytest.mark.asyncio
 @respx.mock
 async def test_send_message_with_buttons_sends_button_template():
-    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+    respx.post("https://graph.instagram.com/v25.0/ig-user-1/messages").mock(
         return_value=httpx.Response(200, json={"message_id": "mid.999"})
     )
     client = _make_client()
@@ -356,7 +356,7 @@ async def test_send_dm_with_a_single_button_still_sends_button_template_not_plai
     branches on "any buttons at all" (`if not buttons`), not on a minimum
     count, so this must render as a real interactive attachment, never as
     `{"text": ...}` plain text."""
-    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+    respx.post("https://graph.instagram.com/v25.0/ig-user-1/messages").mock(
         return_value=httpx.Response(200, json={"message_id": "mid.confirm"})
     )
     client = _make_client()
@@ -385,7 +385,7 @@ async def test_send_dm_with_a_single_button_still_sends_button_template_not_plai
 @pytest.mark.asyncio
 @respx.mock
 async def test_reply_to_comment_posts_to_replies_edge():
-    respx.post("https://graph.instagram.com/v21.0/comment-abc/replies").mock(
+    respx.post("https://graph.instagram.com/v25.0/comment-abc/replies").mock(
         return_value=httpx.Response(200, json={"id": "17873440459141029"})
     )
     client = _make_client()
@@ -403,7 +403,7 @@ async def test_reply_to_comment_posts_to_replies_edge():
 @pytest.mark.asyncio
 @respx.mock
 async def test_reply_to_comment_raises_external_service_exception_on_error():
-    respx.post("https://graph.instagram.com/v21.0/comment-abc/replies").mock(
+    respx.post("https://graph.instagram.com/v25.0/comment-abc/replies").mock(
         return_value=httpx.Response(400, json={"error": {"message": "Invalid comment_id"}})
     )
     client = _make_client()
@@ -418,7 +418,7 @@ async def test_reply_to_comment_raises_external_service_exception_on_error():
 @pytest.mark.asyncio
 @respx.mock
 async def test_hide_comment_posts_hide_true():
-    respx.post("https://graph.instagram.com/v21.0/comment-abc").mock(
+    respx.post("https://graph.instagram.com/v25.0/comment-abc").mock(
         return_value=httpx.Response(200, json={"success": True})
     )
     client = _make_client()
@@ -434,7 +434,7 @@ async def test_hide_comment_posts_hide_true():
 @pytest.mark.asyncio
 @respx.mock
 async def test_hide_comment_raises_external_service_exception_on_error():
-    respx.post("https://graph.instagram.com/v21.0/comment-abc").mock(
+    respx.post("https://graph.instagram.com/v25.0/comment-abc").mock(
         return_value=httpx.Response(400, json={"error": {"message": "Invalid comment_id"}})
     )
     client = _make_client()
@@ -451,7 +451,7 @@ async def test_graph_error_logging_captures_meta_error_fields_and_redacts_token(
     error_subcode/message/fbtrace_id (what Meta support asks for), and must
     never leak the access token into the logged URL or payload.
     """
-    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+    respx.post("https://graph.instagram.com/v25.0/ig-user-1/messages").mock(
         return_value=httpx.Response(
             403,
             json={
@@ -486,8 +486,8 @@ async def test_graph_error_logging_captures_meta_error_fields_and_redacts_token(
     assert "super-secret-token" not in graph_error["url"]
     assert "super-secret-token" not in str(graph_error["payload"])
     assert graph_error["payload"]["json_body"] == {
-        "recipient": {"comment_id": "comment-abc"},
-        "message": {"text": "Here's your guide!"},
+        "recipient": {"comment_id": "<11 chars>"},
+        "message": {"text": "<18 chars>"},
     }
     assert graph_error["response"]["error"]["code"] == 200
     await client.close()
@@ -537,7 +537,7 @@ async def test_exchange_for_long_lived_token_error_logging_redacts_client_secret
 @pytest.mark.asyncio
 @respx.mock
 async def test_get_user_follow_status_returns_the_raw_field():
-    respx.get("https://graph.instagram.com/v21.0/igsid-123").mock(
+    respx.get("https://graph.instagram.com/v25.0/igsid-123").mock(
         return_value=httpx.Response(200, json={"is_user_follow_business": True})
     )
     client = _make_client()
@@ -554,7 +554,7 @@ async def test_get_user_follow_status_returns_the_raw_field():
 @pytest.mark.asyncio
 @respx.mock
 async def test_get_user_follow_status_raises_consent_required_on_consent_error():
-    respx.get("https://graph.instagram.com/v21.0/igsid-123").mock(
+    respx.get("https://graph.instagram.com/v25.0/igsid-123").mock(
         return_value=httpx.Response(
             400,
             json={
@@ -576,7 +576,7 @@ async def test_get_user_follow_status_raises_consent_required_on_consent_error()
 @pytest.mark.asyncio
 @respx.mock
 async def test_get_user_follow_status_raises_rate_limited_on_429():
-    respx.get("https://graph.instagram.com/v21.0/igsid-123").mock(
+    respx.get("https://graph.instagram.com/v25.0/igsid-123").mock(
         return_value=httpx.Response(429, json={"error": {"message": "Too many calls", "code": 4}})
     )
     client = _make_client()
@@ -589,7 +589,7 @@ async def test_get_user_follow_status_raises_rate_limited_on_429():
 @pytest.mark.asyncio
 @respx.mock
 async def test_get_user_follow_status_raises_rate_limited_on_known_error_code_even_without_429_status():
-    respx.get("https://graph.instagram.com/v21.0/igsid-123").mock(
+    respx.get("https://graph.instagram.com/v25.0/igsid-123").mock(
         return_value=httpx.Response(400, json={"error": {"message": "Application limit reached", "code": 4}})
     )
     client = _make_client()
@@ -602,7 +602,7 @@ async def test_get_user_follow_status_raises_rate_limited_on_known_error_code_ev
 @pytest.mark.asyncio
 @respx.mock
 async def test_get_user_follow_status_raises_generic_error_for_unrecognized_shape():
-    respx.get("https://graph.instagram.com/v21.0/igsid-123").mock(
+    respx.get("https://graph.instagram.com/v25.0/igsid-123").mock(
         return_value=httpx.Response(400, json={"error": {"message": "Invalid parameter", "code": 100}})
     )
     client = _make_client()
@@ -636,7 +636,7 @@ async def test_generic_graph_request_error_message_is_sanitized_not_the_raw_body
             "extra_noise": "x" * 5000,
         }
     }
-    respx.post("https://graph.instagram.com/v21.0/ig-user-1/messages").mock(
+    respx.post("https://graph.instagram.com/v25.0/ig-user-1/messages").mock(
         return_value=httpx.Response(400, json=huge_raw_body)
     )
     client = _make_client()
@@ -669,7 +669,7 @@ async def test_follow_status_generic_error_message_is_sanitized_not_the_raw_body
             "extra_noise": "x" * 5000,
         }
     }
-    respx.get("https://graph.instagram.com/v21.0/igsid-123").mock(
+    respx.get("https://graph.instagram.com/v25.0/igsid-123").mock(
         return_value=httpx.Response(400, json=huge_raw_body)
     )
     client = _make_client()

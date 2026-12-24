@@ -28,7 +28,7 @@ import signal
 from datetime import timedelta
 
 from app.core.config import Settings, get_settings
-from app.core.log_privacy import configure_gmb_logging
+from app.core.log_privacy import configure_gmb_logging, redact_google
 from app.core.rabbitmq import event_publisher, rabbitmq_client
 from app.core.redis import redis_client
 from app.db.session import database
@@ -45,6 +45,7 @@ from app.services.gmb_event_outbox_monitor import (
 from sendlo_shared.event_bus import EVENT_REGISTRY
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import get_logger
+from sendlo_shared.logging.privacy import stored_error_text
 from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
 
 logger = get_logger("gmb-service.gmb_event_publisher")
@@ -74,7 +75,7 @@ async def _process_row(
         await event_publisher.publish(event)
     except Exception as exc:  # noqa: BLE001 - record any publish failure
         attempt = row.publish_attempts + 1
-        error = f"{type(exc).__name__}: {exc}"
+        error = redact_google(stored_error_text(exc))
         if attempt >= settings.gmb_event_outbox_max_publish_attempts:
             await repo.mark_failed(row, error=error)
             logger.error("gmb_event_outbox.failed_permanently", extra={**log_ctx, "attempts": attempt})

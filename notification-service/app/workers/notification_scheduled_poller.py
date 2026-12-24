@@ -83,7 +83,7 @@ async def _campaign_loop(*, interval_seconds: int, batch_size: int) -> None:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.notification_scheduled_poller", settings.log_level)
+    configure_logging(f"{settings.service_name}.notification_scheduled_poller", settings.log_level, protect_credentials=True)
 
     logger.info(
         "notification_scheduled_poller.started",
