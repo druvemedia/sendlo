@@ -77,7 +77,6 @@ def get_account_deletion_service(db: AsyncSession = Depends(get_db)) -> AccountD
         otp_service=otp_service,
         deletion_sessions=deletion_sessions,
         enforcement=restriction_enforcement,
-        event_publisher=event_publisher,
     )
 
 

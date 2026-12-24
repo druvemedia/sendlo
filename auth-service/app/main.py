@@ -16,15 +16,33 @@ from app.core.external_clients import apple_identity_client, avatar_service, goo
 from app.core.rabbitmq import rabbitmq_client
 from app.core.redis import redis_client
 from app.db.session import database
+from app.services.session_revocation_events import verify_session_event_outbox
 from sendlo_shared.app_factory import create_app
-from sendlo_shared.logging import configure_logging
+from sendlo_shared.logging import configure_logging, get_logger
 
 settings = get_settings()
 configure_logging(settings.service_name, settings.log_level, protect_credentials=True)
+logger = get_logger("auth-service.startup")
+
+
+async def check_session_event_outbox() -> None:
+    """M-A Phase 2: with SESSION_REVOCATION_EVENTS_ENABLED on, every revocation writes `auth.session_event_outbox`
+    in its own transaction. Without the table (migration b9e2d7c4a1f8 not run) logout, refresh-token reuse,
+    "sign out everywhere", suspension and deletion would all fail and roll back, so the service refuses to start
+    instead of accepting traffic. Switch off: nothing is checked, behaviour unchanged."""
+    if not get_settings().session_revocation_events_enabled:
+        return
+    try:
+        async with database.engine.connect() as connection:
+            await verify_session_event_outbox(connection)
+    except Exception as exc:
+        logger.critical("auth.session_event_outbox_unavailable", extra={"error_type": type(exc).__name__})
+        raise
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    await check_session_event_outbox()  # before anything else: no traffic without the outbox the switch needs
     await rabbitmq_client.connect()
     yield
     # Codes still being sent in the background need Redis and the SMS client.

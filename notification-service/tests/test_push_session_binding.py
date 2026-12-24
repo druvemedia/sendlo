@@ -75,12 +75,14 @@ def _bound(user_id: uuid.UUID) -> dict[str, tuple[bool, str | None]]:
 # --- migration -------------------------------------------------------------------------------------------------
 
 
-def test_the_migration_is_the_single_head_after_phase_1():
+def test_the_migration_follows_phase_1():
     config = Config(str(SERVICE_ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(SERVICE_ROOT / "alembic"))
     scripts = ScriptDirectory.from_config(config)
-    assert scripts.get_heads() == ["e7b2c4d9a1f6"]
     assert scripts.get_revision("e7b2c4d9a1f6").down_revision == "d3e8b1f5a7c4"
+    # Followed only by the processed-events table (tests/test_session_event_idempotency.py).
+    assert scripts.get_heads() == ["a4f1c8e2d9b7"]
+    assert scripts.get_revision("a4f1c8e2d9b7").down_revision == "e7b2c4d9a1f6"
 
 
 def test_the_column_is_a_nullable_uuid_with_an_index():

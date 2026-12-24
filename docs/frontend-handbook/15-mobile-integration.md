@@ -414,7 +414,7 @@ Other rules:
   with `GET /notifications/device-tokens` by your `device_id` if you did not keep it). The delete
   needs a valid access token, and auth-service's logout does not touch device tokens. Skipping this keeps
   sending the previous user's notifications to the device. (M-A Phase 2, once switched on server-side,
-  also switches off the registration of a session that logged out, as a best-effort fallback; keep the
+  also switches off the registration of a session that logged out, as a fallback that can lag behind; keep the
   `DELETE`. Not on in any environment.)
 - Push delivery is **not live in any environment** yet (no APNs/FCM credentials provisioned; see
   [integration ch11](../frontend-integration/11-notification-service.md)). Registration works now.
