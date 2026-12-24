@@ -16,14 +16,14 @@ Related: [configuration reference](configuration-reference.md) ·
 
 ## 1. Process inventory (`docker-compose.yml`)
 
-53 Compose services:
+55 services are defined in `docker-compose.yml`. None has a `profiles:` entry, so all of them start by default:
 
 | Kind | Count | Names |
 |---|---|---|
 | Infrastructure | 4 | `postgres` (16-alpine), `redis` (7-alpine, AOF on), `rabbitmq` (3.13-management), `minio` (image from `MINIO_IMAGE`, see [MinIO image](../ci-and-quality-gates.md#minio-image)) |
 | Edge | 1 | `nginx` (1.27-alpine). The only port published in production mode: `${NGINX_HTTP_PORT:-8010}:80` |
 | HTTP APIs | 12 | `auth-service`, `instagram-service`, `automation-service`, `webhook-service`, `payment-service`, `analytics-service`, `admin-service`, `usage-service`, `notification-service`, `gmb-service`, `whatsapp-service`, `review-service` |
-| Workers | 37 | Listed with roles in [00-current-state §5](../architecture/00-current-state.md#5-background-workers) |
+| Workers | 38 | `account-deletion-worker` (§5.1); the other 37 are listed with roles in [00-current-state §5](../architecture/00-current-state.md#5-background-workers) |
 
 - Every API container runs `uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers
   --forwarded-allow-ips=<loopback and private ranges>` (each service's `Dockerfile`). Read §6.3 before relying on client IPs.
@@ -873,7 +873,12 @@ auth-service migration `b9e2d7c4a1f8` adds `auth.session_event_outbox`, drained 
 a `FAILED` row); recovery steps are in
 [PUSH_SESSION_VALIDATION.md](../notifications/PUSH_SESSION_VALIDATION.md#monitoring-and-recovery).
 With the switch on, auth-service refuses to start until migration `b9e2d7c4a1f8` has run (critical log
-`auth.session_event_outbox_unavailable`). Downgrading `b9e2d7c4a1f8` refuses while the outbox holds any event:
+`auth.session_event_outbox_unavailable`).
+**Run `b9e2d7c4a1f8` before `auth-session-event-publisher` starts, also with the switch off.** The publisher reads the
+table whatever the switch says, and nothing in Compose makes it wait for migrations. Without the table it publishes
+nothing and logs `session_event_publisher.pass_failed` about once a second, while its container still counts as
+healthy. It recovers by itself once the migration has run.
+Downgrading `b9e2d7c4a1f8` refuses while the outbox holds any event:
 switch off, let the publisher drain it, then downgrade. Known limit: an all-sessions event (suspension, deletion,
 "sign out everywhere", phone change) delivered late, after the user signed in again, also switches off the newer
 device once; it registers again on its next launch or foreground. Logout and refresh-token reuse affect only
@@ -1247,6 +1252,14 @@ SELECT count(*) FROM whatsapp.conversations WHERE coalesce(contact_wa_id, '') = 
 
 **Going back:** the downgrade forgets the user ids and refuses as soon as a conversation has no phone number, or two
 share one. From then on fix forward: the earlier API cannot list such a conversation.
+
+**Known limits:**
+
+- Replies go to the phone number stored in the conversation. If that number has passed to another person, a reply
+  written in the previous owner's conversation can reach the new owner.
+- If a number changed hands before its conversation got a user id, the new owner's first message links that
+  conversation to them. This cannot be detected reliably.
+- A customer who changes number can end up with two conversations. They are not merged.
 
 ## 6. Cross-cutting behaviour on-call should know
 

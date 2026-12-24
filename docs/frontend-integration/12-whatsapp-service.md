@@ -214,7 +214,8 @@ Each item (`ConversationResponse`):
 - **`contact_wa_id` can be `null`** (WA5-1a): WhatsApp does not always share a customer's phone number. Show
   `contact_name`, or a neutral label if that is `null` too, and use `id` as the key. The number can appear later in the
   same conversation, and two conversations can show the same number, because numbers pass to other people. Never merge
-  them in the client.
+  them in the client. A reply goes to the number shown in that conversation, so in an old conversation it can reach the
+  number's new owner.
 
 ### `GET /whatsapp/conversations/{conversation_id}/messages`
 
