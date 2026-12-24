@@ -192,7 +192,7 @@ leaves `push`/`in_app`/`sms` exactly as they were, never resets them to defaults
 
 | Preference tier | Controlled by | Notes |
 |---|---|---|
-| **MANDATORY** | Nothing — always delivered | Security/critical notifications bypass every preference check unconditionally, before any table lookup even happens. There is no toggle anywhere that can suppress a MANDATORY-tier notification. Don't build a UI control implying one exists. |
+| **MANDATORY** | Nothing — always delivered | Security/critical notifications bypass every preference check unconditionally, before any table lookup even happens. There is no toggle anywhere that can suppress a MANDATORY-tier notification. Don't build a UI control implying one exists. The in-app `workflow_failed` alert is one of these since migration `b8d3f7a1c5e2` (2026-12-25); its email and push stay OPTIONAL. |
 | **OPTIONAL** (per-channel) | `optional_channels.<key>` | Defaults to `true` for all three (`email`/`push`/`in_app`) — opt-out, not opt-in. `sms` exists in the key set for future use; there is no SMS channel wired to any rule today (see the companion admin chapter's channel list). |
 | **MARKETING** | `marketing_opt_in` | Defaults to `false` — **opt-in required**, a deliberate product decision (confirmed 2026-08-19), distinct from the OPTIONAL tier's opt-out default. A marketing-tier campaign to a user who never opted in is silently suppressed (`SUPPRESSED` delivery status on the backend, never sent, never an error either side). |
 
