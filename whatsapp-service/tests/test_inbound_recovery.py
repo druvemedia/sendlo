@@ -230,3 +230,20 @@ async def test_broker_outage_is_a_clean_502(api):
         app.dependency_overrides.pop(get_inbound_dlq_service)
     assert response.status_code == 502
     assert "hidden-password" not in response.text
+
+
+@pytest.mark.parametrize("number", [None, ""], ids=["new event", "event from before WA5-1a"])
+async def test_message_without_any_identity_goes_to_the_dlq_and_the_next_one_is_stored(pipeline, api, number):
+    """WA5-1a: such messages used to share one conversation. Not retried, because waiting can't help."""
+    await pipeline.start()
+    account_id = await _make_account()
+    lost = _new_event(account_id).model_copy(update={"contact_wa_id": number})
+    await pipeline.send(lost)
+    good = _new_event(account_id).model_copy(update={"contact_wa_id": number, "contact_user_id": "US.1234567890"})
+    await pipeline.send(good)
+
+    await _wait_for(lambda: _stored(good.wa_message_id))
+    await _wait_for(pipeline.dlq_depth)
+    assert await pipeline.dlq_depth() == 1 and await _stored(lost.wa_message_id) is None
+    [item] = (await api.get("/api/v1/internal/whatsapp-inbound-dlq", headers=HEADERS)).json()["data"]["messages"]
+    assert item["event_id"] == lost.event_id

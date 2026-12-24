@@ -211,6 +211,10 @@ Each item (`ConversationResponse`):
 - Conversations from disconnected accounts are still listed.
 - A conversation is created only when a customer messages the number. There is no "new conversation"
   endpoint.
+- **`contact_wa_id` can be `null`** (WA5-1a): WhatsApp does not always share a customer's phone number. Show
+  `contact_name`, or a neutral label if that is `null` too, and use `id` as the key. The number can appear later in the
+  same conversation, and two conversations can show the same number, because numbers pass to other people. Never merge
+  them in the client.
 
 ### `GET /whatsapp/conversations/{conversation_id}/messages`
 
@@ -286,7 +290,7 @@ Request (`extra: "forbid"`):
 |---|---|---|
 | `201` | — | Queued, **or** an idempotent repeat (see below) |
 | `404` | `NOT_FOUND` | Conversation doesn't exist, isn't yours, or its account is disconnected/not yours |
-| `409` | `CONFLICT` | This `idempotency_key` was already used for a different conversation or different text |
+| `409` | `CONFLICT` | This `idempotency_key` was already used for a different conversation or different text, or `contact_wa_id` is `null`: replies to such a conversation are not possible yet (WA5-1a). Show `message`; no retry |
 | `403` | `ACCOUNT_RESTRICTED` | The Sendlo account is being deleted; nothing was queued (H1, 2026-11-24) |
 | `503` | `TEMPORARILY_UNAVAILABLE` | The account's restriction state couldn't be confirmed; nothing was queued — retry shortly |
 | `422` | — (schema) | Empty/too long `text`, missing key, extra fields |

@@ -780,3 +780,30 @@ def test_get_outbound_send_status_does_not_trigger_meta_or_reconstruction(_overr
     assert response.status_code == 200
     assert fake_client.send_text_message_calls == []
     assert response.json()["data"]["conversation_message_id"] is None  # reconstruction never ran
+
+
+def test_a_customer_without_a_phone_number_is_listed_and_cant_be_replied_to_yet():
+    """WA5-1a: one such customer must not break the whole inbox."""
+    user_id, _ = _seed()
+
+    async def add() -> uuid.UUID:
+        async with database.session_scope() as session:
+            [account] = await WhatsAppAccountRepository(session).list_for_user(user_id)
+            conversation = await ConversationRepository(session).get_or_create(
+                user_id=user_id, whatsapp_account_id=account.id, contact_wa_id=None, contact_name=None,
+                contact_user_id=f"US.{uuid.uuid4().int}",
+            )
+        await database.dispose()
+        return conversation.id
+
+    conversation_id = asyncio.run(add())
+    with TestClient(app) as client:
+        listing = client.get("/api/v1/whatsapp/conversations", headers=_auth_header(user_id))
+        reply = client.post(
+            f"/api/v1/whatsapp/conversations/{conversation_id}/messages",
+            headers=_auth_header(user_id), json={"text": "hi", "idempotency_key": "k"},
+        )
+    assert listing.status_code == 200
+    numbers = {item["id"]: item["contact_wa_id"] for item in listing.json()["data"]}
+    assert len(numbers) == 2 and numbers[str(conversation_id)] is None
+    assert reply.status_code == 409 and "phone number" in reply.text

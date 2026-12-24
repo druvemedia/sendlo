@@ -1,6 +1,7 @@
 """Recovery of WhatsApp events after the Redis routing entry was lost: worker behaviour while it is missing, and the
 authorised requeue of events that already ended FAILED. Real PostgreSQL, Redis and RabbitMQ."""
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -82,10 +83,11 @@ async def _route(number: str, *, connected=True):
 async def _add(number: str | None, *, status=ProcessingStatus.PENDING, field="whatsapp_messages", **extra) -> uuid.UUID:
     async with database.session_scope() as session:
         event = Event(
-            meta_field=field, payload={}, payload_fingerprint=uuid.uuid4().hex, processing_status=status,
-            whatsapp_phone_number_id=number, whatsapp_message_id=f"wamid-{uuid.uuid4().hex}",
-            whatsapp_contact_wa_id="15550001111", whatsapp_message_type="text", whatsapp_message_text="private text",
-            whatsapp_status="delivered" if field == "whatsapp_statuses" else None, **extra,
+            meta_field=field, payload_fingerprint=uuid.uuid4().hex, processing_status=status,
+            whatsapp_phone_number_id=number, whatsapp_message_type="text", whatsapp_message_text="private text",
+            whatsapp_status="delivered" if field == "whatsapp_statuses" else None,
+            **{"payload": {}, "whatsapp_message_id": f"wamid-{uuid.uuid4().hex}",
+               "whatsapp_contact_wa_id": "15550001111", **extra},
         )
         session.add(event)
         await session.flush()
@@ -240,3 +242,43 @@ async def test_requeue_needs_the_admin_credential(api, headers):
 async def test_requeue_rejects_unknown_and_out_of_range_input(api):
     for body in ({"phone": "x"}, {"limit": 0}, {"limit": 501}, {"phone_number_ids": []}):
         assert (await api.post(URL, headers=HEADERS, json=body)).status_code == 422
+
+
+def _stored_without_a_number(user_id: str | None) -> dict:
+    """The columns and payload of a message stored before WA5-1a: the user id is only in the payload."""
+    message = {"id": f"wamid-{uuid.uuid4().hex}", "type": "text", "text": {"body": "private text"}}
+    if user_id:
+        message["from_user_id"] = user_id
+    change = {"field": "messages", "value": {"messages": [message]}}
+    return {
+        "payload": {"entry": [{"id": "waba", "changes": [change]}]},
+        "whatsapp_message_id": message["id"], "whatsapp_contact_wa_id": None,
+    }
+
+
+async def test_user_id_reaches_the_event_without_a_number():
+    queue, number = await _consumer_queue(), _number()
+    await _route(number)
+    for user_id in ("US.1", None):
+        await _add(number, **_stored_without_a_number(user_id))
+        await outbox_worker.run_once()
+        published = json.loads((await queue.get()).body)
+        assert (published["contact_user_id"], published["contact_wa_id"]) == (user_id, None)
+
+
+async def test_a_held_message_is_released_with_its_user_id():
+    queue, number = await _consumer_queue(), _number()
+    await _route(number, connected=False)
+    event_id = await _add(number, **_stored_without_a_number("US.1"))
+    await outbox_worker.run_once()
+    held = await _get(event_id)
+    assert held.processing_status == ProcessingStatus.HELD
+
+    await outbox_worker.redis_client.set_json(
+        whatsapp_account_cache_key(number),
+        WhatsAppAccountCacheEntry(
+            user_id=str(uuid.uuid4()), whatsapp_account_id=str(held.held_for_account_id), connected=True
+        ).model_dump(),
+    )
+    await outbox_worker.release_held(settings=get_settings())
+    assert json.loads((await queue.get()).body)["contact_user_id"] == "US.1"

@@ -1210,6 +1210,27 @@ read-only call with v24.0 before the release.
 This changes configuration only: no migration to undo, no image to rebuild, and customers do not reconnect. WhatsApp has
 its own setting (§5.11).
 
+### 5.13 WhatsApp: customers without a phone number
+
+A conversation belongs to Meta's user id of the customer (`whatsapp.conversations.contact_user_id`), and to the phone
+number only until that id is known. The id is filled in with the customer's next message.
+
+**Release order:** whatsapp-service migration `c4e8b1f6d3a7`, then whatsapp-service with its workers, then
+webhook-service. The earlier inbound consumer refuses events without a phone number.
+
+**A message with neither id nor number** is not stored. The inbound consumer logs `MissingContactIdentityError` and the
+event goes to the dead-letter queue (§5.9 C). Replaying it unchanged fails again.
+
+**Conversations from before the migration without any identifier** are left as they are, and no new message is added to
+them. Count them, read-only:
+
+```sql
+SELECT count(*) FROM whatsapp.conversations WHERE coalesce(contact_wa_id, '') = '' AND contact_user_id IS NULL;
+```
+
+**Going back:** the downgrade forgets the user ids and refuses as soon as a conversation has no phone number, or two
+share one. From then on fix forward: the earlier API cannot list such a conversation.
+
 ## 6. Cross-cutting behaviour on-call should know
 
 ### 6.1 Request IDs and logs

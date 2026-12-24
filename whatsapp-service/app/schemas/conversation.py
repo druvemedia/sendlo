@@ -14,7 +14,8 @@ from pydantic import BaseModel, Field
 class ConversationResponse(BaseModel):
     id: UUID
     whatsapp_account_id: UUID
-    contact_wa_id: str
+    # null if WhatsApp has not shared the customer's phone number (WA5-1a).
+    contact_wa_id: str | None
     contact_name: str | None
     last_message_at: datetime | None
     # `last_read_at` already existed on the `Conversation` model (migration
