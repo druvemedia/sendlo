@@ -24,7 +24,7 @@ from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.utils import utcnow
 
 settings = get_settings()
-configure_logging(settings.service_name, settings.log_level)
+configure_logging(settings.service_name, settings.log_level, protect_credentials=True)
 logger = get_logger(f"{settings.service_name}.main")
 
 

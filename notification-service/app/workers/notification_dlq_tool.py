@@ -266,7 +266,7 @@ async def run_command(
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.notification_dlq_tool", settings.log_level)
+    configure_logging(f"{settings.service_name}.notification_dlq_tool", settings.log_level, protect_credentials=True)
     code, result = asyncio.run(run_command(args))
     sys.stdout.flush()
     print(json.dumps(result, sort_keys=True, default=str))

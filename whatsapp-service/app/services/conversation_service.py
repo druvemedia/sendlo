@@ -32,6 +32,7 @@ from app.services.whatsapp_client import WhatsAppClient
 from sendlo_shared.event_bus import WhatsAppMessageReceivedEvent, WhatsAppMessageStatusEvent
 from sendlo_shared.exceptions import ConflictException, NotFoundException
 from sendlo_shared.logging import get_logger
+from sendlo_shared.logging.privacy import message_ref
 from sendlo_shared.redis import RedisClient
 
 logger = get_logger("whatsapp-service.conversation")
@@ -112,7 +113,7 @@ class ConversationService:
             # the consumer loop over one bad event.
             logger.error(
                 "whatsapp_conversation.account_not_found",
-                extra={"whatsapp_account_id": event.whatsapp_account_id, "wa_message_id": event.wa_message_id},
+                extra={"whatsapp_account_id": event.whatsapp_account_id, "wa_message_ref": message_ref(event.wa_message_id)},
             )
             return None
 
@@ -135,7 +136,7 @@ class ConversationService:
         if message is None:
             logger.info(
                 "whatsapp_conversation.duplicate_message_skipped",
-                extra={"wa_message_id": event.wa_message_id, "conversation_id": str(conversation.id)},
+                extra={"wa_message_ref": message_ref(event.wa_message_id), "conversation_id": str(conversation.id)},
             )
             return None
 
@@ -144,7 +145,7 @@ class ConversationService:
             "whatsapp_conversation.message_persisted",
             extra={
                 "conversation_id": str(conversation.id),
-                "wa_message_id": event.wa_message_id,
+                "wa_message_ref": message_ref(event.wa_message_id),
                 "message_type": event.message_type,
             },
         )
@@ -191,7 +192,7 @@ class ConversationService:
             # about yet) — logged and dropped, not a processing failure.
             logger.warning(
                 "whatsapp_conversation.unrecognized_status",
-                extra={"wa_message_id": event.wa_message_id, "status": event.status},
+                extra={"wa_message_ref": message_ref(event.wa_message_id), "status": event.status},
             )
             return None
 
@@ -204,13 +205,13 @@ class ConversationService:
         if message is None:
             logger.info(
                 "whatsapp_conversation.status_update_skipped",
-                extra={"wa_message_id": event.wa_message_id, "status": event.status},
+                extra={"wa_message_ref": message_ref(event.wa_message_id), "status": event.status},
             )
             return None
 
         logger.info(
             "whatsapp_conversation.status_applied",
-            extra={"wa_message_id": event.wa_message_id, "status": event.status},
+            extra={"wa_message_ref": message_ref(event.wa_message_id), "status": event.status},
         )
 
         await self._commit_before_publish()
@@ -323,7 +324,7 @@ class ConversationService:
             )
             logger.info(
                 "whatsapp_conversation.reply_sent",
-                extra={"conversation_id": str(conversation.id), "wa_message_id": wa_message_id},
+                extra={"conversation_id": str(conversation.id), "wa_message_ref": message_ref(wa_message_id)},
             )
             await self._publish(
                 user_id=user_id,

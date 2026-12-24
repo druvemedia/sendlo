@@ -140,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true", help="Create the data. Without it, nothing changes.")
     args = parser.parse_args(argv)
 
-    configure_logging("review-service.seed_store_review_demo", "WARNING")
+    configure_logging("review-service.seed_store_review_demo", "WARNING", protect_credentials=True)
     outcome = asyncio.run(run(user_id=args.user_id, apply=args.apply))
     messages = {
         "exists": "The sample business already exists for this account. Nothing changed.",

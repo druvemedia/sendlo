@@ -189,5 +189,5 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    configure_logging("automation-service.validate_workflows", "INFO")
+    configure_logging("automation-service.validate_workflows", "INFO", protect_credentials=True)
     sys.exit(asyncio.run(main()))

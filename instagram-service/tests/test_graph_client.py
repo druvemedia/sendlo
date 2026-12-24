@@ -486,8 +486,8 @@ async def test_graph_error_logging_captures_meta_error_fields_and_redacts_token(
     assert "super-secret-token" not in graph_error["url"]
     assert "super-secret-token" not in str(graph_error["payload"])
     assert graph_error["payload"]["json_body"] == {
-        "recipient": {"comment_id": "comment-abc"},
-        "message": {"text": "Here's your guide!"},
+        "recipient": {"comment_id": "<11 chars>"},
+        "message": {"text": "<18 chars>"},
     }
     assert graph_error["response"]["error"]["code"] == 200
     await client.close()

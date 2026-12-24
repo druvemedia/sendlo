@@ -16,6 +16,7 @@ from app.services.exceptions import InvalidWebhookSignature
 from app.services.signature import verify_razorpay_signature
 from sendlo_shared.exceptions import ValidationException
 from sendlo_shared.logging import get_logger
+from sendlo_shared.logging.privacy import fingerprint_ref
 from sendlo_shared.redis import RedisClient
 
 logger = get_logger("payment-service.webhook_service")
@@ -70,7 +71,7 @@ class RazorpayWebhookService:
             f"razorpay_webhook:{fingerprint}", ttl_seconds=IDEMPOTENCY_TTL_SECONDS
         )
         if not is_new:
-            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint": fingerprint})
+            logger.info("webhook.duplicate_skipped_redis", extra={"fingerprint_ref": fingerprint_ref(fingerprint)})
             return None
 
         event = await self._events.create_if_not_duplicate(
@@ -84,5 +85,5 @@ class RazorpayWebhookService:
             # Redis was flushed/unavailable and let a genuine duplicate
             # through the fast path. The DB constraint is what actually
             # protected us here.
-            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint": fingerprint})
+            logger.info("webhook.duplicate_skipped_db", extra={"fingerprint_ref": fingerprint_ref(fingerprint)})
         return event

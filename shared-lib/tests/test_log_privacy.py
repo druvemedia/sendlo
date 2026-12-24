@@ -7,12 +7,16 @@ would not fully show.
 """
 
 import asyncio
+import errno
+import gc
 import hashlib
 import io
 import json
 import logging
+import re
 import subprocess
 import sys
+from urllib.parse import quote, quote_plus
 
 import httpx
 import pytest
@@ -25,6 +29,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, PendingRollbackError, Sta
 
 from sendlo_shared.account_restrictions import _DedicatedSessions
 from sendlo_shared.database import Database
+from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.logging import configure_logging
 from sendlo_shared.logging.privacy import (
     REDACTED,
@@ -36,6 +41,7 @@ from sendlo_shared.logging.privacy import (
     redact,
     safe_error_text,
     scrub,
+    stored_error_text,
 )
 
 PHONE = "+919876543210"
@@ -357,7 +363,7 @@ def test_logged_exceptions_hold_no_customer_data(isolated_logging, capsys, leaki
 
     out = capsys.readouterr().out if handler == "json" else stream.getvalue()
     _assert_no_customer_data(out)
-    for expected in ("store.failed", "Traceback (most recent call last)", "test_log_privacy.py", "could not store the event",
+    for expected in ("store.failed", "Traceback (most recent call last)", "test_log_privacy.py", "RuntimeError",
                      "direct cause of the following exception", *facts):
         assert expected in out
     if handler == "json":
@@ -419,7 +425,7 @@ def test_a_group_and_an_implicit_chain_are_written_in_full():
     except ExceptionGroup as exc:
         text = format_exception(exc)
     _assert_no_customer_data(text)
-    for expected in ("uq_contact", "During handling of the above exception", "two failed", "ValueError: first", "23514"):
+    for expected in ("uq_contact", "During handling of the above exception", "ExceptionGroup", "---------------- 1", "\nValueError\n", "23514"):
         assert expected in text
 
 
@@ -430,28 +436,28 @@ def test_an_exception_that_is_its_own_cause_does_not_loop():
 
 
 def test_an_exception_whose_text_cannot_be_read_is_still_logged():
-    class Broken(Exception):
+    class Broken(ExternalServiceException):  # one of ours: only their text is read
         def __str__(self):
             raise RuntimeError(MESSAGE)
 
-    assert safe_error_text(Broken()).endswith("<unprintable>")
+    assert safe_error_text(Broken("x")).endswith("<unprintable>")
 
 
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
-        (ValueError("limit must be positive"), "ValueError: limit must be positive"),
-        (KeyError("phone_number_id"), "KeyError: 'phone_number_id'"),
+        (ExternalServiceException("limit must be positive"), "ExternalServiceException: limit must be positive"),
         (ValueError(), "ValueError"),
-        (ConnectionRefusedError(111, "Connection refused"), "ConnectionRefusedError: [Errno 111] Connection refused"),
-        (redis.exceptions.ConnectionError("Error 111 connecting to redis:6379."), "Error 111 connecting to redis:6379."),
+        (ConnectionRefusedError(errno.ECONNREFUSED, "x"), f"ConnectionRefusedError: [Errno {errno.ECONNREFUSED}] "),
+        (httpx.HTTPStatusError("x", request=None, response=httpx.Response(503)), "HTTPStatusError: status_code=503"),
+        (json.JSONDecodeError("x", "a\nbc", 3), "JSONDecodeError: line 2 column 2"),
         (redis.exceptions.ResponseError("WRONGTYPE Operation against a key"), "WRONGTYPE"),
         (_postgres(pg.UndefinedTableError, 'relation "m" does not exist'), 'message=relation "m" does not exist'),
         (_through_sqlalchemy(_postgres(pg.DeadlockDetectedError, "deadlock detected"), DBAPIError), "message=deadlock detected"),
-        (DBAPIError("SELECT 1", {}, ConnectionRefusedError("Connect call failed")), "Connect call failed"),
+        (DBAPIError("SELECT 1", {}, ConnectionRefusedError(errno.ECONNREFUSED, "x")), "DBAPIError: ConnectionRefusedError: [Errno"),
     ],
 )
-def test_errors_without_customer_data_keep_their_text(error, expected):
+def test_what_identifies_a_fault_is_kept(error, expected):
     assert expected in safe_error_text(error)
 
 
@@ -533,3 +539,236 @@ def test_scrub_removes_the_credentials_of_the_request():
         "access_token": REDACTED,
         "list": [REDACTED, 7],
     }
+
+
+# --- Unexpected exceptions: any of them can hold what a customer wrote ---
+
+SAID = "zebra kettle, please hurry"
+NUMBERS = (PHONE, "98765 43210", WA_ID)
+QUOTE = f"cannot handle {SAID!r} from {' / '.join(NUMBERS)}"  # not in the lines that raise: tracebacks show those
+
+
+def _foreign(cls=ValueError):
+    return cls(QUOTE)
+
+
+def _raise_from(outer, inner=None):
+    raise outer from inner
+
+
+def _failure(outer, inner=None):
+    with pytest.raises(BaseException) as caught:
+        _raise_from(outer, inner)
+    return caught.value
+
+
+def _noted():
+    error = ExternalServiceException("Meta API 500")
+    error.add_note(QUOTE)
+    return error
+
+
+def _handled(log):
+    """Inside `except`, as services do it."""
+    try:
+        _raise_from(_foreign())
+    except ValueError as exc:
+        log.error("item.failed", extra={"error": str(exc), "all": [f"{exc!r}!"], "error_type": type(exc).__name__})
+        log.warning(f"could not go on: {exc}")
+        log.warning("could not go on: %s", str(exc))
+        log.exception("item.failed")
+
+
+def _one_word(log):
+    try:
+        _raise_from(ValueError("zebra"))
+    except ValueError as exc:
+        log.error(str(exc))
+        log.error("item.failed", extra={"error": f"got {exc}"})
+
+
+def _never_awaited(log):
+    """asyncio writes `repr()` of the exception into its own message."""
+    async def fail():
+        _raise_from(_foreign())
+
+    async def main():
+        task = asyncio.create_task(fail())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        del task
+        gc.collect()
+
+    asyncio.run(main())
+
+
+# How it gets into the log, and what the line must still say.
+UNEXPECTED = {
+    "traceback": (lambda log: log.error("item.failed", exc_info=_failure(_foreign())), ("ValueError",)),
+    "connection error": (lambda log: log.error("item.failed", exc_info=_failure(_foreign(ConnectionError))), ("ConnectionError",)),
+    "key error": (lambda log: log.error("item.failed", exc_info=_failure(_foreign(KeyError))), ("KeyError",)),
+    "cause": (
+        lambda log: log.error("item.failed", exc_info=_failure(RuntimeError("x"), _failure(_foreign()))),
+        ("ValueError", "RuntimeError", "direct cause of the following exception"),
+    ),
+    "repeated by our own exception": (
+        lambda log: log.error("item.failed", exc_info=_failure(ExternalServiceException(f"Reply failed: {_foreign()}"), _foreign())),
+        ("ExternalServiceException: Reply failed: ValueError",),
+    ),
+    "group": (
+        lambda log: log.error("item.failed", exc_info=_failure(ExceptionGroup(QUOTE, [_foreign(), _foreign(KeyError)]))),
+        ("ExceptionGroup", "ValueError", "KeyError"),
+    ),
+    "note": (lambda log: log.error("item.failed", exc_info=_failure(_noted())), ("ExternalServiceException: Meta API 500",)),
+    "extra": (lambda log: log.error("item.failed", extra={"error": _foreign()}), ("ValueError",)),
+    "nested extra": (
+        lambda log: log.error("item.failed", extra={"a": {"b": [({"c": _foreign()},)], "d": {_foreign(KeyError)}}}),
+        ("ValueError", "KeyError"),
+    ),
+    "argument": (lambda log: log.error("item.failed: %s %r", _foreign(), [_foreign(KeyError)]), ("ValueError", "KeyError")),
+    "its text, while it is handled": (_handled, ("ValueError", "could not go on: ValueError", "item.failed")),
+    "a single word": (_one_word, ("ValueError", "got ValueError")),
+    "asyncio": (_never_awaited, ("Task exception was never retrieved", "exception=ValueError")),
+}
+
+
+@pytest.mark.parametrize("handler", ["json", "uvicorn"])
+@pytest.mark.parametrize(("write", "facts"), UNEXPECTED.values(), ids=UNEXPECTED)
+def test_an_unexpected_exception_is_logged_without_its_text(isolated_logging, capsys, write, facts, handler):
+    configure_logging("test", "INFO", protect_credentials=True)
+    if handler == "uvicorn":
+        logging.getLogger().handlers[0].setFormatter(logging.Formatter("%(levelname)s %(message)s %(error)s", defaults={"error": ""}))
+        install_log_privacy()
+
+    write(logging.getLogger("some.service"))
+
+    out = capsys.readouterr()
+    for secret in ("zebra", "kettle", "hurry", DIGITS, "98765 43210", WA_ID):
+        assert secret not in out.out + out.err
+    if handler == "json":
+        for fact in facts:
+            assert fact in out.out
+        lines = [json.loads(line) for line in out.out.splitlines()]
+        for line in lines:
+            if "exc_info" in line:
+                assert "Traceback (most recent call last)" in line["exc_info"]
+                assert re.search(r'File ".*test_log_privacy\.py", line \d+, in _raise_from\n    raise outer from inner', line["exc_info"])
+
+
+def test_an_unexpected_exception_without_a_filter_does_leak(isolated_logging, capsys):
+    """Keeps the test above honest."""
+    configure_logging("test", "INFO")
+    for write, _ in UNEXPECTED.values():
+        write(logging.getLogger("some.service"))
+        assert "zebra" in capsys.readouterr().out
+
+
+def test_the_rest_of_a_line_is_not_changed(isolated_logging, capsys):
+    configure_logging("test", "INFO", protect_credentials=True)
+    try:
+        _raise_from(ValueError("failed"))
+    except ValueError:
+        logging.getLogger("some.service").exception(
+            "store.failed", extra={"count": 3, "ok": True, "none": None, "items": [1, "a"], "nested": {"id": 7}}
+        )
+    line = json.loads(capsys.readouterr().out)
+    assert line["message"] == "store.failed" and line["name"] == "some.service" and line["level"] == "ERROR"
+    assert (line["count"], line["ok"], line["none"], line["items"], line["nested"]) == (3, True, None, [1, "a"], {"id": 7})
+
+
+def test_the_record_itself_is_left_alone(isolated_logging, capsys, caplog):
+    """Another handler, or a test, gets the same record."""
+    configure_logging("test", "INFO", protect_credentials=True)
+    logging.getLogger().addHandler(caplog.handler)
+    extra = {"error": [_foreign()]}
+    logging.getLogger("some.service").error("item.failed", extra=extra, exc_info=_failure(_foreign()))
+    [record] = caplog.records
+    assert record.error is extra["error"] and isinstance(extra["error"][0], ValueError) and record.exc_info
+
+
+# --- What is stored or published ---
+
+
+class _OwnError(ExternalServiceException):
+    """As services define them."""
+
+
+def _raised(error: BaseException) -> BaseException:
+    try:
+        raise error
+    except BaseException as caught:
+        return caught
+
+
+def test_a_stored_error_holds_no_customer_data(leaking_error):
+    error, facts = leaking_error
+    text = stored_error_text(_raised(error))
+    _assert_no_customer_data(text)
+    for fact in facts:
+        assert fact in text
+
+
+@pytest.mark.parametrize("error", [
+    ValueError(f"cannot render 'Meera, your order is late' for {PHONE}"),
+    KeyError("Meera, your order is late"),
+    RuntimeError("Meera", {"body": "your order is late"}),
+])
+def test_a_stored_error_drops_the_text_of_a_foreign_exception(error):
+    text = stored_error_text(_raised(error))
+    assert re.fullmatch(rf"{type(error).__name__} at test_log_privacy\.py:\d+", text)
+
+
+def test_a_stored_error_points_to_our_own_line_not_into_a_library():
+    code = compile("import json\n\ndef parse():\n    json.loads('Meera is late')\n", "C:\\sendlo/app/parser.py", "exec")
+    exec(code, module := {"__name__": "app.parser"})
+    with pytest.raises(ValueError) as caught:
+        module["parse"]()
+    assert stored_error_text(caught.value) == "json.decoder.JSONDecodeError: line 1 column 1 at parser.py:4"
+
+
+def test_a_stored_error_keeps_what_our_own_code_wrote():
+    assert stored_error_text(ExternalServiceException("Meta API 500")) == "Meta API 500"
+    assert stored_error_text(_OwnError("Account is disconnected")) == "Account is disconnected"
+    text = stored_error_text(ExternalServiceException(f"refused for {PHONE}, wamid.SECRET"))
+    assert DIGITS not in text and "SECRET" not in text and text.startswith("refused for")
+
+
+def test_a_stored_error_ignores_the_exceptions_behind_it():
+    error = RuntimeError("could not store")
+    error.__cause__ = ValueError("Meera is late")
+    error.add_note("Meera is late")
+    assert stored_error_text(error) == "RuntimeError"
+
+
+def test_a_stored_error_survives_a_broken_exception():
+    class Broken(ExternalServiceException):
+        def __str__(self):
+            raise RuntimeError("Meera")
+
+    assert stored_error_text(Broken("x")).endswith("Broken")
+
+
+@pytest.mark.parametrize("quoted", [
+    "{}", "Invalid parameter: '{}'", "text={} is not allowed",
+])
+@pytest.mark.parametrize("text", ["Hi", "Meera, your order #42 is late", 'She said "yes"\nand \u00fc'])
+def test_an_answer_that_repeats_the_message_is_dropped(quoted, text):
+    for form in (text, json.dumps(text)[1:-1], quote(text, safe=""), quote_plus(text), text[:25]):
+        answer = {"error": {"code": 100, "message": quoted.format(form), "details": [form]}}
+        assert scrub(answer, (), (text,)) == {"error": {"code": 100, "message": REDACTED, "details": [REDACTED]}}
+
+
+def test_an_answer_that_does_not_repeat_the_message_is_kept():
+    answer = "This message is outside the allowed window"
+    assert scrub(answer, ("",), ("Hi", "", "  ", "allow")) == answer
+
+
+def test_protection_can_be_switched_on_again_and_again(isolated_logging, capsys):
+    for _ in range(3):
+        configure_logging("test", "INFO", protect_credentials=True)
+        install_log_privacy()
+    [handler] = logging.getLogger().handlers
+    assert not isinstance(handler.formatter.inner, RedactingFormatter)
+    logging.getLogger("x").error("once", extra={"contact": PHONE})
+    [line] = capsys.readouterr().out.splitlines()
+    assert json.loads(line)["contact"] == REDACTED

@@ -210,7 +210,7 @@ async def seed() -> None:
 
 
 def main() -> None:
-    configure_logging("review-service.seed_questionnaire", "INFO")
+    configure_logging("review-service.seed_questionnaire", "INFO", protect_credentials=True)
     asyncio.run(seed())
 
 

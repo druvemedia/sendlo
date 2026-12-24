@@ -264,7 +264,7 @@ async def run_once(*, settings: Settings | None = None, razorpay: RazorpayProvid
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.subscription-worker", settings.log_level)
+    configure_logging(f"{settings.service_name}.subscription-worker", settings.log_level, protect_credentials=True)
 
     razorpay = RazorpayProvider(settings)
     await rabbitmq_client.connect()

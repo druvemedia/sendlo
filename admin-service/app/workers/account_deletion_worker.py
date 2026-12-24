@@ -80,7 +80,7 @@ async def run_pass_safely(service: AccountDeletionWorkerService) -> bool:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.account-deletion-worker", settings.log_level)
+    configure_logging(f"{settings.service_name}.account-deletion-worker", settings.log_level, protect_credentials=True)
     instance_id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
     shutdown = asyncio.Event()

@@ -194,7 +194,11 @@ async def test_rejected_calls_expose_nothing(logs, meta, operation, status, toke
     (line,) = events(logs, "graph_api.error")
     detail = line["graph_error"]
     assert detail["status"] == status and detail["error_code"] == 190 and detail["fbtrace_id"] == "AbCdEfGhIjK"
-    assert detail["message"].startswith("Malformed access token") and detail["latency_ms"] >= 0
+    if operation in ("private reply", "message", "public reply"):  # `meta` repeats the whole request, so also the text
+        assert detail["message"] == "<redacted>"
+    else:
+        assert detail["message"].startswith("Malformed access token")
+    assert detail["latency_ms"] >= 0
     assert "<redacted>" in detail["url"] and "<redacted>" in json.dumps(detail["payload"]["params"])
     assert_clean(logs.getvalue())
 
@@ -309,7 +313,8 @@ def test_a_crashing_worker_reports_the_crash_without_the_token(worker):
     ]
     assert crash["service"].startswith("instagram-service.") and crash["level"] == "CRITICAL"
     assert crash["error_type"] == "HTTPStatusError"
-    assert "access_token=<redacted>" in crash["exc_info"] and f"{worker}.py" in crash["exc_info"]
+    # the class, Meta's status and the place stay; the text, which holds the URL, does not
+    assert "HTTPStatusError: status_code=400" in crash["exc_info"] and f"{worker}.py" in crash["exc_info"]
 
 
 def test_the_api_process_is_protected():

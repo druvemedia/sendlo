@@ -306,7 +306,7 @@ async def test_publish_error_schedules_a_retry_and_hides_the_row_until_due(db_se
     assert await gmb_event_publisher.run_once(settings=_settings()) == 1
     (row,) = await _outbox(db_session)
     assert row.status == OUTBOX_PENDING and row.publish_attempts == 1
-    assert row.next_retry_at is not None and "broker down" in row.last_error
+    assert row.next_retry_at is not None and row.last_error.startswith("ConnectionError at ")
     assert await gmb_event_publisher.run_once(settings=_settings()) == 0  # not yet due
     assert failing.calls == 1
 

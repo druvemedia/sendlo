@@ -12,9 +12,11 @@ Four layers, because each covers what the others cannot:
     uvicorn's own handlers never reach the root logger and are wrapped as
     well.
   * Exceptions are written by `format_exception`, with `safe_error_text` as
-    the message. PostgreSQL, its driver, pydantic and redis-py quote the value
-    they reject, and no pattern can recognise a customer's message. So their
-    text is not searched but replaced by facts that hold no value.
+    the message. Any exception can quote the value it rejects, and no pattern
+    can recognise a customer's message. So the text is not searched: only
+    exception classes of our own keep it. Of others the class, the stack and
+    facts that hold no value remain. A text that was already put into the log
+    line with `str(exc)` is replaced too.
   * An exception that ends the process is logged through those handlers.
     Python would otherwise print its traceback to stderr, past every logger.
 
@@ -22,14 +24,16 @@ Switched on with `configure_logging(..., protect_credentials=True)`.
 """
 
 import copy
+import errno
 import hashlib
+import json
 import logging
 import re
 import sys
 import traceback
 from types import TracebackType
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 
 from sqlalchemy.exc import PendingRollbackError, StatementError
 
@@ -121,19 +125,39 @@ def redact(text: str) -> str:
 _SECRET_TOKEN_FIELDS = frozenset({"access_token", "client_secret"})
 
 
-def scrub(value: Any, secrets: tuple[str, ...]) -> Any:
+# An answer may repeat only the beginning of a long text.
+_QUOTED_TEXT_LENGTH = 20
+
+
+def _quotes(value: str, text: str) -> bool:
+    """Whether `value` repeats `text`. Whole words only: "Hi" is not in "this"."""
+    text = text.strip()
+    start = text[:_QUOTED_TEXT_LENGTH].strip()
+    if not start:
+        return False
+    forms = {start, json.dumps(start)[1:-1], quote(start, safe=""), quote_plus(start)}
+    if len(text) >= _QUOTED_TEXT_LENGTH:
+        return any(form in value for form in forms)
+    return any(re.search(rf"(?<!\w){re.escape(form)}(?!\w)", value) for form in forms)
+
+
+def scrub(value: Any, secrets: tuple[str, ...], texts: tuple[str, ...] = ()) -> Any:
     """`value` (text, or parsed JSON) without the credentials a request was
-    made with, and without anything else that looks like one."""
+    made with, and without anything else that looks like one. `texts` are the
+    message texts it was made with: a string that repeats one is dropped as a
+    whole."""
     if isinstance(value, dict):
         return {
-            key: REDACTED if key in _SECRET_TOKEN_FIELDS and item else scrub(item, secrets)
+            key: REDACTED if key in _SECRET_TOKEN_FIELDS and item else scrub(item, secrets, texts)
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [scrub(item, secrets) for item in value]
+        return [scrub(item, secrets, texts) for item in value]
     if not isinstance(value, str):
         return value
-    for secret in secrets:
+    if any(_quotes(value, text) for text in texts):
+        return REDACTED
+    for secret in filter(None, secrets):
         value = value.replace(secret, REDACTED).replace(quote(secret, safe=""), REDACTED)
     return redact(value)
 
@@ -193,7 +217,9 @@ def _field_error_text(error: dict[str, Any]) -> str:
     return f"{'.'.join(parts)}: {error.get('type')}"
 
 
-def _exception_message(exc: BaseException) -> str:
+def _value_free_message(exc: BaseException) -> str | None:
+    """What may be said about an error that quotes values. `None`: not one of
+    those errors, so its text is all there is."""
     if isinstance(exc, StatementError):
         if facts := _database_error_text(exc):
             return facts
@@ -215,23 +241,117 @@ def _exception_message(exc: BaseException) -> str:
         # "Command # 2 (HSET key value) of pipeline caused error: READONLY ..."
         code = _REDIS_CODE_RE.match(str(exc).rpartition("caused error: ")[2])
         return code.group() if code else ""
-    return "\n".join([str(exc), *getattr(exc, "__notes__", ())])
+    if _is_our_own(exc):
+        return None
+    return _codes(exc)
+
+
+# Where an exception class has to be defined for its text to be ours.
+_OWN_PACKAGES = ("sendlo_shared", "app")
+
+
+def _is_our_own(exc: BaseException) -> bool:
+    return _from_package(exc, *_OWN_PACKAGES)
+
+
+def _codes(exc: BaseException) -> str:
+    """The numbers of an exception that hold no value."""
+    if isinstance(exc, OSError) and isinstance(exc.errno, int):
+        return f"[Errno {exc.errno}] {errno.errorcode.get(exc.errno, '')}".rstrip()
+    if isinstance(exc, json.JSONDecodeError):
+        return f"line {exc.lineno} column {exc.colno}"
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    return f"status_code={int(status)}" if isinstance(status, int) and 100 <= status <= 599 else ""
+
+
+def _exception_message(exc: BaseException) -> str:
+    message = _value_free_message(exc)
+    if message is not None:
+        return message
+    # Ours, but it may repeat the text of the exception it was raised from.
+    return _without_texts(str(exc), [error for error in _related(exc) if error is not exc])
+
+
+def _related(*roots: BaseException | None) -> list[BaseException]:
+    """`roots` and every exception behind or, for a group, inside them."""
+    found: dict[int, BaseException] = {}
+    waiting = [*roots]
+    while waiting:
+        exc = waiting.pop()
+        if exc is not None and id(exc) not in found:
+            found[id(exc)] = exc
+            waiting += [exc.__cause__, exc.__context__]
+            if isinstance(exc, BaseExceptionGroup):
+                waiting += exc.exceptions
+    return list(found.values())
+
+
+def _without_texts(value: str, errors: list[BaseException]) -> str:
+    """`value` with `str()` and `repr()` of these errors replaced by what may
+    be said about them."""
+    for error in errors:
+        if _is_our_own(error):
+            continue
+        try:
+            texts = (repr(error), str(error))
+        except Exception:  # noqa: BLE001 - then nobody can have logged it
+            continue
+        for text in filter(None, texts):
+            if text == value:
+                return safe_error_text(error)
+            if text in value and not text.isdigit():
+                safe = safe_error_text(error)
+                value = re.sub(rf"(?<!\w){re.escape(text)}(?!\w)", lambda _, safe=safe: safe, value)
+    return value
 
 
 def safe_error_text(exc: BaseException) -> str:
-    """Type and message of `exc` for a log line or a `last_error` column.
+    """Type and message of `exc` for a log line.
 
-    Use it instead of `str(exc)`. Values that a database, validation or Redis
-    error quotes are left out; what identifies the fault stays (SQLSTATE,
-    table, constraint, field name). Other exceptions keep their text, redacted:
-    code that puts a customer's message into its own exception is not covered,
-    nor is a single word used as a key of a validated dictionary.
+    Use it instead of `str(exc)`. What identifies the fault stays: SQLSTATE,
+    table, constraint, field name, errno, HTTP status. Only an exception of our
+    own classes keeps its text, redacted, so never put a customer's message
+    into one. Not covered either: a single word used as a key of a validated
+    dictionary. For text that is stored or published use `stored_error_text`.
     """
     try:
         message = _exception_message(exc)
     except Exception:  # noqa: BLE001 - a broken `__str__` must not break logging
         message = "<unprintable>"
     return redact(f"{_type_name(exc)}: {message}" if message else _type_name(exc))
+
+
+def _origin(exc: BaseException) -> str:
+    """` at file.py:12`: the innermost line of our own code in the traceback."""
+    own = innermost = None
+    for frame, line in traceback.walk_tb(exc.__traceback__):
+        innermost = (frame.f_code.co_filename, line)
+        if frame.f_globals.get("__name__", "").split(".")[0] in (*_OWN_PACKAGES, "__main__"):
+            own = innermost
+    if (found := own or innermost) is None:
+        return ""
+    return f" at {re.split(r'[\\/]', found[0])[-1]}:{found[1]}"
+
+
+def _names_its_fault(exc: BaseException) -> bool:
+    """A database, validation or Redis error, which says what was wrong."""
+    return isinstance(exc, StatementError) or bool(_value_free_message(exc)) and not _codes(exc)
+
+
+def stored_error_text(exc: BaseException) -> str:
+    """What to keep of `exc` in a `last_error` column or an event: these
+    outlive the logs, and users and other services read them.
+
+    Like `safe_error_text`, but there is no traceback next to it. So a foreign
+    exception is given the line of code, and one of ours leaves out its type
+    name: its text is shown to users.
+    """
+    try:
+        if _is_our_own(exc) and _value_free_message(exc) is None:
+            return redact(_exception_message(exc)) or _type_name(exc)
+        return safe_error_text(exc) + ("" if _names_its_fault(exc) else _origin(exc))
+    except Exception:  # noqa: BLE001 - a broken `__str__` must not break error handling
+        return _type_name(exc)
 
 
 def format_exception(exc: BaseException) -> str:
@@ -268,16 +388,35 @@ def _format_chain(exc: BaseException, seen: set[int]) -> list[str]:
     return lines
 
 
-def _without_exceptions(value: Any, depth: int = 5) -> Any:
-    """`value` with every exception in it replaced by its safe text: the
-    original formatter would write `str(exc)`."""
+def _without_exceptions(value: Any, errors: list[BaseException], depth: int = 10) -> Any:
+    """`value` with every exception in it, and every text of one of `errors`,
+    replaced by the safe text: the original formatter would write `str(exc)`."""
     if isinstance(value, BaseException):
         return safe_error_text(value)
-    if depth and type(value) is dict:
-        return {key: _without_exceptions(item, depth - 1) for key, item in value.items()}
-    if depth and type(value) in (list, tuple):
-        return type(value)(_without_exceptions(item, depth - 1) for item in value)
+    if isinstance(value, str):
+        return _without_texts(value, errors)
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        if not depth:
+            return REDACTED
+        if isinstance(value, dict):
+            return {
+                _without_exceptions(key, errors, depth - 1): _without_exceptions(item, errors, depth - 1)
+                for key, item in value.items()
+            }
+        items = [_without_exceptions(item, errors, depth - 1) for item in value]
+        return tuple(items) if isinstance(value, tuple) else items
     return value
+
+
+def _same_text(error: BaseException, value: str) -> bool:
+    return not _is_our_own(error) and _without_texts(value, [error]) == safe_error_text(error)
+
+
+# What `logging` itself puts on a record, apart from the message and its
+# arguments: never the text of an exception.
+_RECORD_FIELDS = frozenset(vars(logging.makeLogRecord({}))) - {"msg", "args"}
+# `store.failed`: stays searchable, even if the text of the exception is "failed".
+_EVENT_NAME_RE = re.compile(r"[\w.\-]+")
 
 
 class RedactingFormatter(logging.Formatter):
@@ -293,14 +432,18 @@ class RedactingFormatter(logging.Formatter):
         # formatters print when there is no `exc_info`; a handler before this
         # one may have left its own, unsafe text there.
         record = copy.copy(record)
+        # `sys.exception()`: inside `except`, a line can hold `str(exc)` without `exc_info`.
+        errors = _related(record.exc_info[1] if record.exc_info else None, sys.exception())
         if record.exc_info and record.exc_info[1] is not None:
             record.exc_text = format_exception(record.exc_info[1]).rstrip("\n")
             record.exc_info = None
         if isinstance(record.msg, BaseException):
             record.msg, record.args = safe_error_text(record.msg), ()
         for name, value in record.__dict__.items():  # `args` and the fields given as `extra`
-            if name != "exc_info":
-                record.__dict__[name] = _without_exceptions(value)
+            if name == "msg" and isinstance(value, str) and _EVENT_NAME_RE.fullmatch(value):
+                record.msg = next((safe_error_text(error) for error in errors if _same_text(error, value)), value)
+            elif name not in _RECORD_FIELDS:
+                record.__dict__[name] = _without_exceptions(value, errors)
         return redact(self.inner.format(record))
 
 

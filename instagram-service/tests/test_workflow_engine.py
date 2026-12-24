@@ -16,6 +16,7 @@ from app.services.workflow_engine import WorkflowEngine
 from sendlo_shared.cache import EntitlementCacheEntry, entitlement_cache_key
 from sendlo_shared.enums import FollowCheckStatus, StepType
 from sendlo_shared.event_bus import FollowGateCheckedEvent
+from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.redis import RedisClient
 from tests.fake_event_publisher import FakeEventPublisher
 from tests.redis_test_utils import isolated_redis_url
@@ -112,7 +113,7 @@ async def test_advance_processes_exactly_one_step_per_call(db_session):
 
 async def test_executor_failure_fails_the_step_and_the_execution(db_session):
     execution, repo = await _make_execution_with_steps(db_session, step_configs=[{"message": "hi"}])
-    executor = _FakeExecutor(fail_with=RuntimeError("Meta rejected it"))
+    executor = _FakeExecutor(fail_with=ExternalServiceException("Meta rejected it"))
     publisher = FakeEventPublisher()
     engine = WorkflowEngine(
         execution_repo=repo, registry={StepType.SEND_DM: executor}, event_publisher=publisher

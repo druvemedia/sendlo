@@ -34,6 +34,7 @@ from sendlo_shared.event_bus import (
     WorkflowStepStartedEvent,
 )
 from sendlo_shared.logging import get_logger
+from sendlo_shared.logging.privacy import stored_error_text
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.utils import utcnow
 from sendlo_shared.workflow import StepExecutor
@@ -168,7 +169,7 @@ class WorkflowEngine:
         try:
             await executor.execute(context, step)
         except Exception as exc:  # noqa: BLE001 - any executor failure fails the step, deliberately broad
-            await self._fail_step(execution, step, error=str(exc))
+            await self._fail_step(execution, step, error=stored_error_text(exc))
             return
 
         await self._executions.mark_step_completed(step)
@@ -321,7 +322,7 @@ class WorkflowEngine:
         try:
             await self._follow_gate_prompter.send_confirm(execution, step)
         except Exception as exc:  # noqa: BLE001 - any send failure fails the step, same as every executor
-            await self._fail_step(execution, step, error=str(exc))
+            await self._fail_step(execution, step, error=stored_error_text(exc))
             return
 
         await self._events.publish(
@@ -544,7 +545,7 @@ class WorkflowEngine:
             else:
                 await self._follow_gate_prompter.send_unavailable(execution, step)
         except Exception as exc:  # noqa: BLE001 - any send failure fails the step, same as every executor
-            await self._fail_step(execution, step, error=str(exc))
+            await self._fail_step(execution, step, error=stored_error_text(exc))
 
     async def _fail_follow_gate_unentitled(
         self, execution: WorkflowExecution, step: WorkflowExecutionStep
@@ -572,7 +573,7 @@ class WorkflowEngine:
         except Exception as exc:  # noqa: BLE001 - best-effort; the real terminal reason is last_status, not this send
             logger.warning(
                 "follow_gate.unavailable_message_send_failed",
-                extra={**_follow_gate_log_context(execution, step), "error": str(exc)},
+                extra={**_follow_gate_log_context(execution, step), "error": stored_error_text(exc)},
             )
         await self._fail_step(
             execution, step,

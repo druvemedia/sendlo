@@ -75,5 +75,5 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    configure_logging("analytics-service.backfill_mrr_arr_currency_fix", "INFO")
+    configure_logging("analytics-service.backfill_mrr_arr_currency_fix", "INFO", protect_credentials=True)
     asyncio.run(_main(dry_run=args.dry_run))

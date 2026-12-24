@@ -49,7 +49,7 @@ from sendlo_shared.event_bus import (
 )
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
-from sendlo_shared.logging.privacy import safe_error_text
+from sendlo_shared.logging.privacy import message_ref, stored_error_text
 from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
 from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep, until_shutdown
 
@@ -129,12 +129,12 @@ def _event_log_context(event: Event) -> dict:
         "exchange": DEFAULT_EVENTS_EXCHANGE,
         "instagram_user_id": event.instagram_user_id,
         "comment_id": event.comment_id,
-        "meta_message_id": event.meta_message_id,
-        "postback_mid": event.postback_mid,
+        "meta_message_id": message_ref(event.meta_message_id),
+        "postback_mid": message_ref(event.postback_mid),
         # Deliberately omits whatsapp_contact_wa_id (a customer phone
         # number) and whatsapp_message_text (message content) — the
-        # message id alone is enough to diagnose a stuck event from logs.
-        "whatsapp_message_id": event.whatsapp_message_id,
+        # reference to the message id alone is enough to diagnose a stuck event from logs.
+        "whatsapp_message_id": message_ref(event.whatsapp_message_id),
         "whatsapp_status": event.whatsapp_status,
     }
 
@@ -239,7 +239,7 @@ async def _process_whatsapp_event(event: Event, *, event_repo: EventRepository, 
             "outbox.publish_failed",
             extra={**_event_log_context(event), "attempt": event.publish_attempts + 1, "exception_type": type(exc).__name__},
         )
-        await _handle_failure(event, event_repo=event_repo, settings=settings, error=safe_error_text(exc))
+        await _handle_failure(event, event_repo=event_repo, settings=settings, error=stored_error_text(exc))
         return
 
     await event_repo.mark_published(event)
@@ -266,7 +266,7 @@ async def _release_held_for(account_id: uuid.UUID, *, received_after: datetime, 
             except Exception as exc:  # noqa: BLE001 - broker trouble or no consumer queue yet
                 delay = capped_exponential_backoff_seconds(event.publish_attempts + 1)
                 await event_repo.schedule_retry(
-                    event, error=safe_error_text(exc), next_retry_at=utcnow() + timedelta(seconds=delay)
+                    event, error=stored_error_text(exc), next_retry_at=utcnow() + timedelta(seconds=delay)
                 )
                 logger.warning(
                     "outbox.held_release_paused",
@@ -419,7 +419,7 @@ async def _process_event(event: Event, *, event_repo: EventRepository, settings:
             "outbox.publish_failed",
             extra={**_event_log_context(event), "attempt": event.publish_attempts + 1, "exception_type": type(exc).__name__},
         )
-        await _handle_failure(event, event_repo=event_repo, settings=settings, error=safe_error_text(exc))
+        await _handle_failure(event, event_repo=event_repo, settings=settings, error=stored_error_text(exc))
         return
 
     await event_repo.mark_published(event)

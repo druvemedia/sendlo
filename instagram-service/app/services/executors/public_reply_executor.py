@@ -22,12 +22,14 @@ and gates the attempt against the plan's `monthly_comments`/
 """
 
 from app.core.free_tier import FREE_TIER_LIMITS
+from app.services.exceptions import StepConfigError
 from app.services.graph_client import InstagramGraphClient
 from app.services.meta_call_guard import MetaCallGuard
 from app.services.variable_resolver import VariableResolver
 from app.services.workflow_context import WorkflowContext
 from sendlo_shared.event_bus import EventPublisher, PublicReplySentEvent
 from sendlo_shared.exceptions import UsageLimitExceededException
+from sendlo_shared.logging.privacy import stored_error_text
 from sendlo_shared.redis import RedisClient
 from sendlo_shared.templates import TemplateRenderer
 from sendlo_shared.usage import check_and_consume, release, resolve_usage_period
@@ -54,7 +56,7 @@ class PublicReplyExecutor:
     async def execute(self, context: WorkflowContext, step) -> None:
         template = step.config.get("message_template")
         if not template:
-            raise ValueError("PUBLIC_REPLY step config is missing 'message_template'")
+            raise StepConfigError("PUBLIC_REPLY step config is missing 'message_template'")
 
         execution = context.execution
         account = await self._guard.ensure_can_call(
@@ -106,7 +108,7 @@ class PublicReplyExecutor:
                         instagram_account_id=str(execution.instagram_account_id),
                         comment_id=execution.comment_id,
                         success=False,
-                        error_message=str(exc),
+                        error_message=stored_error_text(exc),
                     )
                 )
             raise

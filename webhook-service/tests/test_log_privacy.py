@@ -156,6 +156,21 @@ def test_a_webhook_that_cannot_be_stored_is_logged_without_the_message(signed_we
     assert line["request_id"]
 
 
+def test_an_unexpected_error_in_the_api_is_logged_without_its_text(signed_webhooks, logs, monkeypatch):
+    async def fail(self, *args, **kwargs):
+        raise KeyError(f"{MESSAGE} {WA_ID}") from ValueError(MESSAGE)
+
+    monkeypatch.setattr(EventRepository, "create_if_not_duplicate", fail)
+    response = _post(_message(f"wamid.{uuid.uuid4().hex}"))
+
+    assert response.status_code == 500
+    _assert_no_customer_data(response.text)
+    _assert_no_customer_data(logs.getvalue())
+    [line] = _lines(logs, "unhandled_exception")
+    for expected in ("ValueError", "KeyError", "direct cause", "webhook_service.py", "test_log_privacy.py", ", line "):
+        assert expected in line["exc_info"]
+
+
 def test_a_repeated_webhook_can_be_traced_to_the_stored_event(signed_webhooks, logs):
     message = _message(f"wamid.{uuid.uuid4().hex}")
     assert _post(message).status_code == 200
@@ -193,6 +208,24 @@ async def test_an_event_that_cannot_be_published_leaves_no_customer_data(db_sess
     [failed] = _lines(logs, "outbox.publish_failed")
     assert "ValidationError" in failed["exc_info"] and "Traceback" in failed["exc_info"]
     assert line["event_id"] == str(event.id) and line["whatsapp_message_id"] == message_ref(wamid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_attempt", [False, True])
+async def test_an_instagram_message_id_is_logged_as_a_reference_only(db_session, logs, last_attempt):
+    """Nothing in the text of an Instagram id tells `redact` what it is."""
+    mid, postback = f"aWdfZAG1faXRlbToxOk{uuid.uuid4().hex}ZD", f"m_{uuid.uuid4().hex}"
+    event = _event(meta_field="messages", meta_message_id=mid, postback_mid=postback)
+    db_session.add(event)
+    await db_session.flush()
+    settings = outbox_worker.get_settings().model_copy(update={"outbox_max_publish_attempts": 1 if last_attempt else 5})
+
+    await outbox_worker._handle_failure(event, event_repo=EventRepository(db_session), settings=settings, error="x")
+
+    [line] = _lines(logs, "outbox.failed_permanently" if last_attempt else "outbox.retry_scheduled")
+    assert (line["meta_message_id"], line["postback_mid"]) == (message_ref(mid), message_ref(postback))
+    assert mid not in logs.getvalue() and postback not in logs.getvalue()
+    assert (event.meta_message_id, event.postback_mid) == (mid, postback)
 
 
 @pytest.mark.parametrize("module", ["app.main", "outbox worker"])

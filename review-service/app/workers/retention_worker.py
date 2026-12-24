@@ -114,7 +114,7 @@ async def run_once(*, settings: Settings | None = None) -> RetentionStats:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.retention-worker", settings.log_level)
+    configure_logging(f"{settings.service_name}.retention-worker", settings.log_level, protect_credentials=True)
 
     # RC-8: reflect actual Postgres reachability in the heartbeat, the same
     # way `review_event_publisher` reflects RabbitMQ via

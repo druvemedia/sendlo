@@ -122,6 +122,7 @@ from app.services.whatsapp_client import (
 from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.logging.privacy import message_ref, stored_error_text
 from sendlo_shared.utils import capped_exponential_backoff_seconds
 from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep, until_shutdown
 
@@ -246,7 +247,7 @@ def _classify_send_failure(exc: Exception) -> _ClassifiedFailure:
 
     # An exception type this function doesn't specifically recognize —
     # never guess. Conservative default: AMBIGUOUS.
-    return _ClassifiedFailure(None, f"unclassified error (treated as ambiguous): {exc}")
+    return _ClassifiedFailure(None, f"unclassified error (treated as ambiguous): {stored_error_text(exc)}")
 
 
 @dataclass(frozen=True)
@@ -825,7 +826,7 @@ async def _process_one(outbound_send_id: uuid.UUID) -> bool:
 
     logger.info(
         "whatsapp_outbound_worker.sent",
-        extra={"outbound_send_id": str(claimed.id), "wa_message_id": wa_message_id},
+        extra={"outbound_send_id": str(claimed.id), "wa_message_ref": message_ref(wa_message_id)},
     )
     await _record_outcome(claimed.id, wa_message_id=wa_message_id, failure=None, attempt_count=claimed.attempt_count)
     # H3-4, fast path: reconstruct in the SAME pass, right after the outcome

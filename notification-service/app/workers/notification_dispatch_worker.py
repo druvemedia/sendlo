@@ -124,7 +124,7 @@ async def _dispatch_tick(*, batch_size: int) -> int:
 
 async def run_forever() -> None:
     settings = get_settings()
-    configure_logging(f"{settings.service_name}.notification_dispatch_worker", settings.log_level)
+    configure_logging(f"{settings.service_name}.notification_dispatch_worker", settings.log_level, protect_credentials=True)
 
     logger.info(
         "notification_dispatch_worker.started",
