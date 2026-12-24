@@ -48,8 +48,10 @@ class Settings(BaseServiceSettings):
     # The Cloud API is Meta's Graph API under the WhatsApp product — same
     # host/versioning scheme as instagram-service's Graph API calls, just a
     # different set of edges (`/{phone_number_id}`, `/{phone_number_id}/messages`).
+    # The only place that names the version. instagram-service has its own
+    # setting. Changing or rolling back: docs/operations/runbook.md §5.11.
     whatsapp_graph_api_base_url: str = Field(
-        default="https://graph.facebook.com/v21.0", alias="WHATSAPP_GRAPH_API_BASE_URL"
+        default="https://graph.facebook.com/v25.0", alias="WHATSAPP_GRAPH_API_BASE_URL"
     )
 
     # Sendlo's own Meta app (WA-3). With both set, connecting a number checks that the token belongs to this app and

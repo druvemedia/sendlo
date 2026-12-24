@@ -1108,6 +1108,46 @@ record; it cannot be requeued or recovered. An event past its time is not delive
 All three fields are required. `null` returns to the environment's default, `0` turns that limit off. A change applies
 to the next reply and is logged with your admin user id as `whatsapp_send_limits.changed`.
 
+### 5.11 WhatsApp: Graph API version
+
+The version is part of one setting of whatsapp-service, `WHATSAPP_GRAPH_API_BASE_URL`; every WhatsApp call uses it.
+Code default: `https://graph.facebook.com/v25.0`
+([valid until 29 July 2028](https://developers.facebook.com/docs/graph-api/changelog/versions/); v21.0 ends on
+21 January 2027).
+
+**A value in `.env` wins over the code default.** `.env` files made from the earlier `.env.example` name v21.0, so
+deploying new code does not change the version there: edit the value as part of the approved release. Always keep a
+version in the URL. Without one, Meta uses the version set in the app dashboard.
+
+**Check the value in use** (prints no secret):
+
+```bash
+docker compose exec whatsapp-service python -c "from app.core.config import get_settings as s; print(s().whatsapp_graph_api_base_url)"
+docker compose exec whatsapp-outbound-worker python -c "from app.core.config import get_settings as s; print(s().whatsapp_graph_api_base_url)"
+```
+
+This shows what the container is configured with.
+
+**Before the release:** Meta allows an older version only if the app
+[has already called it](https://developers.facebook.com/docs/graph-api/guides/versioning/). Make one approved read-only
+call with v24.0 using Sendlo's Meta app, otherwise the rollback below may be refused.
+
+**Roll back to v24.0** (needs approval, like any production change):
+
+1. Set `WHATSAPP_GRAPH_API_BASE_URL=https://graph.facebook.com/v24.0` in `whatsapp-service/.env`.
+2. Recreate the three containers that read this file, with the Compose files this host normally uses.
+   `docker compose restart` is not enough, because it does not read `.env` again:
+
+   ```bash
+   docker compose up -d --no-deps --no-build --force-recreate whatsapp-service whatsapp-inbound-consumer whatsapp-outbound-worker
+   ```
+
+3. Check the value as above, send one test message, and watch for new `whatsapp_api.error` lines.
+
+This changes configuration only: no migration to undo, no image to rebuild, and customers do not reconnect. Do not go
+back to v21.0: after 21 January 2027 Meta answers it with a later version. Instagram has its own setting
+(`META_GRAPH_API_BASE_URL` in instagram-service), so leave it alone.
+
 ## 6. Cross-cutting behaviour on-call should know
 
 ### 6.1 Request IDs and logs

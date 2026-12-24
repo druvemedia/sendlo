@@ -845,7 +845,7 @@ Source: [`whatsapp-service/app/core/config.py`](../../whatsapp-service/app/core/
 |---|---|---|---|---|
 | `SERVICE_NAME` | str | `"whatsapp-service"` |  | yes |
 | `POSTGRES_SCHEMA` | str | `"whatsapp"` |  | yes |
-| `WHATSAPP_GRAPH_API_BASE_URL` | str | `"https://graph.facebook.com/v21.0"` |  | yes |
+| `WHATSAPP_GRAPH_API_BASE_URL` ([version and rollback](runbook.md#511-whatsapp-graph-api-version)) | str | `"https://graph.facebook.com/v25.0"` |  | yes |
 | `TOKEN_ENCRYPTION_KEY` | str | *(placeholder — must be set)* | yes | yes |
 | `META_APP_ID` | str | `""` |  | yes |
 | `META_APP_SECRET` | str | *(empty)* | yes | yes |
