@@ -12,9 +12,12 @@ Unified Notifications Phase 0:
   Apple rejects refreshing it more than about every 20 minutes (`TooManyProviderTokenUpdates`),
   so signing one per request would fail under any real volume. `ExpiredProviderToken` /
   `InvalidProviderToken` drop the cache so the next attempt signs a fresh one.
-- The APNs host is chosen per device: `credential["environment"]` is `"sandbox"` (development /
-  dev-client builds) or `"production"` (TestFlight / App Store). `APNS_USE_SANDBOX` is only the
-  fallback for a device registered without one.
+- The APNs host is chosen per device from the `apns_environment` that device registered
+  (`credential["environment"]` here): `"production"` → api.push.apple.com, `"sandbox"` →
+  api.sandbox.push.apple.com. The app reads it from the provisioning profile it was signed with:
+  EAS internal builds (development client and preview, signed ad hoc), TestFlight and App Store
+  builds are `"production"`; only a local Xcode debug build signed with a development profile is
+  `"sandbox"`. `APNS_USE_SANDBOX` is only the fallback for a device registered without one.
 - Errors carry an exception type or Apple's `reason`, never `str(exc)`: an httpx error can embed
   the request URL, which contains the device token.
 

@@ -227,9 +227,17 @@ type DeviceCredential =
 > - WEB `endpoint` is not `https` on a browser push service (FCM, Mozilla, Windows, Apple), or `keys` is missing;
 > - `credential` has any other key, or `apns_environment` is sent for a non-IOS platform.
 >
-> Send `apns_environment` on iOS: `"sandbox"` from development / dev-client builds, `"production"`
-> from TestFlight and App Store builds. Without it the server's `APNS_USE_SANDBOX` decides, and a
-> mismatch invalidates the token at the first send.
+> Send `apns_environment` on iOS, read at runtime from the `aps-environment` of the provisioning
+> profile the app was signed with (never from the build profile's name):
+> - EAS `development` (the development client: internal distribution, signed ad hoc) → `"production"`;
+> - EAS `preview` (internal distribution, signed ad hoc) → `"production"`;
+> - TestFlight and App Store → `"production"`;
+> - a local Xcode / `expo run:ios` debug build signed with a development profile → `"sandbox"`.
+>
+> EAS signs internal-distribution device builds ad hoc, so the development client registers
+> `"production"` (corrected 2026-12-24). The server picks the APNs host per device from the
+> registered value. Without it the server's `APNS_USE_SANDBOX` decides, and a mismatch invalidates
+> the token at the first send.
 >
 > One physical token belongs to one account: registering a token that another account (or another
 > `device_id`) holds switches the older registration off. A user keeps at most 10 devices; the least

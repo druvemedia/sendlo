@@ -390,10 +390,18 @@ Firebase still has a supporting role on mobile (FCM transport on Android, Crashl
 Config). Sendlo Auth stays the only primary sign-in; there is no Firebase Auth integration in the backend.
 
 Other rules:
-- Send `apns_environment` with every iOS registration: `"sandbox"` from development / dev-client builds,
-  `"production"` from TestFlight and App Store builds. The server then picks the matching APNs host per
-  device. Without it the server's `APNS_USE_SANDBOX` (default `true`) decides, and a mismatch invalidates
-  the token at the first send.
+- Send `apns_environment` with every iOS registration. Read it at runtime from the `aps-environment` of the
+  provisioning profile the app was signed with, never from the build profile's name (Expo:
+  `Application.getIosPushNotificationServiceEnvironmentAsync()`: `"development"` → `"sandbox"`,
+  `"production"` → `"production"`; App Store and TestFlight builds embed no profile → `"production"`):
+  - EAS `development` (the development client: internal distribution, signed ad hoc) → `"production"`;
+  - EAS `preview` (internal distribution, signed ad hoc) → `"production"`;
+  - TestFlight and App Store → `"production"`;
+  - a local Xcode / `expo run:ios` debug build signed with a development profile → `"sandbox"`.
+  EAS signs every internal-distribution device build ad hoc, so a development client is **not** a sandbox
+  build (corrected 2026-12-24; earlier text said "dev-client builds → sandbox"). The server picks the APNs
+  host per device from the registered `apns_environment`. Without it the server's `APNS_USE_SANDBOX`
+  (default `true`) decides, and a mismatch invalidates the token at the first send.
 - Android: create the notification channel `sendlo_default` (server `FCM_ANDROID_CHANNEL_ID`); pushes
   are sent to it with high priority.
 - Re-register on every launch/foreground: it's an upsert keyed on `(user, device_id)`.
