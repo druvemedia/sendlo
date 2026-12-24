@@ -201,7 +201,13 @@ class _DedicatedSessions:
         pool_timeout: float = POOL_TIMEOUT_SECONDS,
     ):
         self._url = database_url
-        self._kw = dict(pool_size=pool_size, max_overflow=max_overflow, pool_timeout=pool_timeout, pool_pre_ping=True)
+        self._kw = dict(
+            pool_size=pool_size,
+            max_overflow=max_overflow,
+            pool_timeout=pool_timeout,
+            pool_pre_ping=True,
+            hide_parameters=True,
+        )
         self._engines: dict[int, object] = {}
 
     @asynccontextmanager

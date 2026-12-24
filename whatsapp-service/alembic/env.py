@@ -35,7 +35,7 @@ async def ensure_schema() -> None:
     anything, and does not need the CREATE privilege if the schema exists.
     """
     schema = settings.postgres_schema
-    engine = create_async_engine(settings.database_url, poolclass=pool.NullPool)
+    engine = create_async_engine(settings.database_url, poolclass=pool.NullPool, hide_parameters=True)
     try:
         async with engine.begin() as connection:
             exists = await connection.scalar(

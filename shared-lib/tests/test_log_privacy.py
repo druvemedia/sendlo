@@ -1,4 +1,5 @@
-"""One-time codes, phone numbers and credentials never reach a log line.
+"""One-time codes, phone numbers, credentials and customers' messages never
+reach a log line.
 
 The HTTP tests talk to a real local server through the real `httpx` client:
 the point is what the HTTP library logs by itself, which a mocked transport
@@ -6,6 +7,7 @@ would not fully show.
 """
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -14,9 +16,27 @@ import sys
 
 import httpx
 import pytest
+import redis.exceptions
+from asyncpg import exceptions as pg
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ValidationError
+from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_dbapi as adapter
+from sqlalchemy.exc import DBAPIError, IntegrityError, PendingRollbackError, StatementError
 
+from sendlo_shared.account_restrictions import _DedicatedSessions
+from sendlo_shared.database import Database
 from sendlo_shared.logging import configure_logging
-from sendlo_shared.logging.privacy import REDACTED, RedactingFormatter, install_log_privacy, redact
+from sendlo_shared.logging.privacy import (
+    REDACTED,
+    RedactingFormatter,
+    fingerprint_ref,
+    format_exception,
+    install_log_privacy,
+    message_ref,
+    redact,
+    safe_error_text,
+    scrub,
+)
 
 PHONE = "+919876543210"
 DIGITS = "9876543210"
@@ -187,3 +207,329 @@ def test_redact_keeps_operational_details(text):
 
 def test_a_number_logged_as_a_json_integer_leaves_valid_json():
     assert json.loads(redact(json.dumps({"value": int(DIGITS)}))) == {"value": REDACTED}
+
+
+# --- Exceptions that quote customer data ---
+
+MESSAGE = 'Order "42"\nfor (Meera), it\'s urgent'  # line breaks, quotes and brackets defeat searching the finished line
+MESSAGE_PARTS = ("Order", "Meera", "urgent")
+WA_ID = "447911123456"  # no "+" and not Indian: `redact` alone cannot tell it is a phone number
+WAMID = "wamid.HBgMNDQ3OTExMTIzNDU2FQIAERgSM0VCMEFCQ0RFRgA="
+
+
+def _postgres(cls, message, **fields):
+    error = cls(message)
+    error.__dict__.update(fields)
+    return error
+
+
+def _through_sqlalchemy(driver_error, wrapper=IntegrityError):
+    """As SQLAlchemy raises it, and with the parameters shown: the worst case."""
+    try:
+        try:
+            try:
+                raise driver_error
+            except Exception as exc:
+                raise adapter.IntegrityError(str(exc), exc) from exc
+        except Exception as exc:
+            raise wrapper("INSERT INTO m VALUES ($1, $2)", (WA_ID, MESSAGE), exc) from exc
+    except Exception as exc:
+        return exc
+
+
+def _row_error(cls=pg.CheckViolationError, **fields):
+    return _postgres(
+        cls,
+        'new row for relation "m" violates check constraint "m_n_check"',
+        detail=f"Failing row contains (4, {WA_ID}, {MESSAGE}, -1).",
+        schema_name="whatsapp",
+        table_name="m",
+        **fields,
+    )
+
+
+def _duplicate_key_error():
+    return _postgres(
+        pg.UniqueViolationError,
+        'duplicate key value violates unique constraint "uq_contact"',
+        detail=f"Key (contact_wa_id, body)=({WA_ID}, {MESSAGE}) already exists.",
+        schema_name="whatsapp",
+        table_name="conversations",
+        constraint_name="uq_contact",
+    )
+
+
+class _Event(BaseModel):
+    text: int
+
+
+def _validation_error():
+    try:
+        _Event.model_validate({"text": f"{MESSAGE} {WA_ID}"})
+    except ValidationError as exc:
+        return exc
+
+
+LEAKING_ERRORS = {
+    "duplicate key": (_through_sqlalchemy(_duplicate_key_error()), ("23505", "whatsapp", "conversations", "uq_contact")),
+    "check constraint": (
+        _through_sqlalchemy(_row_error(constraint_name="m_n_check")),
+        ("23514", "CheckViolationError", "m_n_check"),
+    ),
+    "not null": (
+        _through_sqlalchemy(_row_error(pg.NotNullViolationError, column_name="body")),
+        ("23502", "column_name=body"),
+    ),
+    "wrong type": (
+        _through_sqlalchemy(pg.DataError(f"invalid input for query argument $1: {MESSAGE!r} (an integer is required)"), DBAPIError),
+        ("DBAPIError", "driver_error=DataError"),
+    ),
+    "invalid cast": (
+        _through_sqlalchemy(
+            _postgres(pg.InvalidTextRepresentationError, f'invalid input syntax for type uuid: "{MESSAGE} {WA_ID}"'), DBAPIError
+        ),
+        ("22P02",),
+    ),
+    "driver error on its own": (_duplicate_key_error(), ("UniqueViolationError", "uq_contact")),
+    "refused by a column type": (
+        StatementError("(builtins.LookupError)", "INSERT", (MESSAGE,), LookupError(f"{MESSAGE!r} is not among the enum values")),
+        ("StatementError", "LookupError"),
+    ),
+    "broken transaction": (
+        PendingRollbackError(
+            "This Session's transaction has been rolled back due to a previous exception during flush."
+            f" Original exception was: {_through_sqlalchemy(_duplicate_key_error())}"
+        ),
+        ("PendingRollbackError", "rolled back"),
+    ),
+    "invalid event": (_validation_error(), ("ValidationError", "text: int_parsing")),
+    "invalid request": (
+        RequestValidationError([{"type": "int_parsing", "loc": ("body", "text"), "msg": "x", "input": f"{MESSAGE} {WA_ID}"}]),
+        ("RequestValidationError", "body.text: int_parsing"),
+    ),
+    "redis pipeline": (
+        redis.exceptions.ResponseError(f"Command # 2 (SET k {MESSAGE} {WA_ID}) of pipeline caused error: READONLY You can't write"),
+        ("ResponseError", "READONLY"),
+    ),
+}
+
+
+def _assert_no_customer_data(text: str) -> None:
+    for secret in (*MESSAGE_PARTS, WA_ID, "wamid."):
+        assert secret not in text
+
+
+@pytest.fixture(params=LEAKING_ERRORS.values(), ids=LEAKING_ERRORS.keys())
+def leaking_error(request):
+    return request.param
+
+
+def test_the_errors_used_here_do_quote_customer_data(leaking_error):
+    """Keeps the tests below honest."""
+    assert any(part in str(leaking_error[0]) for part in MESSAGE_PARTS)
+
+
+def test_error_text_keeps_the_facts_and_drops_the_values(leaking_error):
+    error, facts = leaking_error
+    text = safe_error_text(error)
+    _assert_no_customer_data(text)
+    for fact in facts:
+        assert fact in text
+
+
+@pytest.mark.parametrize("handler", ["json", "uvicorn"])
+def test_logged_exceptions_hold_no_customer_data(isolated_logging, capsys, leaking_error, handler):
+    error, facts = leaking_error
+    stream = io.StringIO()
+    if handler == "uvicorn":  # its own handler with a plain formatter
+        uvicorn = logging.getLogger("uvicorn")
+        uvicorn.handlers[:], uvicorn.propagate = [logging.StreamHandler(stream)], False
+    configure_logging("test", "INFO", protect_credentials=True)
+    logger = logging.getLogger("some.service" if handler == "json" else "uvicorn.error")
+
+    try:
+        try:
+            raise error
+        except Exception as exc:
+            raise RuntimeError("could not store the event") from exc
+    except RuntimeError:
+        logger.exception("store.failed: %s", error)
+
+    out = capsys.readouterr().out if handler == "json" else stream.getvalue()
+    _assert_no_customer_data(out)
+    for expected in ("store.failed", "Traceback (most recent call last)", "test_log_privacy.py", "could not store the event",
+                     "direct cause of the following exception", *facts):
+        assert expected in out
+    if handler == "json":
+        line = json.loads(out)
+        assert line["service"] == "test" and "Traceback" in line["exc_info"]
+
+
+def test_an_unsafe_text_cached_by_another_handler_is_not_used(isolated_logging, capsys):
+    configure_logging("test", "INFO", protect_credentials=True)
+    plain = io.StringIO()
+    logging.getLogger().handlers.insert(0, logging.StreamHandler(plain))
+    try:
+        raise _duplicate_key_error()
+    except Exception:
+        logging.getLogger("some.service").exception("store.failed")
+    assert "Meera" in plain.getvalue()  # stored in `record.exc_text` by now
+    _assert_no_customer_data(capsys.readouterr().out)
+
+
+def test_an_exception_logged_as_the_message_is_safe(isolated_logging, capsys):
+    configure_logging("test", "INFO", protect_credentials=True)
+    logging.getLogger("some.service").error(_duplicate_key_error())
+    out = capsys.readouterr().out
+    _assert_no_customer_data(out)
+    assert "uq_contact" in json.loads(out)["message"]
+
+
+def test_an_exception_object_inside_a_logged_value_is_safe(isolated_logging, capsys):
+    configure_logging("test", "INFO", protect_credentials=True)
+    logger, error = logging.getLogger("some.service"), _duplicate_key_error()
+    logger.error("extra", extra={"error": error, "details": {"errors": [error]}})
+    logger.error("mapping %(error)s", {"error": error})
+    logger.error("list %s", [error])
+    out = capsys.readouterr().out
+    _assert_no_customer_data(out)
+    lines = [json.loads(line) for line in out.splitlines()]
+    assert "uq_contact" in lines[0]["error"] and "uq_contact" in lines[0]["details"]["errors"][0]
+    assert all("uq_contact" in line["message"] for line in lines[1:])
+
+
+def test_a_validation_error_does_not_quote_the_keys_of_the_input():
+    class Limits(BaseModel, extra="forbid"):
+        limits: dict[str, int] = {}
+
+    for data in ({"limits": {f"{MESSAGE} {WA_ID}": "x"}}, {"limits": {WA_ID: "x"}}, {"Meera": 1}):
+        with pytest.raises(ValidationError) as caught:
+            Limits.model_validate(data)
+        text = safe_error_text(caught.value)
+        _assert_no_customer_data(text)
+        assert "<key>: " in text
+
+
+def test_a_group_and_an_implicit_chain_are_written_in_full():
+    try:
+        try:
+            raise _duplicate_key_error()
+        except Exception:
+            raise ExceptionGroup("two failed", [ValueError("first"), _through_sqlalchemy(_row_error())])  # noqa: B904
+    except ExceptionGroup as exc:
+        text = format_exception(exc)
+    _assert_no_customer_data(text)
+    for expected in ("uq_contact", "During handling of the above exception", "two failed", "ValueError: first", "23514"):
+        assert expected in text
+
+
+def test_an_exception_that_is_its_own_cause_does_not_loop():
+    first, second = ValueError("first"), ValueError("second")
+    first.__cause__, second.__cause__ = second, first
+    assert format_exception(first).count("ValueError") == 2
+
+
+def test_an_exception_whose_text_cannot_be_read_is_still_logged():
+    class Broken(Exception):
+        def __str__(self):
+            raise RuntimeError(MESSAGE)
+
+    assert safe_error_text(Broken()).endswith("<unprintable>")
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (ValueError("limit must be positive"), "ValueError: limit must be positive"),
+        (KeyError("phone_number_id"), "KeyError: 'phone_number_id'"),
+        (ValueError(), "ValueError"),
+        (ConnectionRefusedError(111, "Connection refused"), "ConnectionRefusedError: [Errno 111] Connection refused"),
+        (redis.exceptions.ConnectionError("Error 111 connecting to redis:6379."), "Error 111 connecting to redis:6379."),
+        (redis.exceptions.ResponseError("WRONGTYPE Operation against a key"), "WRONGTYPE"),
+        (_postgres(pg.UndefinedTableError, 'relation "m" does not exist'), 'message=relation "m" does not exist'),
+        (_through_sqlalchemy(_postgres(pg.DeadlockDetectedError, "deadlock detected"), DBAPIError), "message=deadlock detected"),
+        (DBAPIError("SELECT 1", {}, ConnectionRefusedError("Connect call failed")), "Connect call failed"),
+    ],
+)
+def test_errors_without_customer_data_keep_their_text(error, expected):
+    assert expected in safe_error_text(error)
+
+
+@pytest.mark.asyncio
+async def test_a_crash_with_a_database_error_is_reported_without_the_row():
+    code = (
+        "from asyncpg.exceptions import UniqueViolationError\n"
+        "from sendlo_shared.logging.privacy import install_log_privacy\n"
+        "install_log_privacy()\n"
+        "error = UniqueViolationError('duplicate key')\n"
+        f"error.__dict__.update(detail='Key (contact_wa_id)=({WA_ID})', constraint_name='uq_contact')\n"
+        "raise error\n"
+    )
+    result = await asyncio.to_thread(
+        subprocess.run, [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1 and "uq_contact" in output
+    assert f"({WA_ID})'" not in output and "DETAIL" not in output
+
+
+# --- Database engines ---
+
+
+@pytest.mark.asyncio
+async def test_every_engine_hides_bound_values():
+    url = "postgresql+asyncpg://u:p@127.0.0.1:1/x"  # never connected to
+    database = Database(url, echo=True)
+    assert database.engine.sync_engine.hide_parameters is True
+    await database.dispose()
+
+    sessions = _DedicatedSessions(url)
+    async with sessions.session() as session:
+        assert session.bind.sync_engine.hide_parameters is True
+
+
+# --- References ---
+
+
+def test_a_message_reference_is_short_stable_and_survives_redaction():
+    expected = "wam_" + hashlib.sha256(WAMID.encode()).hexdigest()[:16]
+    assert message_ref(WAMID) == expected  # the documented form: operators compute it in SQL
+    assert message_ref(None) is None and message_ref("") is None
+    for number in range(20_000):
+        reference = message_ref(f"wamid.{number}")
+        assert redact(reference) == reference
+
+
+@pytest.mark.parametrize(
+    "text",
+    [json.dumps({"whatsapp_message_id": WAMID}), f"message {WAMID} not found", str({"id": WAMID}), f"id={WAMID}&x=1"],
+)
+def test_a_whatsapp_message_id_in_any_line_becomes_the_same_reference(text):
+    out = redact(text)
+    assert "wamid." not in out and message_ref(WAMID) in out
+
+
+def test_a_fingerprint_reference_is_the_start_of_the_stored_value():
+    fingerprint = hashlib.sha256(b"payload").hexdigest()
+    assert redact(json.dumps({"fingerprint": fingerprint})) == json.dumps({"fingerprint": REDACTED})
+    reference = fingerprint_ref(fingerprint)
+    assert redact(reference) == reference and fingerprint.startswith(reference.removeprefix("fp_"))
+    for number in range(20_000):
+        reference = fingerprint_ref(hashlib.sha256(str(number).encode()).hexdigest())
+        assert redact(reference) == reference
+
+
+@pytest.mark.parametrize("name", ["wa_id", "contact_wa_id", "display_phone_number"])
+def test_whatsapp_numbers_are_removed_by_field_name(name):
+    assert WA_ID not in redact(json.dumps({name: WA_ID}))
+    ids = json.dumps({"phone_number_id": "106540352242922", "whatsapp_account_id": "a-1"})
+    assert redact(ids) == ids
+
+
+def test_scrub_removes_the_credentials_of_the_request():
+    body = {"error": {"code": 190, "message": "bad token s3cr/et"}, "access_token": "other", "list": ["s3cr%2Fet", 7]}
+    assert scrub(body, ("s3cr/et",)) == {
+        "error": {"code": 190, "message": f"bad token {REDACTED}"},
+        "access_token": REDACTED,
+        "list": [REDACTED, 7],
+    }

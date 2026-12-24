@@ -38,6 +38,8 @@ class Database:
             pool_size=pool_size,
             max_overflow=max_overflow,
             pool_pre_ping=True,
+            # Bound values are customer data (messages, phone numbers, tokens). Not configurable on purpose.
+            hide_parameters=True,
         )
         self.session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
             bind=self.engine,

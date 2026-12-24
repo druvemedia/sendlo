@@ -53,7 +53,7 @@ async def run_async_migrations(
 ) -> None:
     """Connect with an async engine and run Alembic's migration context against it."""
     connectable = async_engine_from_config(
-        config_section, prefix="sqlalchemy.", poolclass=pool.NullPool
+        config_section, prefix="sqlalchemy.", poolclass=pool.NullPool, hide_parameters=True
     )
 
     def do_run_migrations(connection: Connection) -> None:

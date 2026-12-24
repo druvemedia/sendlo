@@ -17,14 +17,14 @@ from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from functools import partial
 from typing import Any
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 
 import httpx
 
 from app.core.config import Settings
 from sendlo_shared.exceptions import ExternalServiceException
 from sendlo_shared.logging import get_logger
-from sendlo_shared.logging.privacy import REDACTED, redact
+from sendlo_shared.logging.privacy import REDACTED, scrub
 from sendlo_shared.utils import utcnow
 
 logger = get_logger("instagram-service.graph_client")
@@ -33,12 +33,10 @@ logger = get_logger("instagram-service.graph_client")
 # app secret) as URL parameters, and may quote a token back in its own error
 # text ("Malformed access token ..."). So neither a request URL, nor an httpx
 # exception (which quotes the URL), nor anything Meta answers may be logged or
-# raised before `_scrub`. `sendlo_shared.logging.privacy` guards the log
+# raised before `scrub`. `sendlo_shared.logging.privacy` guards the log
 # output as a whole; this keeps the credentials out of what is passed on:
 # exceptions, `last_error` columns and published events.
 _SECRET_PARAM_KEYS = frozenset({"access_token", "client_secret", "code"})
-# In Meta's answers `code` is the error code, not a credential.
-_SECRET_TOKEN_FIELDS = frozenset({"access_token", "client_secret"})
 
 _MAX_DIAGNOSTIC_LENGTH = 200
 
@@ -47,23 +45,6 @@ def _redact_params(params: dict | None) -> dict | None:
     if params is None:
         return None
     return {key: (REDACTED if key in _SECRET_PARAM_KEYS else value) for key, value in params.items()}
-
-
-def _scrub(value: Any, secrets: tuple[str, ...]) -> Any:
-    """`value` (text, or parsed JSON) without the credentials this request
-    was made with, and without anything else that looks like one."""
-    if isinstance(value, dict):
-        return {
-            key: REDACTED if key in _SECRET_TOKEN_FIELDS and item else _scrub(item, secrets)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_scrub(item, secrets) for item in value]
-    if not isinstance(value, str):
-        return value
-    for secret in secrets:
-        value = value.replace(secret, REDACTED).replace(quote(secret, safe=""), REDACTED)
-    return redact(value)
 
 
 def _response_body(response: httpx.Response) -> Any:
@@ -303,7 +284,7 @@ class InstagramGraphClient:
         try:
             response = await self._http.request(method, path, params=params, json=json_body, data=form)
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
-            transport_error = {"error_type": type(exc).__name__, "error": _scrub(str(exc), secrets)}
+            transport_error = {"error_type": type(exc).__name__, "error": scrub(str(exc), secrets)}
         outcome = {
             "method": method,
             "path": path,
@@ -320,7 +301,7 @@ class InstagramGraphClient:
         # A 2xx without JSON (a proxy's page, a cut-off answer) is a failure
         # too. Parsing it here would raise an error that quotes the answer.
         if not response.is_success or (isinstance(body, dict) and "raw_text" in body):
-            body = _scrub(body, secrets)
+            body = scrub(body, secrets)
             self._log_graph_error(
                 outcome=outcome, params=sent, json_body=json_body, status=response.status_code, body=body
             )
