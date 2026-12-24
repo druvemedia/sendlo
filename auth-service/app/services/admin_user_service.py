@@ -42,7 +42,7 @@ from app.repositories.user_identity_repository import UserIdentityRepository
 from app.repositories.user_repository import UserRepository
 from app.services.apple_identity_client import AppleIdentityClient
 from app.services.credentials import compute_has_credential
-from app.services.session_revocation_events import publish_session_revoked
+from app.services.session_revocation_events import session_revoked_events
 from sendlo_shared.event_bus import CapabilityChangedEvent, EventPublisher
 from sendlo_shared.exceptions import ConflictException, NotFoundException, ValidationException
 from sendlo_shared.logging import get_logger
@@ -81,11 +81,12 @@ class AdminUserService:
         if self._events is not None:
             await self._events.publish(event)
 
-    async def _all_sessions_revoked(self, user_id: uuid.UUID, reason: str) -> None:
-        """M-A Phase 2: `auth.session_revoked` (every session) after the revocation committed; best effort,
-        only while `SESSION_REVOCATION_EVENTS_ENABLED` is on."""
-        await publish_session_revoked(
-            self._events, enabled=get_settings().session_revocation_events_enabled,
+    @staticmethod
+    def _all_sessions_revoked(user_id: uuid.UUID, reason: str) -> list:
+        """M-A Phase 2: the `auth.session_revoked` (every session) event recorded with the revocation; none
+        while `SESSION_REVOCATION_EVENTS_ENABLED` is off."""
+        return session_revoked_events(
+            enabled=get_settings().session_revocation_events_enabled,
             user_id=user_id, reason=reason, all_sessions=True,
         )
 
@@ -177,8 +178,9 @@ class AdminUserService:
             # there is no per-request DB lookup on the hot path to close
             # that window instantly, matching this codebase's existing
             # session-revocation philosophy exactly.
-            await self._sessions.revoke_all_for_user(user.id)
-            await self._all_sessions_revoked(user.id, "ACCOUNT_SUSPENDED")
+            await self._sessions.revoke_all_for_user(
+                user.id, outbox_events=self._all_sessions_revoked(user.id, "ACCOUNT_SUSPENDED")
+            )
         # Activating (un-suspending) deliberately does NOT touch sessions —
         # they were already revoked at suspend time and stay revoked; the
         # user must authenticate fresh, per the approved plan ("do not
@@ -196,8 +198,9 @@ class AdminUserService:
             raise ConflictException("User is already deleted")
 
         await self._users.soft_delete(user)
-        await self._sessions.revoke_all_for_user(user.id)
-        await self._all_sessions_revoked(user.id, "ACCOUNT_DELETED")
+        await self._sessions.revoke_all_for_user(
+            user.id, outbox_events=self._all_sessions_revoked(user.id, "ACCOUNT_DELETED")
+        )
         return user
 
     async def restore(self, *, user_id: uuid.UUID) -> User:
@@ -270,8 +273,10 @@ class AdminUserService:
         already_locked = user.deletion_requested_at is not None
         if not already_locked:
             await self._users.mark_deletion_locked(user)
-        await self._sessions.revoke_all_for_user(user.id)  # commits the lock with the revocation
-        await self._all_sessions_revoked(user.id, "DELETION_LOCKED")
+        # Commits the lock with the revocation (and its event).
+        await self._sessions.revoke_all_for_user(
+            user.id, outbox_events=self._all_sessions_revoked(user.id, "DELETION_LOCKED")
+        )
         logger.info("admin.user_deletion_locked", extra={"already_locked": already_locked})
         return {"user_found": True, "locked": True, "already_locked": already_locked}
 
@@ -308,8 +313,9 @@ class AdminUserService:
         # Before the row goes: `user_identities` cascades with it, taking the
         # only copy of the Apple refresh token we'd need to revoke later.
         await self._revoke_provider_tokens(user)
-        await self._sessions.revoke_all_for_user(user.id)
-        await self._all_sessions_revoked(user.id, "HARD_DELETED")
+        await self._sessions.revoke_all_for_user(
+            user.id, outbox_events=self._all_sessions_revoked(user.id, "HARD_DELETED")
+        )
         # H1 / H-1: same transaction as the row deletion — the id stays in the
         # restricted set after the identity is gone, so a still-valid access
         # token issued before the lock is refused everywhere until it expires.

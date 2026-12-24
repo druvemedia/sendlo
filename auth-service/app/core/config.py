@@ -147,10 +147,22 @@ class Settings(BaseServiceSettings):
 
     # M-A Phase 2: say which sessions ended. On: `PHONE_CHANGED`/`SESSIONS_REVOKED` carry `kept_session_id`
     # and `sessions_revoked`, and logout, refresh-token reuse, suspension, deletion and a released sign-up
-    # publish `auth.session_revoked` (best effort, after the revocation commits). Off (default): the events are
-    # exactly as before. Turn on only after notification-service and analytics-service run the shared-lib that
+    # publish `auth.session_revoked`, all recorded in `auth.session_event_outbox` with the revocation and published
+    # by `auth-session-event-publisher` (retried until RabbitMQ routes them). Off (default): the events are exactly
+    # as before. Turn on only after notification-service and analytics-service run the shared-lib that
     # defines them (app/services/session_revocation_events.py, docs/notifications/PUSH_SESSION_VALIDATION.md).
     session_revocation_events_enabled: bool = Field(default=False, alias="SESSION_REVOCATION_EVENTS_ENABLED")
+    # `auth-session-event-publisher` (app/workers/session_event_publisher.py): how often it looks for events to
+    # publish when idle, how many it takes per pass, when the backlog log turns into a warning (oldest unpublished
+    # event older than this), and how often that backlog is logged.
+    session_event_outbox_poll_interval_seconds: float = Field(
+        default=1.0, gt=0, alias="SESSION_EVENT_OUTBOX_POLL_INTERVAL_SECONDS"
+    )
+    session_event_outbox_batch_size: int = Field(default=100, ge=1, alias="SESSION_EVENT_OUTBOX_BATCH_SIZE")
+    session_event_outbox_stale_seconds: int = Field(default=120, ge=1, alias="SESSION_EVENT_OUTBOX_STALE_SECONDS")
+    session_event_outbox_backlog_log_seconds: int = Field(
+        default=60, ge=1, alias="SESSION_EVENT_OUTBOX_BACKLOG_LOG_SECONDS"
+    )
 
     @property
     def effective_tombstone_minutes(self) -> int:

@@ -3,21 +3,26 @@ sessions ended (`SESSION_REVOCATION_EVENTS_ENABLED`).
 
 Through the real app and real Postgres/Redis; only the SMS/email boundary,
 the broker (`EventPublisher.publish`) and, for the purge, avatar storage are
-faked. Covers every revocation path, the switch being off (payloads exactly
+faked. With the switch on, the events are read from `auth.session_event_outbox`,
+where each revocation records them in its own transaction (publishing them is
+tests/test_session_event_outbox.py). Covers every revocation path, the switch being off (payloads exactly
 as before), best-effort publishing, and that every new payload still parses
 with the `AuthSecurityEvent` that consumers running the previous shared-lib
 have.
 """
 
+import asyncio
 import uuid
 from typing import Literal
 
 import pytest
 from pydantic import BaseModel
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import get_settings
 from app.core.external_clients import avatar_purge_storage
-from sendlo_shared.event_bus import AuthSecurityEvent, AuthSessionRevokedEvent, EventPublisher
+from sendlo_shared.event_bus import EVENT_REGISTRY, AuthSecurityEvent, AuthSessionRevokedEvent, EventPublisher
 from sendlo_shared.security import decode_token
 from tests.test_account_deletion_api import _admin_headers, _reverify, enabled  # noqa: F401 - fixture
 from tests.test_auth_api import _register_full_via_api, _unique_email, _unique_phone
@@ -38,8 +43,37 @@ A = "/api/v1/auth"
 INTERNAL = "/api/v1/internal/users"
 
 
+def _query(statement: str, **params) -> list[tuple]:
+    async def run():
+        engine = create_async_engine(settings.database_url)
+        try:
+            async with engine.begin() as conn:
+                result = await conn.execute(text(statement), params)
+                return [tuple(r) for r in result] if result.returns_rows else []
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(run())
+
+
+def _outboxed() -> list:
+    """Events recorded in the outbox, oldest first, rebuilt the way the publisher rebuilds them."""
+    return [
+        EVENT_REGISTRY[name].model_validate(payload)
+        for name, payload in _query("SELECT event_name, payload FROM auth.session_event_outbox ORDER BY seq")
+    ]
+
+
+def _clear(events: list) -> None:
+    events.clear()
+    _query("DELETE FROM auth.session_event_outbox")
+
+
 @pytest.fixture
 def events(monkeypatch):
+    """Events published directly by the request, plus (through `_revoked`/`_security`) those recorded in the
+    outbox. The outbox starts empty."""
+    _query("DELETE FROM auth.session_event_outbox")
     published = []
 
     async def fake_publish(self, event, *args, **kwargs):
@@ -69,11 +103,11 @@ def _uid(tokens: dict) -> str:
 
 
 def _revoked(events) -> list[AuthSessionRevokedEvent]:
-    return [e for e in events if isinstance(e, AuthSessionRevokedEvent)]
+    return [e for e in [*events, *_outboxed()] if isinstance(e, AuthSessionRevokedEvent)]
 
 
 def _security(events, action: str) -> list[AuthSecurityEvent]:
-    return [e for e in events if isinstance(e, AuthSecurityEvent) and e.action == action]
+    return [e for e in [*events, *_outboxed()] if isinstance(e, AuthSecurityEvent) and e.action == action]
 
 
 def _session(client, captured, redis_sync, phone: str) -> dict:
@@ -127,7 +161,7 @@ def test_switch_off_publishes_exactly_what_it_did_before(client, captured, redis
     _change_phone(client, captured, kept, _unique_phone())
     assert client.post(f"{A}/sessions/revoke-all", headers=_bearer(kept)).status_code == 200
 
-    assert _revoked(events) == []
+    assert _revoked(events) == [] and _outboxed() == []
     for event in [e for e in events if isinstance(e, AuthSecurityEvent)]:
         assert event.kept_session_id is None and event.sessions_revoked is None
         wire = event.model_dump(mode="json", exclude_none=True)
@@ -187,6 +221,9 @@ def test_a_broker_failure_never_fails_or_undoes_a_logout(client, captured, redis
 
     assert client.post(f"{A}/logout", headers=_bearer(tokens)).status_code == 200
     assert _sql("SELECT revoked_at IS NOT NULL FROM auth.sessions WHERE id = :sid", sid=uuid.UUID(_sid(tokens)))
+    # The request no longer publishes it: it is kept in the outbox for the publisher.
+    [kept] = [e for e in _outboxed() if isinstance(e, AuthSessionRevokedEvent) and e.session_id == _sid(tokens)]
+    assert kept.reason == "LOGOUT"
 
 
 # ------------------------------------------------------------------
@@ -285,7 +322,7 @@ def test_suspension_ends_every_session(client, captured, events, switch_on):
     assert _all_sessions_event(events, user_id).reason == "ACCOUNT_SUSPENDED"
 
     # Re-activating revives nothing and publishes nothing.
-    events.clear()
+    _clear(events)
     assert client.patch(
         f"{INTERNAL}/{user_id}/status", json={"is_active": True, "reason": "test"}, headers=_admin_headers()
     ).status_code == 200
@@ -309,7 +346,7 @@ def test_deletion_lock_and_purge_end_every_session(client, captured, events, mon
     assert client.post(f"{INTERNAL}/{user_id}/deletion-lock", headers=_admin_headers()).status_code == 200
     assert _all_sessions_event(events, user_id).reason == "DELETION_LOCKED"
 
-    events.clear()
+    _clear(events)
     purge = client.delete(f"{INTERNAL}/{user_id}/purge", headers=_admin_headers())
     assert purge.status_code == 200, purge.text
     assert _all_sessions_event(events, user_id).reason == "HARD_DELETED"

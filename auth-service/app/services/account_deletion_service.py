@@ -42,8 +42,7 @@ from app.repositories.user_repository import UserRepository
 from app.services.deletion_session import DeletionSessionStore
 from app.services.otp_service import Channel, OtpService, mask_destination
 from app.services.restriction_enforcement import AccountDeletionUnavailableException, RestrictionEnforcementCheck
-from app.services.session_revocation_events import publish_session_revoked
-from sendlo_shared.event_bus import EventPublisher
+from app.services.session_revocation_events import session_revoked_events
 from sendlo_shared.exceptions import ConflictException, NotFoundException, UnauthorizedException, ValidationException
 from sendlo_shared.logging import get_logger
 from sendlo_shared.validators import normalize_email, normalize_phone_any_country, sanitize_text
@@ -122,9 +121,7 @@ class AccountDeletionService:
         otp_service: OtpService,
         deletion_sessions: DeletionSessionStore,
         enforcement: RestrictionEnforcementCheck | None = None,
-        event_publisher: EventPublisher | None = None,
     ) -> None:
-        self._events = event_publisher
         self._requests = request_repo
         self._users = user_repo
         self._sessions = session_repo
@@ -233,11 +230,13 @@ class AccountDeletionService:
         )
         # Restrict immediately, in the same transaction as the request row.
         await self._users.mark_deletion_requested(user, requested_at=request.requested_at)
-        await self._sessions.revoke_all_for_user(user.id)
-        # M-A Phase 2: best effort, after the commit above; only while SESSION_REVOCATION_EVENTS_ENABLED is on.
-        await publish_session_revoked(
-            self._events, enabled=get_settings().session_revocation_events_enabled,
-            user_id=user.id, reason="DELETION_REQUESTED", all_sessions=True,
+        # M-A Phase 2: the event commits with the revocation (only while SESSION_REVOCATION_EVENTS_ENABLED is on).
+        await self._sessions.revoke_all_for_user(
+            user.id,
+            outbox_events=session_revoked_events(
+                enabled=get_settings().session_revocation_events_enabled,
+                user_id=user.id, reason="DELETION_REQUESTED", all_sessions=True,
+            ),
         )
         logger.info(
             "account_deletion.requested",

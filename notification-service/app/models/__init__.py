@@ -8,6 +8,7 @@ from app.models.notification_preference import NotificationPreference
 from app.models.notification_rule import NotificationRule
 from app.models.notification_template import NotificationTemplate
 from app.models.notification_template_version import NotificationTemplateVersion
+from app.models.processed_session_event import ProcessedSessionEvent
 from app.models.purged_subject import PurgedSubject
 
 __all__ = [
@@ -21,6 +22,7 @@ __all__ = [
     "NotificationRule",
     "NotificationTemplate",
     "NotificationTemplateVersion",
+    "ProcessedSessionEvent",
     "PurgedSubject",
 ]
 
