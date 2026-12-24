@@ -872,6 +872,12 @@ auth-service migration `b9e2d7c4a1f8` adds `auth.session_event_outbox`, drained 
 `processed_session_events`. Watch `session_event_outbox.backlog` (warning = events waiting longer than 120 s, or
 a `FAILED` row); recovery steps are in
 [PUSH_SESSION_VALIDATION.md](../notifications/PUSH_SESSION_VALIDATION.md#monitoring-and-recovery).
+With the switch on, auth-service refuses to start until migration `b9e2d7c4a1f8` has run (critical log
+`auth.session_event_outbox_unavailable`). Downgrading `b9e2d7c4a1f8` refuses while the outbox holds any event:
+switch off, let the publisher drain it, then downgrade. Known limit: an all-sessions event (suspension, deletion,
+"sign out everywhere", phone change) delivered late, after the user signed in again, also switches off the newer
+device once; it registers again on its next launch or foreground. Logout and refresh-token reuse affect only
+their own session.
 
 **The setting is read once, when a process starts.** All four notification processes read it from
 `notification-service/.env`, and each enforces part of it:

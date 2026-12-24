@@ -14,7 +14,10 @@ and routes each one. Covers:
   broker is back, then deleted;
 - a crash between publishing and deleting republishes the same `event_id`
   (consumers dedupe on it: notification-service/tests/test_session_event_idempotency.py);
-- two publishers never send the same row at once;
+- two publishers never send the same row at once, and a publisher waiting for
+  RabbitMQ locks only the row it is publishing (one transaction per row);
+- a broker outage ends the pass after one timeout instead of one per row, and
+  a pass cancelled while waiting (shutdown) loses nothing;
 - a row that cannot be rebuilt is kept as FAILED and reported, not deleted;
 - the backlog log, and waiting for a broker that is down at start-up;
 - a purged account's last event is still published.
@@ -24,6 +27,7 @@ Real app and Postgres; the broker is a fake.
 
 import asyncio
 import logging
+import time
 import uuid
 
 import pytest
@@ -396,3 +400,100 @@ def test_a_broker_down_at_start_up_is_waited_for(monkeypatch):
 def test_retry_backoff_constants_stay_short():
     """A revocation event must reach its consumers within about a minute of the broker coming back."""
     assert publisher.RETRY_BASE_SECONDS == 5 and publisher.RETRY_MAX_SECONDS == 60
+
+
+# --- a broker outage costs one timeout per pass, not one per row ---------------------------------------------
+
+
+def test_a_hanging_broker_ends_the_pass_after_one_timeout_not_one_per_row(monkeypatch, broker):
+    """A robust connection that is reconnecting holds every publish until the timeout. Before: each row of the
+    batch waited its own timeout inside one transaction (100 rows x 10 s). Now the pass ends after the first."""
+    monkeypatch.setattr(publisher, "PUBLISH_TIMEOUT_SECONDS", 0.3)
+    _enqueue(5)
+    broker.mode = "hang"
+    started = time.monotonic()
+    assert _pass(monkeypatch) == [publisher.OUTCOME_RETRY]
+    assert time.monotonic() - started < 0.3 * 2.5  # one timeout, not five
+    rows = _rows()
+    assert [r["attempts"] for r in rows] == [1, 0, 0, 0, 0] and {r["status"] for r in rows} == {"PENDING"}
+    assert rows[0]["last_error"] == "TimeoutError"
+
+
+def test_a_broker_that_is_down_is_tried_once_per_pass_and_order_is_kept_after_recovery(monkeypatch, broker):
+    events = _enqueue(4)
+    broker.mode = "down"
+    assert _pass(monkeypatch) == [publisher.OUTCOME_RETRY]
+    assert _pass(monkeypatch) == [publisher.OUTCOME_RETRY]  # the next due row: none waits behind a whole batch
+    assert [r["attempts"] for r in _rows()] == [1, 1, 0, 0]
+
+    broker.mode = "up"
+    _make_due()
+    assert _pass(monkeypatch) == [publisher.OUTCOME_PUBLISHED] * 4
+    assert [e.event_id for e in broker.published] == [e.event_id for e in events]  # oldest first, same ids
+    assert _rows() == []
+
+
+def test_unroutable_is_an_answer_about_one_event_so_the_pass_goes_on(monkeypatch, broker):
+    _enqueue(3)
+    broker.mode = "unroutable"
+    assert _pass(monkeypatch) == [publisher.OUTCOME_RETRY] * 3
+    assert [r["attempts"] for r in _rows()] == [1, 1, 1]
+
+
+def test_a_publisher_waiting_for_the_broker_locks_only_the_row_it_is_publishing(monkeypatch, broker):
+    """Publisher A is stuck on the oldest row; publisher B, running meanwhile, publishes every other row."""
+    events = _enqueue(4)
+    stuck = events[0].event_id
+    monkeypatch.setattr(publisher, "PUBLISH_TIMEOUT_SECONDS", 1.0)
+    original = broker.publish
+
+    async def stuck_on_one(event, *, require_route=False):
+        if require_route and event.event_id == stuck:
+            await asyncio.sleep(3600)
+        await original(event, require_route=require_route)
+
+    monkeypatch.setattr(publisher.event_publisher, "publish", stuck_on_one)
+
+    async def run():
+        db = Database(settings.database_url, pool_size=4, max_overflow=0)
+        monkeypatch.setattr(publisher, "database", db)
+        try:
+            first = asyncio.create_task(publisher.run_once(settings=settings))
+            await asyncio.sleep(0.2)  # A now holds the oldest row while it waits for the broker
+            second = await publisher.run_once(settings=settings)
+            a_still_waiting = not first.done()
+            return await first, second, a_still_waiting
+        finally:
+            await db.dispose()
+
+    first, second, a_still_waiting = asyncio.run(run())
+    assert a_still_waiting and second == [publisher.OUTCOME_PUBLISHED] * 3
+    assert [e.event_id for e in broker.published] == [e.event_id for e in events[1:]]
+    assert first == [publisher.OUTCOME_RETRY]
+    [row] = _rows()
+    assert row["attempts"] == 1 and row["status"] == "PENDING"
+
+
+def test_a_pass_cancelled_while_waiting_for_the_broker_loses_nothing(monkeypatch, broker):
+    """Shutdown cancels a pass that is waiting on RabbitMQ: that row's transaction rolls back, the row stays."""
+    [event] = _enqueue()
+    broker.mode = "hang"
+
+    async def run():
+        db = Database(settings.database_url, pool_size=2, max_overflow=0)
+        monkeypatch.setattr(publisher, "database", db)
+        try:
+            task = asyncio.create_task(publisher.run_once(settings=settings))
+            await asyncio.sleep(0.2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            await db.dispose()
+
+    asyncio.run(run())
+    [row] = _rows()
+    assert row["status"] == "PENDING" and row["attempts"] == 0
+    broker.mode = "up"
+    assert _pass(monkeypatch) == [publisher.OUTCOME_PUBLISHED]
+    assert [e.event_id for e in broker.published] == [event.event_id]

@@ -5,8 +5,11 @@ A session revocation commits its events into the outbox in the same transaction
 (`SessionRepository.revoke*(outbox_events=...)`), so the revocation never waits
 for, or fails with, RabbitMQ. This worker publishes them:
 
-1. Due PENDING rows, oldest first, locked with SKIP LOCKED (a second publisher
-   never sends the same row at the same time).
+1. Due PENDING rows, oldest first, ONE ROW PER TRANSACTION: each row is claimed
+   with SKIP LOCKED, published, then deleted or rescheduled and committed before
+   the next row is claimed. So only the row being published is ever locked (a
+   second publisher takes the next row, never the same one), and a crash or
+   shutdown loses at most the outcome of that one row, never the row itself.
 2. Rebuild the typed event from `EVENT_REGISTRY`. A row that cannot be rebuilt can
    never be published: it is kept as FAILED and logged at error level for an
    operator (runbook). It is never deleted silently.
@@ -15,7 +18,12 @@ for, or fails with, RabbitMQ. This worker publishes them:
    queue bound yet, e.g. during a deployment), broker down, timeout, or any other error: the row
    stays PENDING and is retried with capped backoff (5 s doubling to 60 s), for
    as long as it takes. Publish errors never make a row FAILED.
-4. Published: the row is deleted in the same transaction. If that commit fails
+   A broker-level failure (timeout, lost connection, refused, nack) ends the
+   pass at once: while RabbitMQ is away each pass waits for at most one
+   publish timeout, instead of one per row in the batch, and the next due row
+   is tried on the next pass. Unroutable is a per-message answer from a
+   working broker, so the pass goes on with the next row.
+4. Published: the row is deleted in its own transaction. If that commit fails
    after the broker accepted the event, the row is published again on a later
    pass with the same `event_id` (at least once); notification-service skips an
    `event_id` it has already applied.
@@ -40,6 +48,7 @@ from app.repositories.session_event_outbox_repository import SessionEventOutboxR
 from sendlo_shared.event_bus import EVENT_REGISTRY
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.rabbitmq import UnroutableMessageError
 from sendlo_shared.utils import capped_exponential_backoff_seconds, utcnow
 from sendlo_shared.worker_shutdown import run_worker, shutdown_requested, shutdown_sleep
 
@@ -56,7 +65,9 @@ OUTCOME_RETRY = "retry_scheduled"
 OUTCOME_FAILED = "failed"
 
 
-async def _process_row(row: SessionEventOutbox, *, repo: SessionEventOutboxRepository) -> str:
+async def _process_row(row: SessionEventOutbox, *, repo: SessionEventOutboxRepository) -> tuple[str, bool]:
+    """(outcome, broker_unavailable). `broker_unavailable` is True when the publish failed for any reason other
+    than the broker answering "unroutable": the caller stops the pass."""
     log_ctx = {"outbox_id": str(row.id), "event_name": row.event_name}
     event_cls = EVENT_REGISTRY.get(row.event_name)
     try:
@@ -66,7 +77,7 @@ async def _process_row(row: SessionEventOutbox, *, repo: SessionEventOutboxRepos
     except Exception as exc:  # noqa: BLE001 - a row that cannot be rebuilt never becomes publishable
         await repo.mark_failed(row, error_type=type(exc).__name__)
         logger.error("session_event_outbox.unpublishable", extra={**log_ctx, "error_type": type(exc).__name__})
-        return OUTCOME_FAILED
+        return OUTCOME_FAILED, False
 
     try:
         await asyncio.wait_for(event_publisher.publish(event, require_route=True), PUBLISH_TIMEOUT_SECONDS)
@@ -80,20 +91,30 @@ async def _process_row(row: SessionEventOutbox, *, repo: SessionEventOutboxRepos
             "session_event_outbox.retry_scheduled",
             extra={**log_ctx, "attempt": attempt, "retry_in_seconds": delay, "error_type": type(exc).__name__},
         )
-        return OUTCOME_RETRY
+        return OUTCOME_RETRY, not isinstance(exc, UnroutableMessageError)
 
     await repo.delete_published(row)
     logger.info("session_event_outbox.published", extra={**log_ctx, "event_id": event.event_id})
-    return OUTCOME_PUBLISHED
+    return OUTCOME_PUBLISHED, False
 
 
 async def run_once(*, settings: Settings | None = None) -> list[str]:
-    """One batch of due rows, in one transaction. Returns each row's outcome."""
+    """Up to `SESSION_EVENT_OUTBOX_BATCH_SIZE` due rows, oldest first, each claimed, published and committed in
+    its own transaction (only that row is locked while RabbitMQ is waited for). Stops early when nothing is due or
+    after the first broker-level failure. Returns each processed row's outcome."""
     settings = settings or get_settings()
-    async with database.session_scope() as session:
-        repo = SessionEventOutboxRepository(session)
-        due = await repo.list_due(limit=settings.session_event_outbox_batch_size, now=utcnow())
-        return [await _process_row(row, repo=repo) for row in due]
+    outcomes: list[str] = []
+    for _ in range(settings.session_event_outbox_batch_size):
+        async with database.session_scope() as session:
+            repo = SessionEventOutboxRepository(session)
+            due = await repo.list_due(limit=1, now=utcnow())
+            if not due:
+                break
+            outcome, broker_unavailable = await _process_row(due[0], repo=repo)
+        outcomes.append(outcome)
+        if broker_unavailable:
+            break
+    return outcomes
 
 
 async def log_backlog(*, settings: Settings | None = None) -> dict:

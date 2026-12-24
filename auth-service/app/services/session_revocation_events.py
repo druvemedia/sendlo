@@ -15,11 +15,42 @@ While the switch is on, every one of these events is recorded in
 `auth-session-event-publisher`, which retries until RabbitMQ accepts and routes
 it. A revocation therefore never depends on RabbitMQ, and its event is never
 lost to a broker outage (docs/notifications/PUSH_SESSION_VALIDATION.md).
+
+Because the revocation itself writes the outbox row, the table must exist
+before the switch is on: `verify_session_event_outbox` is run by auth-service at
+start-up while the switch is on, and refuses to start without it (otherwise
+every logout and revocation would fail and roll back).
 """
 
 import uuid
 
+from sqlalchemy import exc as sa_exc
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from app.models.session_event_outbox import SessionEventOutbox
 from sendlo_shared.event_bus import AuthSecurityEvent, AuthSessionRevokedEvent
+
+OUTBOX_MIGRATION = "b9e2d7c4a1f8"
+
+
+class SessionEventOutboxMissingError(RuntimeError):
+    """`SESSION_REVOCATION_EVENTS_ENABLED` is on but `auth.session_event_outbox` is missing or incomplete."""
+
+
+async def verify_session_event_outbox(connection: AsyncConnection) -> None:
+    """Reads no rows: selects every column the code writes, `LIMIT 0`, so a missing table or column fails here,
+    at start-up, instead of in the middle of a logout. Raises `SessionEventOutboxMissingError`; any other error
+    (e.g. the database being unreachable) propagates unchanged."""
+    try:
+        await connection.execute(select(*SessionEventOutbox.__table__.columns).limit(0))
+    except sa_exc.ProgrammingError as exc:
+        raise SessionEventOutboxMissingError(
+            "SESSION_REVOCATION_EVENTS_ENABLED is on, but auth.session_event_outbox is missing or incomplete "
+            f"(auth-service migration {OUTBOX_MIGRATION} has not run). Run the auth-service migrations "
+            "(alembic upgrade head) before starting with the switch on, or turn the switch off. "
+            "Refusing to start: every session revocation would fail."
+        ) from exc
 
 
 def security_event_scope(

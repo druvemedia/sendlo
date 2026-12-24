@@ -14,6 +14,9 @@ was lost; an operator may replay one from the DLQ). The consumer:
 - retries a transient database error a few times before giving up;
 - survives a crash part-way (nothing recorded, so the redelivery applies it).
 
+A late FIRST delivery is not a duplicate: an all-sessions event that arrives after the user signed in again
+switches off the newer device once (documented availability trade-off); a single-session event never does.
+
 Real Postgres, real consumer handler.
 """
 
@@ -130,6 +133,53 @@ async def test_events_that_end_no_session_record_nothing(event):
     try:
         await consumer.handle_event(built)
         assert await account.validity() == ALL_VALID and await _recorded(built.event_id) == 0
+    finally:
+        await account.delete()
+
+
+# --- late first delivery (documented limit, PUSH_SESSION_VALIDATION.md "What the consumer switches off") -------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["suspension", "revoke-all"])
+async def test_a_late_all_sessions_event_switches_off_a_newer_device_once_and_it_registers_again(kind):
+    """An all-sessions event stored in the outbox during an outage arrives after the user signed in again: it selects
+    rows by user, so the device registered from the newer session is switched off too (availability, never a
+    revoked session left on). Its next registration switches it back on."""
+    account = await _Account().seed()
+    event = (account.ended(all_sessions=True, reason="ACCOUNT_SUSPENDED") if kind == "suspension"
+             else account.security("SESSIONS_REVOKED", sessions_revoked=True))
+    newer = uuid.uuid4()
+    try:
+        await _register(account.user, "kept", newer)  # signed in again before the event arrived
+        await consumer.handle_event(event)  # first delivery, late
+        assert await account.validity() == NONE_VALID
+        await _register(account.user, "kept", newer)  # next launch or foreground
+        assert (await account.validity())["kept"] is True
+    finally:
+        await account.delete()
+
+
+@pytest.mark.asyncio
+async def test_a_late_phone_change_spares_the_kept_session_but_not_a_newer_one():
+    account = await _Account().seed()
+    event = account.security("PHONE_CHANGED", kept_session_id=str(account.kept), sessions_revoked=True)
+    try:
+        await _register(account.user, "other", uuid.uuid4())  # the other phone signed in again meanwhile
+        await consumer.handle_event(event)
+        assert await account.validity() == ONLY_KEPT
+    finally:
+        await account.delete()
+
+
+@pytest.mark.asyncio
+async def test_a_late_single_session_event_never_touches_the_device_s_newer_session():
+    account = await _Account().seed()
+    event = account.ended(account.other)  # logout of the "other" phone's old session
+    try:
+        await _register(account.user, "other", uuid.uuid4())  # it signed in again meanwhile
+        await consumer.handle_event(event)
+        assert await account.validity() == {"kept": True, "other": True, "legacy": False}  # NULL rows, as documented
     finally:
         await account.delete()
 

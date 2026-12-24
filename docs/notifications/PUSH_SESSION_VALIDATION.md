@@ -146,10 +146,26 @@ revocation's own transaction** (`SessionRepository.revoke*(outbox_events=...)`):
 event is stored together, or neither happens. The request does not talk to RabbitMQ for them at all, so a revocation
 (logout, "sign out everywhere", a phone change, an admin action) succeeds with the broker down.
 
+Because the revocation writes the outbox row itself, the table has to exist before the switch is on. With
+`SESSION_REVOCATION_EVENTS_ENABLED=true`, auth-service checks at start-up, before it accepts any request, that
+`auth.session_event_outbox` and every column it writes exist. If not (migration `b9e2d7c4a1f8` has not run) it
+logs `auth.session_event_outbox_unavailable` at critical level and **refuses to start**, with an error that names
+the migration and the two ways out (run `alembic upgrade head`, or turn the switch off). It never falls back to
+publishing directly. Without this check every logout, refresh-token-reuse revocation, "sign out everywhere",
+suspension and deletion would fail and roll back, leaving the session signed in. Every session revocation runs in
+the auth-service API process, which is the one that runs this check. The check also needs the database at
+start-up; with it unreachable, auth-service could not serve anyway, so it exits and Docker restarts it. With the
+switch off nothing is checked.
+
 The `auth-session-event-publisher` process (same image as auth-service,
 `python -m app.workers.session_event_publisher`) publishes the stored events:
 
-- oldest first, claimed with `FOR UPDATE SKIP LOCKED` (more than one publisher is safe);
+- oldest first, **one row per transaction**: a row is claimed with `FOR UPDATE SKIP LOCKED`, published, then
+  deleted or rescheduled and committed before the next is claimed. Only the row being published is locked, so
+  more than one publisher is safe and a second one carries on with the next rows while the first waits;
+- a broker-level failure (timeout, lost or refused connection, a nack) ends the pass at once: while RabbitMQ is
+  away a pass waits for at most one 10 s timeout, not one per row, and the next due row is tried on the next
+  pass. "Unroutable" is an answer about one event from a working broker, so the pass goes on with the next row;
 - with publisher confirms **and** `require_route`: the broker must accept the event and route it to at least one
   queue, within 10 s;
 - on any failure (broker down, no queue bound yet, timeout) the event stays and is retried after 5, 10, 20, 40,
@@ -189,9 +205,19 @@ A session id that isn't a UUID is read as "unknown" and switches off every row, 
 `SESSIONS_REVOKED` with `sessions_revoked=false` is treated as `true`. Another account's rows are never touched.
 A token that moved to another account belongs to that account's row.
 
-Because each event only switches rows off, the order of different events doesn't change the outcome. A late
-`auth.session_revoked` for a session the device has since left doesn't touch the row the device registered
-from its new session.
+Because each event only switches rows off, the order of different events doesn't change the outcome. What a
+**late** event does (one stored in the outbox while RabbitMQ was down, then delivered after the user has signed in
+again) depends on its scope:
+
+- **One session** (`auth.session_revoked` with `session_id`: logout, refresh-token reuse) switches off only that
+  session's rows (and NULL rows). A device that signed in again registered from its new session, so a late
+  single-session event never touches it.
+- **All sessions** (`auth.session_revoked` with `all_sessions`; `SESSIONS_REVOKED` / `PHONE_CHANGED`, which
+  switch off every row except the kept session's) selects rows by user, not by the sessions that existed when the
+  revocation happened. Delivered late, it **also switches off a device registered from a newer session**, created
+  after the revocation. This is a deliberate availability trade-off: a late event can only switch off too much,
+  never leave a revoked session's device on. The device registers again, and receives push again, on its next
+  launch or foreground (handbook 15.9); until then it misses push. Each event does this at most once (below).
 
 ### Each event is applied once
 
@@ -247,8 +273,11 @@ Three, all additive:
 | notification-service | `a4f1c8e2d9b7` | `e7b2c4d9a1f6` | `processed_session_events` (applied event ids) |
 | auth-service | `b9e2d7c4a1f8` | `a6d3f9b2c8e4` | `session_event_outbox` |
 
-Each must run before the code that uses it. Downgrade drops what each added; downgrade `b9e2d7c4a1f8` only with
-the switch off and the outbox empty (rows still in it are unpublished events).
+Each must run before the code that uses it. Downgrade drops what each added. Downgrading `b9e2d7c4a1f8` drops the
+outbox **only when it is empty**: while any row is left, `PENDING` or `FAILED` (events that were never published),
+it raises `refusing to downgrade b9e2d7c4a1f8, auth.session_event_outbox still holds N pending and M failed
+session event(s)…` and changes nothing. It never deletes or archives those rows. Turn the switch off, let the
+publisher drain the table, resolve `FAILED` rows (below), then downgrade again.
 
 `e7b2c4d9a1f6` in detail:
 
@@ -276,7 +305,12 @@ was already applied (it went to the DLQ because the rules engine failed afterwar
   pending event is older than `SESSION_EVENT_OUTBOX_STALE_SECONDS` (120) or any row is `FAILED`. Each failed
   attempt logs `session_event_outbox.retry_scheduled` with the exception type.
   Read-only check: `SELECT status, count(*), min(created_at) FROM auth.session_event_outbox GROUP BY status;`
-- **Broker down**: nothing to do; events wait and go out within about a minute of the broker coming back.
+- **Broker down**: nothing to do; events wait and go out within about a minute of the broker coming back. Each
+  pass waits for at most one publish timeout (10 s) and logs one `retry_scheduled`, so the backlog log keeps its
+  rhythm during the outage.
+- **auth-service exits at start-up with `auth.session_event_outbox_unavailable`**: the switch is on but migration
+  `b9e2d7c4a1f8` has not run. Run it (`alembic upgrade head`) or set the switch back to `false`; no request was
+  served, so no revocation was lost.
 - **Publisher down** (container stopped or crashing): events wait in the table; start it again. Its health check
   is the usual worker heartbeat, healthy only while connected to RabbitMQ.
 - **Unroutable** (`retry_scheduled` with `UnroutableMessageError`): no queue is bound for the event, so
@@ -298,15 +332,22 @@ was already applied (it went to the DLQ because the rules engine failed afterwar
 5. Then set `SESSION_REVOCATION_EVENTS_ENABLED=true` on auth-service and recreate it (the publisher reads no
    switch). Check the backlog log stays at `pending_count` 0.
 
-The order is enforced, not only documented. If the switch is turned on before step 2, nothing is lost: the
-publisher's `require_route` finds no queue bound for `auth.session_revoked`, so the events stay in the outbox and
-are retried until the consumer binds it. If it is turned on before the publisher runs, events wait in the
-outbox. The new security-event fields are harmless at any point.
+The order is enforced, not only documented:
+
+- Switch on before step 2: nothing is lost. The publisher's `require_route` finds no queue bound for
+  `auth.session_revoked`, so the events stay in the outbox and are retried until the consumer binds it.
+- Switch on before migration `b9e2d7c4a1f8`: auth-service refuses to start (see "Delivery"), so no request is
+  served and no revocation can fail halfway.
+- Switch on before the publisher runs: events wait in the outbox.
+
+The new security-event fields are harmless at any point.
 
 **Roll back.** Set `SESSION_REVOCATION_EVENTS_ENABLED=false`; auth-service goes back to the Phase 1 events and
 the consumer goes back to switching off every device on `PHONE_CHANGED` / `SESSIONS_REVOKED`. Leave the
 publisher running until the outbox is empty (`pending_count` 0) before rolling auth-service back to an image
-without it; events still in the table would otherwise wait until it runs again. To roll the notification-service
+without it; events still in the table would otherwise wait until it runs again. To drop the table as well, recreate
+auth-service with the switch off first, then run `alembic downgrade a6d3f9b2c8e4`: it refuses while any event is
+left. To roll the notification-service
 code back:
 
 1. Redeploy its previous image.
@@ -330,6 +371,11 @@ retention or any rule.
   event-driven notification is created either (those events also travel through RabbitMQ), but deliveries
   already queued, scheduled checks and campaigns can still be sent to it. Push dispatch does not ask
   auth-service per delivery.
+- **A late all-sessions event switches off newer devices once.** An all-sessions event (suspension, deletion,
+  "sign out everywhere", a phone change) delivered after the user has already signed in again also switches off
+  the device registered from the newer session, until it registers again on its next launch or foreground.
+  Availability only: it never leaves a revoked session on. A single-session event (logout, refresh-token reuse)
+  never does this. See "What the consumer switches off".
 - **Expired sessions are not revocations.** A session that simply expires (refresh token past its lifetime)
   publishes nothing, so its device's row stays valid until the app deletes it or the provider reports the token
   dead.
@@ -351,10 +397,16 @@ retention or any rule.
 - `auth-service/tests/test_session_event_outbox.py` (Phase 2): revocations with the broker down, the event written
   by the revocation's own transaction, retry with backoff for broker down / unroutable / timeout, publication
   after recovery with the same `event_id`, republish after a crash, two publishers, `FAILED` rows, the backlog
-  log, a purged account's last event.
+  log, a purged account's last event; a broker outage costing one timeout per pass (not one per row), a publisher
+  waiting on the broker locking only its own row, unroutable not ending the pass, a cancelled pass losing nothing.
+- `auth-service/tests/test_session_event_outbox_safety.py` (Phase 2): downgrade of `b9e2d7c4a1f8` refusing with
+  pending or `FAILED` rows and succeeding (and upgrading again) when empty; the start-up check with the migration
+  present and missing (table or column), refusal to start with the switch on, nothing checked with it off; every
+  revocation running in the API process.
 - `notification-service/tests/test_session_event_idempotency.py` (Phase 2): duplicates after a new sign-in,
-  concurrent duplicates, a rules-engine failure, a crash part-way, transient and permanent database errors,
-  pruning.
+  concurrent duplicates, late first delivery (all-sessions events switch off a newer device once; a
+  single-session event never does), a rules-engine failure, a crash part-way, transient and permanent database
+  errors, pruning.
 - `notification-service/tests/test_push_session_binding.py` (Phase 2): migration head and column, binding through
   the API (check on and off), legacy rows, refusals leaving rows unchanged, ownership and the device cap, every
   consumer case, order and redelivery, races with real concurrent transactions, and DLQ confirmation.
