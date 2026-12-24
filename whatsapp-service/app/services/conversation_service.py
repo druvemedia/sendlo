@@ -44,6 +44,8 @@ logger = get_logger("whatsapp-service.conversation")
 SEND_RESPONSE_CACHE_TTL_SECONDS = 24 * 60 * 60
 SEND_LOCK_TTL_SECONDS = 30
 
+NO_PHONE_NUMBER_MESSAGE = "WhatsApp has not shared this customer's phone number, so a reply can't be sent yet"
+
 
 class ConversationService:
     def __init__(
@@ -122,6 +124,8 @@ class ConversationService:
             whatsapp_account_id=account.id,
             contact_wa_id=event.contact_wa_id,
             contact_name=event.contact_name,
+            contact_user_id=event.contact_user_id,
+            contact_username=event.contact_username,
         )
 
         message = await self._messages.create_if_not_duplicate(
@@ -286,6 +290,8 @@ class ConversationService:
             account = await self._accounts.get_by_id(conversation.whatsapp_account_id)
             if account is None or account.user_id != user_id or not account.connected:
                 raise NotFoundException("Conversation not found")
+            if not conversation.contact_wa_id:
+                raise ConflictException(NO_PHONE_NUMBER_MESSAGE)
 
             response = await self._whatsapp.send_text_message(
                 access_token=account.access_token,
@@ -422,6 +428,9 @@ class ConversationService:
         )
         if existing is not None:
             return self._resolve_idempotent_outbound_send(existing, conversation_id=conversation_id, text=text)
+
+        if not conversation.contact_wa_id:
+            raise ConflictException(NO_PHONE_NUMBER_MESSAGE)
 
         # After the lookup above, so retrying a known key is never limited.
         if self._redis is not None:

@@ -33,6 +33,7 @@ from app.core.redis import redis_client
 from app.db.session import database
 from app.models.event import WHATSAPP_META_FIELDS, WHATSAPP_OWN_PAYLOAD_VERSION, Event
 from app.repositories.event_repository import EventRepository
+from app.services.payload_parser import parse_whatsapp_message_events
 from app.services.whatsapp_retention import own_payload, retention_cutoff
 from app.services.whatsapp_routing import REASON_DISCONNECTED, REASON_MISSING, read_routing_entry
 from sendlo_shared.cache import (
@@ -164,13 +165,25 @@ async def _handle_failure(
     )
 
 
+def _whatsapp_contact_identity(event: Event) -> tuple[str | None, str | None]:
+    """The customer's user id and username. Read from the stored webhook, so events stored before WA5-1a have them
+    too, and no column is needed."""
+    for message in parse_whatsapp_message_events(event.payload):
+        if message.wa_message_id == event.whatsapp_message_id:
+            return message.contact_user_id, message.contact_username
+    return None, None
+
+
 def _whatsapp_domain_event(event: Event, account_id: str) -> WhatsAppMessageReceivedEvent | WhatsAppMessageStatusEvent:
     if event.meta_field == "whatsapp_messages":
+        contact_user_id, contact_username = _whatsapp_contact_identity(event)
         return WhatsAppMessageReceivedEvent(
             correlation_id=str(event.id),
             whatsapp_account_id=account_id,
-            contact_wa_id=event.whatsapp_contact_wa_id or "",
+            contact_wa_id=event.whatsapp_contact_wa_id or None,
             contact_name=event.whatsapp_contact_name,
+            contact_user_id=contact_user_id,
+            contact_username=contact_username,
             wa_message_id=event.whatsapp_message_id or "",
             message_type=event.whatsapp_message_type or "",
             text_body=event.whatsapp_message_text,

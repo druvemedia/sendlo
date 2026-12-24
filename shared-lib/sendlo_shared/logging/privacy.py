@@ -46,7 +46,7 @@ _SECRET_NAMES = (
     r"otp|otp_code|mobiles?|phone|new_phone|phone_number|auth_?key|"
     r"[\w.]*(?:access|refresh|id|recovery|enrollment|exchange|verify|input|short_lived|long_lived)_token|"
     r"registration_id|[\w.]*(?:client|app)_secret|appsecret_proof|password|"
-    r"(?:contact_)?wa_id|display_phone_number"
+    r"(?:contact_)?wa_id|display_phone_number|(?:contact|from)_user_id|contact_username"
 )
 # URL parameters. `code` is also an OAuth authorization code.
 _PARAM_RE = re.compile(rf"(?<![A-Za-z0-9_])((?:{_SECRET_NAMES}|code)=)[^&\s\"'<>\\]+", re.IGNORECASE)

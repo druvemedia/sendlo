@@ -525,7 +525,7 @@ def test_a_fingerprint_reference_is_the_start_of_the_stored_value():
         assert redact(reference) == reference
 
 
-@pytest.mark.parametrize("name", ["wa_id", "contact_wa_id", "display_phone_number"])
+@pytest.mark.parametrize("name", ["wa_id", "contact_wa_id", "display_phone_number", "contact_user_id", "from_user_id", "contact_username"])
 def test_whatsapp_numbers_are_removed_by_field_name(name):
     assert WA_ID not in redact(json.dumps({name: WA_ID}))
     ids = json.dumps({"phone_number_id": "106540352242922", "whatsapp_account_id": "a-1"})

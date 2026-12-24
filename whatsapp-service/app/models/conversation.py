@@ -1,5 +1,5 @@
-"""The `whatsapp.conversations` table: one thread per (connected WhatsApp
-phone number, customer phone number) pair.
+"""The `whatsapp.conversations` table: one thread per customer on one connected
+WhatsApp phone number.
 
 Deliberately scoped to whatsapp-service, not a cross-channel `Contact`/
 `Conversation` model — no such model exists anywhere in this codebase yet
@@ -16,7 +16,7 @@ foreign key here (same reasoning as `WhatsAppAccount.user_id`).
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Index, String, text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -36,9 +36,14 @@ class Conversation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         PG_UUID(as_uuid=True), ForeignKey("whatsapp_accounts.id"), nullable=False, index=True
     )
 
-    # The customer's WhatsApp phone number (Meta's `wa_id`) — the natural
-    # key for "which contact is this thread with" on this connected number.
-    contact_wa_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # Who the customer is (WA5-1a): Meta's business-scoped user id, the same whether or not Meta shows the phone
+    # number. NULL until the customer writes for the first time since Sendlo stores it.
+    contact_user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # The customer's phone number (Meta's `wa_id`), the last one Meta gave. NULL if it never did. It identifies the
+    # conversation only while there is no user id, because a number can pass to another person.
+    contact_wa_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # For display only: customers can change it.
+    contact_username: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # Best-effort, Meta-supplied (`contacts[].profile.name`); can change
     # between messages, never treated as a stable identifier.
     contact_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -52,5 +57,20 @@ class Conversation(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
-        UniqueConstraint("whatsapp_account_id", "contact_wa_id", name="uq_conversations_account_contact"),
+        Index(
+            "uq_conversations_account_contact_user_id",
+            "whatsapp_account_id",
+            "contact_user_id",
+            unique=True,
+            postgresql_where=text("contact_user_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_conversations_account_phone_only_contact",
+            "whatsapp_account_id",
+            "contact_wa_id",
+            unique=True,
+            postgresql_where=text("contact_user_id IS NULL"),
+        ),
+        # Only in the migration, because it contains the time it ran: `ck_conversations_contact_identity`, "at least
+        # one identifier".
     )

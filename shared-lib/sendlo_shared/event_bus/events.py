@@ -178,13 +178,18 @@ class WhatsAppMessageReceivedEvent(BaseEvent):
     `message_timestamp` is Meta's own timestamp for when the message was
     sent, distinct from `BaseEvent.occurred_at` (when this event was
     published).
+
+    `contact_user_id` is Meta's business-scoped id of the customer (WA5-1a). `contact_wa_id`, the phone number, is
+    None when Meta does not share it. Events published before WA5-1a have no user id and may have an empty number.
     """
 
     event_name: Literal["whatsapp_message.received"] = "whatsapp_message.received"
 
     whatsapp_account_id: str
-    contact_wa_id: str
+    contact_wa_id: str | None = None
     contact_name: str | None = None
+    contact_user_id: str | None = None
+    contact_username: str | None = None
     wa_message_id: str
     message_type: str
     text_body: str | None = None

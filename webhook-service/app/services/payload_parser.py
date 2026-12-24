@@ -49,6 +49,8 @@ class ParsedWhatsAppMessage:
     phone_number_id: str | None
     contact_wa_id: str | None
     contact_name: str | None
+    contact_user_id: str | None
+    contact_username: str | None
     wa_message_id: str | None
     message_type: str | None
     message_text: str | None
@@ -226,6 +228,25 @@ def _whatsapp_own_payload(
     return {"object": payload.get("object"), "entry": [own_entry]}
 
 
+def _identifier(value: Any) -> str | None:
+    return value.strip() or None if isinstance(value, str) else None
+
+
+def _whatsapp_contact_of(message: dict, contacts: list[dict]) -> dict:
+    """The entry of `contacts[]` about the sender of `message`, by user id or else by phone number. Entries without
+    either are never used, nor one with this number but another user id."""
+    user_id, wa_id = _identifier(message.get("from_user_id")), _identifier(message.get("from"))
+    if user_id:
+        for contact in contacts:
+            if _identifier(contact.get("user_id")) == user_id:
+                return contact
+    if wa_id:
+        for contact in contacts:
+            if _identifier(contact.get("wa_id")) == wa_id and not (user_id and _identifier(contact.get("user_id"))):
+                return contact
+    return {}
+
+
 def parse_whatsapp_message_events(payload: dict) -> list[ParsedWhatsAppMessage]:
     """Flatten `payload["entry"][].changes[].value.messages[]` into one
     `ParsedWhatsAppMessage` per inbound message.
@@ -268,13 +289,10 @@ def parse_whatsapp_message_events(payload: dict) -> list[ParsedWhatsAppMessage]:
                 continue
 
             phone_number_id = value.get("metadata", {}).get("phone_number_id")
-            contacts_by_wa_id = {
-                contact.get("wa_id"): contact for contact in value.get("contacts", []) if contact.get("wa_id")
-            }
 
             for message in value.get("messages", []):
-                wa_id = message.get("from")
-                contact = contacts_by_wa_id.get(wa_id, {})
+                contact = _whatsapp_contact_of(message, value.get("contacts", []))
+                profile = contact.get("profile") or {}
                 message_type = message.get("type")
                 message_text = message.get("text", {}).get("body") if message_type == "text" else None
 
@@ -287,8 +305,11 @@ def parse_whatsapp_message_events(payload: dict) -> list[ParsedWhatsAppMessage]:
                     ParsedWhatsAppMessage(
                         meta_field="whatsapp_messages",
                         phone_number_id=phone_number_id,
-                        contact_wa_id=wa_id,
-                        contact_name=contact.get("profile", {}).get("name"),
+                        # Meta leaves `from` out for some customers with a username; `from_user_id` is always there.
+                        contact_wa_id=_identifier(message.get("from")) or _identifier(contact.get("wa_id")),
+                        contact_name=profile.get("name"),
+                        contact_user_id=_identifier(message.get("from_user_id")) or _identifier(contact.get("user_id")),
+                        contact_username=_identifier(profile.get("username")),
                         wa_message_id=message.get("id"),
                         message_type=message_type,
                         message_text=message_text,

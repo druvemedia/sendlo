@@ -6,11 +6,15 @@ concerns.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import Select, delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.conversation import Conversation
+
+
+class MissingContactIdentityError(Exception):
+    """Without a user id or phone number nobody can tell whose message it is. Not transient: goes to the DLQ."""
 
 
 class ConversationRepository:
@@ -24,64 +28,113 @@ class ConversationRepository:
         *,
         user_id: uuid.UUID,
         whatsapp_account_id: uuid.UUID,
-        contact_wa_id: str,
+        contact_wa_id: str | None,
         contact_name: str | None,
+        contact_user_id: str | None = None,
+        contact_username: str | None = None,
     ) -> Conversation:
-        """Find the existing thread for `(whatsapp_account_id, contact_wa_id)`,
-        or create one. `contact_name` is refreshed on every inbound message
-        when Meta supplies one (best-effort display name, not a stable
-        identifier — see the model docstring) but never overwritten with
-        `None` if a caller doesn't have a name to offer.
+        """Find the customer's conversation on this account, or create one (WA5-1a).
 
-        Race-safe: if two inbound messages from the same new contact are
-        processed concurrently (two consumer instances, or a redelivery
-        racing the original), the loser's `INSERT` hits the
-        `uq_conversations_account_contact` unique constraint. The insert
-        runs inside a SAVEPOINT (`begin_nested()`) so that failure rolls
-        back only this insert, not the whole transaction — this method is
-        called from `ConversationService.record_inbound_message` in the
-        same transaction as the follow-up `ConversationMessage` insert, so
-        a plain `session.rollback()` here would discard that too. Same
-        SAVEPOINT-scoped-failure shape as `EventRepository.create_if_not_duplicate`.
+        - The user id decides whenever there is one. If it is new, but the phone number has a conversation without a
+          user id, that conversation gets it, unless the number is already known to belong to another user id: numbers
+          pass from one person to the next, so then nobody can tell whose messages those are.
+        - A conversation of another user id is never taken over.
+        - With only a phone number, that number decides.
+        - Names and usernames are stored for display and never compared.
+
+        Name, username and phone number are refreshed when given, never cleared.
+
+        Race-safe: whoever has to create or link, or gives a conversation another number, takes a lock per account
+        until its transaction ends and looks again. So no number can get an owner unseen while a user id is linked.
+        The unique indexes guard against writers that don't take the lock. The write runs in a SAVEPOINT, so a
+        conflict there doesn't discard the caller's transaction.
         """
-        conversation = await self._get_by_account_and_contact(whatsapp_account_id, contact_wa_id)
-        if conversation is not None:
-            if contact_name is not None and contact_name != conversation.contact_name:
-                conversation.contact_name = contact_name
-                await self._session.flush()
-            return conversation
+        contact_user_id, contact_wa_id = contact_user_id or None, contact_wa_id or None
+        if contact_user_id is None and contact_wa_id is None:
+            raise MissingContactIdentityError("the message has neither a user id nor a phone number")
 
-        try:
-            async with self._session.begin_nested():
-                conversation = Conversation(
-                    user_id=user_id,
-                    whatsapp_account_id=whatsapp_account_id,
-                    contact_wa_id=contact_wa_id,
-                    contact_name=contact_name,
-                )
-                self._session.add(conversation)
-                await self._session.flush()
-        except IntegrityError:
-            existing = await self._get_by_account_and_contact(whatsapp_account_id, contact_wa_id)
-            if existing is None:
-                # Structurally shouldn't happen (the IntegrityError came
-                # from this exact unique constraint), but never silently
-                # swallow an unexplained conflict.
-                raise
-            return existing
+        conversation = await self._find(whatsapp_account_id, contact_user_id, contact_wa_id)
+        if conversation is None or (contact_wa_id is not None and contact_wa_id != conversation.contact_wa_id):
+            await self._session.execute(
+                select(func.pg_advisory_xact_lock(func.hashtext(f"whatsapp-contact:{whatsapp_account_id}")))
+            )
+            conversation = await self._find(whatsapp_account_id, contact_user_id, contact_wa_id)
+        if conversation is None:
+            try:
+                async with self._session.begin_nested():
+                    if (
+                        contact_user_id is not None
+                        and contact_wa_id is not None
+                        and not await self._with_known_owner(whatsapp_account_id, contact_wa_id)
+                    ):
+                        conversation = await self._session.scalar(
+                            self._phone_only(whatsapp_account_id, contact_wa_id)
+                            .with_for_update()
+                            .execution_options(populate_existing=True)
+                        )
+                    if conversation is None:
+                        conversation = Conversation(user_id=user_id, whatsapp_account_id=whatsapp_account_id)
+                        self._session.add(conversation)
+                    conversation.contact_user_id = contact_user_id
+                    conversation.contact_wa_id = contact_wa_id
+                    await self._session.flush()
+            except IntegrityError:
+                conversation = await self._find(whatsapp_account_id, contact_user_id, contact_wa_id)
+                if conversation is None:
+                    raise
+
+        for field, value in (
+            ("contact_wa_id", contact_wa_id),
+            ("contact_name", contact_name),
+            ("contact_username", contact_username),
+        ):
+            if value and value != getattr(conversation, field):
+                setattr(conversation, field, value)
+        await self._session.flush()
         return conversation
+
+    @staticmethod
+    def _phone_only(whatsapp_account_id: uuid.UUID, contact_wa_id: str) -> Select[tuple[Conversation]]:
+        return select(Conversation).where(
+            Conversation.whatsapp_account_id == whatsapp_account_id,
+            Conversation.contact_wa_id == contact_wa_id,
+            Conversation.contact_user_id.is_(None),
+        )
+
+    async def _find(
+        self, whatsapp_account_id: uuid.UUID, contact_user_id: str | None, contact_wa_id: str | None
+    ) -> Conversation | None:
+        if contact_user_id is not None:
+            return await self._session.scalar(
+                select(Conversation).where(
+                    Conversation.whatsapp_account_id == whatsapp_account_id,
+                    Conversation.contact_user_id == contact_user_id,
+                )
+            )
+        conversation = await self._session.scalar(self._phone_only(whatsapp_account_id, contact_wa_id))
+        if conversation is not None:
+            return conversation
+        # An event from before user ids, whose conversation has one by now. If two people had the number, it is not
+        # known whose message this is.
+        owned = await self._with_known_owner(whatsapp_account_id, contact_wa_id)
+        return owned[0] if len(owned) == 1 else None
+
+    async def _with_known_owner(self, whatsapp_account_id: uuid.UUID, contact_wa_id: str) -> list[Conversation]:
+        """Conversations of customers with a user id who have this number. At most two: more makes no difference."""
+        return list(
+            await self._session.scalars(
+                select(Conversation)
+                .where(
+                    Conversation.whatsapp_account_id == whatsapp_account_id,
+                    Conversation.contact_wa_id == contact_wa_id,
+                    Conversation.contact_user_id.is_not(None),
+                )
+                .limit(2)
+            )
+        )
 
     async def get_by_id(self, conversation_id: uuid.UUID) -> Conversation | None:
         return await self._session.get(Conversation, conversation_id)
-
-    async def _get_by_account_and_contact(
-        self, whatsapp_account_id: uuid.UUID, contact_wa_id: str
-    ) -> Conversation | None:
-        stmt = select(Conversation).where(
-            Conversation.whatsapp_account_id == whatsapp_account_id,
-            Conversation.contact_wa_id == contact_wa_id,
-        )
-        return await self._session.scalar(stmt)
 
     async def touch_last_message_at(self, conversation: Conversation, *, occurred_at: datetime) -> None:
         """Advances `last_message_at` only forward — a redelivered/out-of-order

@@ -452,7 +452,7 @@ async def _load_send_target(conversation_id: uuid.UUID) -> tuple[str, str, str] 
     """
     async with database.session_scope() as session:
         conversation = await ConversationRepository(session).get_by_id(conversation_id)
-        if conversation is None:
+        if conversation is None or not conversation.contact_wa_id:
             return None
         account = await WhatsAppAccountRepository(session).get_by_id(conversation.whatsapp_account_id)
         if account is None or not account.connected:
@@ -781,7 +781,7 @@ async def _process_one(outbound_send_id: uuid.UUID) -> bool:
             wa_message_id=None,
             failure=_ClassifiedFailure(
                 SendFailureCategory.NOT_SENT,
-                "send target unresolved (conversation/account missing or account disconnected) "
+                "send target unresolved (conversation/account/phone number missing or account disconnected) "
                 "— no Meta call was made",
             ),
             attempt_count=claimed.attempt_count,

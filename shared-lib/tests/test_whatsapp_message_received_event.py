@@ -87,3 +87,16 @@ def test_status_event_failed_reason_is_optional():
         status_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
     assert event.failed_reason is None
+
+
+def test_contact_identity_round_trips_without_a_phone_number():
+    event = _EVENT.model_copy(
+        update={"contact_wa_id": None, "contact_user_id": "US.1349120865530274", "contact_username": "jane.d"}
+    )
+    assert WhatsAppMessageReceivedEvent.model_validate_json(event.model_dump_json()) == event
+
+
+def test_event_published_before_user_ids_is_still_accepted():
+    old = _EVENT.model_dump(mode="json", exclude={"contact_user_id", "contact_username"})
+    event = WhatsAppMessageReceivedEvent.model_validate(old)
+    assert (event.contact_wa_id, event.contact_user_id, event.contact_username) == ("15559998888", None, None)

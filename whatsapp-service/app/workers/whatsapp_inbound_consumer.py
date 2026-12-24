@@ -70,7 +70,7 @@ async def handle_whatsapp_message_received(event: BaseEvent) -> None:
 
     # RabbitMQ hands over up to 10 messages at a time. One conversation's are stored one after the other, in the order
     # they were published, so a backlog delivered after a reconnection does not show up shuffled (WA-3).
-    key = f"{event.whatsapp_account_id}:{event.contact_wa_id}"
+    key = f"{event.whatsapp_account_id}:{event.contact_user_id or event.contact_wa_id}"
     lock = _conversation_locks.get(key)
     if lock is None:
         lock = _conversation_locks[key] = asyncio.Lock()

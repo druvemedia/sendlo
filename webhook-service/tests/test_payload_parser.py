@@ -3,6 +3,8 @@ Meta's documented Instagram webhook format — not real Meta traffic (see
 that module's docstring for why).
 """
 
+import pytest
+
 from app.services.payload_parser import (
     parse_comment_events,
     parse_message_events,
@@ -535,3 +537,44 @@ def test_multiple_statuses_in_one_batch():
     parsed = parse_whatsapp_status_events(payload)
 
     assert [(s.wa_message_id, s.status) for s in parsed] == [("wamid.a", "sent"), ("wamid.a", "delivered")]
+
+
+def _identities(messages: list, contacts: list) -> list[tuple]:
+    value = {"metadata": {"phone_number_id": "phone-abc"}, "contacts": contacts, "messages": messages}
+    payload = {"entry": [{"id": "waba", "changes": [{"field": "messages", "value": value}]}]}
+    return [
+        (m.contact_user_id, m.contact_wa_id, m.contact_username, m.contact_name)
+        for m in parse_whatsapp_message_events(payload)
+    ]
+
+
+@pytest.mark.parametrize(
+    "message, contact, expected",
+    [
+        ({"from": "1555", "from_user_id": "US.1"}, {"wa_id": "1555", "user_id": "US.1", "profile": {"name": "Jane"}},
+         ("US.1", "1555", None, "Jane")),
+        ({"from_user_id": "US.1"}, {"user_id": "US.1", "profile": {"name": "Jane", "username": "jane.d"}},
+         ("US.1", None, "jane.d", "Jane")),
+        ({"from_user_id": "US.1"}, {"user_id": "US.1", "wa_id": "1555"}, ("US.1", "1555", None, None)),
+        ({"from": "1555"}, {"wa_id": "1555", "user_id": "US.1"}, ("US.1", "1555", None, None)),
+        ({"from": "1555", "from_user_id": "US.1"}, {"wa_id": "1555", "profile": {"name": "Jane"}},
+         ("US.1", "1555", None, "Jane")),
+        # Somebody else's entry is never used, whatever it is missing.
+        ({"from": "1555", "from_user_id": "US.1"}, {"wa_id": "1555", "user_id": "US.2", "profile": {"name": "Eve"}},
+         ("US.1", "1555", None, None)),
+        ({"from_user_id": "US.1"}, {"profile": {"name": "Eve"}}, ("US.1", None, None, None)),
+        ({}, {"user_id": "US.2", "wa_id": "1555", "profile": {"name": "Eve"}}, (None, None, None, None)),
+        ({"from": "", "from_user_id": " "}, {"wa_id": "", "user_id": ""}, (None, None, None, None)),
+        ({"from_user_id": "US.1"}, {"user_id": "US.1", "profile": None}, ("US.1", None, None, None)),
+    ],
+)
+def test_who_sent_a_whatsapp_message(message, contact, expected):
+    assert _identities([{"id": "wamid.1", "type": "text", "text": {"body": "hi"}, **message}], [contact]) == [expected]
+
+
+def test_customers_without_a_number_in_one_webhook_are_told_apart():
+    users = ("US.1", "US.2")
+    assert _identities(
+        [{"id": f"wamid.{user}", "from_user_id": user, "type": "image"} for user in users],
+        [{"user_id": user, "profile": {"username": f"name.{user}"}} for user in reversed(users)],
+    ) == [(user, None, f"name.{user}", None) for user in users]
