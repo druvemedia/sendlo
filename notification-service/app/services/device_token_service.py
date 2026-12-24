@@ -42,6 +42,7 @@ class DeviceTokenService:
     async def register(
         self, *, user_id: uuid.UUID, platform: Platform, device_id: str, credential: dict,
         apns_environment: str | None = None, app_version: str | None = None,
+        session_id: uuid.UUID | None = None,
         before_commit: Callable[[], Awaitable[None]] | None = None,
     ) -> DeviceToken:
         """Lock, write, then `before_commit`. If `before_commit` raises, the caller's transaction must roll
@@ -50,6 +51,7 @@ class DeviceTokenService:
         token, invalidated_elsewhere = await self._device_tokens.register(
             user_id=user_id, platform=platform, device_id=device_id, credential=credential,
             token_hash=token_hash(platform, credential), apns_environment=apns_environment, app_version=app_version,
+            session_id=session_id,
         )
         removed_over_cap = 0
         if self._settings is not None:
@@ -81,5 +83,15 @@ class DeviceTokenService:
 
     async def invalidate_all_for_user(self, user_id: uuid.UUID) -> int:
         invalidated = await self._device_tokens.invalidate_all_for_user(user_id)
-        logger.info("device_token_service.sessions_revoked", extra={"invalidated": invalidated})
+        logger.info("device_token_service.sessions_revoked", extra={"invalidated": invalidated, "scope": "all"})
+        return invalidated
+
+    async def invalidate_other_sessions(self, user_id: uuid.UUID, *, kept_session_id: uuid.UUID) -> int:
+        invalidated = await self._device_tokens.invalidate_other_sessions(user_id, kept_session_id=kept_session_id)
+        logger.info("device_token_service.sessions_revoked", extra={"invalidated": invalidated, "scope": "all_but_kept"})
+        return invalidated
+
+    async def invalidate_session(self, user_id: uuid.UUID, *, session_id: uuid.UUID) -> int:
+        invalidated = await self._device_tokens.invalidate_session(user_id, session_id=session_id)
+        logger.info("device_token_service.sessions_revoked", extra={"invalidated": invalidated, "scope": "session"})
         return invalidated

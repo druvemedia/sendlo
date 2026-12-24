@@ -862,6 +862,12 @@ start. Turn the session check on first, after auth-service serves `/api/v1/inter
 registrations still succeed; see [PUSH_SESSION_VALIDATION.md](../notifications/PUSH_SESSION_VALIDATION.md#turning-it-on).
 Both switches are read at start-up by all four processes below, and both changes need the same restart.
 
+**Session binding (M-A Phase 2).** notification-service migration `e7b2c4d9a1f6` adds `device_tokens.session_id`
+and must run before the new notification-service code starts. auth-service's `SESSION_REVOCATION_EVENTS_ENABLED`
+(default `false`) is turned on last, after notification-service consumes `auth.session_revoked`; see
+[PUSH_SESSION_VALIDATION.md](../notifications/PUSH_SESSION_VALIDATION.md#deployment-order-and-rollback-phase-2).
+A dead-lettered `auth.session_revoked` needs `--confirm-device-token-invalidation` to replay.
+
 **The setting is read once, when a process starts.** All four notification processes read it from
 `notification-service/.env`, and each enforces part of it:
 

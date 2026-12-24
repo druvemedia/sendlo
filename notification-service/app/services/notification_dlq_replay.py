@@ -66,7 +66,7 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
-from sendlo_shared.event_bus import EVENT_REGISTRY, AuthSecurityEvent
+from sendlo_shared.event_bus import EVENT_REGISTRY, AuthSecurityEvent, AuthSessionRevokedEvent
 from sendlo_shared.logging import get_logger
 
 logger = get_logger("notification-service.notification_dlq_replay")
@@ -453,6 +453,10 @@ def _summarize(message: DlqMessage, *, source_queue: str, session_ending_actions
 
     side_effects = ()
     if isinstance(event, AuthSecurityEvent) and event.action in set(session_ending_actions):
+        side_effects = (SIDE_EFFECT_DEVICE_TOKENS,)
+    # M-A Phase 2: switches off the device registrations of the ended sessions; replaying it needs the same
+    # explicit confirmation.
+    if isinstance(event, AuthSessionRevokedEvent):
         side_effects = (SIDE_EFFECT_DEVICE_TOKENS,)
     return _result("valid", side_effects=side_effects)
 

@@ -221,7 +221,7 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--allow-repeat", action="store_true",
                         help="only for a copy this tool replayed before that was dead-lettered again")
     replay.add_argument("--confirm-device-token-invalidation", action="store_true",
-                        help="required for auth.security_event messages that sign other devices out")
+                        help="required for auth.security_event and auth.session_revoked messages that sign devices out")
     replay.add_argument("--max-scan", type=_bounded_int(1, MAX_MAX_SCAN), default=DEFAULT_MAX_SCAN)
     return parser
 

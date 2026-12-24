@@ -145,6 +145,13 @@ class Settings(BaseServiceSettings):
     # configured (see `effective_tombstone_minutes`).
     account_deletion_tombstone_minutes: int = Field(default=1440, alias="ACCOUNT_DELETION_TOMBSTONE_MINUTES")
 
+    # M-A Phase 2: say which sessions ended. On: `PHONE_CHANGED`/`SESSIONS_REVOKED` carry `kept_session_id`
+    # and `sessions_revoked`, and logout, refresh-token reuse, suspension, deletion and a released sign-up
+    # publish `auth.session_revoked` (best effort, after the revocation commits). Off (default): the events are
+    # exactly as before. Turn on only after notification-service and analytics-service run the shared-lib that
+    # defines them (app/services/session_revocation_events.py, docs/notifications/PUSH_SESSION_VALIDATION.md).
+    session_revocation_events_enabled: bool = Field(default=False, alias="SESSION_REVOCATION_EVENTS_ENABLED")
+
     @property
     def effective_tombstone_minutes(self) -> int:
         return max(self.account_deletion_tombstone_minutes, self.access_token_expire_minutes + 5)

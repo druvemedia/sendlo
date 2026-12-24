@@ -45,6 +45,7 @@ from app.services.email_sender import EmailSender
 from app.services.google_oauth_client import GoogleOAuthClient, GoogleProfile
 from app.services.otp_service import Channel, OtpService, mask_destination
 from app.services.registration_session import RegistrationSessionStore
+from app.services.session_revocation_events import publish_session_revoked, security_event_scope
 from app.services.store_review import StoreReviewSignIn
 from sendlo_shared.event_bus import (
     AuthSecurityEvent,
@@ -165,6 +166,23 @@ class AuthService:
     async def _publish(self, event) -> None:
         if self._events is not None:
             await self._events.publish(event)
+
+    def _revocation_scope(self, *, kept_session_id: uuid.UUID | None = None, sessions_revoked: bool) -> dict:
+        """M-A Phase 2: `kept_session_id`/`sessions_revoked` for a session-ending `AuthSecurityEvent`
+        (nothing while `SESSION_REVOCATION_EVENTS_ENABLED` is off)."""
+        return security_event_scope(
+            enabled=self._settings.session_revocation_events_enabled,
+            kept_session_id=kept_session_id, sessions_revoked=sessions_revoked,
+        )
+
+    async def _session_revoked(
+        self, user_id: uuid.UUID, *, reason: str, session_id: uuid.UUID | None = None, all_sessions: bool = False
+    ) -> None:
+        """M-A Phase 2: `auth.session_revoked`, after the revocation has committed; best effort."""
+        await publish_session_revoked(
+            self._events, enabled=self._settings.session_revocation_events_enabled, user_id=user_id,
+            reason=reason, session_id=session_id, all_sessions=all_sessions,
+        )
 
     async def _notify_best_effort(self, *, to: str | None, message: str, user_id: uuid.UUID) -> None:
         """Security-notice emails must never fail the security action they're
@@ -543,10 +561,16 @@ class AuthService:
         await self._claim_phone(user, phone)
         await self._recoveries.consume(recovery_token)
 
-        # Whoever held the old number or an old session is signed out.
+        # Whoever held the old number or an old session is signed out. No session is kept: the session the
+        # recovering device gets is created below, after the revocation.
         await self._sessions.revoke_all_for_user(user.id)
-        await self._publish(AuthSecurityEvent(user_id=str(user.id), action="PHONE_CHANGED", ip_address=ip_address))
-        await self._publish(AuthSecurityEvent(user_id=str(user.id), action="SESSIONS_REVOKED", ip_address=ip_address))
+        scope = self._revocation_scope(sessions_revoked=True)
+        await self._publish(
+            AuthSecurityEvent(user_id=str(user.id), action="PHONE_CHANGED", ip_address=ip_address, **scope)
+        )
+        await self._publish(
+            AuthSecurityEvent(user_id=str(user.id), action="SESSIONS_REVOKED", ip_address=ip_address, **scope)
+        )
         await self._notify_best_effort(
             to=user.email,
             message=(
@@ -576,6 +600,7 @@ class AuthService:
         if held_by_other:
             # Commits, so only once the savepoint is done.
             await self._sessions.revoke_all_for_user(owner.id)
+            await self._session_revoked(owner.id, reason="SIGN_UP_RELEASED", all_sessions=True)
             logger.info("auth.unfinished_sign_up_closed", extra={"closed_user_id": str(owner.id)})
 
     async def _release_unfinished_sign_up(self, owner_id: uuid.UUID, phone: str) -> bool:
@@ -1189,7 +1214,14 @@ class AuthService:
             # The number is the sign-in credential: replacing it signs other
             # devices out, as changing a password used to.
             await self._sessions.revoke_all_for_user_except(user.id, keep_session_id=session_id)
-        await self._publish(AuthSecurityEvent(user_id=str(user.id), action="PHONE_CHANGED"))
+        # The session making the change always survives it; other sessions end only when a verified number
+        # was replaced (adding a first number signs no one out).
+        await self._publish(
+            AuthSecurityEvent(
+                user_id=str(user.id), action="PHONE_CHANGED",
+                **self._revocation_scope(kept_session_id=session_id, sessions_revoked=replaces_credential),
+            )
+        )
         await self._publish_capability_changed(user)
         await self._notify_best_effort(
             to=user.email,
@@ -1205,7 +1237,12 @@ class AuthService:
 
     async def revoke_all_sessions(self, *, user_id: uuid.UUID) -> None:
         await self._sessions.revoke_all_for_user(user_id)
-        await self._publish(AuthSecurityEvent(user_id=str(user_id), action="SESSIONS_REVOKED"))
+        # "Sign out everywhere" includes the device asking: no session is kept.
+        await self._publish(
+            AuthSecurityEvent(
+                user_id=str(user_id), action="SESSIONS_REVOKED", **self._revocation_scope(sessions_revoked=True)
+            )
+        )
         user = await self.get_current_user(user_id=user_id)
         await self._notify_best_effort(
             to=user.email, message="All devices were logged out of your account.", user_id=user.id
@@ -1256,6 +1293,7 @@ class AuthService:
             logger.warning(
                 "auth.refresh_token_reuse_detected", extra={"session_id": payload.sid}
             )
+            await self._session_revoked(session_record.user_id, reason="REFRESH_REUSE", session_id=session_record.id)
             raise UnauthorizedException("Refresh token reuse detected; session revoked")
 
         if session_record.expires_at < datetime.now(timezone.utc):
@@ -1305,6 +1343,7 @@ class AuthService:
         session_record = await self._sessions.get_by_id(session_id)
         if session_record is not None and session_record.revoked_at is None:
             await self._sessions.revoke(session_record)
+            await self._session_revoked(session_record.user_id, reason="LOGOUT", session_id=session_record.id)
 
     async def get_current_user(self, *, user_id: uuid.UUID) -> User:
         user = await self._users.get_by_id(user_id)
