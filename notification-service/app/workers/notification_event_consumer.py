@@ -14,16 +14,23 @@ receipt.
 import asyncio
 import contextlib
 import uuid
+from datetime import timedelta
+
+from sqlalchemy import delete, select
+from sqlalchemy import exc as sa_exc
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.api.deps import get_rules_engine_service
 from app.core.config import get_settings
 from app.core.rabbitmq import event_consumer, rabbitmq_client
 from app.db.session import database
+from app.models.processed_session_event import ProcessedSessionEvent
 from app.repositories.device_token_repository import DeviceTokenRepository
 from app.services.device_token_service import DeviceTokenService
-from sendlo_shared.event_bus import AuthSecurityEvent, BaseEvent
+from sendlo_shared.event_bus import AuthSecurityEvent, AuthSessionRevokedEvent, BaseEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
+from sendlo_shared.utils import utcnow
 from sendlo_shared.rabbitmq import (
     dead_letter_queue_arguments,
     declare_dead_letter_queue,
@@ -44,6 +51,9 @@ DEAD_LETTER_ROUTING_KEY = "notification_events.dead"
 ROUTING_KEYS = [
     "user.registered",
     "auth.security_event",
+    # M-A Phase 2: sessions ended without a security notice (logout, refresh-token reuse, suspension,
+    # deletion). No rule uses it; it only switches device registrations off (`_end_sessions`).
+    "auth.session_revoked",
     "instagram_account.connected",
     "instagram_status.changed",
     "workflow_step.failed",
@@ -81,12 +91,128 @@ ROUTING_KEYS = [
 SESSION_ENDING_SECURITY_ACTIONS = frozenset({"SESSIONS_REVOKED", "PHONE_CHANGED"})
 
 
-async def handle_event(event: BaseEvent) -> None:
-    async with database.session_scope() as session:
-        if isinstance(event, AuthSecurityEvent) and event.action in SESSION_ENDING_SECURITY_ACTIONS:
-            await DeviceTokenService(device_token_repo=DeviceTokenRepository(session)).invalidate_all_for_user(
-                uuid.UUID(event.user_id)
+def _session_uuid(value: str | None) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(value) if value else None
+    except (ValueError, AttributeError, TypeError):
+        logger.warning("notification_event_consumer.malformed_session_id")
+        return None
+
+
+async def _end_sessions(session, event: BaseEvent) -> None:
+    """M-A Phase 2: switch off the device registrations of the sessions this event ended, and only those.
+
+    - `PHONE_CHANGED` with `sessions_revoked=False` (a first number added): nothing ended, nothing changes.
+    - `PHONE_CHANGED`/`SESSIONS_REVOKED` with `kept_session_id`: every row except that session's.
+    - `PHONE_CHANGED`/`SESSIONS_REVOKED` otherwise (including every event from a publisher before Phase 2):
+      every row of the user, as in Phase 0.
+    - `auth.session_revoked`: that session's rows, plus rows with no session (registered before Phase 2);
+      every row when `all_sessions`.
+
+    A session id that is not a UUID is read as "unknown", which switches off every row (never fewer). All
+    of it runs under the user's device-token lock, so it cannot interleave with a registration."""
+    service = DeviceTokenService(device_token_repo=DeviceTokenRepository(session))
+    if isinstance(event, AuthSecurityEvent):
+        if event.action not in SESSION_ENDING_SECURITY_ACTIONS:
+            return
+        if event.action == "PHONE_CHANGED" and event.sessions_revoked is False:
+            return
+        user_id = uuid.UUID(event.user_id)
+        kept = _session_uuid(event.kept_session_id)
+        if kept is not None:
+            await service.invalidate_other_sessions(user_id, kept_session_id=kept)
+        else:
+            await service.invalidate_all_for_user(user_id)
+    elif isinstance(event, AuthSessionRevokedEvent):
+        user_id = uuid.UUID(event.user_id)
+        ended = None if event.all_sessions else _session_uuid(event.session_id)
+        if ended is not None:
+            await service.invalidate_session(user_id, session_id=ended)
+        else:
+            await service.invalidate_all_for_user(user_id)
+
+
+#: Waits between in-process attempts of a session-ending event whose database work failed transiently.
+SESSION_END_RETRY_SECONDS = (0.5, 2.0, 5.0)
+#: How long an applied event's id is remembered (a redelivery or outbox republish is never this late).
+PROCESSED_SESSION_EVENT_RETENTION = timedelta(days=30)
+_PRUNE_BATCH = 100
+
+
+def _ends_sessions(event: BaseEvent) -> bool:
+    if isinstance(event, AuthSessionRevokedEvent):
+        return True
+    return (
+        isinstance(event, AuthSecurityEvent)
+        and event.action in SESSION_ENDING_SECURITY_ACTIONS
+        and not (event.action == "PHONE_CHANGED" and event.sessions_revoked is False)
+    )
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """A database blip worth another attempt: lost connection, timeout, deadlock or serialization failure."""
+    if isinstance(exc, (sa_exc.OperationalError, sa_exc.InterfaceError, sa_exc.TimeoutError, ConnectionError,
+                        TimeoutError, OSError)):
+        return True
+    return isinstance(exc, sa_exc.DBAPIError) and bool(exc.connection_invalidated)
+
+
+async def _claim(session, event: BaseEvent) -> bool:
+    """Records `event.event_id` as applied, in the caller's transaction. False if it already was (or another
+    consumer is applying it right now: the insert waits for that transaction, then finds the row)."""
+    claimed = await session.scalar(
+        pg_insert(ProcessedSessionEvent)
+        .values(event_id=event.event_id, event_name=event.event_name)
+        .on_conflict_do_nothing(index_elements=["event_id"])
+        .returning(ProcessedSessionEvent.event_id)
+    )
+    if claimed is None:
+        return False
+    expired = (
+        select(ProcessedSessionEvent.event_id)
+        .where(ProcessedSessionEvent.processed_at < utcnow() - PROCESSED_SESSION_EVENT_RETENTION)
+        .limit(_PRUNE_BATCH)
+        .scalar_subquery()
+    )
+    await session.execute(delete(ProcessedSessionEvent).where(ProcessedSessionEvent.event_id.in_(expired)))
+    return True
+
+
+async def _apply_session_end(event: BaseEvent) -> None:
+    """M-A Phase 2: the device-token side of a session-ending event, in its OWN transaction, before the rules
+    engine runs. So:
+
+    - a rules-engine failure (or a later dead-letter) never undoes it;
+    - it is applied once per `event_id`: a duplicate (outbox republish, broker redelivery, DLQ replay) is skipped
+      and cannot switch off a device that signed in again in between;
+    - a transient database error is retried here a few times before the message goes to the dead-letter queue.
+    """
+    attempts = len(SESSION_END_RETRY_SECONDS) + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            async with database.session_scope() as session:
+                if not await _claim(session, event):
+                    logger.info(
+                        "notification_event_consumer.session_event_already_applied",
+                        extra={"event_id": event.event_id, "event_name": event.event_name},
+                    )
+                    return
+                await _end_sessions(session, event)
+            return
+        except Exception as exc:
+            if attempt == attempts or not _is_transient(exc):
+                raise
+            logger.warning(
+                "notification_event_consumer.session_event_retry",
+                extra={"event_name": event.event_name, "attempt": attempt, "error_type": type(exc).__name__},
             )
+            await asyncio.sleep(SESSION_END_RETRY_SECONDS[attempt - 1])
+
+
+async def handle_event(event: BaseEvent) -> None:
+    if _ends_sessions(event):
+        await _apply_session_end(event)
+    async with database.session_scope() as session:
         rules_engine = get_rules_engine_service(session)
         await rules_engine.handle_event(event)
 

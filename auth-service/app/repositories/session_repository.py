@@ -4,6 +4,7 @@ are service-layer concerns. This layer only knows how to read/write rows.
 
 import hashlib
 import uuid
+from collections.abc import Sequence
 from datetime import datetime, timezone
 
 from sqlalchemy import func, select
@@ -11,6 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.session import Session
 from app.models.user import User
+from app.repositories.session_event_outbox_repository import SessionEventOutboxRepository
+from sendlo_shared.event_bus import BaseEvent
 
 
 def hash_refresh_token(raw_token: str) -> str:
@@ -125,27 +128,40 @@ class SessionRepository:
             record.ip_address = ip_address
         await self._session.flush()
 
-    async def revoke(self, record: Session) -> None:
+    def _record(self, outbox_events: Sequence[BaseEvent]) -> None:
+        """M-A Phase 2: the revocation's events go into `auth.session_event_outbox` in the revocation's own
+        transaction (committed by the caller below), so they are published even if RabbitMQ is down now."""
+        outbox = SessionEventOutboxRepository(self._session)
+        for event in outbox_events:
+            outbox.enqueue(event)
+
+    async def revoke(self, record: Session, *, outbox_events: Sequence[BaseEvent] = ()) -> None:
         """Commits immediately rather than just flushing.
 
         Reuse-detection in `AuthService.refresh` revokes a session and then
         raises `UnauthorizedException` — which would otherwise roll back the
         enclosing request's transaction (see `Database.get_session`) and
         silently undo the revoke it was meant to enforce.
+
+        `outbox_events` commit with the revocation (see `_record`).
         """
         record.revoked_at = datetime.now(timezone.utc)
+        self._record(outbox_events)
         await self._session.commit()
 
-    async def revoke_all_for_user(self, user_id: uuid.UUID) -> None:
-        """Used by "log out everywhere". Revokes every still-active session."""
+    async def revoke_all_for_user(self, user_id: uuid.UUID, *, outbox_events: Sequence[BaseEvent] = ()) -> None:
+        """Used by "log out everywhere". Revokes every still-active session. `outbox_events` commit with it."""
         stmt = select(Session).where(Session.user_id == user_id, Session.revoked_at.is_(None))
         for record in await self._session.scalars(stmt):
             record.revoked_at = datetime.now(timezone.utc)
+        self._record(outbox_events)
         await self._session.commit()
 
-    async def revoke_all_for_user_except(self, user_id: uuid.UUID, *, keep_session_id: uuid.UUID) -> None:
+    async def revoke_all_for_user_except(
+        self, user_id: uuid.UUID, *, keep_session_id: uuid.UUID, outbox_events: Sequence[BaseEvent] = ()
+    ) -> None:
         """Used when the sign-in number is replaced: every other device is
-        signed out, but the session making the change survives.
+        signed out, but the session making the change survives. `outbox_events` commit with it.
         """
         stmt = select(Session).where(
             Session.user_id == user_id,
@@ -154,6 +170,7 @@ class SessionRepository:
         )
         for record in await self._session.scalars(stmt):
             record.revoked_at = datetime.now(timezone.utc)
+        self._record(outbox_events)
         await self._session.commit()
 
     async def list_active_for_user(self, user_id: uuid.UUID) -> list[Session]:

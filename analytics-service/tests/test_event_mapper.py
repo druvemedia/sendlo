@@ -132,6 +132,25 @@ def test_follow_gate_checked_maps_workspace_and_channel():
     assert dims.entity_id == automation_id
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [{}, {"kept_session_id": str(uuid.uuid4()), "sessions_revoked": True}, {"sessions_revoked": False}],
+    ids=["before-m-a-phase-2", "kept-session", "first-number"],
+)
+def test_security_event_maps_with_or_without_the_session_fields(fields):
+    """M-A Phase 2 added two optional fields to `auth.security_event`; mapping is unchanged.
+    Goes through the registry, as the consumer does."""
+    user_id = str(uuid.uuid4())
+    payload = {"event_name": "auth.security_event", "user_id": user_id, "action": "PHONE_CHANGED", **fields}
+    dims = map_event(EVENT_REGISTRY["auth.security_event"].model_validate(payload))
+    assert (dims.workspace_id, dims.entity_type, dims.entity_id) == (user_id, "user", user_id)
+
+
+def test_session_revoked_is_not_subscribed():
+    """`auth.session_revoked` is for notification-service only; analytics never receives it."""
+    assert "auth.session_revoked" not in SUBSCRIBED_EVENT_NAMES
+
+
 def test_unmapped_event_type_raises():
     with pytest.raises(ValueError, match="No dimension mapping"):
         map_event(LinkClickedEvent(automation_id="a1", recipient_instagram_id="r1", url="https://x.test"))

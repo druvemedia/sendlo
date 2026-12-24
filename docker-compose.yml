@@ -173,6 +173,25 @@ services:
       minio:
         condition: service_healthy
 
+  # M-A Phase 2: publishes the session-ending events auth-service records in
+  # auth.session_event_outbox together with each revocation (only while
+  # SESSION_REVOCATION_EVENTS_ENABLED is on; otherwise it finds nothing to do).
+  # Retries until RabbitMQ accepts and routes each event, so a revocation never
+  # depends on the broker. Needs auth-service migration b9e2d7c4a1f8 first. Safe
+  # to run more than one (rows are claimed with SKIP LOCKED). See
+  # auth-service/app/workers/session_event_publisher.py.
+  auth-session-event-publisher:
+    <<: *service-defaults
+    build:
+      context: .
+      dockerfile: auth-service/Dockerfile
+    container_name: sendlo-auth-session-event-publisher
+    command: ["python", "-m", "app.workers.session_event_publisher"]
+    env_file:
+      - ./auth-service/.env
+    healthcheck: *worker-healthcheck
+    stop_grace_period: *worker-stop-grace-period
+
   instagram-service:
     <<: *service-defaults
     build:

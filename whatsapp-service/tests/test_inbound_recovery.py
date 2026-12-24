@@ -234,7 +234,7 @@ async def test_broker_outage_is_a_clean_502(api):
 
 @pytest.mark.parametrize("number", [None, ""], ids=["new event", "event from before WA5-1a"])
 async def test_message_without_any_identity_goes_to_the_dlq_and_the_next_one_is_stored(pipeline, api, number):
-    """WA5-1a: such messages used to share one conversation. Not retried, because waiting can't help."""
+    """A message with neither a user id nor a phone number can't be assigned to a customer, so it is not stored or retried."""
     await pipeline.start()
     account_id = await _make_account()
     lost = _new_event(account_id).model_copy(update={"contact_wa_id": number})

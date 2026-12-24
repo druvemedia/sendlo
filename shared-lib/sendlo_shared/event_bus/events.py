@@ -29,7 +29,7 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from sendlo_shared.cache import WatermarkConfig
 from sendlo_shared.utils import utcnow
@@ -464,6 +464,49 @@ class AuthSecurityEvent(BaseEvent):
         "LOGIN_FAILED",
     ]
     ip_address: str | None = None
+    # M-A Phase 2 (optional, additive). `action` stays a fixed list: a new value would be rejected by
+    # every consumer built before it and dead-lettered, so single-session revocation is its own event
+    # (`AuthSessionRevokedEvent`). Both fields are absent from events published before Phase 2 and while
+    # auth-service's SESSION_REVOCATION_EVENTS_ENABLED is off; consumers then behave as before (every
+    # SESSIONS_REVOKED / PHONE_CHANGED signs out every device).
+    # The session that survived the action (a phone change keeps the session that made it).
+    kept_session_id: str | None = None
+    # Whether the action revoked any session. False only for PHONE_CHANGED when a first number was added
+    # (nothing is revoked). None: not stated (older publisher), read as True.
+    sessions_revoked: bool | None = None
+
+
+class AuthSessionRevokedEvent(BaseEvent):
+    """M-A Phase 2: auth-service ended sign-in sessions WITHOUT publishing an
+    `AuthSecurityEvent`, so no security notice is sent for it: one session
+    (`session_id`: logout, refresh-token reuse) or every session of the user
+    (`all_sessions`: admin suspension or deletion, a deletion request, an
+    unfinished sign-up whose number was claimed by another account).
+
+    Published after the revocation is committed, best effort, and only while
+    auth-service's `SESSION_REVOCATION_EVENTS_ENABLED` is on. A new event name
+    rather than a new `AuthSecurityEvent.action`: consumers built before it
+    are not bound to its routing key and never receive it.
+
+    `reason` is descriptive only (`LOGOUT`, `REFRESH_REUSE`,
+    `SIGN_UP_RELEASED`, `ACCOUNT_SUSPENDED`, `ACCOUNT_DELETED`,
+    `DELETION_REQUESTED`, `DELETION_LOCKED`, `HARD_DELETED`); it is a plain
+    string so a new reason never makes an older consumer reject the event.
+    Ids only, never contact details.
+    """
+
+    event_name: Literal["auth.session_revoked"] = "auth.session_revoked"
+
+    user_id: str
+    session_id: str | None = None
+    all_sessions: bool = False
+    reason: str
+
+    @model_validator(mode="after")
+    def _one_scope(self) -> "AuthSessionRevokedEvent":
+        if self.all_sessions == (self.session_id is not None):
+            raise ValueError("exactly one of session_id or all_sessions")
+        return self
 
 
 class CapabilityChangedEvent(BaseEvent):
@@ -1341,6 +1384,7 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
     UserRegisteredEvent.model_fields["event_name"].default: UserRegisteredEvent,
     UserLoggedInEvent.model_fields["event_name"].default: UserLoggedInEvent,
     AuthSecurityEvent.model_fields["event_name"].default: AuthSecurityEvent,
+    AuthSessionRevokedEvent.model_fields["event_name"].default: AuthSessionRevokedEvent,
     CapabilityChangedEvent.model_fields["event_name"].default: CapabilityChangedEvent,
     InstagramStatusChangedEvent.model_fields["event_name"].default: InstagramStatusChangedEvent,
     GmbReviewDiscoveredEvent.model_fields["event_name"].default: GmbReviewDiscoveredEvent,
