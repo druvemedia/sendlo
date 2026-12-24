@@ -599,7 +599,7 @@ Source: [`instagram-service/app/core/config.py`](../../instagram-service/app/cor
 | `META_REDIRECT_URI` | str | `"http://localhost:8002/api/v1/oauth/callback"` |  | yes |
 | `META_OAUTH_DIALOG_BASE_URL` | str | `"https://www.instagram.com/oauth/authorize"` |  | yes |
 | `META_TOKEN_EXCHANGE_BASE_URL` | str | `"https://api.instagram.com"` |  | yes |
-| `META_GRAPH_API_BASE_URL` | str | `"https://graph.instagram.com/v21.0"` |  | yes |
+| `META_GRAPH_API_BASE_URL` ([version and rollback](runbook.md#512-instagram-graph-api-version)) | str | `"https://graph.instagram.com/v25.0"` |  | yes |
 | `META_GRAPH_API_HOST` | str | `"https://graph.instagram.com"` |  | yes |
 | `META_OAUTH_SCOPES` | str | `"instagram_business_basic,instagram_business_manage_messages,instag…` |  | yes |
 | `META_WEBHOOK_FIELDS` | str | `"comments,messages,messaging_postbacks"` |  | yes |

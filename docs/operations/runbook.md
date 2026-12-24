@@ -1148,6 +1148,61 @@ This changes configuration only: no migration to undo, no image to rebuild, and 
 back to v21.0: after 21 January 2027 Meta answers it with a later version. Instagram has its own setting
 (`META_GRAPH_API_BASE_URL` in instagram-service), so leave it alone.
 
+### 5.12 Instagram: Graph API version
+
+The version is part of one setting of instagram-service, `META_GRAPH_API_BASE_URL`; every versioned Instagram call uses
+it. Code default: `https://graph.instagram.com/v25.0`.
+
+- **Keep the host.** Sendlo uses Instagram Login, and Meta serves that
+  [only on `graph.instagram.com`](https://developers.facebook.com/docs/instagram-platform/overview/).
+  `graph.facebook.com` is for Facebook tokens, which Sendlo does not have.
+- **No version applies to login and tokens:** `www.instagram.com/oauth/authorize`, `api.instagram.com/oauth/access_token`
+  and `graph.instagram.com/access_token` and `/refresh_access_token` have none in Meta's documentation. Leave
+  `META_GRAPH_API_HOST`, `META_TOKEN_EXCHANGE_BASE_URL` and `META_OAUTH_DIALOG_BASE_URL` as they are.
+- **A value in `.env` wins over the code default.** `.env` files made from the earlier `.env.example` name v21.0, so
+  deploying new code does not change the version there: edit the value as part of the approved release.
+
+**Check the value in use** (prints no secret; repeat with the workers, for example `workflow-worker`):
+
+```bash
+docker compose exec instagram-service python -c "from app.core.config import get_settings as s; print(s().meta_graph_api_base_url)"
+```
+
+**What is verified (24 December 2026).** Meta's Graph API changelogs for v22.0 to v25.0 and its Instagram changelog name
+no change to a call Sendlo makes. The code is tested against simulated answers only, never against Meta. Not settled by
+Meta's documentation, so check these with a test account before the release, on v21.0 or v24.0 first and then v25.0:
+
+| Check | Why |
+|---|---|
+| Any call with v25.0 | [Meta's version table](https://developers.facebook.com/docs/graph-api/changelog/versions/) (v21.0 until 21 January 2027, v25.0 until 29 July 2028) does not say that it covers `graph.instagram.com`. |
+| Connect: username and account type are stored | Meta's example for `/me` wraps the fields in a `data` list. Sendlo reads them at the top level. |
+| Connect: the code is exchanged for a token | Meta's example wraps this answer in a `data` list too. It has no version, so v25.0 does not change it. |
+| Disconnect removes the webhook subscription | `DELETE /me/subscribed_apps` is not on Meta's Instagram webhook page. |
+| Media sync loads a second page, with captions and Reels | `after` and `limit` are not described for `/me/media`; `caption` and `media_product_type` are listed for Facebook Login only. |
+| Follow check, before and after the user writes | Meta gives no error code for missing consent; Sendlo recognises the message text. |
+
+`media_url` can be missing on every version since 30 July 2026 (for example, copyrighted audio); it is stored as empty.
+
+**Roll back to v24.0** (needs approval, like any production change). Meta allows an older version only if the app
+[has already called it](https://developers.facebook.com/docs/graph-api/guides/versioning/), so make one approved
+read-only call with v24.0 before the release.
+
+1. Set `META_GRAPH_API_BASE_URL=https://graph.instagram.com/v24.0` in `instagram-service/.env`.
+2. Recreate the ten containers that read this file, with the Compose files this host normally uses.
+   `docker compose restart` is not enough, because it does not read `.env` again:
+
+   ```bash
+   docker compose up -d --no-deps --no-build --force-recreate \
+     instagram-service automation-matched-consumer workflow-definition-consumer dm-delivery-worker \
+     watermark-cache-consumer workflow-worker workflow-interaction-consumer token-refresh-worker \
+     profile-refresh-worker media-url-refresh-worker
+   ```
+
+3. Check the value as above, comment on a test post to trigger one automation, and watch for new `graph_api.error` lines.
+
+This changes configuration only: no migration to undo, no image to rebuild, and customers do not reconnect. WhatsApp has
+its own setting (§5.11).
+
 ## 6. Cross-cutting behaviour on-call should know
 
 ### 6.1 Request IDs and logs

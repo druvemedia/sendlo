@@ -126,7 +126,7 @@ def meta():
 def make_client(url: str) -> InstagramGraphClient:
     settings = Settings(
         META_APP_ID="1234567890123456", META_APP_SECRET=APP_SECRET, META_REDIRECT_URI="http://localhost/callback",
-        META_TOKEN_EXCHANGE_BASE_URL=url, META_GRAPH_API_BASE_URL=f"{url}/v21.0", META_GRAPH_API_HOST=url,
+        META_TOKEN_EXCHANGE_BASE_URL=url, META_GRAPH_API_BASE_URL=f"{url}/v25.0", META_GRAPH_API_HOST=url,
     )
     http_client = httpx.AsyncClient(base_url=settings.meta_graph_api_base_url, timeout=0.5, trust_env=False)
     return InstagramGraphClient(settings, http_client=http_client)

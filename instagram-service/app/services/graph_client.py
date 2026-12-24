@@ -6,7 +6,7 @@ architecture, any other service) talks to Meta directly.
 
 Untested against real Meta servers in this environment (no live Meta app,
 no public HTTPS redirect URI to receive a real callback). Endpoint shapes
-follow Meta's documented Graph API v21.0 contracts; `tests/test_graph_client.py`
+follow Meta's documentation for Instagram Login; `tests/test_graph_client.py`
 verifies this client builds the right requests using mocked HTTP responses.
 """
 

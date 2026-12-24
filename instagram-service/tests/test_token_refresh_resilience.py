@@ -117,10 +117,10 @@ def meta():
 def make_client(url: str) -> InstagramGraphClient:
     settings = Settings(
         META_APP_ID="1234567890123456", META_APP_SECRET="fake-app-secret-value",
-        META_GRAPH_API_BASE_URL=f"{url}/v21.0", META_GRAPH_API_HOST=url, META_TOKEN_EXCHANGE_BASE_URL=url,
+        META_GRAPH_API_BASE_URL=f"{url}/v25.0", META_GRAPH_API_HOST=url, META_TOKEN_EXCHANGE_BASE_URL=url,
     )
     return InstagramGraphClient(
-        settings, http_client=httpx.AsyncClient(base_url=f"{url}/v21.0", timeout=1.0, trust_env=False)
+        settings, http_client=httpx.AsyncClient(base_url=f"{url}/v25.0", timeout=1.0, trust_env=False)
     )
 
 
