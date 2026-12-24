@@ -75,9 +75,12 @@ class DeviceTokenRepository:
 
     def _apply(
         self, token: DeviceToken, *, platform: Platform, credential: dict, token_hash: str | None,
-        apns_environment: str | None, app_version: str | None,
+        apns_environment: str | None, app_version: str | None, session_id: uuid.UUID | None,
     ) -> None:
         token.platform = platform
+        # M-A Phase 2: bound to the session that registered it last (a device that signed in again moves to
+        # its new session; a legacy NULL row is bound here the first time it registers).
+        token.session_id = session_id
         token.credential = credential
         token.token_hash = token_hash
         token.apns_environment = apns_environment
@@ -88,16 +91,19 @@ class DeviceTokenRepository:
     async def upsert(
         self, *, user_id: uuid.UUID, platform: Platform, device_id: str, credential: dict,
         token_hash: str | None = None, apns_environment: str | None = None, app_version: str | None = None,
+        session_id: uuid.UUID | None = None,
     ) -> DeviceToken:
         token, _ = await self.register(
             user_id=user_id, platform=platform, device_id=device_id, credential=credential,
             token_hash=token_hash, apns_environment=apns_environment, app_version=app_version,
+            session_id=session_id,
         )
         return token
 
     async def register(
         self, *, user_id: uuid.UUID, platform: Platform, device_id: str, credential: dict,
         token_hash: str | None = None, apns_environment: str | None = None, app_version: str | None = None,
+        session_id: uuid.UUID | None = None,
     ) -> tuple[DeviceToken, int]:
         """Registers (or refreshes) `(user_id, device_id)`. Returns the row and
         how many other rows holding the same token were invalidated. Retries
@@ -107,7 +113,7 @@ class DeviceTokenRepository:
             token_hash = compute_token_hash(platform, credential)
         fields = {
             "platform": platform, "credential": credential, "token_hash": token_hash,
-            "apns_environment": apns_environment, "app_version": app_version,
+            "apns_environment": apns_environment, "app_version": app_version, "session_id": session_id,
         }
         invalidated = 0
         for attempt in range(2):
@@ -168,10 +174,27 @@ class DeviceTokenRepository:
         M-A Phase 1: under the user's lock (`lock_user`), so a registration in flight either commits first
         (and its row is invalidated here) or waits for this transaction (and then runs its own session check,
         which the ended session fails)."""
+        return await self._invalidate(user_id)
+
+    async def invalidate_other_sessions(self, user_id: uuid.UUID, *, kept_session_id: uuid.UUID) -> int:
+        """M-A Phase 2: every session of the user ended except `kept_session_id` (a phone change keeps the
+        session that made it). Rows of that session stay valid; every other row, including rows with no
+        session (NULL), is switched off. Same lock as `invalidate_all_for_user`."""
+        return await self._invalidate(user_id, DeviceToken.session_id.is_distinct_from(kept_session_id))
+
+    async def invalidate_session(self, user_id: uuid.UUID, *, session_id: uuid.UUID) -> int:
+        """M-A Phase 2: one session ended (logout, refresh-token reuse). Its rows are switched off, and so are
+        the user's rows with no session (NULL): registered before Phase 2, they may belong to it. Same lock as
+        `invalidate_all_for_user`."""
+        return await self._invalidate(
+            user_id, or_(DeviceToken.session_id == session_id, DeviceToken.session_id.is_(None))
+        )
+
+    async def _invalidate(self, user_id: uuid.UUID, *conditions) -> int:
         await self.lock_user(user_id)
         result = await self._session.execute(
             update(DeviceToken)
-            .where(DeviceToken.user_id == user_id, DeviceToken.is_valid.is_(True))
+            .where(DeviceToken.user_id == user_id, DeviceToken.is_valid.is_(True), *conditions)
             .values(is_valid=False)
             # "fetch": objects already loaded in this session see the new value (else a later
             # re-registration in the same session would set is_valid=True as a no-op).

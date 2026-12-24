@@ -21,7 +21,7 @@ from app.core.rabbitmq import event_consumer, rabbitmq_client
 from app.db.session import database
 from app.repositories.device_token_repository import DeviceTokenRepository
 from app.services.device_token_service import DeviceTokenService
-from sendlo_shared.event_bus import AuthSecurityEvent, BaseEvent
+from sendlo_shared.event_bus import AuthSecurityEvent, AuthSessionRevokedEvent, BaseEvent
 from sendlo_shared.health import run_heartbeat
 from sendlo_shared.logging import configure_logging, get_logger
 from sendlo_shared.rabbitmq import (
@@ -44,6 +44,9 @@ DEAD_LETTER_ROUTING_KEY = "notification_events.dead"
 ROUTING_KEYS = [
     "user.registered",
     "auth.security_event",
+    # M-A Phase 2: sessions ended without a security notice (logout, refresh-token reuse, suspension,
+    # deletion). No rule uses it; it only switches device registrations off (`_end_sessions`).
+    "auth.session_revoked",
     "instagram_account.connected",
     "instagram_status.changed",
     "workflow_step.failed",
@@ -81,12 +84,50 @@ ROUTING_KEYS = [
 SESSION_ENDING_SECURITY_ACTIONS = frozenset({"SESSIONS_REVOKED", "PHONE_CHANGED"})
 
 
+def _session_uuid(value: str | None) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(value) if value else None
+    except (ValueError, AttributeError, TypeError):
+        logger.warning("notification_event_consumer.malformed_session_id")
+        return None
+
+
+async def _end_sessions(session, event: BaseEvent) -> None:
+    """M-A Phase 2: switch off the device registrations of the sessions this event ended, and only those.
+
+    - `PHONE_CHANGED` with `sessions_revoked=False` (a first number added): nothing ended, nothing changes.
+    - `PHONE_CHANGED`/`SESSIONS_REVOKED` with `kept_session_id`: every row except that session's.
+    - `PHONE_CHANGED`/`SESSIONS_REVOKED` otherwise (including every event from a publisher before Phase 2):
+      every row of the user, as in Phase 0.
+    - `auth.session_revoked`: that session's rows, plus rows with no session (registered before Phase 2);
+      every row when `all_sessions`.
+
+    A session id that is not a UUID is read as "unknown", which switches off every row (never fewer). All
+    of it runs under the user's device-token lock, so it cannot interleave with a registration."""
+    service = DeviceTokenService(device_token_repo=DeviceTokenRepository(session))
+    if isinstance(event, AuthSecurityEvent):
+        if event.action not in SESSION_ENDING_SECURITY_ACTIONS:
+            return
+        if event.action == "PHONE_CHANGED" and event.sessions_revoked is False:
+            return
+        user_id = uuid.UUID(event.user_id)
+        kept = _session_uuid(event.kept_session_id)
+        if kept is not None:
+            await service.invalidate_other_sessions(user_id, kept_session_id=kept)
+        else:
+            await service.invalidate_all_for_user(user_id)
+    elif isinstance(event, AuthSessionRevokedEvent):
+        user_id = uuid.UUID(event.user_id)
+        ended = None if event.all_sessions else _session_uuid(event.session_id)
+        if ended is not None:
+            await service.invalidate_session(user_id, session_id=ended)
+        else:
+            await service.invalidate_all_for_user(user_id)
+
+
 async def handle_event(event: BaseEvent) -> None:
     async with database.session_scope() as session:
-        if isinstance(event, AuthSecurityEvent) and event.action in SESSION_ENDING_SECURITY_ACTIONS:
-            await DeviceTokenService(device_token_repo=DeviceTokenRepository(session)).invalidate_all_for_user(
-                uuid.UUID(event.user_id)
-            )
+        await _end_sessions(session, event)
         rules_engine = get_rules_engine_service(session)
         await rules_engine.handle_event(event)
 

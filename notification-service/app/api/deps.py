@@ -175,13 +175,14 @@ async def get_registration_session_guard(
     """M-A Phase 1: the session check for `POST /notifications/device-tokens`. Runs the first check here,
     before the route writes anything; the route runs the second just before commit. While
     `DEVICE_REGISTRATION_SESSION_CHECK_ENABLED` is off the guard does nothing and auth-service is not called.
+    M-A Phase 2: either way the guard carries the token's `sid`, which the registration binds the row to.
     See `app/services/session_validation.py`."""
-    if not settings.device_registration_session_check_enabled:
-        return RegistrationSessionGuard(client=None, session_id=None, user_id=user_id)
     try:
         session_id = uuid.UUID(token.sid) if token.sid else None
     except ValueError:
         session_id = None
+    if not settings.device_registration_session_check_enabled:
+        return RegistrationSessionGuard(client=None, session_id=session_id, user_id=user_id)
     guard = RegistrationSessionGuard(client=auth_service_client, session_id=session_id, user_id=user_id)
     await guard.require_active(stage="before_write")
     return guard

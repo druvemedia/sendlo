@@ -130,6 +130,7 @@ async def register_device_token(
     token = await service.register(
         user_id=user_id, platform=payload.platform, device_id=payload.device_id, credential=payload.credential,
         apns_environment=payload.apns_environment, app_version=payload.app_version,
+        session_id=session_guard.session_id,  # M-A Phase 2: the row is bound to this session
         before_commit=lambda: session_guard.require_active(stage="before_commit"),
     )
     await db.commit()

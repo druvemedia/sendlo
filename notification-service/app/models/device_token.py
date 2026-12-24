@@ -51,6 +51,10 @@ class DeviceToken(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     apns_environment: Mapped[str | None] = mapped_column(String(16), nullable=True)
     app_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # M-A Phase 2: the sign-in session (`sid` of the access token) that last registered this row. NULL for
+    # rows registered before Phase 2 ("session unknown"; switched off by any revocation of the user).
+    # Never returned by the API.
+    session_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("user_id", "device_id", name="uq_device_tokens_user_device"),
@@ -60,4 +64,5 @@ class DeviceToken(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             unique=True,
             postgresql_where=text("is_valid AND token_hash IS NOT NULL"),
         ),
+        Index("ix_device_tokens_user_session", "user_id", "session_id"),
     )

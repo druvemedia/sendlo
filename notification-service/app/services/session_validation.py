@@ -56,7 +56,8 @@ class RegistrationSessionGuard:
     def __init__(
         self, *, client: AuthServiceClient | None, session_id: uuid.UUID | None, user_id: uuid.UUID
     ) -> None:
-        """`client=None` means the check is switched off: `require_active` does nothing."""
+        """`client=None` means the check is switched off: `require_active` does nothing (`session_id` is still
+        the token's, for binding the row)."""
         self._client = client
         self._session_id = session_id
         self._user_id = user_id
@@ -64,6 +65,12 @@ class RegistrationSessionGuard:
     @property
     def enabled(self) -> bool:
         return self._client is not None
+
+    @property
+    def session_id(self) -> uuid.UUID | None:
+        """M-A Phase 2: the access token's session, stored on the registered row (None: the token has no `sid`,
+        which only a token not issued by auth-service can lack; the check refuses those)."""
+        return self._session_id
 
     async def require_active(self, *, stage: str = "before_write") -> None:
         if self._client is None:

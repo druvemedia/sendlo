@@ -2,6 +2,7 @@ from sendlo_shared.event_bus.consumer import EventConsumer, EventHandler
 from sendlo_shared.event_bus.events import (
     EVENT_REGISTRY,
     AuthSecurityEvent,
+    AuthSessionRevokedEvent,
     AutomationMatchedEvent,
     BaseEvent,
     CapabilityChangedEvent,
@@ -66,6 +67,7 @@ from sendlo_shared.event_bus.publisher import EventPublisher
 __all__ = [
     "EVENT_REGISTRY",
     "AuthSecurityEvent",
+    "AuthSessionRevokedEvent",
     "AutomationMatchedEvent",
     "BaseEvent",
     "CapabilityChangedEvent",
