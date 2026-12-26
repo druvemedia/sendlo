@@ -205,7 +205,7 @@ OS/method/timestamp and an "active"/"ended" badge.
 |---|---|
 | **Purpose** | Rotate the refresh token for a new access/refresh pair |
 | **Auth** | None (the refresh token itself is the credential) |
-| **Body** | `{ refresh_token: string }` |
+| **Body** | `{ refresh_token: string; operation_id?: string }` — `operation_id`: a random UUIDv4 saved before sending, to repeat a refresh whose answer was lost ([rules](../frontend-integration/01-authentication.md#61-repeating-a-refresh-whose-answer-was-lost-operation_id)) |
 
 **Success (200)**: `TokenResponse` — **always overwrite both stored tokens.**
 

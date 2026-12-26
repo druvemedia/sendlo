@@ -145,6 +145,12 @@ class Settings(BaseServiceSettings):
     # configured (see `effective_tombstone_minutes`).
     account_deletion_tombstone_minutes: int = Field(default=1440, alias="ACCOUNT_DELETION_TOMBSTONE_MINUTES")
 
+    # Answer a repeated `/auth/refresh` (same token, same `operation_id`) with the
+    # same new refresh token instead of ending the session, as long as that one
+    # is unused (`AuthService.refresh`). Off (default): every reuse of a consumed
+    # token ends the session. The operation is recorded either way.
+    refresh_replay_enabled: bool = Field(default=False, alias="REFRESH_REPLAY_ENABLED")
+
     # M-A Phase 2: say which sessions ended. On: `PHONE_CHANGED`/`SESSIONS_REVOKED` carry `kept_session_id`
     # and `sessions_revoked`, and logout, refresh-token reuse, suspension, deletion and a released sign-up
     # publish `auth.session_revoked`, all recorded in `auth.session_event_outbox` with the revocation and published

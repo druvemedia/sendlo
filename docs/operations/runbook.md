@@ -207,6 +207,26 @@ What happens to work that is cut off after the 25 s:
 Log lines: `worker.shutdown_requested`, `worker.shutdown_complete`, `worker.shutdown_grace_expired` (work was cut off,
 exit status 1), `worker.shutdown_forced` (clean-up hung, exit status 1), `rabbitmq.handlers_interrupted`.
 
+### 3.6 auth-service release with migration `d7a1f3c8e5b2` (refresh replay)
+
+- **What the migration does:** four nullable columns on `auth.sessions` and the trigger
+  `sessions_refuse_stale_rotation`. No row is rewritten. It gives up after 5 s without the table lock; run it again.
+- **Before it: the web app must refresh in one tab at a time.** From the migration on, two tabs that refresh the same
+  session at once can be signed out at once. Before, that happened at a later refresh.
+- **Order:** migration from the new image, then recreate auth-service with `REFRESH_REPLAY_ENABLED=false`. The new code
+  selects the new columns in every session query, so **without the migration every sign-in and refresh returns 500**.
+- **The trigger** refuses a refresh that decided on an older copy of the session (SQLSTATE `40001`, "stale refresh token
+  rotation refused", a 500 for that caller). It protects against an older auth-service running at the same time. The new
+  code locks the row first, so from it this error should never appear.
+- **Then** set `REFRESH_REPLAY_ENABLED=true` and recreate auth-service. Repeat one refresh with the same `operation_id` on
+  a test account: same refresh token twice.
+- **Logs** (session id only, never a token, an operation id or a hash): `auth.refresh_replayed`;
+  `auth.refresh_token_reuse_detected` with `reason` `NO_KEY` (the client sent no `operation_id`, now or then),
+  `KEY_MISMATCH`, `NOT_LATEST` (an older token, or its successor was used), `REPLAY_DISABLED`, `REBUILD_MISMATCH` (an older
+  auth-service refreshed in between, or a JWT setting changed).
+- **Roll back:** switch off first. For the code, redeploy the previous image and **leave the migration**: that code runs on
+  it. `alembic downgrade b9e2d7c4a1f8` only after the old code is back; it loses nothing but pending repeats.
+
 ## 4. RabbitMQ topology
 
 - One durable **topic** exchange, `sendlo.events`. The routing key is the event's `event_name`.
