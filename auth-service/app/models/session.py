@@ -7,6 +7,15 @@ Refresh token rotation updates `refresh_token_hash`/`expires_at` in place on
 the same row (same `id`, so the same `sid` JWT claim stays valid across
 rotations); it does not create a new row per rotation.
 
+The four `rotat*` columns describe the latest rotation only, so that a client
+that lost its answer can be given the same successor again (see
+`AuthService.refresh`). They hold hashes and claims, never a token or a key.
+
+Migration `d7a1f3c8e5b2` also puts a trigger on this table: a change of
+`refresh_token_hash` must raise `refresh_count` by exactly one from the stored
+value. A writer that decided on an older copy of the row is therefore refused
+by the database, also when it runs an older version of this service.
+
 Unlike `user_id` on other services' tables, this FK is legitimate: both
 tables live in the *same* schema, owned by the *same* service, so there's no
 cross-service coupling risk — see `app/models/user.py`'s docstring for the
@@ -16,7 +25,7 @@ cross-schema case where a real FK is deliberately avoided.
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -54,7 +63,20 @@ class Session(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Also the version the stale-rotation trigger checks (module docstring):
+    # always the value read, plus one, together with a new `refresh_token_hash`.
     refresh_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+    # The latest rotation; all null until the first one. `expires_at` above is
+    # the successor's `exp`.
+    # SHA-256 of the refresh token it consumed.
+    rotated_from_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # SHA-256 of the client's operation id; null when the client sent none.
+    rotation_operation_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The successor's `jti` and `iat` (whole seconds).
+    rotation_token_jti: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    rotation_issued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     # Reserved for a future "remember this device" feature (Milestone 10+) —
     # added now so it doesn't need its own migration later; no endpoint sets
     # it to True yet.

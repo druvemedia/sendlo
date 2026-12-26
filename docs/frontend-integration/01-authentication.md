@@ -362,12 +362,37 @@ POST /auth/refresh {refresh_token} → {access_token, refresh_token, expires_in}
   to surface to the user — that's what triggers a silent refresh (see
   [§14 Silent Refresh](04-frontend-architecture.md#silent-refresh)).
 
-### 6.1 Concurrency warning
+### 6.1 Repeating a refresh whose answer was lost (`operation_id`)
+
+```
+POST /auth/refresh {refresh_token, operation_id}
+```
+
+`operation_id` is optional: a random UUIDv4 the client makes for **one** refresh. When the answer doesn't arrive (no
+connection, a timeout, a `5xx`, the app was closed), send the **same token with the same `operation_id`** again:
+
+- the refresh had not happened: it happens now;
+- it had: you get the **same new refresh token** again, with a fresh access token. Its expiry doesn't move.
+
+This works for the latest refresh only, until its new token is used, the old token expires or the session ends. The same
+token with another `operation_id`, or without one, is still taken for theft and ends the session, as in §6.
+
+Rules for the client:
+- Make the id with a secure random generator, never from the token. Treat it like the token: secure storage, never logs.
+- Save it **before** sending, tied to that refresh token, so that it survives the app being closed. Remove it only after
+  the new tokens are saved.
+- A new id for every new refresh. An id that isn't a UUIDv4 is refused with `422`, and the token is not used up.
+- `400`/`401`/`403` stay final.
+
+The server only repeats an answer while `REFRESH_REPLAY_ENABLED` is on (off by default). Until then the id is accepted
+and a repeat ends the session, as without one.
+
+### 6.2 Concurrency warning
 
 Because refresh tokens are single-use and rotate, **do not fire multiple concurrent `/refresh` calls
 for the same session** (e.g. from two browser tabs, or an app + a background service worker) — the
-loser of the race will present an already-superseded token and get its session revoked, logging out
-the winner too. Use a mutex/single-flight pattern for refresh (see
+server handles them one after the other, so the loser presents an already-superseded token and gets its
+session revoked at once, logging out the winner too. (Only requests with the same `operation_id` get the same answer.) Use a mutex/single-flight pattern for refresh (see
 [§14](04-frontend-architecture.md#silent-refresh)).
 
 ## 7. Logout

@@ -495,7 +495,9 @@ async def refresh(
 ) -> dict:
     """Rotate a refresh token for a new access/refresh token pair."""
     tokens: TokenResponse = await auth_service.refresh(
-        raw_refresh_token=payload.refresh_token, ip_address=_client_ip(request)
+        raw_refresh_token=payload.refresh_token,
+        operation_id=payload.operation_id,
+        ip_address=_client_ip(request),
     )
     return success_response(message="Token refreshed", data=tokens.model_dump())
 

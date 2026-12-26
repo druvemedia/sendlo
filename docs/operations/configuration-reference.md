@@ -72,6 +72,7 @@ Defaults are the **code** defaults. A deployment's `.env` may differ.
 | `REVIEW_QUESTIONNAIRE_AI_PROVIDER` | review | `template` | `none` disables questionnaire draft generation. Config-time only; never used in the public customer flow. |
 | `REVIEW_AI_PROVIDER_ZERO_RETENTION` | review | `false` | Assertion only. The app cannot enforce provider-side retention. |
 | `APPLE_SIGN_IN_ENABLED` | auth | `false` | Off: every `/api/v1/auth/apple/*` route returns `404` and no `APPLE_*` setting is required. On: `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_CLIENT_IDS` and a P-256 `APPLE_PRIVATE_KEY` must be valid or the service refuses to start (added 2026-10-14). |
+| `REFRESH_REPLAY_ENABLED` | auth | `false` | On: a repeated `/auth/refresh` with the same token and the same `operation_id` returns the same new refresh token while that one is unused. Off: every reuse of a consumed refresh token ends the session. Operations are recorded either way ([runbook §3.6](runbook.md#36-auth-service-release-with-migration-d7a1f3c8e5b2-refresh-replay)). |
 | `SESSION_REVOCATION_EVENTS_ENABLED` | auth | `false` | M-A Phase 2. Off: auth-service publishes the session events exactly as before. On: `auth.session_revoked` for logout, refresh-token reuse, suspension, deletion and a released sign-up, and `kept_session_id`/`sessions_revoked` on `auth.security_event`, so notification-service switches off only the devices of the sessions that ended. The events are stored with each revocation (`auth.session_event_outbox`, migration `b9e2d7c4a1f8`) and published by `auth-session-event-publisher`, retried until RabbitMQ routes them. Turn on after notification-service runs migrations `e7b2c4d9a1f6` + `a4f1c8e2d9b7` and its new code; turned on earlier, events wait in the outbox. On without auth migration `b9e2d7c4a1f8`: auth-service refuses to start ([PUSH_SESSION_VALIDATION.md](../notifications/PUSH_SESSION_VALIDATION.md#deployment-order-and-rollback-phase-2)). |
 | `APNS_USE_SANDBOX` | notification | `true` | Fallback APNs host for an iOS device registered without `apns_environment` (Unified Notifications Phase 0). A device registered with `apns_environment` uses its own host. |
 
@@ -329,6 +330,7 @@ Source: [`auth-service/app/core/config.py`](../../auth-service/app/core/config.p
 | `APPLE_PRIVATE_KEY` | str (PEM) | *(empty)* | yes | yes |
 | `APPLE_ID_TOKEN_MAX_AGE_SECONDS` | int | `600` |  | yes |
 | `APPLE_LINK_REAUTH_MAX_AGE_SECONDS` | int | `600` |  | yes |
+| `REFRESH_REPLAY_ENABLED` | bool | `false` |  | yes |
 | `SESSION_REVOCATION_EVENTS_ENABLED` | bool | `false` |  | yes |
 | `SESSION_EVENT_OUTBOX_POLL_INTERVAL_SECONDS` | float | `1.0` |  | yes |
 | `SESSION_EVENT_OUTBOX_BATCH_SIZE` | int | `100` |  | yes |

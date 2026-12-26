@@ -504,7 +504,7 @@ No `id`, no `is_current` on this shape — it is not the same object as `/sessio
 #### `POST /refresh`
 Auth: none (the refresh token itself is the credential).
 ```ts
-{ refresh_token: string; }
+{ refresh_token: string; operation_id?: string /* UUIDv4, see §01 §6.1 */ }
 ```
 **Success `200`**: same `TokenResponse` shape as login — **always replace both stored tokens**.
 **Failure**: `401` — `"Invalid or expired refresh token"`, `"Invalid refresh token"` (wrong token type

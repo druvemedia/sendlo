@@ -164,6 +164,10 @@ sequenceDiagram
     Note over App: This is NOT recoverable. Hard logout, no retry.
 ```
 
+**A lost answer is the one exception.** A client that sent a random `operation_id` may repeat the same request with the
+same id and gets the same T2 again, while T2 is unused and `REFRESH_REPLAY_ENABLED` is on. Any other reuse of T1 ends the
+session as above. Rules: [Authentication §6.1](../frontend-integration/01-authentication.md#61-repeating-a-refresh-whose-answer-was-lost-operation_id).
+
 **Never fire two concurrent `/refresh` calls for the same session** — e.g. from two browser tabs, or a
 foreground call racing a background-fetch call on mobile. The loser presents an already-rotated token
 and the reuse-detection logic revokes the session, logging out the winner too. Your `services/refresh.ts`

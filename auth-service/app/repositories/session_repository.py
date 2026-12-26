@@ -27,6 +27,13 @@ def hash_refresh_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+def hash_operation_id(operation_id: uuid.UUID) -> str:
+    """SHA-256 hex digest of a refresh operation id. `str(UUID)` is canonical, so
+    the spelling the client used doesn't matter. Fast hash for the same reason as
+    above: a version 4 UUID has 122 random bits."""
+    return hashlib.sha256(str(operation_id).encode("ascii")).hexdigest()
+
+
 class SessionRepository:
     """CRUD access to the `auth.sessions` table."""
 
@@ -73,6 +80,25 @@ class SessionRepository:
     async def get_by_id(self, session_id: uuid.UUID) -> Session | None:
         return await self._session.get(Session, session_id)
 
+    async def get_locked_by_id(self, session_id: uuid.UUID) -> Session | None:
+        """`SELECT ... FOR UPDATE`, always read as committed right now (never a
+        copy loaded earlier in this session). Refreshes of one session, and the
+        revocations that end it, therefore run one after the other."""
+        stmt = (
+            select(Session)
+            .where(Session.id == session_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return await self._session.scalar(stmt)
+
+    async def release_lock(self) -> None:
+        """Ends the transaction, and with it the lock of `get_locked_by_id`, for
+        a caller that wrote nothing. Without it the lock lasts until the
+        request's own commit, which FastAPI runs after the answer was sent.
+        Nothing decided under the lock may be acted on again afterwards."""
+        await self._session.commit()
+
     async def is_active_for_user(self, session_id: uuid.UUID, user_id: uuid.UUID) -> bool:
         """True only if `session_id` belongs to `user_id`, is not revoked, has
         not expired, and the account may still sign in (active, not deleted,
@@ -112,9 +138,20 @@ class SessionRepository:
         *,
         new_refresh_token_hash: str,
         new_expires_at: datetime,
+        rotated_from_hash: str,
+        operation_hash: str | None,
+        token_jti: uuid.UUID,
+        issued_at: datetime,
         ip_address: str | None = None,
     ) -> None:
         """Replace the current refresh token with a new one on the same session.
+
+        Commits, and the caller must not answer before it has: FastAPI ends the
+        request's own transaction only after the response was sent, so a failed
+        commit would leave the client with a token the database never saw.
+
+        `record` must come from `get_locked_by_id`. Every `rotat*` column is
+        written every time, so nothing of an earlier rotation is left to replay.
 
         Also updates `ip_address` (a session's `ip_address` reflects "most
         recently seen from," not just "created from") and increments
@@ -126,7 +163,11 @@ class SessionRepository:
         record.refresh_count += 1
         if ip_address is not None:
             record.ip_address = ip_address
-        await self._session.flush()
+        record.rotated_from_hash = rotated_from_hash
+        record.rotation_operation_hash = operation_hash
+        record.rotation_token_jti = token_jti
+        record.rotation_issued_at = issued_at
+        await self._session.commit()
 
     def _record(self, outbox_events: Sequence[BaseEvent]) -> None:
         """M-A Phase 2: the revocation's events go into `auth.session_event_outbox` in the revocation's own

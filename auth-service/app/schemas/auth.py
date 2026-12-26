@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import UUID4, BaseModel, EmailStr, Field
 
 
 _PHONE = Field(min_length=1, max_length=32)
@@ -162,6 +162,11 @@ class VerifyCodeRequest(BaseModel):
 
 class RefreshRequest(BaseModel):
     refresh_token: str
+    # A random UUIDv4 the client makes for one refresh and saves before sending
+    # it. Repeating the request with the same token and the same id returns the
+    # same new refresh token when the first answer was lost. As secret as the
+    # token itself; never derived from it.
+    operation_id: UUID4 | None = None
 
 
 class TokenResponse(BaseModel):

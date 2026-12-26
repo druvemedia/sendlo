@@ -50,14 +50,17 @@ def _create_token(
     issuer: str | None = None,
     audience: str | None = None,
     extra_claims: dict[str, Any] | None = None,
+    token_id: str | None = None,
+    issued_at: datetime | None = None,
+    expires_at: datetime | None = None,
 ) -> str:
-    now = datetime.now(timezone.utc)
+    issued = issued_at if issued_at is not None else datetime.now(timezone.utc)
     payload: dict[str, Any] = {
         "sub": subject,
         "type": token_type.value,
-        "iat": now,
-        "exp": now + expires_delta,
-        "jti": str(uuid.uuid4()),
+        "iat": issued,
+        "exp": expires_at if expires_at is not None else issued + expires_delta,
+        "jti": token_id if token_id is not None else str(uuid.uuid4()),
     }
     if session_id is not None:
         payload["sid"] = session_id
@@ -104,8 +107,18 @@ def create_refresh_token(
     session_id: str | None = None,
     issuer: str | None = None,
     audience: str | None = None,
+    token_id: str | None = None,
+    issued_at: datetime | None = None,
+    expires_at: datetime | None = None,
 ) -> str:
-    """Create a long-lived refresh token identifying `subject` (user id)."""
+    """Create a long-lived refresh token identifying `subject` (user id).
+
+    `token_id` (`jti`), `issued_at` and `expires_at` are normally left out. The
+    same values with the same key always give the same token, byte for byte:
+    auth-service uses that to return a rotation's successor again without
+    storing it. `expires_at` replaces `expires_days`. JWT times are whole
+    seconds; anything finer is cut off.
+    """
     return _create_token(
         subject=subject,
         token_type=TokenType.REFRESH,
@@ -115,6 +128,9 @@ def create_refresh_token(
         session_id=session_id,
         issuer=issuer,
         audience=audience,
+        token_id=token_id,
+        issued_at=issued_at,
+        expires_at=expires_at,
     )
 
 

@@ -19,6 +19,7 @@ The older separate flows stay for released clients: `login_*`, and
 """
 
 import hashlib
+import hmac
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -28,9 +29,10 @@ from user_agents import parse as parse_user_agent
 
 from app.core.config import Settings
 from app.models.enums import AvatarSource, IdentityProvider
+from app.models.session import Session
 from app.models.user import User
 from app.repositories.login_attempt_repository import LoginAttemptRepository
-from app.repositories.session_repository import SessionRepository, hash_refresh_token
+from app.repositories.session_repository import SessionRepository, hash_operation_id, hash_refresh_token
 from app.repositories.user_identity_repository import UserIdentityRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.auth import TokenResponse
@@ -1282,7 +1284,22 @@ class AuthService:
     # ------------------------------------------------------------------
     # Refresh / logout / profile (unchanged from Milestone 2/3)
     # ------------------------------------------------------------------
-    async def refresh(self, *, raw_refresh_token: str, ip_address: str | None = None) -> TokenResponse:
+    async def refresh(
+        self,
+        *,
+        raw_refresh_token: str,
+        operation_id: uuid.UUID | None = None,
+        ip_address: str | None = None,
+    ) -> TokenResponse:
+        """Rotate a refresh token, or return the latest rotation's result again.
+
+        A consumed token ends the session (theft can't be told from a mistake),
+        with one exception: the client lost the answer to the latest rotation and
+        repeats it with the same `operation_id`. The id is random and known only
+        to the client that sent it, so the token alone is never enough. It gets
+        the same successor, not another one, so the session never has two valid
+        refresh tokens; once that successor has been used, this ends too.
+        """
         try:
             payload = decode_token(
                 raw_refresh_token,
@@ -1297,26 +1314,98 @@ class AuthService:
         if payload.type != TokenType.REFRESH or payload.sid is None:
             raise UnauthorizedException("Invalid refresh token")
 
-        session_record = await self._sessions.get_by_id(uuid.UUID(payload.sid))
+        # Locked until this request commits or rolls back: everything below
+        # decides on the row as it is now, and nobody else changes it meanwhile.
+        session_record = await self._sessions.get_locked_by_id(uuid.UUID(payload.sid))
         if session_record is None or session_record.revoked_at is not None:
             raise UnauthorizedException("Session has been revoked")
 
         presented_hash = hash_refresh_token(raw_refresh_token)
+        operation_hash = hash_operation_id(operation_id) if operation_id is not None else None
         if presented_hash != session_record.refresh_token_hash:
-            # This exact token was already rotated out (or never valid) —
-            # either a bug or a stolen/replayed token. Revoke the whole
-            # session defensively rather than silently rejecting.
-            await self._sessions.revoke(
-                session_record,
-                outbox_events=self._session_revoked(
-                    session_record.user_id, reason="REFRESH_REUSE", session_id=session_record.id
-                ),
+            return await self._replay_or_revoke(
+                session_record, presented_hash=presented_hash, operation_hash=operation_hash
             )
-            logger.warning(
-                "auth.refresh_token_reuse_detected", extra={"session_id": payload.sid}
-            )
-            raise UnauthorizedException("Refresh token reuse detected; session revoked")
 
+        await self._require_refreshable(session_record)
+
+        # Whole seconds, as in the JWT, so that the same token can be built again.
+        issued_at = datetime.now(timezone.utc).replace(microsecond=0)
+        expires_at = issued_at + timedelta(days=self._settings.refresh_token_expire_days)
+        token_jti = uuid.uuid4()
+        new_refresh_token = self._session_refresh_token(
+            session_record, token_jti=token_jti, issued_at=issued_at, expires_at=expires_at
+        )
+        tokens = self._refreshed_tokens(session_record, refresh_token=new_refresh_token)
+        # Commits. Nothing after it can fail, and nothing is returned before it.
+        await self._sessions.rotate(
+            session_record,
+            new_refresh_token_hash=hash_refresh_token(new_refresh_token),
+            new_expires_at=expires_at,
+            rotated_from_hash=presented_hash,
+            operation_hash=operation_hash,
+            token_jti=token_jti,
+            issued_at=issued_at,
+            ip_address=ip_address,
+        )
+        return tokens
+
+    async def _replay_or_revoke(
+        self, session_record: Session, *, presented_hash: str, operation_hash: str | None
+    ) -> TokenResponse:
+        """A consumed refresh token was presented. `session_record` is locked."""
+        reason = self._replay_refusal(session_record, presented_hash=presented_hash, operation_hash=operation_hash)
+        if reason is None:
+            await self._require_refreshable(session_record)
+            successor = self._session_refresh_token(
+                session_record,
+                token_jti=session_record.rotation_token_jti,
+                issued_at=session_record.rotation_issued_at,
+                expires_at=session_record.expires_at,
+            )
+            # Also catches a rotation by an older version of this service, which
+            # leaves the `rotat*` columns describing the one before it.
+            if hash_refresh_token(successor) == session_record.refresh_token_hash:
+                tokens = self._refreshed_tokens(session_record, refresh_token=successor)
+                # Everything has been decided and nothing was written. As after
+                # a rotation, the row isn't kept locked while the answer is sent.
+                await self._sessions.release_lock()
+                logger.info("auth.refresh_replayed", extra={"session_id": str(session_record.id)})
+                return tokens
+            reason = "REBUILD_MISMATCH"
+
+        # Rotated out, and not a repeat of the latest rotation: a bug or a
+        # stolen/replayed token. Revoke the whole session defensively rather
+        # than silently rejecting.
+        session_id = str(session_record.id)
+        await self._sessions.revoke(
+            session_record,
+            outbox_events=self._session_revoked(
+                session_record.user_id, reason="REFRESH_REUSE", session_id=session_record.id
+            ),
+        )
+        # The reason is for operators only: the client isn't told what was wrong.
+        logger.warning("auth.refresh_token_reuse_detected", extra={"session_id": session_id, "reason": reason})
+        raise UnauthorizedException("Refresh token reuse detected; session revoked")
+
+    def _replay_refusal(
+        self, session_record: Session, *, presented_hash: str, operation_hash: str | None
+    ) -> str | None:
+        """Why this isn't a repeat of the latest rotation; None when it is."""
+        if session_record.rotated_from_hash != presented_hash:
+            return "NOT_LATEST"  # an older token, or its successor has been used
+        if operation_hash is None or session_record.rotation_operation_hash is None:
+            return "NO_KEY"
+        if not hmac.compare_digest(operation_hash, session_record.rotation_operation_hash):
+            return "KEY_MISMATCH"
+        if not self._settings.refresh_replay_enabled:
+            return "REPLAY_DISABLED"
+        if session_record.rotation_token_jti is None or session_record.rotation_issued_at is None:
+            return "REBUILD_MISMATCH"
+        return None
+
+    async def _require_refreshable(self, session_record: Session) -> None:
+        """The session hasn't expired and its account may still sign in."""
         if session_record.expires_at < datetime.now(timezone.utc):
             raise UnauthorizedException("Refresh token has expired")
 
@@ -1324,27 +1413,25 @@ class AuthService:
         if user is None or not user.is_active or user.deletion_requested_at is not None:
             raise UnauthorizedException("Account is no longer active")
 
-        new_refresh_token = create_refresh_token(
-            subject=str(user.id),
+    def _session_refresh_token(
+        self, session_record: Session, *, token_jti: uuid.UUID, issued_at: datetime, expires_at: datetime
+    ) -> str:
+        """The same arguments always give the same token."""
+        return create_refresh_token(
+            subject=str(session_record.user_id),
             secret_key=self._settings.jwt_secret_key,
             algorithm=self._settings.jwt_algorithm,
-            expires_days=self._settings.refresh_token_expire_days,
             session_id=str(session_record.id),
             issuer=self._settings.jwt_issuer,
             audience=self._settings.jwt_audience,
-        )
-        new_expires_at = datetime.now(timezone.utc) + timedelta(
-            days=self._settings.refresh_token_expire_days
-        )
-        await self._sessions.rotate(
-            session_record,
-            new_refresh_token_hash=hash_refresh_token(new_refresh_token),
-            new_expires_at=new_expires_at,
-            ip_address=ip_address,
+            token_id=str(token_jti),
+            issued_at=issued_at,
+            expires_at=expires_at,
         )
 
-        new_access_token = create_access_token(
-            subject=str(user.id),
+    def _refreshed_tokens(self, session_record: Session, *, refresh_token: str) -> TokenResponse:
+        access_token = create_access_token(
+            subject=str(session_record.user_id),
             secret_key=self._settings.jwt_secret_key,
             algorithm=self._settings.jwt_algorithm,
             expires_minutes=self._settings.access_token_expire_minutes,
@@ -1352,10 +1439,9 @@ class AuthService:
             issuer=self._settings.jwt_issuer,
             audience=self._settings.jwt_audience,
         )
-
         return TokenResponse(
-            access_token=new_access_token,
-            refresh_token=new_refresh_token,
+            access_token=access_token,
+            refresh_token=refresh_token,
             expires_in=self._settings.access_token_expire_minutes * 60,
         )
 

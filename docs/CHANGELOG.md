@@ -7,6 +7,21 @@
 
 ---
 
+## 2026-12-26 — A refresh whose answer was lost can be repeated
+
+On `feature/refresh-token-idempotency`; not released or deployed; switched off by default
+(`REFRESH_REPLAY_ENABLED=false`). Request and response stay compatible.
+
+- **auth-service:** `POST /api/v1/auth/refresh` takes an optional `operation_id` (UUIDv4). With the switch on, the same
+  token with the same id returns the same new refresh token while that one is unused. Any other reuse still ends the
+  session. The rotation is now committed before the answer is sent, and refreshes of one session run one after the other:
+  two different simultaneous refreshes can no longer both succeed. Migration `d7a1f3c8e5b2`.
+- **shared-lib:** `create_refresh_token` takes optional `token_id`, `issued_at` and `expires_at`. Claims are unchanged.
+- **Docs:** `frontend-integration/01-authentication.md` §6.1, `02-api-reference.md`, `frontend-handbook/04`, `05`,
+  `operations/configuration-reference.md`, `operations/runbook.md` §3.6, `architecture/00-current-state.md`.
+
+---
+
 ## 2026-12-23 — In-app notification real-time signals (R2)
 
 On `feature/notifications-realtime`; not released or deployed; switched off by default
